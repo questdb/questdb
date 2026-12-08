@@ -30,6 +30,7 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.DomainReadPlan;
+import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FillMode;
 import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
@@ -38,7 +39,6 @@ import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.GroupingPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
-import io.questdb.griffin.plan.logical.HorizonJoinSlave;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LatestByPlan;
@@ -53,10 +53,10 @@ import io.questdb.griffin.plan.logical.SetOperationCasts;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.SourceReadPlan;
+import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.UnaryPlan;
 import io.questdb.griffin.plan.logical.UnnestSpec;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
-import io.questdb.griffin.plan.logical.WindowJoinStep;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.std.BitSet;
@@ -75,7 +75,7 @@ final class ColumnPruning implements OptimiserPass {
     private final ObjList<LogicalPlan> alignedPath;
     private final IntHashSet childInputIds = new IntHashSet();
     private final ColumnReads columnReads;
-    private final ObjectPool<ColumnExpression> narrowingColumns;
+    private final OptimiserContext context;
     private final ObjectPool<ProjectPlan> narrowingProjects;
     private final ProjectionMerge projectionMerge;
     private final ObjList<LogicalPlan> pruneAncestors;
@@ -89,13 +89,32 @@ final class ColumnPruning implements OptimiserPass {
     private final OutputSchema tmpSchema;
     private LogicalPlan joinInputPlan;
     private LogicalPlan prunedRoot;
+    private OutputSchema walkedOutput;
+    private final ExpressionVisitor droppedColumnCheck = expression -> {
+        if (expression instanceof ColumnExpression column) {
+            final int index = walkedOutput.getColumnIndexById(column.getColumnId());
+            if (index >= 0 && !retainedColumns.get(index)) {
+                return TreeWalk.STOP;
+            }
+        }
+        return TreeWalk.CONTINUE;
+    };
+    private final ExpressionVisitor referencedColumnRetainer = expression -> {
+        if (expression instanceof ColumnExpression column) {
+            final int index = walkedOutput.getColumnIndexById(column.getColumnId());
+            if (index >= 0) {
+                retainColumn(index);
+            }
+        }
+        return TreeWalk.CONTINUE;
+    };
 
     ColumnPruning(
+            OptimiserContext context,
             AggregateInputOrder aggregateInputOrder,
             ProjectionMerge projectionMerge,
             ColumnReads columnReads,
             ObjList<BoundExpression> tmpExpressions,
-            ObjectPool<ColumnExpression> narrowingColumns,
             ObjectPool<ProjectPlan> narrowingProjects,
             IntList retainedColumnIndexes,
             IntList remappedSymbolColumns,
@@ -104,11 +123,11 @@ final class ColumnPruning implements OptimiserPass {
             ObjList<LogicalPlan> alignedPath,
             OutputSchema tmpSchema
     ) {
+        this.context = context;
         this.aggregateInputOrder = aggregateInputOrder;
         this.projectionMerge = projectionMerge;
         this.columnReads = columnReads;
         this.tmpExpressions = tmpExpressions;
-        this.narrowingColumns = narrowingColumns;
         this.narrowingProjects = narrowingProjects;
         this.retainedColumnIndexes = retainedColumnIndexes;
         this.remappedSymbolColumns = remappedSymbolColumns;
@@ -134,6 +153,7 @@ final class ColumnPruning implements OptimiserPass {
     public void clear() {
         joinInputPlan = null;
         prunedRoot = null;
+        walkedOutput = null;
         columnReads.clear();
         childInputIds.clear();
         retainedProjectOutputIds.clear();
@@ -200,7 +220,7 @@ final class ColumnPruning implements OptimiserPass {
         sourceIndexes.addAll(retainedColumnIndexes);
         deriveOutputsAbove(scan, top);
         if (windowJoin != null) {
-            rebuildWindowJoinSchemas(windowJoin);
+            windowJoin.deriveOutput(tmpSchema);
         }
     }
 
@@ -327,6 +347,7 @@ final class ColumnPruning implements OptimiserPass {
             return prunedRoot;
         } finally {
             prunedRoot = null;
+            columnReads.clear();
         }
     }
 
@@ -461,7 +482,7 @@ final class ColumnPruning implements OptimiserPass {
                 for (int i = 0, n = plan.inputCount(); i < n; i++) {
                     pruneColumns(plan.inputAt(i));
                 }
-                rebuildWindowJoinSchemas(windowJoin);
+                windowJoin.deriveOutput(tmpSchema);
                 return;
             }
             case HorizonJoinPlan horizon -> {
@@ -470,7 +491,7 @@ final class ColumnPruning implements OptimiserPass {
                 for (int i = 0, n = plan.inputCount(); i < n; i++) {
                     pruneColumns(plan.inputAt(i));
                 }
-                rebuildHorizonJoinSchema(horizon, masterCount);
+                horizon.deriveOutput(tmpSchema, masterCount);
                 return;
             }
             case SetOperationPlan operation -> {
@@ -548,7 +569,7 @@ final class ColumnPruning implements OptimiserPass {
                                 final int columnId = sortRequiredColumnIds.getQuick(mark + i);
                                 final int index = prunedOutput.getColumnIndexById(columnId);
                                 assert index >= 0;
-                                projection.getExpressions().add(narrowingColumns.next().of(columnId, prunedOutput.getColumnType(index), plan.getPosition()));
+                                projection.getExpressions().add(context.columnAt(prunedOutput, index, plan.getPosition()));
                                 projection.getOutput().addColumnFrom(prunedOutput, index);
                             }
                             projection.getOutput().setTimestampColumnId(prunedOutput.getTimestampColumnId());
@@ -719,7 +740,7 @@ final class ColumnPruning implements OptimiserPass {
                 final int type = inputSchema.getColumnType(index);
                 final int position = input instanceof ProjectPlan projected
                         ? projected.getExpressions().getQuick(index).getPosition() : input.getPosition();
-                projection.getExpressions().add(narrowingColumns.next().of(columnId, type, position));
+                projection.getExpressions().add(context.column(columnId, type, position));
                 // This edge only narrows an existing relation: pass through its
                 // column identities, without defining new expression occurrences.
                 projection.getOutput().addColumnFrom(inputSchema, index);
@@ -736,64 +757,17 @@ final class ColumnPruning implements OptimiserPass {
      * A kept column can read an earlier column of the same projection by alias.
      */
     private boolean readsDroppedColumn(ProjectPlan project) {
-        for (int i = 0, n = retainedColumnIndexes.size(); i < n; i++) {
-            if (readsDroppedColumn(project.getExpressions().getQuick(retainedColumnIndexes.getQuick(i)), project.getOutput())) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private boolean readsDroppedColumn(BoundExpression expression, OutputSchema output) {
-        if (expression instanceof ColumnExpression column) {
-            final int index = output.getColumnIndexById(column.getColumnId());
-            return index >= 0 && !retainedColumns.get(index);
-        }
-        if (expression instanceof FunctionExpression call) {
-            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-                if (readsDroppedColumn(call.argumentAt(i), output)) {
+        walkedOutput = project.getOutput();
+        try {
+            for (int i = 0, n = retainedColumnIndexes.size(); i < n; i++) {
+                if (!project.getExpressions().getQuick(retainedColumnIndexes.getQuick(i)).walk(droppedColumnCheck)) {
                     return true;
                 }
             }
+            return false;
+        } finally {
+            walkedOutput = null;
         }
-        return false;
-    }
-
-    private void rebuildHorizonJoinSchema(HorizonJoinPlan plan, int previousMasterCount) {
-        final OutputSchema output = plan.getOutput();
-        tmpSchema.copyFrom(output);
-        output.clear();
-        final OutputSchema master = plan.getMaster().getOutput();
-        output.addColumnsFrom(master, plan.getMasterAlias());
-        output.setTimestampIndex(master.getTimestampIndex());
-        for (int i = previousMasterCount; i < previousMasterCount + 2; i++) {
-            output.addColumnFrom(tmpSchema, i);
-        }
-        for (int s = 0, n = plan.getSlaves().size(); s < n; s++) {
-            final HorizonJoinSlave slave = plan.getSlaves().getQuick(s);
-            output.addColumnsFrom(slave.getInput().getOutput(), slave.getAlias());
-        }
-        tmpSchema.clear();
-    }
-
-    private void rebuildWindowJoinSchemas(WindowJoinPlan plan) {
-        final OutputSchema output = plan.getOutput();
-        tmpSchema.copyFrom(output);
-        output.clear();
-        final OutputSchema master = plan.getMaster().getOutput();
-        output.addColumnsFrom(master, plan.getSteps().getQuick(0).getMasterAlias());
-        output.setTimestampIndex(master.getTimestampIndex());
-        for (int s = 0, m = plan.getSteps().size(); s < m; s++) {
-            final WindowJoinStep step = plan.getSteps().getQuick(s);
-            step.getMasterScope().copyFrom(output);
-            final OutputSchema scope = step.getScope();
-            scope.copyFrom(output);
-            scope.addColumnsFrom(step.getSlave().getOutput(), step.getSlaveAlias());
-            for (int i = 0, n = step.getAggregateColumnIds().size(); i < n; i++) {
-                output.addColumnFrom(tmpSchema, tmpSchema.getColumnIndexById(step.getAggregateColumnIds().getQuick(i)));
-            }
-        }
-        tmpSchema.clear();
     }
 
     private void removeCountInputProjections(AggregatePlan aggregate) {
@@ -880,15 +854,11 @@ final class ColumnPruning implements OptimiserPass {
     }
 
     private void retainReferencedColumns(BoundExpression expression, OutputSchema output) {
-        if (expression instanceof ColumnExpression column) {
-            final int index = output.getColumnIndexById(column.getColumnId());
-            if (index >= 0) {
-                retainColumn(index);
-            }
-        } else if (expression instanceof FunctionExpression function) {
-            for (int i = 0, n = function.getArgumentCount(); i < n; i++) {
-                retainReferencedColumns(function.argumentAt(i), output);
-            }
+        walkedOutput = output;
+        try {
+            expression.walk(referencedColumnRetainer);
+        } finally {
+            walkedOutput = null;
         }
     }
 }

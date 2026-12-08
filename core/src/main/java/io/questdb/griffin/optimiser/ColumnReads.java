@@ -58,6 +58,7 @@ import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
+import io.questdb.std.ObjIntHashMap;
 import io.questdb.std.ObjList;
 
 /**
@@ -70,6 +71,8 @@ import io.questdb.std.ObjList;
  * finds unread is one that pruning removes.
  */
 final class ColumnReads implements Mutable {
+    private final ObjIntHashMap<SetOperationPlan> unionAllChain = new ObjIntHashMap<>();
+    private final ObjList<SetOperationPlan> unionAllStack = new ObjList<>();
     private IntHashSet readColumnIds;
     private final ExpressionVisitor expressionReads = expression -> {
         if (expression instanceof ColumnExpression column) {
@@ -96,20 +99,47 @@ final class ColumnReads implements Mutable {
         }
     };
 
-    private static boolean isUnionAllChain(SetOperationPlan plan) {
-        while (true) {
-            if (plan.getRight() instanceof SetOperationPlan right
-                    && (right.getOperation() != SetOperationKind.UNION_ALL || !isUnionAllChain(right))) {
-                return false;
-            }
-            if (!(plan.getLeft() instanceof SetOperationPlan left)) {
-                return true;
-            }
-            if (left.getOperation() != SetOperationKind.UNION_ALL) {
-                return false;
-            }
-            plan = left;
+    /**
+     * True when the set operation and every set operation directly under it are UNION ALL, memoised in
+     * {@link #unionAllChain} so a chain of N set operations takes O(N) time instead of O(N^2).
+     */
+    private boolean isUnionAllChain(SetOperationPlan plan) {
+        final int cached = unionAllChain.get(plan);
+        if (cached != -1) {
+            return cached != 0;
         }
+        final int base = unionAllStack.size();
+        SetOperationPlan current = plan;
+        boolean isChain = true;
+        while (true) {
+            final int entry = unionAllChain.get(current);
+            if (entry != -1) {
+                isChain = entry != 0;
+                break;
+            }
+            if (current.getOperation() != SetOperationKind.UNION_ALL) {
+                unionAllChain.put(current, 0);
+                isChain = false;
+                break;
+            }
+            if (current.getRight() instanceof SetOperationPlan right && !isUnionAllChain(right)) {
+                unionAllStack.add(current);
+                isChain = false;
+                break;
+            }
+            unionAllStack.add(current);
+            if (!(current.getLeft() instanceof SetOperationPlan left)) {
+                break;
+            }
+            current = left;
+        }
+        final int value = isChain ? 1 : 0;
+        for (int i = base, n = unionAllStack.size(); i < n; i++) {
+            unionAllChain.put(unionAllStack.getQuick(i), value);
+            unionAllStack.setQuick(i, null);
+        }
+        unionAllStack.setPos(base);
+        return isChain;
     }
 
     /**
@@ -124,6 +154,8 @@ final class ColumnReads implements Mutable {
     @Override
     public void clear() {
         readColumnIds = null;
+        unionAllChain.clear();
+        unionAllStack.clear();
     }
 
     /**
@@ -240,7 +272,7 @@ final class ColumnReads implements Mutable {
     void ofPlan(LogicalPlan root, IntHashSet readColumnIds) {
         of(root, readColumnIds);
         root.walkTopDown(inputReads);
-        this.readColumnIds = null;
+        clear();
     }
 
     /**
@@ -255,7 +287,7 @@ final class ColumnReads implements Mutable {
         readColumnIds.clear();
         readColumnIds.addAll(read.getTargetColumnIds());
         read.getTarget().walkTopDown(inputReads);
-        this.readColumnIds = null;
+        clear();
     }
 
     /**

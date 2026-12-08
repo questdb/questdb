@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.plan.logical;
 
+import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectFactory;
 
@@ -45,6 +46,32 @@ public final class WindowJoinPlan extends LogicalPlan {
         steps.clear();
         isEmpty = false;
         master = null;
+    }
+
+    /**
+     * Lays the output and each step's master and join scopes out over the current master and slave outputs, keeping
+     * every step's aggregates in order; {@code scratch} is a temporary schema it leaves empty.
+     */
+    public void deriveOutput(OutputSchema scratch) {
+        checkRewritable("WindowJoinPlan.deriveOutput");
+        final OutputSchema output = getOutput();
+        final int timestampId = output.getTimestampColumnId();
+        scratch.copyFrom(output);
+        output.clear();
+        output.addAlignedColumnsFrom(master.getOutput(), scratch);
+        output.setTimestampColumnId(timestampId);
+        for (int s = 0, m = steps.size(); s < m; s++) {
+            final WindowJoinStep step = steps.getQuick(s);
+            step.getMasterScope().copyFrom(output);
+            final OutputSchema scope = step.getScope();
+            scope.copyFrom(output);
+            scope.addColumnsFrom(step.getSlave().getOutput(), step.getSlaveAlias());
+            final IntList aggregateIds = step.getAggregateColumnIds();
+            for (int i = 0, n = aggregateIds.size(); i < n; i++) {
+                output.addColumnFrom(scratch, scratch.getColumnIndexById(aggregateIds.getQuick(i)));
+            }
+        }
+        scratch.clear();
     }
 
     public LogicalPlan getMaster() {

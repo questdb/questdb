@@ -79,6 +79,7 @@ import org.jetbrains.annotations.Nullable;
  * over the joined rows, and an outer join's ON condition on the build alone runs over the build rows.
  */
 final class HashJoinAggregationPlanning implements Mutable {
+    private static final ExpressionVisitor HAS_COLUMN = node -> node instanceof ColumnExpression ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private static final ExpressionVisitor PARALLEL_STABLE = node -> node instanceof CursorExpression || node instanceof OuterColumnExpression
             ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private final ObjectPool<AggregatePlan> aggregates;
@@ -134,7 +135,7 @@ final class HashJoinAggregationPlanning implements Mutable {
         }
         final boolean isBooleanOperation = isBooleanOperation(call);
         if (isArgument && !isBooleanOperation && ColumnType.isVarSize(call.getDataType())
-                && !call.walk(node -> node instanceof ColumnExpression ? TreeWalk.STOP : TreeWalk.CONTINUE)) {
+                && !call.walk(HAS_COLUMN)) {
             return true;
         }
         for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
@@ -362,7 +363,7 @@ final class HashJoinAggregationPlanning implements Mutable {
             return null;
         }
         if (isPresized) {
-            OperatorPlanning.keepBuildSide(hashJoin.getBuildInput(), isMasterBuilt ? masterRows : slaveRows, hashJoin.getProbeInput(),
+            JoinOperatorPlanning.keepBuildSide(hashJoin.getBuildInput(), isMasterBuilt ? masterRows : slaveRows, hashJoin.getProbeInput(),
                     isMasterBuilt ? slaveRowScan : PhysicalProperties.rowBoundScan(master), isMasterBuilt ? slaveRows : masterRows);
         }
         hashJoin.setFilters(onFilter, postJoinFilter, isPresized);

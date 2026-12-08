@@ -35,6 +35,7 @@ import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ComparisonOperator;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
+import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
@@ -52,6 +53,7 @@ import io.questdb.griffin.plan.logical.PlanReadIds;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
+import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
@@ -101,6 +103,14 @@ final class ScalarCompensation implements Mutable {
     private final IntList markerColumnIds = new IntList();
     private final IntList scalarMarkerIds = new IntList();
     private final ConjunctTest uncompensatedConjuncts = this::keepsUncompensatedConjunct;
+    private AggregatePlan checkedAggregate;
+    private EmptyGroupValue checkedEmptyValue;
+    private final ExpressionVisitor aggregateColumnCheck = expression -> expression instanceof ColumnExpression column
+            && checkedAggregate.getOutput().getColumnIndexById(column.getColumnId()) >= checkedAggregate.getGroupingExpressions().size()
+            ? TreeWalk.STOP : TreeWalk.CONTINUE;
+    private final ExpressionVisitor emptyValueCheck = expression -> expression instanceof ColumnExpression column
+            && emptyGroupValue(column.getColumnId(), checkedAggregate) == checkedEmptyValue
+            ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private AggregatePlan scalarAggregate;
     private BoundExpression boundChecks;
     private BoundExpression pendingConjuncts;
@@ -146,6 +156,8 @@ final class ScalarCompensation implements Mutable {
         scalarMarkerIds.clear();
         uncompensatedScalars.clear();
         boundChecks = null;
+        checkedAggregate = null;
+        checkedEmptyValue = null;
         pendingConjuncts = null;
         scalarAggregate = null;
         scalarProjection = null;
@@ -208,18 +220,13 @@ final class ScalarCompensation implements Mutable {
         return index < keyCount ? EmptyGroupValue.NULL : aggregate.getAggregates().getQuick(index - keyCount).getEmptyGroupValue();
     }
 
-    private static boolean hasAggregateColumn(BoundExpression expression, AggregatePlan aggregate) {
-        if (expression instanceof ColumnExpression column) {
-            return aggregate.getOutput().getColumnIndexById(column.getColumnId()) >= aggregate.getGroupingExpressions().size();
+    private boolean hasAggregateColumn(BoundExpression expression, AggregatePlan aggregate) {
+        checkedAggregate = aggregate;
+        try {
+            return !expression.walk(aggregateColumnCheck);
+        } finally {
+            checkedAggregate = null;
         }
-        if (expression instanceof FunctionExpression call) {
-            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-                if (hasAggregateColumn(call.argumentAt(i), aggregate)) {
-                    return true;
-                }
-            }
-        }
-        return false;
     }
 
     private static boolean isIntegerConstant(BoundExpression expression) {
@@ -242,7 +249,7 @@ final class ScalarCompensation implements Mutable {
      * Whether the expression reads NULL over no rows whenever the aggregates it reads do: it reads only aggregates
      * that read NULL over no rows, through NULL-propagating calls.
      */
-    private static boolean isNullOnEmpty(BoundExpression expression, AggregatePlan aggregate) {
+    private boolean isNullOnEmpty(BoundExpression expression, AggregatePlan aggregate) {
         return !readsAggregateOf(expression, aggregate, EmptyGroupValue.ZERO) && !readsAggregateOf(expression, aggregate, EmptyGroupValue.TRUE)
                 && isNullPropagating(expression);
     }
@@ -283,18 +290,15 @@ final class ScalarCompensation implements Mutable {
     /**
      * Whether the expression reads an aggregate output of {@code aggregate} whose value over no rows is {@code value}.
      */
-    private static boolean readsAggregateOf(BoundExpression expression, AggregatePlan aggregate, EmptyGroupValue value) {
-        if (expression instanceof ColumnExpression column) {
-            return emptyGroupValue(column.getColumnId(), aggregate) == value;
+    private boolean readsAggregateOf(BoundExpression expression, AggregatePlan aggregate, EmptyGroupValue value) {
+        checkedAggregate = aggregate;
+        checkedEmptyValue = value;
+        try {
+            return !expression.walk(emptyValueCheck);
+        } finally {
+            checkedAggregate = null;
+            checkedEmptyValue = null;
         }
-        if (expression instanceof FunctionExpression call) {
-            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-                if (readsAggregateOf(call.argumentAt(i), aggregate, value)) {
-                    return true;
-                }
-            }
-        }
-        return false;
     }
 
     /**

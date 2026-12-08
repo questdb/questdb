@@ -27,13 +27,13 @@ package io.questdb.griffin.optimiser;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.plan.logical.AggregatePlan;
-import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.LatestByPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanTable;
 import io.questdb.griffin.plan.logical.PlanTables;
@@ -160,9 +160,8 @@ public final class LiveViewPlanShape {
     private static int baseColumnId(LogicalPlan plan, int columnId, ScanPlan scan) {
         while (plan != scan) {
             if (plan instanceof ProjectPlan project) {
-                final BoundExpression expression = project.getExpressions().getQuick(project.getOutput().getColumnIndexById(columnId));
-                assert expression instanceof ColumnExpression : "a projection designates a computed column";
-                final ColumnExpression column = (ColumnExpression) expression;
+                final ColumnExpression column = LogicalPlans.passedColumn(project, columnId);
+                assert column != null : "a projection designates a computed column";
                 if (column.isCast()) {
                     return -1;
                 }

@@ -38,6 +38,7 @@ import java.util.Objects;
  */
 public final class HorizonJoinPlan extends LogicalPlan {
     public static final ObjectFactory<HorizonJoinPlan> FACTORY = HorizonJoinPlan::new;
+    public static final int HORIZON_COLUMN_COUNT = 2;
     private final LongList offsetValues = new LongList();
     private final ObjList<CharSequence> offsets = new ObjList<>();
     private final ObjList<HorizonJoinSlave> slaves = new ObjList<>();
@@ -58,6 +59,43 @@ public final class HorizonJoinPlan extends LogicalPlan {
         horizonAlias = null;
         masterAlias = null;
         master = null;
+    }
+
+    /**
+     * Rebuilds the output over a master that still carries every column of the previous master output, such as after
+     * decorrelation adds carrier columns to it, see {@link #deriveOutput(OutputSchema, int)}.
+     */
+    public void deriveOutput(OutputSchema scratch) {
+        final OutputSchema output = getOutput();
+        final OutputSchema masterOutput = master.getOutput();
+        int previousMasterCount = 0;
+        for (int i = 0, n = output.getColumnCount(); i < n && masterOutput.getColumnIndexById(output.getColumnId(i)) >= 0; i++) {
+            previousMasterCount++;
+        }
+        deriveOutput(scratch, previousMasterCount);
+    }
+
+    /**
+     * Lays the output out over the current master and slave outputs, keeping the two horizon columns (offset and
+     * timestamp) that stood at {@code previousMasterCount} in the previous output; {@code scratch} is a temporary
+     * schema it leaves empty.
+     */
+    public void deriveOutput(OutputSchema scratch, int previousMasterCount) {
+        checkRewritable("HorizonJoinPlan.deriveOutput");
+        final OutputSchema output = getOutput();
+        final int timestampId = output.getTimestampColumnId();
+        scratch.copyFrom(output);
+        output.clear();
+        output.addAlignedColumnsFrom(master.getOutput(), scratch);
+        for (int i = previousMasterCount, n = previousMasterCount + HORIZON_COLUMN_COUNT; i < n; i++) {
+            output.addColumnFrom(scratch, i);
+        }
+        for (int s = 0, m = slaves.size(); s < m; s++) {
+            final HorizonJoinSlave slave = slaves.getQuick(s);
+            output.addColumnsFrom(slave.getInput().getOutput(), slave.getAlias());
+        }
+        output.setTimestampColumnId(timestampId);
+        scratch.clear();
     }
 
     public Algorithm getAlgorithm() {

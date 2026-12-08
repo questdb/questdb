@@ -143,6 +143,7 @@ final class Decorrelation implements OptimiserPass {
     Decorrelation(
             OptimiserContext context,
             PlanNodePools planNodes,
+            LogicalPlanCopier copier,
             CharacterStore characterStore,
             ObjList<BoundExpression> tmpConjuncts,
             IntList tmpIndexes,
@@ -171,7 +172,7 @@ final class Decorrelation implements OptimiserPass {
         this.substitution = substitution;
         this.planReadIds = planReadIds;
         mapping = new OuterColumnMapping(tmpValues, tmpKeys);
-        ctx = new DecorrelationContext(context, planNodes, characterStore, mapping, chain, tmpIndexes, tmpSlaveKeys,
+        ctx = new DecorrelationContext(context, planNodes, copier, characterStore, mapping, chain, tmpIndexes, tmpSlaveKeys,
                 tmpSchema, substitution, takenNames, planReadIds, verificationCarriers);
         domains = new DecorrelationDomains(ctx, mapping, context, planNodes, tmpSteps);
         final IntList ids = new IntList();
@@ -281,7 +282,7 @@ final class Decorrelation implements OptimiserPass {
         for (int i = 0, n = input.getColumnCount(); i < n; i++) {
             final int columnId = input.getColumnId(i);
             if (mapping.mappedIndex(columnId, lo, hi) < 0) {
-                project.getExpressions().add(planNodes.columns.next().of(columnId, input.getColumnType(i), position));
+                project.getExpressions().add(context.column(columnId, input.getColumnType(i), position));
                 project.getOutput().add(context.newColumnId(), input.getColumnName(i), input.getColumnType(i), input.getMetadata(i), input.isVisible(i));
                 project.getOutput().setSymbolTableStatic(
                         project.getOutput().getColumnCount() - 1,
@@ -688,7 +689,7 @@ final class Decorrelation implements OptimiserPass {
                 final OutputSchema input = project.getChild().getOutput();
                 final int inputIndex = input.getColumnIndexById(columnId);
                 final int type = input.getColumnType(inputIndex);
-                project.getExpressions().add(planNodes.columns.next().of(columnId, type, project.getPosition()));
+                project.getExpressions().add(context.column(columnId, type, project.getPosition()));
                 exposed = context.newColumnId();
                 output.add(exposed, liftedName(output, input.getColumnName(inputIndex)), type, false);
                 output.setSymbolTableStatic(output.getColumnCount() - 1, input.isSymbolTableStatic(inputIndex));

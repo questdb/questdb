@@ -129,34 +129,34 @@ public final class SqlOptimiser implements Mutable {
         final IntIntHashMap substitution = temporaries.idMap;
         final UniqueColumnNames takenNames = temporaries.uniqueNames;
         context = new OptimiserContext(rewriter, callBinder, instantiator, functionSources, planNodes, planTables);
-        final ObjectPool<ColumnExpression> columns = planNodes.columns;
         final ObjectPool<ConstantExpression> constants = planNodes.constants;
         final ObjectPool<FilterPlan> filters = planNodes.filters;
         final ObjectPool<LimitPlan> limits = planNodes.limits;
         final ObjectPool<ProjectPlan> projects = planNodes.projects;
         final ObjectPool<SortPlan> sorts = planNodes.sorts;
         final ColumnReads columnReads = new ColumnReads();
-        passes.add(new SampleByLowering(planNodes, characterStore, takenNames));
+        final LogicalPlanCopier copier = new LogicalPlanCopier(context, planNodes, substitution);
+        passes.add(new SampleByLowering(context, planNodes, characterStore, takenNames));
         passes.add(new JoinOrdering(context, columnReads, filters, new JoinOrderSolver(context, planNodes, columnIds, tmpIndexes, tmpValues, tmpSlaveKeys, tmpKeys,
                 tmpOrder, tmpPending, temporaries.readyInputs, temporaries.joinChildren, temporaries.joinChildrenPool, temporaries.joinTypes,
                 temporaries.joinDependencies, temporaries.longs), tmpConjuncts));
-        passes.add(new Decorrelation(context, planNodes, characterStore, tmpConjuncts, tmpIndexes, tmpValues,
+        passes.add(new Decorrelation(context, planNodes, copier, characterStore, tmpConjuncts, tmpIndexes, tmpValues,
                 tmpKeys, tmpSlaveKeys, tmpOrder, tmpPending, tmpPairs, tmpPlans, tmpSchema, tmpSteps, substitution, tmpColumnMap, takenNames, planReadIds));
         final AggregateInputOrder aggregateInputOrder = new AggregateInputOrder();
         final ProjectionMerge projectionMerge = new ProjectionMerge(context, tmpProjectionIds);
-        passes.add(new SumNormalisation(context, characterStore, columns, takenNames, tmpKeys, columnIds, substitution, tmpSlaveKeys, tmpIndexes, tmpValues));
+        passes.add(new SumNormalisation(context, characterStore, takenNames, tmpKeys, columnIds, substitution, tmpSlaveKeys, tmpIndexes, tmpValues));
         passes.add(new AggregateRewrite(context, projectionMerge, tmpProjection, tmpColumn, tmpKeys));
-        final FilterPushdown filterPushdown = new FilterPushdown(context, aggregateInputOrder, tmpExpressions, filters, columns, tmpColumnMap,
+        final FilterPushdown filterPushdown = new FilterPushdown(context, aggregateInputOrder, tmpExpressions, filters, tmpColumnMap,
                 tmpSlaveKeys, tmpValues, tmpPairs, tmpConjuncts);
         passes.add(filterPushdown);
         // Inlining copies a source after placement moved its filters into it.
-        passes.add(new SourceReadInlining(context, planNodes, substitution, filterPushdown));
+        passes.add(new SourceReadInlining(context, planNodes, copier, columnReads, filterPushdown));
         // Nesting comes before pruning, which fills the read sets of the join steps that nesting builds.
         passes.add(new JoinNesting(context, planNodes.joins, planNodes.joinInputs, filters));
         // Window calls merge before pruning drops the columns a merge leaves unread.
         windowCallMerge = new WindowCallMerge(context, tmpPlans, tmpPlanPath, tmpIndexes, substitution, tmpOrder, tmpPairs, tmpColumnMap);
         passes.add(windowCallMerge);
-        passes.add(new ColumnPruning(aggregateInputOrder, projectionMerge, columnReads, tmpExpressions, columns, projects, tmpIndexes, tmpValues,
+        passes.add(new ColumnPruning(context, aggregateInputOrder, projectionMerge, columnReads, tmpExpressions, projects, tmpIndexes, tmpValues,
                 columnIds, tmpPlans, tmpPlanPath, tmpSchema));
         passes.add(projectionMerge);
         // The endpoint LIMIT reads the input that the merge leaves, a table read through at most a filter.

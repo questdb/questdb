@@ -41,7 +41,6 @@ import io.questdb.griffin.plan.logical.OuterColumnExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.TypeExpression;
 import io.questdb.std.ObjList;
-import io.questdb.std.ObjectPool;
 
 /**
  * Rewrites a conjunct over the designated timestamp of a set operation into the conjunct a branch evaluates over its
@@ -76,15 +75,13 @@ final class BranchPrecisionRewrite {
     private static final int NOT_EXACT = 0;
     // The expression reads no column.
     private static final int VALUE = 3;
-    private final ObjectPool<ColumnExpression> columns;
     private final OptimiserContext context;
     private int branchColumnId;
     private int branchType;
     private int columnId;
 
-    BranchPrecisionRewrite(OptimiserContext context, ObjectPool<ColumnExpression> columns) {
+    BranchPrecisionRewrite(OptimiserContext context) {
         this.context = context;
-        this.columns = columns;
     }
 
     /**
@@ -226,7 +223,7 @@ final class BranchPrecisionRewrite {
      */
     private BoundExpression rebuild(BoundExpression expression, OutputSchema output) throws SqlException {
         if (expression instanceof ColumnExpression column) {
-            return columns.next().of(branchColumnId, branchType, column.getPosition());
+            return context.column(branchColumnId, branchType, column.getPosition());
         }
         if (!(expression instanceof FunctionExpression call) || !LogicalPlans.readsColumn(call, columnId)) {
             return context.getRewriter().copy(expression);

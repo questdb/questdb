@@ -175,6 +175,24 @@ public final class OutputSchema implements Mutable {
     }
 
     /**
+     * Appends every column of {@code source} in source order: columns present in {@code previous} keep their previous
+     * attributes, columns absent from {@code previous} are appended hidden, and each column takes its symbol-table
+     * capability from {@code source}.
+     */
+    void addAlignedColumnsFrom(OutputSchema source, OutputSchema previous) {
+        for (int i = 0, n = source.getColumnCount(); i < n; i++) {
+            final int index = previous.getColumnIndexById(source.getColumnId(i));
+            if (index < 0) {
+                add(source.getColumnId(i), source.getColumnName(i), source.getColumnType(i),
+                        source.getMetadata(i), false, source.getColumnQualifier(i));
+            } else {
+                addColumnFrom(previous, index);
+            }
+            setSymbolTableStatic(getColumnCount() - 1, source.isSymbolTableStatic(i));
+        }
+    }
+
+    /**
      * Appends, hidden, every column of {@code source} the schema lacks, with its name, type, metadata and qualifier.
      */
     public void addMissingColumnsFrom(OutputSchema source) {

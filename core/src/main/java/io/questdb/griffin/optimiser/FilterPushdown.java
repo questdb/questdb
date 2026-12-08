@@ -87,7 +87,6 @@ final class FilterPushdown implements OptimiserPass {
     private final ObjectPool<FilterPlan> filters;
     private final IntList joinConjunctTargets;
     private final ConjunctTest keyConjuncts;
-    private final ObjectPool<ColumnExpression> narrowingColumns;
     private final ObjList<BoundExpression> nullRejectingCopied = new ObjList<>();
     private final ObjList<BoundExpression> nullRejectingCopies = new ObjList<>();
     private final IntList nullRejectingCopySources = new IntList();
@@ -123,13 +122,55 @@ final class FilterPushdown implements OptimiserPass {
         }
         return TreeWalk.CONTINUE;
     };
+    private JoinPlan walkedJoin;
+    private int walkedJoinOrdinal;
+    private final ExpressionVisitor joinSourceFinder = expression -> {
+        if (expression instanceof ColumnExpression column) {
+            final int source = LogicalPlans.joinColumnSource(walkedJoin, column.getColumnId());
+            if (walkedJoinOrdinal >= 0 && source >= 0 && source != walkedJoinOrdinal) {
+                walkedJoinOrdinal = -2;
+                return TreeWalk.STOP;
+            }
+            if (source >= 0) {
+                walkedJoinOrdinal = source;
+            }
+        }
+        return TreeWalk.CONTINUE;
+    };
+    private final ExpressionVisitor latestJoinPositionFinder = expression -> {
+        if (expression instanceof ColumnExpression column) {
+            final int source = LogicalPlans.findJoinColumnSource(walkedJoin, column.getColumnId());
+            if (source < 0) {
+                walkedJoinOrdinal = Integer.MAX_VALUE;
+                return TreeWalk.STOP;
+            }
+            walkedJoinOrdinal = Math.max(walkedJoinOrdinal, walkedJoin.getOrderedInputs().indexOf(walkedJoin.getInputs().getQuick(source)));
+            return TreeWalk.CONTINUE;
+        }
+        if (!(expression instanceof FunctionExpression) && !(expression instanceof ConstantExpression)) {
+            walkedJoinOrdinal = Integer.MAX_VALUE;
+            return TreeWalk.STOP;
+        }
+        return TreeWalk.CONTINUE;
+    };
+    private JoinInput unqualifiedStep;
+    private final ExpressionVisitor keyUnqualifier = expression -> {
+        if (expression instanceof ColumnExpression column) {
+            final ObjList<JoinKey> keys = unqualifiedStep.getKeys();
+            for (int i = 0, n = keys.size(); i < n; i++) {
+                if (keys.getQuick(i).getSlaveColumnId() == column.getColumnId()) {
+                    keys.getQuick(i).unqualifySlaveName();
+                }
+            }
+        }
+        return TreeWalk.CONTINUE;
+    };
 
     FilterPushdown(
             OptimiserContext context,
             AggregateInputOrder aggregateInputOrder,
             ObjList<BoundExpression> tmpExpressions,
             ObjectPool<FilterPlan> filters,
-            ObjectPool<ColumnExpression> narrowingColumns,
             IntIntHashMap columnMap,
             IntList joinConjunctTargets,
             IntList transitiveFactOrigins,
@@ -140,14 +181,13 @@ final class FilterPushdown implements OptimiserPass {
         this.aggregateInputOrder = aggregateInputOrder;
         this.tmpExpressions = tmpExpressions;
         this.filters = filters;
-        this.narrowingColumns = narrowingColumns;
         this.columnMap = columnMap;
         this.keyConjuncts = conjunct -> LogicalPlans.readsOnly(conjunct, columnMap);
         this.joinConjunctTargets = joinConjunctTargets;
         this.transitiveFactOrigins = transitiveFactOrigins;
         this.transitiveFactNullRejections = transitiveFactNullRejections;
         this.transitiveFacts = transitiveFacts;
-        this.branchPrecision = new BranchPrecisionRewrite(context, narrowingColumns);
+        this.branchPrecision = new BranchPrecisionRewrite(context);
     }
 
     @Override
@@ -170,6 +210,8 @@ final class FilterPushdown implements OptimiserPass {
         nullRejectingCopies.clear();
         nullRejectingCopySources.clear();
         pushedSetOperation = null;
+        unqualifiedStep = null;
+        walkedJoin = null;
     }
 
     @Override
@@ -357,45 +399,32 @@ final class FilterPushdown implements OptimiserPass {
     /**
      * The join input the conjunct can move to, or -1 when it stays above the join.
      */
-    private static int joinConjunctTarget(BoundExpression conjunct, JoinPlan join, int lastInput) {
+    private int joinConjunctTarget(BoundExpression conjunct, JoinPlan join, int lastInput) {
         final int source = joinSourceOrdinal(conjunct, join);
         return source >= 0 && (LogicalPlans.isOrderIndependent(conjunct) || isColumnValueComparison(conjunct))
                 && LogicalPlans.canPushJoinFilter(join, source, lastInput) ? source : -1;
     }
 
-    private static int joinSourceOrdinal(BoundExpression expression, JoinPlan join) {
-        if (expression instanceof ColumnExpression column) {
-            return LogicalPlans.joinColumnSource(join, column.getColumnId());
+    private int joinSourceOrdinal(BoundExpression expression, JoinPlan join) {
+        walkedJoin = join;
+        walkedJoinOrdinal = -1;
+        try {
+            expression.walk(joinSourceFinder);
+            return walkedJoinOrdinal;
+        } finally {
+            walkedJoin = null;
         }
-        int source = -1;
-        if (expression instanceof FunctionExpression function) {
-            for (int i = 0, n = function.getArgumentCount(); i < n; i++) {
-                final int childSource = joinSourceOrdinal(function.argumentAt(i), join);
-                if (childSource == -2 || source >= 0 && childSource >= 0 && childSource != source) {
-                    return -2;
-                }
-                if (childSource >= 0) {
-                    source = childSource;
-                }
-            }
-        }
-        return source;
     }
 
-    private static int latestJoinPosition(BoundExpression expression, JoinPlan join) {
-        if (expression instanceof ColumnExpression column) {
-            final int source = LogicalPlans.findJoinColumnSource(join, column.getColumnId());
-            return source < 0 ? Integer.MAX_VALUE : join.getOrderedInputs().indexOf(join.getInputs().getQuick(source));
+    private int latestJoinPosition(BoundExpression expression, JoinPlan join) {
+        walkedJoin = join;
+        walkedJoinOrdinal = -1;
+        try {
+            expression.walk(latestJoinPositionFinder);
+            return walkedJoinOrdinal;
+        } finally {
+            walkedJoin = null;
         }
-        int position = -1;
-        if (expression instanceof FunctionExpression function) {
-            for (int i = 0, n = function.getArgumentCount(); i < n; i++) {
-                position = Math.max(position, latestJoinPosition(function.argumentAt(i), join));
-            }
-        } else if (!(expression instanceof ConstantExpression)) {
-            return Integer.MAX_VALUE;
-        }
-        return position;
     }
 
     private static TreeWalk nullLiteral(BoundExpression expression) {
@@ -494,18 +523,12 @@ final class FilterPushdown implements OptimiserPass {
         return null;
     }
 
-    private static void unqualifyFilteredKeys(JoinInput step, BoundExpression filter) {
-        if (filter instanceof ColumnExpression column) {
-            final ObjList<JoinKey> keys = step.getKeys();
-            for (int i = 0, n = keys.size(); i < n; i++) {
-                if (keys.getQuick(i).getSlaveColumnId() == column.getColumnId()) {
-                    keys.getQuick(i).unqualifySlaveName();
-                }
-            }
-        } else if (filter instanceof FunctionExpression function) {
-            for (int i = 0, n = function.getArgumentCount(); i < n; i++) {
-                unqualifyFilteredKeys(step, function.argumentAt(i));
-            }
+    private void unqualifyFilteredKeys(JoinInput step, BoundExpression filter) {
+        unqualifiedStep = step;
+        try {
+            filter.walk(keyUnqualifier);
+        } finally {
+            unqualifiedStep = null;
         }
     }
 
@@ -583,7 +606,7 @@ final class FilterPushdown implements OptimiserPass {
             derived = context.getRewriter().commuteEquality(derived);
         }
         final BoundExpression slaveFilter = slaveType == column.getDataType() ? derived : context.bindCall(derived.getName(),
-                derived.getPosition(), narrowingColumns.next().of(slaveId, slaveType, column.getPosition()), derived.argumentAt(1),
+                derived.getPosition(), context.column(slaveId, slaveType, column.getPosition()), derived.argumentAt(1),
                 target.getOutput());
         if (pushSourceJoinFilter(slave, slaveFilter) && slave.isSubquery()) {
             slave.getKeys().getQuick(keyIndex).unqualifySlaveName();
@@ -898,7 +921,8 @@ final class FilterPushdown implements OptimiserPass {
                 case SetOperationPlan operation -> {
                     return pushDownFilterIntoSetOperation(result, parent, filter, operation);
                 }
-                case AggregatePlan aggregate when !(aggregate.getChild() instanceof HorizonJoinPlan) && aggregate.getReaderCount() == 0 -> {
+                case AggregatePlan aggregate when !(aggregate.getChild() instanceof HorizonJoinPlan)
+                        && aggregate.getReaderCount() == 0 -> {
                     return pushDownFilterBelowAggregate(result, parent, filter, aggregate);
                 }
                 case FillPlan fill -> {

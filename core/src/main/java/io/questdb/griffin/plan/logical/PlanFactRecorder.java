@@ -28,6 +28,7 @@ import io.questdb.std.Chars;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
+import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 
 /**
@@ -39,7 +40,7 @@ import io.questdb.std.ObjList;
  * The checks of {@link io.questdb.ParanoiaState#PLAN_PARANOIA_MODE} use it: the copier compares a copy with its
  * source, and the plan node pools compare a cleared object with a new one.
  */
-public final class PlanFactRecorder implements PlanExpressionVisitor, ExpressionVisitor {
+public final class PlanFactRecorder implements PlanExpressionVisitor, ExpressionVisitor, Mutable {
     private static final String COLUMN = "column";
     private static final String OUTER_COLUMN = "outer column";
     private static final String READ = "read";
@@ -49,6 +50,16 @@ public final class PlanFactRecorder implements PlanExpressionVisitor, Expression
     private final ObjList<Object> originals = new ObjList<>();
     private final LongList values = new LongList();
     private IntIntHashMap renamedIds;
+
+    @Override
+    public void clear() {
+        copies.clear();
+        names.clear();
+        objects.clear();
+        originals.clear();
+        values.clear();
+        renamedIds = null;
+    }
 
     public void columnId(String fact, int columnId) {
         add(fact, renamedId(columnId), null);

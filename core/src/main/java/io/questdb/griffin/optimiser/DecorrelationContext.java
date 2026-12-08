@@ -28,13 +28,15 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.CharacterStore;
 import io.questdb.griffin.CharacterStoreEntry;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.DomainReadPlan;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.ForwardingPlan;
+import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
-import io.questdb.griffin.plan.logical.HorizonJoinSlave;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinKey;
 import io.questdb.griffin.plan.logical.JoinPlan;
@@ -46,11 +48,14 @@ import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.PlanReadIds;
 import io.questdb.griffin.plan.logical.PlanVisitor;
 import io.questdb.griffin.plan.logical.ProjectPlan;
+import io.questdb.griffin.plan.logical.SampleByPlan;
+import io.questdb.griffin.plan.logical.ScanPlan;
+import io.questdb.griffin.plan.logical.SetOperationPlan;
+import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.UniqueColumnNames;
 import io.questdb.griffin.plan.logical.UnnestSpec;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
-import io.questdb.griffin.plan.logical.WindowJoinStep;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.std.Chars;
 import io.questdb.std.IntIntHashMap;
@@ -112,6 +117,7 @@ final class DecorrelationContext implements Mutable {
     DecorrelationContext(
             OptimiserContext context,
             PlanNodePools planNodes,
+            LogicalPlanCopier copier,
             CharacterStore characterStore,
             OuterColumnMapping mapping,
             ObjList<LogicalPlan> chain,
@@ -125,6 +131,7 @@ final class DecorrelationContext implements Mutable {
     ) {
         this.context = context;
         this.planNodes = planNodes;
+        this.copier = copier;
         this.characterStore = characterStore;
         this.mapping = mapping;
         this.chain = chain;
@@ -135,7 +142,6 @@ final class DecorrelationContext implements Mutable {
         this.takenNames = takenNames;
         this.planReadIds = planReadIds;
         this.carriers = carriers;
-        this.copier = new LogicalPlanCopier(context, planNodes, substitution);
     }
 
     @Override
@@ -186,79 +192,6 @@ final class DecorrelationContext implements Mutable {
             }
         }
         return false;
-    }
-
-    /**
-     * Lays out {@code output} as the columns of {@code input} in input order, adding the missing ones hidden, followed
-     * by the columns the node itself defines; the designated timestamp keeps its column.
-     */
-    private void alignColumns(OutputSchema output, OutputSchema input) {
-        final OutputSchema copy = tmpSchema;
-        copy.copyFrom(output);
-        final int timestampId = output.getTimestampColumnId();
-        output.clear();
-        for (int i = 0, n = input.getColumnCount(); i < n; i++) {
-            final int index = copy.getColumnIndexById(input.getColumnId(i));
-            if (index < 0) {
-                output.add(input.getColumnId(i), input.getColumnName(i), input.getColumnType(i), input.getMetadata(i), false,
-                        input.getColumnQualifier(i));
-                output.setSymbolTableStatic(output.getColumnCount() - 1, input.isSymbolTableStatic(i));
-            } else {
-                output.addColumnFrom(copy, index);
-            }
-        }
-        for (int i = 0, n = copy.getColumnCount(); i < n; i++) {
-            if (input.getColumnIndexById(copy.getColumnId(i)) < 0) {
-                output.addColumnFrom(copy, i);
-            }
-        }
-        output.setTimestampColumnId(timestampId);
-        copy.clear();
-    }
-
-    /**
-     * Lays out a horizon join over its decorrelated inputs: master columns, the horizon offset and timestamp, then each
-     * slave's columns.
-     */
-    private void alignHorizonJoin(HorizonJoinPlan horizon) {
-        final OutputSchema output = horizon.getOutput();
-        final OutputSchema master = horizon.getMaster().getOutput();
-        alignColumns(output, master);
-        final OutputSchema copy = tmpSchema;
-        copy.copyFrom(output);
-        output.clear();
-        for (int i = 0, n = master.getColumnCount() + 2; i < n; i++) {
-            output.addColumnFrom(copy, i);
-        }
-        for (int s = 0, m = horizon.getSlaves().size(); s < m; s++) {
-            final HorizonJoinSlave slave = horizon.getSlaves().getQuick(s);
-            output.addColumnsFrom(slave.getInput().getOutput(), slave.getAlias());
-        }
-        output.setTimestampColumnId(copy.getTimestampColumnId());
-        copy.clear();
-    }
-
-    /**
-     * Lays out a window join over its decorrelated master: master columns, then the step aggregates, with each
-     * step's scopes rebuilt over that layout.
-     */
-    private void alignWindowJoin(WindowJoinPlan windowJoin) {
-        final OutputSchema output = windowJoin.getOutput();
-        final OutputSchema master = windowJoin.getMaster().getOutput();
-        alignColumns(output, master);
-        int prefix = master.getColumnCount();
-        for (int s = 0, m = windowJoin.getSteps().size(); s < m; s++) {
-            final WindowJoinStep step = windowJoin.getSteps().getQuick(s);
-            final OutputSchema masterScope = step.getMasterScope();
-            masterScope.clear();
-            for (int i = 0; i < prefix; i++) {
-                masterScope.addColumnFrom(output, i);
-            }
-            final OutputSchema scope = step.getScope();
-            scope.copyFrom(masterScope);
-            scope.addColumnsFrom(step.getSlave().getOutput(), step.getSlaveAlias());
-            prefix += step.getAggregateColumnIds().size();
-        }
     }
 
     private TreeWalk collectNodeMasterOuterIds(LogicalPlan plan) {
@@ -402,7 +335,7 @@ final class DecorrelationContext implements Mutable {
     }
 
     ColumnExpression column(OutputSchema output, int columnId, int position) {
-        return planNodes.columns.next().of(columnId, output.getColumnType(output.getColumnIndexById(columnId)), position);
+        return context.column(output, columnId, position);
     }
 
     /**
@@ -437,7 +370,7 @@ final class DecorrelationContext implements Mutable {
     int exposeColumn(ProjectPlan project, OutputSchema input, int columnId, CharSequence name, int position) {
         final int index = input.getColumnIndexById(columnId);
         final int type = input.getColumnType(index);
-        project.getExpressions().add(planNodes.columns.next().of(columnId, type, position));
+        project.getExpressions().add(context.column(columnId, type, position));
         final int exposedId = context.newColumnId();
         project.getOutput().add(exposedId, name, type, false);
         project.getOutput().setSymbolTableStatic(
@@ -458,7 +391,7 @@ final class DecorrelationContext implements Mutable {
         for (int i = 0, n = source.getColumnCount(); i < n; i++) {
             final int columnId = source.getColumnId(i);
             final int type = source.getColumnType(i);
-            project.getExpressions().add(planNodes.columns.next().of(columnId, type, position));
+            project.getExpressions().add(context.column(columnId, type, position));
             final int forwardedId = context.newColumnId();
             output.add(forwardedId, source.getColumnName(i), type, source.getMetadata(i), source.isVisible(i), source.getColumnQualifier(i));
             output.setSymbolTableStatic(output.getColumnCount() - 1, source.isSymbolTableStatic(i));
@@ -688,10 +621,11 @@ final class DecorrelationContext implements Mutable {
     void realign(LogicalPlan node) {
         switch (node) {
             case ForwardingPlan forwarding -> forwarding.deriveOutput();
-            case WindowJoinPlan windowJoin -> alignWindowJoin(windowJoin);
-            case HorizonJoinPlan horizon -> alignHorizonJoin(horizon);
+            case WindowJoinPlan windowJoin -> windowJoin.deriveOutput(tmpSchema);
+            case HorizonJoinPlan horizon -> horizon.deriveOutput(tmpSchema);
             case WindowPlan window -> window.deriveOutput(tmpSchema);
-            default -> {
+            case AggregatePlan _, DomainReadPlan _, FunctionSourcePlan _, JoinPlan _, ProjectPlan _,
+                    SampleByPlan _, ScanPlan _, SetOperationPlan _, SourceReadPlan _ -> {
             }
         }
     }

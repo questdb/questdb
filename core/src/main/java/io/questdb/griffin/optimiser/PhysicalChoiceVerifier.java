@@ -32,6 +32,7 @@ import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.DomainReadPlan;
 import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
+import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.HashJoinAggregation;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinSlave;
@@ -47,6 +48,7 @@ import io.questdb.griffin.plan.logical.OrderProof;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
+import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ReadPlan;
 import io.questdb.griffin.plan.logical.RowCopy;
 import io.questdb.griffin.plan.logical.SampleByPlan;
@@ -98,7 +100,7 @@ final class PhysicalChoiceVerifier {
         for (int k = 0, n = keys.size(); k < n; k++) {
             final JoinKey key = keys.getQuick(k);
             final int lookupKeyIndex = key.getLookupKeyIndex();
-            if (lookupKeyIndex != (isPlanned ? OperatorPlanning.lookupKeyIndex(keys, k, master) : -1)) {
+            if (lookupKeyIndex != (isPlanned ? JoinOperatorPlanning.lookupKeyIndex(keys, k, master) : -1)) {
                 return false;
             }
             hasKeyCheck |= lookupKeyIndex > -1 && keys.getQuick(lookupKeyIndex).getMasterColumnId() != key.getMasterColumnId();
@@ -166,7 +168,7 @@ final class PhysicalChoiceVerifier {
                     || !PhysicalProperties.hasRuntimeLimitsOf(slave, master) || !PhysicalProperties.hasRuntimeLimitsOf(master, slave));
             case SLAVE -> !isMasterRandomAccess || isBounded && PhysicalProperties.hasRuntimeLimitsOf(slave, master);
             case MASTER -> isMasterRandomAccess && isBounded && PhysicalProperties.hasRuntimeLimitsOf(master, slave)
-                    || position > 0 && OperatorPlanning.isMasterBuildForced(join, position, step);
+                    || position > 0 && JoinOperatorPlanning.isMasterBuildForced(join, position, step);
         };
     }
 
@@ -214,8 +216,8 @@ final class PhysicalChoiceVerifier {
      */
     private static boolean isHintedTimeFrameScan(JoinPlan join, int position, JoinInput step, JoinInput.TimeFrameScan scan) {
         final JoinInput.SymbolKey key = step.getTimeFrameKey();
-        return (key == JoinInput.SymbolKey.NONE || OperatorPlanning.isSymbolKeyMapped(step))
-                && scan == OperatorPlanning.timeFrameScan(step.getHints(), key);
+        return (key == JoinInput.SymbolKey.NONE || JoinOperatorPlanning.isSymbolKeyMapped(step))
+                && scan == JoinOperatorPlanning.timeFrameScan(step.getHints(), key);
     }
 
     private static boolean isLinear(JoinInput step) {
@@ -483,7 +485,7 @@ final class PhysicalChoiceVerifier {
             case SourceReadPlan read -> sourceRead(read, isPlanned);
             case WindowJoinPlan windowJoin -> windowJoinSteps(windowJoin, isPlanned);
             case WindowPlan window -> window(window, isPlanned);
-            default -> null;
+            case FunctionSourcePlan _, ProjectPlan _ -> null;
         };
         if (violation != null) {
             return violation;
@@ -659,7 +661,7 @@ final class PhysicalChoiceVerifier {
         if (step.getMatchFilter() != (PlanToFactoryRules.isOnResidualFiltered(step) ? null : step.getOnResidual())) {
             return PlanVerifier.JOIN_MATCH_FILTER;
         }
-        if (step.getFilterAlgorithm() != OperatorPlanning.joinFilterAlgorithm(step)) {
+        if (step.getFilterAlgorithm() != JoinOperatorPlanning.joinFilterAlgorithm(step)) {
             return PlanVerifier.FILTER_ALGORITHM;
         }
         if (algorithm == JoinInput.Algorithm.FULL_FAT_TEMPORAL && PlanToFactoryRules.fullFatTemporalRejectedColumn(step) >= 0) {
@@ -785,7 +787,7 @@ final class PhysicalChoiceVerifier {
             case PARALLEL_STOLEN_FILTER ->
                     OperatorPlanning.hasParallelFunctions(sample) && (bucket.getFunctionFlags() & BoundExpression.NO_PARALLELISM) == 0
                             && PlanToFactoryRules.stolenFilter(base) != null;
-            default -> false;
+            case HASH_JOIN, VECTORISED -> false;
         };
     }
 
@@ -891,7 +893,9 @@ final class PhysicalChoiceVerifier {
             case JoinPlan join -> areTemporalTimestampsDesignated(join);
             case HorizonJoinPlan _, WindowJoinPlan _ -> areInputTimestampsDesignated(plan);
             case WindowPlan window -> isWindowTimestampDesignated(window);
-            default -> true;
+            case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FilterPlan _, FunctionSourcePlan _,
+                    LatestByPlan _, LimitPlan _, ProjectPlan _, ScanPlan _, SetOperationPlan _, SortPlan _,
+                    SourceReadPlan _ -> true;
         };
         return isBound ? null : PlanVerifier.TIMESTAMP_READ;
     }
@@ -918,9 +922,9 @@ final class PhysicalChoiceVerifier {
         }
         final boolean isValid = nullExtension == WindowJoinStep.NullExtension.NONE && switch (algorithm) {
             case PARALLEL_STOLEN_FILTER ->
-                    index == 0 && PlanToFactoryRules.stolenFilter(windowJoin.getMaster()) != null && OperatorPlanning.isParallelWindowJoinStep(step);
+                    index == 0 && PlanToFactoryRules.stolenFilter(windowJoin.getMaster()) != null && JoinOperatorPlanning.isParallelWindowJoinStep(step);
             case PARALLEL ->
-                    isMasterPageFrameRead(windowJoin, index, isPlanned) && OperatorPlanning.isParallelWindowJoinStep(step);
+                    isMasterPageFrameRead(windowJoin, index, isPlanned) && JoinOperatorPlanning.isParallelWindowJoinStep(step);
             case SERIAL -> !isUnsatisfied(PhysicalProperties.supportsTimeFrameCursor(step.getSlave()), isPlanned);
         };
         return isValid ? null : PlanVerifier.WINDOW_JOIN_ALGORITHM;

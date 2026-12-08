@@ -2970,6 +2970,48 @@ public class UnionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLongUnionAllChainColumnPruning() throws Exception {
+        assertMemoryLeak(() -> {
+            final int branches = 60;
+            final StringBuilder unionAll = new StringBuilder("SELECT sum(x), count() FROM (");
+            final StringBuilder mixedChain = new StringBuilder("SELECT sum(x), count() FROM (SELECT 1 x, 10 y UNION ");
+            for (int i = 1; i <= branches; i++) {
+                if (i > 1) {
+                    unionAll.append(" UNION ALL ");
+                    mixedChain.append(" UNION ALL ");
+                }
+                unionAll.append("SELECT ").append(i).append(" x, ").append(i * 10).append(" y, 'v").append(i).append("' z");
+                mixedChain.append("SELECT ").append(i).append(" x, ").append(i * 10).append(" y");
+            }
+            unionAll.append(')');
+            mixedChain.append(')');
+
+            final String expected = """
+                    sum\tcount
+                    1830\t60
+                    """;
+            assertQuery(unionAll.toString())
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(expected);
+            assertQuery(mixedChain.toString())
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(expected);
+            assertQuery("SELECT sum(x), count() FROM ((SELECT 1 x, 10 y UNION SELECT 1, 20) UNION ALL (SELECT 2 x, 20 y UNION ALL SELECT 3, 30 UNION ALL SELECT 4, 40))")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            sum\tcount
+                            11\t5
+                            """);
+        });
+    }
+
+    @Test
     public void testWithClauseWithSetOperationAndOrderByAndLimit() throws Exception {
         assertQuery("with q as  (select 1 x union all select 2 union all select 3 from long_sequence(1) order by x desc limit 2) " +
                 "select * from q " +

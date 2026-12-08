@@ -36,7 +36,6 @@ import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.std.BoolList;
 import io.questdb.std.IntHashSet;
-import io.questdb.std.IntIntHashMap;
 
 /**
  * Replaces each source read of a decorrelated plan, see {@link SourceReadPlan}, whose source serves it no shared
@@ -51,23 +50,29 @@ import io.questdb.std.IntIntHashMap;
  * the read nor share a copy of its rows, so the read takes a copy of the source's plan.
  */
 final class SourceReadInlining implements OptimiserPass {
+    private final ColumnReads columnReads;
     private final OptimiserContext context;
     private final LogicalPlanCopier copier;
     private final FilterPushdown filterPushdown;
-    private final ColumnReads columnReads = new ColumnReads();
     private final BoolList inlinedReads = new BoolList();
-    private final IntHashSet queryReadColumnIds = new IntHashSet();
-    private final ColumnReads queryReads = new ColumnReads();
-    private final IntHashSet readColumnIds = new IntHashSet();
     private final PlanNodePools planNodes;
+    private final IntHashSet queryReadColumnIds = new IntHashSet();
+    private final IntHashSet readColumnIds = new IntHashSet();
     private ProjectPlan lastInlined;
     private int readIndex;
 
-    SourceReadInlining(OptimiserContext context, PlanNodePools planNodes, IntIntHashMap substitution, FilterPushdown filterPushdown) {
+    SourceReadInlining(
+            OptimiserContext context,
+            PlanNodePools planNodes,
+            LogicalPlanCopier copier,
+            ColumnReads columnReads,
+            FilterPushdown filterPushdown
+    ) {
         this.context = context;
         this.planNodes = planNodes;
+        this.copier = copier;
+        this.columnReads = columnReads;
         this.filterPushdown = filterPushdown;
-        this.copier = new LogicalPlanCopier(context, planNodes, substitution);
     }
 
     @Override
@@ -76,7 +81,7 @@ final class SourceReadInlining implements OptimiserPass {
             return plan;
         }
         inlinedReads.clear();
-        queryReads.ofPlan(plan, queryReadColumnIds);
+        columnReads.ofPlan(plan, queryReadColumnIds);
         decideReads(plan);
         readIndex = 0;
         inlineReads(plan);
@@ -123,7 +128,7 @@ final class SourceReadInlining implements OptimiserPass {
         for (int i = 0, n = output.getColumnCount(); i < n; i++) {
             final int index = sourceOutput.getColumnIndexById(read.getTargetColumnIds().getQuick(i));
             final int type = output.getColumnType(i);
-            project.getExpressions().add(planNodes.columns.next().of(copy.getOutput().getColumnId(index), type, read.getPosition()));
+            project.getExpressions().add(context.column(copy.getOutput().getColumnId(index), type, read.getPosition()));
             project.getOutput().add(output.getColumnId(i), output.getColumnName(i), type, false);
             project.getOutput().setSymbolTableStatic(
                     project.getOutput().getColumnCount() - 1,

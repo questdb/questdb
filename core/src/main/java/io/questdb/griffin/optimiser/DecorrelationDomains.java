@@ -188,7 +188,7 @@ final class DecorrelationDomains implements Mutable {
             final int outerId = domainOuterIds.getQuick(i);
             final int index = prefix != null ? prefix.getOutput().getColumnIndexById(ctx.masterColumn(outerId)) : i;
             final int type = inputOutput.getColumnType(index);
-            domain.getGroupingExpressions().add(planNodes.columns.next().of(inputOutput.getColumnId(index), type, position));
+            domain.getGroupingExpressions().add(context.column(inputOutput.getColumnId(index), type, position));
             final int columnId = context.newColumnId();
             domain.getOutput().add(columnId, ctx.outerRefName(outerId), type, false);
             domain.getOutput().setSymbolTableStatic(

@@ -275,7 +275,15 @@ final class OptimiserContext implements Mutable {
         return scan != null ? Math.min(getTableAccessInfo(scan).getRowCount(), PhysicalProperties.rowBoundLimit(plan)) : 0;
     }
 
-    private ColumnExpression column(OutputSchema output, int columnId, int position) {
-        return planNodes.columns.next().of(columnId, output.getColumnType(output.getColumnIndexById(columnId)), position);
+    ColumnExpression column(int columnId, int type, int position) {
+        return planNodes.columns.next().of(columnId, type, position);
+    }
+
+    ColumnExpression column(OutputSchema output, int columnId, int position) {
+        return column(columnId, output.getColumnType(output.getColumnIndexById(columnId)), position);
+    }
+
+    ColumnExpression columnAt(OutputSchema output, int index, int position) {
+        return column(output.getColumnId(index), output.getColumnType(index), position);
     }
 }

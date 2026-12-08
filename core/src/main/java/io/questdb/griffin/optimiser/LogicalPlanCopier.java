@@ -102,8 +102,8 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
     public void clear() {
         clearCopies();
         if (sourceFacts != null) {
-            sourceFacts.rename(null);
-            copiedFacts.rename(null);
+            sourceFacts.clear();
+            copiedFacts.clear();
         }
         remappedIds = null;
     }
@@ -586,7 +586,8 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
                     remapOutput(step.getScope(), columnIds);
                 }
             }
-            default -> {
+            case AggregatePlan _, DistinctPlan _, FillPlan _, FilterPlan _, FunctionSourcePlan _, HorizonJoinPlan _,
+                    LatestByPlan _, LimitPlan _, SampleByPlan _, SortPlan _ -> {
             }
         }
         remapOutput(plan.getOutput(), columnIds);

@@ -137,7 +137,7 @@ final class CorrelatedChainRewriter {
             int keyIndex = groupingIndex(aggregate, columnId);
             if (keyIndex < 0) {
                 final int type = input.getColumnType(input.getColumnIndexById(columnId));
-                aggregate.getGroupingExpressions().add(planNodes.columns.next().of(columnId, type, aggregate.getPosition()));
+                aggregate.getGroupingExpressions().add(context.column(columnId, type, aggregate.getPosition()));
                 keyIndex = aggregate.getGroupingExpressions().size() - 1;
                 ctx.insertColumn(output, keyIndex, context.newColumnId(), ctx.outerRefName(mapping.outerIdAt(i)), type);
             }
@@ -172,7 +172,7 @@ final class CorrelatedChainRewriter {
                 isPresent = partitionBy.getQuick(p) instanceof ColumnExpression column && column.getColumnId() == columnId;
             }
             if (!isPresent) {
-                partitionBy.insert(inserted++, 1, planNodes.columns.next().of(columnId, input.getColumnType(input.getColumnIndexById(columnId)), position));
+                partitionBy.insert(inserted++, 1, context.column(input, columnId, position));
             }
         }
     }
@@ -187,11 +187,11 @@ final class CorrelatedChainRewriter {
         final WindowSpec spec = planNodes.windowSpecs.next().ofUnboundedFrame();
         for (int i = 0, n = latest.getKeyColumnIds().size(); i < n; i++) {
             final int columnId = latest.getKeyColumnIds().getQuick(i);
-            spec.getPartitionBy().add(planNodes.columns.next().of(columnId, output.getColumnType(output.getColumnIndexById(columnId)), position));
+            spec.getPartitionBy().add(context.column(output, columnId, position));
         }
         for (int k = base, n = mapping.mark(); k < n; k++) {
             final int columnId = mapping.columnIdAt(k);
-            spec.getPartitionBy().add(planNodes.columns.next().of(columnId, output.getColumnType(output.getColumnIndexById(columnId)), position));
+            spec.getPartitionBy().add(context.column(output, columnId, position));
         }
         final int timestampId = latest.getTimestampColumnId();
         spec.addOrderBy(timestampId, SortDirection.DESCENDING, output.getColumnName(output.getColumnIndexById(timestampId)), position);
@@ -212,7 +212,7 @@ final class CorrelatedChainRewriter {
         final WindowSpec spec = planNodes.windowSpecs.next().ofUnboundedFrame();
         for (int k = base, n = mapping.mark(); k < n; k++) {
             final int columnId = wrapper != null ? LogicalPlans.projectedSourceColumnId(wrapper, mapping.columnIdAt(k)) : mapping.columnIdAt(k);
-            spec.getPartitionBy().add(planNodes.columns.next().of(columnId, output.getColumnType(output.getColumnIndexById(columnId)), position));
+            spec.getPartitionBy().add(context.column(output, columnId, position));
         }
         final SortPlan sort = orderingSort(ordered);
         if (sort != null) {
@@ -310,7 +310,7 @@ final class CorrelatedChainRewriter {
         window.getSpecs().add(spec);
         window.getFunctionColumnIds().add(columnId);
         window.getOutput().add(columnId, name, call.getDataType(), false);
-        return planNodes.columns.next().of(columnId, call.getDataType(), position);
+        return context.column(columnId, call.getDataType(), position);
     }
 
     /**

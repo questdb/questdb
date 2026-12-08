@@ -241,7 +241,7 @@ final class OuterJoinCarriers implements Mutable {
         for (int i = 0, n = nestedOutput.getColumnCount(); i < n; i++) {
             final int columnId = nestedOutput.getColumnId(i);
             final int type = nestedOutput.getColumnType(i);
-            project.getExpressions().add(planNodes.columns.next().of(columnId, type, position));
+            project.getExpressions().add(context.column(columnId, type, position));
             output.add(columnId, nestedOutput.getColumnName(i), type, nestedOutput.getMetadata(i), nestedOutput.isVisible(i), nestedOutput.getColumnQualifier(i));
             output.setSymbolTableStatic(output.getColumnCount() - 1, nestedOutput.isSymbolTableStatic(i));
         }

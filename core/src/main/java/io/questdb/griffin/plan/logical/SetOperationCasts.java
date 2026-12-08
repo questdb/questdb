@@ -133,9 +133,9 @@ public final class SetOperationCasts {
         short tagA = tagOf(typeA);
         short tagB = tagOf(typeB);
 
-        final boolean aIsArray = tagA == ARRAY;
-        final boolean bIsArray = tagB == ARRAY;
-        if (aIsArray && bIsArray) {
+        final boolean isLeftArray = tagA == ARRAY;
+        final boolean isRightArray = tagB == ARRAY;
+        if (isLeftArray && isRightArray) {
             short elementTypeA = decodeArrayElementType(typeA);
             if (elementTypeA != decodeArrayElementType(typeB)) {
                 return VARCHAR;
@@ -146,13 +146,13 @@ public final class SetOperationCasts {
                 throw SqlException.$(0, "array bind variables are not supported in UNION queries");
             }
             return encodeArrayType(elementTypeA, Math.max(dimsA, dimsB));
-        } else if (aIsArray) {
+        } else if (isLeftArray) {
             if (tagB == DOUBLE) {
                 // if B is scalar then we coarse it to array of the same dimensionality as A is
                 return typeA;
             }
             return (tagB == STRING) ? STRING : VARCHAR;
-        } else if (bIsArray) {
+        } else if (isRightArray) {
             if (tagA == DOUBLE) {
                 return typeB;
             }

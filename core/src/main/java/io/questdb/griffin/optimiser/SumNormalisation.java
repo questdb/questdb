@@ -30,6 +30,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.ArithmeticFunctionFactory;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.GroupingPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
@@ -37,13 +38,13 @@ import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
+import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.UniqueColumnNames;
 import io.questdb.std.Chars;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
-import io.questdb.std.ObjectPool;
 
 /**
  * Rewrites every integer sum over a constant that a projection can compute from the sum and count of its column, see
@@ -52,10 +53,10 @@ import io.questdb.std.ObjectPool;
  */
 final class SumNormalisation implements OptimiserPass {
     private final CharacterStore characterStore;
-    private final ObjectPool<ColumnExpression> columns;
     private final OptimiserContext context;
     // The columns a projection reads other than as whole, uncast values.
     private final IntHashSet nestedReads;
+    private final ExpressionVisitor nestedReadCollector = this::collectNestedRead;
     // The next projection index that selects the same column whole, chained from selectionHeads; -1 ends a chain.
     private final IntList nextSelections;
     private final IntList removedAggregates;
@@ -68,7 +69,6 @@ final class SumNormalisation implements OptimiserPass {
     SumNormalisation(
             OptimiserContext context,
             CharacterStore characterStore,
-            ObjectPool<ColumnExpression> columns,
             UniqueColumnNames takenNames,
             IntList sortKeyIndexes,
             IntHashSet nestedReads,
@@ -79,7 +79,6 @@ final class SumNormalisation implements OptimiserPass {
     ) {
         this.context = context;
         this.characterStore = characterStore;
-        this.columns = columns;
         this.takenNames = takenNames;
         this.sortKeyIndexes = sortKeyIndexes;
         this.nestedReads = nestedReads;
@@ -138,6 +137,13 @@ final class SumNormalisation implements OptimiserPass {
         }
     }
 
+    private TreeWalk collectNestedRead(BoundExpression expression) {
+        if (expression instanceof ColumnExpression column) {
+            nestedReads.add(column.getColumnId());
+        }
+        return TreeWalk.CONTINUE;
+    }
+
     /**
      * Indexes how the projection reads each column: {@link #selectionHeads} and {@link #nextSelections} chain, in
      * order, the expressions that select a column unchanged, as a whole value; {@link #nestedReads} holds the columns
@@ -153,21 +159,7 @@ final class SumNormalisation implements OptimiserPass {
                 nextSelections.setQuick(k, selectionHeads.get(column.getColumnId()));
                 selectionHeads.put(column.getColumnId(), k);
             } else {
-                markNestedReads(expression);
-            }
-        }
-    }
-
-    private ColumnExpression inputColumn(OutputSchema input, int index, int position) {
-        return columns.next().of(input.getColumnId(index), input.getColumnType(index), position);
-    }
-
-    private void markNestedReads(BoundExpression expression) {
-        if (expression instanceof ColumnExpression column) {
-            nestedReads.add(column.getColumnId());
-        } else if (expression instanceof FunctionExpression call) {
-            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-                markNestedReads(call.argumentAt(i));
+                expression.walk(nestedReadCollector);
             }
         }
     }
@@ -236,7 +228,7 @@ final class SumNormalisation implements OptimiserPass {
             final int columnId = column.getColumnId();
             final int columnIndex = input.getColumnIndexById(columnId);
             final int position = sum.getPosition();
-            final FunctionExpression columnSum = bindAggregate("sum", position, inputColumn(input, columnIndex, column.getPosition()), input);
+            final FunctionExpression columnSum = bindAggregate("sum", position, context.columnAt(input, columnIndex, column.getPosition()), input);
             int sumIndex = findAggregate(grouping, columnSum);
             if (sumIndex < 0) {
                 if (isKept) {
@@ -255,7 +247,7 @@ final class SumNormalisation implements OptimiserPass {
             if (ArithmeticFunctionFactory.operationOf(operation) != ArithmeticFunctionFactory.Operation.MULTIPLY) {
                 final int type = input.getColumnType(columnIndex);
                 final boolean isNullable = type == ColumnType.INT || type == ColumnType.LONG;
-                final FunctionExpression count = bindAggregate("count", position, isNullable ? inputColumn(input, columnIndex, column.getPosition()) : null, input);
+                final FunctionExpression count = bindAggregate("count", position, isNullable ? context.columnAt(input, columnIndex, column.getPosition()) : null, input);
                 countIndex = findAggregate(grouping, count);
                 if (countIndex < 0) {
                     countIndex = addAggregate(grouping, count, "COUNT");
@@ -312,8 +304,8 @@ final class SumNormalisation implements OptimiserPass {
             int sumIndex, int countIndex, int position
     ) throws SqlException {
         final BoundExpression term = countIndex < 0 ? value
-                : context.bindCall("*", position, inputColumn(output, countIndex, position), value, output);
-        final ColumnExpression sum = inputColumn(output, sumIndex, position);
+                : context.bindCall("*", position, context.columnAt(output, countIndex, position), value, output);
+        final ColumnExpression sum = context.columnAt(output, sumIndex, position);
         return context.bindCall(operation.getName(), operation.getPosition(), isColumnOnLeft ? sum : term, isColumnOnLeft ? term : sum, output);
     }
 }

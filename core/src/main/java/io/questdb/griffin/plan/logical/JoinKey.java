@@ -28,6 +28,7 @@ import io.questdb.std.Chars;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectFactory;
+import io.questdb.std.str.FlyweightCharSequence;
 
 /**
  * An equi-join key of a join step: a master column equal to a slave column, their names in the join condition the
@@ -35,6 +36,7 @@ import io.questdb.std.ObjectFactory;
  */
 public final class JoinKey implements Mutable {
     public static final ObjectFactory<JoinKey> FACTORY = JoinKey::new;
+    private final FlyweightCharSequence unqualifiedSlaveName = new FlyweightCharSequence();
     private int lookupKeyIndex = -1;
     private Mapping mapping = Mapping.VALUE;
     private int masterColumnId = -1;
@@ -63,6 +65,7 @@ public final class JoinKey implements Mutable {
         masterColumnId = slaveColumnId = -1;
         masterName = slaveName = null;
         position = -1;
+        unqualifiedSlaveName.of(null, 0, -1);
     }
 
     /**
@@ -125,7 +128,7 @@ public final class JoinKey implements Mutable {
     public void unqualifySlaveName() {
         final int dot = Chars.indexOfLastUnquoted(slaveName, '.');
         if (dot > -1) {
-            slaveName = slaveName.subSequence(dot + 1, slaveName.length());
+            slaveName = unqualifiedSlaveName.of(slaveName, dot + 1, slaveName.length() - dot - 1);
         }
     }
 

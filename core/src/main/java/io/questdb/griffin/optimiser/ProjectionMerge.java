@@ -29,6 +29,7 @@ import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
+import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.JoinPlan;
@@ -39,6 +40,7 @@ import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanRewriter;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
+import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.UnaryPlan;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.std.Chars;
@@ -57,10 +59,24 @@ final class ProjectionMerge implements OptimiserPass {
     private final OptimiserContext context;
     private final IntHashSet tmpIds;
     private final PlanRewriter columnProjectCollapses = this::collapseColumnProject;
+    private ProjectPlan checkedProject;
+    private final ExpressionVisitor passedColumnCheck = expression -> {
+        if (expression instanceof ColumnExpression column) {
+            final int index = checkedProject.getOutput().getColumnIndexById(column.getColumnId());
+            return index >= 0 && checkedProject.getExpressions().getQuick(index) instanceof ColumnExpression passed
+                    && passed.getDataType() == column.getDataType() ? TreeWalk.CONTINUE : TreeWalk.STOP;
+        }
+        return expression instanceof CursorExpression ? TreeWalk.STOP : TreeWalk.CONTINUE;
+    };
 
     ProjectionMerge(OptimiserContext context, IntHashSet tmpIds) {
         this.context = context;
         this.tmpIds = tmpIds;
+    }
+
+    @Override
+    public void clear() {
+        checkedProject = null;
     }
 
     @Override
@@ -162,21 +178,13 @@ final class ProjectionMerge implements OptimiserPass {
     /**
      * The expression reads only columns the projection passes through unchanged.
      */
-    private static boolean readsPassedColumns(BoundExpression expression, ProjectPlan project) {
-        if (expression instanceof ColumnExpression column) {
-            final int index = project.getOutput().getColumnIndexById(column.getColumnId());
-            return index >= 0 && project.getExpressions().getQuick(index) instanceof ColumnExpression passed
-                    && passed.getDataType() == column.getDataType();
+    private boolean readsPassedColumns(BoundExpression expression, ProjectPlan project) {
+        checkedProject = project;
+        try {
+            return expression.walk(passedColumnCheck);
+        } finally {
+            checkedProject = null;
         }
-        if (expression instanceof FunctionExpression call) {
-            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-                if (!readsPassedColumns(call.argumentAt(i), project)) {
-                    return false;
-                }
-            }
-            return true;
-        }
-        return !(expression instanceof CursorExpression);
     }
 
     private static LogicalPlan sortBelowProject(SortPlan sort, ProjectPlan project) {

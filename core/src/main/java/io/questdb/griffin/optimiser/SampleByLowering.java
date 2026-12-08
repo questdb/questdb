@@ -29,6 +29,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.GroupingPlan;
@@ -40,6 +41,7 @@ import io.questdb.griffin.plan.logical.PlanStage;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
+import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.UniqueColumnNames;
 import io.questdb.std.ObjList;
 
@@ -55,14 +57,23 @@ import io.questdb.std.ObjList;
  */
 final class SampleByLowering implements OptimiserPass {
     private final CharacterStore characterStore;
+    private final OptimiserContext context;
     private final PlanRewriter lowerer = this::lower;
     private final PlanNodePools planNodes;
     private final UniqueColumnNames takenNames;
+    private ProjectPlan targetProject;
+    private final ExpressionVisitor columnProjector = this::projectReadColumn;
 
-    SampleByLowering(PlanNodePools planNodes, CharacterStore characterStore, UniqueColumnNames takenNames) {
+    SampleByLowering(OptimiserContext context, PlanNodePools planNodes, CharacterStore characterStore, UniqueColumnNames takenNames) {
+        this.context = context;
         this.planNodes = planNodes;
         this.characterStore = characterStore;
         this.takenNames = takenNames;
+    }
+
+    @Override
+    public void clear() {
+        targetProject = null;
     }
 
     @Override
@@ -136,7 +147,7 @@ final class SampleByLowering implements OptimiserPass {
         final ObjList<BoundExpression> keys = sample.getGroupingExpressions();
         final BoundExpression bucket = keys.getQuick(bucketKeyIndex);
         if (!(bucket instanceof ColumnExpression)) {
-            keys.setQuick(bucketKeyIndex, planNodes.columns.next().of(sample.getTimestampColumnId(), bucket.getDataType(), bucket.getPosition()));
+            keys.setQuick(bucketKeyIndex, context.column(sample.getTimestampColumnId(), bucket.getDataType(), bucket.getPosition()));
         }
         sample.getOutput().setTimestampIndex(bucketKeyIndex);
         projectKeys(sample);
@@ -189,7 +200,7 @@ final class SampleByLowering implements OptimiserPass {
             projectReads(aggregates.getQuick(i), project);
         }
         final int timestampId = sample.getTimestampColumnId();
-        projectReads(planNodes.columns.next().of(timestampId, input.getColumnType(input.getColumnIndexById(timestampId)), sample.getPosition()), project);
+        projectReads(context.column(input, timestampId, sample.getPosition()), project);
         sample.replaceInput(0, project);
     }
 
@@ -198,22 +209,28 @@ final class SampleByLowering implements OptimiserPass {
      * designates the input's timestamp.
      */
     private void projectReads(BoundExpression expression, ProjectPlan project) {
+        targetProject = project;
+        try {
+            expression.walk(columnProjector);
+        } finally {
+            targetProject = null;
+        }
+    }
+
+    private TreeWalk projectReadColumn(BoundExpression expression) {
         if (expression instanceof ColumnExpression column) {
-            final OutputSchema output = project.getOutput();
+            final OutputSchema output = targetProject.getOutput();
             if (output.getColumnIndexById(column.getColumnId()) < 0) {
-                final OutputSchema input = project.getChild().getOutput();
+                final OutputSchema input = targetProject.getChild().getOutput();
                 final int index = input.getColumnIndexById(column.getColumnId());
-                project.getExpressions().add(column);
+                targetProject.getExpressions().add(column);
                 output.addColumnAs(input, index, column.getColumnId(), takenNames.take(input.getColumnName(index), characterStore),
                         input.isVisible(index), input.getColumnQualifier(index));
                 if (index == input.getTimestampIndex()) {
                     output.setTimestampIndex(output.getColumnCount() - 1);
                 }
             }
-        } else if (expression instanceof FunctionExpression call) {
-            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-                projectReads(call.argumentAt(i), project);
-            }
         }
+        return TreeWalk.CONTINUE;
     }
 }

@@ -27,6 +27,7 @@ package io.questdb.griffin.optimiser;
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.plan.logical.AggregatePlan;
+import io.questdb.griffin.plan.logical.BindVariableExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
@@ -70,6 +71,7 @@ import io.questdb.griffin.plan.logical.SortKeys;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
+import io.questdb.griffin.plan.logical.TypeExpression;
 import io.questdb.griffin.plan.logical.UnnestSpec;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowJoinStep;
@@ -530,7 +532,7 @@ public final class PlanVerifier {
                     fail(CURSOR_PLAN);
                 }
             }
-            default -> {
+            case BindVariableExpression _, ConstantExpression _, TypeExpression _ -> {
             }
         }
         return TreeWalk.CONTINUE;
@@ -790,7 +792,7 @@ public final class PlanVerifier {
         }
         final OutputSchema master = horizon.getMaster().getOutput();
         final OutputSchema output = horizon.getOutput();
-        if (output.getColumnCount() < master.getColumnCount() + 2
+        if (output.getColumnCount() < master.getColumnCount() + HorizonJoinPlan.HORIZON_COLUMN_COUNT
                 || output.getColumnType(master.getColumnCount()) != ColumnType.LONG
                 || !ColumnType.isTimestamp(output.getColumnType(master.getColumnCount() + 1))) {
             fail(HORIZON_JOIN_SHAPE);
@@ -800,7 +802,7 @@ public final class PlanVerifier {
                 fail(HORIZON_JOIN_SHAPE, master.getColumnId(i));
             }
         }
-        int index = master.getColumnCount() + 2;
+        int index = master.getColumnCount() + HorizonJoinPlan.HORIZON_COLUMN_COUNT;
         for (int i = 0, n = horizon.getSlaves().size(); i < n; i++) {
             final HorizonJoinSlave slave = horizon.getSlaves().getQuick(i);
             final OutputSchema slaveOutput = slave.getInput().getOutput();
@@ -1137,8 +1139,6 @@ public final class PlanVerifier {
             case SetOperationPlan operation -> setOperation(operation);
             case SortPlan sort -> sort(sort);
             case LimitPlan limit -> limit(limit);
-            default -> {
-            }
         }
         if (stage.isRewritten()) {
             failIfViolated(PhysicalChoiceVerifier.check(plan, isPlanned()));
