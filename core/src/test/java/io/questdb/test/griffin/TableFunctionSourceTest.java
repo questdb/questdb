@@ -25,10 +25,13 @@
 package io.questdb.test.griffin;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.TableToken;
+import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -37,6 +40,7 @@ import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.catalogue.AbstractEmptyCatalogueFunctionFactory;
@@ -45,6 +49,7 @@ import io.questdb.griffin.engine.functions.catalogue.PgIndexFunctionFactory;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
+import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.Misc;
@@ -53,6 +58,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -346,6 +352,227 @@ public class TableFunctionSourceTest extends AbstractCairoTest {
                 Assert.assertEquals(0, closeCounts[1]);
             } finally {
                 unregisterSource();
+            }
+        });
+    }
+
+    @Test
+    public void testSelectListSourceArgumentColumns() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, x INT, s STRING, arr DOUBLE[]) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES ('2024-01-01', 1, 'a', ARRAY[1.0]), ('2024-01-02', 2, 'b', ARRAY[2.0])");
+            // the call joins the input once, so only a call whose immediate factory ignores its arguments accepts
+            // a column of the input; _pg_expandarray() returns no rows, which empties the join
+            assertQuery("SELECT x, (information_schema._pg_expandarray(x)).n AS n FROM t")
+                    .noLeakCheck().noRandomAccess().returns("x\tn\n");
+            assertQuery("SELECT x, (INFORMATION_SCHEMA._PG_EXPANDARRAY(X)).n AS n FROM t")
+                    .noLeakCheck().noRandomAccess().returns("x\tn\n");
+            assertQuery("SELECT a.x, (information_schema._pg_expandarray(a.x)).n AS n FROM t a")
+                    .noLeakCheck().noRandomAccess().returns("x\tn\n");
+            assertQuery("SELECT (information_schema._pg_expandarray(x)).n AS n FROM (SELECT x FROM t)")
+                    .noLeakCheck().noRandomAccess().returns("n\n");
+            assertQuery("SELECT x, (information_schema._pg_expandarray(arr)).n AS n FROM t")
+                    .noLeakCheck().noRandomAccess().returns("x\tn\n");
+            // reusing a CTE with an array column re-instantiates the bound call over emptySchema
+            assertQuery("""
+                    WITH c AS (SELECT x, (information_schema._pg_expandarray(arr)).n AS n FROM t)
+                    SELECT x, n FROM c UNION ALL SELECT x, n FROM c
+                    """).noLeakCheck().noRandomAccess().returns("x\tn\n");
+            assertQuery("SELECT a.x, information_schema._pg_expandarray(b.s) AS k FROM t a JOIN t b ON a.x = b.x")
+                    .noLeakCheck().noRandomAccess().returns("x\tk\n");
+            assertQuery(
+                    "SELECT (information_schema._pg_expandarray(information_schema._pg_expandarray(x))).n AS n FROM t"
+            ).noLeakCheck().noRandomAccess().returns("n\n");
+            assertError("SELECT table_partitions(s) FROM t", "s)", "constant expected");
+            assertError("SELECT read_parquet(s) FROM t", "s)", "constant expected");
+            // nested non-ignoring calls must not receive a substituted constant for an input column
+            assertError(
+                    "SELECT information_schema._pg_expandarray(long_sequence(x)) FROM t",
+                    "x))",
+                    "constant expected"
+            );
+            assertError(
+                    "SELECT information_schema._pg_expandarray(table_partitions(s)) FROM t",
+                    "s))",
+                    "constant expected"
+            );
+            assertError(
+                    "SELECT information_schema._pg_expandarray(read_parquet(s)) FROM t",
+                    "s))",
+                    "constant expected"
+            );
+            assertError("SELECT information_schema._pg_expandarray(length(s)) FROM t", "s))", "constant expected");
+            assertError("SELECT information_schema._pg_expandarray(length(x)) FROM t", "x))", "constant expected");
+            assertError("SELECT information_schema._pg_expandarray(arr[1]) FROM t", "arr[1]", "constant expected");
+            assertError(
+                    "SELECT information_schema._pg_expandarray(no_such_func(x)) FROM t",
+                    "x))",
+                    "constant expected"
+            );
+            // a name resolves as in the rest of the SELECT list, over the input alone
+            assertError("SELECT information_schema._pg_expandarray(nosuch) FROM t", "nosuch", "Invalid column: nosuch");
+            assertError(
+                    "SELECT information_schema._pg_expandarray(t.nosuch) FROM t",
+                    "t.nosuch",
+                    "Invalid column: t.nosuch"
+            );
+            assertError("SELECT information_schema._pg_expandarray(z.x) FROM t", "z.x", "Invalid table name or alias");
+            assertError(
+                    "SELECT information_schema._pg_expandarray(x) FROM t a JOIN t b ON a.x = b.x",
+                    "x)",
+                    "Ambiguous column [name=x]"
+            );
+            assertError("SELECT information_schema._pg_expandarray(1) k, information_schema._pg_expandarray(k) FROM t",
+                    "k)", "Invalid column: k");
+            assertError(
+                    "SELECT * FROM t JOIN LATERAL "
+                            + "(SELECT information_schema._pg_expandarray(t.s) FROM long_sequence(1)) l",
+                    "t.s",
+                    "constant expected"
+            );
+            assertError(
+                    "SELECT * FROM t JOIN LATERAL "
+                            + "(SELECT information_schema._pg_expandarray(s) FROM long_sequence(1)) l",
+                    "s)",
+                    "constant expected"
+            );
+        });
+    }
+
+    @Test
+    public void testSelectListSourceColumnAuthorization() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT, secret INT)");
+            execute("INSERT INTO t VALUES (1, 100)");
+            final String denial = "permission denied [column=secret]";
+            final AllowAllSecurityContext denySecretCtx = new AllowAllSecurityContext() {
+                @Override
+                public void authorizeSelect(TableToken tableToken, @NotNull ObjList<CharSequence> columnNames) {
+                    if ("t".equals(tableToken.getTableName())) {
+                        for (int i = 0, n = columnNames.size(); i < n; i++) {
+                            if (Chars.equalsIgnoreCase(columnNames.getQuick(i), "secret")) {
+                                throw CairoException.authorization().put(denial);
+                            }
+                        }
+                    }
+                }
+            };
+            try (
+                    SqlExecutionContext denySecret = new SqlExecutionContextImpl(engine, 1)
+                            .with(denySecretCtx, bindVariableService, null, -1, null)
+            ) {
+                assertQuery("SELECT x, (information_schema._pg_expandarray(x)).n AS n FROM t")
+                        .withContext(denySecret).noLeakCheck().noRandomAccess().returns("x\tn\n");
+                assertQuery("SELECT x, (information_schema._pg_expandarray(secret)).n AS n FROM t")
+                        .withContext(denySecret).noLeakCheck().failsWith(denial);
+                assertQuery("SELECT (information_schema._pg_expandarray(y)).n AS n FROM (SELECT secret AS y FROM t)")
+                        .withContext(denySecret).noLeakCheck().failsWith(denial);
+            }
+        });
+    }
+
+    @Test
+    public void testSelectListSourceReadsInputColumnAsTypedNull() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT, s STRING, arr DOUBLE[])");
+            execute("INSERT INTO t VALUES (1, 'a', ARRAY[1.0]), (2, 'b', ARRAY[2.0])");
+            final String name = "information_schema._pg_expandarray";
+            final LowerCaseCharSequenceObjHashMap<ObjList<FunctionFactoryDescriptor>> factories =
+                    engine.getFunctionFactoryCache().getFactories();
+            final ObjList<FunctionFactoryDescriptor> original = factories.get(name);
+            final IntList argumentTypes = new IntList();
+            final ObjList<FunctionFactoryDescriptor> descriptors = new ObjList<>();
+            descriptors.add(new FunctionFactoryDescriptor(new FunctionFactory() {
+                @Override
+                public String getSignature() {
+                    return name + "(V)";
+                }
+
+                @Override
+                public boolean isArgumentIgnoring() {
+                    return true;
+                }
+
+                @Override
+                public boolean isCursor() {
+                    return true;
+                }
+
+                @Override
+                public Function newInstance(
+                        int position,
+                        ObjList<Function> args,
+                        IntList argPositions,
+                        CairoConfiguration configuration,
+                        SqlExecutionContext executionContext
+                ) throws SqlException {
+                    for (int i = 0, n = args.size(); i < n; i++) {
+                        final Function argument = args.getQuick(i);
+                        final boolean isNull = argument.isNullConstant()
+                                || ColumnType.isArray(argument.getType())
+                                && argument.isConstant()
+                                && argument.getArray(null).isNull();
+                        argumentTypes.add(isNull ? argument.getType() : -1);
+                    }
+                    Misc.freeObjList(args);
+                    return original.getQuick(0).getFactory().newInstance(
+                            position, new ObjList<>(), new IntList(), configuration, executionContext
+                    );
+                }
+            }));
+            factories.put(name, descriptors);
+            try {
+                assertQuery("SELECT x, (information_schema._pg_expandarray(x, s, arr)).n AS n FROM t")
+                        .noLeakCheck().noRandomAccess().returns("x\tn\n");
+            } finally {
+                factories.put(name, original);
+            }
+            Assert.assertEquals(3, argumentTypes.size());
+            Assert.assertEquals(ColumnType.INT, argumentTypes.getQuick(0));
+            Assert.assertEquals(ColumnType.STRING, argumentTypes.getQuick(1));
+            Assert.assertEquals(ColumnType.encodeArrayType(ColumnType.DOUBLE, 1), argumentTypes.getQuick(2));
+
+            // A runtime-constant cursor factory that does not declare isArgumentIgnoring() must reject input columns.
+            final ObjList<FunctionFactoryDescriptor> nonIgnoring = new ObjList<>();
+            nonIgnoring.add(new FunctionFactoryDescriptor(new FunctionFactory() {
+                @Override
+                public String getSignature() {
+                    return name + "(V)";
+                }
+
+                @Override
+                public boolean isCursor() {
+                    return true;
+                }
+
+                @Override
+                public boolean isRuntimeConstant() {
+                    return true;
+                }
+
+                @Override
+                public Function newInstance(
+                        int position,
+                        ObjList<Function> args,
+                        IntList argPositions,
+                        CairoConfiguration configuration,
+                        SqlExecutionContext executionContext
+                ) throws SqlException {
+                    Misc.freeObjList(args);
+                    return original.getQuick(0).getFactory().newInstance(
+                            position, new ObjList<>(), new IntList(), configuration, executionContext
+                    );
+                }
+            }));
+            factories.put(name, nonIgnoring);
+            try {
+                assertError(
+                        "SELECT x, (information_schema._pg_expandarray(x)).n AS n FROM t",
+                        "x)).n",
+                        "constant expected"
+                );
+            } finally {
+                factories.put(name, original);
             }
         });
     }

@@ -215,6 +215,18 @@ public interface FunctionFactory {
     }
 
     /**
+     * Whether the function the factory builds ignores its arguments, as an empty catalogue cursor function such as
+     * {@code information_schema._pg_expandarray(V)} does. A SELECT-list cursor call whose overloads all declare this
+     * accepts a column of the SELECT's input as a typed NULL constant, because the planner joins the call once rather
+     * than per row and the factory discards its arguments.
+     *
+     * @return true when the factory ignores its arguments
+     */
+    default boolean isArgumentIgnoring() {
+        return false;
+    }
+
+    /**
      * Whether the group by function the factory builds sums its only argument over the rows of a group that hold no
      * NULL in it. The sum of {@code c * k}, {@code c + k} or {@code c - k} then follows from the sum and the count of
      * {@code c}, so the planner computes several such sums from one.

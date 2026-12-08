@@ -104,7 +104,7 @@ public final class TableFunctionSources implements Closeable, Mutable {
     public FunctionSourcePlan bind(ExpressionNode expression, FunctionBinder binder, SqlExecutionContext executionContext) throws SqlException {
         final FunctionSourcePlan plan = reserveSource(expression.position, -1, executionContext);
         final int index = prepared.size() - 1;
-        final RecordCursorFactory factory = bindCall(plan, index, expression, binder, executionContext);
+        final RecordCursorFactory factory = bindCall(plan, index, expression, null, binder, executionContext);
         try {
             describe(plan, factory);
             plan.setProjectable(factory instanceof ProjectableRecordCursorFactory);
@@ -116,13 +116,19 @@ public final class TableFunctionSources implements Closeable, Mutable {
     }
 
     /**
-     * Binds a SELECT-list cursor call as one RECORD column that carries each row of the call.
+     * Binds a SELECT-list cursor call as one RECORD column that carries each row of the call. The call resolves names
+     * over {@code selectInput}, the columns of the input of the SELECT, see {@link FunctionBinder#bindTableFunction}.
      */
-    public FunctionSourcePlan bindRecord(ExpressionNode expression, CharSequence name, FunctionBinder binder, SqlExecutionContext executionContext)
-            throws SqlException {
+    public FunctionSourcePlan bindRecord(
+            ExpressionNode expression,
+            CharSequence name,
+            OutputSchema selectInput,
+            FunctionBinder binder,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
         final FunctionSourcePlan plan = reserveSource(expression.position, -1, executionContext);
         final int index = prepared.size() - 1;
-        final RecordCursorFactory factory = bindCall(plan, index, expression, binder, executionContext);
+        final RecordCursorFactory factory = bindCall(plan, index, expression, selectInput, binder, executionContext);
         try {
             final RecordMetadata metadata = factory.getMetadata();
             describeSource(plan, factory);
@@ -297,14 +303,20 @@ public final class TableFunctionSources implements Closeable, Mutable {
      * resolver, and a table function or SHOW statement in that sub-query. Returns the factory of the root the prepared
      * functions own.
      */
-    private RecordCursorFactory bindCall(FunctionSourcePlan plan, int index, ExpressionNode expression, FunctionBinder binder,
-                                         SqlExecutionContext executionContext) throws SqlException {
+    private RecordCursorFactory bindCall(
+            FunctionSourcePlan plan,
+            int index,
+            ExpressionNode expression,
+            @Nullable OutputSchema selectInput,
+            FunctionBinder binder,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
         final SqlExecutionRequirements requirements = resolver.getExecutionRequirements();
         final int deferredCount = requirements.getDeferredCount();
         final int capture = resolver.beginRequirementCapture();
         final BoundExpression call;
         try {
-            call = binder.bindTableFunction(expression, executionContext);
+            call = binder.bindTableFunction(expression, selectInput, executionContext);
             requirements.markSources(deferredCount);
             plan.setNonDeterministicFact(resolver.getCapturedNonDeterministicFact(capture));
             plan.setAdministrativeFact(resolver.getCapturedAdministrativeFact(capture));

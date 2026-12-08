@@ -809,6 +809,19 @@ public class FunctionBinderTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testAndOffsetRejectsIntMinValue() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("INSERT INTO t VALUES ('2024-01-01')");
+            assertException(
+                    "SELECT * FROM t WHERE and_offset(ts = '2024-01-01', 'd', -2147483648)",
+                    22,
+                    "unknown function name: and_offset"
+            );
+        });
+    }
+
+    @Test
     public void testConstantNodeKeepsTheSpellingOfAFloatingPointLiteral() throws Exception {
         assertMemoryLeak(() -> {
             final FunctionParser parser = new FunctionParser(configuration, engine.getFunctionFactoryCache());

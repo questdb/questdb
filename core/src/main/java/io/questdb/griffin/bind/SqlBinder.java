@@ -270,6 +270,7 @@ public final class SqlBinder implements Mutable {
         hintScopes.clear();
         updateBinder.clear();
         consumedSubqueryDepth = 0;
+        modelDepth = 0;
         predicateSource = null;
         parserCallback = null;
     }
@@ -464,11 +465,19 @@ public final class SqlBinder implements Mutable {
             join.getOutput().addColumnsFrom(input.getOutput(), inputAlias);
             join.getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(join, 1));
         }
+        // a call resolves names over the columns of the input, and not over the RECORD columns of the calls before it
+        scope.cursorCallInput.copyFrom(join.getOutput());
         for (int i = 0, n = scope.cursorSources.size(); i < n; i++) {
             final CharSequence name = uniqueCursorName(scope.cursorNames.getQuick(i), join.getOutput());
             scope.cursorNames.setQuick(i, name);
             ctx.addTableNameFunctionObject(scope.cursorSources.getQuick(i));
-            final FunctionSourcePlan record = ctx.functionSources.bindRecord(scope.cursorSources.getQuick(i), name, ctx.functionBinder, executionContext);
+            final FunctionSourcePlan record = ctx.functionSources.bindRecord(
+                    scope.cursorSources.getQuick(i),
+                    name,
+                    scope.cursorCallInput,
+                    ctx.functionBinder,
+                    executionContext
+            );
             final CharacterStoreEntry entry = ctx.characterStore.newEntry();
             entry.put(QueryModel.SUB_QUERY_ALIAS_PREFIX).put(i + 1);
             final CharSequence alias = entry.toImmutable();
@@ -531,18 +540,23 @@ public final class SqlBinder implements Mutable {
         final BindScope scope = ctx.scope();
         final LowerCaseCharSequenceObjHashMap<CharSequence> previousHints = scope.currentHints;
         final ExpressionNode originatingView = model.getOriginatingViewNameExpr();
-        final int previousRequirementPosition = originatingView == null ? -1
-                : functionParser.getFunctionResolver().enterExecutionRequirementPosition(originatingView.position);
-        if (originatingView != null) {
-            // SqlParser.compileViewQuery() stamps the name of every view it expands with the definition it expanded
-            assert originatingView.tableFunctionView != null;
-            ctx.addNamedObject(GenericLexer.unquote(originatingView.token));
-            ctx.expandedViews.add(originatingView.tableFunctionView);
-        }
-        final ExpressionNode view = model.getViewNameExpr();
         final SqlExecutionContext.TableFunctionView previousView = executionContext.getTableFunctionView();
-        scope.currentHints = mergeHints(model, scope.currentHints);
+        int previousRequirementPosition = -1;
+        boolean hasRequirementPosition = false;
+        boolean hasExpandedView = false;
         try {
+            if (originatingView != null) {
+                // SqlParser.compileViewQuery() stamps the name of every view it expands with the definition it expanded
+                assert originatingView.tableFunctionView != null;
+                previousRequirementPosition = functionParser.getFunctionResolver()
+                        .enterExecutionRequirementPosition(originatingView.position);
+                hasRequirementPosition = true;
+                ctx.addNamedObject(GenericLexer.unquote(originatingView.token));
+                ctx.expandedViews.add(originatingView.tableFunctionView);
+                hasExpandedView = true;
+            }
+            scope.currentHints = mergeHints(model, scope.currentHints);
+            final ExpressionNode view = model.getViewNameExpr();
             if (view != null) {
                 executionContext.setTableFunctionView(TableUtils.getTableFunctionView(view, executionContext));
             }
@@ -551,8 +565,10 @@ public final class SqlBinder implements Mutable {
             modelDepth--;
             scope.currentHints = previousHints;
             executionContext.setTableFunctionView(previousView);
-            if (originatingView != null) {
+            if (hasExpandedView) {
                 ctx.expandedViews.setPos(ctx.expandedViews.size() - 1);
+            }
+            if (hasRequirementPosition) {
                 functionParser.getFunctionResolver().restoreExecutionRequirementPosition(previousRequirementPosition);
             }
         }
@@ -562,11 +578,11 @@ public final class SqlBinder implements Mutable {
         enterModel(model);
         final BindScope scope = ctx.scope();
         final LowerCaseCharSequenceObjHashMap<CharSequence> previousHints = scope.currentHints;
-        scope.currentHints = mergeHints(model, scope.currentHints);
-        if (model.getNestedModel() != null) {
-            scope.currentHints = mergeHints(model.getNestedModel(), scope.currentHints);
-        }
         try {
+            scope.currentHints = mergeHints(model, scope.currentHints);
+            if (model.getNestedModel() != null) {
+                scope.currentHints = mergeHints(model.getNestedModel(), scope.currentHints);
+            }
             return bindQueryBlockWithHints(model, executionContext);
         } finally {
             modelDepth--;
@@ -1693,6 +1709,7 @@ public final class SqlBinder implements Mutable {
 
     void clearCursorColumns() {
         final BindScope scope = ctx.scope();
+        scope.cursorCallInput.clear();
         scope.cursorColumns.clear();
         scope.cursorNames.clear();
         scope.cursorNodes.clear();

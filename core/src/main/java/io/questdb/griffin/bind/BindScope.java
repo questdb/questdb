@@ -64,6 +64,10 @@ final class BindScope implements Mutable {
     final ObjList<BoundExpression> aggregateSubstitutions = new ObjList<>();
     final LowerCaseCharSequenceIntHashMap aliasSequences = new LowerCaseCharSequenceIntHashMap();
     final LowerCaseCharSequenceHashSet aliases = new LowerCaseCharSequenceHashSet();
+    /**
+     * The columns of the input of a SELECT whose list holds cursor calls, over which those calls resolve names.
+     */
+    final OutputSchema cursorCallInput = new OutputSchema();
     final ObjList<ColumnExpression> cursorColumns = new ObjList<>();
     final ObjList<CharSequence> cursorNames = new ObjList<>();
     final ObjList<ExpressionNode> cursorNodes = new ObjList<>();
@@ -162,6 +166,7 @@ final class BindScope implements Mutable {
         aggregateSubstitutions.clear();
         aliasSequences.clear();
         aliases.clear();
+        cursorCallInput.clear();
         cursorColumns.clear();
         cursorNames.clear();
         cursorNodes.clear();

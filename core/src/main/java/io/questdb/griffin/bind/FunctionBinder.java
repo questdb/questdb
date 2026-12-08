@@ -61,12 +61,15 @@ import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.bool.BooleanSubQueryFunction;
 import io.questdb.griffin.engine.functions.cast.CastIntToDateFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastLongToDateFunctionFactory;
+import io.questdb.griffin.engine.functions.cast.CastNullTypeFunctionFactory;
 import io.questdb.griffin.engine.functions.columns.BindableColumn;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.functions.constants.ConstantFunction;
+import io.questdb.griffin.engine.functions.constants.Constants;
 import io.questdb.griffin.engine.functions.constants.DateConstant;
 import io.questdb.griffin.engine.functions.constants.IntConstant;
 import io.questdb.griffin.engine.functions.constants.IntervalTextConstant;
+import io.questdb.griffin.engine.functions.constants.NullConstant;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
@@ -447,11 +450,17 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
      * Binds a cursor call that a FROM clause or a SELECT list reads rows from, see {@link BindingRole#TABLE_FUNCTION}:
      * its arguments bind, fold and convert as those of any other call, except a sub-query, which compiles, see
      * {@link #createCompiledCursorFunction}, and the prepared functions own the root, which code generation adopts or
-     * builds again through the {@link FunctionInstantiator}.
+     * builds again through the {@link FunctionInstantiator}. A call of a SELECT list passes the columns of the input of
+     * the SELECT as {@code selectInput}, see {@link #bindStandaloneName}; a call of a FROM clause passes null.
      */
-    public BoundExpression bindTableFunction(ExpressionNode node, SqlExecutionContext executionContext) throws SqlException {
+    public BoundExpression bindTableFunction(
+            ExpressionNode node,
+            @Nullable OutputSchema selectInput,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
         assert node.type == ExpressionNode.FUNCTION;
-        return bind(node, BindingRole.TABLE_FUNCTION, ctx.emptySchema, null, ColumnType.UNDEFINED, null, null, null, executionContext);
+        return bind(node, BindingRole.TABLE_FUNCTION, selectInput != null ? selectInput : ctx.emptySchema, null,
+                ColumnType.UNDEFINED, null, null, null, executionContext);
     }
 
     /**
@@ -674,9 +683,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             function = switch (node.type) {
                 case ExpressionNode.LITERAL -> {
                     if (isStandaloneRole()) {
-                        throw isOuterScopeColumn(node)
-                                ? SqlException.$(node.position, "constant expected")
-                                : SqlException.invalidColumn(node.position, node.token);
+                        yield bindStandaloneName(node);
                     }
                     final int index = findColumn(node, frame.input, frame.inputAlias);
                     yield index == -1 && isNoArgCall(node) ? resolveCall(node, 0) : createColumn(node, index);
@@ -1082,6 +1089,34 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             clearUnconstructed(unconstructedMark);
             ctx.planNodes.staticTypes.rewind(staticTypeMark);
         }
+    }
+
+    /**
+     * Binds a name in an expression that binds on its own, see {@link BindingRole#STANDALONE}: a column of an enclosing
+     * LATERAL scope is no constant, and any other name is an unknown column. A cursor call of a SELECT list resolves a
+     * name over the input of the SELECT first, as the rest of the list does. The planner joins the call to that input
+     * as a source of its own, once and not per row, so no argument of the call can read a row: only an immediate
+     * enclosing call whose overloads all ignore their arguments, see {@link FunctionFactory#isArgumentIgnoring()},
+     * accepts a column of the input as a typed NULL constant, recording the folded column reference for authorization
+     * and view tracking; any other call needs a constant there, as it does for a column of an enclosing LATERAL scope.
+     */
+    private Function bindStandaloneName(ExpressionNode node) throws SqlException {
+        final OutputSchema input = frame.input;
+        final boolean hasSelectInput = frame.role == BindingRole.TABLE_FUNCTION && input != ctx.emptySchema;
+        final int index = hasSelectInput ? findColumn(node, input, null) : -1;
+        if (index == -1 && isOuterScopeColumn(node)) {
+            throw SqlException.$(node.position, "constant expected");
+        }
+        if (!hasSelectInput) {
+            throw SqlException.invalidColumn(node.position, node.token);
+        }
+        final int columnIndex = checkColumn(node, index, input, null);
+        final ExpressionNode parent = traverseAlgo.peek();
+        if (parent == null || parent.type != ExpressionNode.FUNCTION || !isArgumentIgnoring(parent.token)) {
+            throw SqlException.$(node.position, "constant expected");
+        }
+        foldedReferences.add(foldedReference(input.getColumnId(columnIndex), node.position));
+        return captureTypedNull(input.getColumnType(columnIndex), node.position);
     }
 
     /**
@@ -1498,6 +1533,38 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             push(isPredefined ? parameter.markPredefined() : parameter, leafMark());
         } catch (Throwable th) {
             Misc.free(function, th);
+            throw th;
+        }
+    }
+
+    private Function captureTypedNull(int columnType, int position) {
+        if (ColumnType.isArray(columnType)) {
+            final FunctionFactoryDescriptor castNull = resolver.getFunctionFactoryCache()
+                    .getCastOverload(CastNullTypeFunctionFactory.class);
+            if (ColumnType.decodeArrayElementType(columnType) == ColumnType.DOUBLE && castNull != null) {
+                final Function nullArray = Constants.getNullConstant(columnType);
+                try {
+                    push(ctx.planNodes.functions.next().ofConversion(
+                            castNull,
+                            ctx.planNodes.constants.next().ofNull(position),
+                            ctx.planNodes.types.next().of(columnType, position),
+                            position
+                    ), leafMark());
+                    return nullArray;
+                } catch (Throwable th) {
+                    Misc.free(nullArray, th);
+                    throw th;
+                }
+            }
+            push(ctx.planNodes.constants.next().ofNull(position), leafMark());
+            return NullConstant.NULL;
+        }
+        final Function nullConstant = Constants.getNullConstant(columnType);
+        try {
+            push(constant(nullConstant, position), leafMark());
+            return nullConstant;
+        } catch (Throwable th) {
+            Misc.free(nullConstant, th);
             throw th;
         }
     }
@@ -1981,6 +2048,23 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         }
     }
 
+    /**
+     * Whether every overload of the named function declares that it ignores its arguments, see
+     * {@link FunctionFactory#isArgumentIgnoring()}.
+     */
+    private boolean isArgumentIgnoring(CharSequence name) {
+        final ObjList<FunctionFactoryDescriptor> overloads = resolver.getFunctionFactoryCache().getOverloadList(name);
+        if (overloads == null || overloads.size() == 0) {
+            return false;
+        }
+        for (int i = 0, n = overloads.size(); i < n; i++) {
+            if (!overloads.getQuick(i).getFactory().isArgumentIgnoring()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private boolean isAstRewritable() {
         final ObjList<ExpressionNode> replacementNodes = frame.replacementNodes;
         return replacementNodes == null || replacementNodes.size() == 0;
@@ -2389,6 +2473,9 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         try {
             offset = Numbers.parseInt(node.args.getQuick(0).token);
         } catch (NumericException e) {
+            return;
+        }
+        if (offset == Numbers.INT_NULL) {
             return;
         }
         markTimestampColumns(predicate, unit.token, -offset, timestampIndex);
@@ -2952,7 +3039,8 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         /**
          * The cursor call of a table function, which a FROM clause or a SELECT list reads rows from: it binds as a
          * {@link #STANDALONE} expression does, except that a sub-query argument compiles, see
-         * {@link FunctionBinder#createCompiledCursorFunction}.
+         * {@link FunctionBinder#createCompiledCursorFunction}, and that a call of a SELECT list resolves names over the
+         * input of the SELECT, see {@link FunctionBinder#bindStandaloneName}.
          */
         TABLE_FUNCTION,
         UPDATE_ASSIGNMENT,

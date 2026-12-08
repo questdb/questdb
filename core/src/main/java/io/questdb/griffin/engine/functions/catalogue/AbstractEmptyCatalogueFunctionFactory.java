@@ -65,6 +65,11 @@ public abstract class AbstractEmptyCatalogueFunctionFactory implements FunctionF
     }
 
     @Override
+    public boolean isArgumentIgnoring() {
+        return true;
+    }
+
+    @Override
     public boolean isCursor() {
         return true;
     }

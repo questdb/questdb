@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.std.IntStack;
 import io.questdb.std.Mutable;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayDeque;
 
@@ -55,6 +56,10 @@ public final class PostOrderTreeTraversalAlgo implements Mutable {
         indexStackBackup.clear();
         stack.clear();
         stackBackup.clear();
+    }
+
+    public @Nullable ExpressionNode peek() {
+        return stack.peek();
     }
 
     public void restore() {

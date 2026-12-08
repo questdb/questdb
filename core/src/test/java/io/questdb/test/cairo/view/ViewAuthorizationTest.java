@@ -34,6 +34,7 @@ import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.std.Chars;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.test.cairo.security.NoSystemAdminSecurityContext;
@@ -222,6 +223,54 @@ public class ViewAuthorizationTest extends AbstractViewTest {
             // SELECT on the view but not on the base table reads the new column through the view.
             try (SqlExecutionContext denyContext = denyBaseTableSelectContext()) {
                 assertEquals(9, readViewRowCount(denyContext));
+            }
+        });
+    }
+
+    @Test
+    public void testViewAuthorizesSelectListCursorColumnReference() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT, secret INT)");
+            execute("INSERT INTO t VALUES (1, 100)");
+            final String denial = "permission denied [column=secret]";
+            final AllowAllSecurityContext denySecretCtx = new AllowAllSecurityContext() {
+                @Override
+                public void authorizeSelect(TableToken tableToken, @NotNull ObjList<CharSequence> columnNames) {
+                    if ("t".equals(tableToken.getTableName())) {
+                        for (int i = 0, n = columnNames.size(); i < n; i++) {
+                            if (Chars.equalsIgnoreCase(columnNames.getQuick(i), "secret")) {
+                                throw CairoException.authorization().put(denial);
+                            }
+                        }
+                    }
+                }
+            };
+            try (
+                    SqlExecutionContext denySecret = new SqlExecutionContextImpl(engine, 1)
+                            .with(denySecretCtx, bindVariableService, null, -1, null)
+            ) {
+                final String viewSql = "SELECT x, (information_schema._pg_expandarray(secret)).n AS n FROM t";
+                execute("CREATE VIEW v_ok AS SELECT x FROM t", denySecret);
+                drainWalAndViewQueues();
+                assertDenied("CREATE VIEW v_secret AS (" + viewSql + ")", denySecret, denial);
+                assertDenied("ALTER VIEW v_ok AS (" + viewSql + ")", denySecret, denial);
+                assertDenied("CREATE OR REPLACE VIEW v_ok AS (" + viewSql + ")", denySecret, denial);
+                assertNull(engine.getTableTokenIfExists("v_secret"));
+            }
+
+            execute("CREATE VIEW v_secret AS SELECT x, (information_schema._pg_expandarray(secret)).n AS n FROM t");
+            drainWalAndViewQueues();
+            final ViewDefinition viewDefinition = getViewDefinition("v_secret");
+            assertNotNull(viewDefinition);
+            final LowerCaseCharSequenceHashSet depCols = viewDefinition.getDependencies().get("t");
+            assertNotNull(depCols);
+            assertTrue("view must record projected column dependency, got: " + depCols, depCols.contains("x"));
+            try (
+                    SqlExecutionContext denyTable = new SqlExecutionContextImpl(engine, 1)
+                            .with(new DenyTableSelectSecurityContext("t"), bindVariableService, null, -1, null)
+            ) {
+                assertQuery("SELECT * FROM v_secret")
+                        .withContext(denyTable).noLeakCheck().noRandomAccess().returns("x\tn\n");
             }
         });
     }
