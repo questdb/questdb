@@ -1954,12 +1954,20 @@ final class JoinFactoryGenerator {
                     return columnIndex == null ? extension : new SelectedRecordCursorFactory(outerMetadata, columnIndex, extension);
                 }
                 if (joinFilter.isConstant()) {
+                    if (ParanoiaState.PLAN_PARANOIA_MODE) {
+                        throw new AssertionError("window join step kept a constant residual filter");
+                    }
                     joinFilter = Misc.free(joinFilter);
                     filter = null;
                 }
             }
 
-            final IntList argumentColumnIndex = joinFilter == null && isWindowJoinVectorized(plan, stepIndex, groupByFunctions, splitIndex)
+            final boolean isVectorized = step.isVectorized();
+            if (ParanoiaState.PLAN_PARANOIA_MODE
+                    && isVectorized != (joinFilter == null && isWindowJoinVectorized(plan, stepIndex, groupByFunctions, splitIndex))) {
+                throw new AssertionError("window join step vectorization differs from its instantiated functions");
+            }
+            final IntList argumentColumnIndex = isVectorized
                     ? windowJoinArgumentColumns(aggregates, groupByFunctions, scope) : null;
 
             final int workerCount = executionContext.getSharedQueryWorkerCount();

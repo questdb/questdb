@@ -254,6 +254,98 @@ public class PlanVerifierTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSetOperationEncodedSortChoice() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE u1 (ts TIMESTAMP, k INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE u2 (ts TIMESTAMP, k INT) TIMESTAMP(ts) PARTITION BY DAY");
+            final String sql = "SELECT ts, k FROM (SELECT ts, k FROM u1 UNION ALL (SELECT max(ts) ts, k FROM u2 GROUP BY k) TIMESTAMP(ts)) ORDER BY ts";
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()
+            ) {
+                final LogicalPlan plan = compiler.getPlanForTesting();
+                final SetOperationPlan op = find(plan, SetOperationPlan.class);
+                Assert.assertNotNull(op);
+                Assert.assertTrue(op.isMerged());
+                Assert.assertNotNull(op.getRightBranchSort());
+                Assert.assertEquals(configuration.isSqlOrderBySortEnabled(), op.isEncoded());
+                verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+            }
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    RecordCursorFactory ignored = compiler.compile(
+                            "SELECT ts, k FROM u1 UNION ALL SELECT ts, k FROM u2",
+                            sqlExecutionContext
+                    ).getRecordCursorFactory()
+            ) {
+                final LogicalPlan plan = compiler.getPlanForTesting();
+                final SetOperationPlan op = find(plan, SetOperationPlan.class);
+                Assert.assertNotNull(op);
+                Assert.assertFalse(op.isMerged());
+                Assert.assertNull(op.getRightBranchSort());
+                Assert.assertFalse(op.isEncoded());
+                verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+            }
+        });
+    }
+
+    @Test
+    public void testWindowJoinVectorizationAndConstantTrueFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE wjm (ts TIMESTAMP, sym SYMBOL, x INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE wjs (ts TIMESTAMP, sym SYMBOL, x INT, s STRING) TIMESTAMP(ts) PARTITION BY DAY");
+            // Constant-true filters fold to null residual and vectorize slave-only batch aggregates.
+            final String[] vectorizedQueries = {
+                    "SELECT m.ts, sum(s.x) total FROM wjm m WINDOW JOIN wjs s RANGE BETWEEN 1 SECOND PRECEDING AND 0 FOLLOWING",
+                    "SELECT m.ts, sum(s.x) total FROM wjm m WINDOW JOIN wjs s ON 1 = 1 RANGE BETWEEN 1 SECOND PRECEDING AND 0 FOLLOWING",
+                    "SELECT m.ts, sum(s.x) total FROM wjm m WINDOW JOIN wjs s ON m.sym = s.sym AND 1 = 1 RANGE BETWEEN 1 SECOND PRECEDING AND 0 FOLLOWING",
+                    "SELECT m.ts, sum(s.x) total FROM wjm m WINDOW JOIN wjs s ON (m.sym = s.sym AND true) AND true RANGE BETWEEN 1 SECOND PRECEDING AND 0 FOLLOWING"
+            };
+            for (String sql : vectorizedQueries) {
+                try (
+                        SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                        RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()
+                ) {
+                    final LogicalPlan plan = compiler.getPlanForTesting();
+                    final WindowJoinPlan wj = find(plan, WindowJoinPlan.class);
+                    Assert.assertNotNull(sql, wj);
+                    final WindowJoinStep step = wj.getSteps().getQuick(0);
+                    Assert.assertNull(sql, step.getResidualFilter());
+                    Assert.assertTrue(sql, step.isVectorized());
+                    verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+                    step.setAlgorithm(step.getAlgorithm(), false);
+                    assertAccessPathsFail(plan, PlanVerifier.WINDOW_JOIN_ALGORITHM, "WindowJoinPlan");
+                }
+            }
+            // Master column in aggregate, non-batch aggregate, non-constant filter, and runtime-constant filter stay non-vectorized.
+            final String[] nonVectorizedQueries = {
+                    "SELECT m.ts, sum(m.x + s.x) total FROM wjm m WINDOW JOIN wjs s RANGE BETWEEN 1 SECOND PRECEDING AND 0 FOLLOWING",
+                    "SELECT m.ts, string_agg(s.s, ',') agg FROM wjm m WINDOW JOIN wjs s RANGE BETWEEN 1 SECOND PRECEDING AND 0 FOLLOWING",
+                    "SELECT m.ts, sum(s.x) total FROM wjm m WINDOW JOIN wjs s ON m.x = s.x RANGE BETWEEN 1 SECOND PRECEDING AND 0 FOLLOWING",
+                    "SELECT m.ts, sum(s.x) total FROM wjm m WINDOW JOIN wjs s ON now() > 0 RANGE BETWEEN 1 SECOND PRECEDING AND 0 FOLLOWING"
+            };
+            for (String sql : nonVectorizedQueries) {
+                try (
+                        SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                        RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()
+                ) {
+                    final LogicalPlan plan = compiler.getPlanForTesting();
+                    final WindowJoinPlan wj = find(plan, WindowJoinPlan.class);
+                    Assert.assertNotNull(sql, wj);
+                    final WindowJoinStep step = wj.getSteps().getQuick(0);
+                    Assert.assertFalse(sql, step.isVectorized());
+                    if (sql.contains("now()")) {
+                        Assert.assertNotNull(sql, step.getResidualFilter());
+                    }
+                    verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+                    step.setAlgorithm(step.getAlgorithm(), true);
+                    assertAccessPathsFail(plan, PlanVerifier.WINDOW_JOIN_ALGORITHM, "WindowJoinPlan");
+                }
+            }
+        });
+    }
+
+    @Test
     public void testAggregateVectorisedWithoutVectorShape() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE grouped (s STRING, sym SYMBOL, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");

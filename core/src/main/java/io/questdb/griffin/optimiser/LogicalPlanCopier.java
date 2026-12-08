@@ -587,7 +587,7 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
                 }
             }
             case AggregatePlan _, DistinctPlan _, FillPlan _, FilterPlan _, FunctionSourcePlan _, HorizonJoinPlan _,
-                    LatestByPlan _, LimitPlan _, SampleByPlan _, SortPlan _ -> {
+                 LatestByPlan _, LimitPlan _, SampleByPlan _, SortPlan _ -> {
             }
         }
         remapOutput(plan.getOutput(), columnIds);

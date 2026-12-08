@@ -320,6 +320,10 @@ final class SortFactoryGenerator {
             if (isMaterialized) {
                 sink = CodegenSupport.wholeRowSink(configuration, asm, entityColumnFilter, orderedMetadata);
             }
+            // Sort key materialization inspects Function.getComplexity() on the instantiated VirtualRecordCursorFactory
+            // because complexity aggregates over the final function tree after projection folding, decorrelation, and
+            // overload specialization, which FunctionFactory does not expose to planning; the wrapper preserves all
+            // physical properties of the sort's base factory.
             if (bounds == null && !isMaterialized && !isEncoded && base instanceof VirtualRecordCursorFactory virtual) {
                 final int threshold = configuration.getSqlSortKeyMaterializationThreshold();
                 for (int i = 0, n = keys.size(); i < n; i++) {

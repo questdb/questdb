@@ -41,6 +41,10 @@ public abstract sealed class BoundExpression implements Mutable
      * The aggregate function of the call requires its input in ascending designated timestamp order.
      */
     public static final int ASCENDING_TIMESTAMP = 512;
+    /**
+     * The aggregate function of the call supports batch computation over contiguous column buffers.
+     */
+    public static final int BATCH_COMPUTATION = 131072;
     public static final int CONSTANT = 1;
     /**
      * The window function of the call relies on the designated timestamp of its input: its factory read the timestamp
@@ -176,6 +180,7 @@ public abstract sealed class BoundExpression implements Mutable
                 | (aggregate.isTimestampArgumentRequired() ? TIMESTAMP_ARGUMENT : 0)
                 | (aggregate.isStateSelfContained() ? SELF_CONTAINED_STATE : 0)
                 | (aggregate.isScalar() ? SCALAR_STATE : 0)
+                | (aggregate.supportsBatchComputation() ? BATCH_COMPUTATION : 0)
                 | staticSymbolTableFlag(aggregate);
     }
 

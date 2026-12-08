@@ -818,7 +818,8 @@ final class PhysicalChoiceVerifier {
     static String setOperation(SetOperationPlan operation, boolean isPlanned) {
         final SortPlan.Algorithm rightSort = operation.getRightBranchSort();
         if ((operation.isMerged() || rightSort != null) && operation.getOperation() != SetOperationKind.UNION_ALL
-                || rightSort != null && rightSort != SortPlan.Algorithm.LIGHT && rightSort != SortPlan.Algorithm.MATERIALIZED) {
+                || rightSort != null && rightSort != SortPlan.Algorithm.LIGHT && rightSort != SortPlan.Algorithm.MATERIALIZED
+                || rightSort == null && operation.isEncoded()) {
             return PlanVerifier.SET_OPERATION_MERGE;
         }
         if (!operation.isMerged()) {
@@ -894,8 +895,8 @@ final class PhysicalChoiceVerifier {
             case HorizonJoinPlan _, WindowJoinPlan _ -> areInputTimestampsDesignated(plan);
             case WindowPlan window -> isWindowTimestampDesignated(window);
             case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FilterPlan _, FunctionSourcePlan _,
-                    LatestByPlan _, LimitPlan _, ProjectPlan _, ScanPlan _, SetOperationPlan _, SortPlan _,
-                    SourceReadPlan _ -> true;
+                 LatestByPlan _, LimitPlan _, ProjectPlan _, ScanPlan _, SetOperationPlan _, SortPlan _,
+                 SourceReadPlan _ -> true;
         };
         return isBound ? null : PlanVerifier.TIMESTAMP_READ;
     }
@@ -920,7 +921,9 @@ final class PhysicalChoiceVerifier {
         if (algorithm == null) {
             return isPlanned && nullExtension == WindowJoinStep.NullExtension.NONE ? PlanVerifier.CHOICE_UNPLANNED : null;
         }
-        final boolean isValid = nullExtension == WindowJoinStep.NullExtension.NONE && switch (algorithm) {
+        final boolean isValid = nullExtension == WindowJoinStep.NullExtension.NONE
+                && step.isVectorized() == JoinOperatorPlanning.isWindowJoinVectorized(step)
+                && switch (algorithm) {
             case PARALLEL_STOLEN_FILTER ->
                     index == 0 && PlanToFactoryRules.stolenFilter(windowJoin.getMaster()) != null && JoinOperatorPlanning.isParallelWindowJoinStep(step);
             case PARALLEL ->

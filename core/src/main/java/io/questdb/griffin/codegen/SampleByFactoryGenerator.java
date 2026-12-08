@@ -31,6 +31,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.EntityColumnFilter;
 import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.IndexType;
 import io.questdb.cairo.ListColumnFilter;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.RecordSinkFactory;
@@ -114,6 +115,39 @@ final class SampleByFactoryGenerator {
         this.asm = asm;
         this.entityColumnFilter = entityColumnFilter;
         this.sortGenerator = sortGenerator;
+    }
+
+    private static void addSampleByKeyMetadata(
+            SampleByPlan plan,
+            OutputSchema input,
+            OutputSchema output,
+            RecordMetadata baseMetadata,
+            ObjList<BoundExpression> keys,
+            GenericRecordMetadata metadata,
+            @Nullable IntList firstLastIndexes,
+            @Nullable IntList firstLastKinds,
+            @Nullable IntList firstLastPositions
+    ) {
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            final ColumnExpression column = (ColumnExpression) keys.getQuick(i);
+            final int index = input.getColumnIndexById(column.getColumnId());
+            final boolean isBucket = column.getColumnId() == plan.getTimestampColumnId();
+            if (isBucket) {
+                metadata.setTimestampIndex(i);
+            }
+            final String name = Chars.toString(output.getColumnName(i));
+            final TableColumnMetadata source = baseMetadata.getColumnMetadata(index);
+            // The bucket timestamp is computed, so it keeps the default PARQUET(...) setting of its type.
+            metadata.add(isBucket
+                    ? new TableColumnMetadata(name, source.getColumnType(), source.getIndexType(), source.getIndexValueBlockCapacity(),
+                    source.isSymbolTableStatic(), source.getMetadata())
+                    : TableColumnMetadata.passThroughOf(source, name));
+            if (firstLastIndexes != null) {
+                firstLastIndexes.add(index);
+                firstLastKinds.add(SampleByFirstLastRecordCursorFactory.KEY);
+                firstLastPositions.add(column.getPosition());
+            }
+        }
     }
 
     private static void assignUndefinedType(Function func, int type, SqlExecutionContext context) throws SqlException {
@@ -403,9 +437,6 @@ final class SampleByFactoryGenerator {
             int timestampType,
             ObjList<FillMode> fillModes,
             ObjList<Function> fillConstants,
-            IntList firstLastIndexes,
-            @Nullable IntList firstLastKinds,
-            @Nullable IntList firstLastPositions,
             IntList groupByFunctionPositions,
             Function timezoneNameFunc,
             int timezoneNameFuncPos,
@@ -422,7 +453,7 @@ final class SampleByFactoryGenerator {
             if (algorithm == null) {
                 throw new IllegalStateException("SAMPLE BY algorithm is not planned");
             }
-            final RecordMetadata baseMetadata = base.getMetadata();
+            assert algorithm != SampleByPlan.Algorithm.FIRST_LAST_INDEX;
             final ArrayColumnTypes keyTypes = frame.keyTypes;
             final ArrayColumnTypes valueTypes = frame.valueTypes;
             final int fillCount = fillModes.size();
@@ -452,25 +483,6 @@ final class SampleByFactoryGenerator {
                         sampleFromFunc,
                         sampleToFunc,
                         isPreAggregated
-                );
-            }
-            if (algorithm == SampleByPlan.Algorithm.FIRST_LAST_INDEX) {
-                assert fillConstants == null;
-                final SingleSymbolFilter symbolFilter = base.convertToSampleByIndexPageFrameCursorFactory();
-                if (symbolFilter == null) {
-                    throw new IllegalStateException("SAMPLE BY base does not read a symbol index");
-                }
-                final int searchPageSize = configuration.getSampleByIndexSearchPageSize();
-                final ObjList<Function> records = recordFunctions;
-                recordFunctions = null;
-                GroupByUtils.freeAssembledProjectionFunctions(records, null);
-                isTransferred = true;
-                return new SampleByFirstLastRecordCursorFactory(
-                        configuration, base, timestampSampler, projectionMetadata,
-                        firstLastIndexes, firstLastKinds, firstLastPositions, baseMetadata,
-                        timezoneNameFunc, timezoneNameFuncPos, offsetFunc, offsetFuncPos,
-                        timestampIndex, symbolFilter, searchPageSize, sampleFromFunc,
-                        sampleFromFuncPos, sampleToFunc, sampleToFuncPos, samplingIntervalUnit
                 );
             }
             if (algorithm == SampleByPlan.Algorithm.FILL_NONE) {
@@ -783,6 +795,52 @@ final class SampleByFactoryGenerator {
             }
             final TimestampSampler sampler = TimestampSamplerFactory.getInstance(driver, plan.getStride(), plan.getPeriodUnit(), plan.getPeriodUnitPosition());
 
+            final ObjList<BoundExpression> keys = plan.getGroupingExpressions();
+            final ObjList<FunctionExpression> calls = plan.getAggregates();
+            final OutputSchema output = plan.getOutput();
+            if (plan.getAlgorithm() == SampleByPlan.Algorithm.FIRST_LAST_INDEX) {
+                assert plan.getPreAggregation() == null;
+                assert plan.getFillModes().size() == 0;
+                final GenericRecordMetadata metadata = new GenericRecordMetadata();
+                final IntList firstLastIndexes = frame.sampleByFirstLastIndexes;
+                final IntList firstLastKinds = frame.sampleByFirstLastKinds;
+                final IntList firstLastPositions = frame.sampleByFirstLastPositions;
+                firstLastIndexes.clear();
+                firstLastKinds.clear();
+                firstLastPositions.clear();
+                addSampleByKeyMetadata(plan, input, output, baseMetadata, keys, metadata, firstLastIndexes, firstLastKinds, firstLastPositions);
+                for (int i = 0, n = calls.size(); i < n; i++) {
+                    final FunctionExpression call = calls.getQuick(i);
+                    final ColumnExpression column = (ColumnExpression) call.argumentAt(0);
+                    final int columnIndex = keys.size() + i;
+                    metadata.add(new TableColumnMetadata(
+                            Chars.toString(output.getColumnName(columnIndex)),
+                            output.getColumnType(columnIndex),
+                            IndexType.NONE,
+                            0,
+                            output.isSymbolTableStatic(columnIndex),
+                            null
+                    ));
+                    firstLastIndexes.add(input.getColumnIndexById(column.getColumnId()));
+                    firstLastKinds.add(call.getPartialMerge() == FunctionFactory.PartialMerge.FIRST
+                            ? SampleByFirstLastRecordCursorFactory.FIRST : SampleByFirstLastRecordCursorFactory.LAST);
+                    firstLastPositions.add(call.getPosition());
+                }
+                final SingleSymbolFilter symbolFilter = base.convertToSampleByIndexPageFrameCursorFactory();
+                if (symbolFilter == null) {
+                    throw new IllegalStateException("SAMPLE BY base does not read a symbol index");
+                }
+                final int searchPageSize = configuration.getSampleByIndexSearchPageSize();
+                isTransferred = true;
+                return new SampleByFirstLastRecordCursorFactory(
+                        configuration, base, sampler, metadata,
+                        firstLastIndexes, firstLastKinds, firstLastPositions, baseMetadata,
+                        timezone, plan.getTimezonePosition(), offset, plan.getOffsetPosition(),
+                        timestampIndex, symbolFilter, searchPageSize, from,
+                        plan.getFromPosition(), to, plan.getToPosition(), plan.getPeriodUnit()
+                );
+            }
+
             final ArrayColumnTypes keyTypes = frame.keyTypes;
             final ArrayColumnTypes valueTypes = frame.valueTypes;
             final ListColumnFilter listColumnFilterA = frame.listColumnFilterA;
@@ -790,10 +848,7 @@ final class SampleByFactoryGenerator {
             valueTypes.clear();
             listColumnFilterA.clear();
             valueTypes.add(plan.getAlgorithm() == SampleByPlan.Algorithm.INTERPOLATE ? BYTE : timestampType);
-            final ObjList<BoundExpression> keys = plan.getGroupingExpressions();
-            final ObjList<FunctionExpression> calls = plan.getAggregates();
             final ObjList<GroupByFunction> aggregates = new ObjList<>(calls.size());
-            final OutputSchema output = plan.getOutput();
             records = new ObjList<>(output.getColumnCount());
             AggregateFactoryGenerator.instantiateAggregates(plan, input, baseMetadata, functionInstantiator, executionContext, aggregates, records, valueTypes);
             AggregateFactoryGenerator.layOutColumnKeys(plan, input, baseMetadata, records, keyTypes, valueTypes, listColumnFilterA, frame.intListA);
@@ -809,45 +864,14 @@ final class SampleByFactoryGenerator {
                 }
             }
             final GenericRecordMetadata metadata = new GenericRecordMetadata();
-            final boolean isFirstLast = plan.getAlgorithm() == SampleByPlan.Algorithm.FIRST_LAST_INDEX;
-            final IntList firstLastIndexes = frame.sampleByFirstLastIndexes;
-            final IntList firstLastKinds = frame.sampleByFirstLastKinds;
-            final IntList firstLastPositions = frame.sampleByFirstLastPositions;
             final IntList groupByFunctionPositions = frame.sampleByGroupByPositions;
-            firstLastIndexes.clear();
-            firstLastKinds.clear();
-            firstLastPositions.clear();
             groupByFunctionPositions.clear();
-            for (int i = 0, n = keys.size(); i < n; i++) {
-                final ColumnExpression column = (ColumnExpression) keys.getQuick(i);
-                final int index = input.getColumnIndexById(column.getColumnId());
-                final boolean isBucket = column.getColumnId() == plan.getTimestampColumnId();
-                if (isBucket) {
-                    metadata.setTimestampIndex(i);
-                }
-                final String name = Chars.toString(output.getColumnName(i));
-                final TableColumnMetadata source = baseMetadata.getColumnMetadata(index);
-                // The bucket timestamp is computed, so it keeps the default PARQUET(...) setting of its type.
-                metadata.add(isBucket
-                        ? new TableColumnMetadata(name, source.getColumnType(), source.getIndexType(), source.getIndexValueBlockCapacity(),
-                        source.isSymbolTableStatic(), source.getMetadata())
-                        : TableColumnMetadata.passThroughOf(source, name));
-                firstLastIndexes.add(index);
-                firstLastKinds.add(SampleByFirstLastRecordCursorFactory.KEY);
-                firstLastPositions.add(column.getPosition());
-            }
+            addSampleByKeyMetadata(plan, input, output, baseMetadata, keys, metadata, null, null, null);
             for (int i = 0, n = calls.size(); i < n; i++) {
                 final FunctionExpression call = calls.getQuick(i);
                 final Function function = aggregates.getQuick(i);
                 groupByFunctionPositions.add(call.getPosition());
                 metadata.add(TableColumnMetadata.ofFunction(Chars.toString(output.getColumnName(keys.size() + i)), function));
-                if (isFirstLast) {
-                    final ColumnExpression column = (ColumnExpression) call.argumentAt(0);
-                    firstLastIndexes.add(input.getColumnIndexById(column.getColumnId()));
-                    firstLastKinds.add(call.getPartialMerge() == FunctionFactory.PartialMerge.FIRST
-                            ? SampleByFirstLastRecordCursorFactory.FIRST : SampleByFirstLastRecordCursorFactory.LAST);
-                    firstLastPositions.add(call.getPosition());
-                }
             }
             if (plan.getPreAggregation() != null) {
                 final IntList outputIndexes = new IntList(keys.size() + calls.size());
@@ -863,8 +887,7 @@ final class SampleByFactoryGenerator {
             }
             isTransferred = true;
             return generateSampleByFactory(frame, plan.getAlgorithm(), base, metadata, sampler, plan.getPeriodUnit(), aggregates, records,
-                    timestampIndex, timestampType, plan.getFillModes(), fillConstants,
-                    firstLastIndexes, firstLastKinds, firstLastPositions, groupByFunctionPositions,
+                    timestampIndex, timestampType, plan.getFillModes(), fillConstants, groupByFunctionPositions,
                     timezone, plan.getTimezonePosition(), offset, plan.getOffsetPosition(),
                     from, plan.getFromPosition(), to, plan.getToPosition(), plan.getPreAggregation() != null);
         } catch (Throwable th) {

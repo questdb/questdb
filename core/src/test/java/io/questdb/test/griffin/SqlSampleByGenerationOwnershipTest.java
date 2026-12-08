@@ -26,14 +26,20 @@ package io.questdb.test.griffin;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.SqlCompilerImpl;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.columns.LongColumn;
 import io.questdb.griffin.engine.functions.groupby.InterpolationGroupByFunction;
 import io.questdb.griffin.engine.functions.groupby.SumLongGroupByFunction;
 import io.questdb.griffin.engine.groupby.GroupByAllocator;
+import io.questdb.griffin.engine.groupby.SampleByFirstLastRecordCursorFactory;
+import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -47,6 +53,90 @@ public class SqlSampleByGenerationOwnershipTest extends AbstractCairoTest {
                     "SELECT ts, sum(v) FROM owned_table(0) SAMPLE BY 1h FILL(PREV) ALIGN TO FIRST OBSERVATION");
             fixture.assertMetadataFaultSweep(compiler, sqlExecutionContext,
                     "SELECT ts, k, sum(v) FROM owned_table(0) SAMPLE BY 1h FILL(LINEAR) ALIGN TO FIRST OBSERVATION");
+        });
+    }
+
+    @Test
+    public void testFirstLastIndexBuildsMetadataWithoutGroupByFunctionsAndOwnsFailures() throws Exception {
+        assertMemoryLeak(() -> {
+            execute(
+                    """
+                            CREATE TABLE fl (
+                                ts TIMESTAMP,
+                                sym SYMBOL CAPACITY 16 CACHE INDEX,
+                                tag SYMBOL CAPACITY 16 CACHE,
+                                v DOUBLE,
+                                s STRING
+                            ) TIMESTAMP(ts) PARTITION BY DAY
+                            """
+            );
+            execute(
+                    """
+                            INSERT INTO fl VALUES
+                                ('2024-01-01T00:05:00.000000Z', 'A', 't1', 10.0, 'a1'),
+                                ('2024-01-01T00:50:00.000000Z', 'A', 't2', 20.0, 'a2'),
+                                ('2024-01-01T01:10:00.000000Z', 'A', 't3', 30.0, 'a3'),
+                                ('2024-01-01T01:40:00.000000Z', 'B', 't4', 40.0, 'b1')
+                            """
+            );
+            final String sql = "SELECT ts bucket, sym k, first(v) fv, last(v) lv, first(tag) ft, last(tag) lt "
+                    + "FROM fl WHERE sym = 'A' SAMPLE BY 1h ALIGN TO FIRST OBSERVATION";
+            assertQuery(sql)
+                    .timestamp("bucket")
+                    .noRandomAccess()
+                    .withPlanContaining("SampleByFirstLast")
+                    .returns(
+                            """
+                                    bucket\tk\tfv\tlv\tft\tlt
+                                    2024-01-01T00:05:00.000000Z\tA\t10.0\t20.0\tt1\tt2
+                                    2024-01-01T01:05:00.000000Z\tA\t30.0\t30.0\tt3\tt3
+                                    """
+                    );
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()
+            ) {
+                RecordCursorFactory firstLast = factory;
+                while (!(firstLast instanceof SampleByFirstLastRecordCursorFactory) && firstLast.getBaseFactory() != null) {
+                    firstLast = firstLast.getBaseFactory();
+                }
+                Assert.assertTrue(firstLast instanceof SampleByFirstLastRecordCursorFactory);
+                LogicalPlan plan = compiler.getPlanForTesting();
+                while (!(plan instanceof SampleByPlan) && plan.inputCount() == 1) {
+                    plan = plan.inputAt(0);
+                }
+                Assert.assertTrue(plan instanceof SampleByPlan);
+                Assert.assertEquals(SampleByPlan.Algorithm.FIRST_LAST_INDEX, ((SampleByPlan) plan).getAlgorithm());
+                final RecordMetadata metadata = factory.getMetadata();
+                final RecordMetadata innerMetadata = firstLast.getMetadata();
+                Assert.assertEquals(6, metadata.getColumnCount());
+                Assert.assertEquals(6, innerMetadata.getColumnCount());
+                Assert.assertEquals(0, metadata.getTimestampIndex());
+                Assert.assertEquals(0, innerMetadata.getTimestampIndex());
+                Assert.assertEquals("bucket", metadata.getColumnName(0));
+                Assert.assertEquals(ColumnType.TIMESTAMP_MICRO, innerMetadata.getColumnType(0));
+                Assert.assertEquals("k", metadata.getColumnName(1));
+                Assert.assertEquals(ColumnType.SYMBOL, innerMetadata.getColumnType(1));
+                Assert.assertTrue(innerMetadata.isSymbolTableStatic(1));
+                Assert.assertEquals("fv", metadata.getColumnName(2));
+                Assert.assertEquals(ColumnType.DOUBLE, innerMetadata.getColumnType(2));
+                Assert.assertEquals("lv", metadata.getColumnName(3));
+                Assert.assertEquals(ColumnType.DOUBLE, innerMetadata.getColumnType(3));
+                Assert.assertEquals("ft", metadata.getColumnName(4));
+                Assert.assertEquals(ColumnType.SYMBOL, innerMetadata.getColumnType(4));
+                Assert.assertTrue(innerMetadata.isSymbolTableStatic(4));
+                Assert.assertEquals("lt", metadata.getColumnName(5));
+                Assert.assertEquals(ColumnType.SYMBOL, innerMetadata.getColumnType(5));
+                Assert.assertTrue(innerMetadata.isSymbolTableStatic(5));
+            }
+            // Unsupported column type fails inside SampleByFirstLastRecordCursorFactory without leaking base or bounds.
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                final SqlException error = Assert.assertThrows(SqlException.class, () -> compiler.compile(
+                        "SELECT ts, first(s) FROM fl WHERE sym = 'A' SAMPLE BY 1h ALIGN TO FIRST OBSERVATION",
+                        sqlExecutionContext
+                ));
+                TestUtils.assertContains(error.getMessage(), "first(), last() is not supported on data type STRING");
+            }
         });
     }
 

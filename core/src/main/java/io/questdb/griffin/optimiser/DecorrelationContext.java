@@ -625,7 +625,7 @@ final class DecorrelationContext implements Mutable {
             case HorizonJoinPlan horizon -> horizon.deriveOutput(tmpSchema);
             case WindowPlan window -> window.deriveOutput(tmpSchema);
             case AggregatePlan _, DomainReadPlan _, FunctionSourcePlan _, JoinPlan _, ProjectPlan _,
-                    SampleByPlan _, ScanPlan _, SetOperationPlan _, SourceReadPlan _ -> {
+                 SampleByPlan _, ScanPlan _, SetOperationPlan _, SourceReadPlan _ -> {
             }
         }
     }

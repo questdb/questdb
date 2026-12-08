@@ -77,6 +77,7 @@ import org.jetbrains.annotations.Nullable;
  */
 final class JoinOperatorPlanning implements Mutable {
     private final OptimiserContext context;
+    private final BoundExpressionRewriter.ConjunctTest keepResidualConjunct;
     private final IntHashSet keyColumnIds = new IntHashSet();
     private final OrderProof proof;
     private final RowCopyPlanning rowCopyPlanning;
@@ -84,6 +85,7 @@ final class JoinOperatorPlanning implements Mutable {
     private final ObjList<JoinPlan> undecidedJoins = new ObjList<>();
     private final ObjList<JoinInput> undecidedSteps = new ObjList<>();
     private boolean isFullFatJoins;
+    private FunctionExpression removedSymbolEquality;
     // The id of the column columnSource() stopped at, in the plan it returned.
     private int sourceColumnId;
 
@@ -91,11 +93,13 @@ final class JoinOperatorPlanning implements Mutable {
         this.context = context;
         this.rowCopyPlanning = rowCopyPlanning;
         this.proof = proof;
+        this.keepResidualConjunct = conjunct -> conjunct != this.removedSymbolEquality && LogicalPlans.constantTruth(conjunct) != 1;
     }
 
     @Override
     public void clear() {
         keyColumnIds.clear();
+        removedSymbolEquality = null;
         undecidedInputIndexes.clear();
         undecidedJoins.clear();
         undecidedSteps.clear();
@@ -138,6 +142,45 @@ final class JoinOperatorPlanning implements Mutable {
      */
     static boolean isSymbolKeyMapped(JoinInput step) {
         return JoinKey.lookupKeyCount(step.getKeys()) == 1 && step.getKeys().getQuick(0).getMapping().isSlaveSymbolKey();
+    }
+
+    static boolean isWindowJoinSlaveOnly(BoundExpression expression, OutputSchema scope, int splitIndex) {
+        if (expression instanceof ColumnExpression column) {
+            return scope.getColumnIndexById(column.getColumnId()) >= splitIndex;
+        }
+        if (expression instanceof FunctionExpression call) {
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                if (!isWindowJoinSlaveOnly(call.argumentAt(i), scope, splitIndex)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Whether the window join step computes its aggregates in batches over contiguous slave column buffers: no residual
+     * filter remains, the step computes at least one aggregate, and every aggregate supports batch computation and
+     * reads only slave columns.
+     */
+    static boolean isWindowJoinVectorized(WindowJoinStep step) {
+        if (step.getResidualFilter() != null) {
+            return false;
+        }
+        final ObjList<FunctionExpression> aggregates = step.getAggregates();
+        if (aggregates.size() == 0) {
+            return false;
+        }
+        final OutputSchema scope = step.getScope();
+        final int splitIndex = scope.getColumnCount() - step.getSlave().getOutput().getColumnCount();
+        for (int i = 0, n = aggregates.size(); i < n; i++) {
+            final FunctionExpression aggregate = aggregates.getQuick(i);
+            if ((aggregate.getFunctionFlags() & BoundExpression.BATCH_COMPUTATION) == 0
+                    || !isWindowJoinSlaveOnly(aggregate, scope, splitIndex)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -330,8 +373,8 @@ final class JoinOperatorPlanning implements Mutable {
                     plan = windowJoin.getMaster();
                 }
                 case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FunctionSourcePlan _, HorizonJoinPlan _,
-                        JoinPlan _, ProjectPlan _, SampleByPlan _, ScanPlan _, SetOperationPlan _, SourceReadPlan _,
-                        WindowPlan _, FillPlan _ -> {
+                     JoinPlan _, ProjectPlan _, SampleByPlan _, ScanPlan _, SetOperationPlan _, SourceReadPlan _,
+                     WindowPlan _, FillPlan _ -> {
                     sourceColumnId = columnId;
                     return plan;
                 }
@@ -733,27 +776,44 @@ final class JoinOperatorPlanning implements Mutable {
                 throw SqlException.position(step.getPosition()).put("right side of window join must be a table, not sub-query");
             }
             step.setAlgorithm(!isParallel ? WindowJoinStep.Algorithm.SERIAL
-                    : isFilterStolen ? WindowJoinStep.Algorithm.PARALLEL_STOLEN_FILTER : WindowJoinStep.Algorithm.PARALLEL);
+                    : isFilterStolen ? WindowJoinStep.Algorithm.PARALLEL_STOLEN_FILTER : WindowJoinStep.Algorithm.PARALLEL,
+                    isWindowJoinVectorized(step));
         }
     }
 
     /**
      * Records the symbol key of the window join step, see {@link WindowJoinStep#getMasterSymbolKeyColumnId}, the first
      * conjunct of its filter that equates a master SYMBOL column with a slave one, see {@link #windowJoinSymbolEquality},
-     * when its window bounds are constant, and the filter it evaluates besides, see
+     * when its window bounds are constant, and the filter it evaluates besides, dropping constant-true conjuncts, see
      * {@link WindowJoinStep#getResidualFilter}.
      */
     private void planWindowJoinSymbolKey(WindowJoinPlan windowJoin, WindowJoinStep step) throws SqlException {
         final BoundExpression filter = step.getFilter();
-        final FunctionExpression equality = filter != null && !step.isDynamic() ? windowJoinSymbolEquality(windowJoin, step, filter) : null;
-        if (equality == null) {
-            step.setSymbolKey(-1, -1, filter);
+        if (filter == null) {
+            step.setSymbolKey(-1, -1, null);
             return;
         }
-        final int leftId = ((ColumnExpression) equality.argumentAt(0)).getColumnId();
-        final int rightId = ((ColumnExpression) equality.argumentAt(1)).getColumnId();
-        final boolean isLeftMaster = step.getScope().getColumnIndexById(leftId) < step.getScope().getColumnIndexById(rightId);
-        step.setSymbolKey(isLeftMaster ? leftId : rightId, isLeftMaster ? rightId : leftId, context.getRewriter().removeConjunct(filter, equality));
+        final FunctionExpression equality = !step.isDynamic() ? windowJoinSymbolEquality(windowJoin, step, filter) : null;
+        final int masterColumnId;
+        final int slaveColumnId;
+        if (equality == null) {
+            masterColumnId = -1;
+            slaveColumnId = -1;
+        } else {
+            final int leftId = ((ColumnExpression) equality.argumentAt(0)).getColumnId();
+            final int rightId = ((ColumnExpression) equality.argumentAt(1)).getColumnId();
+            final boolean isLeftMaster = step.getScope().getColumnIndexById(leftId) < step.getScope().getColumnIndexById(rightId);
+            masterColumnId = isLeftMaster ? leftId : rightId;
+            slaveColumnId = isLeftMaster ? rightId : leftId;
+        }
+        removedSymbolEquality = equality;
+        final BoundExpression residual;
+        try {
+            residual = context.getRewriter().retainConjuncts(filter, keepResidualConjunct);
+        } finally {
+            removedSymbolEquality = null;
+        }
+        step.setSymbolKey(masterColumnId, slaveColumnId, residual);
     }
 
     void setFullFatJoins(boolean isFullFatJoins) {

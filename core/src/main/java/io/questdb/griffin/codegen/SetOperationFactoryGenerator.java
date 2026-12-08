@@ -540,11 +540,11 @@ final class SetOperationFactoryGenerator {
     }
 
     /**
-     * Sorts a later UNION ALL branch into the requested timestamp order of the merge, by encoded keys when sorting by
-     * them is enabled: the branch sorts by its designated timestamp alone, which always encodes.
+     * Sorts a later UNION ALL branch into the requested timestamp order of the merge, comparing encoded keys when
+     * {@code isEncoded}, as operator planning records, see {@link SetOperationPlan#isEncoded()}.
      */
-    private RecordCursorFactory sortUnionBranch(GenerationFrame frame, RecordCursorFactory branch, SortPlan.Algorithm algorithm, int orderIndex,
-                                                SortDirection direction) throws SqlException {
+    private RecordCursorFactory sortUnionBranch(GenerationFrame frame, RecordCursorFactory branch, SortPlan.Algorithm algorithm,
+                                                boolean isEncoded, int orderIndex, SortDirection direction) throws SqlException {
         final ListColumnFilter branchSortKeys = frame.listColumnFilterB;
         final GenericRecordMetadata metadata;
         try {
@@ -554,7 +554,7 @@ final class SetOperationFactoryGenerator {
             Misc.free(branch, th);
             throw th;
         }
-        return sortGenerator.generateSort(metadata, branch, branchSortKeys, algorithm, configuration.isSqlOrderBySortEnabled(),
+        return sortGenerator.generateSort(metadata, branch, branchSortKeys, algorithm, isEncoded,
                 configuration.getSqlSortValueMaxBytes());
     }
 
@@ -657,7 +657,7 @@ final class SetOperationFactoryGenerator {
                 final int orderIndex = operation.getOutput().getColumnIndexById(operation.getRequestedOrderColumnId());
                 final RecordCursorFactory unsorted = right;
                 right = null;
-                right = sortUnionBranch(frame, unsorted, operation.getRightBranchSort(),
+                right = sortUnionBranch(frame, unsorted, operation.getRightBranchSort(), operation.isEncoded(),
                         orderIndex, operation.getRequestedOrderDirection());
             }
         } catch (Throwable th) {

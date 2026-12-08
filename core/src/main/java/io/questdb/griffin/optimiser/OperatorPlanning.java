@@ -199,8 +199,8 @@ final class OperatorPlanning implements Mutable {
                     plan = windowJoin.getMaster();
                 }
                 case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _,
-                        HorizonJoinPlan _, JoinPlan _, LatestByPlan _, LimitPlan _, ProjectPlan _, SampleByPlan _,
-                        SetOperationPlan _, SortPlan _, SourceReadPlan _, WindowPlan _ -> {
+                     HorizonJoinPlan _, JoinPlan _, LatestByPlan _, LimitPlan _, ProjectPlan _, SampleByPlan _,
+                     SetOperationPlan _, SortPlan _, SourceReadPlan _, WindowPlan _ -> {
                     return false;
                 }
             }
@@ -762,8 +762,8 @@ final class OperatorPlanning implements Mutable {
                     joinPlanning.isParallelHorizon((HorizonJoinPlan) aggregate.getChild(), hasParallelFunctions(aggregate), false);
             case null -> false;
             case DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _, JoinPlan _, LatestByPlan _,
-                    LimitPlan _, ProjectPlan _, SampleByPlan _, ScanPlan _, SetOperationPlan _, SortPlan _,
-                    SourceReadPlan _, WindowJoinPlan _, WindowPlan _ -> false;
+                 LimitPlan _, ProjectPlan _, SampleByPlan _, ScanPlan _, SetOperationPlan _, SortPlan _,
+                 SourceReadPlan _, WindowJoinPlan _, WindowPlan _ -> false;
         };
     }
 
@@ -1082,7 +1082,8 @@ final class OperatorPlanning implements Mutable {
         final boolean isRightOrdered = PhysicalProperties.isOrdered(right, orderIndex, requested, proof);
         final boolean isRightSorted = !isRightOrdered && isRightBranchSortable(operation, orderIndex);
         final boolean isMerged = proof.pinIf((isRightOrdered || isRightSorted) && PhysicalProperties.isOrdered(operation.getLeft(), orderIndex, requested, proof));
-        operation.setMerge(isMerged, isMerged && isRightSorted ? sortAlgorithm(right) : null);
+        final SortPlan.Algorithm rightSort = isMerged && isRightSorted ? sortAlgorithm(right) : null;
+        operation.setMerge(isMerged, rightSort, rightSort != null && configuration.isSqlOrderBySortEnabled());
         rowCopyPlanning.copyInput(operation, 1);
     }
 

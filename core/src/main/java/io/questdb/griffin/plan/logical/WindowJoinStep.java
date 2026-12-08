@@ -50,6 +50,7 @@ public final class WindowJoinStep implements PlanFactSource {
     private boolean isIncludePrevailing;
     private boolean isSymbolKeyPlanned;
     private boolean isTableSource;
+    private boolean isVectorized;
     private long lo;
     private BoundExpression loExpression;
     private int loPosition;
@@ -79,6 +80,7 @@ public final class WindowJoinStep implements PlanFactSource {
         isIncludePrevailing = false;
         isSymbolKeyPlanned = false;
         isTableSource = false;
+        isVectorized = false;
         lo = 0;
         loExpression = null;
         loPosition = 0;
@@ -253,6 +255,16 @@ public final class WindowJoinStep implements PlanFactSource {
         return isTableSource;
     }
 
+    /**
+     * Whether the step computes its aggregates in batches over contiguous slave column buffers, which operator
+     * planning records with the algorithm: no residual filter remains, the step computes at least one aggregate, and
+     * every aggregate supports batch computation and reads only slave columns.
+     */
+    public boolean isVectorized() {
+        PlanFacts.checkDecided(algorithm != null, "WindowJoinStep.isVectorized");
+        return isVectorized;
+    }
+
     public WindowJoinStep of(LogicalPlan slave, CharSequence masterAlias, CharSequence slaveAlias, boolean isIncludePrevailing, int position) {
         this.slave = Objects.requireNonNull(slave);
         this.masterAlias = masterAlias;
@@ -263,7 +275,13 @@ public final class WindowJoinStep implements PlanFactSource {
     }
 
     public void setAlgorithm(Algorithm algorithm) {
+        setAlgorithm(algorithm, false);
+    }
+
+    public void setAlgorithm(Algorithm algorithm, boolean isVectorized) {
+        assert algorithm != null || !isVectorized;
         this.algorithm = algorithm;
+        this.isVectorized = isVectorized;
     }
 
     public void setFilter(BoundExpression filter) {
@@ -317,6 +335,7 @@ public final class WindowJoinStep implements PlanFactSource {
         visitor.fact("hiTimeUnit", hiTimeUnit);
         visitor.fact("isIncludePrevailing", isIncludePrevailing);
         visitor.fact("isTableSource", isTableSource);
+        visitor.fact("isVectorized", isVectorized);
         visitor.fact("lo", lo);
         visitor.fact("loPosition", loPosition);
         visitor.fact("loSign", loSign);

@@ -34,6 +34,7 @@ public final class SetOperationPlan extends LogicalPlan {
     private final IntList castTypes = new IntList();
     private final IntList symbolColumns = new IntList();
     private boolean isCastRequired;
+    private boolean isEncoded;
     private boolean isHeadShared;
     private boolean isMerged;
     private boolean isSymbolRestorationRequired;
@@ -53,6 +54,7 @@ public final class SetOperationPlan extends LogicalPlan {
         operation = null;
         castTypes.clear();
         isCastRequired = false;
+        isEncoded = false;
         isHeadShared = false;
         isMerged = false;
         isSymbolRestorationRequired = false;
@@ -134,6 +136,16 @@ public final class SetOperationPlan extends LogicalPlan {
      */
     public boolean isCastRequired() {
         return isCastRequired;
+    }
+
+    /**
+     * Whether the sort of the right branch of a merged UNION ALL, see {@link #getRightBranchSort()}, compares encoded
+     * keys: sorting by encoded keys is enabled; the branch sorts by its designated timestamp alone, which always
+     * encodes.
+     */
+    public boolean isEncoded() {
+        checkPhysicalRead("SetOperationPlan.isEncoded");
+        return isEncoded;
     }
 
     /**
@@ -219,8 +231,14 @@ public final class SetOperationPlan extends LogicalPlan {
     }
 
     public void setMerge(boolean isMerged, SortPlan.Algorithm rightBranchSort) {
+        setMerge(isMerged, rightBranchSort, false);
+    }
+
+    public void setMerge(boolean isMerged, SortPlan.Algorithm rightBranchSort, boolean isEncoded) {
+        assert rightBranchSort != null || !isEncoded;
         this.isMerged = isMerged;
         this.rightBranchSort = rightBranchSort;
+        this.isEncoded = isEncoded;
     }
 
     public void setRequestedOrder(int columnId, SortDirection direction) {
@@ -235,6 +253,7 @@ public final class SetOperationPlan extends LogicalPlan {
         visitor.facts("castTypes", castTypes);
         visitor.facts("symbolColumns", symbolColumns);
         visitor.fact("isCastRequired", isCastRequired);
+        visitor.fact("isEncoded", isEncoded);
         visitor.fact("isHeadShared", isHeadShared);
         visitor.fact("isMerged", isMerged);
         visitor.fact("isSymbolRestorationRequired", isSymbolRestorationRequired);
