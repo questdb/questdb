@@ -3648,6 +3648,18 @@ public class CairoEngine implements Closeable, WriterSource {
         return tableNameRegistry.lockTableName(tableNameStr, dirName, tableId, isView, isMatView, isLiveView, isWal);
     }
 
+    /**
+     * Locks the table's writer pool entry, closing a pooled writer, so that no writer opens until
+     * {@link #unlockTableWriter(TableToken)}. See {@link WriterPool#lock(TableToken, String)}.
+     *
+     * @return null when locked, otherwise the reason it could not lock: the reason of the thread that owns the
+     * entry, or {@link WriterPool#OWNERSHIP_REASON_MISSING} when the table lock file cannot be locked
+     * @throws io.questdb.cairo.pool.ex.PoolClosedException when the pool has closed
+     */
+    public String lockTableWriter(TableToken tableToken, String lockReason) {
+        return writerPool.lock(tableToken, lockReason);
+    }
+
     public boolean lockWalWriters(TableToken tableToken) {
         return walWriterPool.lock(tableToken);
     }
@@ -4318,6 +4330,10 @@ public class CairoEngine implements Closeable, WriterSource {
 
     public void unlockTableName(TableToken tableToken) {
         tableNameRegistry.unlockTableName(tableToken);
+    }
+
+    public void unlockTableWriter(TableToken tableToken) {
+        writerPool.unlock(tableToken);
     }
 
     public void unlockWalPurgeJob() {
