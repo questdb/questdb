@@ -311,6 +311,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     // committed. Enforced in setHighestProcessedSequence as a last resort; the
     // upgrade processor's ack path must not attempt the advance to begin with.
     private boolean uncommittedDeferredRows;
+    private boolean lastResolvedAllReplicableUploaded;
     private boolean unreplicableErrorSent;
     private long unreplicableSequence = -1;
     // Commit batch: consecutive plain frames of one receive pass, of any tables, whose
@@ -556,18 +557,15 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                 continue;
             }
             final long pendingSeqTxn = pendingDurableSeqTxns.get(tableName);
-            final long coveredSeqTxn = resolveCoveredSeqTxn(registry, isReplicatedPrimary, tableName, incarnation, pendingSeqTxn);
-            if (coveredSeqTxn < pendingSeqTxn) {
-                if (!isReplicatedPrimary
-                        || !isAllReplicableWorkUploaded(registry, tableName, incarnation, pendingSeqTxn, true)) {
-                    isDurableProgressSnapshotFullyUploaded = false;
-                }
+            final long coveredSeqTxn = resolveCoveredSeqTxn(registry, isReplicatedPrimary, tableName, incarnation, pendingSeqTxn, isReplicatedPrimary);
+            if (!lastResolvedAllReplicableUploaded) {
+                isDurableProgressSnapshotFullyUploaded = false;
             }
             if (coveredSeqTxn > lastDurableSeqTxns.get(tableName)) {
                 durableProgressSnapshot.put(tableName, coveredSeqTxn);
             }
             if (hasAdditiveLocalStream) {
-                final long localSeqTxn = resolveCoveredSeqTxn(registry, false, tableName, incarnation, pendingSeqTxn);
+                final long localSeqTxn = resolveCoveredSeqTxn(registry, false, tableName, incarnation, pendingSeqTxn, false);
                 if (localSeqTxn > lastLocalDurableSeqTxns.get(tableName)) {
                     localDurableProgressSnapshot.put(tableName, localSeqTxn);
                 }
@@ -1262,11 +1260,9 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                 return false;
             }
             final long pendingSeqTxn = pendingDurableSeqTxns.get(tableName);
-            if (resolveCoveredSeqTxn(registry, isReplicatedTier, tableName, incarnation, pendingSeqTxn) < pendingSeqTxn) {
-                if (!isReplicatedTier
-                        || !isAllReplicableWorkUploaded(registry, tableName, incarnation, pendingSeqTxn, false)) {
-                    return false;
-                }
+            resolveCoveredSeqTxn(registry, isReplicatedTier, tableName, incarnation, pendingSeqTxn, false);
+            if (!lastResolvedAllReplicableUploaded) {
+                return false;
             }
         }
         return true;
@@ -1634,6 +1630,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         unreplicableTableName.clear();
         unreplicableSequence = -1;
         unreplicableErrorSent = false;
+        lastResolvedAllReplicableUploaded = false;
         releaseIncarnations();
         // A pooled context must not keep the staging memory.
         freeStagedFrame();
@@ -2686,27 +2683,61 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             boolean isReplicatedTier,
             CharSequence tableName,
             TableIncarnation current,
-            long pendingSeqTxn
+            long pendingSeqTxn,
+            boolean recordUnreplicable
     ) {
         long coveredSeqTxn = -1;
+        boolean blockedByRetired = false;
+        lastResolvedAllReplicableUploaded = true;
         for (int i = 0, n = retiredIncarnations.size(); i < n; i++) {
             final TableIncarnation retired = retiredIncarnations.getQuick(i);
             if (Chars.equals(retired.tableName, tableName)) {
+                final long frontier = readFrontier(registry, isReplicatedTier, retired.dirName);
                 final long retiredCoveredSeqTxn = toCoveredSeqTxn(
-                        readFrontier(registry, isReplicatedTier, retired.dirName),
+                        frontier,
                         retired.seqTxnOffset,
                         retired.highestWireSeqTxn
                 );
-                coveredSeqTxn = Math.max(coveredSeqTxn, retiredCoveredSeqTxn);
+                if (!blockedByRetired) {
+                    coveredSeqTxn = Math.max(coveredSeqTxn, retiredCoveredSeqTxn);
+                }
                 if (retiredCoveredSeqTxn < retired.highestWireSeqTxn) {
-                    return coveredSeqTxn;
+                    if (!isReplicatedTier) {
+                        lastResolvedAllReplicableUploaded = false;
+                        return coveredSeqTxn;
+                    }
+                    final long pendingRaw = retired.highestWireSeqTxn - retired.seqTxnOffset;
+                    final long ceiling = registry.getReplicatedDurableCeiling(retired.dirName);
+                    if (pendingRaw <= ceiling || (ceiling >= 0 && frontier < ceiling)) {
+                        lastResolvedAllReplicableUploaded = false;
+                        return coveredSeqTxn;
+                    }
+                    if (recordUnreplicable) {
+                        recordUnreplicableWork(tableName, retired.lastCommittedSequence);
+                    }
+                    blockedByRetired = true;
                 }
             }
         }
-        return Math.max(
-                coveredSeqTxn,
-                toCoveredSeqTxn(readFrontier(registry, isReplicatedTier, current.dirName), current.seqTxnOffset, pendingSeqTxn)
-        );
+        final long frontier = readFrontier(registry, isReplicatedTier, current.dirName);
+        final long currentCoveredSeqTxn = toCoveredSeqTxn(frontier, current.seqTxnOffset, pendingSeqTxn);
+        if (!blockedByRetired) {
+            coveredSeqTxn = Math.max(coveredSeqTxn, currentCoveredSeqTxn);
+        }
+        if (currentCoveredSeqTxn < pendingSeqTxn) {
+            if (!isReplicatedTier) {
+                lastResolvedAllReplicableUploaded = false;
+            } else {
+                final long pendingRaw = pendingSeqTxn - current.seqTxnOffset;
+                final long ceiling = registry.getReplicatedDurableCeiling(current.dirName);
+                if (pendingRaw <= ceiling || (ceiling >= 0 && frontier < ceiling)) {
+                    lastResolvedAllReplicableUploaded = false;
+                } else if (recordUnreplicable) {
+                    recordUnreplicableWork(tableName, current.lastCommittedSequence);
+                }
+            }
+        }
+        return coveredSeqTxn;
     }
 
     // A connection granted the replicated tier waits for each commit to replicate. A table that
@@ -2778,45 +2809,6 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
 
     public void markUnreplicableErrorSent() {
         unreplicableErrorSent = true;
-    }
-
-    private boolean isAllReplicableWorkUploaded(
-            DurableAckRegistry registry,
-            CharSequence tableName,
-            TableIncarnation current,
-            long pendingSeqTxn,
-            boolean recordUnreplicable
-    ) {
-        for (int i = 0, n = retiredIncarnations.size(); i < n; i++) {
-            final TableIncarnation retired = retiredIncarnations.getQuick(i);
-            if (Chars.equals(retired.tableName, tableName)) {
-                final long frontier = readFrontier(registry, true, retired.dirName);
-                final long pendingRaw = retired.highestWireSeqTxn - retired.seqTxnOffset;
-                if (frontier == DurableAckRegistry.TABLE_GONE || frontier >= pendingRaw) {
-                    continue;
-                }
-                final long ceiling = registry.getReplicatedDurableCeiling(retired.dirName);
-                if (pendingRaw <= ceiling || (ceiling >= 0 && frontier < ceiling)) {
-                    return false;
-                }
-                if (recordUnreplicable) {
-                    recordUnreplicableWork(tableName, retired.lastCommittedSequence);
-                }
-            }
-        }
-        final long frontier = readFrontier(registry, true, current.dirName);
-        final long pendingRaw = pendingSeqTxn - current.seqTxnOffset;
-        if (frontier == DurableAckRegistry.TABLE_GONE || frontier >= pendingRaw) {
-            return true;
-        }
-        final long ceiling = registry.getReplicatedDurableCeiling(current.dirName);
-        if (pendingRaw <= ceiling || (ceiling >= 0 && frontier < ceiling)) {
-            return false;
-        }
-        if (recordUnreplicable) {
-            recordUnreplicableWork(tableName, current.lastCommittedSequence);
-        }
-        return true;
     }
 
     private void recordUnreplicableWork(CharSequence tableName, long committedSequence) {

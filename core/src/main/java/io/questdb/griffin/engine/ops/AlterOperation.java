@@ -213,7 +213,7 @@ public class AlterOperation extends AbstractOperation implements Mutable {
     }
 
     @Override
-    public void authorize() {
+    protected void authorize0() {
         final SecurityContext securityContext = this.securityContext;
         if (securityContext == null) {
             throw CairoException.nonCritical()
@@ -253,12 +253,9 @@ public class AlterOperation extends AbstractOperation implements Mutable {
                     securityContext.authorizeAlterMatViewSetRefreshType(tableToken);
             case FORCE_REINDEX -> securityContext.authorizeTableReindex(tableToken, getAuthColumnNames());
             case EXTENSION -> authorizeExtension(securityContext);
-            case DO_NOTHING, RENAME_TABLE -> {
-                // RENAME_TABLE is authorized by the engine directly.
+            default -> {
+                // DO_NOTHING, RENAME_TABLE (handled by engine directly); unknown commands fail in apply/deserialization.
             }
-            default -> throw CairoException.critical(0)
-                    .put("invalid alter table command [code=").put(command)
-                    .put(", table=").put(tableToken.getTableName()).put(']');
         }
     }
 

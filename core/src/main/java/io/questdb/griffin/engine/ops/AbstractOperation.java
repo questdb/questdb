@@ -45,6 +45,7 @@ public abstract class AbstractOperation implements AsyncWriterCommand, QuietClos
     int tableNamePosition;
     @Nullable
     TableToken tableToken;
+    private boolean authorized;
     private String cmdName;
     private int cmdType;
     private long correlationId;
@@ -59,10 +60,22 @@ public abstract class AbstractOperation implements AsyncWriterCommand, QuietClos
     }
 
     /**
-     * Authorizes the operation against the current security context.
-     * Cached operations must be re-authorized on every execution.
+     * Authorizes the operation against the current security context, at most once per
+     * {@link #withContext(SqlExecutionContext)} / {@link #withSecurityContext(SecurityContext)}
+     * binding. Cached operations must be re-authorized on every execution.
      */
-    public abstract void authorize();
+    public final void authorize() {
+        if (authorized) {
+            return;
+        }
+        authorize0();
+        authorized = true;
+    }
+
+    /**
+     * Performs the operation-specific authorization check against {@link #securityContext}.
+     */
+    protected abstract void authorize0();
 
     /**
      * Prepares one execution of the operation, on the thread that executes it, before the dispatcher takes
@@ -78,6 +91,7 @@ public abstract class AbstractOperation implements AsyncWriterCommand, QuietClos
     }
 
     public void clearSecurityContext() {
+        authorized = false;
         securityContext = Misc.clear(securityContext);
     }
 
@@ -157,11 +171,13 @@ public abstract class AbstractOperation implements AsyncWriterCommand, QuietClos
     }
 
     public void withContext(@NotNull SqlExecutionContext sqlExecutionContext) {
+        this.authorized = false;
         this.sqlExecutionContext = sqlExecutionContext;
         this.securityContext = sqlExecutionContext.getSecurityContext();
     }
 
     public void withSecurityContext(@Nullable SecurityContext securityContext) {
+        this.authorized = false;
         this.securityContext = securityContext;
     }
 
@@ -177,6 +193,7 @@ public abstract class AbstractOperation implements AsyncWriterCommand, QuietClos
             long tableVersion,
             int tableNamePosition
     ) {
+        this.authorized = false;
         this.cmdType = cmdType;
         this.cmdName = cmdName;
         this.tableToken = tableToken;

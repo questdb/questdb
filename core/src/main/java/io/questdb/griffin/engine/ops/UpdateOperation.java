@@ -83,7 +83,7 @@ public class UpdateOperation extends AbstractOperation {
     }
 
     @Override
-    public void authorize() {
+    protected void authorize0() {
         final SecurityContext securityContext = this.securityContext;
         if (securityContext == null) {
             throw CairoException.nonCritical()
