@@ -442,10 +442,11 @@ public class ViewWalWriterTest extends AbstractCairoTest {
             // one of the initial version ends with them, as the event an earlier release writes does.
             final LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies = getDependencies();
             final int walId;
+            final long seqTxn;
             try (ViewWalWriter writer = engine.getViewWalWriter(viewToken)) {
                 walId = writer.getWalId();
                 writer.replaceViewDefinition("select id from base_table", dependencies, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION);
-                writer.replaceViewDefinition("select name from base_table", dependencies, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION_INITIAL);
+                seqTxn = writer.replaceViewDefinition("select name from base_table", dependencies, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION_INITIAL);
             }
             try (Path path = new Path(); WalEventReader walEventReader = new WalEventReader(configuration)) {
                 path.of(configuration.getDbRoot()).concat(viewToken).concat("wal").put(walId).slash().put(0);
@@ -461,16 +462,36 @@ public class ViewWalWriterTest extends AbstractCairoTest {
             // The WAL apply job records the definition in the version of its event, as a replica does, in memory and
             // in the definition file a restart reads back.
             drainWalAndViewQueues();
-            final ViewDefinition applied = engine.getViewGraph().getViewDefinition(viewToken);
-            assertEquals("select name from base_table", applied.getViewSql());
-            assertEquals(ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION_INITIAL, applied.getFormatVersion());
-            try (BlockFileReader reader = new BlockFileReader(configuration); Path path = new Path()) {
-                path.of(configuration.getDbRoot());
-                final ViewDefinition stored = new ViewDefinition();
-                ViewDefinition.readFrom(stored, reader, path, path.size(), viewToken);
-                assertEquals("select name from base_table", stored.getViewSql());
-                assertEquals(ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION_INITIAL, stored.getFormatVersion());
+            assertAppliedDefinition(viewToken, "select name from base_table", seqTxn, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION_INITIAL);
+        });
+    }
+
+    @Test
+    public void testViewDefinitionFormatVersionOfAppliedEvents() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base_table (id INT, name STRING)");
+            execute("CREATE VIEW test_view AS SELECT * FROM base_table");
+            drainWalAndViewQueues();
+            final TableToken viewToken = engine.verifyTableName("test_view");
+            final LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies = getDependencies();
+
+            // The WAL apply job records each view event in the version the event carries, as a replica does: first
+            // a definition an earlier release recorded, whose sub-queries read their tables as the reader, then the
+            // one ALTER VIEW records once the primary runs this build, whose sub-queries read through the view.
+            long seqTxn;
+            try (ViewWalWriter writer = engine.getViewWalWriter(viewToken)) {
+                seqTxn = writer.replaceViewDefinition("SELECT name FROM base_table", dependencies, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION_INITIAL);
             }
+            drainWalAndViewQueues();
+            assertAppliedDefinition(viewToken, "SELECT name FROM base_table", seqTxn, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION_INITIAL);
+            assertFalse(engine.getViewGraph().getViewDefinition(viewToken).hasSubQueryReads());
+
+            try (ViewWalWriter writer = engine.getViewWalWriter(viewToken)) {
+                seqTxn = writer.replaceViewDefinition("SELECT id FROM base_table", dependencies, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION);
+            }
+            drainWalAndViewQueues();
+            assertAppliedDefinition(viewToken, "SELECT id FROM base_table", seqTxn, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION);
+            assertTrue(engine.getViewGraph().getViewDefinition(viewToken).hasSubQueryReads());
         });
     }
 
@@ -599,6 +620,23 @@ public class ViewWalWriterTest extends AbstractCairoTest {
                 assertTrue(readColumns.contains("name"));
             }
         });
+    }
+
+    // Asserts the definition the WAL apply job recorded for the view, in memory and in the definition file a restart
+    // reads back.
+    private static void assertAppliedDefinition(TableToken viewToken, String viewSql, long seqTxn, int formatVersion) {
+        final ViewDefinition applied = engine.getViewGraph().getViewDefinition(viewToken);
+        assertEquals(viewSql, applied.getViewSql());
+        assertEquals(seqTxn, applied.getSeqTxn());
+        assertEquals(formatVersion, applied.getFormatVersion());
+        try (BlockFileReader reader = new BlockFileReader(configuration); Path path = new Path()) {
+            path.of(configuration.getDbRoot());
+            final ViewDefinition stored = new ViewDefinition();
+            ViewDefinition.readFrom(stored, reader, path, path.size(), viewToken);
+            assertEquals(viewSql, stored.getViewSql());
+            assertEquals(seqTxn, stored.getSeqTxn());
+            assertEquals(formatVersion, stored.getFormatVersion());
+        }
     }
 
     private static @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> getDependencies() {

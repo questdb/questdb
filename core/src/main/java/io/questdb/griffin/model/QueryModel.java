@@ -236,6 +236,10 @@ public class QueryModel implements IQueryModel {
     private ExpressionNode viewNameExpr;
     private ExpressionNode whereClause;
 
+    private QueryModel() {
+        joinModels.add(this);
+    }
+
     /**
      * Returns the name a model reads its table through when the view name viewNameExpr reaches it: that name, or, when
      * the model expands a view, see originatingViewNameExpr, whose read sets one of the variables of that view, the
@@ -263,10 +267,6 @@ public class QueryModel implements IQueryModel {
         }
         assert view.overriddenViewNameExpr() != null : "the parser gives the name of every view it expands an overridden twin";
         return view.overriddenViewNameExpr();
-    }
-
-    private QueryModel() {
-        joinModels.add(this);
     }
 
     @Override

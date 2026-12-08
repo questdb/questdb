@@ -34,7 +34,6 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.view.ViewDefinition;
-import io.questdb.cairo.wal.ViewWalWriter;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
@@ -3646,8 +3645,8 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
             // An earlier release recorded the views with the columns their sub-queries name, or, later, with none of
             // the columns their sub-queries read. Either way the sub-queries read their tables as the reader, as in
             // that release, until ALTER VIEW records the views again, also once a restart reads the definitions back.
-            recordEarlierReleaseDefinition("v_table", "x:a,k", "y:c,k");
-            recordEarlierReleaseDefinition("v_view", "v_inner", "x:a,k", "y");
+            recordEarlierReleaseViewDefinition("v_table", "x:a,k", "y:c,k");
+            recordEarlierReleaseViewDefinition("v_view", "v_inner", "x:a,k", "y");
             for (String viewName : new String[]{"v_table", "v_view"}) {
                 Assert.assertFalse(viewName, getViewDefinition(viewName).hasSubQueryReads());
                 Assert.assertEquals(viewName, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION_INITIAL, storedDefinitionOf(viewName).getFormatVersion());
@@ -4106,30 +4105,6 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
 
     private static String print(SqlExecutionContext context, String sql) throws Exception {
         return TestUtils.printSqlToString(engine, context, sql, new StringSink());
-    }
-
-    // Gives the view the definition an earlier release recorded, with its SQL and the dependencies, each "table" or
-    // "table:column,...", in the format version of such a definition, which has no version block, see
-    // ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION_INITIAL. An upgrade keeps the definition as it is. The WAL event of
-    // the definition carries the version, and its apply records the definition as a replica does, see ApplyWal2TableJob.
-    private static void recordEarlierReleaseDefinition(String viewName, String... dependencies) {
-        final LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencyMap = new LowerCaseCharSequenceObjHashMap<>();
-        for (String dependency : dependencies) {
-            final int colon = dependency.indexOf(':');
-            final LowerCaseCharSequenceHashSet columns = new LowerCaseCharSequenceHashSet();
-            if (colon > -1) {
-                for (String column : dependency.substring(colon + 1).split(",")) {
-                    columns.add(column);
-                }
-            }
-            dependencyMap.put(colon > -1 ? dependency.substring(0, colon) : dependency, columns);
-        }
-        final ViewDefinition current = getViewDefinition(viewName);
-        Assert.assertNotNull(viewName, current);
-        try (ViewWalWriter walWriter = engine.getViewWalWriter(current.getViewToken())) {
-            walWriter.replaceViewDefinition(current.getViewSql(), dependencyMap, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION_INITIAL);
-        }
-        drainWalAndViewQueues();
     }
 
     // Records the SELECT as the definition of the view v with CREATE VIEW, and as the definition ALTER VIEW and
