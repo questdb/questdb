@@ -69,7 +69,9 @@ import java.util.stream.Stream;
  * the columns that reference it;</li>
  * <li>{@code strings}: a memoized STRING expression;</li>
  * <li>{@code asofJoin}: a no-key ASOF join whose slave is a projection with a memoized timestamp,
- * which the join reads through both of the slave cursor's records.</li>
+ * which the join reads through both of the slave cursor's records;</li>
+ * <li>{@code asofCostly}: the same join over a timestamp that is costly to compute. The join reads
+ * the timestamp of every slave row through both records, and each record computes its own.</li>
  * </ul>
  */
 @State(Scope.Benchmark)
@@ -81,7 +83,7 @@ import java.util.stream.Stream;
 public class MemoizedProjectionBenchmark {
     private static final int ROWS = 1_000_000;
 
-    @Param({"longs", "strings", "asofJoin"})
+    @Param({"longs", "strings", "asofJoin", "asofCostly"})
     public String shape;
 
     private SqlCompilerImpl compiler;
@@ -144,6 +146,13 @@ public class MemoizedProjectionBenchmark {
         final String sql = switch (shape) {
             case "longs" -> "SELECT x * 2 a, a + 1 a1, x * 3 b, b + 1 b1, x * 5 c, c + 1 c1 FROM tab";
             case "strings" -> "SELECT concat('s', x::string) s, s || '!' s1 FROM tab";
+            case "asofCostly" -> """
+                    WITH shifted AS ((
+                        SELECT to_timestamp(to_str(dateadd('T', 1, ts), 'yyyy-MM-ddTHH:mm:ss.SSSUUU'), 'yyyy-MM-ddTHH:mm:ss.SSSUUU') sts, x * 2 a
+                        FROM tab
+                    ) TIMESTAMP(sts))
+                    SELECT tab.ts, sts, tab.ts - sts age, a + sts::long a1 FROM tab ASOF JOIN shifted
+                    """;
             default -> """
                     WITH shifted AS ((SELECT dateadd('T', 1, ts) sts, x * 2 a FROM tab) TIMESTAMP(sts))
                     SELECT tab.ts, sts, tab.ts - sts age, a + sts::long a1 FROM tab ASOF JOIN shifted
