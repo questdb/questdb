@@ -190,13 +190,13 @@ public class EarlyExitGroupByDetectionTest extends AbstractCairoTest {
                 "101", ColumnType.LONG, ColumnType.DECIMAL
         );
         final QueryRunner.Outcome nonFusedCastError = QueryRunner.Outcome.error(
-                castError, "inconvertible", false, false
+                castError, "inconvertible", false, false, false
         );
         final QueryRunner.Outcome fusedCastError = QueryRunner.Outcome.error(
-                castError, "inconvertible", false, true
+                castError, "inconvertible", false, true, false
         );
         final QueryRunner.Outcome nonFusedRuntimeError = QueryRunner.Outcome.error(
-                new RuntimeException("boom"), "boom", false, false
+                new RuntimeException("boom"), "boom", false, false, false
         );
 
         // Non-fused ImplicitCastException vs succeeding empty-INNER fused plan is skipped in either order.
