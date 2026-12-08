@@ -122,9 +122,9 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
     private static final int COLUMN_CHUNK_STAT_FLAGS_OFF = 2;
     private static final int COLUMN_CHUNK_TOTAL_COMPRESSED_OFF = 24;
     private static final int COLUMN_DESCRIPTOR_SIZE = 32;
-    // Optional footer flag, section [u32 keyEnd; 2 * rowGroupCount][u8 keys][i64 dedupSortVersion; rowGroupCount]:
-    // the first and last dedup key of each row group, then the dedup version whose keys sort each row group within
-    // equal designated timestamps, DEDUP_SORT_VERSION_UNSET for no claim. The versions end the section.
+    // Optional footer flag, section [u32 keyOffsetShifted; rowGroupCount][i64 dedupSortVersion; rowGroupCount]:
+    // shifted out-of-line offset (0 if none) of each row group's first/last dedup keys, then the dedup version whose
+    // keys sort each row group within equal designated timestamps, DEDUP_SORT_VERSION_UNSET for no claim.
     private static final long DEDUP_SORT_VERSION_FOOTER_FLAG = 1L << 3;
     // Column descriptor layout (32B each, starting at header offset 24)
     private static final int COL_DESC_COL_TYPE_OFF = 12;
@@ -1166,22 +1166,22 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
         final boolean hasIndexRowMap = (footerFeatureFlags & INDEX_ROW_MAP_FOOTER_FLAG) != 0;
         final long indexRowMapSize = hasIndexRowMap ? Long.BYTES + rowGroupCountLong * Long.BYTES : 0;
         final boolean hasDedupSortVersions = (footerFeatureFlags & DEDUP_SORT_VERSION_FOOTER_FLAG) != 0;
+        final long dedupSortKeyOffsetsSize = hasDedupSortVersions ? rowGroupCountLong * Integer.BYTES : 0;
         final long dedupSortVersionsSize = hasDedupSortVersions ? rowGroupCountLong * Long.BYTES : 0;
-        // The dedup sort section also holds the key ends and the variable-size keys before its versions.
-        final long dedupSortSectionMinSize = hasDedupSortVersions ? 2 * rowGroupCountLong * Long.BYTES : 0;
+        final long dedupSortSectionSize = dedupSortKeyOffsetsSize + dedupSortVersionsSize;
         long knownOptionalFeatureFlags = featureFlags & OPTIONAL_FEATURE_MASK;
         long knownOptionalFooterFeatureFlags = footerFeatureFlags & OPTIONAL_FEATURE_MASK & ~DEDUP_SORT_VERSION_FOOTER_FLAG;
-        final long expectedFooterLength = baseFooterLength + dedupSortSectionMinSize + indexRowMapSize;
+        final long expectedFooterLength = baseFooterLength + dedupSortSectionSize + indexRowMapSize;
         if (knownOptionalFeatureFlags == 0
                 && knownOptionalFooterFeatureFlags == 0
-                && (hasDedupSortVersions ? currentFooterLength < expectedFooterLength : currentFooterLength != expectedFooterLength)) {
+                && currentFooterLength != expectedFooterLength) {
             throw CairoException.critical(0)
                     .put("unexpected _pm footer feature bytes [expected=").put(expectedFooterLength)
                     .put(", actual=").put(currentFooterLength)
                     .put(']');
         }
         // Footer-flag sections sit in ascending bit order and end at the CRC, which sits at the end of the
-        // footer length: the index row map (bit 32) is last, the dedup sort versions (bit 3) precede it.
+        // footer length: the index row map (bit 32) is last, the dedup sort section (bit 3) precedes it.
         final long entriesEndOffset = currentOffset + FOOTER_FIXED_SIZE + rowGroupCountLong * ROW_GROUP_ENTRY_SIZE;
         long indexRowMapAddr = 0;
         if (hasIndexRowMap) {
@@ -1197,15 +1197,15 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
         }
         long dedupSortVersionsAddr = 0;
         if (hasDedupSortVersions) {
-            final long dedupSortVersionsOffset = currentOffset + currentFooterLength - Integer.BYTES - indexRowMapSize - dedupSortVersionsSize;
-            if (dedupSortVersionsOffset < entriesEndOffset) {
+            final long dedupSortSectionOffset = currentOffset + currentFooterLength - Integer.BYTES - indexRowMapSize - dedupSortSectionSize;
+            if (dedupSortSectionOffset < entriesEndOffset) {
                 throw CairoException.critical(0)
                         .put("invalid _pm dedup sort versions [rowGroupCount=").put(rowGroupCount)
                         .put(", footerOffset=").put(currentOffset)
                         .put(", footerLength=").put(currentFooterLength)
                         .put(']');
             }
-            dedupSortVersionsAddr = addr + dedupSortVersionsOffset;
+            dedupSortVersionsAddr = addr + dedupSortSectionOffset + dedupSortKeyOffsetsSize;
         }
 
         long minBlockSize = ROW_GROUP_BLOCK_HEADER_SIZE + (long) columnCount * COLUMN_CHUNK_SIZE;

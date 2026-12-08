@@ -32,8 +32,7 @@ use crate::parquet_meta_err;
 use crate::reader::ParquetMetaReader;
 use crate::row_group::RowGroupBlockBuilder;
 use crate::types::{
-    ColumnFlags, FooterFeatureFlags, SeqTxn, BLOCK_ALIGNMENT, BLOCK_ALIGNMENT_SHIFT,
-    COLUMN_CHUNK_SIZE, FOOTER_CHECKSUM_SIZE, FOOTER_TRAILER_SIZE, HEADER_CRC_AREA_OFF,
+    ColumnFlags, FooterFeatureFlags, SeqTxn, BLOCK_ALIGNMENT_SHIFT, COLUMN_CHUNK_SIZE, FOOTER_CHECKSUM_SIZE, FOOTER_TRAILER_SIZE, HEADER_CRC_AREA_OFF,
     HEADER_PARQUET_META_FILE_SIZE_OFF,
 };
 
@@ -223,11 +222,14 @@ impl ParquetMetaWriter {
         // and bloom filter header section if applicable).
         self.header_builder.write_to(&mut buf);
 
-        // Write row group blocks (8-byte aligned).
+        // Write row group blocks (8-byte aligned), appending each block's out-of-line
+        // dedup boundary keys once when present.
         let mut block_offsets: Vec<u64> = Vec::with_capacity(self.row_groups.len());
+        let mut dedup_sort_key_offsets: Vec<u32> = Vec::with_capacity(self.row_groups.len());
         for rg in &self.row_groups {
-            let offset = rg.write_to(&mut buf);
-            block_offsets.push(offset as u64);
+            let (offset, key_offset) = rg.write_block_at(&mut buf, 0, true)?;
+            block_offsets.push(offset);
+            dedup_sort_key_offsets.push(key_offset);
         }
 
         // Build the bloom filter footer section if applicable.
@@ -258,12 +260,7 @@ impl ParquetMetaWriter {
                 .map(RowGroupBlockBuilder::dedup_sort_version)
                 .collect(),
         );
-        fb.set_dedup_sort_keys(
-            self.row_groups
-                .iter()
-                .map(|builder| builder.dedup_sort_keys().clone())
-                .collect(),
-        );
+        fb.set_dedup_sort_key_offsets(dedup_sort_key_offsets);
         fb.validate_dedup_sort_versions()?;
         fb.write_to(&mut buf);
 
@@ -371,8 +368,9 @@ pub struct ParquetMetaUpdateWriter<'a> {
     prior_num_rows: Vec<u64>,
     /// Dedup sort version of each committed row group, unset resolved.
     prior_dedup_sort_versions: Vec<i64>,
-    /// First and last dedup key of each committed row group, empty when it stores none.
-    prior_dedup_sort_keys: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Shifted (`>> BLOCK_ALIGNMENT_SHIFT`) out-of-line boundary key offset of each
+    /// committed row group, `0` when it stores none.
+    prior_dedup_sort_key_offsets: Vec<u32>,
     /// First index row of each committed row group, identity map resolved.
     prior_index_row_lo: Vec<u64>,
     /// Index rows the committed footer covers, identity map resolved.
@@ -432,7 +430,7 @@ impl<'a> ParquetMetaUpdateWriter<'a> {
         let mut prior_block_offsets = Vec::with_capacity(rg_count);
         let mut prior_num_rows = Vec::with_capacity(rg_count);
         let mut prior_dedup_sort_versions = Vec::with_capacity(rg_count);
-        let mut prior_dedup_sort_keys = Vec::with_capacity(rg_count);
+        let mut prior_dedup_sort_key_offsets = Vec::with_capacity(rg_count);
         let mut prior_index_row_lo = Vec::with_capacity(rg_count);
         let mut cumulative_rows = 0u64;
         for i in 0..rg_count {
@@ -441,13 +439,8 @@ impl<'a> ParquetMetaUpdateWriter<'a> {
             let num_rows = reader.row_group(i)?.num_rows();
             prior_num_rows.push(num_rows);
             prior_dedup_sort_versions.push(footer.row_group_dedup_sort_version(i)?);
-            prior_dedup_sort_keys.push(
-                footer
-                    .row_group_dedup_sort_keys(i)?
-                    .map_or((Vec::new(), Vec::new()), |(first, last)| {
-                        (first.to_vec(), last.to_vec())
-                    }),
-            );
+            let key_abs_off = footer.row_group_dedup_sort_key_offset_in_pm(i)?;
+            prior_dedup_sort_key_offsets.push((key_abs_off >> BLOCK_ALIGNMENT_SHIFT) as u32);
             prior_index_row_lo.push(footer.row_group_index_row_lo(i)?.unwrap_or(cumulative_rows));
             cumulative_rows = cumulative_rows.saturating_add(num_rows);
         }
@@ -512,7 +505,7 @@ impl<'a> ParquetMetaUpdateWriter<'a> {
             prior_block_offsets,
             prior_num_rows,
             prior_dedup_sort_versions,
-            prior_dedup_sort_keys,
+            prior_dedup_sort_key_offsets,
             prior_index_row_lo,
             prior_index_row_count,
             is_index_row_map_dropped: false,
@@ -531,17 +524,6 @@ impl<'a> ParquetMetaUpdateWriter<'a> {
             .map(|entry| match entry {
                 RowGroupEntry::Existing { src } => self.prior_dedup_sort_versions[*src],
                 RowGroupEntry::New(builder) => builder.dedup_sort_version(),
-            })
-            .collect()
-    }
-
-    /// Reused row groups keep their committed dedup keys; new blocks carry their builder's.
-    fn resolve_dedup_sort_keys(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
-        self.entries
-            .iter()
-            .map(|entry| match entry {
-                RowGroupEntry::Existing { src } => self.prior_dedup_sort_keys[*src].clone(),
-                RowGroupEntry::New(builder) => builder.dedup_sort_keys().clone(),
             })
             .collect()
     }
@@ -801,31 +783,21 @@ impl<'a> ParquetMetaUpdateWriter<'a> {
 
         // Write new/replaced row group blocks and collect final offsets.
         let mut final_offsets: Vec<u64> = Vec::with_capacity(self.entries.len());
+        let mut final_dedup_sort_key_offsets: Vec<u32> = Vec::with_capacity(self.entries.len());
         for entry in &self.entries {
             match entry {
                 RowGroupEntry::Existing { src } => {
                     final_offsets.push(self.prior_block_offsets[*src]);
+                    final_dedup_sort_key_offsets.push(self.prior_dedup_sort_key_offsets[*src]);
                 }
                 RowGroupEntry::New(builder) => {
-                    // Pad relative to the absolute file position.
-                    let abs_len = append_start + append_buf.len();
-                    let padding = (BLOCK_ALIGNMENT - (abs_len % BLOCK_ALIGNMENT)) % BLOCK_ALIGNMENT;
-                    append_buf.extend(std::iter::repeat_n(0u8, padding));
-
-                    let abs_offset = append_start + append_buf.len();
-                    // Write the block content directly (no extra alignment since
-                    // we already padded).
-                    append_buf.extend_from_slice(&builder.num_rows.to_le_bytes());
-                    for chunk in &builder.chunks {
-                        let bytes: &[u8; 64] = unsafe {
-                            &*(chunk as *const super::column_chunk::ColumnChunkRaw
-                                as *const [u8; 64])
-                        };
-                        append_buf.extend_from_slice(bytes);
-                    }
-                    append_buf.extend_from_slice(&builder.out_of_line);
-
-                    final_offsets.push(abs_offset as u64);
+                    let (abs_offset, key_offset) = builder.write_block_at(
+                        &mut append_buf,
+                        append_start,
+                        !self.is_dedup_sort_dropped,
+                    )?;
+                    final_offsets.push(abs_offset);
+                    final_dedup_sort_key_offsets.push(key_offset);
                 }
             }
         }
@@ -942,10 +914,10 @@ impl<'a> ParquetMetaUpdateWriter<'a> {
         fb.validate_scratchpad()?;
         if self.is_dedup_sort_dropped {
             fb.set_dedup_sort_versions(Vec::new());
-            fb.set_dedup_sort_keys(Vec::new());
+            fb.set_dedup_sort_key_offsets(Vec::new());
         } else {
             fb.set_dedup_sort_versions(self.resolve_dedup_sort_versions());
-            fb.set_dedup_sort_keys(self.resolve_dedup_sort_keys());
+            fb.set_dedup_sort_key_offsets(final_dedup_sort_key_offsets);
         }
         fb.validate_dedup_sort_versions()?;
         fb.set_index_row_map(if self.is_index_row_map_dropped {
@@ -1375,10 +1347,9 @@ mod tests {
     fn dedup_sort_keys_of(file: &[u8], file_size: u64) -> Vec<Option<(Vec<u8>, Vec<u8>)>> {
         let reader = ParquetMetaReader::from_file_size(file, file_size).unwrap();
         reader.verify_checksum().unwrap();
-        let footer = reader.footer();
         (0..reader.row_group_count() as usize)
             .map(|i| {
-                footer
+                reader
                     .row_group_dedup_sort_keys(i)
                     .unwrap()
                     .map(|(first, last)| (first.to_vec(), last.to_vec()))
@@ -1431,6 +1402,134 @@ mod tests {
         );
         // The index row map after the section still resolves.
         assert!(index_row_map_of(&second, second_size).is_some());
+    }
+
+    #[test]
+    fn dedup_sort_keys_not_repeated_on_in_place_update() {
+        use crate::types::MAX_DEDUP_SORT_KEY_BYTES;
+
+        let rg_count = 50usize;
+        let key_len = MAX_DEDUP_SORT_KEY_BYTES;
+        let mut w = ParquetMetaWriter::new();
+        w.add_column("ts", 0, 8, ColumnFlags::new(), 0, 0, 0, 0);
+        w.add_column("k", 1, 26, ColumnFlags::new(), 0, 0, 0, 0);
+        w.designated_timestamp(0);
+        w.parquet_footer(1024, 128);
+        for i in 0..rg_count {
+            let mut rg = RowGroupBlockBuilder::new(2);
+            rg.set_num_rows(4096);
+            rg.set_dedup_sort_version(5);
+            rg.set_dedup_sort_keys(vec![i as u8; key_len], vec![(i as u8).wrapping_add(1); key_len]);
+            w.add_row_group(rg);
+        }
+        let (first, first_size) = w.finish().unwrap();
+
+        // Append a new snapshot that reuses all 50 row groups (footer-only update).
+        let mut updater = ParquetMetaUpdateWriter::new(&first, first_size).unwrap();
+        updater.parquet_footer(2048, 128);
+        let (append_bytes, second_size) = updater.finish().unwrap();
+
+        // Fixed footer size: 40 (fixed) + 4*50 (rg offsets) + 12*50 (dedup offsets+versions) + 8 (crc+trailer) = 848 B.
+        // Keys (50 * 2 * 4096 = 409,600 B) must NOT be repeated.
+        assert_eq!(append_bytes.len(), 40 + 4 * rg_count + 12 * rg_count + 8);
+
+        let mut second = first.clone();
+        second.extend_from_slice(&append_bytes);
+        second[HEADER_PARQUET_META_FILE_SIZE_OFF..HEADER_PARQUET_META_FILE_SIZE_OFF + 8]
+            .copy_from_slice(&second_size.to_le_bytes());
+
+        let reader = ParquetMetaReader::from_file_size(&second, second_size).unwrap();
+        reader.verify_checksum().unwrap();
+        for i in 0..rg_count {
+            assert_eq!(reader.footer().row_group_dedup_sort_version(i).unwrap(), 5);
+            let (f, l) = reader.row_group_dedup_sort_keys(i).unwrap().unwrap();
+            assert_eq!(f.len(), key_len);
+            assert_eq!(l.len(), key_len);
+            assert!(f.iter().all(|&b| b == i as u8));
+            assert!(l.iter().all(|&b| b == (i as u8).wrapping_add(1)));
+        }
+        // Prior MVCC snapshot still resolves cleanly.
+        let prev = ParquetMetaReader::from_file_size(&second, first_size).unwrap();
+        prev.verify_checksum().unwrap();
+        assert_eq!(
+            prev.row_group_dedup_sort_keys(0).unwrap(),
+            reader.row_group_dedup_sort_keys(0).unwrap()
+        );
+    }
+
+    #[test]
+    fn dedup_sort_keys_capped_at_max_bytes() {
+        use crate::types::MAX_DEDUP_SORT_KEY_BYTES;
+
+        let mut w = ParquetMetaWriter::new();
+        w.add_column("ts", 0, 8, ColumnFlags::new(), 0, 0, 0, 0);
+
+        let mut at_limit = RowGroupBlockBuilder::new(1);
+        at_limit.set_num_rows(10);
+        at_limit.set_dedup_sort_version(7);
+        at_limit.set_dedup_sort_keys(
+            vec![0x11; MAX_DEDUP_SORT_KEY_BYTES],
+            vec![0x22; MAX_DEDUP_SORT_KEY_BYTES],
+        );
+        w.add_row_group(at_limit);
+
+        let mut over_limit = RowGroupBlockBuilder::new(1);
+        over_limit.set_num_rows(10);
+        over_limit.set_dedup_sort_version(7);
+        over_limit.set_dedup_sort_keys(vec![0x33; MAX_DEDUP_SORT_KEY_BYTES + 1], vec![0x44; 4]);
+        w.add_row_group(over_limit);
+
+        let (bytes, size) = w.finish().unwrap();
+        let reader = ParquetMetaReader::from_file_size(&bytes, size).unwrap();
+        reader.verify_checksum().unwrap();
+        assert_eq!(reader.footer().row_group_dedup_sort_version(0).unwrap(), 7);
+        assert_eq!(reader.footer().row_group_dedup_sort_version(1).unwrap(), 7);
+        assert_eq!(
+            reader.row_group_dedup_sort_keys(0).unwrap(),
+            Some((
+                &vec![0x11; MAX_DEDUP_SORT_KEY_BYTES][..],
+                &vec![0x22; MAX_DEDUP_SORT_KEY_BYTES][..]
+            ))
+        );
+        assert_eq!(reader.row_group_dedup_sort_keys(1).unwrap(), None);
+    }
+
+    #[test]
+    fn dedup_sort_keys_coexist_with_out_of_line_stats_and_bloom() {
+        let mut w = ParquetMetaWriter::new();
+        w.add_column("a", 0, 26, ColumnFlags::new(), 0, 0, 0, 0);
+
+        let mut rg = RowGroupBlockBuilder::new(1);
+        rg.set_num_rows(50);
+        rg.add_out_of_line_stat(0, true, b"min_varchar_value_12345")
+            .unwrap();
+        rg.add_out_of_line_stat(0, false, b"max_varchar_value_99999")
+            .unwrap();
+        rg.add_bloom_filter(0, &[0xAB_u8; 32]).unwrap();
+        rg.set_dedup_sort_version(11);
+        rg.set_dedup_sort_keys(b"first_key".to_vec(), b"last_key".to_vec());
+        w.add_row_group(rg);
+
+        let (bytes, size) = w.finish().unwrap();
+        let reader = ParquetMetaReader::from_file_size(&bytes, size).unwrap();
+        reader.verify_checksum().unwrap();
+
+        let block = reader.row_group(0).unwrap();
+        let chunk = block.column_chunk(0).unwrap();
+        let ool = block.out_of_line_region();
+        let min_off = (chunk.min_stat >> 16) as usize;
+        let min_len = (chunk.min_stat & 0xFFFF) as usize;
+        assert_eq!(&ool[min_off..min_off + min_len], b"min_varchar_value_12345");
+
+        let bf_off = reader.bloom_filter_offset_in_pm(0, 0).unwrap() as usize;
+        let bf_len = i32::from_le_bytes(bytes[bf_off..bf_off + 4].try_into().unwrap()) as usize;
+        assert_eq!(&bytes[bf_off + 4..bf_off + 4 + bf_len], &[0xAB_u8; 32]);
+
+        assert_eq!(reader.footer().row_group_dedup_sort_version(0).unwrap(), 11);
+        assert_eq!(
+            reader.row_group_dedup_sort_keys(0).unwrap(),
+            Some((&b"first_key"[..], &b"last_key"[..]))
+        );
     }
 
     #[test]

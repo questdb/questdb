@@ -28,7 +28,10 @@ use crate::column_chunk::ColumnChunkRaw;
 use crate::error::ParquetMetaErrorKind;
 use crate::error::ParquetMetaResult;
 use crate::parquet_meta_err;
-use crate::types::{BLOCK_ALIGNMENT, COLUMN_CHUNK_SIZE, DEDUP_SORT_VERSION_UNSET};
+use crate::types::{
+    BlockAlignedOffset, BLOCK_ALIGNMENT, COLUMN_CHUNK_SIZE, DEDUP_SORT_VERSION_UNSET,
+    MAX_DEDUP_SORT_KEY_BYTES,
+};
 
 // ── RowGroupBlockReader (zero-copy) ────────────────────────────────────
 
@@ -150,7 +153,9 @@ pub struct RowGroupBlockBuilder {
     /// Footer-side per-row-group entry, not part of the block bytes; see
     /// `FooterFeatureFlags::DEDUP_SORT_VERSION_BIT`.
     dedup_sort_version: i64,
-    /// Footer-side too: the dedup keys of the first and the last row, empty when unknown.
+    /// Dedup keys of the first and the last row, written once into the block's
+    /// out-of-line tail and referenced from the footer by a shifted offset;
+    /// empty when unknown or above `MAX_DEDUP_SORT_KEY_BYTES`.
     dedup_sort_keys: (Vec<u8>, Vec<u8>),
 }
 
@@ -190,19 +195,38 @@ impl RowGroupBlockBuilder {
     }
 
     /// Records the dedup sort version, with the keys of the first and the last row when
-    /// the claim has them.
+    /// the claim has them and each fits within [`MAX_DEDUP_SORT_KEY_BYTES`].
     pub fn set_dedup_sort(&mut self, sort: &RowGroupDedupSort) -> &mut Self {
         self.dedup_sort_version = sort.version;
-        if let Some((first, last)) = &sort.keys {
-            self.dedup_sort_keys = (first.clone(), last.clone());
+        match &sort.keys {
+            Some((first, last))
+                if !first.is_empty()
+                    && !last.is_empty()
+                    && first.len() <= MAX_DEDUP_SORT_KEY_BYTES
+                    && last.len() <= MAX_DEDUP_SORT_KEY_BYTES =>
+            {
+                self.dedup_sort_keys = (first.clone(), last.clone());
+            }
+            _ => {
+                self.dedup_sort_keys = (Vec::new(), Vec::new());
+            }
         }
         self
     }
 
     /// Records the dedup keys of the first and the last row. They mean something only
-    /// with a dedup sort version.
+    /// with a dedup sort version; keys that are empty or exceed [`MAX_DEDUP_SORT_KEY_BYTES`]
+    /// are omitted.
     pub fn set_dedup_sort_keys(&mut self, first: Vec<u8>, last: Vec<u8>) -> &mut Self {
-        self.dedup_sort_keys = (first, last);
+        if !first.is_empty()
+            && !last.is_empty()
+            && first.len() <= MAX_DEDUP_SORT_KEY_BYTES
+            && last.len() <= MAX_DEDUP_SORT_KEY_BYTES
+        {
+            self.dedup_sort_keys = (first, last);
+        } else {
+            self.dedup_sort_keys = (Vec::new(), Vec::new());
+        }
         self
     }
 
@@ -373,11 +397,53 @@ impl RowGroupBlockBuilder {
     /// Writes the row group block to `buf`, padding to 8-byte alignment.
     /// Returns the byte offset within `buf` where this block starts.
     pub fn write_to(&self, buf: &mut Vec<u8>) -> usize {
-        // Pad to 8-byte alignment before writing the block.
-        let padding = (BLOCK_ALIGNMENT - (buf.len() % BLOCK_ALIGNMENT)) % BLOCK_ALIGNMENT;
+        self.write_body_at(buf, 0) as usize
+    }
+
+    /// Writes the row group block to `buf` at file base `base_offset`, padding to
+    /// 8-byte alignment, and when `include_dedup_sort_keys` is true and this block
+    /// carries a dedup sort version and boundary keys, appends those keys once as an
+    /// 8-byte-aligned `[u32 first_len][u32 last_len][first][last]` entry after the
+    /// out-of-line region.
+    ///
+    /// Returns `(abs_block_offset, dedup_sort_key_offset_shifted)` where `0` means no
+    /// boundary keys were written.
+    pub(crate) fn write_block_at(
+        &self,
+        buf: &mut Vec<u8>,
+        base_offset: usize,
+        include_dedup_sort_keys: bool,
+    ) -> ParquetMetaResult<(u64, u32)> {
+        let block_offset = self.write_body_at(buf, base_offset);
+        let (first, last) = &self.dedup_sort_keys;
+        if !include_dedup_sort_keys
+            || self.dedup_sort_version == DEDUP_SORT_VERSION_UNSET
+            || first.is_empty()
+            || last.is_empty()
+        {
+            return Ok((block_offset, 0));
+        }
+
+        let abs_len = base_offset + buf.len();
+        let padding = (BLOCK_ALIGNMENT - (abs_len % BLOCK_ALIGNMENT)) % BLOCK_ALIGNMENT;
         buf.extend(std::iter::repeat_n(0u8, padding));
 
-        let block_start = buf.len();
+        let key_abs_offset = (base_offset + buf.len()) as u64;
+        let shifted = BlockAlignedOffset::from_byte_offset(key_abs_offset)?.0;
+        buf.extend_from_slice(&(first.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(last.len() as u32).to_le_bytes());
+        buf.extend_from_slice(first);
+        buf.extend_from_slice(last);
+
+        Ok((block_offset, shifted))
+    }
+
+    fn write_body_at(&self, buf: &mut Vec<u8>, base_offset: usize) -> u64 {
+        let abs_len = base_offset + buf.len();
+        let padding = (BLOCK_ALIGNMENT - (abs_len % BLOCK_ALIGNMENT)) % BLOCK_ALIGNMENT;
+        buf.extend(std::iter::repeat_n(0u8, padding));
+
+        let block_start = (base_offset + buf.len()) as u64;
 
         // NUM_ROWS.
         buf.extend_from_slice(&self.num_rows.to_le_bytes());

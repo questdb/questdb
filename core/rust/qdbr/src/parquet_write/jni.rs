@@ -58,7 +58,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionUpd
                     source.footer().row_group_dedup_sort_version(rg).ok()
                         == Some(dedup_sort_version)
                 })
-                .map(|rg| source.footer().row_group_dedup_sort_keys(rg))
+                .map(|rg| source.row_group_dedup_sort_keys(rg))
                 .transpose()?
                 .flatten()
                 .map(|(first, last)| (first.to_vec(), last.to_vec()))

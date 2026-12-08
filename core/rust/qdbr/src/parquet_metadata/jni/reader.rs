@@ -367,8 +367,8 @@ fn is_row_group_range_dedup_key_ordered_impl(
             }
         }
         let (Some((_, prev_last)), Some((next_first, _))) = (
-            footer.row_group_dedup_sort_keys(rg)?,
-            footer.row_group_dedup_sort_keys(rg + 1)?,
+            reader.row_group_dedup_sort_keys(rg)?,
+            reader.row_group_dedup_sort_keys(rg + 1)?,
         ) else {
             return Ok(false);
         };

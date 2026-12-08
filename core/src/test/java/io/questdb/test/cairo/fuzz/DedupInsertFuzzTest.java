@@ -1158,6 +1158,7 @@ public class DedupInsertFuzzTest extends AbstractFuzzTest {
         Rnd rnd = fuzzer.generateRandom(io.questdb.test.AbstractCairoTest.LOG);
         setFuzzProperties(rnd);
         setRandomAppendPageSize(rnd);
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, String.valueOf(rnd.nextBoolean()));
         return rnd;
     }
 
@@ -1166,6 +1167,7 @@ public class DedupInsertFuzzTest extends AbstractFuzzTest {
         Rnd rnd = fuzzer.generateRandom(io.questdb.test.AbstractCairoTest.LOG, s0, s1);
         setFuzzProperties(rnd);
         setRandomAppendPageSize(rnd);
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, String.valueOf(rnd.nextBoolean()));
         return rnd;
     }
 
@@ -1338,19 +1340,16 @@ public class DedupInsertFuzzTest extends AbstractFuzzTest {
     /**
      * Half the runs ask the compaction job to convert random partitions to parquet while WAL apply lands between a
      * conversion's build and its swap; the caller turns the requests on for the upserts, so a swap that installs a
-     * build the upserts overwrote fails the assertions. Those runs turn merge-append off half the time, the
-     * production default: an upsert into an older partition then splits it, and a squash puts the split back in
-     * place, keeping the name txn and the row count the build saw. Half the time a small prefix splits the
-     * partition and the squash runs in the commit that split it.
+     * build the upserts overwrote fails the assertions. Merge-append is already randomized per run by
+     * {@link #generateRandomAndProps()}: with merge-append off (the production default), an upsert into an older
+     * partition splits it, and a squash puts the split back in place, keeping the name txn and the row count the
+     * build saw. Half the time a small prefix splits the partition and the squash runs in the commit that split it.
      *
      * @return the per-apply-step request probability, 0 for a run without requests
      */
     private double randomParquetConversionRequestProb(Rnd rnd) {
         if (!rnd.nextBoolean()) {
             return 0.0;
-        }
-        if (rnd.nextBoolean()) {
-            setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
         }
         if (rnd.nextBoolean()) {
             // These partitions hold a few hundred rows: a split needs a prefix of a few rows, and squashes at once,

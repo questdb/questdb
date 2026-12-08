@@ -266,6 +266,51 @@ public class DedupSortedPartitionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTailMergeIntoUnmarkedPartitionStaysUnmarked() throws Exception {
+        assertMemoryLeak(() -> {
+            // Written without dedup: early timestamp holds keys out of order, followed by a tail timestamp.
+            execute("CREATE TABLE x (ts TIMESTAMP, k LONG, s SYMBOL, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken token = engine.verifyTableName("x");
+            execute("""
+                    INSERT INTO x VALUES
+                    ('2024-01-01T00:00:01', 3, 'c', 1),
+                    ('2024-01-01T00:00:01', 2, 'b', 2),
+                    ('2024-01-01T00:00:01', 1, 'a', 3),
+                    ('2024-01-01T00:00:10', 10, 'z', 10)
+                    """);
+            drainWalQueue();
+
+            execute("ALTER TABLE x DEDUP ENABLE UPSERT KEYS(ts, k, s)");
+            drainWalQueue();
+            assertSortedBits(token, false);
+
+            // Merge late rows into only the tail (prefix copied as O3_BLOCK_DATA, no copied suffix):
+            // the early timestamp stays unsorted, so the partition must keep the bit clear.
+            execute("""
+                    INSERT INTO x VALUES
+                    ('2024-01-01T00:00:10', 10, 'z', 100),
+                    ('2024-01-01T00:00:20', 20, 'z', 200)
+                    """);
+            drainWalQueue();
+            assertSortedBits(token, false);
+
+            // Re-sending an early key must replace the existing row instead of duplicating it.
+            execute("INSERT INTO x VALUES ('2024-01-01T00:00:01', 2, 'b', 999)");
+            drainWalQueue();
+            assertSortedBits(token, false);
+            assertQuery("SELECT ts, k, s, v FROM x ORDER BY ts, k").noLeakCheck().inferTimestamp().inferRandomAccess().sizeMayVary()
+                    .returns("""
+                            ts\tk\ts\tv
+                            2024-01-01T00:00:01.000000Z\t1\ta\t3
+                            2024-01-01T00:00:01.000000Z\t2\tb\t999
+                            2024-01-01T00:00:01.000000Z\t3\tc\t1
+                            2024-01-01T00:00:10.000000Z\t10\tz\t100
+                            2024-01-01T00:00:20.000000Z\t20\tz\t200
+                            """);
+        });
+    }
+
+    @Test
     public void testPicksUpKeyOrderWithVarSizeKeysAndColumnTops() throws Exception {
         assertMemoryLeak(() -> {
             createVarSizeKeyTable();
