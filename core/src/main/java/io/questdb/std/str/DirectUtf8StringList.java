@@ -72,7 +72,7 @@ public class DirectUtf8StringList implements Mutable, QuietCloseable, Reopenable
     }
 
     public long dataPtr() {
-        return sink.ptr();
+        return offsets.getAddress() != 0 ? sink.ptr() : 0;
     }
 
     /**

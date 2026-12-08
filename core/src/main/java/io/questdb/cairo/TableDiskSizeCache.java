@@ -193,6 +193,20 @@ public class TableDiskSizeCache {
         return tables.size();
     }
 
+    /**
+     * Observes extra per-directory change revisions outside {@code _txn} and directory modification times.
+     * Subclasses override this to populate {@code dirRevisions} with one revision per entry of {@code dirNames}
+     * and return {@code true}; returning {@code false} treats every directory's extra revision as {@code 0}.
+     */
+    protected boolean observeDirRevisions(
+            @NotNull TableToken tableToken,
+            @NotNull TxReader txReader,
+            @NotNull DirectUtf8StringList dirNames,
+            @NotNull DirectLongList dirRevisions
+    ) {
+        return false;
+    }
+
     // Lists the table directory: returns the size of top-level regular files and records each subdirectory name.
     private static long listTableDir(
             Path path,
@@ -244,20 +258,6 @@ public class TableDiskSizeCache {
                     .put(tableToken.getTableName())
                     .put(']');
         }
-    }
-
-    /**
-     * Observes extra per-directory change revisions outside {@code _txn} and directory modification times.
-     * Subclasses override this to populate {@code dirRevisions} with one revision per entry of {@code dirNames}
-     * and return {@code true}; returning {@code false} treats every directory's extra revision as {@code 0}.
-     */
-    protected boolean observeDirRevisions(
-            @NotNull TableToken tableToken,
-            @NotNull TxReader txReader,
-            @NotNull DirectUtf8StringList dirNames,
-            @NotNull DirectLongList dirRevisions
-    ) {
-        return false;
     }
 
     private TableEntry getOrCreateEntry(String dirName) {
