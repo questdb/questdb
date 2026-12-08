@@ -161,6 +161,11 @@ public class AsOfJoinLightNoKeyRecordCursorFactory extends AbstractJoinRecordCur
         }
 
         @Override
+        protected boolean isSlaveNullExtended() {
+            return true;
+        }
+
+        @Override
         public boolean hasNext() {
             circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
             if (masterCursor.hasNext()) {

@@ -151,6 +151,11 @@ public class NestedLoopRightJoinRecordCursorFactory extends AbstractJoinRecordCu
         }
 
         @Override
+        protected boolean isMasterNullExtended() {
+            return true;
+        }
+
+        @Override
         public boolean hasNext() {
             while (true) {
                 circuitBreaker.statefulThrowExceptionIfTrippedOrYield();

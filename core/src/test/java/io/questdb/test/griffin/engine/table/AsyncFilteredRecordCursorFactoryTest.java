@@ -1108,6 +1108,59 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testStatefulFilterResetsPerWorkerClonesOnToTopAndNegativeLimit() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 100);
+        setProperty(PropertyKey.CAIRO_SQL_MAX_NEGATIVE_LIMIT, 4);
+        withPool((engine, compiler, context) -> {
+            context.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+            engine.execute(
+                    "CREATE TABLE m AS (SELECT x::INT i, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(10_000)) TIMESTAMP(ts) PARTITION BY DAY",
+                    context
+            );
+            engine.execute("CREATE TABLE s_early AS (SELECT 1::INT k)", context);
+            engine.execute("CREATE TABLE s_late AS (SELECT 5_000::INT k)", context);
+
+            // A3: AsyncFilteredRecordCursor.toTop() must reset perWorkerFilters after draining workers.
+            final String directSql = "SELECT i FROM m WHERE timestamp_sequence(0, 1) < 5_000::TIMESTAMP";
+            try (RecordCursorFactory factory = compiler.compile(directSql, context).getRecordCursorFactory();
+                 RecordCursor cursor = factory.getCursor(context)) {
+                Assert.assertTrue(containsFactory(factory, AsyncFilteredRecordCursorFactory.class));
+                for (int pass = 0; pass < 5; pass++) {
+                    if (pass > 0) {
+                        cursor.toTop();
+                    }
+                    long count = 0;
+                    while (cursor.hasNext()) {
+                        count++;
+                    }
+                    // Each worker clone resets to 0 on every toTop(), so every pass must keep at least 5_000 rows.
+                    Assert.assertTrue("pass " + pass + " dropped rows due to unreset perWorkerFilters: count=" + count, count >= 5_000);
+                }
+            }
+
+            // D7 & A3: negative LIMIT over join with parallel stateful filter rewinds via readLastRows() and toTop().
+            final String earlySql = "SELECT m.i, s.k FROM (SELECT * FROM m WHERE timestamp_sequence(0, 1) < 5_000::TIMESTAMP) m JOIN s_early s ON m.i = s.k LIMIT -1";
+            final String lateSql = "SELECT m.i, s.k FROM (SELECT * FROM m WHERE timestamp_sequence(0, 1) < 5_000::TIMESTAMP) m JOIN s_late s ON m.i = s.k LIMIT -1";
+            final StringSink sink = new StringSink();
+            try (RecordCursorFactory earlyFactory = compiler.compile(earlySql, context).getRecordCursorFactory();
+                 RecordCursorFactory lateFactory = compiler.compile(lateSql, context).getRecordCursorFactory()) {
+                for (int iter = 0; iter < 5; iter++) {
+                    try (RecordCursor cursor = earlyFactory.getCursor(context)) {
+                        sink.clear();
+                        CursorPrinter.println(cursor, earlyFactory.getMetadata(), sink, true, false);
+                        TestUtils.assertEquals("i\tk\n1\t1\n", sink);
+                    }
+                    try (RecordCursor cursor = lateFactory.getCursor(context)) {
+                        sink.clear();
+                        CursorPrinter.println(cursor, lateFactory.getMetadata(), sink, true, false);
+                        TestUtils.assertEquals("i\tk\n5000\t5000\n", sink);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testSymbolEqualsBindVariableFilter() throws Exception {
         testSymbolEqualsBindVariableFilter(SqlJitMode.JIT_MODE_DISABLED, AsyncFilteredRecordCursorFactory.class);
     }

@@ -451,6 +451,16 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
         }
 
         @Override
+        protected boolean isMasterNullExtended() {
+            return true;
+        }
+
+        @Override
+        protected boolean isSlaveNullExtended() {
+            return true;
+        }
+
+        @Override
         protected void of(RecordCursor masterCursor, RecordCursor slaveCursor, SqlExecutionContext sqlExecutionContext) throws SqlException {
             if (!isOpen) {
                 matchIdsMap.setMemoryTracker(sqlExecutionContext.getMemoryTracker());
@@ -530,6 +540,11 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
         }
 
         @Override
+        protected boolean isSlaveNullExtended() {
+            return true;
+        }
+
+        @Override
         protected void of(RecordCursor masterCursor, RecordCursor slaveCursor, SqlExecutionContext sqlExecutionContext) throws SqlException {
             ofWithoutAdopt(masterCursor, slaveCursor, sqlExecutionContext);
             record.of(masterRecord, slaveRecord);
@@ -574,6 +589,11 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
         @Override
         public Record getRecord() {
             return record;
+        }
+
+        @Override
+        protected boolean isMasterNullExtended() {
+            return true;
         }
 
         @Override

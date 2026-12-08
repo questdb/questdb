@@ -206,6 +206,11 @@ public class LtJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFact
         }
 
         @Override
+        protected boolean isSlaveNullExtended() {
+            return true;
+        }
+
+        @Override
         public void close() {
             if (isOpen) {
                 joinKeyMap.close();

@@ -212,6 +212,11 @@ public class AsOfJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
         }
 
         @Override
+        protected boolean isSlaveNullExtended() {
+            return true;
+        }
+
+        @Override
         public void close() {
             if (isOpen) {
                 isOpen = false;

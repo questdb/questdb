@@ -291,6 +291,16 @@ public class HashOuterJoinRecordCursorFactory extends AbstractJoinRecordCursorFa
         }
 
         @Override
+        protected boolean isMasterNullExtended() {
+            return true;
+        }
+
+        @Override
+        protected boolean isSlaveNullExtended() {
+            return true;
+        }
+
+        @Override
         protected void of(RecordCursor masterCursor, RecordCursor slaveCursor, SqlExecutionContext sqlExecutionContext) throws SqlException {
             ofWithoutAdopt(masterCursor, slaveCursor, sqlExecutionContext);
             record.of(masterRecord, slaveRecord);
@@ -360,6 +370,11 @@ public class HashOuterJoinRecordCursorFactory extends AbstractJoinRecordCursorFa
         @Override
         public void toTop() {
             super.toTop();
+        }
+
+        @Override
+        protected boolean isSlaveNullExtended() {
+            return true;
         }
 
         @Override
@@ -454,6 +469,11 @@ public class HashOuterJoinRecordCursorFactory extends AbstractJoinRecordCursorFa
             // The next probe can grow the map, so hasNext() takes a fresh cursor after it.
             mapCursor = null;
             record.hasMaster(true);
+        }
+
+        @Override
+        protected boolean isMasterNullExtended() {
+            return true;
         }
 
         @Override

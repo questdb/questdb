@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.AbstractRecordCursorFactory;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.DelegatingRecord;
@@ -49,6 +50,8 @@ import io.questdb.griffin.engine.table.PageFrameRecordCursorImpl;
 import io.questdb.griffin.engine.window.CachedWindowLightRecordCursorFactory;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
+import io.questdb.std.MemoryTrackerWorkload;
 import io.questdb.std.Misc;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.StringSink;
@@ -2827,6 +2830,84 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                 try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, actual);
                     Assert.assertTrue("a window holds less than a sort of the rows", sqlExecutionContext.getMemoryTracker().getUsed() < sortedBytes);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testOfFailureClosesCursorAndReleasesMemoryTracker() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 16 * 1024 * 1024L);
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t AS (
+                        SELECT x id,
+                               ('k' || (x % 300))::SYMBOL s,
+                               CASE WHEN x = 1 THEN '{"a":"' || rpad('x', 8_192, 'x') || '"}' ELSE '{"a":"ok"}' END doc,
+                               CASE WHEN x = 1 THEN 'not_a_decimal' ELSE '1.25' END payload,
+                               timestamp_sequence(0, 1_000_000) ts
+                        FROM long_sequence(2_000)
+                    ), INDEX(s) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("INSERT INTO t VALUES (2_001, 'k1', '{\"a\":\"ok\"}', '1.25', '1970-01-02')");
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts < '1970-01-02'");
+
+            final StringSink keys = new StringSink();
+            keys.put("s IN ('k0'");
+            for (int i = 1; i < 150; i++) {
+                keys.put(", 'k").put(i).put('\'');
+            }
+            keys.put(')');
+
+            final String sql = "SELECT id, s, payload FROM t " +
+                    "WHERE ts IN '1970-01-01' AND " + keys + " AND id >= $1 AND length(json_extract(doc, '.a')) > 0 AND payload::DECIMAL(18, 2) > 0 " +
+                    "ORDER BY s, ts";
+            bindVariableService.clear();
+            bindVariableService.setLong(0, 1L);
+            try (RecordCursorFactory factory = select(sql)) {
+                final MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(
+                        sqlExecutionContext.getSecurityContext(),
+                        1,
+                        MemoryTrackerWorkload.QUERY
+                );
+                sqlExecutionContext.setMemoryTracker(tracker);
+                try {
+                    final long decoderMemBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                    final long defaultMemBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+                    try (RecordCursor ignored = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                        Assert.fail("expected ImplicitCastException during sampleGatheredRows()");
+                    } catch (ImplicitCastException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value: `not_a_decimal`");
+                    }
+                    Assert.assertEquals(
+                            "PerQueryMemoryTracker must have 0 retained bytes after of() failure",
+                            0L,
+                            tracker.getUsed()
+                    );
+                    Assert.assertEquals(
+                            "frameMemoryPool must close Parquet decoders after of() failure",
+                            decoderMemBefore,
+                            Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER)
+                    );
+                    Assert.assertTrue(
+                            "filter.cursorClosed() and cursor.close() must deflate/free native buffers after of() failure",
+                            Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) <= defaultMemBefore
+                    );
+
+                    // Skip the bad row via bind variable and confirm the cached factory/cursor can still execute cleanly.
+                    bindVariableService.setLong(0, 2L);
+                    try (RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                        long count = 0;
+                        while (cursor.hasNext()) {
+                            count++;
+                        }
+                        Assert.assertTrue("expected rows from cached cursor reuse", count > 0);
+                    }
+                    Assert.assertEquals(0L, tracker.getUsed());
+                } finally {
+                    sqlExecutionContext.setMemoryTracker(null);
+                    tracker.close();
                 }
             }
         });

@@ -236,8 +236,8 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
         rowIndex = rowLo;
         if (olderFrameCount > 0) {
             collectOlderFrame(false);
-            ((AsyncFilterAtom) frameSequence.getAtom()).getFilter(-1).toTop();
             frameSequence.toTop(olderFirstFrameIndex, olderFirstFrameIndex - olderFrameCount + 1);
+            ((AsyncFilterAtom) frameSequence.getAtom()).toTop();
             olderFramesLeft = olderFrameCount;
         }
     }
@@ -435,8 +435,8 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
     }
 
     private void readLastRows(long rowLimit) {
-        ((AsyncFilterAtom) frameSequence.getAtom()).getFilter(-1).toTop();
         frameSequence.toTop();
+        ((AsyncFilterAtom) frameSequence.getAtom()).toTop();
         reset(rowLimit);
         fetchAllFrames();
     }

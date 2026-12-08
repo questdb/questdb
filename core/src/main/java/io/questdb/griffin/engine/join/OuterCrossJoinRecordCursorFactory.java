@@ -240,6 +240,11 @@ public class OuterCrossJoinRecordCursorFactory extends AbstractJoinRecordCursorF
             record.hasSlave(true);
         }
 
+        @Override
+        protected boolean isSlaveNullExtended() {
+            return true;
+        }
+
         void of(RecordCursor masterCursor, RecordCursor slaveCursor, SqlExecutionCircuitBreaker circuitBreaker) {
             assert masterCursor.getRecord() instanceof RightOuterJoinRecord : "outer cross join master is not a RIGHT or FULL join";
             final RightOuterJoinRecord masterRecord = (RightOuterJoinRecord) masterCursor.getRecord();

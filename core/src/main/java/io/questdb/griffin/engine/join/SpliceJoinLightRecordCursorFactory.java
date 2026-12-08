@@ -227,6 +227,16 @@ public class SpliceJoinLightRecordCursorFactory extends AbstractJoinRecordCursor
         }
 
         @Override
+        protected boolean isMasterNullExtended() {
+            return true;
+        }
+
+        @Override
+        protected boolean isSlaveNullExtended() {
+            return true;
+        }
+
+        @Override
         public Record getRecord() {
             return record;
         }

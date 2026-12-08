@@ -312,9 +312,14 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
 
     @Override
     public void close() {
-        super.close();
-        closeReadLists();
-        Misc.free(gatheredRows);
+        try {
+            super.close();
+        } finally {
+            closeReadLists();
+            Misc.free(gatheredRows);
+            collectedFrame = null;
+            memoryTracker = null;
+        }
     }
 
     /**
@@ -440,40 +445,40 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
     @Override
     public void of(PageFrameCursor frameCursor, SqlExecutionContext sqlExecutionContext) throws SqlException {
         super.of(frameCursor, sqlExecutionContext);
-        scanFrameCount = -1;
-        readMode = ReadMode.PASSES;
-        memoryTracker = sqlExecutionContext.getMemoryTracker();
-        gatheredRows.of(memoryTracker);
-        closeReadLists();
-        keyRowCounts.setMemoryTracker(memoryTracker);
-        collectedKeyRuns.setMemoryTracker(memoryTracker);
-        collectedRows.setMemoryTracker(memoryTracker);
-        collectedRuns.setMemoryTracker(memoryTracker);
-        collectedFrameCount = 0;
-        collectedFrame = null;
-        isCollectionComplete = false;
-        isFrameCollected = true;
-        passFrameLo = -1;
-        toTopCollectedRows();
-        symbolKeyIndexes.setMemoryTracker(memoryTracker);
-        windowStarts.setMemoryTracker(memoryTracker);
-        decodeModel.setMemoryTracker(memoryTracker);
-        keySharedFrames.setMemoryTracker(memoryTracker);
-        windowFrameFlags.setMemoryTracker(memoryTracker);
-        scanRuns.setMemoryTracker(memoryTracker);
-        rowFrameRun = -1;
-        toTopDirectRows();
-        tailRows.setMemoryTracker(memoryTracker);
-        tailRow = -1;
-        windowStartsHi = 0;
-        windowStartsRowCount = -1;
-        countedKeyCount = 0;
-        isKeyRowCountUnknown = false;
-        readHi = Long.MAX_VALUE;
-        toTopGatheredRows();
-        gatheredLo = -1;
-        isDelegatingRecords = false;
         try {
+            scanFrameCount = -1;
+            readMode = ReadMode.PASSES;
+            memoryTracker = sqlExecutionContext.getMemoryTracker();
+            gatheredRows.of(memoryTracker);
+            closeReadLists();
+            keyRowCounts.setMemoryTracker(memoryTracker);
+            collectedKeyRuns.setMemoryTracker(memoryTracker);
+            collectedRows.setMemoryTracker(memoryTracker);
+            collectedRuns.setMemoryTracker(memoryTracker);
+            collectedFrameCount = 0;
+            collectedFrame = null;
+            isCollectionComplete = false;
+            isFrameCollected = true;
+            passFrameLo = -1;
+            toTopCollectedRows();
+            symbolKeyIndexes.setMemoryTracker(memoryTracker);
+            windowStarts.setMemoryTracker(memoryTracker);
+            decodeModel.setMemoryTracker(memoryTracker);
+            keySharedFrames.setMemoryTracker(memoryTracker);
+            windowFrameFlags.setMemoryTracker(memoryTracker);
+            scanRuns.setMemoryTracker(memoryTracker);
+            rowFrameRun = -1;
+            toTopDirectRows();
+            tailRows.setMemoryTracker(memoryTracker);
+            tailRow = -1;
+            windowStartsHi = 0;
+            windowStartsRowCount = -1;
+            countedKeyCount = 0;
+            isKeyRowCountUnknown = false;
+            readHi = Long.MAX_VALUE;
+            toTopGatheredRows();
+            gatheredLo = -1;
+            isDelegatingRecords = false;
             if (isGatherRequired()) {
                 walkHint = frameMemoryPool.getDecodeHint();
                 planWindows();
@@ -488,10 +493,7 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
                 }
             }
         } catch (Throwable th) {
-            recordA.clear();
-            recordB.clear();
-            frameMemoryPool.releaseDecodedFrameBuffers();
-            closeReadLists();
+            Misc.free(this, th);
             throw th;
         }
     }

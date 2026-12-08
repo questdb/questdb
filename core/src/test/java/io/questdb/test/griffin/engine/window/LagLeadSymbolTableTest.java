@@ -542,6 +542,221 @@ public class LagLeadSymbolTableTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testAsOfAndLtWrapOverJoinStaticSymbolTableIncludesNull() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m_sym (ts TIMESTAMP, id INT, k SYMBOL) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO m_sym VALUES
+                    ('2026-05-12T00:00:01.000000Z', 1, 'aa'),
+                    ('2026-05-12T00:00:02.000000Z', 2, 'bb'),
+                    ('2026-05-12T00:00:05.000000Z', 3, 'aa')
+                    """);
+            execute("CREATE TABLE q1 (ts TIMESTAMP, k SYMBOL, tag SYMBOL) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO q1 VALUES ('2026-05-12T00:00:03.000000Z', 'aa', 't1')");
+            execute("CREATE TABLE q2 (ts TIMESTAMP, k SYMBOL, tag SYMBOL) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO q2 VALUES ('2026-05-12T00:00:04.000000Z', 'bb', 't2')");
+            execute("CREATE TABLE prices (ts TIMESTAMP, k SYMBOL, price INT) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO prices VALUES
+                    ('2026-05-12T00:00:00.000000Z', NULL, 7),
+                    ('2026-05-12T00:00:00.500000Z', 'aa', 11),
+                    ('2026-05-12T00:00:00.600000Z', 'bb', 13),
+                    ('2026-05-12T00:00:00.700000Z', 't1', 19),
+                    ('2026-05-12T00:00:00.800000Z', 't2', 23)
+                    """);
+            execute("CREATE TABLE prices_v AS (SELECT ts, k::VARCHAR k, price FROM prices) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+
+            final String dynSlave = "((SELECT ts, k, tag FROM q1 UNION ALL SELECT ts, k, tag FROM q2 ORDER BY ts) TIMESTAMP(ts))";
+            for (String joinType : List.of("ASOF JOIN", "LT JOIN")) {
+                final String baseJoin = "SELECT m.ts, m.id, m.k mk, s.k sk, s.tag stag FROM m_sym m " +
+                        joinType + " " + dynSlave + " s ON (m.k = s.k)";
+                try (RecordCursorFactory factory = select(baseJoin); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    // Master column is never null-extended; wrapped slave key is static and includes NULL;
+                    // UNION ALL non-key slave symbol column remains dynamic.
+                    Assert.assertFalse(SymbolJoinKeyMapping.toStaticSymbolTable(cursor.getSymbolTable(2)).containsNullValue());
+                    Assert.assertTrue(SymbolJoinKeyMapping.toStaticSymbolTable(cursor.getSymbolTable(3)).containsNullValue());
+                    Assert.assertFalse(cursor.getSymbolTable(4) instanceof StaticSymbolTable);
+                    assertClonedSymbolTableContainsNull(cursor, 2, false);
+                    assertClonedSymbolTableContainsNull(cursor, 3, true);
+                }
+
+                // Also test static non-key slave symbol column through full-fat wrap-over cursor (via SAMPLE BY slave).
+                final String sampleSlave = "(SELECT ts, k, first(tag) tag FROM q1 SAMPLE BY 1s)";
+                final String sampleJoin = "SELECT m.ts, m.id, m.k mk, s.k sk, s.tag stag FROM m_sym m " +
+                        joinType + " " + sampleSlave + " s ON (m.k = s.k)";
+                try (RecordCursorFactory factory = select(sampleJoin); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertFalse(SymbolJoinKeyMapping.toStaticSymbolTable(cursor.getSymbolTable(2)).containsNullValue());
+                    Assert.assertTrue(SymbolJoinKeyMapping.toStaticSymbolTable(cursor.getSymbolTable(3)).containsNullValue());
+                    Assert.assertTrue(SymbolJoinKeyMapping.toStaticSymbolTable(cursor.getSymbolTable(4)).containsNullValue());
+                    assertClonedSymbolTableContainsNull(cursor, 2, false);
+                    assertClonedSymbolTableContainsNull(cursor, 3, true);
+                    assertClonedSymbolTableContainsNull(cursor, 4, true);
+                }
+
+                // Downstream WINDOW JOIN on wrapped slave key column must match NULL to NULL.
+                final String winSql = "SELECT w.id, sum(p.price) total FROM (" + baseJoin + ") w " +
+                        "WINDOW JOIN prices p ON (w.sk = p.k) " +
+                        "RANGE BETWEEN 1 DAY PRECEDING AND 0 FOLLOWING EXCLUDE PREVAILING";
+                final String winOracle = "SELECT w.id, sum(p.price) total FROM (" +
+                        "SELECT m.ts, m.id, s.k::VARCHAR sk FROM m_sym m " + joinType + " " + dynSlave + " s ON (m.k = s.k)) w " +
+                        "WINDOW JOIN prices_v p ON (w.sk = p.k) " +
+                        "RANGE BETWEEN 1 DAY PRECEDING AND 0 FOLLOWING EXCLUDE PREVAILING";
+                assertQuery(winSql).noLeakCheck().noRandomAccess().expectSize().withPlanContaining("Window Fast Join").returns("""
+                        id\ttotal
+                        1\t7
+                        2\t7
+                        3\t11
+                        """);
+                assertSqlCursors(winOracle, winSql);
+
+                // Downstream ASOF JOIN with wrapped join on slave side must match NULL to NULL.
+                final String asofSql = "SELECT p.price, w.id FROM prices p ASOF JOIN (" +
+                        "SELECT m.ts, m.id, s.k sk FROM m_sym m " + joinType + " " + dynSlave + " s ON (m.k = s.k)) w " +
+                        "ON (p.k = w.sk)";
+                final String asofOracle = "SELECT p.price, w.id FROM prices_v p ASOF JOIN (" +
+                        "SELECT m.ts, m.id, s.k::VARCHAR sk FROM m_sym m " + joinType + " " + dynSlave + " s ON (m.k = s.k)) w " +
+                        "ON (p.k = w.sk)";
+                assertSqlCursors(asofOracle, asofSql);
+            }
+        });
+    }
+
+    @Test
+    public void testOuterAndTemporalJoinsIncludeNullOnNullExtendedSides() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE l (ts TIMESTAMP, id INT, k SYMBOL) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO l VALUES
+                    ('2026-05-12T00:00:01.000000Z', 1, 'aa'),
+                    ('2026-05-12T00:00:02.000000Z', 2, 'bb'),
+                    ('2026-05-12T00:00:04.000000Z', 3, 'cc')
+                    """);
+            execute("CREATE TABLE r (ts TIMESTAMP, id INT, k SYMBOL) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO r VALUES
+                    ('2026-05-12T00:00:02.000000Z', 2, 'bb'),
+                    ('2026-05-12T00:00:03.000000Z', 4, 'dd')
+                    """);
+            execute("CREATE TABLE prices (ts TIMESTAMP, k SYMBOL, price INT) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO prices VALUES
+                    ('2026-05-12T00:00:00.000000Z', NULL, 7),
+                    ('2026-05-12T00:00:00.100000Z', 'aa', 11),
+                    ('2026-05-12T00:00:00.200000Z', 'bb', 13),
+                    ('2026-05-12T00:00:00.300000Z', 'cc', 17),
+                    ('2026-05-12T00:00:00.400000Z', 'dd', 19)
+                    """);
+            execute("CREATE TABLE prices_v AS (SELECT ts, k::VARCHAR k, price FROM prices) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+
+            // INNER JOIN must keep containsNullValue() == false on both sides.
+            try (RecordCursorFactory factory = select("SELECT l.k lk, r.k rk FROM l INNER JOIN r ON (l.id = r.id)");
+                 RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                Assert.assertFalse(SymbolJoinKeyMapping.toStaticSymbolTable(cursor.getSymbolTable(0)).containsNullValue());
+                Assert.assertFalse(SymbolJoinKeyMapping.toStaticSymbolTable(cursor.getSymbolTable(1)).containsNullValue());
+                assertClonedSymbolTableContainsNull(cursor, 0, false);
+                assertClonedSymbolTableContainsNull(cursor, 1, false);
+            }
+
+            // Test every outer and temporal join feeding Window Fast Join + ASOF Join Light against ::VARCHAR oracle.
+            final String[][] cases = {
+                    {
+                            "SELECT l.ts, l.id tag, r.k k FROM l LEFT OUTER JOIN r ON (l.id = r.id) ORDER BY l.ts",
+                            "SELECT l.ts, l.id tag, r.k::VARCHAR k FROM l LEFT OUTER JOIN r ON (l.id = r.id) ORDER BY l.ts"
+                    },
+                    {
+                            "SELECT l.ts, l.id tag, r.k k FROM l LEFT OUTER JOIN r ON (l.id = r.id AND l.id > 1) ORDER BY l.ts",
+                            "SELECT l.ts, l.id tag, r.k::VARCHAR k FROM l LEFT OUTER JOIN r ON (l.id = r.id AND l.id > 1) ORDER BY l.ts"
+                    },
+                    {
+                            "SELECT l.ts, l.id tag, r.k k FROM l LEFT OUTER JOIN r ON (l.id < r.id AND r.id = 2) ORDER BY l.ts",
+                            "SELECT l.ts, l.id tag, r.k::VARCHAR k FROM l LEFT OUTER JOIN r ON (l.id < r.id AND r.id = 2) ORDER BY l.ts"
+                    },
+                    {
+                            "SELECT r.ts, r.id tag, l.k k FROM l RIGHT OUTER JOIN r ON (l.id = r.id) ORDER BY r.ts",
+                            "SELECT r.ts, r.id tag, l.k::VARCHAR k FROM l RIGHT OUTER JOIN r ON (l.id = r.id) ORDER BY r.ts"
+                    },
+                    {
+                            "SELECT r.ts, r.id tag, l.k k FROM l RIGHT OUTER JOIN r ON (l.id = r.id AND l.id > 1) ORDER BY r.ts",
+                            "SELECT r.ts, r.id tag, l.k::VARCHAR k FROM l RIGHT OUTER JOIN r ON (l.id = r.id AND l.id > 1) ORDER BY r.ts"
+                    },
+                    {
+                            "SELECT r.ts, r.id tag, l.k k FROM l RIGHT OUTER JOIN r ON (l.id < r.id AND l.id = 1) ORDER BY r.ts",
+                            "SELECT r.ts, r.id tag, l.k::VARCHAR k FROM l RIGHT OUTER JOIN r ON (l.id < r.id AND l.id = 1) ORDER BY r.ts"
+                    },
+                    {
+                            "SELECT coalesce(l.ts, r.ts) ts, coalesce(l.id, r.id) tag, r.k k FROM l FULL OUTER JOIN r ON (l.id = r.id) ORDER BY ts",
+                            "SELECT coalesce(l.ts, r.ts) ts, coalesce(l.id, r.id) tag, r.k::VARCHAR k FROM l FULL OUTER JOIN r ON (l.id = r.id) ORDER BY ts"
+                    },
+                    {
+                            "SELECT coalesce(l.ts, r.ts) ts, coalesce(l.id, r.id) tag, l.k k FROM l FULL OUTER JOIN r ON (l.id = r.id) ORDER BY ts",
+                            "SELECT coalesce(l.ts, r.ts) ts, coalesce(l.id, r.id) tag, l.k::VARCHAR k FROM l FULL OUTER JOIN r ON (l.id = r.id) ORDER BY ts"
+                    },
+                    {
+                            "SELECT coalesce(l.ts, r.ts) ts, coalesce(l.id, r.id) tag, l.k k FROM l FULL OUTER JOIN r ON (l.id = r.id AND l.id > 1) ORDER BY ts",
+                            "SELECT coalesce(l.ts, r.ts) ts, coalesce(l.id, r.id) tag, l.k::VARCHAR k FROM l FULL OUTER JOIN r ON (l.id = r.id AND l.id > 1) ORDER BY ts"
+                    },
+                    {
+                            "SELECT coalesce(l.ts, r.ts) ts, coalesce(l.id, r.id) tag, l.k k FROM l FULL OUTER JOIN r ON (l.id < r.id AND l.id = 1) ORDER BY ts",
+                            "SELECT coalesce(l.ts, r.ts) ts, coalesce(l.id, r.id) tag, l.k::VARCHAR k FROM l FULL OUTER JOIN r ON (l.id < r.id AND l.id = 1) ORDER BY ts"
+                    },
+                    {
+                            "SELECT l.ts, l.id tag, s.k k FROM l LEFT JOIN LATERAL (SELECT r.k FROM r WHERE r.id = l.id) s ON true ORDER BY l.ts",
+                            "SELECT l.ts, l.id tag, s.k::VARCHAR k FROM l LEFT JOIN LATERAL (SELECT r.k FROM r WHERE r.id = l.id) s ON true ORDER BY l.ts"
+                    },
+                    {
+                            "SELECT coalesce(l.ts, r.ts) ts, coalesce(l.id, r.id) tag, r.k k FROM l SPLICE JOIN r ON (l.k = r.k) ORDER BY ts",
+                            "SELECT coalesce(l.ts, r.ts) ts, coalesce(l.id, r.id) tag, r.k::VARCHAR k FROM l SPLICE JOIN r ON (l.k = r.k) ORDER BY ts"
+                    },
+                    {
+                            "SELECT coalesce(l.ts, r.ts) ts, coalesce(l.id, r.id) tag, l.k k FROM l SPLICE JOIN r ON (l.k = r.k) ORDER BY ts",
+                            "SELECT coalesce(l.ts, r.ts) ts, coalesce(l.id, r.id) tag, l.k::VARCHAR k FROM l SPLICE JOIN r ON (l.k = r.k) ORDER BY ts"
+                    },
+                    {
+                            "SELECT l.ts, l.id tag, r.k k FROM l ASOF JOIN r ON (l.k = r.k)",
+                            "SELECT l.ts, l.id tag, r.k::VARCHAR k FROM l ASOF JOIN r ON (l.k = r.k)"
+                    },
+                    {
+                            "SELECT l.ts, l.id tag, r.k k FROM l ASOF JOIN r",
+                            "SELECT l.ts, l.id tag, r.k::VARCHAR k FROM l ASOF JOIN r"
+                    },
+                    {
+                            "SELECT l.ts, l.id tag, r.k k FROM l LT JOIN r ON (l.k = r.k)",
+                            "SELECT l.ts, l.id tag, r.k::VARCHAR k FROM l LT JOIN r ON (l.k = r.k)"
+                    },
+                    {
+                            "SELECT l.ts, l.id tag, r.k k FROM l LT JOIN r",
+                            "SELECT l.ts, l.id tag, r.k::VARCHAR k FROM l LT JOIN r"
+                    }
+            };
+
+            for (String[] tc : cases) {
+                final String sub = tc[0];
+                final String oracleSub = tc[1];
+                final String winSql = "SELECT w.tag, sum(p.price) total FROM (" + sub + ") w " +
+                        "WINDOW JOIN prices p ON (w.k = p.k) " +
+                        "RANGE BETWEEN 1 DAY PRECEDING AND 0 FOLLOWING EXCLUDE PREVAILING";
+                final String winOracle = "SELECT w.tag, sum(p.price) total FROM (" + oracleSub + ") w " +
+                        "WINDOW JOIN prices_v p ON (w.k = p.k) " +
+                        "RANGE BETWEEN 1 DAY PRECEDING AND 0 FOLLOWING EXCLUDE PREVAILING";
+                assertSqlCursors(winOracle, winSql);
+
+                final String asofSql = "SELECT p.price, w.tag FROM prices p ASOF JOIN (" + sub + ") w ON (p.k = w.k)";
+                final String asofOracle = "SELECT p.price, w.tag FROM prices_v p ASOF JOIN (" + oracleSub + ") w ON (p.k = w.k)";
+                assertSqlCursors(asofOracle, asofSql);
+            }
+        });
+    }
+
+    private static void assertClonedSymbolTableContainsNull(RecordCursor cursor, int columnIndex, boolean expected) {
+        final SymbolTable cloned = cursor.newSymbolTable(columnIndex);
+        try {
+            Assert.assertEquals(expected, SymbolJoinKeyMapping.toStaticSymbolTable(cloned).containsNullValue());
+        } finally {
+            Misc.freeIfCloseable(cloned);
+        }
+    }
+
     private static void assertSymbolTable(StaticSymbolTable source, StaticSymbolTable table, boolean hasNull) {
         Assert.assertEquals(hasNull, table.containsNullValue());
         Assert.assertEquals(source.getSymbolCount(), table.getSymbolCount());

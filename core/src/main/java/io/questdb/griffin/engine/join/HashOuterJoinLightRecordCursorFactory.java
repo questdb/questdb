@@ -245,13 +245,15 @@ public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCur
 
         @Override
         public SymbolTable getSymbolTable(int columnIndex) {
+            final SymbolTable st;
             if (columnIndex < columnSplit) {
                 RecordCursor cursor = swapped ? slaveCursor : masterCursor;
-                return cursor.getSymbolTable(columnIndex);
+                st = cursor.getSymbolTable(columnIndex);
             } else {
                 RecordCursor cursor = swapped ? masterCursor : slaveCursor;
-                return cursor.getSymbolTable(columnIndex - columnSplit);
+                st = cursor.getSymbolTable(columnIndex - columnSplit);
             }
+            return wrapNullExtendedSymbolTable(columnIndex, st);
         }
 
         @Override
@@ -308,13 +310,15 @@ public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCur
 
         @Override
         public SymbolTable newSymbolTable(int columnIndex) {
+            final SymbolTable st;
             if (columnIndex < columnSplit) {
                 RecordCursor cursor = swapped ? slaveCursor : masterCursor;
-                return cursor.newSymbolTable(columnIndex);
+                st = cursor.newSymbolTable(columnIndex);
             } else {
                 RecordCursor cursor = swapped ? masterCursor : slaveCursor;
-                return cursor.newSymbolTable(columnIndex - columnSplit);
+                st = cursor.newSymbolTable(columnIndex - columnSplit);
             }
+            return wrapNullExtendedNewSymbolTable(st);
         }
 
         @Override
@@ -429,6 +433,11 @@ public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCur
         }
 
         @Override
+        protected boolean isSlaveNullExtended() {
+            return true;
+        }
+
+        @Override
         protected void of(RecordCursor masterCursor, RecordCursor slaveCursor, SqlExecutionContext sqlExecutionContext) throws SqlException {
             ofWithoutAdopt(masterCursor, slaveCursor, sqlExecutionContext);
             record.of(masterRecord, slaveRecord);
@@ -466,6 +475,11 @@ public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCur
         @Override
         public Record getRecord() {
             return record;
+        }
+
+        @Override
+        protected boolean isMasterNullExtended() {
+            return true;
         }
 
         @Override
