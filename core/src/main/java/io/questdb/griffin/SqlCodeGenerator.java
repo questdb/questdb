@@ -4089,18 +4089,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return null;
     }
 
-    // Compiles a scan or LATEST ON filter while dropping redundant scan-filter copies that would regress
-    // performance (the post-join filter of the downstream master-nulling join always keeps them):
-    // 1) SCAN_FILTER_COPY_RESCANNED conjuncts are dropped before compiling, because a nested-loop parent
-    //    rewinds the scan once per outer row.
-    // 2) SCAN_FILTER_COPY_DIRECT conjuncts where isExpensiveDirectScanFilter() holds (any node with
-    //    own complexity >= Function.COMPLEXITY_STRING_OP, e.g. concat, substring, trim, replace,
-    //    date/string parsers, array ops, geo, regex, md5/sha, json_extract) are dropped in a single
-    //    pass while keeping cheap sibling conjuncts (retaining JIT compilation) and compiling sibling
-    //    subqueries at most once.
-    // Non-copy conjuncts (NONE) and multiplying-prefix copies (AMPLIFIED) are kept.
-    // Publishes the surviving AST in lastPrunedFilterExpr (null when every conjunct was dropped, in which
-    // case this method returns null).
     private Function compileProbeFilter(
             ExpressionNode expr,
             RecordMetadata metadata,
@@ -4115,6 +4103,18 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
     }
 
+    // Compiles a scan or LATEST ON filter while dropping redundant scan-filter copies that would regress
+    // performance (the post-join filter of the downstream master-nulling join always keeps them):
+    // 1) SCAN_FILTER_COPY_RESCANNED conjuncts are dropped before compiling, because a nested-loop parent
+    //    rewinds the scan once per outer row.
+    // 2) SCAN_FILTER_COPY_DIRECT conjuncts where isExpensiveDirectScanFilter() holds (any node with
+    //    own complexity >= Function.COMPLEXITY_STRING_OP, e.g. concat, substring, trim, replace,
+    //    date/string parsers, array ops, geo, regex, md5/sha, json_extract) are dropped in a single
+    //    pass while keeping cheap sibling conjuncts (retaining JIT compilation) and compiling sibling
+    //    subqueries at most once.
+    // Non-copy conjuncts (NONE) and multiplying-prefix copies (AMPLIFIED) are kept.
+    // Publishes the surviving AST in lastPrunedFilterExpr (null when every conjunct was dropped, in which
+    // case this method returns null).
     @Nullable
     private Function compilePrunedScanFilter(
             @NotNull ExpressionNode filterExpr,

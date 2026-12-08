@@ -788,9 +788,6 @@ class LateralJoinRewriter implements Mutable {
                 && lastMasterNullingJoin(selectModel.getJoinModels()) > 0;
     }
 
-    // True for an integer constant that is neither 0, which a RIGHT or FULL join puts in a BYTE or
-    // SHORT column, nor Integer.MIN_VALUE, which an INT column reads as NULL. Every other integer
-    // constant differs from what such a join puts in a column of any type.
     // True for a RIGHT, FULL or SPLICE join, which emits rows that it NULL-extends on its master side
     private static boolean isMasterNullingJoin(int joinType) {
         return isRightOrFullJoin(joinType) || joinType == IQueryModel.JOIN_SPLICE;
