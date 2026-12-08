@@ -48,6 +48,7 @@ import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Os;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
@@ -57,6 +58,7 @@ import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LogCapture;
 import org.junit.Assert;
+import org.junit.Assume;
 import org.junit.Test;
 
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -182,22 +184,17 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBaseIdSurvivesRefreshCommitsAndRestart() throws Exception {
+        // The apply of a refresh commit keeps the id in _mv.s, and a restart reads it back.
+        assertMemoryLeak(this::refreshViewAndRestart);
+    }
+
+    @Test
     public void testBaseIdSurvivesRefreshCommitsRestartAndCheckpoint() throws Exception {
-        // The apply of a refresh commit keeps the id in _mv.s, and the checkpoint's copy of the state keeps it too.
+        // The checkpoint's copy of the state keeps the id that the refresh commits and the restart kept.
+        Assume.assumeFalse("checkpoint is not supported on Windows", Os.isWindows());
         assertMemoryLeak(() -> {
-            createBase();
-            insertBaseRow("a", 1.0, "2024-01-01T00:10:00.000000Z");
-            createView("IMMEDIATE");
-            drainWalAndMatViewQueues();
-            for (int i = 0; i < 3; i++) {
-                insertBaseRow("a", 2.0 + i, "2024-01-01T0" + (i + 1) + ":10:00.000000Z");
-                drainWalAndMatViewQueues();
-            }
-            final int baseTableId = baseTableId();
-            Assert.assertEquals(baseTableId, viewState().getBaseTableId());
-            assertPersistedBaseTableId(baseTableId);
-            restart();
-            Assert.assertEquals(baseTableId, viewState().getBaseTableId());
+            final int baseTableId = refreshViewAndRestart();
 
             execute("CHECKPOINT CREATE");
             try {
@@ -2381,6 +2378,25 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
             reader.of(path.$());
             Assert.assertEquals(expected, new MatViewStateReader().of(reader, viewToken()).getLastRefreshBaseTxn());
         }
+    }
+
+    // An IMMEDIATE view refreshed from four base rows, one refresh commit per row, and then a restart. Asserts that the
+    // view state keeps the base table id before and after the restart, and returns the id.
+    private int refreshViewAndRestart() throws SqlException {
+        createBase();
+        insertBaseRow("a", 1.0, "2024-01-01T00:10:00.000000Z");
+        createView("IMMEDIATE");
+        drainWalAndMatViewQueues();
+        for (int i = 0; i < 3; i++) {
+            insertBaseRow("a", 2.0 + i, "2024-01-01T0" + (i + 1) + ":10:00.000000Z");
+            drainWalAndMatViewQueues();
+        }
+        final int baseTableId = baseTableId();
+        Assert.assertEquals(baseTableId, viewState().getBaseTableId());
+        assertPersistedBaseTableId(baseTableId);
+        restart();
+        Assert.assertEquals(baseTableId, viewState().getBaseTableId());
+        return baseTableId;
     }
 
     private void restart() {
