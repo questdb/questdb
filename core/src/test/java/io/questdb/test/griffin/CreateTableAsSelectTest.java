@@ -157,12 +157,43 @@ public class CreateTableAsSelectTest extends AbstractCairoTest {
                 Assert.assertNull(sql, engine.getTableTokenIfExists("dest"));
             }
 
-            final String name = "c".repeat(128);
+            final String name = "c".repeat(127);
             execute("CREATE TABLE dest AS (SELECT x " + name + " FROM long_sequence(2))");
             assertQuery("SELECT * FROM dest")
                     .noLeakCheck()
                     .expectSize()
                     .returns(name + "\n1\n2\n");
+        });
+    }
+
+    @Test
+    public void testCreateAsSelectColumnNameFitsMaxFileNameLength() throws Exception {
+        // Each column of the table is a file named after it, so CREATE TABLE AS SELECT takes the column name limit of
+        // CREATE TABLE, cairo.max.file.name.length, while a view, which stores no column files, keeps 255 characters.
+        assertMemoryLeak(() -> {
+            for (int length : new int[]{128, 254, 255}) {
+                final String name = "c".repeat(length);
+                final String sql = "CREATE TABLE dest AS (SELECT x, x " + name + " FROM long_sequence(1))";
+                assertExceptionNoLeakCheck(sql, sql.indexOf("x " + name), "invalid column name [name=" + name + ", position=1]");
+                Assert.assertNull(sql, engine.getTableTokenIfExists("dest"));
+            }
+            final String viewColumn = "v".repeat(255);
+            execute("CREATE VIEW long_names AS (SELECT x " + viewColumn + " FROM long_sequence(1))");
+            assertQuery("SELECT * FROM long_names")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(viewColumn + "\n1\n");
+
+            setProperty(PropertyKey.CAIRO_MAX_FILE_NAME_LENGTH, 200);
+            final String tooLong = "c".repeat(201);
+            final String sql = "CREATE TABLE dest AS (SELECT x " + tooLong + " FROM long_sequence(1))";
+            assertExceptionNoLeakCheck(sql, sql.indexOf("x " + tooLong), "invalid column name [name=" + tooLong + ", position=0]");
+            final String longest = "c".repeat(200);
+            execute("CREATE TABLE dest AS (SELECT x " + longest + " FROM long_sequence(2))");
+            assertQuery("SELECT * FROM dest")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(longest + "\n1\n2\n");
         });
     }
 

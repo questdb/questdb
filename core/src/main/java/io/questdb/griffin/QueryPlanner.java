@@ -760,14 +760,18 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
      * position of the column in the SELECT: CREATE TABLE AS SELECT names the columns of the table it creates after
      * them, and a view records them as its own. CREATE VIEW, ALTER VIEW, the compile that records a view definition
      * again after a row-expiry policy change and CREATE TABLE AS SELECT all run it, so a view keeps the names a table
-     * keeps.
+     * keeps. CREATE TABLE AS SELECT stores each column in files named after it, so its names also fit the file name
+     * length CREATE TABLE allows, {@link CairoConfiguration#getMaxFileNameLength()}; a view stores no column files.
      */
     private void validateSelectColumnNames() throws SqlException {
         final OutputSchema output = root.getOutput();
         final IntList positions = binder.getOutputColumnPositions(root);
+        final int maxLength = isCreateTableSelectCompile
+                ? configuration.getMaxFileNameLength()
+                : TableUtils.MAX_SELECT_COLUMN_NAME_LENGTH;
         for (int i = 0, n = output.getColumnCount(); i < n; i++) {
             final CharSequence columnName = output.getColumnName(i);
-            if (!TableUtils.isValidColumnName(columnName, TableUtils.MAX_SELECT_COLUMN_NAME_LENGTH)) {
+            if (!TableUtils.isValidColumnName(columnName, maxLength)) {
                 throw SqlException.position(positions.getQuick(i))
                         .put("invalid column name [name=")
                         .put(columnName)
