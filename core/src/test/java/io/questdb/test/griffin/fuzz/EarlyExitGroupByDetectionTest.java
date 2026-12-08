@@ -29,6 +29,7 @@ import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.engine.groupby.GroupByNotKeyedRecordCursorFactory;
+import io.questdb.griffin.engine.table.HashJoinGroupByBuildChoiceRecordCursorFactory;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
@@ -36,6 +37,8 @@ import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -116,52 +119,82 @@ public class EarlyExitGroupByDetectionTest extends AbstractCairoTest {
             execute("INSERT INTO l SELECT (x % 5)::INT, x, timestamp_sequence('2024-01-01', 1_000_000L) FROM long_sequence(20)");
             execute("INSERT INTO r SELECT (x % 5)::INT, x, timestamp_sequence('2024-01-01', 1_000_000L) FROM long_sequence(5)");
 
-            // INNER JOIN with empty build via BuildChoice (alternate orientation builds empty l).
+            // Non-keyed INNER JOIN with empty build via BuildChoice (alternate orientation builds empty l).
             assertFusedProbeSkipped(
                     "SELECT count(), count(r.k) FROM l JOIN r ON l.k = r.k WHERE l.ts IN '2099-01-01'",
-                    true, true
+                    true, true, 1, BuildChoiceExpectation.ALTERNATE
             );
-            // INNER JOIN with empty build via BuildChoice (primary orientation builds empty r).
+            // Non-keyed INNER JOIN with empty build via BuildChoice (primary orientation builds empty r).
             assertFusedProbeSkipped(
                     "SELECT count(), count(r.k) FROM l JOIN r ON l.k = r.k WHERE r.ts IN '2099-01-01'",
-                    true, true
+                    true, true, 1, BuildChoiceExpectation.PRIMARY
             );
-            // INNER JOIN with empty build via build-side filter (no BuildChoice).
+            // Non-keyed INNER JOIN with empty build via build-side filter (no BuildChoice).
             assertFusedProbeSkipped(
                     "SELECT count(), count(r.k) FROM l JOIN r ON l.k = r.k WHERE r.k = -999",
-                    true, true
+                    true, true, 1, BuildChoiceExpectation.NONE
             );
-            // INNER JOIN with non-empty build: the cursor runs the probe.
+            // Non-keyed INNER JOIN with non-empty build: the cursor runs the probe.
             assertFusedProbeSkipped(
                     "SELECT count(), count(r.k) FROM l JOIN r ON l.k = r.k",
-                    true, false
+                    true, false, 1, BuildChoiceExpectation.NONE
             );
-            // INNER JOIN with LIMIT 0: the cursor never builds (frozen == null).
+            // Non-keyed INNER JOIN with LIMIT 0: the cursor never builds (frozen == null).
             assertFusedProbeSkipped(
                     "SELECT count(), count(r.k) FROM l JOIN r ON l.k = r.k WHERE r.k = -999 LIMIT 0",
-                    true, false
+                    true, false, 0, BuildChoiceExpectation.NONE
             );
-            // LEFT JOIN with empty build via ON-clause filter: build produces 0 rows, yet outer join still probes, so isOuter == true -> false.
+            // Non-keyed LEFT JOIN with empty build via ON-clause filter: build produces 0 rows, yet outer join still probes, so isOuter == true -> false.
             assertFusedProbeSkipped(
                     "SELECT count(), count(r.k) FROM l LEFT JOIN r ON l.k = r.k AND r.ts IN '2099-01-01'",
-                    true, false
+                    true, false, 1, BuildChoiceExpectation.NONE
             );
-            // RIGHT JOIN with empty build via ON-clause filter: r is the build side and produces 0 rows, yet outer join still probes.
+            // Non-keyed RIGHT JOIN with empty build via ON-clause filter: r is the build side and produces 0 rows, yet outer join still probes.
             assertFusedProbeSkipped(
                     "SELECT count(), count(l.k) FROM r RIGHT JOIN l ON r.k = l.k AND r.ts IN '2099-01-01'",
-                    true, false
+                    true, false, 1, BuildChoiceExpectation.NONE
+            );
+            // Keyed INNER JOIN with empty build via BuildChoice (alternate orientation builds empty l).
+            assertFusedProbeSkipped(
+                    "SELECT l.k, count(), count(r.k) FROM l JOIN r ON l.k = r.k WHERE l.ts IN '2099-01-01' GROUP BY l.k",
+                    true, true, 0, BuildChoiceExpectation.ALTERNATE
+            );
+            // Keyed INNER JOIN with empty build via BuildChoice (primary orientation builds empty r).
+            assertFusedProbeSkipped(
+                    "SELECT l.k, count(), count(r.k) FROM l JOIN r ON l.k = r.k WHERE r.ts IN '2099-01-01' GROUP BY l.k",
+                    true, true, 0, BuildChoiceExpectation.PRIMARY
+            );
+            // Keyed INNER JOIN with empty build via build-side filter (no BuildChoice).
+            assertFusedProbeSkipped(
+                    "SELECT l.k, count(), count(r.k) FROM l JOIN r ON l.k = r.k WHERE r.k = -999 GROUP BY l.k",
+                    true, true, 0, BuildChoiceExpectation.NONE
+            );
+            // Keyed INNER JOIN with non-empty build: the cursor runs the probe and returns 5 groups.
+            assertFusedProbeSkipped(
+                    "SELECT l.k, count(), count(r.k) FROM l JOIN r ON l.k = r.k GROUP BY l.k",
+                    true, false, 5, BuildChoiceExpectation.NONE
+            );
+            // Keyed INNER JOIN with LIMIT 0: the cursor never builds (frozen == null).
+            assertFusedProbeSkipped(
+                    "SELECT l.k, count(), count(r.k) FROM l JOIN r ON l.k = r.k WHERE r.k = -999 GROUP BY l.k LIMIT 0",
+                    true, false, 0, BuildChoiceExpectation.NONE
+            );
+            // Keyed LEFT JOIN with empty build via ON-clause filter: outer join still probes and returns 5 groups.
+            assertFusedProbeSkipped(
+                    "SELECT l.k, count(), count(r.k) FROM l LEFT JOIN r ON l.k = r.k AND r.ts IN '2099-01-01' GROUP BY l.k",
+                    true, false, 5, BuildChoiceExpectation.NONE
             );
             // Non-fused plan (plain scan).
             assertFusedProbeSkipped(
                     "SELECT count() FROM l",
-                    false, false
+                    false, false, 1, BuildChoiceExpectation.NONE
             );
             // Non-fused join (fused flag disabled).
             sqlExecutionContext.setParallelHashJoinGroupByEnabled(false);
             try {
                 assertFusedProbeSkipped(
                         "SELECT count(), count(r.k) FROM l JOIN r ON l.k = r.k WHERE l.ts IN '2099-01-01'",
-                        false, false
+                        false, false, 1, BuildChoiceExpectation.NONE
                 );
             } finally {
                 sqlExecutionContext.setParallelHashJoinGroupByEnabled(true);
@@ -182,6 +215,9 @@ public class EarlyExitGroupByDetectionTest extends AbstractCairoTest {
 
         final QueryRunner.Outcome succeedingEmptyInner = QueryRunner.Outcome.ok(
                 1, false, false, true, true, false, new boolean[0]
+        );
+        final QueryRunner.Outcome succeedingKeyedEmptyInner = QueryRunner.Outcome.ok(
+                0, false, false, true, true, false, new boolean[0]
         );
         final QueryRunner.Outcome succeedingNormalFused = QueryRunner.Outcome.ok(
                 1, false, false, true, false, false, new boolean[0]
@@ -213,6 +249,23 @@ public class EarlyExitGroupByDetectionTest extends AbstractCairoTest {
         assertFalse(r2.isFailed());
         assertTrue(r2.isSkipped());
         assertEquals("fused-empty-inner-build ImplicitCastException", r2.getSkipReason());
+
+        // Keyed empty-INNER fused plan (rowsRead == 0) must still take the fused-empty-inner-build
+        // guard rather than falling through to unsatisfiable-shortcircuit.
+        final String keyedSql = "SELECT l.k, count() FROM l JOIN r ON l.k = r.k GROUP BY l.k";
+        QueryRunner.Result r1Keyed = runner.reconcilePair(
+                keyedSql, nonFusedCastError, succeedingKeyedEmptyInner, empty, empty, true, "fused diff", "ordinary", "fused"
+        );
+        assertFalse(r1Keyed.isFailed());
+        assertTrue(r1Keyed.isSkipped());
+        assertEquals("fused-empty-inner-build ImplicitCastException", r1Keyed.getSkipReason());
+
+        QueryRunner.Result r2Keyed = runner.reconcilePair(
+                keyedSql, succeedingKeyedEmptyInner, nonFusedCastError, empty, empty, true, "fused diff", "fused", "ordinary"
+        );
+        assertFalse(r2Keyed.isFailed());
+        assertTrue(r2Keyed.isSkipped());
+        assertEquals("fused-empty-inner-build ImplicitCastException", r2Keyed.getSkipReason());
 
         // Two fused runs (erroring side also fused) must NOT be skipped.
         QueryRunner.Result r3 = runner.reconcilePair(
@@ -290,15 +343,45 @@ public class EarlyExitGroupByDetectionTest extends AbstractCairoTest {
         }
     }
 
-    private void assertFusedProbeSkipped(String sql, boolean expectedFused, boolean expectedProbeSkipped) throws Exception {
+    private static HashJoinGroupByBuildChoiceRecordCursorFactory findBuildChoice(RecordCursorFactory factory) {
+        for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
+            if (f instanceof HashJoinGroupByBuildChoiceRecordCursorFactory choice) {
+                return choice;
+            }
+        }
+        return null;
+    }
+
+    private void assertFusedProbeSkipped(
+            String sql,
+            boolean expectedFused,
+            boolean expectedProbeSkipped,
+            int expectedRows,
+            BuildChoiceExpectation expectedBuildChoice
+    ) throws Exception {
         try (RecordCursorFactory factory = engine.select(sql, sqlExecutionContext)) {
             assertEquals("fused detection for: " + sql, expectedFused, QueryRunner.factoryHasFusedHashJoin(factory));
+            final HashJoinGroupByBuildChoiceRecordCursorFactory buildChoice = findBuildChoice(factory);
+            if (expectedBuildChoice == BuildChoiceExpectation.NONE) {
+                assertNull("unexpected BuildChoice for: " + sql, buildChoice);
+            } else {
+                assertNotNull("expected BuildChoice for: " + sql, buildChoice);
+            }
             try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                if (buildChoice != null) {
+                    assertEquals(
+                            "BuildChoice alternate selection for: " + sql,
+                            expectedBuildChoice == BuildChoiceExpectation.ALTERNATE,
+                            buildChoice.isAlternateChosen()
+                    );
+                }
                 // Before the first row is pulled, buildResult() has not run (frozen == null).
                 assertEquals("pre-build probe-skipped for: " + sql, false, QueryRunner.factorySkippedFusedProbe(factory));
+                int rowCount = 0;
                 while (cursor.hasNext()) {
-                    // consume
+                    rowCount++;
                 }
+                assertEquals("row count for: " + sql, expectedRows, rowCount);
                 assertEquals("probe-skipped detection for: " + sql, expectedProbeSkipped, QueryRunner.factorySkippedFusedProbe(factory));
             }
             // After cursor.close(), atom.clear() clears frozen so isProbeSkipped() is false again.
@@ -311,5 +394,11 @@ public class EarlyExitGroupByDetectionTest extends AbstractCairoTest {
         try (RecordCursorFactory factory = engine.select(sql, sqlExecutionContext)) {
             assertEquals("limit-over-stream detection for: " + sql, expected, QueryRunner.factoryHasLimitOverStream(factory));
         }
+    }
+
+    private enum BuildChoiceExpectation {
+        NONE,
+        PRIMARY,
+        ALTERNATE
     }
 }
