@@ -472,66 +472,80 @@ public class PartitionGeometry implements Closeable, Mutable {
      * runs, kept here so callers that build a pending list (the squash publish branch) commit the folded shape every
      * other publish path already holds. The survivor keeps the earlier piece's {@code tsLo}, {@code rowOffset} and
      * cumulative row, takes the run's last non-empty {@code tsHi}, sums the row counts, and carries the freshest
-     * {@code writerTxn}/{@code lastWriteMicros} pair. The dedup sort version survives only when every folded piece
-     * carries the same one: a fold joins the pieces' rows, and a boundary timestamp shared by two pieces is then one
-     * equal-timestamp run that only their common order keeps sorted. Zero-GC: rewrites {@link #pending} in place.
+     * {@code writerTxn}/{@code lastWriteMicros} pair. The dedup sort version survives only when every non-empty folded
+     * piece carries the same one and no two share a boundary timestamp (see {@link #foldedDedupSortVersion}). Zero-GC:
+     * rewrites {@link #pending} in place.
      */
     public void foldPending() {
         assert pendingRec != NO_PARTITION : "foldPending outside beginUpdate/commitUpdate";
-        final int n = pending.size();
-        if (n <= LONGS_PER_PIECE) {
+        foldAdjacentPieces(pending, LONGS_PER_PIECE);
+    }
+
+    /**
+     * Folds every run of list-adjacent pieces in {@code pieces} that is ALSO file-adjacent
+     * ({@code rowOffset == prevRowOffset + prevRowCount}) into one, in a single forward pass.
+     * Supports both the 7-long on-disk piece layout ({@code stride == 7}) and the 8-long in-memory
+     * layout ({@code stride == LONGS_PER_PIECE}, carrying {@code cumulativeLo} at slot 7).
+     */
+    static void foldAdjacentPieces(LongList pieces, int stride) {
+        assert stride == PIECE_CUMULATIVE_LO || stride == LONGS_PER_PIECE : "unexpected piece stride: " + stride;
+        final int n = pieces.size();
+        if (n <= stride) {
             return;
         }
         int w = 0;
-        for (int r = 0; r < n; r += LONGS_PER_PIECE) {
-            final long tsLo = pending.getQuick(r + PIECE_TS_LO);
-            final long tsHi = pending.getQuick(r + PIECE_TS_HI);
-            final long rowOffset = pending.getQuick(r + PIECE_ROW_OFFSET);
-            final long rowCount = pending.getQuick(r + PIECE_ROW_COUNT);
-            final long writerTxn = pending.getQuick(r + PIECE_WRITER_TXN);
-            final long lastWriteMicros = pending.getQuick(r + PIECE_LAST_WRITE_MICROS);
-            final long dedupSortVersion = pending.getQuick(r + PIECE_DEDUP_SORT_VERSION);
-            final long cumulativeLo = pending.getQuick(r + PIECE_CUMULATIVE_LO);
-            if (w > 0
-                    && rowOffset == pending.getQuick(w - LONGS_PER_PIECE + PIECE_ROW_OFFSET)
-                    + pending.getQuick(w - LONGS_PER_PIECE + PIECE_ROW_COUNT)) {
-                if (rowCount > 0) {
-                    // Must not keep an earlier, smaller tsHi: an empty piece carries no bound, and a tsHi
-                    // cut short makes the transaction clusterer stop the survivor's range early.
-                    pending.setQuick(w - LONGS_PER_PIECE + PIECE_TS_HI, tsHi);
+        for (int r = 0; r < n; r += stride) {
+            final long tsLo = pieces.getQuick(r + PIECE_TS_LO);
+            final long tsHi = pieces.getQuick(r + PIECE_TS_HI);
+            final long rowOffset = pieces.getQuick(r + PIECE_ROW_OFFSET);
+            final long rowCount = pieces.getQuick(r + PIECE_ROW_COUNT);
+            final long writerTxn = pieces.getQuick(r + PIECE_WRITER_TXN);
+            final long lastWriteMicros = pieces.getQuick(r + PIECE_LAST_WRITE_MICROS);
+            final long dedupSortVersion = pieces.getQuick(r + PIECE_DEDUP_SORT_VERSION);
+            if (w > 0) {
+                final int prev = w - stride;
+                if (rowOffset == pieces.getQuick(prev + PIECE_ROW_OFFSET)
+                        + pieces.getQuick(prev + PIECE_ROW_COUNT)) {
+                    // Before the row count and tsHi move: the survivor's own values decide whether the join is sorted.
+                    pieces.setQuick(prev + PIECE_DEDUP_SORT_VERSION, foldedDedupSortVersion(
+                            pieces.getQuick(prev + PIECE_DEDUP_SORT_VERSION),
+                            pieces.getQuick(prev + PIECE_ROW_COUNT),
+                            pieces.getQuick(prev + PIECE_TS_HI),
+                            dedupSortVersion,
+                            rowCount,
+                            tsLo
+                    ));
+                    if (rowCount > 0) {
+                        // Must not keep an earlier, smaller tsHi: an empty piece carries no bound, and a tsHi
+                        // cut short makes the transaction clusterer stop the survivor's range early.
+                        pieces.setQuick(prev + PIECE_TS_HI, tsHi);
+                    }
+                    pieces.setQuick(prev + PIECE_ROW_COUNT, pieces.getQuick(prev + PIECE_ROW_COUNT) + rowCount);
+                    // A fold is as recent as its freshest input.
+                    pieces.setQuick(prev + PIECE_WRITER_TXN,
+                            Math.max(pieces.getQuick(prev + PIECE_WRITER_TXN), writerTxn));
+                    pieces.setQuick(prev + PIECE_LAST_WRITE_MICROS,
+                            Math.max(pieces.getQuick(prev + PIECE_LAST_WRITE_MICROS), lastWriteMicros));
+                    // The survivor keeps its own cumulative row; the absorbed rows change no later piece's, so
+                    // every kept cumulativeLo below stays valid unchanged.
+                    continue;
                 }
-                pending.setQuick(w - LONGS_PER_PIECE + PIECE_DEDUP_SORT_VERSION, foldedDedupSortVersion(
-                        pending.getQuick(w - LONGS_PER_PIECE + PIECE_DEDUP_SORT_VERSION),
-                        pending.getQuick(w - LONGS_PER_PIECE + PIECE_ROW_COUNT),
-                        pending.getQuick(w - LONGS_PER_PIECE + PIECE_TS_HI),
-                        dedupSortVersion,
-                        rowCount,
-                        tsLo
-                ));
-                pending.setQuick(w - LONGS_PER_PIECE + PIECE_ROW_COUNT,
-                        pending.getQuick(w - LONGS_PER_PIECE + PIECE_ROW_COUNT) + rowCount);
-                // A fold is as recent as its freshest input.
-                pending.setQuick(w - LONGS_PER_PIECE + PIECE_WRITER_TXN,
-                        Math.max(pending.getQuick(w - LONGS_PER_PIECE + PIECE_WRITER_TXN), writerTxn));
-                pending.setQuick(w - LONGS_PER_PIECE + PIECE_LAST_WRITE_MICROS,
-                        Math.max(pending.getQuick(w - LONGS_PER_PIECE + PIECE_LAST_WRITE_MICROS), lastWriteMicros));
-                // The survivor keeps its own cumulative row; the absorbed rows change no later piece's, so
-                // every kept cumulativeLo below stays valid unchanged.
-                continue;
             }
             if (w != r) {
-                pending.setQuick(w + PIECE_TS_LO, tsLo);
-                pending.setQuick(w + PIECE_TS_HI, tsHi);
-                pending.setQuick(w + PIECE_ROW_OFFSET, rowOffset);
-                pending.setQuick(w + PIECE_ROW_COUNT, rowCount);
-                pending.setQuick(w + PIECE_WRITER_TXN, writerTxn);
-                pending.setQuick(w + PIECE_LAST_WRITE_MICROS, lastWriteMicros);
-                pending.setQuick(w + PIECE_DEDUP_SORT_VERSION, dedupSortVersion);
-                pending.setQuick(w + PIECE_CUMULATIVE_LO, cumulativeLo);
+                pieces.setQuick(w + PIECE_TS_LO, tsLo);
+                pieces.setQuick(w + PIECE_TS_HI, tsHi);
+                pieces.setQuick(w + PIECE_ROW_OFFSET, rowOffset);
+                pieces.setQuick(w + PIECE_ROW_COUNT, rowCount);
+                pieces.setQuick(w + PIECE_WRITER_TXN, writerTxn);
+                pieces.setQuick(w + PIECE_LAST_WRITE_MICROS, lastWriteMicros);
+                pieces.setQuick(w + PIECE_DEDUP_SORT_VERSION, dedupSortVersion);
+                if (stride == LONGS_PER_PIECE) {
+                    pieces.setQuick(w + PIECE_CUMULATIVE_LO, pieces.getQuick(r + PIECE_CUMULATIVE_LO));
+                }
             }
-            w += LONGS_PER_PIECE;
+            w += stride;
         }
-        pending.setPos(w);
+        pieces.setPos(w);
     }
 
     /**

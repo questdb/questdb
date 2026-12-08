@@ -2145,45 +2145,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
      * + prevCount}) into one, in a single forward pass.
      */
     static void foldAdjacentPieces(LongList pieces) {
-        final int n = pieces.size();
-        if (n <= PIECES_STRIDE) {
-            return;
-        }
-        int w = 0;
-        for (int r = 0; r < n; r += PIECES_STRIDE) {
-            final long tsLo = pieces.getQuick(r);
-            final long tsHi = pieces.getQuick(r + 1);
-            final long rowOffset = pieces.getQuick(r + 2);
-            final long rowCount = pieces.getQuick(r + 3);
-            final long writerTxn = pieces.getQuick(r + 4);
-            final long lastWriteMicros = pieces.getQuick(r + 5);
-            final long dedupSortVersion = pieces.getQuick(r + 6);
-            if (w > 0 && rowOffset == pieces.getQuick(w - 5) + pieces.getQuick(w - 4)) {
-                // Before the row count and tsHi move: the survivor's own values decide whether the join is sorted.
-                pieces.setQuick(w - 1, PartitionGeometry.foldedDedupSortVersion(
-                        pieces.getQuick(w - 1), pieces.getQuick(w - 4), pieces.getQuick(w - 6), dedupSortVersion, rowCount, tsLo
-                ));
-                if (rowCount > 0) {
-                    pieces.setQuick(w - 6, tsHi);
-                }
-                pieces.setQuick(w - 4, pieces.getQuick(w - 4) + rowCount);
-                // A fold is as recent as its freshest input.
-                pieces.setQuick(w - 3, Math.max(pieces.getQuick(w - 3), writerTxn));
-                pieces.setQuick(w - 2, Math.max(pieces.getQuick(w - 2), lastWriteMicros));
-                continue;
-            }
-            if (w != r) {
-                pieces.setQuick(w, tsLo);
-                pieces.setQuick(w + 1, tsHi);
-                pieces.setQuick(w + 2, rowOffset);
-                pieces.setQuick(w + 3, rowCount);
-                pieces.setQuick(w + 4, writerTxn);
-                pieces.setQuick(w + 5, lastWriteMicros);
-                pieces.setQuick(w + 6, dedupSortVersion);
-            }
-            w += PIECES_STRIDE;
-        }
-        pieces.setPos(w);
+        PartitionGeometry.foldAdjacentPieces(pieces, PIECES_STRIDE);
     }
 
     /**

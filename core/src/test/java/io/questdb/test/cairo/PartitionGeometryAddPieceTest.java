@@ -30,6 +30,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.PartitionGeometry;
+import io.questdb.cairo.PartitionGeometryFile;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.std.MemoryTag;
@@ -70,8 +71,122 @@ public class PartitionGeometryAddPieceTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFoldPendingClearsDedupSortVersionOnBoundaryOrMismatch() throws Exception {
+        assertMemoryLeak(() -> withCompositeDay((geometry, partitionIndex) -> {
+            final long e = geometry.getE(partitionIndex);
+            final long unset = PartitionGeometryFile.DEDUP_SORT_VERSION_UNSET;
+
+            // Shared boundary timestamp (20 == 20): two sorted runs joined back to back are not sorted.
+            geometry.beginUpdate(partitionIndex);
+            geometry.addPiece(10, 20, 0, 5, 1, 100, 7);
+            geometry.addPiece(20, 30, 5, 4, 2, 200, 7);
+            geometry.foldPending();
+            geometry.commitUpdate(partitionIndex, e);
+            Assert.assertEquals(1, geometry.getPieceCount(partitionIndex));
+            assertFullPiece(geometry, partitionIndex, 0, 10, 30, 0, 9, 2, 200, unset, 0);
+
+            // Three-piece chain: pieces 0+1 are disjoint, then piece 2 shares boundary 30 with piece 1.
+            geometry.beginUpdate(partitionIndex);
+            geometry.addPiece(10, 20, 0, 5, 1, 100, 7);
+            geometry.addPiece(21, 30, 5, 4, 2, 200, 7);
+            geometry.addPiece(30, 40, 9, 3, 3, 300, 7);
+            geometry.foldPending();
+            geometry.commitUpdate(partitionIndex, e);
+            Assert.assertEquals(1, geometry.getPieceCount(partitionIndex));
+            assertFullPiece(geometry, partitionIndex, 0, 10, 40, 0, 12, 3, 300, unset, 0);
+
+            // Different dedup sort versions.
+            geometry.beginUpdate(partitionIndex);
+            geometry.addPiece(10, 20, 0, 5, 1, 100, 7);
+            geometry.addPiece(21, 30, 5, 4, 2, 200, 8);
+            geometry.foldPending();
+            geometry.commitUpdate(partitionIndex, e);
+            Assert.assertEquals(1, geometry.getPieceCount(partitionIndex));
+            assertFullPiece(geometry, partitionIndex, 0, 10, 30, 0, 9, 2, 200, unset, 0);
+
+            // One side unset.
+            geometry.beginUpdate(partitionIndex);
+            geometry.addPiece(10, 20, 0, 5, 1, 100, 7);
+            geometry.addPiece(21, 30, 5, 4, 2, 200, unset);
+            geometry.foldPending();
+            geometry.commitUpdate(partitionIndex, e);
+            Assert.assertEquals(1, geometry.getPieceCount(partitionIndex));
+            assertFullPiece(geometry, partitionIndex, 0, 10, 30, 0, 9, 2, 200, unset, 0);
+        }));
+    }
+
+    @Test
+    public void testFoldPendingEmptyPieces() throws Exception {
+        assertMemoryLeak(() -> withCompositeDay((geometry, partitionIndex) -> {
+            final long e = geometry.getE(partitionIndex);
+            final long unset = PartitionGeometryFile.DEDUP_SORT_VERSION_UNSET;
+
+            // Empty absorbed piece keeps survivor's tsHi (20) and dedupSortVersion (7), so the next piece
+            // starting at 21 (> 20) still preserves version 7.
+            geometry.beginUpdate(partitionIndex);
+            geometry.addPiece(10, 20, 0, 5, 1, 100, 7);
+            geometry.addPiece(20, 25, 5, 0, 2, 200, unset);
+            geometry.addPiece(21, 30, 5, 4, 3, 300, 7);
+            geometry.foldPending();
+            geometry.commitUpdate(partitionIndex, e);
+            Assert.assertEquals(1, geometry.getPieceCount(partitionIndex));
+            assertFullPiece(geometry, partitionIndex, 0, 10, 30, 0, 9, 3, 300, 7, 0);
+
+            // Empty survivor takes the non-empty absorbed piece's tsHi and dedupSortVersion.
+            geometry.beginUpdate(partitionIndex);
+            geometry.addPiece(10, 10, 0, 0, 1, 100, unset);
+            geometry.addPiece(20, 30, 0, 5, 2, 200, 7);
+            geometry.foldPending();
+            geometry.commitUpdate(partitionIndex, e);
+            Assert.assertEquals(1, geometry.getPieceCount(partitionIndex));
+            assertFullPiece(geometry, partitionIndex, 0, 10, 30, 0, 5, 2, 200, 7, 0);
+        }));
+    }
+
+    @Test
+    public void testFoldPendingPreservesDedupSortVersionWhenDisjoint() throws Exception {
+        assertMemoryLeak(() -> withCompositeDay((geometry, partitionIndex) -> {
+            final long e = geometry.getE(partitionIndex);
+            geometry.beginUpdate(partitionIndex);
+            // Adjacent pair 0+1: disjoint timestamps (20 < 21), same dedupSortVersion (7).
+            geometry.addPiece(10, 20, 0, 5, 2, 200, 7);
+            geometry.addPiece(21, 30, 5, 4, 5, 100, 7);
+            // Non-adjacent pair 2+3: shifts down after 0+1 fold, preserving cumulativeLo=9 and version 9.
+            geometry.addPiece(35, 45, 20, 6, 3, 300, 9);
+            geometry.addPiece(46, 55, 26, 3, 4, 400, 9);
+            geometry.foldPending();
+            geometry.commitUpdate(partitionIndex, e);
+
+            Assert.assertEquals(2, geometry.getPieceCount(partitionIndex));
+            assertFullPiece(geometry, partitionIndex, 0, 10, 30, 0, 9, 5, 200, 7, 0);
+            assertFullPiece(geometry, partitionIndex, 1, 35, 55, 20, 9, 4, 400, 9, 9);
+        }));
+    }
+
+    @Test
     public void testLowerTsLoIsRejected() throws Exception {
         assertRejected(9);
+    }
+
+    private static void assertFullPiece(
+            PartitionGeometry geometry,
+            int partitionIndex,
+            int ordinal,
+            long tsLo,
+            long tsHi,
+            long rowOffset,
+            long rowCount,
+            long writerTxn,
+            long lastWriteMicros,
+            long dedupSortVersion,
+            long cumulativeLo
+    ) {
+        assertPiece(geometry, partitionIndex, ordinal, tsLo, tsHi, rowCount);
+        Assert.assertEquals(rowOffset, geometry.getPieceRowOffset(partitionIndex, ordinal));
+        Assert.assertEquals(writerTxn, geometry.getPieceWriterTxn(partitionIndex, ordinal));
+        Assert.assertEquals(lastWriteMicros, geometry.getPieceLastWriteMicros(partitionIndex, ordinal));
+        Assert.assertEquals(dedupSortVersion, geometry.getPieceDedupSortVersion(partitionIndex, ordinal));
+        Assert.assertEquals(cumulativeLo, geometry.getPieceCumulativeLo(partitionIndex, ordinal));
     }
 
     private static void assertPiece(PartitionGeometry geometry, int partitionIndex, int ordinal, long tsLo, long tsHi, long rowCount) {
