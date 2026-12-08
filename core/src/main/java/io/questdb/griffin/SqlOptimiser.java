@@ -23392,6 +23392,7 @@ public class SqlOptimiser implements Mutable {
     static boolean isZeroOnEmptyAggregate(ExpressionNode node) {
         return node != null
                 && node.type == FUNCTION
+                && node.windowExpression == null
                 && (Chars.equalsIgnoreCase(node.token, "count")
                 || Chars.equalsIgnoreCase(node.token, "count_distinct")
                 || Chars.equalsIgnoreCase(node.token, "approx_count_distinct"));

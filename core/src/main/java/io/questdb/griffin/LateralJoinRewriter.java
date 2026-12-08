@@ -702,22 +702,21 @@ class LateralJoinRewriter implements Mutable {
     }
 
     private static boolean hasZeroOnEmptyAggregate(ExpressionNode node) {
-        if (node == null) {
+        if (node == null || node.windowExpression != null || node.type == ExpressionNode.QUERY) {
             return false;
         }
         if (isZeroOnEmptyAggregate(node)) {
             return true;
         }
-        int n = node.args.size();
-        if (n > 0) {
-            for (int i = 0; i < n; i++) {
-                if (hasZeroOnEmptyAggregate(node.args.getQuick(i))) {
-                    return true;
-                }
-            }
-            return false;
+        if (node.paramCount < 3) {
+            return hasZeroOnEmptyAggregate(node.lhs) || hasZeroOnEmptyAggregate(node.rhs);
         }
-        return hasZeroOnEmptyAggregate(node.lhs) || hasZeroOnEmptyAggregate(node.rhs);
+        for (int i = 0, n = node.args.size(); i < n; i++) {
+            if (hasZeroOnEmptyAggregate(node.args.getQuick(i))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // True for an equality that pushDownOuterRefsForJoinBranch() adds to the ON clause of a
@@ -746,6 +745,7 @@ class LateralJoinRewriter implements Mutable {
     private static boolean isCountAggregate(ExpressionNode node) {
         return node != null
                 && node.type == ExpressionNode.FUNCTION
+                && node.windowExpression == null
                 && Chars.equalsIgnoreCase(node.token, "count");
     }
 
@@ -1597,7 +1597,7 @@ class LateralJoinRewriter implements Mutable {
             ExpressionNode ast = column.getAst();
             if (column instanceof WindowExpression
                     || ast == null
-                    || checkForChildWindowFunctions(sqlNodeStack2, ast)) {
+                    || (!isBareGroupByFunc(ast) && checkForChildWindowFunctions(sqlNodeStack2, ast))) {
                 if (isStrictAllColumns) {
                     hasSkippedCountTemplate = true;
                 }
@@ -1624,8 +1624,7 @@ class LateralJoinRewriter implements Mutable {
                 }
                 continue;
             }
-            if (ast.type == ExpressionNode.FUNCTION
-                    && functionParser.getFunctionFactoryCache().isGroupBy(ast.token)) {
+            if (isBareGroupByFunc(ast)) {
                 continue;
             }
             if (isStrictAllColumns && isBareNullOnEmptyAggregate(ast, 0)) {
@@ -1800,8 +1799,7 @@ class LateralJoinRewriter implements Mutable {
         if (--templateNodeBudget < 0) {
             return null;
         }
-        if (node.type == ExpressionNode.FUNCTION
-                && functionParser.getFunctionFactoryCache().isGroupBy(node.token)) {
+        if (isBareGroupByFunc(node)) {
             hasAggregateLeaf = true;
             if (isZeroOnEmptyAggregate(node)) {
                 hasZeroOnEmptyLeaf = true;
@@ -3682,21 +3680,39 @@ class LateralJoinRewriter implements Mutable {
     }
 
     private int findGroupByFuncPosition(ExpressionNode node) {
+        if (node == null
+                || node.type == ExpressionNode.LITERAL
+                || node.type == ExpressionNode.CONSTANT) {
+            return -1;
+        }
+        if (isBareGroupByFunc(node)) {
+            return Math.max(0, node.position);
+        }
+        final FunctionFactoryCache cache = functionParser.getFunctionFactoryCache();
         sqlNodeStack.clear();
         ExpressionNode current = node;
         while (current != null) {
-            if (current.type == ExpressionNode.FUNCTION
-                    && functionParser.getFunctionFactoryCache().isGroupBy(current.token)) {
-                return current.position;
+            if (current.windowExpression != null || current.type == ExpressionNode.QUERY) {
+                current = sqlNodeStack.poll();
+                continue;
             }
-            if (current.rhs != null) {
-                sqlNodeStack.push(current.rhs);
+            if (current.type == ExpressionNode.FUNCTION && cache.isGroupBy(current.token)) {
+                return Math.max(0, current.position);
             }
-            for (int i = current.args.size() - 1; i >= 0; i--) {
-                sqlNodeStack.push(current.args.getQuick(i));
-            }
-            if (current.lhs != null) {
-                sqlNodeStack.push(current.lhs);
+            if (current.paramCount < 3) {
+                if (current.rhs != null) {
+                    sqlNodeStack.push(current.rhs);
+                }
+                if (current.lhs != null) {
+                    current = current.lhs;
+                    continue;
+                }
+            } else {
+                // ExpressionNode stores args in reverse source order, so pushing 0..n-1
+                // onto the LIFO stack pops the leftmost argument first.
+                for (int i = 0, n = current.args.size(); i < n; i++) {
+                    sqlNodeStack.push(current.args.getQuick(i));
+                }
             }
             current = sqlNodeStack.poll();
         }
@@ -3746,11 +3762,7 @@ class LateralJoinRewriter implements Mutable {
             if (col instanceof WindowExpression) {
                 continue;
             }
-            ExpressionNode ast = col.getAst();
-            if (ast != null
-                    && !checkForChildWindowFunctions(sqlNodeStack2, ast)
-                    && SqlOptimiser.hasGroupByFunc(
-                    sqlNodeStack, functionParser.getFunctionFactoryCache(), ast)) {
+            if (findGroupByFuncPosition(col.getAst()) >= 0) {
                 return true;
             }
         }
@@ -3930,7 +3942,7 @@ class LateralJoinRewriter implements Mutable {
     }
 
     private boolean hasGroupingKeyRef(ExpressionNode node) {
-        if (node == null) {
+        if (node == null || node.windowExpression != null || node.type == ExpressionNode.QUERY) {
             return false;
         }
         if (node.type == ExpressionNode.FUNCTION
@@ -4236,9 +4248,14 @@ class LateralJoinRewriter implements Mutable {
         return false;
     }
 
+    private boolean isBareGroupByFunc(ExpressionNode node) {
+        return node.type == ExpressionNode.FUNCTION
+                && node.windowExpression == null
+                && functionParser.getFunctionFactoryCache().isGroupBy(node.token);
+    }
+
     private boolean isBareNullOnEmptyAggregate(ExpressionNode node, int layer) {
-        if (node.type == ExpressionNode.FUNCTION
-                && functionParser.getFunctionFactoryCache().isGroupBy(node.token)) {
+        if (isBareGroupByFunc(node)) {
             assert !isZeroOnEmptyAggregate(node);
             return true;
         }
@@ -4251,7 +4268,7 @@ class LateralJoinRewriter implements Mutable {
                 final ExpressionNode defAst = definition.getAst();
                 assert defAst != null;
                 if (definition instanceof WindowExpression
-                        || checkForChildWindowFunctions(sqlNodeStack2, defAst)) {
+                        || (!isBareGroupByFunc(defAst) && checkForChildWindowFunctions(sqlNodeStack2, defAst))) {
                     return false;
                 }
                 return isBareNullOnEmptyAggregate(defAst, li);
@@ -4270,11 +4287,12 @@ class LateralJoinRewriter implements Mutable {
         for (int li = layer + 1, ln = carrierChain.size(); li < ln; li++) {
             QueryColumn definition = findOutputColumn(carrierChain.getQuick(li), node.token);
             if (definition != null && definition.getAst() != null) {
+                final ExpressionNode defAst = definition.getAst();
                 if (definition instanceof WindowExpression
-                        || checkForChildWindowFunctions(sqlNodeStack2, definition.getAst())) {
+                        || (!isBareGroupByFunc(defAst) && checkForChildWindowFunctions(sqlNodeStack2, defAst))) {
                     return false;
                 }
-                return isBareZeroOnEmptyColumn(definition.getAst(), li);
+                return isBareZeroOnEmptyColumn(defAst, li);
             }
         }
         return false;
@@ -4692,26 +4710,18 @@ class LateralJoinRewriter implements Mutable {
                 if (hasNonScalarAggregateInput(m)) {
                     return false;
                 }
-                boolean hasNonWindowAggregate = false;
                 final ObjList<QueryColumn> cols = m.getBottomUpColumns();
                 for (int i = 0, n = cols.size(); i < n; i++) {
                     final QueryColumn col = cols.getQuick(i);
                     final ExpressionNode ast = col.getAst();
-                    if (ast == null
-                            || col instanceof WindowExpression
-                            || checkForChildWindowFunctions(sqlNodeStack2, ast)) {
+                    if (ast == null || col instanceof WindowExpression) {
                         continue;
                     }
                     if (hasGroupingKeyRef(ast)) {
                         return false;
                     }
-                    if (SqlOptimiser.hasGroupByFunc(sqlNodeStack, functionParser.getFunctionFactoryCache(), ast)) {
-                        hasNonWindowAggregate = true;
-                    }
                 }
-                if (hasNonWindowAggregate) {
-                    return true;
-                }
+                return true;
             }
             if (m.getJoinModels().size() > 1) {
                 final IQueryModel base = m.getNestedModel();
@@ -5129,7 +5139,8 @@ class LateralJoinRewriter implements Mutable {
                 }
                 continue;
             }
-            if (source instanceof WindowExpression || checkForChildWindowFunctions(sqlNodeStack2, ast)) {
+            if (source instanceof WindowExpression
+                    || (!isBareGroupByFunc(ast) && checkForChildWindowFunctions(sqlNodeStack2, ast))) {
                 if (isStrictAllColumns) {
                     hasSkippedCountTemplate = true;
                 }
@@ -5142,8 +5153,7 @@ class LateralJoinRewriter implements Mutable {
                 addSelfCountTemplate(addCountMarker(sourceLayer, source.getAlias(), ast.position), ast.position);
                 continue;
             }
-            if (ast.type == ExpressionNode.FUNCTION
-                    && functionParser.getFunctionFactoryCache().isGroupBy(ast.token)) {
+            if (isBareGroupByFunc(ast)) {
                 continue;
             }
             if (isStrictAllColumns && isBareNullOnEmptyAggregate(ast, sourceLayer)) {
@@ -6880,9 +6890,7 @@ class LateralJoinRewriter implements Mutable {
                 for (int i = 0, n = columns.size(); i < n; i++) {
                     QueryColumn column = columns.getQuick(i);
                     ExpressionNode ast = column.getAst();
-                    if (ast == null
-                            || column instanceof WindowExpression
-                            || checkForChildWindowFunctions(sqlNodeStack2, ast)) {
+                    if (ast == null || column instanceof WindowExpression) {
                         continue;
                     }
                     if (hasGroupingKeyRef(ast)) {
@@ -6942,8 +6950,7 @@ class LateralJoinRewriter implements Mutable {
             for (int i = 0, n = cols.size(); i < n; i++) {
                 final QueryColumn col = cols.getQuick(i);
                 final ExpressionNode ast = col.getAst();
-                assert ast != null;
-                if (col instanceof WindowExpression || checkForChildWindowFunctions(sqlNodeStack2, ast)) {
+                if (ast == null || col instanceof WindowExpression) {
                     continue;
                 }
                 final int pos = findGroupByFuncPosition(ast);

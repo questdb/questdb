@@ -951,6 +951,819 @@ public class LateralJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLateralAggregateOverWindowCountZeroOnEmpty() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT)");
+            execute("INSERT INTO o VALUES (1, 1), (2, 2), (3, 3)");
+            execute("CREATE TABLE t (oid INT, k INT, g INT, x DOUBLE)");
+            execute("INSERT INTO t VALUES (1, 1, 1, 10.0), (1, 1, 2, 20.0), (2, 2, 1, 30.0)");
+            execute("CREATE TABLE u (z INT)");
+            execute("INSERT INTO u VALUES (1)");
+
+            final String expectedZeroOnEmpty = """
+                    id\tc
+                    1\t2
+                    2\t1
+                    3\t0
+                    """;
+
+            // Bare count(avg(x) OVER ()) must emit 0 (not NULL) for unmatched outer rows
+            assertQuery("""
+                    SELECT o.id, l.c
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k, count(avg(x) OVER ()) AS c FROM t WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Left Outer Join Light")
+                    .returns(expectedZeroOnEmpty);
+
+            assertQuery("""
+                    SELECT o.id, l.c
+                    FROM o
+                    LEFT JOIN LATERAL (
+                        SELECT o.k, count(avg(x) OVER ()) AS c FROM t WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedZeroOnEmpty);
+
+            assertQuery("""
+                    SELECT o.id, l.c
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k, count(avg(x) OVER () + 1.0) AS c FROM t WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedZeroOnEmpty);
+
+            assertQuery("""
+                    SELECT o.id, l.c
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT c FROM (
+                            SELECT o.k, count(avg(x) OVER ()) AS c FROM t WHERE k = o.k
+                        ) sub
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedZeroOnEmpty);
+
+            assertQuery("""
+                    SELECT o.id, l.c
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT * FROM (
+                            SELECT o.k, count(avg(x) OVER ()) AS c FROM t WHERE k = o.k
+                        ) sub
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedZeroOnEmpty);
+
+            assertQuery("""
+                    SELECT o.id, l.c
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT c FROM (
+                            SELECT o.k, count(avg(x) OVER ()) AS c FROM t WHERE k = o.k
+                        ) sub
+                        GROUP BY c
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedZeroOnEmpty);
+
+            // Outer max() wrapping count() OVER () returns NULL (not 0) on empty input and
+            // must not be classified as a zero-on-empty aggregate under an unprovable bind LIMIT
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k, max(count(x) OVER ()) AS m FROM t WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Left Outer Join Light")
+                    .returns("""
+                            id\tm
+                            1\t2
+                            2\t1
+                            3\tnull
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k, max(count(x) OVER () + 1L) AS m FROM t WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tm
+                            1\t3
+                            2\t2
+                            3\tnull
+                            """);
+
+            bindVariableService.clear();
+            bindVariableService.setLong(0, 0);
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k, max(count(x) OVER ()) AS m FROM t WHERE k = o.k LIMIT $1
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("Left Outer Join")
+                    .returns("id\tm\n");
+
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k, max(CASE WHEN x > 0 THEN count(x) OVER () ELSE 0L END) AS m
+                        FROM t
+                        WHERE k = o.k
+                        LIMIT $1
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("Left Outer Join")
+                    .returns("id\tm\n");
+            bindVariableService.clear();
+
+            // Variadic CASE containing a real count(*) stays zero-on-empty, while CASE containing
+            // count(x) OVER () inside max() stays plain NULL-on-empty
+            assertQuery("""
+                    SELECT o.id, l.c
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k, CASE WHEN o.k > 0 THEN count(*) ELSE -1L END AS c
+                        FROM t
+                        WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Left Outer Join Light")
+                    .returns(expectedZeroOnEmpty);
+
+            // Variadic CASE and scalar sub-query inside scalar aggregate-over-window projection
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k, max(CASE WHEN x > 0 THEN avg(x) OVER () ELSE 0.0 END) AS m
+                        FROM t
+                        WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Left Outer Join Light")
+                    .returns("""
+                            id\tm
+                            1\t15.0
+                            2\t30.0
+                            3\tnull
+                            """);
+
+            // Scalar sub-query containing count(*) inside a non-aggregate LATERAL projection must not
+            // make findGroupByFuncPosition() classify the enclosing layer as an aggregate
+            assertQuery("""
+                    SELECT o.id, l.flag
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k, CASE WHEN (SELECT count(*) FROM u) > 0 THEN 1 ELSE 0 END AS flag
+                        FROM t
+                        WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("Left Outer Join")
+                    .returns("""
+                            id\tflag
+                            1\t1
+                            1\t1
+                            2\t1
+                            """);
+
+            // Plain and wrapped window functions must not be classified as aggregates or scalar counts
+            assertQuery("""
+                    SELECT o.id, l.c
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT k, count(*) OVER () AS c FROM t WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("Left Outer Join")
+                    .returns("""
+                            id\tc
+                            1\t2
+                            1\t2
+                            2\t1
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.c
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT * FROM (
+                            SELECT k, count(*) OVER () AS c FROM t WHERE k = o.k
+                        ) sub
+                        WHERE c = 0
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("Left Outer Join")
+                    .returns("id\tc\n");
+
+            assertQuery("""
+                    SELECT o.id, l.v
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT k, (sum(x) OVER ()) + 1.0 AS v FROM t WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("Left Outer Join")
+                    .returns("""
+                            id\tv
+                            1\t31.0
+                            1\t31.0
+                            2\t31.0
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.v
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT k, (count(*) OVER ()) + 1L AS v FROM t WHERE k = o.k LIMIT 1
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("Left Outer Join")
+                    .returns("""
+                            id\tv
+                            1\t3
+                            2\t2
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralAggregateOverWindowLimit() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT)");
+            execute("INSERT INTO o VALUES (1, 1), (2, 2), (3, 3)");
+            execute("CREATE TABLE t (oid INT, k INT, g INT, x DOUBLE)");
+            execute("INSERT INTO t VALUES (1, 1, 1, 10.0), (1, 1, 2, 20.0), (2, 2, 1, 30.0)");
+
+            // compensateLimit() must wrap the aggregate layer instead of injecting __lateral_rn onto it
+            assertQuery("""
+                    SELECT o.id, l.oid, l.v
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT oid, max(avg(x) OVER ()) AS v FROM t WHERE oid = o.id LIMIT 1
+                    ) l
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\toid\tv
+                            1\t1\t15.0
+                            2\t2\t30.0
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.oid, l.v
+                    FROM o
+                    LEFT JOIN LATERAL (
+                        SELECT oid, max(avg(x) OVER ()) AS v FROM t WHERE oid = o.id LIMIT 1
+                    ) l
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\toid\tv
+                            1\t1\t15.0
+                            2\t2\t30.0
+                            3\tnull\tnull
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.v
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT o.id AS oid, max(avg(x) OVER ()) AS v FROM t WHERE oid = o.id LIMIT 1
+                    ) l
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tv
+                            1\t15.0
+                            2\t30.0
+                            3\tnull
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k, max(count(x) OVER ()) AS m FROM t WHERE k = o.k LIMIT 1
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tm
+                            1\t2
+                            2\t1
+                            3\tnull
+                            """);
+
+            // Invalid aggregate-over-window combined with arithmetic must still report the optimiser's
+            // exact error rather than a spurious LIMIT window-in-aggregation error
+            String wrappedSql = "SELECT o.id, l.m FROM o JOIN LATERAL (SELECT o.k, 1 + max(avg(x) OVER ()) AS m FROM t WHERE k = o.k) l";
+            assertException(
+                    wrappedSql,
+                    wrappedSql.indexOf("max"),
+                    "Aggregate over window function cannot be combined with other terms. Use a sub-query."
+            );
+
+            String wrappedLimitSql = "SELECT o.id, l.m FROM o JOIN LATERAL (SELECT o.k, 1 + max(avg(x) OVER ()) AS m FROM t WHERE k = o.k LIMIT 1) l";
+            assertException(
+                    wrappedLimitSql,
+                    wrappedLimitSql.indexOf("max"),
+                    "Aggregate over window function cannot be combined with other terms. Use a sub-query."
+            );
+
+            String mixedSql = "SELECT o.id, l.m FROM o JOIN LATERAL (SELECT o.k, avg(x) - avg(x) OVER () AS m FROM t WHERE k = o.k) l";
+            assertException(
+                    mixedSql,
+                    mixedSql.lastIndexOf("avg"),
+                    "Window function is not allowed in context of aggregation. Use sub-query."
+            );
+        });
+    }
+
+    @Test
+    public void testLateralAggregateOverWindowScalarUnmatchedRows() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT)");
+            execute("INSERT INTO o VALUES (1, 1), (2, 2), (3, 3)");
+            execute("CREATE TABLE t (oid INT, k INT, g INT, x DOUBLE)");
+            execute("INSERT INTO t VALUES (1, 1, 1, 10.0), (1, 1, 2, 20.0), (2, 2, 1, 30.0)");
+
+            final String expectedWithNull = """
+                    id\tm
+                    1\t15.0
+                    2\t30.0
+                    3\tnull
+                    """;
+
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Left Outer Join Light")
+                    .returns(expectedWithNull);
+
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT o.k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Left Outer Join Light")
+                    .returns(expectedWithNull);
+
+            // LEFT JOIN LATERAL projecting o.k must preserve o.k = 3 on the empty-input aggregate row
+            assertQuery("""
+                    SELECT o.id, l.k, l.m
+                    FROM o
+                    LEFT JOIN LATERAL (
+                        SELECT o.k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tk\tm
+                            1\t1\t15.0
+                            2\t2\t30.0
+                            3\t3\tnull
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.id AS oid, max(avg(x) OVER ()) AS m FROM t WHERE oid = o.id
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedWithNull);
+
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k, max(avg(x) OVER (PARTITION BY g)) AS m FROM t WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tm
+                            1\t20.0
+                            2\t30.0
+                            3\tnull
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k, max(abs(avg(x) OVER ())) AS m FROM t WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedWithNull);
+
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k, max(avg(x) OVER () + 1.0) AS m FROM t WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tm
+                            1\t16.0
+                            2\t31.0
+                            3\tnull
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.s
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k, sum(row_number() OVER (ORDER BY x)) AS s FROM t WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ts
+                            1\t3
+                            2\t1
+                            3\tnull
+                            """);
+
+            // Projecting inner column k adds an implicit grouping key, so unmatched row 3 has 0 rows
+            assertQuery("""
+                    SELECT o.id, l.k, l.m
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("Left Outer Join")
+                    .returns("""
+                            id\tk\tm
+                            1\t1\t15.0
+                            2\t2\t30.0
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralAggregateOverWindowSetOperations() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT)");
+            execute("INSERT INTO o VALUES (1, 1), (2, 2), (3, 3)");
+            execute("CREATE TABLE t (oid INT, k INT, g INT, x DOUBLE)");
+            execute("INSERT INTO t VALUES (1, 1, 1, 10.0), (1, 1, 2, 20.0), (2, 2, 1, 30.0)");
+            execute("CREATE TABLE u (z INT)");
+            execute("INSERT INTO u VALUES (1)");
+
+            final String expectedUnion = """
+                    id\tm
+                    1\t15.0
+                    1\t99.0
+                    2\t30.0
+                    2\t99.0
+                    3\t99.0
+                    3\tnull
+                    """;
+            final String expectedCountUnion = """
+                    id\tc
+                    1\t2
+                    1\t99
+                    2\t1
+                    2\t99
+                    3\t0
+                    3\t99
+                    """;
+            final String expectedIntersect = """
+                    id\tm
+                    3\tnull
+                    """;
+            final String expectedExcept = """
+                    id\tm
+                    1\tnull
+                    2\tnull
+                    """;
+
+            // Outer set-op combining 1-level CROSS JOIN LATERAL
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    CROSS JOIN LATERAL (SELECT o.k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k) l
+                    UNION ALL
+                    SELECT o.id, 99.0 AS m FROM o
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedUnion);
+
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    CROSS JOIN LATERAL (SELECT o.k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k) l
+                    UNION
+                    SELECT o.id, 99.0 AS m FROM o
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedUnion);
+
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    CROSS JOIN LATERAL (SELECT o.k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k) l
+                    INTERSECT
+                    SELECT o.id, CAST(NULL AS DOUBLE) AS m FROM o
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedIntersect);
+
+            assertQuery("""
+                    SELECT o.id, CAST(NULL AS DOUBLE) AS m FROM o
+                    EXCEPT
+                    SELECT o.id, l.m
+                    FROM o
+                    CROSS JOIN LATERAL (SELECT o.k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedExcept);
+
+            // Direct 1-level LATERAL set-op branches (both NULL-on-empty and 0-on-empty, including
+            // aliased pass-through from a nested subquery)
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT o.k, m FROM (
+                            SELECT o.k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k
+                        ) sub
+                        UNION ALL
+                        SELECT o.k, 99.0 AS m FROM u
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedUnion);
+
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT o.k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k
+                        UNION ALL
+                        SELECT o.k, 99.0 AS m FROM u
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedUnion);
+
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT o.k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k
+                        INTERSECT
+                        SELECT o.k, CAST(NULL AS DOUBLE) AS m FROM u
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedIntersect);
+
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT o.k, CAST(NULL AS DOUBLE) AS m FROM u
+                        EXCEPT
+                        SELECT o.k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedExcept);
+
+            assertQuery("""
+                    SELECT o.id, l.c
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT o.k, count(avg(x) OVER ()) AS c FROM t WHERE k = o.k
+                        UNION ALL
+                        SELECT o.k, 99L AS c FROM u
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedCountUnion);
+
+            // 1-level LATERAL set-op with CROSS JOIN correlated subquery branch
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT s.m FROM u CROSS JOIN (SELECT o.k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k) s
+                        UNION ALL
+                        SELECT 99.0 AS m FROM u
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedUnion);
+
+            assertQuery("""
+                    SELECT o.id, l.c
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT s.c FROM u CROSS JOIN (SELECT o.k, count(avg(x) OVER ()) AS c FROM t WHERE k = o.k) s
+                        UNION ALL
+                        SELECT 99L AS c FROM u
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedCountUnion);
+
+            // 2-level nested LATERAL set-ops (UNION ALL, UNION, INTERSECT, EXCEPT)
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT l2.m FROM u CROSS JOIN LATERAL (SELECT o.k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k) l2
+                        UNION ALL
+                        SELECT 99.0 AS m FROM u
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedUnion);
+
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT l2.m FROM u CROSS JOIN LATERAL (SELECT o.k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k) l2
+                        UNION
+                        SELECT 99.0 AS m FROM u
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedUnion);
+
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT l2.m FROM u CROSS JOIN LATERAL (SELECT o.k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k) l2
+                        INTERSECT
+                        SELECT CAST(NULL AS DOUBLE) AS m FROM u
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedIntersect);
+
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT CAST(NULL AS DOUBLE) AS m FROM u
+                        EXCEPT
+                        SELECT l2.m FROM u CROSS JOIN LATERAL (SELECT o.k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k) l2
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedExcept);
+
+            assertQuery("""
+                    SELECT o.id, l.c
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT l2.c FROM u CROSS JOIN LATERAL (SELECT o.k, count(avg(x) OVER ()) AS c FROM t WHERE k = o.k) l2
+                        UNION ALL
+                        SELECT 99L AS c FROM u
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedCountUnion);
+
+            // Uncompensatable scalar aggregate-over-window set-op branches must throw positioned
+            // SqlException (never AssertionError or NPE in scalarAggregateErrorPosition())
+            final String uncompMsg = "uncompensatable scalar aggregate in a set operation is not supported in a correlated LATERAL sub-query";
+
+            String whereNullSql = "SELECT o.id, l.m FROM o CROSS JOIN LATERAL ("
+                    + "SELECT * FROM (SELECT o.k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k) sub WHERE m IS NULL "
+                    + "UNION ALL SELECT o.k, 99.0 AS m FROM u) l";
+            assertException(whereNullSql, whereNullSql.indexOf("max"), uncompMsg);
+
+            String countPlusOneSql = "SELECT o.id, l.c2 FROM o CROSS JOIN LATERAL ("
+                    + "SELECT c + 1 AS c2 FROM (SELECT o.k, count(avg(x) OVER ()) AS c FROM t WHERE k = o.k) sub "
+                    + "UNION ALL SELECT 99L AS c2 FROM u) l";
+            assertException(countPlusOneSql, countPlusOneSql.indexOf("count"), uncompMsg);
+
+            String wrappedAggSql = "SELECT o.id, l.m FROM o CROSS JOIN LATERAL ("
+                    + "SELECT o.k, 1 + max(avg(x) OVER ()) AS m FROM t WHERE k = o.k "
+                    + "UNION ALL SELECT o.k, 99.0 AS m FROM u) l";
+            assertException(wrappedAggSql, wrappedAggSql.indexOf("max"), uncompMsg);
+
+            String caseAggSql = "SELECT o.id, l.m FROM o CROSS JOIN LATERAL ("
+                    + "SELECT o.k, CASE WHEN o.k > 0 THEN avg(x) OVER () ELSE max(avg(x) OVER ()) END AS m FROM t WHERE k = o.k "
+                    + "UNION ALL SELECT o.k, 99.0 AS m FROM u) l";
+            assertException(caseAggSql, caseAggSql.indexOf("max"), uncompMsg);
+
+            String wrappedLagSql = "SELECT o.id, l.c FROM o CROSS JOIN LATERAL ("
+                    + "SELECT count(*) AS c, 1 + lag(x) OVER () AS w FROM t WHERE k = o.k "
+                    + "UNION ALL SELECT 1L AS c, 1.0 AS w FROM u) l";
+            assertException(wrappedLagSql, wrappedLagSql.indexOf("count"), uncompMsg);
+        });
+    }
+
+    @Test
     public void testLateralAliasCollisionCarrierNotLeakedWhenNotEliminable() throws Exception {
         // Correlation through an expression (t0.a + 0) cannot be eliminated, so the
         // hidden __qdb_outer_ref__ carrier column survives in the decorrelated join
