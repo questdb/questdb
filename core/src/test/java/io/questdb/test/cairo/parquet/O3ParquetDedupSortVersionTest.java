@@ -26,6 +26,7 @@ package io.questdb.test.cairo.parquet;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.O3ParquetCounters;
 import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
@@ -147,13 +148,85 @@ public class O3ParquetDedupSortVersionTest extends AbstractCairoTest {
                     cur | 3=7/0/4 3=9/0/3 4=1/0/7 5=1/0/8
                     """);
 
-            // A replacement at the tied timestamp merges both row groups again. The merge splits its rows wherever
-            // its row count puts the boundary, so the claims of the row groups it read do not carry over to the ones
-            // it writes: the merge checks the key order of all its rows, and claims the commit's version.
+            // A replacement at the tied timestamp merges both row groups again. Both row groups claim the commit's
+            // version and their boundary keys in _pm satisfy prev.lastKey (6) <= next.firstKey (7), so the coalesced
+            // merge uses the key-ordered two-pointer merge without re-sorting.
+            final long orderedBefore = O3ParquetCounters.getDedupKeyOrderedMergeCount();
+            final long sortBefore = O3ParquetCounters.getDedupKeySortCount();
             insert("('2024-01-01T03:00:00.000000Z', 6, 'b', 200)");
+            Assert.assertEquals(orderedBefore + 1, O3ParquetCounters.getDedupKeyOrderedMergeCount());
+            Assert.assertEquals(sortBefore, O3ParquetCounters.getDedupKeySortCount());
             assertRowGroups("""
                     cur | 1=1/0/1 2=1/0/2 3=3/0/6 3=5/0/5 3=6/0/200
                     cur | 3=7/0/4 3=9/0/3 4=1/0/7 5=1/0/8
+                    """);
+        });
+    }
+
+    @Test
+    public void testCoalescedRowGroupsWithInvertedBoundaryFallbackToSort() throws Exception {
+        // Two row groups at the same timestamp, each individually sorted by key, but rg0.lastKey (10) > rg1.firstKey (1).
+        // Converting after enabling dedup stamps both row groups with cur individually, yet the coalesced range is NOT
+        // globally key-ordered across the boundary: it must fall back to sorting, after which the next merge uses the
+        // two-pointer merge with zero re-sorts.
+        setProperties();
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE pt (ts " + timestampType.getTypeName() + ", k LONG, s SYMBOL, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO pt VALUES
+                    ('2024-01-01T03:00:00.000000Z', 7, 'b', 1),
+                    ('2024-01-01T03:00:00.000000Z', 8, 'b', 2),
+                    ('2024-01-01T03:00:00.000000Z', 9, 'b', 3),
+                    ('2024-01-01T03:00:00.000000Z', 10, 'b', 4),
+                    ('2024-01-01T03:00:00.000000Z', 1, 'b', 5),
+                    ('2024-01-01T03:00:00.000000Z', 2, 'b', 6),
+                    ('2024-01-01T03:00:00.000000Z', 3, 'b', 7),
+                    ('2024-01-01T03:00:00.000000Z', 4, 'b', 8),
+                    ('2024-01-02T00:00:00.000000Z', 0, 'z', 99)
+                    """);
+            enableDedup("UPSERT KEYS(ts, k, s)");
+            execute("ALTER TABLE pt CONVERT PARTITION TO PARQUET LIST '" + DAY + "'");
+            drainWalQueue();
+
+            assertRowGroups("""
+                    cur | 3=7/0/1 3=8/0/2 3=9/0/3 3=10/0/4
+                    cur | 3=1/0/5 3=2/0/6 3=3/0/7 3=4/0/8
+                    """);
+            try (TableReader reader = engine.getReader("pt")) {
+                reader.openPartition(0);
+                final long dedupVersion = reader.getMetadata().getDedupVersion();
+                final ParquetMetaFileReader meta = reader.getAndInitParquetPartitionDecoder(0).metadata();
+                Assert.assertTrue(meta.isRowGroupRangeDedupKeyOrdered(0, 0, dedupVersion));
+                Assert.assertTrue(meta.isRowGroupRangeDedupKeyOrdered(1, 1, dedupVersion));
+                Assert.assertFalse(meta.isRowGroupRangeDedupKeyOrdered(0, 1, dedupVersion));
+            }
+
+            // Inverted boundary must NOT use the two-pointer merge; it falls back to sortPendingMergeKeys.
+            long orderedBefore = O3ParquetCounters.getDedupKeyOrderedMergeCount();
+            long sortBefore = O3ParquetCounters.getDedupKeySortCount();
+            insert("('2024-01-01T03:00:00.000000Z', 5, 'b', 100)");
+            Assert.assertEquals(orderedBefore, O3ParquetCounters.getDedupKeyOrderedMergeCount());
+            Assert.assertEquals(sortBefore + 1, O3ParquetCounters.getDedupKeySortCount());
+            assertRowGroups("""
+                    cur | 3=1/0/5 3=2/0/6 3=3/0/7 3=4/0/8 3=5/0/100
+                    cur | 3=7/0/1 3=8/0/2 3=9/0/3 3=10/0/4
+                    """);
+            try (TableReader reader = engine.getReader("pt")) {
+                reader.openPartition(0);
+                final long dedupVersion = reader.getMetadata().getDedupVersion();
+                final ParquetMetaFileReader meta = reader.getAndInitParquetPartitionDecoder(0).metadata();
+                Assert.assertTrue(meta.isRowGroupRangeDedupKeyOrdered(0, 1, dedupVersion));
+            }
+
+            // Now boundary keys are ordered (5 <= 7), so the next coalesced merge uses the two-pointer merge directly.
+            orderedBefore = O3ParquetCounters.getDedupKeyOrderedMergeCount();
+            sortBefore = O3ParquetCounters.getDedupKeySortCount();
+            insert("('2024-01-01T03:00:00.000000Z', 6, 'b', 200)");
+            Assert.assertEquals(orderedBefore + 1, O3ParquetCounters.getDedupKeyOrderedMergeCount());
+            Assert.assertEquals(sortBefore, O3ParquetCounters.getDedupKeySortCount());
+            assertRowGroups("""
+                    cur | 3=1/0/5 3=2/0/6 3=3/0/7 3=4/0/8 3=5/0/100
+                    cur | 3=6/0/200 3=7/0/1 3=8/0/2 3=9/0/3 3=10/0/4
                     """);
         });
     }
@@ -237,6 +310,118 @@ public class O3ParquetDedupSortVersionTest extends AbstractCairoTest {
     @Test
     public void testFloatKeyUpsertOfIdenticalRowsWithRowsPastPartitionMaxKeepsClaim() throws Exception {
         assertFloatingPointKeyUpsertOfIdenticalRowsWithRowsPastPartitionMaxKeepsClaim("FLOAT");
+    }
+
+    @Test
+    public void testKeyOrderedCoalescedRowGroupsUseTwoPointerMergeWithoutResort() throws Exception {
+        // Three row groups all sharing timestamp 03:00 with globally sorted keys across their boundaries.
+        // Both UPSERT and SKIP coalesced merges must keep the sorted claim via _pm boundary keys and run the
+        // two-pointer merge with zero post-merge re-sorts.
+        setProperties();
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE pt (ts " + timestampType.getTypeName() + ", k LONG, s SYMBOL, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, k, s)");
+            execute("""
+                    INSERT INTO pt VALUES
+                    ('2024-01-01T03:00:00.000000Z', 1, 'b', 1),
+                    ('2024-01-01T03:00:00.000000Z', 2, 'b', 2),
+                    ('2024-01-01T03:00:00.000000Z', 3, 'b', 3),
+                    ('2024-01-01T03:00:00.000000Z', 4, 'b', 4),
+                    ('2024-01-01T03:00:00.000000Z', 5, 'b', 5),
+                    ('2024-01-01T03:00:00.000000Z', 6, 'b', 6),
+                    ('2024-01-01T03:00:00.000000Z', 7, 'b', 7),
+                    ('2024-01-01T03:00:00.000000Z', 8, 'b', 8),
+                    ('2024-01-01T03:00:00.000000Z', 9, 'b', 9),
+                    ('2024-01-01T03:00:00.000000Z', 10, 'b', 10),
+                    ('2024-01-01T03:00:00.000000Z', 11, 'b', 11),
+                    ('2024-01-01T03:00:00.000000Z', 12, 'b', 12),
+                    ('2024-01-02T00:00:00.000000Z', 0, 'z', 99)
+                    """);
+            execute("ALTER TABLE pt CONVERT PARTITION TO PARQUET LIST '" + DAY + "'");
+            drainWalQueue();
+
+            assertRowGroups("""
+                    cur | 3=1/0/1 3=2/0/2 3=3/0/3 3=4/0/4
+                    cur | 3=5/0/5 3=6/0/6 3=7/0/7 3=8/0/8
+                    cur | 3=9/0/9 3=10/0/10 3=11/0/11 3=12/0/12
+                    """);
+
+            long orderedBefore = O3ParquetCounters.getDedupKeyOrderedMergeCount();
+            long sortBefore = O3ParquetCounters.getDedupKeySortCount();
+            insert("""
+                    ('2024-01-01T03:00:00.000000Z', 0, 'b', 100),
+                    ('2024-01-01T03:00:00.000000Z', 6, 'b', 600),
+                    ('2024-01-01T03:00:00.000000Z', 13, 'b', 130)
+                    """);
+            Assert.assertEquals(orderedBefore + 1, O3ParquetCounters.getDedupKeyOrderedMergeCount());
+            Assert.assertEquals(sortBefore, O3ParquetCounters.getDedupKeySortCount());
+            assertRowGroups("""
+                    cur | 3=0/0/100 3=1/0/1 3=2/0/2 3=3/0/3 3=4/0/4
+                    cur | 3=5/0/5 3=6/0/600 3=7/0/7 3=8/0/8 3=9/0/9
+                    cur | 3=10/0/10 3=11/0/11 3=12/0/12 3=13/0/130
+                    """);
+
+            // Identical UPSERT across all 3 tied row groups must stay a no-op and use two-pointer merge with 0 sorts.
+            orderedBefore = O3ParquetCounters.getDedupKeyOrderedMergeCount();
+            sortBefore = O3ParquetCounters.getDedupKeySortCount();
+            final long identicalBefore = O3ParquetCounters.getDedupIdenticalCount();
+            insert("""
+                    ('2024-01-01T03:00:00.000000Z', 1, 'b', 1),
+                    ('2024-01-01T03:00:00.000000Z', 6, 'b', 600),
+                    ('2024-01-01T03:00:00.000000Z', 12, 'b', 12)
+                    """);
+            Assert.assertEquals(orderedBefore + 1, O3ParquetCounters.getDedupKeyOrderedMergeCount());
+            Assert.assertEquals(sortBefore, O3ParquetCounters.getDedupKeySortCount());
+            Assert.assertEquals(identicalBefore + 1, O3ParquetCounters.getDedupIdenticalCount());
+        });
+    }
+
+    @Test
+    public void testKeyOrderedSingleRowGroupUpsertUsesTwoPointerMergeWithoutResort() throws Exception {
+        // A key-sorted single row group receiving an UPSERT commit (prepared in keys-only mode by the UPSERT
+        // identity check) must use the two-pointer merge directly without deferring to sortPendingMergeKeys.
+        setProperties();
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE pt (ts " + timestampType.getTypeName() + ", k LONG, s SYMBOL, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, k, s)");
+            execute("""
+                    INSERT INTO pt VALUES
+                    ('2024-01-01T01:00:00.000000Z', 2, 'b', 1),
+                    ('2024-01-01T01:00:00.000000Z', 4, 'b', 2),
+                    ('2024-01-01T01:00:00.000000Z', 6, 'b', 3),
+                    ('2024-01-01T01:00:00.000000Z', 8, 'b', 4),
+                    ('2024-01-02T00:00:00.000000Z', 0, 'z', 99)
+                    """);
+            execute("ALTER TABLE pt CONVERT PARTITION TO PARQUET LIST '" + DAY + "'");
+            drainWalQueue();
+            assertRowGroups("cur | 1=2/0/1 1=4/0/2 1=6/0/3 1=8/0/4\n");
+
+            // Identical UPSERT must remain a no-op under the two-pointer merge (position alignment preserved).
+            long orderedBefore = O3ParquetCounters.getDedupKeyOrderedMergeCount();
+            long sortBefore = O3ParquetCounters.getDedupKeySortCount();
+            final long identicalBefore = O3ParquetCounters.getDedupIdenticalCount();
+            insert("""
+                    ('2024-01-01T01:00:00.000000Z', 2, 'b', 1),
+                    ('2024-01-01T01:00:00.000000Z', 6, 'b', 3)
+                    """);
+            Assert.assertEquals(orderedBefore + 1, O3ParquetCounters.getDedupKeyOrderedMergeCount());
+            Assert.assertEquals(sortBefore, O3ParquetCounters.getDedupKeySortCount());
+            Assert.assertEquals(identicalBefore + 1, O3ParquetCounters.getDedupIdenticalCount());
+
+            // Mixed update + new keys on the key-sorted single row group: two-pointer merge, zero sorts.
+            orderedBefore = O3ParquetCounters.getDedupKeyOrderedMergeCount();
+            sortBefore = O3ParquetCounters.getDedupKeySortCount();
+            insert("""
+                    ('2024-01-01T01:00:00.000000Z', 1, 'b', 10),
+                    ('2024-01-01T01:00:00.000000Z', 4, 'b', 20),
+                    ('2024-01-01T01:00:00.000000Z', 5, 'b', 30),
+                    ('2024-01-01T01:00:00.000000Z', 9, 'b', 40)
+                    """);
+            Assert.assertEquals(orderedBefore + 1, O3ParquetCounters.getDedupKeyOrderedMergeCount());
+            Assert.assertEquals(sortBefore, O3ParquetCounters.getDedupKeySortCount());
+            assertRowGroups("""
+                    cur | 1=1/0/10 1=2/0/1 1=4/0/20 1=5/0/30
+                    cur | 1=6/0/3 1=8/0/4 1=9/0/40
+                    """);
+        });
     }
 
     @Test

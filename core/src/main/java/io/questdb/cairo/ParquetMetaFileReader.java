@@ -811,6 +811,28 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
     }
 
     /**
+     * Returns whether row groups {@code [rowGroupLo, rowGroupHi]} are collectively in the dedup key order of
+     * {@code dedupSortVersion}: every row group claims {@code dedupSortVersion}, and at every boundary between
+     * adjacent row groups whose timestamps are not strictly separated, both row groups store sortable boundary
+     * keys in {@code _pm} with {@code prev.lastKey <= next.firstKey}.
+     */
+    public boolean isRowGroupRangeDedupKeyOrdered(int rowGroupLo, int rowGroupHi, long dedupSortVersion) {
+        assert rowGroupLo >= 0 && rowGroupLo <= rowGroupHi && rowGroupHi < rowGroupCount;
+        if (dedupSortVersion == DEDUP_SORT_VERSION_UNSET || dedupSortVersionsAddr == 0) {
+            return false;
+        }
+        for (int rg = rowGroupLo; rg <= rowGroupHi; rg++) {
+            if (getRowGroupDedupSortVersion(rg) != dedupSortVersion) {
+                return false;
+            }
+        }
+        if (rowGroupLo == rowGroupHi) {
+            return true;
+        }
+        return isRowGroupRangeDedupKeyOrdered0(getOrCreateNativeReaderPtr(), rowGroupLo, rowGroupHi, dedupSortVersion);
+    }
+
+    /**
      * Binds the reader to a {@code _pm} file already mmapped at its committed
      * size. Pure setter: stores {@code addr} and {@code parquetMetaFileSize}
      * after a sanity check, clears any prior state, and returns. Does not
@@ -980,6 +1002,13 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
     private static native long createNativeReader(long addr, long fileSize, boolean verifyChecksum);
 
     private static native void destroyNativeReader(long ptr);
+
+    private static native boolean isRowGroupRangeDedupKeyOrdered0(
+            long ptr,
+            int rowGroupLo,
+            int rowGroupHi,
+            long dedupSortVersion
+    );
 
     private static native void readPartitionMeta0(long ptr, long destAddr);
 

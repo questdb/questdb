@@ -5042,10 +5042,10 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
      * dedup version when the stored rows are in its key order and parquet keeps that order, see
      * {@link #getParquetDedupSortVersion}, otherwise no claim.
      * <p>
-     * The stored rows are in that order when the designated timestamp is the only dedup key, or when the merge
-     * reads one row group, which claims the commit's dedup version. Row groups that a coalesced merge reads share
-     * a timestamp: each can hold its rows of that timestamp in key order while the rows of both together are not,
-     * and the merge splits its rows into row groups with other boundaries, so their claims do not carry over.
+     * The stored rows are in that order when the designated timestamp is the only dedup key, when the merge
+     * reads one row group claiming the commit's dedup version, or when a coalesced run of row groups all claim
+     * the commit's dedup version and every tied boundary satisfies {@code prev.lastKey <= next.firstKey} in
+     * {@code _pm}.
      */
     private static long getStoredOrderDedupSortVersion(
             TableWriter tableWriter,
@@ -5062,7 +5062,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             // The designated timestamp is the only key: any order is the key order.
             return commitDedupSortVersion;
         }
-        return rowGroupIndex == rowGroupIndexHi && parquetMeta.getRowGroupDedupSortVersion(rowGroupIndex) == commitDedupSortVersion
+        return parquetMeta.isRowGroupRangeDedupKeyOrdered(rowGroupIndex, rowGroupIndexHi, commitDedupSortVersion)
                 ? commitDedupSortVersion
                 : ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET;
     }
@@ -6111,8 +6111,10 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 }
             }
 
-            final boolean isSrcKeyOrdered = mergeDedupSortVersion != ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET
-                    && !(isKeyColumnsOnly && !isSkipMode);
+            final boolean isSrcKeyOrdered = mergeDedupSortVersion != ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET;
+            if (isSrcKeyOrdered) {
+                O3ParquetCounters.onDedupKeyOrderedMerge();
+            }
             dedupRows = Vect.mergeDedupTimestampWithLongIndexIntKeys(
                     timestampDataPtr,
                     0,
@@ -6126,15 +6128,17 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     isSkipMode,
                     isSrcKeyOrdered
             );
-            if ((dedupRows > rowGroupSize || mergeDedupSortVersion == ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET)
+            if (!isSrcKeyOrdered
                     && tableWriter.getCommitDedupSortVersion() != PartitionGeometryFile.DEDUP_SORT_VERSION_UNSET) {
-                // When the stored row group is already in key order and not in the keys-only UPSERT first stage
-                // (whose identity check compares positions before sorting), the merge above built the index in key
-                // order directly. Otherwise put the rows of each timestamp in key order, or defer it to
-                // sortPendingMergeKeys() once isUpsertIdenticalUpToPartitionMax() finishes.
+                // When the stored row group is already in key order, the merge above built the index in key
+                // order directly (and preserves stored row positions whenever all O3 rows up to partition max
+                // match existing keys, so the UPSERT identity check works without deferring a sort). Otherwise
+                // put the rows of each timestamp in key order, or defer it to sortPendingMergeKeys() once
+                // isUpsertIdenticalUpToPartitionMax() finishes.
                 if (isKeyColumnsOnly && !isSkipMode) {
                     ctx.setMergeKeySortPending(true);
-                } else if (!isSrcKeyOrdered) {
+                } else {
+                    O3ParquetCounters.onDedupKeySort();
                     Vect.dedupMergeIndexSortKeys(
                             timestampMergeIndexAddr,
                             dedupRows,
@@ -7853,6 +7857,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
      */
     private static void sortPendingMergeKeys(TableWriter tableWriter, long dedupColSinkAddr, O3ParquetMergeContext ctx) {
         if (ctx.isMergeKeySortPending()) {
+            O3ParquetCounters.onDedupKeySort();
             Vect.dedupMergeIndexSortKeys(
                     ctx.getMergeIndexAddr(),
                     ctx.getMergeRowCount(),
