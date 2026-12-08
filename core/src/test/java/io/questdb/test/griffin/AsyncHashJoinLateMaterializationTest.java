@@ -36,6 +36,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.async.PageFrameReduceTask;
 import io.questdb.griffin.HashJoinGroupByKeys;
 import io.questdb.griffin.HashJoinKeyLayout;
 import io.questdb.griffin.SqlException;
@@ -57,6 +58,7 @@ import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.Files;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
@@ -367,6 +369,22 @@ public class AsyncHashJoinLateMaterializationTest extends AbstractCairoTest {
                     AsyncHashJoinSpec spec = newSpec(probeQuery, buildQuery, new TrueFilter(), null, null)
             ) {
                 Assert.assertNull(spec.newProbeTaskColumns(false));
+                try (AsyncHashJoinRecordCursorFactory join = new AsyncHashJoinRecordCursorFactory(
+                        engine,
+                        configuration,
+                        engine.getMessageBus(),
+                        spec,
+                        () -> new PageFrameReduceTask(configuration, MemoryTag.NATIVE_OFFLOAD),
+                        1
+                )) {
+                    final String expected = ordinary("SELECT * FROM t LEFT JOIN d ON t.k = d.k", sqlExecutionContext);
+                    Assert.assertEquals(rows(expected), rows(result(join, sqlExecutionContext)));
+                    final AsyncHashJoinAtom atom = join.getAtom();
+                    Assert.assertNull(atom.getProbeTaskColumns());
+                    Assert.assertEquals(PARQUET_FRAMES, atom.getParquetProbeFrameCount());
+                    Assert.assertEquals((long) PARQUET_FRAMES * probeMetadata.getColumnCount(), atom.getDecodedProbeColumnCount());
+                    Assert.assertEquals(0, atom.getConsumerProbeRowCount());
+                }
             }
             // A LEFT join's ON residual, whose columns are recorded and not, with no probe filter.
             try (
@@ -404,6 +422,47 @@ public class AsyncHashJoinLateMaterializationTest extends AbstractCairoTest {
                 assertDecoding("SELECT t.id, t.vc, d.w, e.ew FROM t JOIN d ON t.k = d.k JOIN e ON t.g = e.g", 2, 5);
                 assertDecoding("SELECT t.id, t.vc, d.w, e.ew FROM t JOIN d ON t.k = d.k JOIN e ON t.g = e.g WHERE e.ew < t.d", 3, 5);
                 assertDecoding("SELECT t.id, t.vc, d.w, e.ew FROM t JOIN d ON t.k = d.k LEFT JOIN e ON t.g = e.g AND e.ew < t.d", 3, 6);
+            }
+        });
+    }
+
+    @Test
+    public void testHighSelectivityNonEnumeratedContinuation() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            // Frame 2 is capped at 5 rows under LIMIT 25. Frames 0 and 1 each pass all 10 rows to
+            // the consumer, so frame 2 runs whole-frame (sink == null) on a non-enumerated join
+            // with tupleCount == 5 and restCount == 5.
+            final String leftJoinSql = "SELECT t.id, t.vc, t.arr, d.w FROM t LEFT JOIN d ON t.k = d.k LIMIT 25";
+            assertParallelHashJoin(leftJoinSql, sqlExecutionContext);
+            try (RecordCursorFactory factory = select(leftJoinSql)) {
+                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                Assert.assertNotNull(join);
+                final AsyncHashJoinAtom atom = join.getAtom();
+                final int probeColumns = join.getSpec().getLeftInput().getMetadata().getColumnCount();
+                Assert.assertEquals(ordinary(leftJoinSql, sqlExecutionContext), result(factory, sqlExecutionContext));
+                Assert.assertNotNull(atom.getProbeTaskColumns());
+                Assert.assertEquals(1, atom.getProbeTaskColumns().size());
+                Assert.assertEquals(3, atom.getParquetProbeFrameCount());
+                Assert.assertEquals(3L * probeColumns, atom.getDecodedProbeColumnCount());
+                Assert.assertEquals(30, atom.getConsumerProbeRowCount());
+            }
+            // Backward scan: the native fourth partition (30 rows) comes first, then Parquet
+            // groups 8, 7 and 6 (10 rows each, all matching). Under LIMIT 55, group 6 is capped
+            // at 5 rows and runs whole-frame (sink == null), non-enumerated, descending.
+            final String backwardSql = "SELECT t.id, t.vc, t.arr, d.w FROM t JOIN d ON t.k = d.k ORDER BY t.ts DESC LIMIT 55";
+            TestUtils.assertContains(assertParallelHashJoin(backwardSql, sqlExecutionContext), "Frame backward scan on: t");
+            try (RecordCursorFactory factory = select(backwardSql)) {
+                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                Assert.assertNotNull(join);
+                final AsyncHashJoinAtom atom = join.getAtom();
+                final int probeColumns = join.getSpec().getLeftInput().getMetadata().getColumnCount();
+                Assert.assertEquals(ordinary(backwardSql, sqlExecutionContext), result(factory, sqlExecutionContext));
+                Assert.assertNotNull(atom.getProbeTaskColumns());
+                Assert.assertEquals(1, atom.getProbeTaskColumns().size());
+                Assert.assertEquals(3, atom.getParquetProbeFrameCount());
+                Assert.assertEquals(3L * probeColumns, atom.getDecodedProbeColumnCount());
+                Assert.assertEquals(30, atom.getConsumerProbeRowCount());
             }
         });
     }
@@ -527,16 +586,66 @@ public class AsyncHashJoinLateMaterializationTest extends AbstractCairoTest {
                 Assert.assertEquals(0, atom.getDecodedProbeColumnCount());
             }
             // A probe task that reads every column of the probe scan decodes whole frames, in one
-            // pass.
-            final String sql = "SELECT t.k, t.f, d.w FROM t JOIN d ON t.k = d.k WHERE t.f = 1";
-            assertParallelHashJoin(sql, sqlExecutionContext);
-            try (RecordCursorFactory factory = select(sql)) {
-                final AsyncHashJoinRecordCursorFactory join = find(factory);
-                Assert.assertEquals(2, join.getSpec().getLeftInput().getMetadata().getColumnCount());
-                Assert.assertEquals(sql, ordinary(sql, sqlExecutionContext), result(factory, sqlExecutionContext));
-                Assert.assertNull(join.getAtom().getProbeTaskColumns());
-                Assert.assertEquals(PARQUET_FRAMES, join.getAtom().getParquetProbeFrameCount());
-                Assert.assertEquals(PARQUET_FRAMES * 2, join.getAtom().getDecodedProbeColumnCount());
+            // pass, and skips collectConsumerRows / selectivity updates.
+            execute("CREATE TABLE ds AS (SELECT ('s' || (x - 1))::SYMBOL s, (x * 10)::INT w FROM long_sequence(2))");
+            execute("CREATE TABLE dvc AS (SELECT ('vé😀' || (x * 15))::VARCHAR vc, (x * 10)::INT w FROM long_sequence(4))");
+            execute("CREATE TABLE d2 AS (SELECT (x % 4)::INT k, x::INT w FROM long_sequence(12))");
+            final Object[][] wholeFrameQueries = {
+                    {"SELECT t.k, d.w FROM t JOIN d ON t.k = d.k", 1, false},
+                    {"SELECT t.k, t.f, d.w FROM t JOIN d ON t.k = d.k WHERE t.f = 1", 2, false},
+                    {"SELECT t.k, t.f, d.w FROM t JOIN d ON t.k = d.k WHERE t.f = 1 AND (t.ts::LONG + t.f) > 0 ORDER BY t.ts DESC", 3, false},
+                    {"SELECT t.k, d.w FROM t LEFT JOIN d ON t.k = d.k", 1, false},
+                    {"SELECT t.s, ds.w FROM t JOIN ds ON t.s = ds.s", 1, false},
+                    {"SELECT t.vc, dvc.w FROM t JOIN dvc ON t.vc = dvc.vc", 1, false},
+                    {"SELECT t.k, t.g, d2.w FROM t JOIN d2 ON t.k = d2.k WHERE d2.w <> t.g", 2, true},
+            };
+            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_TASK_OUTPUT_MAX_ROWS, 1);
+            for (Object[] query : wholeFrameQueries) {
+                final String sql = (String) query[0];
+                final int expectedProbeCols = (Integer) query[1];
+                final boolean isContinuationExpected = (Boolean) query[2];
+                final String plan = assertParallelHashJoin(sql, sqlExecutionContext);
+                if (sql.contains("ORDER BY t.ts DESC")) {
+                    TestUtils.assertContains(plan, "Frame backward scan on: t");
+                }
+                final String expected = ordinary(sql, sqlExecutionContext);
+                try (RecordCursorFactory factory = select(sql)) {
+                    final AsyncHashJoinRecordCursorFactory join = find(factory);
+                    Assert.assertNotNull(sql, join);
+                    final AsyncHashJoinAtom atom = join.getAtom();
+                    Assert.assertEquals(sql, expectedProbeCols, join.getSpec().getLeftInput().getMetadata().getColumnCount());
+                    Assert.assertEquals(sql, expected, result(factory, sqlExecutionContext));
+                    Assert.assertNull(sql, atom.getProbeTaskColumns());
+                    Assert.assertEquals(sql, PARQUET_FRAMES, atom.getParquetProbeFrameCount());
+                    Assert.assertEquals(sql, (long) PARQUET_FRAMES * expectedProbeCols, atom.getDecodedProbeColumnCount());
+                    Assert.assertEquals(sql, 0, atom.getConsumerProbeRowCount());
+                    if (isContinuationExpected) {
+                        Assert.assertTrue(sql, atom.getContinuationCount() > 0);
+                    }
+                }
+            }
+            // toTop() re-runs the whole-frame query without scanning consumer rows.
+            final String keyOnlySql = "SELECT t.k, d.w FROM t JOIN d ON t.k = d.k";
+            final String expectedKeyOnly = ordinary(keyOnlySql, sqlExecutionContext);
+            try (RecordCursorFactory factory = select(keyOnlySql)) {
+                final AsyncHashJoinAtom atom = find(factory).getAtom();
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    long rows = 0;
+                    while (cursor.hasNext()) {
+                        rows++;
+                    }
+                    Assert.assertEquals(rowCount(expectedKeyOnly), rows);
+                    cursor.toTop();
+                    rows = 0;
+                    while (cursor.hasNext()) {
+                        rows++;
+                    }
+                    Assert.assertEquals(rowCount(expectedKeyOnly), rows);
+                    Assert.assertNull(atom.getProbeTaskColumns());
+                    Assert.assertEquals(2L * PARQUET_FRAMES, atom.getParquetProbeFrameCount());
+                    Assert.assertEquals(2L * PARQUET_FRAMES, atom.getDecodedProbeColumnCount());
+                    Assert.assertEquals(0, atom.getConsumerProbeRowCount());
+                }
             }
         });
     }
@@ -580,6 +689,100 @@ public class AsyncHashJoinLateMaterializationTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRowCappedFrameAllPrefixRowsMiss() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            // Frame 0 (group 0) misses all 10 rows. Under LIMIT 14, the first window caps frame 1
+            // (group 1) at 4 rows: rows 0..3 all miss (tupleCount == 0), while row 4 (id=15)
+            // matches in continueFrame() (restCount == 6). decodeConsumerColumns() must still
+            // decode the remaining columns because consumerRowCount > 0.
+            // Without query workers, the owner reduces frames 0..7 before LIMIT 14 stops:
+            // frames 0, 2, 4 have 0 consumer rows (late-only); frames 1, 3, 5, 6, 7 decode all
+            // probe columns (frame 1 has tupleCount == 0, restCount == 6, consumerRowCount == 6).
+            final String sql = "SELECT t.id, t.vc, t.arr, d.w FROM t JOIN d ON t.k = d.k LIMIT 14";
+            final String expected = ordinary(sql, sqlExecutionContext);
+            assertParallelHashJoin(sql, sqlExecutionContext);
+            try (RecordCursorFactory factory = select(sql)) {
+                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                Assert.assertNotNull(join);
+                final AsyncHashJoinAtom atom = join.getAtom();
+                final int probeColumns = join.getSpec().getLeftInput().getMetadata().getColumnCount();
+                Assert.assertEquals(expected, result(factory, sqlExecutionContext));
+                Assert.assertTrue(atom.getContinuationCount() > 0);
+                Assert.assertEquals(8, atom.getParquetProbeFrameCount());
+                Assert.assertEquals(5L * probeColumns + 3L, atom.getDecodedProbeColumnCount());
+                Assert.assertEquals(28, atom.getConsumerProbeRowCount());
+            }
+            // Same tupleCount == 0 && restCount > 0 boundary when isLateMaterialized == false
+            // (sink == null, !isEnumerated): frames 0 and 1 match all 10 rows so frame 2 runs
+            // whole-frame; the first window caps frame 2 at 4 rows that all miss while rows 4..9
+            // match. Day 2 stays native so day 1 converts to 3 Parquet frames.
+            execute("""
+                    CREATE TABLE tc AS (
+                        SELECT
+                            x id,
+                            CASE WHEN x <= 20 OR x >= 25 THEN (x % 4)::INT ELSE (100 + x)::INT END k,
+                            ('vc' || x)::VARCHAR vc,
+                            ARRAY[x::DOUBLE, x / 2.0] arr,
+                            timestamp_sequence('2024-01-01', 2_880_000_000) ts
+                        FROM long_sequence(40)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("ALTER TABLE tc CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-02'");
+            final String wholeFrameCappedSql = "SELECT tc.id, tc.vc, tc.arr, d.w FROM tc JOIN d ON tc.k = d.k LIMIT 24";
+            assertParallelHashJoin(wholeFrameCappedSql, sqlExecutionContext);
+            try (RecordCursorFactory factory = select(wholeFrameCappedSql)) {
+                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                Assert.assertNotNull(join);
+                final AsyncHashJoinAtom atom = join.getAtom();
+                final int probeColumns = join.getSpec().getLeftInput().getMetadata().getColumnCount();
+                Assert.assertEquals(ordinary(wholeFrameCappedSql, sqlExecutionContext), result(factory, sqlExecutionContext));
+                Assert.assertTrue(atom.getContinuationCount() > 0);
+                Assert.assertEquals(3, atom.getParquetProbeFrameCount());
+                Assert.assertEquals(3L * probeColumns, atom.getDecodedProbeColumnCount());
+                Assert.assertEquals(26, atom.getConsumerProbeRowCount());
+            }
+        });
+    }
+
+    @Test
+    public void testSelectivityRecoveryFromWholeFrameToLateDecoding() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            // 12 Parquet frames of 10 rows (4 Parquet days + 1 native day 5): frames 0..2 match
+            // all 10 rows, frames 3..11 (and native day 5) miss all rows. Frames 0..1 run late
+            // (warmup), frame 2 runs whole-frame (EMA = 1.0), frames 3..7 run whole-frame as EMA
+            // decays (0.7 -> 0.49 -> 0.343 -> 0.2401 -> 0.16807), and frames 8..11 recover late
+            // decoding (0 consumer rows -> skip remaining decode).
+            execute("""
+                    CREATE TABLE p AS (
+                        SELECT
+                            x id,
+                            ((x - 1) / 10)::INT g,
+                            CASE WHEN x <= 30 THEN (x % 4)::INT ELSE (100 + x)::INT END k,
+                            ('vc' || x)::VARCHAR vc,
+                            ARRAY[x::DOUBLE, x / 2.0] arr,
+                            timestamp_sequence('2024-01-01', 2_880_000_000) ts
+                        FROM long_sequence(150)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("ALTER TABLE p CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-05'");
+            execute("CREATE TABLE d2 AS (SELECT (x % 4)::INT k, x::INT w FROM long_sequence(12))");
+            // Non-enumerated (!isEnumerated): sink == null takes the O(1) tupleCount + restCount path.
+            assertDecoding("SELECT p.id, p.vc, p.arr, d.w FROM p JOIN d ON p.k = d.k", 1, 12, 8, 30);
+            // Enumerated (isEnumerated) without continuations: each matching probe row writes 3
+            // tuples, so sink == null must deduplicate probe rows to keep EMA at 1.0 and recover
+            // late decoding on frame 8.
+            final String enumeratedSql = "SELECT p.id, p.vc, p.arr, d2.w FROM p JOIN d2 ON p.k = d2.k WHERE d2.w + p.g > 0";
+            assertDecoding(enumeratedSql, 2, 12, 8, 30);
+            // Enumerated (isEnumerated) with continuations: frame 2 hits tupleCap while running
+            // whole-frame (sink == null, tupleCount > 0 with duplicates, restCount > 0).
+            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_TASK_OUTPUT_MAX_ROWS, 1);
+            Assert.assertTrue(assertDecoding(enumeratedSql, 2, 12, 8, 30).getContinuationCount() > 0);
+        });
+    }
+
+    @Test
     public void testSwappedInputs() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
@@ -612,6 +815,97 @@ public class AsyncHashJoinLateMaterializationTest extends AbstractCairoTest {
                 assertDecoding("SELECT t.id, t.d, t.v, t.vc, d.w FROM t JOIN d ON t.k = d.k WHERE t.f = 1", 2, 6);
                 assertDecoding("SELECT t.id, t.d, t.v, t.vc, d.w FROM t LEFT JOIN d ON t.k = d.k WHERE t.f = 1 AND t.d <> '2.5'", 3, 6);
                 assertDecoding("SELECT t.id, t.d, t.v, d.w FROM t LEFT JOIN d ON t.k = d.k AND t.v <> '15'", 2, PARQUET_FRAMES);
+            }
+        });
+    }
+
+    @Test
+    public void testWholeFrameSwappedAndReuse() throws Exception {
+        assertMemoryLeak(() -> {
+            // Left input a projects only its join key (probeTaskColumnsA == null); right input b
+            // projects extra columns (probeTaskColumnsB != null). Reusing the same factory across
+            // data growth flips between orientation A (consumerRowCount == 0) and orientation B
+            // (late decoding active, consumerRowCount > 0) and back.
+            execute("""
+                    CREATE TABLE a AS (
+                        SELECT
+                            x id,
+                            (x % 4)::INT k,
+                            timestamp_sequence('2024-01-01', 2_880_000_000) ts
+                        FROM long_sequence(120)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("ALTER TABLE a CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-04'");
+            // b starts with 10 rows on day 1 (1 matching row, converted to 1 Parquet frame) and
+            // 10 rows on day 2 (0 matching rows, native active partition): 20 rows < 120 rows of a.
+            execute("""
+                    CREATE TABLE b AS (
+                        SELECT
+                            x id,
+                            CASE WHEN x = 5 THEN 1::INT ELSE (100 + x)::INT END k,
+                            ('bvc' || x)::VARCHAR vc,
+                            ARRAY[x::DOUBLE, x / 2.0] arr,
+                            timestamp_sequence('2024-01-01', 8_640_000_000) ts
+                        FROM long_sequence(20)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("ALTER TABLE b CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-02'");
+            final String sql = "SELECT a.k, b.id, b.vc, b.arr FROM a JOIN b ON a.k = b.k";
+            assertParallelHashJoin(sql, sqlExecutionContext);
+            try (RecordCursorFactory factory = select(sql)) {
+                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                Assert.assertNotNull(join);
+                Assert.assertTrue(join.getSpec().isSwapCandidate());
+                final AsyncHashJoinAtom atom = join.getAtom();
+                // Orientation A: a (120 rows, 9 Parquet frames) is probe, probeTaskColumns == null -> consumerRows == 0.
+                Assert.assertEquals(ordinary(sql, sqlExecutionContext), result(factory, sqlExecutionContext));
+                Assert.assertFalse(atom.isSwapped());
+                Assert.assertNull(atom.getProbeTaskColumns());
+                Assert.assertEquals(9, atom.getParquetProbeFrameCount());
+                Assert.assertEquals(9, atom.getDecodedProbeColumnCount());
+                Assert.assertEquals(0, atom.getConsumerProbeRowCount());
+                // Grow b past a: add 180 rows across days 3..8 (18 frames: odd groups have 1 match,
+                // even groups have 0 matches) plus 10 rows on day 9 (native active partition).
+                execute("""
+                        INSERT INTO b
+                        SELECT
+                            100 + x id,
+                            CASE WHEN x <= 180 AND ((x - 1) / 10) % 2 = 1 AND x % 10 = 5 THEN (x % 4)::INT ELSE (100 + x)::INT END k,
+                            ('bvc' || (100 + x))::VARCHAR vc,
+                            ARRAY[x::DOUBLE, x / 2.0] arr,
+                            timestamp_sequence('2024-01-03', 2_880_000_000) ts
+                        FROM long_sequence(190)
+                        """);
+                execute("ALTER TABLE b CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-09'");
+                // Orientation B on the same factory: b (210 rows, 20 Parquet frames) is probe,
+                // probeTaskColumns != null. Day 1 has 1 match (1 frame), day 2 has 0 matches (1
+                // frame), days 3..8 have 9 frames with 1 match and 9 frames with 0 matches -> 10
+                // frames decode all columns, 10 decode only the key column.
+                final int bProbeColumns = join.getSpec().getStage(0).getBuildInput().getMetadata().getColumnCount();
+                Assert.assertEquals(ordinary(sql, sqlExecutionContext), result(factory, sqlExecutionContext));
+                Assert.assertTrue(atom.isSwapped());
+                Assert.assertNotNull(atom.getProbeTaskColumns());
+                Assert.assertEquals(1, atom.getProbeTaskColumns().size());
+                Assert.assertEquals(20, atom.getParquetProbeFrameCount());
+                Assert.assertEquals(10L * bProbeColumns + 10L, atom.getDecodedProbeColumnCount());
+                Assert.assertEquals(10, atom.getConsumerProbeRowCount());
+                // Grow a past b (120 + 120 = 240 rows > 210) and reuse the factory: back to
+                // orientation A (21 Parquet frames, consumerRows == 0).
+                execute("""
+                        INSERT INTO a
+                        SELECT
+                            120 + x id,
+                            (x % 4)::INT k,
+                            timestamp_sequence('2024-01-05', 2_880_000_000) ts
+                        FROM long_sequence(120)
+                        """);
+                execute("ALTER TABLE a CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-08'");
+                Assert.assertEquals(ordinary(sql, sqlExecutionContext), result(factory, sqlExecutionContext));
+                Assert.assertFalse(atom.isSwapped());
+                Assert.assertNull(atom.getProbeTaskColumns());
+                Assert.assertEquals(21, atom.getParquetProbeFrameCount());
+                Assert.assertEquals(21, atom.getDecodedProbeColumnCount());
+                Assert.assertEquals(0, atom.getConsumerProbeRowCount());
             }
         });
     }

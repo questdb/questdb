@@ -1108,8 +1108,8 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
         // A cancelled task's tuples are not read: the consumer drops the frames of a cancelled
         // execution, and neither are the rest of its frame's columns.
         task.setFilteredRowCount(Math.max(0, tupleCount));
-        if (isParquetFrame && tupleCount != HashJoinStageStepper.CANCELLED) {
-            decodeConsumerColumns(slotId, slot, task, rows, isLateMaterialized);
+        if (isParquetFrame && taskColumns != null && tupleCount != HashJoinStageStepper.CANCELLED) {
+            decodeConsumerColumns(slotId, slot, task, taskColumns, rows, isLateMaterialized);
         }
     }
 
@@ -1243,34 +1243,45 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
         final int frameIndex = task.getFrameIndex();
         final HashJoinTupleList tuples = ring.getTuples(frameIndex);
         final long tupleCount = tuples.size();
-        final long tupleBase = tuples.getAddress();
-        final int tupleBytes = tuples.getTupleBytes();
-        final boolean isNarrow = tuples.isNarrow();
         final long resumePosition = ring.getResumePosition(frameIndex);
         final long rowCount = keptRows != null ? keptRows.size() : task.getFrameRowCount();
         final long restCount = resumePosition < 0 ? 0 : rowCount - resumePosition;
-        if (sink != null) {
-            sink.clear();
-            sink.ensureCapacity(Math.min(tupleCount, rowCount) + restCount);
+        if (sink == null) {
+            // Without an enumerated stage, each matching probe row writes at most one tuple, so
+            // every tuple holds a distinct probe row.
+            if (!templateStepper.isEnumerated) {
+                return tupleCount + restCount;
+            }
+            final long tupleBase = tuples.getAddress();
+            final int tupleBytes = tuples.getTupleBytes();
+            final boolean isNarrow = tuples.isNarrow();
+            long count = restCount;
+            long lastRow = -1;
+            for (long t = 0; t < tupleCount; t++) {
+                final long row = HashJoinTupleList.getProbeRow(tupleBase + t * tupleBytes, isNarrow);
+                if (row != lastRow) {
+                    lastRow = row;
+                    count++;
+                }
+            }
+            return count;
         }
-        long count = 0;
+        final long tupleBase = tuples.getAddress();
+        final int tupleBytes = tuples.getTupleBytes();
+        final boolean isNarrow = tuples.isNarrow();
+        sink.clear();
+        sink.ensureCapacity(Math.min(tupleCount, rowCount) + restCount);
         if (isProbeDescending) {
             // The rest of a backward scan's frame holds its lowest rows.
             for (long i = 0; i < restCount; i++) {
-                count++;
-                if (sink != null) {
-                    sink.add(keptRows != null ? keptRows.get(i) : i);
-                }
+                sink.add(keptRows != null ? keptRows.get(i) : i);
             }
             long lastRow = -1;
             for (long t = tupleCount - 1; t > -1; t--) {
                 final long row = HashJoinTupleList.getProbeRow(tupleBase + t * tupleBytes, isNarrow);
                 if (row != lastRow) {
                     lastRow = row;
-                    count++;
-                    if (sink != null) {
-                        sink.add(row);
-                    }
+                    sink.add(row);
                 }
             }
         } else {
@@ -1279,20 +1290,14 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
                 final long row = HashJoinTupleList.getProbeRow(tupleBase + t * tupleBytes, isNarrow);
                 if (row != lastRow) {
                     lastRow = row;
-                    count++;
-                    if (sink != null) {
-                        sink.add(row);
-                    }
+                    sink.add(row);
                 }
             }
             for (long p = rowCount - restCount; p < rowCount; p++) {
-                count++;
-                if (sink != null) {
-                    sink.add(keptRows != null ? keptRows.get(p) : p);
-                }
+                sink.add(keptRows != null ? keptRows.get(p) : p);
             }
         }
-        return count;
+        return sink.size();
     }
 
     /**
@@ -1304,22 +1309,23 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
      *
      * @param keptRows the rows the probe filter kept, null without a probe filter
      */
-    private void decodeConsumerColumns(int slotId, Slot slot, PageFrameReduceTask task, @Nullable DirectLongList keptRows, boolean isLateMaterialized) {
+    private void decodeConsumerColumns(
+            int slotId,
+            Slot slot,
+            PageFrameReduceTask task,
+            IntHashSet taskColumns,
+            @Nullable DirectLongList keptRows,
+            boolean isLateMaterialized
+    ) {
         // The slot's row list of the probe input's context serves no other purpose while a task joins.
         final DirectLongList consumerRows = isLateMaterialized ? probeFilterContext.getFilteredRows(slotId) : null;
         final long consumerRowCount = collectConsumerRows(task, keptRows, consumerRows);
         slot.consumerRowCount += consumerRowCount;
         probeFilterContext.getSelectivityStats(slotId).update(consumerRowCount, task.getFrameRowCount());
-        if (consumerRows != null) {
-            final IntHashSet taskColumns = probeTaskColumns;
-            assert taskColumns != null;
-            if (task.populateRemainingColumns(taskColumns, consumerRows, true)) {
-                slot.decodedColumnCount += probeColumnCount - taskColumns.size();
-            } else {
-                // Only a frame whose rows the consumer reads none of decodes no more: the task's
-                // columns are never all of the frame's.
-                assert consumerRowCount == 0;
-            }
+        if (consumerRows != null && consumerRowCount > 0) {
+            final boolean isDecoded = task.populateRemainingColumns(taskColumns, consumerRows, true);
+            assert isDecoded;
+            slot.decodedColumnCount += probeColumnCount - taskColumns.size();
         }
     }
 

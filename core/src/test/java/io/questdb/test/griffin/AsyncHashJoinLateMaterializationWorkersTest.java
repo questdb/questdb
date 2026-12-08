@@ -51,6 +51,10 @@ import static io.questdb.test.griffin.ParallelHashJoinTestUtils.*;
  * are those of the owner alone.
  */
 public class AsyncHashJoinLateMaterializationWorkersTest extends AbstractCairoTest {
+    private static final Object[][] HIGH_SELECTIVITY_QUERIES = {
+            {"SELECT t.id, t.v, t.vc, d.w FROM t JOIN d ON t.k = d.k ORDER BY t.ts DESC", 1, 33L, false},
+            {"SELECT t.id, t.v, t.vc, d.w FROM t LEFT JOIN d ON t.k = d.k", 1, 90L, true},
+    };
     private static final Log LOG = LogFactory.getLog(AsyncHashJoinLateMaterializationWorkersTest.class);
     // The query, the columns its probe tasks read, and the Parquet frames that decode every column,
     // those whose rows the consumer reads some of.
@@ -62,6 +66,11 @@ public class AsyncHashJoinLateMaterializationWorkersTest extends AbstractCairoTe
             // Three rows of d2 per key leave the frames that keep every row to continuations.
             {"SELECT t.id, t.vc, t.arr, d2.w FROM t JOIN d2 ON t.k = d2.k WHERE d2.w <> t.g AND t.f = 1", 3, 6},
             {"SELECT t.id, t.vc, d.w FROM t JOIN d ON t.k = d.k WHERE t.f % 4 = 3", 2, 0},
+    };
+    private static final String[] WHOLE_FRAME_QUERIES = {
+            "SELECT t.k, d.w FROM t JOIN d ON t.k = d.k",
+            "SELECT t.k, t.f, d.w FROM t JOIN d ON t.k = d.k WHERE t.f = 1",
+            "SELECT t.k, t.g, d2.w FROM t JOIN d2 ON t.k = d2.k WHERE d2.w <> t.g",
     };
     private static final int WORKER_COUNT = 4;
 
@@ -121,6 +130,63 @@ public class AsyncHashJoinLateMaterializationWorkersTest extends AbstractCairoTe
                                 (long) framesWithRows * probeColumns + (long) (AsyncHashJoinLateMaterializationTest.PARQUET_FRAMES - framesWithRows) * taskColumns,
                                 atom.getDecodedProbeColumnCount()
                         );
+                    }
+                }
+            }
+            for (String sql : WHOLE_FRAME_QUERIES) {
+                final String expected = ordinary(sql, context);
+                context.setParallelHashJoinEnabled(true);
+                try (RecordCursorFactory factory = db.select(sql, context)) {
+                    final AsyncHashJoinRecordCursorFactory join = find(factory);
+                    Assert.assertNotNull(sql, join);
+                    final AsyncHashJoinAtom atom = join.getAtom();
+                    final int probeColumns = join.getSpec().getLeftInput().getMetadata().getColumnCount();
+                    for (int run = 0; run < 2; run++) {
+                        final CountDownLatch probeSlot = new CountDownLatch(1);
+                        atom.getPerWorkerLocks().setTestAcquireLatch(probeSlot);
+                        try {
+                            Assert.assertEquals(sql, expected, result(factory, context));
+                        } finally {
+                            atom.getPerWorkerLocks().setTestAcquireLatch(null);
+                        }
+                        Assert.assertEquals(sql, 0, probeSlot.getCount());
+                        Assert.assertEquals(sql, 0, atom.getPerWorkerLocks().getAcquiredSlotCount());
+                        Assert.assertNull(sql, atom.getProbeTaskColumns());
+                        Assert.assertEquals(sql, AsyncHashJoinLateMaterializationTest.PARQUET_FRAMES, atom.getParquetProbeFrameCount());
+                        Assert.assertEquals(sql, (long) AsyncHashJoinLateMaterializationTest.PARQUET_FRAMES * probeColumns, atom.getDecodedProbeColumnCount());
+                        Assert.assertEquals(sql, 0, atom.getConsumerProbeRowCount());
+                    }
+                }
+            }
+            for (Object[] query : HIGH_SELECTIVITY_QUERIES) {
+                final String sql = (String) query[0];
+                final int taskColumns = (Integer) query[1];
+                final long consumerRows = (Long) query[2];
+                final boolean isAllFramesWhole = (Boolean) query[3];
+                final String expected = ordinary(sql, context);
+                context.setParallelHashJoinEnabled(true);
+                try (RecordCursorFactory factory = db.select(sql, context)) {
+                    final AsyncHashJoinRecordCursorFactory join = find(factory);
+                    Assert.assertNotNull(sql, join);
+                    final AsyncHashJoinAtom atom = join.getAtom();
+                    final int probeColumns = join.getSpec().getLeftInput().getMetadata().getColumnCount();
+                    for (int run = 0; run < 2; run++) {
+                        final CountDownLatch probeSlot = new CountDownLatch(1);
+                        atom.getPerWorkerLocks().setTestAcquireLatch(probeSlot);
+                        try {
+                            Assert.assertEquals(sql, expected, result(factory, context));
+                        } finally {
+                            atom.getPerWorkerLocks().setTestAcquireLatch(null);
+                        }
+                        Assert.assertEquals(sql, 0, probeSlot.getCount());
+                        Assert.assertEquals(sql, 0, atom.getPerWorkerLocks().getAcquiredSlotCount());
+                        Assert.assertNotNull(sql, atom.getProbeTaskColumns());
+                        Assert.assertEquals(sql, taskColumns, atom.getProbeTaskColumns().size());
+                        Assert.assertEquals(sql, AsyncHashJoinLateMaterializationTest.PARQUET_FRAMES, atom.getParquetProbeFrameCount());
+                        Assert.assertEquals(sql, consumerRows, atom.getConsumerProbeRowCount());
+                        if (isAllFramesWhole) {
+                            Assert.assertEquals(sql, (long) AsyncHashJoinLateMaterializationTest.PARQUET_FRAMES * probeColumns, atom.getDecodedProbeColumnCount());
+                        }
                     }
                 }
             }
