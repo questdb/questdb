@@ -181,6 +181,16 @@ public interface ColumnarRowAppender {
     void putCharColumn(int columnIndex, QwpStringColumnCursor cursor, int rowCount) throws QwpParseException;
 
     /**
+     * Writes a DATE wire column (epoch milliseconds) to a TIMESTAMP or TIMESTAMP_NS column.
+     *
+     * @param columnIndex the column index in the table
+     * @param cursor      the fixed-width DATE column cursor
+     * @param rowCount    total number of rows
+     * @param columnType  the target QuestDB column type (TIMESTAMP or TIMESTAMP_NANO)
+     */
+    void putDateToTimestampColumn(int columnIndex, QwpFixedWidthColumnCursor cursor, int rowCount, int columnType);
+
+    /**
      * Writes a DECIMAL128 column with optional scale conversion.
      * <p>
      * If the wire scale differs from the column scale, values are rescaled using Decimal256.rescale().
@@ -221,6 +231,16 @@ public interface ColumnarRowAppender {
      */
     void putDecimal64Column(int columnIndex, QwpDecimalColumnCursor cursor,
                             int rowCount, int columnType) throws QwpParseException;
+
+    /**
+     * Writes a wire DECIMAL64/128/256 column to a FLOAT or DOUBLE column.
+     *
+     * @param columnIndex the column index in the table
+     * @param cursor      the decimal column cursor
+     * @param rowCount    total number of rows
+     * @param columnType  the target QuestDB column type (FLOAT or DOUBLE)
+     */
+    void putDecimalToFloatColumn(int columnIndex, QwpDecimalColumnCursor cursor, int rowCount, int columnType);
 
     /**
      * Writes a wire DECIMAL64/128/256 column to a DECIMAL8, DECIMAL16, or DECIMAL32 column.
@@ -726,6 +746,17 @@ public interface ColumnarRowAppender {
             boolean isDesignated,
             long serverTimestamp
     ) throws QwpParseException;
+
+    /**
+     * Writes a TIMESTAMP or TIMESTAMP_NANOS column cursor to a DATE column (epoch milliseconds),
+     * truncating sub-millisecond components toward zero to match SQL ALTER COLUMN TYPE.
+     *
+     * @param columnIndex the column index in the table
+     * @param cursor      the timestamp column cursor
+     * @param rowCount    total number of rows
+     * @param ilpType     the QWP wire type (TYPE_TIMESTAMP or TYPE_TIMESTAMP_NANOS)
+     */
+    void putTimestampToDateColumn(int columnIndex, QwpTimestampColumnCursor cursor, int rowCount, byte ilpType);
 
     /**
      * Writes a TIMESTAMP column cursor to a STRING column.

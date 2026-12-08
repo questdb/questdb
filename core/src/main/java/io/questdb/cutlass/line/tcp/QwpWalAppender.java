@@ -758,6 +758,21 @@ public class QwpWalAppender implements QuietCloseable {
                                             appender.putStringToNumericColumn(columnIndex, strCursor, rowCount, columnType);
                                 }
                             }
+                            case QwpTimestampColumnCursor tsCursor -> {
+                                if (ColumnType.tagOf(columnType) == ColumnType.DATE) {
+                                    appender.putTimestampToDateColumn(columnIndex, tsCursor, rowCount, qwpType);
+                                } else {
+                                    throw typeMismatchException(qwpType, columnType, tableBlock, col);
+                                }
+                            }
+                            case QwpDecimalColumnCursor decCursor -> {
+                                int colTag = ColumnType.tagOf(columnType);
+                                if (colTag == ColumnType.FLOAT || colTag == ColumnType.DOUBLE) {
+                                    appender.putDecimalToFloatColumn(columnIndex, decCursor, rowCount, columnType);
+                                } else {
+                                    throw typeMismatchException(qwpType, columnType, tableBlock, col);
+                                }
+                            }
                             case null, default -> throw typeMismatchException(qwpType, columnType, tableBlock, col);
                         }
                     }
@@ -782,6 +797,8 @@ public class QwpWalAppender implements QuietCloseable {
                                 if (isIntegerWireType(qwpType)) {
                                     // Integer → timestamp: raw epoch offset
                                     appender.putIntegerToNumericColumn(columnIndex, fixedCursor, rowCount, columnType);
+                                } else if (qwpType == TYPE_DATE) {
+                                    appender.putDateToTimestampColumn(columnIndex, fixedCursor, rowCount, columnType);
                                 } else {
                                     throw coercionNotSupportedException(qwpType, columnType, tableBlock, col);
                                 }

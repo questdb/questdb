@@ -37,6 +37,9 @@ import io.questdb.client.cutlass.qwp.protocol.QwpSchemaProtocol;
 import io.questdb.client.cutlass.qwp.protocol.QwpSchemaResponse;
 import io.questdb.client.cutlass.qwp.protocol.QwpSchemaBinding;
 import io.questdb.client.cutlass.qwp.protocol.QwpTableBuffer;
+import io.questdb.client.std.Decimal128;
+import io.questdb.client.std.Decimal256;
+import io.questdb.client.std.Decimal64;
 import io.questdb.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.cutlass.qwp.protocol.QwpMessageCursor;
 import io.questdb.cutlass.qwp.protocol.QwpTableBlockCursor;
@@ -46,6 +49,9 @@ import io.questdb.std.Unsafe;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 
 import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.connectSchemaClient;
 import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.describe;
@@ -286,6 +292,466 @@ public class QwpSchemaFeedbackEvolutionE2ETest extends AbstractQwpWebSocketTest 
             assertQuery("select n from feedback_evolution order by n").noLeakCheck()
                     .expectSize().returns("n\n42\n2147483648\n");
         });
+    }
+
+    @Test
+    public void testAlterDateAndTimestampConversions() throws Exception {
+        execute("CREATE TABLE alter_date_to_ts (k INT, c DATE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("CREATE TABLE alter_date_to_ts_ns (k INT, c DATE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("CREATE TABLE alter_ts_to_date (k INT, c TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("CREATE TABLE alter_ts_ns_to_date (k INT, c TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        runInContext(port -> {
+            try (Sender sender = Sender.fromConfig(autoSenderConfig(port))) {
+                QwpWebSocketSender ws = (QwpWebSocketSender) sender;
+                ws.setNanoClockForTesting(() -> 0L);
+
+                sender.table("alter_date_to_ts").longColumn("k", 1).longColumn("c", 1_700_000_000_123L).atNow();
+                sender.table("alter_date_to_ts").longColumn("k", 2).longColumn("c", -1L).atNow();
+                sender.table("alter_date_to_ts").longColumn("k", 3).stringColumn("c", "1970-01-02T00:00:00.000Z").atNow();
+                sender.table("alter_date_to_ts").longColumn("k", 4).atNow();
+
+                sender.table("alter_date_to_ts_ns").longColumn("k", 1).longColumn("c", 1_700_000_000_123L).atNow();
+                sender.table("alter_date_to_ts_ns").longColumn("k", 2).longColumn("c", -1L).atNow();
+                sender.table("alter_date_to_ts_ns").longColumn("k", 3).atNow();
+
+                sender.table("alter_ts_to_date").longColumn("k", 1)
+                        .timestampColumn("c", 1_700_000_000_123_999L, ChronoUnit.MICROS).atNow();
+                sender.table("alter_ts_to_date").longColumn("k", 2)
+                        .timestampColumn("c", -1_999L, ChronoUnit.MICROS).atNow();
+                sender.table("alter_ts_to_date").longColumn("k", 3).atNow();
+
+                sender.table("alter_ts_ns_to_date").longColumn("k", 1)
+                        .timestampColumn("c", Instant.ofEpochSecond(1_700_000_000L, 123_999_999L)).atNow();
+                sender.table("alter_ts_ns_to_date").longColumn("k", 2)
+                        .timestampColumn("c", Instant.ofEpochSecond(0L, -1_999_999L)).atNow();
+                sender.table("alter_ts_ns_to_date").longColumn("k", 3).atNow();
+
+                execute("ALTER TABLE alter_date_to_ts ALTER COLUMN c TYPE TIMESTAMP");
+                execute("ALTER TABLE alter_date_to_ts_ns ALTER COLUMN c TYPE TIMESTAMP_NS");
+                execute("ALTER TABLE alter_ts_to_date ALTER COLUMN c TYPE DATE");
+                execute("ALTER TABLE alter_ts_ns_to_date ALTER COLUMN c TYPE DATE");
+                drainWalQueue();
+
+                Assert.assertTrue(sender.drain(10_000));
+
+                sender.table("alter_date_to_ts").longColumn("k", 5)
+                        .timestampColumn("c", 1_700_000_000_123_456L, ChronoUnit.MICROS).atNow();
+                sender.table("alter_date_to_ts_ns").longColumn("k", 4)
+                        .timestampColumn("c", Instant.ofEpochSecond(1_700_000_000L, 123_456_789L)).atNow();
+                sender.table("alter_ts_to_date").longColumn("k", 4).longColumn("c", 1_700_000_001_000L).atNow();
+                sender.table("alter_ts_ns_to_date").longColumn("k", 4).longColumn("c", 1_700_000_001_000L).atNow();
+                Assert.assertTrue(sender.drain(10_000));
+                Assert.assertEquals(0, ws.getTotalReconnectAttempts());
+            }
+            drainWalQueue();
+            assertQuery("SELECT k, c::LONG AS raw FROM alter_date_to_ts ORDER BY k")
+                    .noLeakCheck().expectSize()
+                    .returns("""
+                            k\traw
+                            1\t1700000000123000
+                            2\t-1000
+                            3\t86400000000
+                            4\tnull
+                            5\t1700000000123456
+                            """);
+            assertQuery("SELECT k, c::LONG AS raw FROM alter_date_to_ts_ns ORDER BY k")
+                    .noLeakCheck().expectSize()
+                    .returns("""
+                            k\traw
+                            1\t1700000000123000000
+                            2\t-1000000
+                            3\tnull
+                            4\t1700000000123456789
+                            """);
+            assertQuery("SELECT k, c::LONG AS raw FROM alter_ts_to_date ORDER BY k")
+                    .noLeakCheck().expectSize()
+                    .returns("""
+                            k\traw
+                            1\t1700000000123
+                            2\t-1
+                            3\tnull
+                            4\t1700000001000
+                            """);
+            assertQuery("SELECT k, c::LONG AS raw FROM alter_ts_ns_to_date ORDER BY k")
+                    .noLeakCheck().expectSize()
+                    .returns("""
+                            k\traw
+                            1\t1700000000123
+                            2\t-1
+                            3\tnull
+                            4\t1700000001000
+                            """);
+        });
+    }
+
+    @Test
+    public void testAlterDecimalToFloatAndDoubleConversions() throws Exception {
+        execute("CREATE TABLE alter_dec64_dbl (k INT, c DECIMAL(18, 4), ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("CREATE TABLE alter_dec64_flt (k INT, c DECIMAL(18, 4), ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("CREATE TABLE alter_dec128_dbl (k INT, c DECIMAL(38, 4), ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("CREATE TABLE alter_dec128_flt (k INT, c DECIMAL(38, 4), ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("CREATE TABLE alter_dec256_dbl (k INT, c DECIMAL(76, 6), ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        runInContext(port -> {
+            try (Sender sender = Sender.fromConfig(autoSenderConfig(port))) {
+                QwpWebSocketSender ws = (QwpWebSocketSender) sender;
+                ws.setNanoClockForTesting(() -> 0L);
+
+                sender.table("alter_dec64_dbl").longColumn("k", 1).doubleColumn("c", 12.3456).atNow();
+                sender.table("alter_dec64_dbl").longColumn("k", 2).doubleColumn("c", -0.5).atNow();
+                sender.table("alter_dec64_dbl").longColumn("k", 3).atNow();
+
+                sender.table("alter_dec64_flt").longColumn("k", 1).doubleColumn("c", 12.25).atNow();
+                sender.table("alter_dec64_flt").longColumn("k", 2).atNow();
+
+                sender.table("alter_dec128_dbl").longColumn("k", 1)
+                        .decimalColumn("c", Decimal128.fromLong(123_456_789L, 4)).atNow();
+                sender.table("alter_dec128_dbl").longColumn("k", 2).atNow();
+
+                sender.table("alter_dec128_flt").longColumn("k", 1)
+                        .decimalColumn("c", Decimal128.fromLong(-250_000L, 4)).atNow();
+
+                sender.table("alter_dec256_dbl").longColumn("k", 1)
+                        .decimalColumn("c", Decimal256.fromLong(42_500_000L, 6)).atNow();
+                sender.table("alter_dec256_dbl").longColumn("k", 2).atNow();
+
+                execute("ALTER TABLE alter_dec64_dbl ALTER COLUMN c TYPE DOUBLE");
+                execute("ALTER TABLE alter_dec64_flt ALTER COLUMN c TYPE FLOAT");
+                execute("ALTER TABLE alter_dec128_dbl ALTER COLUMN c TYPE DOUBLE");
+                execute("ALTER TABLE alter_dec128_flt ALTER COLUMN c TYPE FLOAT");
+                execute("ALTER TABLE alter_dec256_dbl ALTER COLUMN c TYPE DOUBLE");
+                drainWalQueue();
+
+                // Trigger SCHEMA_CHANGED retry on alter_dec64_dbl: 1e30 overflows cached DECIMAL(18, 4),
+                // so the client flushes buffered TYPE_DECIMAL64 rows before rebinding to DOUBLE.
+                LineSenderSchemaException changed = Assert.assertThrows(
+                        LineSenderSchemaException.class,
+                        () -> sender.table("alter_dec64_dbl").doubleColumn("c", 1e30)
+                );
+                Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, changed.getReason());
+                sender.table("alter_dec64_dbl").longColumn("k", 4).doubleColumn("c", 1e30).atNow();
+
+                Assert.assertTrue(sender.drain(10_000));
+                sender.table("alter_dec64_flt").longColumn("k", 3).doubleColumn("c", 3.5).atNow();
+                sender.table("alter_dec128_dbl").longColumn("k", 3).doubleColumn("c", 1e100).atNow();
+                sender.table("alter_dec128_flt").longColumn("k", 2).doubleColumn("c", 1.5).atNow();
+                sender.table("alter_dec256_dbl").longColumn("k", 3).doubleColumn("c", -1e200).atNow();
+                Assert.assertTrue(sender.drain(10_000));
+                Assert.assertEquals(0, ws.getTotalReconnectAttempts());
+            }
+            drainWalQueue();
+            assertQuery("SELECT k, c FROM alter_dec64_dbl ORDER BY k")
+                    .noLeakCheck().expectSize()
+                    .returns("""
+                            k\tc
+                            1\t12.3456
+                            2\t-0.5
+                            3\tnull
+                            4\t1.0E30
+                            """);
+            assertQuery("SELECT k, c FROM alter_dec64_flt ORDER BY k")
+                    .noLeakCheck().expectSize()
+                    .returns("""
+                            k\tc
+                            1\t12.25
+                            2\tnull
+                            3\t3.5
+                            """);
+            assertQuery("SELECT k, c FROM alter_dec128_dbl ORDER BY k")
+                    .noLeakCheck().expectSize()
+                    .returns("""
+                            k\tc
+                            1\t12345.6789
+                            2\tnull
+                            3\t1.0E100
+                            """);
+            assertQuery("SELECT k, c FROM alter_dec128_flt ORDER BY k")
+                    .noLeakCheck().expectSize()
+                    .returns("""
+                            k\tc
+                            1\t-25.0
+                            2\t1.5
+                            """);
+            assertQuery("SELECT k, c FROM alter_dec256_dbl ORDER BY k")
+                    .noLeakCheck().expectSize()
+                    .returns("""
+                            k\tc
+                            1\t42.5
+                            2\tnull
+                            3\t-1.0E200
+                            """);
+        });
+    }
+
+    @Test
+    public void testDateToTimestampBoundariesAndOverflow() throws Exception {
+        execute("CREATE TABLE date_to_ts_bounds (k INT, c TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("CREATE TABLE date_to_ts_ns_bounds (k INT, c TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        runInContext(port -> {
+            long maxMicrosDate = Long.MAX_VALUE / 1_000L;
+            long minMicrosDate = Long.MIN_VALUE / 1_000L;
+            long maxNanosDate = Long.MAX_VALUE / 1_000_000L;
+            long minNanosDate = Long.MIN_VALUE / 1_000_000L;
+
+            try (WebSocketClient client = connectSchemaClient(port);
+                 QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
+                 QwpTableBuffer microsBuf = new QwpTableBuffer("date_to_ts_bounds");
+                 QwpTableBuffer nanosBuf = new QwpTableBuffer("date_to_ts_ns_bounds")) {
+                addDateRow(microsBuf, 1, 0L);
+                addDateRow(microsBuf, 2, -1L);
+                addDateRow(microsBuf, 3, maxMicrosDate);
+                addDateRow(microsBuf, 4, minMicrosDate);
+                addNullDateRow(microsBuf, 5);
+                Assert.assertTrue(sendTable(client, encoder, microsBuf).isSuccess());
+
+                addDateRow(nanosBuf, 1, 0L);
+                addDateRow(nanosBuf, 2, -1L);
+                addDateRow(nanosBuf, 3, maxNanosDate);
+                addDateRow(nanosBuf, 4, minNanosDate);
+                addNullDateRow(nanosBuf, 5);
+                Assert.assertTrue(sendTable(client, encoder, nanosBuf).isSuccess());
+            }
+
+            long[][] overflowCases = {
+                    {0, maxMicrosDate + 1},
+                    {0, minMicrosDate - 1},
+                    {0, Long.MAX_VALUE},
+                    {0, Long.MIN_VALUE + 1},
+                    {1, maxNanosDate + 1},
+                    {1, minNanosDate - 1},
+            };
+            for (long[] overflow : overflowCases) {
+                String table = overflow[0] == 0 ? "date_to_ts_bounds" : "date_to_ts_ns_bounds";
+                try (WebSocketClient client = connectSchemaClient(port);
+                     QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
+                     QwpTableBuffer buf = new QwpTableBuffer(table)) {
+                    addDateRow(buf, 99, overflow[1]);
+                    WebSocketResponse resp = sendTable(client, encoder, buf);
+                    Assert.assertEquals(WebSocketResponse.STATUS_SCHEMA_MISMATCH, resp.getStatus());
+                    Assert.assertTrue(resp.getErrorMessage().contains("column=c"));
+                }
+            }
+
+            drainWalQueue();
+            assertQuery("SELECT k, c::LONG AS raw FROM date_to_ts_bounds ORDER BY k")
+                    .noLeakCheck().expectSize()
+                    .returns("k\traw\n"
+                            + "1\t0\n"
+                            + "2\t-1000\n"
+                            + "3\t" + (maxMicrosDate * 1_000L) + "\n"
+                            + "4\t" + (minMicrosDate * 1_000L) + "\n"
+                            + "5\tnull\n");
+            assertQuery("SELECT k, c::LONG AS raw FROM date_to_ts_ns_bounds ORDER BY k")
+                    .noLeakCheck().expectSize()
+                    .returns("k\traw\n"
+                            + "1\t0\n"
+                            + "2\t-1000000\n"
+                            + "3\t" + (maxNanosDate * 1_000_000L) + "\n"
+                            + "4\t" + (minNanosDate * 1_000_000L) + "\n"
+                            + "5\tnull\n");
+        });
+    }
+
+    @Test
+    public void testTimestampToDateBoundariesAndGorilla() throws Exception {
+        execute("CREATE TABLE ts_to_date_bounds (k INT, c DATE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("CREATE TABLE ts_ns_to_date_bounds (k INT, c DATE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        runInContext(port -> {
+            try (WebSocketClient client = connectSchemaClient(port);
+                 QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
+                 QwpTableBuffer microsBuf = new QwpTableBuffer("ts_to_date_bounds");
+                 QwpTableBuffer nanosBuf = new QwpTableBuffer("ts_ns_to_date_bounds");
+                 QwpTableBuffer gorillaBuf = new QwpTableBuffer("ts_to_date_bounds")) {
+                addTimestampRow(microsBuf, QwpConstants.TYPE_TIMESTAMP, 1, 0L);
+                addTimestampRow(microsBuf, QwpConstants.TYPE_TIMESTAMP, 2, 1_234_567L);
+                addTimestampRow(microsBuf, QwpConstants.TYPE_TIMESTAMP, 3, -1L);
+                addTimestampRow(microsBuf, QwpConstants.TYPE_TIMESTAMP, 4, -1_999L);
+                addTimestampRow(microsBuf, QwpConstants.TYPE_TIMESTAMP, 5, Long.MAX_VALUE);
+                addTimestampRow(microsBuf, QwpConstants.TYPE_TIMESTAMP, 6, Long.MIN_VALUE + 1);
+                addNullTimestampRow(microsBuf, QwpConstants.TYPE_TIMESTAMP, 7);
+                Assert.assertTrue(sendTable(client, encoder, microsBuf).isSuccess());
+
+                addTimestampRow(nanosBuf, QwpConstants.TYPE_TIMESTAMP_NANOS, 1, 0L);
+                addTimestampRow(nanosBuf, QwpConstants.TYPE_TIMESTAMP_NANOS, 2, 1_234_567_890L);
+                addTimestampRow(nanosBuf, QwpConstants.TYPE_TIMESTAMP_NANOS, 3, -999_999L);
+                addTimestampRow(nanosBuf, QwpConstants.TYPE_TIMESTAMP_NANOS, 4, -1_999_999L);
+                addTimestampRow(nanosBuf, QwpConstants.TYPE_TIMESTAMP_NANOS, 5, Long.MAX_VALUE);
+                addTimestampRow(nanosBuf, QwpConstants.TYPE_TIMESTAMP_NANOS, 6, Long.MIN_VALUE + 1);
+                addNullTimestampRow(nanosBuf, QwpConstants.TYPE_TIMESTAMP_NANOS, 7);
+                Assert.assertTrue(sendTable(client, encoder, nanosBuf).isSuccess());
+
+                // Monotonic non-null timestamps trigger Gorilla encoding in QwpWebSocketEncoder.
+                for (int i = 0; i < 4; i++) {
+                    gorillaBuf.getOrCreateColumn("k", QwpConstants.TYPE_INT, false).addInt(10 + i);
+                    gorillaBuf.getOrCreateColumn("c", QwpConstants.TYPE_TIMESTAMP, false)
+                            .addLong(1_700_000_000_000_000L + i * 1_000_500L);
+                    gorillaBuf.nextRow();
+                }
+                Assert.assertTrue(sendTable(client, encoder, gorillaBuf).isSuccess());
+            }
+
+            drainWalQueue();
+            assertQuery("SELECT k, c::LONG AS raw FROM ts_to_date_bounds ORDER BY k")
+                    .noLeakCheck().expectSize()
+                    .returns("k\traw\n"
+                            + "1\t0\n"
+                            + "2\t1234\n"
+                            + "3\t0\n"
+                            + "4\t-1\n"
+                            + "5\t" + (Long.MAX_VALUE / 1_000L) + "\n"
+                            + "6\t" + ((Long.MIN_VALUE + 1) / 1_000L) + "\n"
+                            + "7\tnull\n"
+                            + "10\t1700000000000\n"
+                            + "11\t1700000001000\n"
+                            + "12\t1700000002001\n"
+                            + "13\t1700000003001\n");
+            assertQuery("SELECT k, c::LONG AS raw FROM ts_ns_to_date_bounds ORDER BY k")
+                    .noLeakCheck().expectSize()
+                    .returns("k\traw\n"
+                            + "1\t0\n"
+                            + "2\t1234\n"
+                            + "3\t0\n"
+                            + "4\t-1\n"
+                            + "5\t" + (Long.MAX_VALUE / 1_000_000L) + "\n"
+                            + "6\t" + ((Long.MIN_VALUE + 1) / 1_000_000L) + "\n"
+                            + "7\tnull\n");
+        });
+    }
+
+    @Test
+    public void testDecimalToFloatAndDoubleBoundariesAndOverflow() throws Exception {
+        execute("CREATE TABLE dec_to_dbl_bounds (k INT, c DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("CREATE TABLE dec_to_flt_bounds (k INT, c FLOAT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        runInContext(port -> {
+            // 1e50 as Decimal256 (scale 0) -> finite in DOUBLE, overflows FLOAT.
+            Decimal256 hugePos = Decimal256.fromLong(1, 0);
+            hugePos.rescale(50);
+            Decimal256 hugePosInt = new Decimal256(
+                    hugePos.getHh(), hugePos.getHl(), hugePos.getLh(), hugePos.getLl(), 0);
+
+            Decimal256 hugeNegInt = new Decimal256();
+            hugeNegInt.copyFrom(hugePosInt);
+            hugeNegInt.negate();
+
+            // 1e-50 as Decimal256 (scale 50) -> finite in DOUBLE, underflows to 0.0f in FLOAT.
+            Decimal256 tinyPos = Decimal256.fromLong(1, 50);
+
+            // Decimal128 within FLOAT range: 1.5e37 (Decimal128 max is 10^38 - 1 < Float.MAX_VALUE).
+            Decimal128 large128 = Decimal128.fromLong(15, 0);
+            large128.rescale(36);
+            Decimal128 large128Int = new Decimal128(large128.getHigh(), large128.getLow(), 0);
+
+            // Decimal256 just above Float.MAX_VALUE (~3.4028235e38): 3.5e38 -> overflows FLOAT.
+            Decimal256 floatOverflow256 = Decimal256.fromLong(35, 0);
+            floatOverflow256.rescale(37);
+            Decimal256 floatOverflow256Int = new Decimal256(
+                    floatOverflow256.getHh(), floatOverflow256.getHl(),
+                    floatOverflow256.getLh(), floatOverflow256.getLl(), 0);
+
+            // Unscaled > 2^53 forces DecimalUtil's string fallback.
+            Decimal64 large64 = new Decimal64(9_007_199_254_740_993L, 0);
+
+            try (WebSocketClient client = connectSchemaClient(port);
+                 QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
+                 QwpTableBuffer dbl64 = new QwpTableBuffer("dec_to_dbl_bounds");
+                 QwpTableBuffer dbl256 = new QwpTableBuffer("dec_to_dbl_bounds");
+                 QwpTableBuffer flt128 = new QwpTableBuffer("dec_to_flt_bounds");
+                 QwpTableBuffer flt256 = new QwpTableBuffer("dec_to_flt_bounds")) {
+                dbl64.getOrCreateColumn("k", QwpConstants.TYPE_INT, false).addInt(1);
+                dbl64.getOrCreateColumn("c", QwpConstants.TYPE_DECIMAL64, true).addDecimal64(large64);
+                dbl64.nextRow();
+                dbl64.getOrCreateColumn("k", QwpConstants.TYPE_INT, false).addInt(2);
+                dbl64.getOrCreateColumn("c", QwpConstants.TYPE_DECIMAL64, true).addNull();
+                dbl64.nextRow();
+                Assert.assertTrue(sendTable(client, encoder, dbl64).isSuccess());
+
+                dbl256.getOrCreateColumn("k", QwpConstants.TYPE_INT, false).addInt(3);
+                dbl256.getOrCreateColumn("c", QwpConstants.TYPE_DECIMAL256, true).addDecimal256(hugePosInt);
+                dbl256.nextRow();
+                dbl256.getOrCreateColumn("k", QwpConstants.TYPE_INT, false).addInt(4);
+                dbl256.getOrCreateColumn("c", QwpConstants.TYPE_DECIMAL256, true).addDecimal256(hugeNegInt);
+                dbl256.nextRow();
+                Assert.assertTrue(sendTable(client, encoder, dbl256).isSuccess());
+
+                flt128.getOrCreateColumn("k", QwpConstants.TYPE_INT, false).addInt(1);
+                flt128.getOrCreateColumn("c", QwpConstants.TYPE_DECIMAL128, true).addDecimal128(large128Int);
+                flt128.nextRow();
+                Assert.assertTrue(sendTable(client, encoder, flt128).isSuccess());
+
+                flt256.getOrCreateColumn("k", QwpConstants.TYPE_INT, false).addInt(2);
+                flt256.getOrCreateColumn("c", QwpConstants.TYPE_DECIMAL256, true).addDecimal256(tinyPos);
+                flt256.nextRow();
+                flt256.getOrCreateColumn("k", QwpConstants.TYPE_INT, false).addInt(3);
+                flt256.getOrCreateColumn("c", QwpConstants.TYPE_DECIMAL256, true).addNull();
+                flt256.nextRow();
+                Assert.assertTrue(sendTable(client, encoder, flt256).isSuccess());
+            }
+
+            for (Decimal256 overflow : new Decimal256[]{floatOverflow256Int, hugeNegInt}) {
+                try (WebSocketClient client = connectSchemaClient(port);
+                     QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
+                     QwpTableBuffer buf = new QwpTableBuffer("dec_to_flt_bounds")) {
+                    buf.getOrCreateColumn("k", QwpConstants.TYPE_INT, false).addInt(99);
+                    buf.getOrCreateColumn("c", QwpConstants.TYPE_DECIMAL256, true).addDecimal256(overflow);
+                    buf.nextRow();
+                    WebSocketResponse resp = sendTable(client, encoder, buf);
+                    Assert.assertEquals(WebSocketResponse.STATUS_SCHEMA_MISMATCH, resp.getStatus());
+                    Assert.assertTrue(resp.getErrorMessage().contains("column=c"));
+                    Assert.assertTrue(resp.getErrorMessage().contains("out of range for FLOAT"));
+                }
+            }
+
+            drainWalQueue();
+            assertQuery("SELECT k, c FROM dec_to_dbl_bounds ORDER BY k")
+                    .noLeakCheck().expectSize()
+                    .returns("""
+                            k\tc
+                            1\t9.007199254740992E15
+                            2\tnull
+                            3\t1.0E50
+                            4\t-1.0E50
+                            """);
+            assertQuery("SELECT k, c FROM dec_to_flt_bounds ORDER BY k")
+                    .noLeakCheck().expectSize()
+                    .returns("""
+                            k\tc
+                            1\t1.5E37
+                            2\t0.0
+                            3\tnull
+                            """);
+        });
+    }
+
+    private static WebSocketResponse sendTable(
+            WebSocketClient client, QwpWebSocketEncoder encoder, QwpTableBuffer buf
+    ) {
+        encoder.getBuffer().reset();
+        int len = encoder.encode(buf);
+        client.sendBinary(encoder.getBuffer().getBufferPtr(), len);
+        return receiveResponse(client);
+    }
+
+    private static void addDateRow(QwpTableBuffer buf, int key, long millis) {
+        buf.getOrCreateColumn("k", QwpConstants.TYPE_INT, false).addInt(key);
+        buf.getOrCreateColumn("c", QwpConstants.TYPE_DATE, true).addLong(millis);
+        buf.nextRow();
+    }
+
+    private static void addNullDateRow(QwpTableBuffer buf, int key) {
+        buf.getOrCreateColumn("k", QwpConstants.TYPE_INT, false).addInt(key);
+        buf.getOrCreateColumn("c", QwpConstants.TYPE_DATE, true).addNull();
+        buf.nextRow();
+    }
+
+    private static void addTimestampRow(QwpTableBuffer buf, byte wireType, int key, long value) {
+        buf.getOrCreateColumn("k", QwpConstants.TYPE_INT, false).addInt(key);
+        buf.getOrCreateColumn("c", wireType, true).addLong(value);
+        buf.nextRow();
+    }
+
+    private static void addNullTimestampRow(QwpTableBuffer buf, byte wireType, int key) {
+        buf.getOrCreateColumn("k", QwpConstants.TYPE_INT, false).addInt(key);
+        buf.getOrCreateColumn("c", wireType, true).addNull();
+        buf.nextRow();
     }
 
     private static void assertColumnWire(byte[] bytes, int expectedType) throws Exception {
