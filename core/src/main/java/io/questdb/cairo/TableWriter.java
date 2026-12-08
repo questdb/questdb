@@ -1433,9 +1433,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
      * selectable epoch before completion; physical/background changes retain their best-effort epoch. The
      * dispatcher, a command run once the writer frees up and the
      * writer's command queue end here. A WAL lag the writer holds is dropped first, so the command sees only
-     * committed rows and the apply job applies the lag's transactions again afterwards. The Enterprise storage
-     * policy jobs apply their commands inline, without this method; they work on partitions older than the
-     * active one, where no WAL lag sits.
+     * committed rows and the apply job applies the lag's transactions again afterwards. Jobs that take an idle
+     * writer from the pool apply their commands inline, without this method: the partition compaction job's swaps
+     * and the Enterprise storage policy jobs. Such a writer can still hold the WAL lag an apply run persisted in the
+     * newest partition when its time quota stopped it, so a command that rewrites the newest partition must refuse
+     * it while lag sits there, as the frozen and licensed checks of {@link #swapMergedLogicalPartition} do.
      */
     public long applyOutsideWal(AsyncWriterCommand command, boolean contextAllowsAnyStructureChanges) throws AlterTableContextException {
         final boolean isRequiredCompletion = enrolledAdaptive && command instanceof AlterOperation alter && switch (alter.getCommand()) {

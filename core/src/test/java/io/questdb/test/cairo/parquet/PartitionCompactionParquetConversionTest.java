@@ -929,6 +929,86 @@ public class PartitionCompactionParquetConversionTest extends AbstractCairoTest 
     }
 
     /**
+     * An apply run that stops on its time quota persists the WAL LAG it parked in the active day, past the committed
+     * rows: the day keeps its row count, name txn and licence, and the run leaves the writer idle, so the conversion
+     * swaps inline. Only the swap's licence check, which takes no LAG, keeps the copy from replacing those rows.
+     */
+    @Test
+    public void testDiscardsTheSwapWhenAnApplyRunParksWalLagInALicensedActiveDayDuringTheBuild() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+        final AtomicBoolean isApplyArmed = new AtomicBoolean(false);
+        final AtomicInteger applyRunCount = new AtomicInteger();
+        final FilesFacade parkingFf = new TestFilesFacadeImpl() {
+            @Override
+            public int mkdirs(Path path, int mode) {
+                final int result = super.mkdirs(path, mode);
+                if (Utf8s.containsAscii(path, TableUtils.MERGING_DIR_MARKER) && isApplyArmed.compareAndSet(true, false)) {
+                    // The conversion already holds its reader snapshot. One transaction per block: the fourth
+                    // parks in LAG behind the pending fifth, and the zero quota stops the run there.
+                    final TableToken token = engine.verifyTableName("lb");
+                    engine.getTableSequencerAPI().getTxnTracker(token).getMemPressureControl().setMaxBlockRowCount(1);
+                    try (ApplyWal2TableJob walApplyJob = createWalApplyJob()) {
+                        walApplyJob.run();
+                    }
+                    applyRunCount.incrementAndGet();
+                }
+                return result;
+            }
+        };
+        assertMemoryLeak(parkingFf, () -> {
+            // Real clock: the apply job's time quota only trips when the clock moves between transactions.
+            setCurrentMicros(-1);
+            execute("CREATE TABLE lb (i INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO lb VALUES (1, '2020-01-01T00')");
+            execute("INSERT INTO lb VALUES (2, '2020-01-01T01')");
+            execute("INSERT INTO lb VALUES (3, '2020-01-01T02')");
+            drainWalQueue();
+            final TableToken token = engine.verifyTableName("lb");
+            try (TableWriter writer = engine.getWriter(token, "licence")) {
+                licenseDay(writer);
+            }
+            execute("INSERT INTO lb VALUES (4, '2020-01-01T03')");
+            execute("INSERT INTO lb VALUES (5, '2020-01-01T02')");
+            engine.releaseAllReaders();
+            engine.releaseAllWriters();
+            final long nameTxnBefore = dayNameTxn("lb");
+
+            node1.setProperty(PropertyKey.CAIRO_WAL_APPLY_TABLE_TIME_QUOTA, 0);
+            isApplyArmed.set(true);
+            try (PartitionCompactionScanJob job = new PartitionCompactionScanJob(engine)) {
+                Assert.assertTrue(engine.getPartitionCompactionRequestQueue().tryRequestParquetConversion(token, DAY));
+                job.run();
+            }
+            // The tests' default: no quota.
+            node1.setProperty(PropertyKey.CAIRO_WAL_APPLY_TABLE_TIME_QUOTA, -1);
+            Assert.assertEquals("the build must reach the LAG interleaving", 1, applyRunCount.get());
+            engine.releaseAllReaders();
+            try (TableReader reader = engine.getReader(token)) {
+                final TxReader tx = reader.getTxFile();
+                Assert.assertEquals("the fourth transaction must be parked in LAG", 1, tx.getLagRowCount());
+                Assert.assertTrue("parking LAG must keep the licence", tx.isPartitionConversionLicensed(0));
+                Assert.assertFalse("a stale swap must leave the day native", tx.isPartitionParquet(0));
+            }
+            Assert.assertEquals("the day's name txn", nameTxnBefore, dayNameTxn("lb"));
+            assertNoStagingDirectory(token);
+
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
+            assertQuery("SELECT i, ts FROM lb ORDER BY i")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            i\tts
+                            1\t2020-01-01T00:00:00.000000Z
+                            2\t2020-01-01T01:00:00.000000Z
+                            3\t2020-01-01T02:00:00.000000Z
+                            4\t2020-01-01T03:00:00.000000Z
+                            5\t2020-01-01T02:00:00.000000Z
+                            """);
+        });
+    }
+
+    /**
      * An UPDATE of the indexed column rewrites its index under a new column name txn and keeps the day's name txn,
      * generation and row count. The swap has to decline on the column version: linking the live index next to the
      * pre-UPDATE parquet file would point its keys at the wrong rows.
