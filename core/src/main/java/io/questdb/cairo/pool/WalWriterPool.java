@@ -79,6 +79,7 @@ public class WalWriterPool extends AbstractMultiTenantPool<WalWriterPool.WalWrit
 
     @Override
     protected boolean returnToPool(WalWriterTenant tenant) {
+        final Entry<WalWriterTenant> e = tenant.getEntry();
         if (!super.returnToPool(tenant)) {
             return false;
         }
@@ -86,7 +87,10 @@ public class WalWriterPool extends AbstractMultiTenantPool<WalWriterPool.WalWrit
         // writers changes that state first, then releases them, so either it finds this writer idle or this return
         // sees the change.
         VarHandle.fullFence();
-        return engine.isIdleWalWriterKept(tenant.getTableToken()) || !takeBack(tenant);
+        if (!engine.isIdleWalWriterKept(tenant.getTableToken())) {
+            takeBackAndClose(tenant, e);
+        }
+        return true;
     }
 
     public static class WalWriterTenant extends WalWriter implements PoolTenant<WalWriterTenant> {

@@ -528,6 +528,19 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
         rootEntry.lockOwner = UNLOCKED;
     }
 
+    private void takeBackAndClose(T tenant, Entry<T> e, int index, long thread, short ev, int reason) {
+        if (!Unsafe.cas(e.allocations, index, UNALLOCATED, thread)) {
+            return;
+        }
+        try {
+            if (e.getTenant(index) == tenant) {
+                closeTenant(thread, e, index, ev, reason);
+            }
+        } finally {
+            Unsafe.arrayPutOrdered(e.allocations, index, UNALLOCATED);
+        }
+    }
+
     @Override
     protected void closePool() {
         super.closePool();
@@ -688,27 +701,10 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
             e.releaseOrAcquireTimes[index] = clock.getTicks();
             Unsafe.arrayPutOrdered(e.allocations, index, UNALLOCATED);
             if (tenant.getRootEntry().dropped) {
-                // Table is dropped (entry removed or replaced) - dispose instead of returning
-                // Make sure no one else has taken it in the meantime
-                if (Unsafe.cas(e.allocations, index, UNALLOCATED, owner)) {
-                    // Check if our tenant is still in the entry slot.
-                    // If notifyDropped() already closed it, the slot will be null.
-                    // This prevents double-close when notifyDropped() races with returnToPool().
-                    if (e.getTenant(index) != tenant) {
-                        // Tenant was already closed by notifyDropped(), just release the slot
-                        Unsafe.arrayPutOrdered(e.allocations, index, UNALLOCATED);
-                        return true; // Tell caller not to close (already closed)
-                    }
-                    LOG.info().$("close on return, table is dropped [table=").$(tableToken)
-                            .$(", at=").$(e.index).$(':').$(index)
-                            .I$();
-
-                    tenant.goodbye();
-                    e.assignTenant(index, null);
-                    Unsafe.arrayPutOrdered(e.allocations, index, UNALLOCATED);
-
-                    return false;
-                }
+                // Table is dropped (entry removed or replaced) - close the tenant while holding
+                // the slot so lock() cannot succeed before the tenant releases its resources.
+                takeBackAndClose(tenant, e, index, thread, PoolListener.EV_DROPPED, PoolConstants.CR_DROPPED);
+                return true;
             }
             final boolean closed = isClosed();
 
@@ -730,24 +726,19 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
     }
 
     /**
-     * Takes back a tenant that {@link #returnToPool} has just put in the pool, for the caller to close it. Fails when
-     * another thread took the tenant meanwhile, to use it or to close it.
+     * Takes back and closes a tenant that {@link #returnToPool} has just put in the pool, holding the slot until
+     * the close completes so {@link #lock(TableToken)} cannot succeed while the tenant still holds resources.
+     * Does nothing when another thread took the tenant meanwhile, to use it or to close it.
      */
-    protected boolean takeBack(T tenant) {
-        final Entry<T> e = tenant.getEntry();
-        final int index = tenant.getIndex();
-        final long thread = Thread.currentThread().threadId();
-        if (e == null || !Unsafe.cas(e.allocations, index, UNALLOCATED, thread)) {
-            return false;
-        }
-        final boolean isTaken = e.getTenant(index) == tenant;
-        if (isTaken) {
-            notifyListener(thread, tenant.getTableToken(), PoolListener.EV_OUT_OF_POOL_CLOSE, e.index, index);
-            tenant.goodbye();
-            e.assignTenant(index, null);
-        }
-        Unsafe.arrayPutOrdered(e.allocations, index, UNALLOCATED);
-        return isTaken;
+    protected void takeBackAndClose(T tenant, @NotNull Entry<T> e) {
+        takeBackAndClose(
+                tenant,
+                e,
+                tenant.getIndex(),
+                Thread.currentThread().threadId(),
+                PoolListener.EV_OUT_OF_POOL_CLOSE,
+                PoolConstants.CR_IDLE
+        );
     }
 
     public static final class Entry<T> {
