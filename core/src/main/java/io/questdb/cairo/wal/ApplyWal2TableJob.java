@@ -994,20 +994,34 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             case LIVE_VIEW_DATA:
                 TableToken tableToken = writer.getTableToken();
                 walTelemetryFacade.store(WAL_TXN_APPLY_START, tableToken, walId, seqTxn, -1L, -1L, start - commitTimestamp, txnDetails.getMinTimestamp(seqTxn), txnDetails.getMaxTimestamp(seqTxn));
-                if (walTxnType == DATA && tableToken.isMatView()) {
+                if (walTxnType == DATA && tableToken.isMatView() && txnDetails.getDedupMode(seqTxn) == WAL_DEDUP_MODE_DEFAULT) {
                     // Durability ordering for the backfill frontier (frozen zone): derive it from the
-                    // pending user-backfill txns and persist it to _mv.s BEFORE the data is committed,
-                    // so the frontier is durable no later than the data it protects. A post-commit-only
-                    // persist leaves a window where a crash after the data commit but before the state
-                    // write loses the frontier -- the txn is already applied, so a restart never re-runs
-                    // reconstruct for it, and a later max(base_ts) retreat could then wipe a (pre-first-
-                    // refresh) backfill. Persisting first degrades that window to harmless over-protection
-                    // (frontier durable ahead of the data it guards). Reconstructing over the loaded range,
-                    // a superset of what this commit seals, is safe: the extra txns are durable in the WAL
-                    // and will apply, and advanceBackfillFrontier is a monotonic CAS-max. No-op for
-                    // non-backfill DATA (refresh REPLACE_RANGE is filtered out) and when nothing advanced
-                    // the frontier, so refresh-only and ordinary workloads pay nothing.
-                    reconstructBackfillFrontier(tableToken, txnDetails, seqTxn, txnDetails.getLastSeqTxn());
+                    // contiguous run of pending user-backfill txns and persist it to _mv.s BEFORE the data
+                    // commit seals them, so the frontier lands on disk no later than the data it protects.
+                    // A post-commit-only persist leaves a window where a crash after the data commit but
+                    // before the state write loses the frontier -- the txn is already applied, so a restart
+                    // never re-runs reconstruct for it, and a later max(base_ts) retreat could then wipe a
+                    // (pre-first-refresh) backfill. Persisting first degrades that window to harmless
+                    // over-protection (frontier durable ahead of the data it guards).
+                    //
+                    // Stop at the first txn that is not DATA with WAL_DEDUP_MODE_DEFAULT:
+                    // commitWalInsertTransactions never crosses a non-data txn (SQL, MAT_VIEW_DEFINITION,
+                    // TRUNCATE, structural NONE) or a non-default dedup txn (MAT_VIEW_DATA, DATA +
+                    // REPLACE_RANGE), and scanning past an unapplied SQL SET REFRESH LIMIT shrink would
+                    // compute a post-shrink backfill's anchor under the stale pre-ALTER limit and lock that
+                    // inflated frontier into _mv.s via monotonic max. Within the contiguous DATA + default
+                    // run, every txn shares the active MatViewDefinition and is durable in the WAL, and
+                    // advanceBackfillFrontier is a monotonic CAS-max.
+                    long toSeqTxn = seqTxn;
+                    final long lastSeqTxn = txnDetails.getLastSeqTxn();
+                    while (toSeqTxn < lastSeqTxn) {
+                        final long next = toSeqTxn + 1;
+                        if (txnDetails.getWalTxnType(next) != DATA || txnDetails.getDedupMode(next) != WAL_DEDUP_MODE_DEFAULT) {
+                            break;
+                        }
+                        toSeqTxn = next;
+                    }
+                    reconstructBackfillFrontier(tableToken, txnDetails, seqTxn, toSeqTxn);
                     persistMatViewBackfillFrontier(tableToken);
                 }
                 long skipTxnCount = 0;
@@ -1663,7 +1677,9 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
         final TimestampDriver driver = def.getBaseTableTimestampDriver();
         TimestampSampler sampler = null; // read on the first user-backfill txn in the batch
         for (long s = fromSeqTxn; s <= toSeqTxn; s++) {
-            if (txnDetails.getWalTxnType(s) != DATA || txnDetails.getDedupMode(s) != WAL_DEDUP_MODE_DEFAULT) {
+            final byte txnType = txnDetails.getWalTxnType(s);
+            assert WalTxnType.isDataType(txnType);
+            if (txnType != DATA || txnDetails.getDedupMode(s) != WAL_DEDUP_MODE_DEFAULT) {
                 continue;
             }
             final long maxTs = txnDetails.getMaxTimestamp(s);
