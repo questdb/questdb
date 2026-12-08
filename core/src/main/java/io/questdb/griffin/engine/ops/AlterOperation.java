@@ -361,9 +361,10 @@ public class AlterOperation extends AbstractOperation implements Mutable {
 
     @Override
     public boolean isForceableWhenSuspended() {
-        // Any non-structural change may be force-applied directly to a hard-suspended table,
-        // mirroring FORCE DROP PARTITION. Structural changes must stay versioned through the WAL.
-        return !isStructural();
+        // TableWriter can force-apply non-structural changes directly to a hard-suspended table,
+        // mirroring FORCE DROP PARTITION. Structural changes must travel through the WAL for
+        // metadata versioning, and EXTENSION commands exist only as WAL events.
+        return command != EXTENSION && !isStructural();
     }
 
     public boolean isIndexedColumnAdded() {

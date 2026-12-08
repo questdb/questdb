@@ -45,10 +45,10 @@ public abstract class AbstractOperation implements AsyncWriterCommand, QuietClos
     int tableNamePosition;
     @Nullable
     TableToken tableToken;
-    private boolean authorized;
     private String cmdName;
     private int cmdType;
     private long correlationId;
+    private boolean isAuthorized;
     private int tableId;
     private long tableVersion;
 
@@ -65,11 +65,11 @@ public abstract class AbstractOperation implements AsyncWriterCommand, QuietClos
      * binding. Cached operations must be re-authorized on every execution.
      */
     public final void authorize() {
-        if (authorized) {
+        if (isAuthorized) {
             return;
         }
         authorize0();
-        authorized = true;
+        isAuthorized = true;
     }
 
     /**
@@ -91,7 +91,7 @@ public abstract class AbstractOperation implements AsyncWriterCommand, QuietClos
     }
 
     public void clearSecurityContext() {
-        authorized = false;
+        isAuthorized = false;
         securityContext = Misc.clear(securityContext);
     }
 
@@ -175,13 +175,13 @@ public abstract class AbstractOperation implements AsyncWriterCommand, QuietClos
     }
 
     public void withContext(@NotNull SqlExecutionContext sqlExecutionContext) {
-        this.authorized = false;
+        this.isAuthorized = false;
         this.sqlExecutionContext = sqlExecutionContext;
         this.securityContext = sqlExecutionContext.getSecurityContext();
     }
 
     public void withSecurityContext(@Nullable SecurityContext securityContext) {
-        this.authorized = false;
+        this.isAuthorized = false;
         this.securityContext = securityContext;
     }
 
@@ -197,7 +197,7 @@ public abstract class AbstractOperation implements AsyncWriterCommand, QuietClos
             long tableVersion,
             int tableNamePosition
     ) {
-        this.authorized = false;
+        this.isAuthorized = false;
         this.cmdType = cmdType;
         this.cmdName = cmdName;
         this.tableToken = tableToken;
