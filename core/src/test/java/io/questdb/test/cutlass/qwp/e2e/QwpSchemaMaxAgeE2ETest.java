@@ -52,7 +52,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * {@code 1_000_000_123} nanoseconds as {@code 1_000_000} microseconds.
  */
 public class QwpSchemaMaxAgeE2ETest extends AbstractQwpWebSocketTest {
-    private static final long MAX_AGE_NANOS = TimeUnit.MILLISECONDS.toNanos(QwpWebSocketSender.SCHEMA_MAX_AGE_MILLIS);
+    private static final long MAX_AGE_NANOS = TimeUnit.MILLISECONDS.toNanos(QwpWebSocketSender.DEFAULT_SCHEMA_TTL_MILLIS);
     private static final String NARROWED_POINT_ONE = Double.toString((double) 0.1f);
 
     @Test
@@ -251,6 +251,100 @@ public class QwpSchemaMaxAgeE2ETest extends AbstractQwpWebSocketTest {
     }
 
     @Test
+    public void testShortSchemaTtlRevalidatesBeforeDefault() throws Exception {
+        execute("CREATE TABLE custom_ttl_short (v FLOAT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        runInContext(port -> {
+            AtomicLong clock = new AtomicLong();
+            try (Sender sender = sender(port, "auto", "schema_ttl_millis=100;", clock)) {
+                sender.table("custom_ttl_short").doubleColumn("v", 0.1).at(1, ChronoUnit.MICROS);
+                Assert.assertTrue(sender.drain(10_000));
+
+                execute("ALTER TABLE custom_ttl_short ALTER COLUMN v TYPE DOUBLE");
+                drainWalQueue();
+
+                clock.set(TimeUnit.MILLISECONDS.toNanos(100) + 1);
+                sender.table("custom_ttl_short").doubleColumn("v", 0.1).at(2, ChronoUnit.MICROS);
+                Assert.assertTrue(sender.drain(10_000));
+            }
+            drainWalQueue();
+            assertQuery("SELECT v FROM custom_ttl_short")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("v\n" + NARROWED_POINT_ONE + "\n0.1\n");
+        });
+    }
+
+    @Test
+    public void testLongSchemaTtlSkipsRevalidationUntilExpired() throws Exception {
+        execute("CREATE TABLE custom_ttl_long (v FLOAT, w FLOAT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        runInContext(port -> {
+            AtomicLong clock = new AtomicLong();
+            try (Sender sender = sender(port, "auto", "schema_ttl_millis=60000;", clock)) {
+                sender.table("custom_ttl_long").doubleColumn("v", 0.1).doubleColumn("w", 0.1).at(1, ChronoUnit.MICROS);
+                Assert.assertTrue(sender.drain(10_000));
+
+                execute("ALTER TABLE custom_ttl_long ALTER COLUMN v TYPE DOUBLE");
+                drainWalQueue();
+
+                // Within 60 s TTL, the batch converts v as FLOAT; its ACK delivers the new schema.
+                clock.set(TimeUnit.SECONDS.toNanos(10));
+                sender.table("custom_ttl_long").doubleColumn("v", 0.1).doubleColumn("w", 0.1).at(2, ChronoUnit.MICROS);
+                Assert.assertTrue(sender.drain(10_000));
+
+                clock.set(TimeUnit.SECONDS.toNanos(20));
+                sender.table("custom_ttl_long").doubleColumn("v", 0.1).doubleColumn("w", 0.1).at(3, ChronoUnit.MICROS);
+                Assert.assertTrue(sender.drain(10_000));
+
+                execute("ALTER TABLE custom_ttl_long ALTER COLUMN w TYPE DOUBLE");
+                drainWalQueue();
+
+                // Past 60 s since row 3 confirmed at t=20 s, table() re-validates and writes w as DOUBLE.
+                clock.set(TimeUnit.SECONDS.toNanos(80) + 1);
+                sender.table("custom_ttl_long").doubleColumn("v", 0.1).doubleColumn("w", 0.1).at(4, ChronoUnit.MICROS);
+                Assert.assertTrue(sender.drain(10_000));
+            }
+            drainWalQueue();
+            assertQuery("SELECT v, w FROM custom_ttl_long")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("v\tw\n"
+                            + NARROWED_POINT_ONE + "\t" + NARROWED_POINT_ONE + "\n"
+                            + NARROWED_POINT_ONE + "\t" + NARROWED_POINT_ONE + "\n"
+                            + "0.1\t" + NARROWED_POINT_ONE + "\n"
+                            + "0.1\t0.1\n");
+        });
+    }
+
+    @Test
+    public void testUnboundedSchemaTtlUpdatesViaRejectionRecheck() throws Exception {
+        execute("CREATE TABLE custom_ttl_unbounded (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        runInContext(port -> {
+            AtomicLong clock = new AtomicLong();
+            try (Sender sender = sender(port, "auto", "schema_ttl_millis=" + Long.MAX_VALUE + ";", clock)) {
+                sender.table("custom_ttl_unbounded").longColumn("v", 1).at(1, ChronoUnit.MICROS);
+                Assert.assertTrue(sender.drain(10_000));
+
+                execute("ALTER TABLE custom_ttl_unbounded ALTER COLUMN v TYPE LONG");
+                drainWalQueue();
+
+                clock.set(TimeUnit.DAYS.toNanos(30));
+                LineSenderSchemaException e = Assert.assertThrows(
+                        LineSenderSchemaException.class,
+                        () -> sender.table("custom_ttl_unbounded").longColumn("v", 3_000_000_000L)
+                );
+                Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
+                sender.table("custom_ttl_unbounded").longColumn("v", 3_000_000_000L).at(2, ChronoUnit.MICROS);
+                Assert.assertTrue(sender.drain(10_000));
+            }
+            drainWalQueue();
+            assertQuery("SELECT v FROM custom_ttl_unbounded")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("v\n1\n3000000000\n");
+        });
+    }
+
+    @Test
     public void testSchemaAtAgeLimitIsNotRechecked() throws Exception {
         execute("CREATE TABLE age_limit (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
         runInContext(port -> {
@@ -341,9 +435,13 @@ public class QwpSchemaMaxAgeE2ETest extends AbstractQwpWebSocketTest {
     }
 
     private static Sender sender(int port, String mode, AtomicLong clock) {
+        return sender(port, mode, "", clock);
+    }
+
+    private static Sender sender(int port, String mode, String extraConfig, AtomicLong clock) {
         Sender sender = Sender.fromConfig("ws::addr=localhost:" + port + ";schema_mode=" + mode
                 + ";auto_flush_rows=2147483647;auto_flush_bytes=0;auto_flush_interval=2147483646;"
-                + "close_flush_timeout_millis=0;");
+                + "close_flush_timeout_millis=0;" + extraConfig);
         ((QwpWebSocketSender) sender).setNanoClockForTesting(clock::get);
         return sender;
     }

@@ -202,8 +202,8 @@ public class QwpSchemaOutageE2ETest extends AbstractCairoTest {
                     server.stop();
                     Assert.assertTrue("sender did not observe the outage", disconnected.await(10, TimeUnit.SECONDS));
 
-                    // Advance past SCHEMA_MAX_AGE_MILLIS and buffer a multi-frame backlog while offline.
-                    long maxAgeNanos = TimeUnit.MILLISECONDS.toNanos(QwpWebSocketSender.SCHEMA_MAX_AGE_MILLIS);
+                    // Advance past DEFAULT_SCHEMA_TTL_MILLIS and buffer a multi-frame backlog while offline.
+                    long maxAgeNanos = TimeUnit.MILLISECONDS.toNanos(QwpWebSocketSender.DEFAULT_SCHEMA_TTL_MILLIS);
                     clock.set(maxAgeNanos + 1);
                     for (int i = 1; i <= offlineRowsPerTable; i++) {
                         for (String table : new String[]{"replay_t1", "replay_t2", "replay_t3"}) {
