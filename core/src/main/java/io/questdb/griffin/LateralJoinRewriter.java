@@ -788,25 +788,6 @@ class LateralJoinRewriter implements Mutable {
                 && lastMasterNullingJoin(selectModel.getJoinModels()) > 0;
     }
 
-    // True when the layer itself, its nested model, or any of its joined relations is correlated
-    // at depth, ignoring any sibling set-operation branch attached via unionModel.
-    private static boolean isLayerCorrelated(IQueryModel layer, int depth) {
-        if (layer.isOwnCorrelatedAtDepth(depth, -1)) {
-            return true;
-        }
-        if (layer.getNestedModel() != null && layer.getNestedModel().isCorrelatedAtDepth(depth)) {
-            return true;
-        }
-        final ObjList<IQueryModel> joinModels = layer.getJoinModels();
-        for (int i = 1, n = joinModels.size(); i < n; i++) {
-            final IQueryModel jm = joinModels.getQuick(i);
-            if (jm != null && jm.isCorrelatedAtDepth(depth)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     // True for an integer constant that is neither 0, which a RIGHT or FULL join puts in a BYTE or
     // SHORT column, nor Integer.MIN_VALUE, which an INT column reads as NULL. Every other integer
     // constant differs from what such a join puts in a column of any type.
