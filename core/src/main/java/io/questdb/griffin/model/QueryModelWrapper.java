@@ -1497,7 +1497,8 @@ public class QueryModelWrapper implements IQueryModel {
      */
     @Override
     public void setViewNameExpr(ExpressionNode viewNameExpr) {
-        assert delegate.getViewNameExpr() == null || delegate.getViewNameExpr() == viewNameExpr
+        assert delegate.getViewNameExpr() == null
+                || delegate.getViewNameExpr() == QueryModel.readViewNameExpr(delegate.getOriginatingViewNameExpr(), viewNameExpr)
                 : "a shared model reads through one view";
     }
 

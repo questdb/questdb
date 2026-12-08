@@ -26,6 +26,8 @@ package io.questdb.test.cairo.wal;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.file.BlockFileReader;
+import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.cairo.wal.ViewWalWriter;
 import io.questdb.cairo.wal.WalEventCursor;
 import io.questdb.cairo.wal.WalEventReader;
@@ -55,7 +57,7 @@ public class ViewWalWriterTest extends AbstractCairoTest {
             int walId;
             try (ViewWalWriter writer = engine.getViewWalWriter(viewToken)) {
                 walId = writer.getWalId();
-                long seqTxn = writer.replaceViewDefinition(viewSql, dependencies);
+                long seqTxn = writer.replaceViewDefinition(viewSql, dependencies, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION);
                 assertTrue(seqTxn >= 0);
             }
 
@@ -106,7 +108,7 @@ public class ViewWalWriterTest extends AbstractCairoTest {
             int walId;
             try (ViewWalWriter writer = engine.getViewWalWriter(viewToken)) {
                 walId = writer.getWalId();
-                long seqTxn = writer.replaceViewDefinition(viewSql, dependencies);
+                long seqTxn = writer.replaceViewDefinition(viewSql, dependencies, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION);
                 assertTrue(seqTxn >= 0);
             }
 
@@ -172,8 +174,8 @@ public class ViewWalWriterTest extends AbstractCairoTest {
             int walId;
             try (ViewWalWriter writer = engine.getViewWalWriter(viewToken)) {
                 walId = writer.getWalId();
-                long seqTxn1 = writer.replaceViewDefinition(viewSql1, dependencies);
-                long seqTxn2 = writer.replaceViewDefinition(viewSql2, dependencies);
+                long seqTxn1 = writer.replaceViewDefinition(viewSql1, dependencies, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION);
+                long seqTxn2 = writer.replaceViewDefinition(viewSql2, dependencies, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION);
                 assertEquals(1, seqTxn1);
                 assertEquals(2, seqTxn2);
             }
@@ -248,10 +250,10 @@ public class ViewWalWriterTest extends AbstractCairoTest {
                 walId1 = writer1.getWalId();
                 walId2 = writer2.getWalId();
 
-                long seqTxn11 = writer1.replaceViewDefinition(viewSql1, dependencies);
-                long seqTxn21 = writer2.replaceViewDefinition(viewSql1, dependencies);
-                long seqTxn12 = writer1.replaceViewDefinition(viewSql2, dependencies);
-                long seqTxn22 = writer2.replaceViewDefinition(viewSql2, dependencies);
+                long seqTxn11 = writer1.replaceViewDefinition(viewSql1, dependencies, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION);
+                long seqTxn21 = writer2.replaceViewDefinition(viewSql1, dependencies, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION);
+                long seqTxn12 = writer1.replaceViewDefinition(viewSql2, dependencies, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION);
+                long seqTxn22 = writer2.replaceViewDefinition(viewSql2, dependencies, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION);
 
                 assertEquals(1, seqTxn11);
                 assertEquals(2, seqTxn21);
@@ -353,7 +355,7 @@ public class ViewWalWriterTest extends AbstractCairoTest {
                 walId = writer.getWalId();
                 // Write multiple large view definitions to trigger rollover
                 for (int i = 0; i < 3; i++) {
-                    writer.replaceViewDefinition(largeViewSql.toString(), dependencies);
+                    writer.replaceViewDefinition(largeViewSql.toString(), dependencies, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION);
                 }
             }
 
@@ -385,7 +387,7 @@ public class ViewWalWriterTest extends AbstractCairoTest {
                 walId = writer.getWalId();
                 for (int i = 0; i < 10; i++) {
                     String viewSql = "select * from base_table where id > " + i;
-                    long seqTxn = writer.replaceViewDefinition(viewSql, dependencies);
+                    long seqTxn = writer.replaceViewDefinition(viewSql, dependencies, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION);
                     assertEquals(i + 1, seqTxn);
                 }
             }
@@ -428,6 +430,51 @@ public class ViewWalWriterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testViewDefinitionFormatVersion() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table base_table (id int, name string)");
+            execute("create view test_view as select * from base_table");
+            drainWalAndViewQueues();
+            final TableToken viewToken = engine.verifyTableName("test_view");
+            assertEquals(ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION, engine.getViewGraph().getViewDefinition(viewToken).getFormatVersion());
+
+            // The event of a definition of a later version carries the version after the dependencies. The event of
+            // one of the initial version ends with them, as the event an earlier release writes does.
+            final LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies = getDependencies();
+            final int walId;
+            try (ViewWalWriter writer = engine.getViewWalWriter(viewToken)) {
+                walId = writer.getWalId();
+                writer.replaceViewDefinition("select id from base_table", dependencies, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION);
+                writer.replaceViewDefinition("select name from base_table", dependencies, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION_INITIAL);
+            }
+            try (Path path = new Path(); WalEventReader walEventReader = new WalEventReader(configuration)) {
+                path.of(configuration.getDbRoot()).concat(viewToken).concat("wal").put(walId).slash().put(0);
+                final WalEventCursor.ViewDefinitionInfo current = walEventReader.of(path, 0).getViewDefinitionInfo();
+                assertEquals("select id from base_table", current.getViewSql());
+                assertEquals(ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION, current.getFormatVersion());
+                final WalEventCursor.ViewDefinitionInfo initial = walEventReader.of(path, 1).getViewDefinitionInfo();
+                assertEquals("select name from base_table", initial.getViewSql());
+                assertEquals(1, initial.getViewDependencies().size());
+                assertEquals(ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION_INITIAL, initial.getFormatVersion());
+            }
+
+            // The WAL apply job records the definition in the version of its event, as a replica does, in memory and
+            // in the definition file a restart reads back.
+            drainWalAndViewQueues();
+            final ViewDefinition applied = engine.getViewGraph().getViewDefinition(viewToken);
+            assertEquals("select name from base_table", applied.getViewSql());
+            assertEquals(ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION_INITIAL, applied.getFormatVersion());
+            try (BlockFileReader reader = new BlockFileReader(configuration); Path path = new Path()) {
+                path.of(configuration.getDbRoot());
+                final ViewDefinition stored = new ViewDefinition();
+                ViewDefinition.readFrom(stored, reader, path, path.size(), viewToken);
+                assertEquals("select name from base_table", stored.getViewSql());
+                assertEquals(ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION_INITIAL, stored.getFormatVersion());
+            }
+        });
+    }
+
+    @Test
     public void testViewDefinitionWithNoDependencies() throws Exception {
         assertMemoryLeak(() -> {
             execute("create view test_view as select 1 as x");
@@ -440,7 +487,7 @@ public class ViewWalWriterTest extends AbstractCairoTest {
             int walId;
             try (ViewWalWriter writer = engine.getViewWalWriter(viewToken)) {
                 walId = writer.getWalId();
-                long seqTxn = writer.replaceViewDefinition(viewSql, dependencies);
+                long seqTxn = writer.replaceViewDefinition(viewSql, dependencies, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION);
                 assertEquals(1, seqTxn);
             }
 
@@ -489,8 +536,8 @@ public class ViewWalWriterTest extends AbstractCairoTest {
                 walId1 = writer1.getWalId();
                 walId2 = writer2.getWalId();
 
-                long seqTxn1 = writer1.replaceViewDefinition(viewSql1, dependencies);
-                long seqTxn2 = writer2.replaceViewDefinition(viewSql2, dependencies);
+                long seqTxn1 = writer1.replaceViewDefinition(viewSql1, dependencies, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION);
+                long seqTxn2 = writer2.replaceViewDefinition(viewSql2, dependencies, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION);
 
                 assertEquals(1, seqTxn1);
                 assertEquals(1, seqTxn2);

@@ -34,6 +34,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.view.ViewDefinition;
+import io.questdb.cairo.wal.ViewWalWriter;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
@@ -1714,6 +1715,63 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
     }
 
     @Test
+    public void testSubQueryInFilterOfTableFunctionArgumentReadsThroughView() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            // The optimiser generates the sub-query in an argument of a table function as it plans the view, which sets
+            // the WHERE clause of the sub-query aside, and the sub-query of that WHERE clause reads its tables through
+            // the view as well. The only d above 6 has the k of both rows of x, so the series ends at 2.
+            final String expected = """
+                    generate_series
+                    1
+                    2
+                    """;
+            assertViewResult(
+                    "SELECT * FROM generate_series(1, (SELECT count() > 0 FROM x WHERE k IN (SELECT k FROM y WHERE d > 6))::long + 1, 1)",
+                    "{x=[k], y=[d, k]}",
+                    expected
+            );
+            // also when the scan looks the values of the IN up in the index of k
+            execute("CREATE TABLE xi (ts TIMESTAMP, k SYMBOL INDEX, a LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO xi VALUES (0, 'k1', 1), (3_600_000_000, 'k2', 2)");
+            drainWalQueue();
+            assertViewResult(
+                    "SELECT * FROM generate_series(1, (SELECT count() > 0 FROM xi WHERE k IN (SELECT k FROM y WHERE d > 6))::long + 1, 1)",
+                    "{xi=[k], y=[d, k]}",
+                    expected
+            );
+            // in a model the sub-query joins, and one it joins laterally
+            assertViewResult(
+                    "SELECT * FROM generate_series(1, (SELECT count() > 0 FROM y JOIN xi ON (k) WHERE xi.k IN (SELECT k FROM y WHERE d > 6))::long + 1, 1)",
+                    "{xi=[k], y=[d, k]}",
+                    expected
+            );
+            assertViewResult(
+                    "SELECT * FROM generate_series(1, (SELECT count() > 0 FROM y CROSS JOIN LATERAL (SELECT a FROM xi WHERE xi.k = y.k AND xi.k IN (SELECT k FROM y WHERE d > 6)) l)::long + 1, 1)",
+                    "{xi=[k], y=[d, k]}",
+                    expected
+            );
+            // the same through views, which a principal without permission on the views reads too
+            execute("CREATE VIEW v_x AS (SELECT k FROM x)");
+            execute("CREATE VIEW v_in AS (SELECT k, c, d FROM y)");
+            drainWalAndViewQueues();
+            final String viewSql = "SELECT * FROM generate_series(1, (SELECT count() > 0 FROM v_x WHERE k IN (SELECT k FROM v_in WHERE d > 6))::long + 1, 1)";
+            assertViewResult(viewSql, "{v_in=[], v_x=[], x=[k], y=[d, k]}", expected);
+            forEachViewStatement(viewSql, statement -> {
+                try (SqlExecutionContext context = denyBaseTableAndViewSelectContext("v_in")) {
+                    assertQuery("SELECT * FROM v")
+                            .withContext(context)
+                            .noLeakCheck()
+                            .inferTimestamp()
+                            .inferRandomAccess()
+                            .sizeMayVary()
+                            .returns(expected);
+                }
+            });
+        });
+    }
+
+    @Test
     public void testSubQueryJoinedWithoutKey() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
@@ -2770,6 +2828,71 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
     }
 
     @Test
+    public void testSubQueryReadingWholeRowsOfViewReadsColumnAddedLater() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            execute("CREATE VIEW v_rows AS (SELECT DISTINCT * FROM x)");
+            execute("CREATE VIEW v_star AS (SELECT * FROM x)");
+            execute("CREATE VIEW v_union AS (SELECT * FROM x UNION SELECT * FROM x)");
+            execute("CREATE VIEW v_grouped AS (SELECT *, count() n FROM x)");
+            drainWalAndViewQueues();
+            // A sub-query of the view reads every column of x through a view whose wildcard its plan keeps whole: one
+            // that compares or groups whole rows, or one the sub-query names no column of. So the view lends every
+            // column of x, as it does when its FROM clause reads such a view, see
+            // testViewReadingWholeRowsReadsColumnAddedLater(), and a principal with SELECT on the view only still reads
+            // it once x gains a column.
+            final String[] viewSqls = {
+                    "SELECT c FROM y WHERE k IN (SELECT k FROM v_rows)",
+                    "SELECT c FROM y WHERE (SELECT count() FROM v_star) > 0",
+                    "SELECT c FROM y WHERE k IN (SELECT k FROM v_union)",
+                    "SELECT c FROM y WHERE k IN (SELECT k FROM v_grouped)"
+            };
+            final String[] expectedDependencies = {
+                    "{v_rows=[], x=[*], y=[c, k]}",
+                    "{v_star=[], x=[*], y=[c]}",
+                    "{v_union=[], x=[*], y=[c, k]}",
+                    "{v_grouped=[], x=[*], y=[c, k]}"
+            };
+            for (int i = 0; i < viewSqls.length; i++) {
+                assertDependencies(viewSqls[i], expectedDependencies[i]);
+            }
+            // a sub-query that names a column of such a view reads only that column
+            assertDependencies("SELECT c FROM y WHERE k IN (SELECT k FROM v_star)", "{v_star=[], x=[k], y=[c, k]}");
+            // A read that leaves the sub-query out of its plan reads none of x, and the view lends x only to the reads
+            // that run it, which set none of the variables of the view, see
+            // testSubQueryInExpressionOnlyReadsPlannedOtherwiseRun().
+            assertReads(
+                    "SELECT 1 one, c FROM (SELECT c, k IN (SELECT k FROM v_rows) f FROM y)",
+                    "{v_rows=[], x=[?*], y=[?k, c]}",
+                    "SELECT count() FROM v"
+            );
+
+            for (int i = 0; i < viewSqls.length; i++) {
+                execute("CREATE VIEW v" + i + " AS (" + viewSqls[i] + ")");
+            }
+            drainWalAndViewQueues();
+            execute("ALTER TABLE x ADD COLUMN e INT");
+            execute("INSERT INTO x VALUES (7_200_000_000, 'k2', 5, 6, 42)");
+            drainWalAndViewQueues();
+            try (SqlExecutionContext context = denyBaseTableSelectContext()) {
+                for (int i = 0; i < viewSqls.length; i++) {
+                    assertQuery("SELECT * FROM v" + i)
+                            .withContext(context)
+                            .noLeakCheck()
+                            .inferTimestamp()
+                            .inferRandomAccess()
+                            .sizeMayVary()
+                            .returns("""
+                                    c
+                                    5
+                                    7
+                                    """);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testTableReplacedByOneOfSameVersionWhileViewCompiles() throws Exception {
         assertMemoryLeak(() -> {
             createTablesWithTwoTimestamps();
@@ -3414,13 +3537,14 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
             Assert.assertEquals("{x=[?*, a], z=[k2]}", dependenciesOf("w"));
             // The view reads w in an expression, and the scans of w read through the view, as those of a view its FROM
             // clause reads do. The view lends them the columns w lends only to the reads that set none of its
-            // variables, and lends them only to the reads that set none of its own. A value of @p reaches the view,
-            // whether the view reads @p before w or after it, so such a read reads those columns as the reader.
+            // variables, every column of x as the wildcard of w its plan keeps whole, and lends them only to the reads
+            // that set none of its own. A value of @p reaches the view, whether the view reads @p before w or after it,
+            // so such a read reads those columns as the reader.
             for (String viewSql : new String[]{
                     "DECLARE OVERRIDABLE @p := 0 SELECT a, @p q, k IN (SELECT k2 FROM w) f FROM x2",
                     "DECLARE OVERRIDABLE @p := 0 SELECT a, k IN (SELECT k2 FROM w) f, @p q FROM x2"
             }) {
-                assertReads(false, viewSql, "{w=[], x=[?b, ?k, ?ts, a], x2=[a, k], z=[k2]}", "SELECT * FROM v");
+                assertReads(false, viewSql, "{w=[], x=[?*, a], x2=[a, k], z=[k2]}", "SELECT * FROM v");
                 assertReadDenied(viewSql, "DECLARE @p := 1 SELECT * FROM v", "permission denied [table=x, columns=ts,k,b]");
             }
             // A view whose own SELECT sets @s of v_marked reads v_marked as a read that sets @s, in an expression as in
@@ -3434,6 +3558,42 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
             final String minSql = "SELECT x FROM long_sequence(1) WHERE x = (SELECT min(a) FROM v_marked)";
             assertReads(false, minSql, "{v_marked=[], x=[a], y=[?d, c, k]}", "SELECT * FROM v");
             assertReads(false, "DECLARE @s := 'k1' " + minSql, "{v_marked=[], x=[a], y=[c, d, k]}", "SELECT * FROM v");
+        });
+    }
+
+    @Test
+    public void testViewReadingViewMadeOverridableLaterLendsNoMarkedColumnToReadsSettingItsVariable() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            // A read of the view that names outputs of v_marked but none of p keeps p whole, so its scan of y reads d,
+            // which the view lends to the reads that set none of the variables of the views it reads, as v_marked lends
+            // it, see testViewSettingVariableOfViewItReadsLendsNoColumnThatViewMarks(). While v_marked declares @s
+            // without OVERRIDABLE, no read sets it.
+            final String markedSql = "SELECT x.ts, x.a, p.mx FROM x CROSS JOIN (SELECT max(c) mx, min(d) mn FROM y WHERE k = @s) p";
+            execute("CREATE VIEW v_marked AS (DECLARE @s := 'k1' " + markedSql + ")");
+            drainWalAndViewQueues();
+            execute("CREATE VIEW v AS (SELECT ts, a, mx FROM v_marked)");
+            drainWalAndViewQueues();
+            final String dependencies = dependenciesOf("v");
+            Assert.assertEquals("{v_marked=[], x=[a, ts], y=[?d, c, k]}", dependencies);
+            final String expected = """
+                    ts\ta
+                    1970-01-01T00:00:00.000000Z\t1
+                    1970-01-01T01:00:00.000000Z\t3
+                    """;
+            try (SqlExecutionContext context = denyBaseTableSelectContext()) {
+                assertQuery("SELECT ts, a FROM v").withContext(context).noLeakCheck().inferTimestamp().inferRandomAccess().sizeMayVary().returns(expected);
+            }
+            // Once v_marked declares @s OVERRIDABLE, a value of @s the statement declares reaches v_marked through the
+            // view, which declares no @s. The read sets a variable of v_marked, not of the view, yet the view lends it
+            // no d, which it lends as v_marked does, also with the dependencies it recorded before.
+            execute("ALTER VIEW v_marked AS (DECLARE OVERRIDABLE @s := 'k1' " + markedSql + ")");
+            drainWalAndViewQueues();
+            Assert.assertEquals(dependencies, dependenciesOf("v"));
+            try (SqlExecutionContext context = denyBaseTableSelectContext()) {
+                assertQuery("SELECT ts, a FROM v").withContext(context).noLeakCheck().inferTimestamp().inferRandomAccess().sizeMayVary().returns(expected);
+                assertQuery("DECLARE @s := 'k1' SELECT ts, a FROM v").withContext(context).noLeakCheck().failsWith("permission denied [table=y, columns=d]");
+            }
         });
     }
 
@@ -3469,6 +3629,88 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                             .returns(expected);
                 }
             }
+        });
+    }
+
+    @Test
+    public void testViewRecordedByEarlierReleaseReadsSubQueriesAsReader() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            execute("CREATE VIEW v_inner AS (SELECT k, c, d FROM y)");
+            execute("CREATE VIEW v_table AS (SELECT a FROM x WHERE k IN (SELECT k FROM y WHERE c > 0))");
+            execute("CREATE VIEW v_view AS (SELECT a FROM x WHERE k IN (SELECT k FROM v_inner WHERE c > 0))");
+            drainWalAndViewQueues();
+            Assert.assertEquals(ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION, getViewDefinition("v_table").getFormatVersion());
+            Assert.assertEquals(ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION, storedDefinitionOf("v_table").getFormatVersion());
+
+            // An earlier release recorded the views with the columns their sub-queries name, or, later, with none of
+            // the columns their sub-queries read. Either way the sub-queries read their tables as the reader, as in
+            // that release, until ALTER VIEW records the views again, also once a restart reads the definitions back.
+            recordEarlierReleaseDefinition("v_table", "x:a,k", "y:c,k");
+            recordEarlierReleaseDefinition("v_view", "v_inner", "x:a,k", "y");
+            for (String viewName : new String[]{"v_table", "v_view"}) {
+                Assert.assertFalse(viewName, getViewDefinition(viewName).hasSubQueryReads());
+                Assert.assertEquals(viewName, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION_INITIAL, storedDefinitionOf(viewName).getFormatVersion());
+            }
+            final String rows = """
+                    a
+                    1
+                    3
+                    """;
+            try (SqlExecutionContext context = denyBaseTableSelectContext()) {
+                assertQuery("SELECT * FROM v_table").withContext(context).noLeakCheck().failsWith("permission denied [table=y, columns=k,c]");
+                // the sub-query reads v_inner on the authority of v_inner
+                assertQuery("SELECT * FROM v_view").withContext(context).noLeakCheck().inferTimestamp().inferRandomAccess().sizeMayVary().returns(rows);
+            }
+            try (SqlExecutionContext context = denyBaseTableAndViewSelectContext("v_inner")) {
+                assertQuery("SELECT * FROM v_view").withContext(context).noLeakCheck().failsWith("permission denied [view=v_inner]");
+            }
+
+            for (String viewName : new String[]{"v_table", "v_view"}) {
+                execute("ALTER VIEW " + viewName + " AS (" + getViewDefinition(viewName).getViewSql() + ")");
+            }
+            drainWalAndViewQueues();
+            Assert.assertEquals("{x=[a, k], y=[c, k]}", dependenciesOf("v_table"));
+            Assert.assertEquals(ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION, storedDefinitionOf("v_table").getFormatVersion());
+            try (SqlExecutionContext context = denyBaseTableAndViewSelectContext("v_inner")) {
+                for (String viewName : new String[]{"v_table", "v_view"}) {
+                    assertQuery("SELECT * FROM " + viewName).withContext(context).noLeakCheck().inferTimestamp().inferRandomAccess().sizeMayVary().returns(rows);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testViewSettingVariableOfViewItReadsLendsColumnsOtherViewsMark() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            // A read of v_other that names a, and no output of the sub-query p, keeps p whole, so its scan of y reads d,
+            // which v_other lends only to the reads that set none of its variables, of which it has none.
+            execute("CREATE VIEW v_other AS (SELECT x.ts, x.a, p.mx FROM x CROSS JOIN (SELECT max(c) mx, min(d) mn FROM y) p)");
+            execute("CREATE VIEW v_set AS (DECLARE OVERRIDABLE @r := 'k1' SELECT a, k FROM x WHERE k = @r)");
+            drainWalAndViewQueues();
+            Assert.assertEquals("{x=[a, ts], y=[?d, c]}", dependenciesOf("v_other"));
+            // The view gives @r of v_set a value of its own, which makes its read of v_set one that sets a variable of
+            // v_set, but not its read of v_other, so v_other lends the view d, whether the view reads v_other in a
+            // sub-query of an expression or in its FROM clause.
+            assertReads(
+                    false,
+                    "DECLARE @r := 'k1' SELECT a FROM v_set WHERE a < (SELECT max(a) FROM v_other)",
+                    "{v_other=[], v_set=[], x=[a, k], y=[?d, c]}",
+                    "SELECT * FROM v"
+            );
+            assertReads(
+                    false,
+                    "DECLARE @r := 'k1' SELECT v_set.a FROM v_set CROSS JOIN (SELECT max(a) m FROM v_other) t",
+                    "{v_other=[], v_set=[], x=[a, k], y=[?d, c]}",
+                    "SELECT * FROM v"
+            );
+            // a value of the statement that reaches the view makes the read one that sets a variable of the view
+            assertReadDenied(
+                    "DECLARE OVERRIDABLE @r := 'k1' SELECT a FROM v_set WHERE a < (SELECT max(a) FROM v_other)",
+                    "DECLARE @r := 'k2' SELECT * FROM v",
+                    "permission denied [table=y, columns=d]"
+            );
         });
     }
 
@@ -3866,6 +4108,30 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
         return TestUtils.printSqlToString(engine, context, sql, new StringSink());
     }
 
+    // Gives the view the definition an earlier release recorded, with its SQL and the dependencies, each "table" or
+    // "table:column,...", in the format version of such a definition, which has no version block, see
+    // ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION_INITIAL. An upgrade keeps the definition as it is. The WAL event of
+    // the definition carries the version, and its apply records the definition as a replica does, see ApplyWal2TableJob.
+    private static void recordEarlierReleaseDefinition(String viewName, String... dependencies) {
+        final LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencyMap = new LowerCaseCharSequenceObjHashMap<>();
+        for (String dependency : dependencies) {
+            final int colon = dependency.indexOf(':');
+            final LowerCaseCharSequenceHashSet columns = new LowerCaseCharSequenceHashSet();
+            if (colon > -1) {
+                for (String column : dependency.substring(colon + 1).split(",")) {
+                    columns.add(column);
+                }
+            }
+            dependencyMap.put(colon > -1 ? dependency.substring(0, colon) : dependency, columns);
+        }
+        final ViewDefinition current = getViewDefinition(viewName);
+        Assert.assertNotNull(viewName, current);
+        try (ViewWalWriter walWriter = engine.getViewWalWriter(current.getViewToken())) {
+            walWriter.replaceViewDefinition(current.getViewSql(), dependencyMap, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION_INITIAL);
+        }
+        drainWalAndViewQueues();
+    }
+
     // Records the SELECT as the definition of the view v with CREATE VIEW, and as the definition ALTER VIEW and
     // CREATE OR REPLACE VIEW give a view, both on the compiler, asserts the dependencies they record, and
     // returns the number of times the walks of the optimised SELECT reached a model.
@@ -3939,14 +4205,19 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
         return sorted.toString();
     }
 
-    // the dependencies in the definition file of the view, which a restart reads back
-    private static String storedDependenciesOf(String viewName) {
+    // the definition file of the view, which a restart reads back
+    private static ViewDefinition storedDefinitionOf(String viewName) {
         try (BlockFileReader reader = new BlockFileReader(configuration); Path path = new Path()) {
             path.of(configuration.getDbRoot());
             final ViewDefinition viewDefinition = new ViewDefinition();
             ViewDefinition.readFrom(viewDefinition, reader, path, path.size(), engine.verifyTableName(viewName));
-            return dependenciesOf(viewDefinition.getDependencies());
+            return viewDefinition;
         }
+    }
+
+    // the dependencies in the definition file of the view, which a restart reads back
+    private static String storedDependenciesOf(String viewName) {
+        return dependenciesOf(storedDefinitionOf(viewName).getDependencies());
     }
 
     private void assertDependencies(String viewSql, String expectedDependencies) throws Exception {

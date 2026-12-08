@@ -224,6 +224,10 @@ public class SqlOptimiser implements Mutable {
     private final ObjectPool<SqlExecutionRequirements> deferredRequirementsPool = new ObjectPool<>(SqlExecutionRequirements::new, 4);
     private final IntHashSet deletedContexts = new IntHashSet();
     private final ObjectPool<ExpressionNode> expressionNodePool;
+    // the WHERE clauses of the models of the sub-queries in the arguments of a function in a FROM clause, as optimise()
+    // left them, while a view compile generates the function, see keepFunctionArgumentWhereClauses()
+    private final ObjList<ExpressionNode> functionArgumentWhereClauses = new ObjList<>();
+    private final ObjList<IQueryModel> functionArgumentWhereModels = new ObjList<>();
     private final FunctionParser functionParser;
     private final ObjectPool<WindowExpression> windowExpressionPool;
     // list of group-by-model-level expressions with prefixes
@@ -605,6 +609,8 @@ public class SqlOptimiser implements Mutable {
         tableFactoriesInFlight.clear();
         tableFactoryDeferredRequirementsInFlight.clear();
         tableFactoryModelsInFlight.clear();
+        functionArgumentWhereClauses.clear();
+        functionArgumentWhereModels.clear();
         deferredRequirementsPool.clear();
         groupByAliases.clear();
         groupByNodes.clear();
@@ -7784,6 +7790,46 @@ public class SqlOptimiser implements Mutable {
         return keptWholeWithheldJoins.contains(joinIndex);
     }
 
+    // Keeps the WHERE clause of each model of the sub-queries in the arguments of a function in a FROM clause, which
+    // the generation of the function consumes: it moves a filter aside, see SqlCodeGenerator.generateFilter0(), and
+    // drops a predicate the scan takes over, such as the IN of a sub-query whose values the scan looks up in an index.
+    // A view records the columns the sub-queries its plan runs read, those of such predicates included, see
+    // SqlUtil.collectSubQueryColumnReads(), so restoreFunctionArgumentWhereClauses() puts the clauses back.
+    private void keepFunctionArgumentWhereClauses(@Nullable ExpressionNode node) {
+        if (node == null) {
+            return;
+        }
+        if (node.queryModel != null) {
+            keepWhereClauses(node.queryModel);
+        }
+        for (int i = 0, n = node.args.size(); i < n; i++) {
+            keepFunctionArgumentWhereClauses(node.args.getQuick(i));
+        }
+        keepFunctionArgumentWhereClauses(node.lhs);
+        keepFunctionArgumentWhereClauses(node.rhs);
+    }
+
+    // Keeps a copy of the WHERE clause of the model and of each model the generation of the model generates: its
+    // nested model, its joins, the branches of its set operation and the sub-queries of its expressions, those
+    // optimiseExpressionModels() optimised. A model that wraps a shared one is not optimised on its own.
+    private void keepWhereClauses(@Nullable IQueryModel model) {
+        if (model == null || !model.isOptimisable()) {
+            return;
+        }
+        functionArgumentWhereModels.add(model);
+        functionArgumentWhereClauses.add(ExpressionNode.deepClone(expressionNodePool, model.getWhereClause()));
+        final ObjList<ExpressionNode> expressionModels = model.getExpressionModels();
+        for (int i = 0, n = expressionModels.size(); i < n; i++) {
+            keepWhereClauses(expressionModels.getQuick(i).queryModel);
+        }
+        final ObjList<IQueryModel> joinModels = model.getJoinModels();
+        for (int i = 1, n = joinModels.size(); i < n; i++) {
+            keepWhereClauses(joinModels.getQuick(i));
+        }
+        keepWhereClauses(model.getNestedModel());
+        keepWhereClauses(model.getUnionModel());
+    }
+
     // The outputs of the view a column of its SELECT, or of a branch of its set operation, serves: the one at
     // its position, or null when every read of the view needs the column, as it needs every column of a SELECT
     // DISTINCT and of a set operation other than UNION ALL, the keys of a SELECT that groups, and a column a
@@ -9127,8 +9173,15 @@ public class SqlOptimiser implements Mutable {
             final ExpressionNode viewNameExpr = model.getViewNameExpr();
             final SqlExecutionContext.TableFunctionView previousView = executionContext.getTableFunctionView();
             int previousRequirementPosition = -1;
+            // Whether the sub-queries the text of the view writes read their tables through the view: a definition an
+            // earlier release recorded lists none of the columns they read, or the columns an older walk listed for
+            // them, so they read their tables as the reader until ALTER VIEW records the view again, see
+            // ViewDefinition.hasSubQueryReads().
+            boolean isSubQueryReadThroughView = false;
             if (viewNameExpr != null) {
-                executionContext.setTableFunctionView(TableUtils.getTableFunctionView(viewNameExpr, executionContext));
+                final SqlExecutionContext.TableFunctionView view = TableUtils.getTableFunctionView(viewNameExpr, executionContext);
+                executionContext.setTableFunctionView(view);
+                isSubQueryReadThroughView = view.definition().hasSubQueryReads();
                 // and the functions of the sub-query surface their execution requirements at the view's name
                 previousRequirementPosition = functionParser.enterExecutionRequirementPosition(viewNameExpr.position);
             }
@@ -9139,7 +9192,7 @@ public class SqlOptimiser implements Mutable {
                     // the joins, the query model will be set to null.
                     if (node.queryModel != null) {
                         node.tableFunctionView = executionContext.getTableFunctionView();
-                        if (viewNameExpr != null && node.queryModel.isWrittenInView() && !isPivotInSubquery(model, node)) {
+                        if (isSubQueryReadThroughView && node.queryModel.isWrittenInView() && !isPivotInSubquery(model, node)) {
                             // A sub-query the text of the view writes reads its tables through the view, like the
                             // FROM clause of the view, which lends the sub-query the columns of them it lends every
                             // read, see SqlUtil.collectTableColumnReads(). So do the views the sub-query reads, and a
@@ -9403,7 +9456,17 @@ public class SqlOptimiser implements Mutable {
             } else {
                 // if we haven't initialised the model, initialise it
                 if (model.getTableNameFunction() == null) {
-                    final RecordCursorFactory tableFactory = TableUtils.createCursorFunction(functionParser, model, executionContext).getRecordCursorFactory();
+                    // the sub-queries in the arguments of the function, whose reads a view records
+                    final int keptWhereClauseLo = functionArgumentWhereModels.size();
+                    if (executionContext.isViewCompile()) {
+                        keepFunctionArgumentWhereClauses(model.getTableNameExpr());
+                    }
+                    final RecordCursorFactory tableFactory;
+                    try {
+                        tableFactory = TableUtils.createCursorFunction(functionParser, model, executionContext).getRecordCursorFactory();
+                    } finally {
+                        restoreFunctionArgumentWhereClauses(keptWhereClauseLo);
+                    }
                     model.setTableNameFunction(tableFactory);
                     tableFactoriesInFlight.add(tableFactory);
                     tableFactoryDeferredRequirementsInFlight.add(deferredRequirements);
@@ -11410,6 +11473,15 @@ public class SqlOptimiser implements Mutable {
             }
             node = sqlNodeStack.poll();
         }
+    }
+
+    // Puts back the WHERE clauses keepFunctionArgumentWhereClauses() kept from lo on.
+    private void restoreFunctionArgumentWhereClauses(int lo) {
+        for (int i = lo, n = functionArgumentWhereModels.size(); i < n; i++) {
+            functionArgumentWhereModels.getQuick(i).setWhereClause(functionArgumentWhereClauses.getQuick(i));
+        }
+        functionArgumentWhereModels.setPos(lo);
+        functionArgumentWhereClauses.setPos(lo);
     }
 
     // Adds every non-aggregate grouping key of a GROUP BY model to its top-down column list, so that

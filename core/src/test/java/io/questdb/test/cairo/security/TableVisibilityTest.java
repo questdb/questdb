@@ -858,10 +858,6 @@ public class TableVisibilityTest extends AbstractCairoTest {
         Assert.assertEquals(String.format(sqlTemplate, hiddenName), missing.replace(missingName, hiddenName), hidden);
     }
 
-    private static void assertFailure(CharSequence sql, SqlExecutionContext context, String expectedMessage) throws Exception {
-        TestUtils.assertContains(failureOf(sql, context), expectedMessage);
-    }
-
     // Asserts that the statement fails for the hidden object exactly like it does for a missing one of
     // the same length: same exception type, same position and same message, apart from the name.
     private static void assertMaskedLikeMissing(String sqlTemplate, String hiddenName, SqlExecutionContext hidingContext) throws Exception {

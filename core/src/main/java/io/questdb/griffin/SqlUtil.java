@@ -60,6 +60,7 @@ import io.questdb.griffin.model.QueryColumn;
 import io.questdb.griffin.model.QueryModelWrapper;
 import io.questdb.griffin.model.WindowExpression;
 import io.questdb.std.AbstractLowerCaseCharSequenceHashSet;
+import io.questdb.std.BoolList;
 import io.questdb.std.Chars;
 import io.questdb.std.FiberLocal;
 import io.questdb.std.GenericLexer;
@@ -485,7 +486,7 @@ public class SqlUtil {
         if (wildcardSources != null) {
             wildcardSources.clear();
         }
-        collectWildcardReferences(engine, model, depMap, true, wildcardSources, 0);
+        collectWildcardReferences(engine, model, depMap, true, wildcardSources, 0, false, false);
     }
 
     /**
@@ -507,8 +508,10 @@ public class SqlUtil {
      * columns its plan reads, those it reads through the views it reads included, as for the FROM clause.
      * Every read of the view compiles such a sub-query as a query of its own, which requires no timestamp
      * of its source, and plans it as the view's own SELECT does, so the sub-query makes no read plan the
-     * SELECT otherwise. A wildcard of such a sub-query lends the columns the scans of its plan read, and
-     * no column its table gains later. The sub-query of a PIVOT IN list runs while the SELECT compiles,
+     * SELECT otherwise. A wildcard written in such a sub-query lends the columns the scans of its plan read,
+     * and no column its table gains later. One of a view the sub-query reads lends every column, those its
+     * table gains later included, when the plan keeps it whole, as one of a view the FROM clause reads
+     * does, see {@code collectWildcardReferences()}. The sub-query of a PIVOT IN list runs while the SELECT compiles,
      * and leaves the plan, so this lists none of the columns it reads, and a read of the view runs it as
      * the reader.
      * <p>
@@ -2483,9 +2486,10 @@ public class SqlUtil {
     ) {
         for (int i = 0, n = wildcardSources.tableNames.size(); i < n; i++) {
             final IQueryModel sourceModel = wildcardSources.holders.getQuick(i).getNestedModel();
-            // a model the optimised model no longer reaches has no top-down columns, kept or not
+            // A model the optimised model no longer reaches has no top-down columns, kept or not. The optimiser keeps
+            // every column of a SELECT that compares or groups whole rows whatever the query above it names.
             if (sourceModel == null
-                    || (sourceModel.getTopDownColumns().size() > 0 && sourceModel.allowsColumnsChange())) {
+                    || (!wildcardSources.wholeRowReads.get(i) && sourceModel.getTopDownColumns().size() > 0 && sourceModel.allowsColumnsChange())) {
                 continue;
             }
             final TableToken tableToken = engine.getTableTokenIfExists(wildcardSources.tableNames.getQuick(i));
@@ -2633,7 +2637,9 @@ public class SqlUtil {
             @NotNull ViewWildcardSources wildcardSources
     ) {
         // A table function in the FROM clause, such as generate_series(), runs the sub-queries in its arguments, which
-        // read through the view as those of the other expressions do, see SqlOptimiser.optimiseExpressionModels().
+        // read through the view as those of the other expressions do, see SqlOptimiser.optimiseExpressionModels(). The
+        // optimiser generates the function, and puts back the WHERE clauses the generation consumes, see
+        // SqlOptimiser.keepFunctionArgumentWhereClauses().
         collectSubQueryColumnReads(engine, model.getTableNameExpr(), depMap, wildcardSources);
         final ObjList<QueryColumn> columns = model.getColumns();
         for (int i = 0, n = columns.size(); i < n; i++) {
@@ -2669,6 +2675,9 @@ public class SqlUtil {
         }
         if (node.queryModel != null) {
             final boolean hasReadPlannedOtherwise = wildcardSources.hasReadPlannedOtherwise;
+            // the plan runs the sub-query, whose wildcards the optimised model may keep whole, see
+            // collectKeptWildcardReferences()
+            wildcardSources.subQueryRoots.add(node.queryModel);
             wildcardSources.subQueryDepth++;
             collectTableColumnReads(engine, node.queryModel, depMap, wildcardSources, false);
             wildcardSources.subQueryDepth--;
@@ -2748,6 +2757,55 @@ public class SqlUtil {
                 collectSubQueryModels(column.getAst(), pending);
             }
         }
+    }
+
+    // Walks the sub-queries of the expressions of a parsed model for the wildcards of the views they read, see
+    // collectWildcardReferences(): those in the SELECT list, the WHERE clause, the join condition, GROUP BY,
+    // ORDER BY and the arguments of a table function, the clauses collectObjectReferences() reads the objects of.
+    private static void collectSubQueryWildcardReferences(
+            @NotNull CairoEngine engine,
+            @NotNull IQueryModel model,
+            @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> depMap,
+            @NotNull ViewWildcardSources wildcardSources
+    ) {
+        final ObjList<QueryColumn> columns = model.getColumns();
+        for (int i = 0, n = columns.size(); i < n; i++) {
+            final QueryColumn column = columns.getQuick(i);
+            if (column != null) {
+                collectSubQueryWildcardReferences(engine, column.getAst(), depMap, wildcardSources);
+            }
+        }
+        collectSubQueryWildcardReferences(engine, model.getWhereClause(), depMap, wildcardSources);
+        collectSubQueryWildcardReferences(engine, model.getJoinCriteria(), depMap, wildcardSources);
+        final ObjList<ExpressionNode> groupBy = model.getGroupBy();
+        for (int i = 0, n = groupBy.size(); i < n; i++) {
+            collectSubQueryWildcardReferences(engine, groupBy.getQuick(i), depMap, wildcardSources);
+        }
+        final ObjList<ExpressionNode> orderBy = model.getOrderBy();
+        for (int i = 0, n = orderBy.size(); i < n; i++) {
+            collectSubQueryWildcardReferences(engine, orderBy.getQuick(i), depMap, wildcardSources);
+        }
+        collectSubQueryWildcardReferences(engine, model.getTableNameExpr(), depMap, wildcardSources);
+    }
+
+    // A sub-query starts holders of its own: its expression takes the columns its SELECT list names.
+    private static void collectSubQueryWildcardReferences(
+            @NotNull CairoEngine engine,
+            @Nullable ExpressionNode node,
+            @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> depMap,
+            @NotNull ViewWildcardSources wildcardSources
+    ) {
+        if (node == null) {
+            return;
+        }
+        if (node.queryModel != null) {
+            collectWildcardReferences(engine, node.queryModel, depMap, false, wildcardSources, wildcardSources.holderStack.size(), true, false);
+        }
+        for (int i = 0, n = node.args.size(); i < n; i++) {
+            collectSubQueryWildcardReferences(engine, node.args.getQuick(i), depMap, wildcardSources);
+        }
+        collectSubQueryWildcardReferences(engine, node.lhs, depMap, wildcardSources);
+        collectSubQueryWildcardReferences(engine, node.rhs, depMap, wildcardSources);
     }
 
     // What the walk records under a model depends only on the model and on whether the plan requires a
@@ -2912,23 +2970,29 @@ public class SqlUtil {
     // it names.
     // The parser keeps the SELECT list in a model of its own, whose nested model holds the FROM clause:
     // the table or sub-query read first, and the models joined to it. The walk visits every source of a
-    // FROM clause once, and records nothing in a sub-query of an expression, which lends the columns the
-    // scans of its plan read, see collectTableColumnReads(). The source of a PIVOT is a FROM clause with
-    // no SELECT list, so no wildcard selects from it, and the PIVOT reads only the columns it groups and
-    // aggregates.
+    // FROM clause once. The source of a PIVOT is a FROM clause with no SELECT list, so no wildcard selects
+    // from it, and the PIVOT reads only the columns it groups and aggregates.
     // A wildcard under a SELECT list that names its columns may still read every column it selects, as
     // the optimiser keeps every column of a sub-query whose columns the query above it names none of. Such
     // a wildcard adds its tables to wildcardSources instead, see collectKeptWildcardReferences(), with the
     // sources it selects them from, under the holders of the sub-queries that keep every column of the
     // wildcard once the optimiser keeps every column of any of them: the ones from holderLo up on the
     // holder stack.
+    // The walk visits the sub-queries of expressions too, isSubQuery, which read their tables through the view,
+    // see collectTableColumnReads(). A wildcard written in such a sub-query lends the columns the scans of its plan
+    // read and no column its table gains later, so it adds nothing. One of a view the sub-query reads, isViewBody,
+    // lends every column the plan keeps whole, as one of a view the FROM clause reads does, but only once the plan
+    // runs the sub-query: it adds its tables to wildcardSources also when its SELECT compares or groups whole rows,
+    // which collectKeptWildcardReferences() then finds in the plan.
     private static void collectWildcardReferences(
             @NotNull CairoEngine engine,
             @NotNull IQueryModel model,
             @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> depMap,
             boolean isEveryColumnKept,
             @Nullable ViewWildcardSources wildcardSources,
-            int holderLo
+            int holderLo,
+            boolean isSubQuery,
+            boolean isViewBody
     ) {
         boolean isEveryRowCompared = false;
         for (IQueryModel branch = model; branch.getUnionModel() != null; branch = branch.getUnionModel()) {
@@ -2957,7 +3021,7 @@ public class SqlUtil {
                 if (sourceModel != null) {
                     // the columns of a sub-query, a CTE or a view are the ones its own SELECT selects
                     if (wildcardSources == null) {
-                        collectWildcardReferences(engine, sourceModel, depMap, isSourceRead, null, 0);
+                        collectWildcardReferences(engine, sourceModel, depMap, isSourceRead, null, 0, false, false);
                     } else {
                         // Keeping every column of the branch keeps every column of a source its wildcard
                         // selects, so such a source adds its holder to the ones of the branch. Any other
@@ -2965,7 +3029,16 @@ public class SqlUtil {
                         final ObjList<IQueryModel> holderStack = wildcardSources.holderStack;
                         final int sourceHolderLo = isSelected ? holderLo : holderStack.size();
                         holderStack.add(source);
-                        collectWildcardReferences(engine, sourceModel, depMap, isSourceRead, wildcardSources, sourceHolderLo);
+                        collectWildcardReferences(
+                                engine,
+                                sourceModel,
+                                depMap,
+                                isSourceRead,
+                                wildcardSources,
+                                sourceHolderLo,
+                                isSubQuery,
+                                isViewBody || sourceModel.getOriginatingViewNameExpr() != null
+                        );
                         holderStack.popLast();
                     }
                     continue;
@@ -2975,12 +3048,24 @@ public class SqlUtil {
                 if (isSelected && tableNameExpr != null && tableNameExpr.type == ExpressionNode.LITERAL) {
                     final CharSequence tableName = unquote(tableNameExpr.token);
                     if (engine.getTableTokenIfExists(tableName) != null) {
-                        if (isEveryColumnRead) {
+                        if (isSubQuery) {
+                            if (isViewBody) {
+                                wildcardSources.add(holderLo, tableName, source, isEveryColumnRead);
+                            }
+                        } else if (isEveryColumnRead) {
                             addDependency(depMap, tableName, "*");
                         } else if (wildcardSources != null) {
-                            wildcardSources.add(holderLo, tableName, source);
+                            wildcardSources.add(holderLo, tableName, source, false);
                         }
                     }
+                }
+            }
+            if (wildcardSources != null) {
+                if (fromModel != branch) {
+                    collectSubQueryWildcardReferences(engine, branch, depMap, wildcardSources);
+                }
+                for (int i = 0, n = sources.size(); i < n; i++) {
+                    collectSubQueryWildcardReferences(engine, sources.getQuick(i), depMap, wildcardSources);
                 }
             }
         }
@@ -3589,11 +3674,17 @@ public class SqlUtil {
         private final ObjHashSet<IQueryModel> scans = new ObjHashSet<>();
         // the sources of the parsed FROM clauses the wildcards select the tables from, at the same index
         private final ObjList<IQueryModel> sources = new ObjList<>();
+        // the sub-queries of expressions the walk of an optimised SELECT reached, which the plan runs, see
+        // isReachableFromRoot()
+        private final ObjList<IQueryModel> subQueryRoots = new ObjList<>();
         private final ObjList<String> tableNames = new ObjList<>();
         // the models of the optimised SELECT the walk of its reads has visited, with the plan requiring no
         // timestamp of them, and with the plan requiring one
         private final ObjHashSet<IQueryModel> visitedModels = new ObjHashSet<>();
         private final ObjHashSet<IQueryModel> visitedTimestampModels = new ObjHashSet<>();
+        // At the same index as tableNames: whether the SELECT of the wildcard compares or groups whole rows, which the
+        // optimiser keeps every column of whichever columns the query above it names, see collectWildcardReferences().
+        private final BoolList wholeRowReads = new BoolList();
         // where the walk of an optimised SELECT records the tables it scans, or checks them against, while the
         // walk runs, see collectTableColumnReads()
         private ViewCompileRecord compileRecord;
@@ -3612,6 +3703,7 @@ public class SqlUtil {
             holders.clear();
             sources.clear();
             tableNames.clear();
+            wholeRowReads.clear();
             clearReads();
         }
 
@@ -3675,12 +3767,13 @@ public class SqlUtil {
 
         // Adds the table under every holder from holderLo up the holder stack: the optimiser keeping every
         // column of the sub-query any of them holds keeps every column the wildcard selects from the source.
-        private void add(int holderLo, CharSequence tableName, IQueryModel source) {
+        private void add(int holderLo, CharSequence tableName, IQueryModel source, boolean isWholeRowRead) {
             final String name = Chars.toString(tableName);
             for (int i = holderLo, n = holderStack.size(); i < n; i++) {
                 holders.add(holderStack.getQuick(i));
                 sources.add(source);
                 tableNames.add(name);
+                wholeRowReads.add(isWholeRowRead);
             }
         }
 
@@ -3721,6 +3814,7 @@ public class SqlUtil {
             reachedModels.clear();
             rootReachableModels.clear();
             scans.clear();
+            subQueryRoots.clear();
             visitedModels.clear();
             visitedTimestampModels.clear();
             hasReadPlannedOtherwise = false;
@@ -3827,11 +3921,15 @@ public class SqlUtil {
         }
 
         // Every holder check uses the same root. Keep its complete reachable set separate from the
-        // source-local searches in isEveryScannedColumnRead(), and forget it with clearReads().
+        // source-local searches in isEveryScannedColumnRead(), and forget it with clearReads(). The plan also
+        // runs the sub-queries of the expressions the walk of its reads reached, see collectSubQueryColumnReads().
         private boolean isReachableFromRoot(@NotNull IQueryModel root, @NotNull IQueryModel target) {
             if (rootReachableModels.size() == 0) {
                 // A null target visits the entire graph without stopping at any particular model.
                 isReachable0(root, null, rootReachableModels);
+                for (int i = 0, n = subQueryRoots.size(); i < n; i++) {
+                    isReachable0(subQueryRoots.getQuick(i), null, rootReachableModels);
+                }
             }
             return rootReachableModels.contains(target);
         }

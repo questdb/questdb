@@ -42,6 +42,7 @@ import io.questdb.cairo.sql.async.PageFrameSequence;
 import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.griffin.engine.functions.rnd.SharedRandom;
 import io.questdb.griffin.engine.window.WindowContext;
+import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.IntrinsicModel;
 import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
 import io.questdb.mp.continuation.CancellationBinding;
@@ -767,13 +768,27 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     /**
      * The view definition, as of the compile, that a table-name function, a SHOW statement or a scan reads through.
      *
-     * @param definition       the definition the parser expanded the view from
-     * @param isReadOverridden whether a value reaches an OVERRIDABLE variable of the view, or of a view it reads, from
-     *                         the declarations in effect where the view is read, those of the statement or of a view
-     *                         whose expression reads it, or from the body of a view it reads, which the view lends
-     *                         only the columns its own plan reads, see {@link ViewDefinition#OTHER_READ_COLUMN_PREFIX}
+     * @param definition             the definition the parser expanded the view from
+     * @param isReadOverridden       whether the read sets a variable of the view, which the view lends only the columns
+     *                               its own plan reads, see {@link ViewDefinition#OTHER_READ_COLUMN_PREFIX}: a value
+     *                               from the declarations in effect where the view is read, those of the statement or
+     *                               of a view whose text reads it, reaches an OVERRIDABLE variable of the view, or a
+     *                               name its body takes from there. Stamped on the name of the view the parser expands,
+     *                               it counts the view alone. On the name a scan reads its table through, it counts
+     *                               every view between that one and the scan, see
+     *                               {@link io.questdb.griffin.model.QueryModel#readViewNameExpr}.
+     * @param overriddenViewNameExpr the same name with isReadOverridden set, for the scans of a view the view reads
+     *                               whose read sets a variable of that view; null when isReadOverridden is set already
      */
-    record TableFunctionView(ViewDefinition definition, boolean isReadOverridden) {
+    record TableFunctionView(
+            ViewDefinition definition,
+            boolean isReadOverridden,
+            @Nullable ExpressionNode overriddenViewNameExpr
+    ) {
+
+        public TableFunctionView(ViewDefinition definition, boolean isReadOverridden) {
+            this(definition, isReadOverridden, null);
+        }
 
         /**
          * Returns whether the view's definition names the object, i.e. whether CREATE VIEW or ALTER
