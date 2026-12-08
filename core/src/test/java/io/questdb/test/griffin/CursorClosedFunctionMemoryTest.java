@@ -707,7 +707,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         abc
                         xyz
                         zabcz
-
+                        
                         """,
                 q -> q.expectSize()
                         .withPlanContaining("Limit value: nullif(length(json_extract()),-1)[null]")
