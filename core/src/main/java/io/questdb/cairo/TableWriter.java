@@ -3920,11 +3920,13 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
      * The dedup version this commit's rows are sorted under: WAL apply sorts the rows of each timestamp by the dedup
      * keys before they reach a partition. A piece that holds only such rows takes it as its dedup sort version
      * ({@link PartitionGeometry#addPiece}), a plain partition as {@link TxReader#PARTITION_DEDUP_SORTED_BIT}.
-     * {@link PartitionGeometryFile#DEDUP_SORT_VERSION_UNSET} when this commit does not deduplicate, or when the order
-     * it sorts in is not the one the claim promises, see {@link #getDedupSortVersion()}.
+     * {@link PartitionGeometryFile#DEDUP_SORT_VERSION_UNSET} when this commit is not a WAL apply or does not
+     * deduplicate, or when the order it sorts in is not the one the claim promises, see {@link #getDedupSortVersion()}.
      */
     public long getCommitDedupSortVersion() {
-        return isCommitDedupMode() ? getDedupSortVersion() : PartitionGeometryFile.DEDUP_SORT_VERSION_UNSET;
+        return walApplySeqTxn > 0 && isCommitDedupMode()
+                ? getDedupSortVersion()
+                : PartitionGeometryFile.DEDUP_SORT_VERSION_UNSET;
     }
 
     public long getDedupVersion() {
@@ -8017,8 +8019,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     // Every stored dedup sort claim names the dedup setting it was written under. The version moves with each
     // change of the setting, which makes the versioned claims (composite pieces, parquet row groups) stale; the
     // partition bits in _txn carry no version, so they are cleared here, for the commit that publishes the change.
+    // Strictly above dedupVersion as well as metadataVersion: SET TYPE WAL and REBASE WAL reset metadataVersion to 0
+    // while keeping _meta's dedupVersion and existing _pm/_geometry claims, so metadataVersion + 1 alone could repeat
+    // a version already stored on disk.
     private void bumpDedupVersion() {
-        metadata.setDedupVersion(metadata.getMetadataVersion() + 1);
+        metadata.setDedupVersion(Math.max(metadata.getMetadataVersion(), metadata.getDedupVersion()) + 1);
         txWriter.clearPartitionsDedupSorted();
     }
 
@@ -8510,6 +8515,22 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
 
         if (inTransaction()) {
+            // Non-WAL in-order appends do not maintain dedup key order, so clear the sorted bit on the pre-existing
+            // last partition when rows landed in it (newly created partitions already start with offset-3 = 0).
+            // Check before o3Commit(): when a single transaction appends to the pre-existing last partition, switches
+            // to a newer partition, and then takes an O3 row in the newer partition, o3MoveUncommitted() leaves the
+            // earlier partition's appended rows in place without routing it through processO3Block().
+            final long committedTransientRowCount = txWriter.unsafeCommittedTransientRowCount();
+            final long rowsAddedBeforeO3 = txWriter.getRowCount() - txWriter.unsafeCommittedFixedRowCount() - committedTransientRowCount;
+            if (rowsAddedBeforeO3 > 0) {
+                final int appendedPartitions = txWriter.getAppendedPartitionCount();
+                final int firstPartitionIndex = txWriter.getPartitionCount() - appendedPartitions;
+                if (firstPartitionIndex >= 0
+                        && (appendedPartitions == 1 || txWriter.getPartitionSize(firstPartitionIndex) > committedTransientRowCount)) {
+                    txWriter.setPartitionDedupSortedByRawIndex(firstPartitionIndex * LONGS_PER_TX_ATTACHED_PARTITION, false);
+                }
+            }
+
             final boolean o3 = hasO3();
             if (o3) {
                 final boolean noop = o3Commit(o3MaxLag);
