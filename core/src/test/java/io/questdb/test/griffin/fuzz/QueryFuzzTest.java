@@ -1336,6 +1336,50 @@ public class QueryFuzzTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testResultPastTheCharCapSkipped() throws Exception {
+        // A query stops being read once its rows take more than 2^24 chars, far below the row
+        // cap, and is skipped: a star's SELECT * over wide tables prints thousands of chars per
+        // row. Each of the 2,048 joined rows prints its 8,190-char string, a tab and a newline,
+        // 2^24 chars in all, which compare as usual; one char more in one row skips, on the JIT
+        // axis, whose runs read the parallel hash join, and on the parallel join axis, which reads
+        // the ordinary plan too. It fails when any materialize path loses the cap, and on a cap
+        // one char lower or higher.
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t0 AS (
+                        SELECT
+                            1 k,
+                            rpad('a', 8_190, 'b') s,
+                            rpad('a', CASE WHEN x = 1 THEN 8_191 ELSE 8_190 END, 'b') s1
+                        FROM long_sequence(2_048)
+                    )""");
+            // One row of t1 matches each row of t0.
+            execute("CREATE TABLE t1 AS (SELECT CASE WHEN x = 1 THEN 1 ELSE 2 END k, x w FROM long_sequence(500))");
+            final boolean wasParallelHashJoinEnabled = sqlExecutionContext.isParallelHashJoinEnabled();
+            sqlExecutionContext.setParallelHashJoinEnabled(true);
+            try {
+                final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext, true, false, false, true, false, null, true, new ObjList<>(), null);
+                final String atTheCap = "SELECT l.s FROM t0 l JOIN t1 r ON l.k = r.k";
+                try (RecordCursorFactory factory = select(atTheCap)) {
+                    Assert.assertNotNull(atTheCap, ParallelHashJoinTestUtils.find(factory));
+                }
+                final QueryRunner.Result compared = runner.run(new GeneratedQuery(atTheCap, true).withShape(QueryShape.EQUI_JOIN));
+                Assert.assertFalse(compared.getFailure() != null ? compared.getFailure().getMessage() : "", compared.isFailed());
+                Assert.assertFalse(compared.getSkipReason(), compared.isSkipped());
+                final String pastTheCap = "SELECT l.s1 FROM t0 l JOIN t1 r ON l.k = r.k";
+                final QueryRunner.Result skipped = runner.run(new GeneratedQuery(pastTheCap, true).withShape(QueryShape.EQUI_JOIN));
+                Assert.assertFalse(skipped.getFailure() != null ? skipped.getFailure().getMessage() : "", skipped.isFailed());
+                Assert.assertTrue(skipped.isSkipped());
+                Assert.assertEquals("ResultTooLargeException: the query returned more than 16777216 chars", skipped.getSkipReason());
+                Assert.assertEquals(2, runner.getParallelJoinAxisRuns());
+                Assert.assertEquals(1, runner.getParallelJoinAxisCompletedRuns());
+            } finally {
+                sqlExecutionContext.setParallelHashJoinEnabled(wasParallelHashJoinEnabled);
+            }
+        });
+    }
+
+    @Test
     public void testResultPastTheRowCapSkipped() throws Exception {
         // A query stops being read at 250,000 rows, and is skipped: one key that every row of both
         // tables holds, as a NULL key in many rows of a fuzz table does, pairs every row with every

@@ -260,6 +260,13 @@ public class QueryRunner {
     // A map page that cannot hold one entry fails the query with a configuration error. The axis
     // doubles the page up to this many times, so it runs with a page just above the entry size.
     private static final int MAP_PAGE_MAX_DOUBLINGS = 10;
+    // The chars of materialized rows a run reads before it gives up on the query, which it then
+    // skips, as it does past MAX_MATERIALIZED_ROWS. A star's SELECT * over wide tables prints
+    // thousands of chars per row: Enterprise's Delta fuzz tables, with arrays, LONG256 and
+    // DECIMAL(76) columns on every side, filled a 4 GiB heap with fewer rows than the row cap.
+    // A StringSink keeps its capacity, so the cap also bounds what each of the runner's sinks holds
+    // between queries.
+    private static final int MAX_MATERIALIZED_CHARS = 16 * 1024 * 1024;
     // The rows a run reads before it gives up on the query, which it then skips. The generators
     // aim at a few thousand rows, but NULL keys match in a hash join, so a join over keys that are
     // NULL in many rows of both inputs, as column tops are, pairs every such row with every other.
@@ -1762,27 +1769,41 @@ public class QueryRunner {
     }
 
     /**
+     * Appends the record's row to {@code rows} as one tab-separated line, each cell printed by
+     * {@link CursorPrinter#printColumn} into {@code cell} and escaped by {@link #appendCell}. Throws
+     * {@link ResultTooLargeException} once the lines from {@code rowsLo} on hold more than
+     * {@link #MAX_MATERIALIZED_CHARS}. Every read that materializes a query's rows appends them here.
+     */
+    private static void appendRow(Record record, RecordMetadata metadata, int columnCount, StringSink cell, StringSink rows, int rowsLo) {
+        for (int i = 0; i < columnCount; i++) {
+            cell.clear();
+            CursorPrinter.printColumn(record, metadata, i, cell, false);
+            appendCell(rows, cell);
+            rows.put('\t');
+        }
+        rows.put('\n');
+        if (rows.length() - rowsLo > MAX_MATERIALIZED_CHARS) {
+            throw ResultTooLargeException.pastCharCap();
+        }
+    }
+
+    /**
      * Iterates {@code cursor} to exhaustion, appending one tab-separated line per
-     * row to {@code rows} via {@link CursorPrinter#printColumn}, and returns the
-     * row count. Shared by the first pass and the {@link #checkToTop} re-iteration
-     * so both materialize identically. Each cell goes through {@link #appendCell}.
-     * Throws {@link ResultTooLargeException} on a row past {@link #MAX_MATERIALIZED_ROWS}.
+     * row to {@code rows} via {@link #appendRow}, and returns the row count. Shared
+     * by the first pass and the {@link #checkToTop} re-iteration so both
+     * materialize identically. Throws {@link ResultTooLargeException} on a row past
+     * {@link #MAX_MATERIALIZED_ROWS} or on rows past {@link #MAX_MATERIALIZED_CHARS}.
      */
     private static int materialize(RecordCursor cursor, RecordMetadata metadata, int columnCount, StringSink rows) {
         Record record = cursor.getRecord();
         final StringSink cell = new StringSink();
+        final int rowsLo = rows.length();
         int rowsRead = 0;
         while (cursor.hasNext()) {
             if (rowsRead == MAX_MATERIALIZED_ROWS) {
-                throw new ResultTooLargeException();
+                throw ResultTooLargeException.pastRowCap();
             }
-            for (int i = 0; i < columnCount; i++) {
-                cell.clear();
-                CursorPrinter.printColumn(record, metadata, i, cell, false);
-                appendCell(rows, cell);
-                rows.put('\t');
-            }
-            rows.put('\n');
+            appendRow(record, metadata, columnCount, cell, rows, rowsLo);
             rowsRead++;
         }
         return rowsRead;
@@ -1797,21 +1818,16 @@ public class QueryRunner {
         final HashJoinTupleRing ring = join.getAtom().getRing();
         Record record = cursor.getRecord();
         final StringSink cell = new StringSink();
+        final int rowsLo = rows.length();
         int rowsRead = 0;
         int firstWindow = 0;
         while (cursor.hasNext()) {
             if (rowsRead == 0) {
                 firstWindow = ring.getDispatchLimit();
             } else if (rowsRead == MAX_MATERIALIZED_ROWS) {
-                throw new ResultTooLargeException();
+                throw ResultTooLargeException.pastRowCap();
             }
-            for (int i = 0; i < columnCount; i++) {
-                cell.clear();
-                CursorPrinter.printColumn(record, metadata, i, cell, false);
-                appendCell(rows, cell);
-                rows.put('\t');
-            }
-            rows.put('\n');
+            appendRow(record, metadata, columnCount, cell, rows, rowsLo);
             rowsRead++;
         }
         // The tasks and chunks of the first pass ran both steppers once the factory defined its copies
@@ -2734,6 +2750,7 @@ public class QueryRunner {
         try (RecordCursor cursor = factory.getCursor(executionContext)) {
             final Record record = cursor.getRecord();
             final StringSink cell = new StringSink();
+            final int rowsLo = rows.length();
             boolean isPaused = false;
             while (true) {
                 if (rowsRead == pauseAfter && !isPaused) {
@@ -2750,15 +2767,9 @@ public class QueryRunner {
                     break;
                 }
                 if (rowsRead == MAX_MATERIALIZED_ROWS) {
-                    throw new ResultTooLargeException();
+                    throw ResultTooLargeException.pastRowCap();
                 }
-                for (int i = 0; i < columnCount; i++) {
-                    cell.clear();
-                    CursorPrinter.printColumn(record, metadata, i, cell, false);
-                    appendCell(rows, cell);
-                    rows.put('\t');
-                }
-                rows.put('\n');
+                appendRow(record, metadata, columnCount, cell, rows, rowsLo);
                 rowsRead++;
             }
             if (isCounted && isPaused) {
@@ -4017,11 +4028,19 @@ public class QueryRunner {
         }
     }
 
-    // A query whose rows the run stopped reading past MAX_MATERIALIZED_ROWS; both runs of a
-    // comparison stop alike, and the query is skipped.
+    // A query whose rows the run stopped reading past MAX_MATERIALIZED_ROWS or MAX_MATERIALIZED_CHARS;
+    // both runs of a comparison stop alike, as they read the same rows, and the query is skipped.
     private static final class ResultTooLargeException extends RuntimeException {
-        ResultTooLargeException() {
-            super("the query returned more than " + MAX_MATERIALIZED_ROWS + " rows");
+        private ResultTooLargeException(String message) {
+            super(message);
+        }
+
+        static ResultTooLargeException pastCharCap() {
+            return new ResultTooLargeException("the query returned more than " + MAX_MATERIALIZED_CHARS + " chars");
+        }
+
+        static ResultTooLargeException pastRowCap() {
+            return new ResultTooLargeException("the query returned more than " + MAX_MATERIALIZED_ROWS + " rows");
         }
     }
 
