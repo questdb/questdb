@@ -35,6 +35,7 @@ import io.questdb.griffin.plan.logical.GroupingPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanNodePools;
+import io.questdb.griffin.plan.logical.PlanRewriter;
 import io.questdb.griffin.plan.logical.PlanStage;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.SampleByPlan;
@@ -54,6 +55,7 @@ import io.questdb.std.ObjList;
  */
 final class SampleByLowering implements OptimiserPass {
     private final CharacterStore characterStore;
+    private final PlanRewriter lowerer = this::lower;
     private final PlanNodePools planNodes;
     private final UniqueColumnNames takenNames;
 
@@ -65,7 +67,7 @@ final class SampleByLowering implements OptimiserPass {
 
     @Override
     public LogicalPlan apply(LogicalPlan plan) throws SqlException {
-        return plan.rewriteBottomUp(this::lower);
+        return plan.rewriteBottomUp(lowerer);
     }
 
     @Override

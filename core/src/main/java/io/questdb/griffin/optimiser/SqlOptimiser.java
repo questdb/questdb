@@ -80,7 +80,7 @@ public final class SqlOptimiser implements Mutable {
     private final AccessPathPlanning accessPathPlanning;
     private final OptimiserContext context;
     private final OperatorPlanning operatorPlanning;
-    private final ObjList<OptimiserPass> passes = new ObjList<>(12);
+    private final ObjList<OptimiserPass> passes = new ObjList<>(16);
     private final ColumnExpression tmpColumn = new ColumnExpression();
     private final IntIntHashMap tmpColumnMap = new IntIntHashMap();
     private final ObjList<BoundExpression> tmpConjuncts = new ObjList<>();
@@ -90,6 +90,7 @@ public final class SqlOptimiser implements Mutable {
     private final ObjList<LogicalPlan> tmpPlanPath = new ObjList<>();
     private final ObjList<LogicalPlan> tmpPlans = new ObjList<>();
     private final ProjectPlan tmpProjection = new ProjectPlan();
+    private final IntHashSet tmpProjectionIds = new IntHashSet();
     private final ObjList<JoinInput> tmpSteps = new ObjList<>();
     private final PlanVerifier verifier;
     private final WindowCallMerge windowCallMerge;
@@ -142,7 +143,7 @@ public final class SqlOptimiser implements Mutable {
         passes.add(new Decorrelation(context, planNodes, characterStore, tmpConjuncts, tmpIndexes, tmpValues,
                 tmpKeys, tmpSlaveKeys, tmpOrder, tmpPending, tmpPairs, tmpPlans, tmpSchema, tmpSteps, substitution, tmpColumnMap, takenNames, planReadIds));
         final AggregateInputOrder aggregateInputOrder = new AggregateInputOrder();
-        final ProjectionMerge projectionMerge = new ProjectionMerge(context, columnIds);
+        final ProjectionMerge projectionMerge = new ProjectionMerge(context, tmpProjectionIds);
         passes.add(new SumNormalisation(context, characterStore, columns, takenNames, tmpKeys, columnIds, substitution, tmpSlaveKeys, tmpIndexes, tmpValues));
         passes.add(new AggregateRewrite(context, projectionMerge, tmpProjection, tmpColumn, tmpKeys));
         final FilterPushdown filterPushdown = new FilterPushdown(context, aggregateInputOrder, tmpExpressions, filters, columns, tmpColumnMap,
@@ -175,6 +176,8 @@ public final class SqlOptimiser implements Mutable {
     @Override
     public void clear() {
         clearPasses();
+        accessPathPlanning.clear();
+        operatorPlanning.clear();
         context.clear();
         if (verifier != null) {
             verifier.clear();
@@ -268,6 +271,7 @@ public final class SqlOptimiser implements Mutable {
         tmpPlanPath.clear();
         tmpPlans.clear();
         tmpProjection.clear();
+        tmpProjectionIds.clear();
         tmpSteps.clear();
         Misc.clearObjList(passes);
     }

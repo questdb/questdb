@@ -5398,6 +5398,44 @@ public class GroupByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSumNormalisationDuplicateSelections() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('a', 10, '2024-01-01T00:00:00Z'),
+                        ('a', NULL, '2024-01-01T00:01:00Z'),
+                        ('a', 20, '2024-01-01T00:02:00Z'),
+                        ('b', 5, '2024-01-01T00:03:00Z')
+                    """);
+            assertQuery("SELECT sum(v + 1) AS s1, sum(v + 1) AS s2 FROM t")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            s1\ts2
+                            38\t38
+                            """);
+            assertQuery("SELECT sum(v + 1) AS s1, sum(v + 1) * 2 AS s2 FROM t")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            s1\ts2
+                            38\t76
+                            """);
+            assertQuery("SELECT k, sum(v + 1) AS s1, sum(v + 1) AS s2, sum(v * 3) AS m1, sum(v * 3) AS m2 FROM t GROUP BY k ORDER BY k")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\ts1\ts2\tm1\tm2
+                            a\t32\t32\t90\t90
+                            b\t6\t6\t15\t15
+                            """);
+        });
+    }
+
+    @Test
     public void testWindowSpecNonSwitchCaseRewrite() throws Exception {
         // a CASE whose WHEN is not `col = const` cannot fold to a switch, so rewriteCase
         // takes its in-place else-branch; the window-spec rewrite must apply it exactly once

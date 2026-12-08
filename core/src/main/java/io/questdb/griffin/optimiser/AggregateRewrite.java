@@ -25,6 +25,7 @@
 package io.questdb.griffin.optimiser;
 
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.functions.ArithmeticFunctionFactory;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
@@ -161,6 +162,10 @@ final class AggregateRewrite implements OptimiserPass {
     }
 
     private static boolean isArithmetic(FunctionExpression call) {
+        if (ArithmeticFunctionFactory.operationOf(call) != null) {
+            return true;
+        }
+        // ArithmeticFunctionFactory covers only integer +, -, *, and unary -; keep /, %, and floating/narrow arithmetic.
         final String name = call.getName();
         if (name.length() != 1) {
             return false;

@@ -101,6 +101,10 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
     @Override
     public void clear() {
         clearCopies();
+        if (sourceFacts != null) {
+            sourceFacts.rename(null);
+            copiedFacts.rename(null);
+        }
         remappedIds = null;
     }
 
@@ -331,6 +335,7 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
     private ProjectPlan cloneProject(ProjectPlan project) {
         final ProjectPlan clone = planNodes.projects.next().of(project.getChild(), project.getPosition());
         clone.getExpressions().addAll(project.getExpressions());
+        clone.getUpdateTargetTypes().addAll(project.getUpdateTargetTypes());
         if (project.hasTimestampDeclaration()) {
             clone.markTimestampDeclaration();
         }
@@ -387,6 +392,15 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
         clone.getDirections().addAll(sort.getDirections());
         if (!sort.isLimited()) {
             clone.markUnlimited();
+        }
+        if (sort.isMarkoutHorizon()) {
+            clone.markMarkoutHorizon();
+        }
+        if (sort.isReversal()) {
+            clone.markReversal();
+        }
+        if (sort.isRowIdRead()) {
+            clone.markRowIdRead(sort.getRowIdFrameReader());
         }
         if (sort.isSampleByBucketOrder()) {
             clone.markSampleByBucketOrder();

@@ -180,6 +180,17 @@ final class LatestByFactoryGenerator {
             return new LatestByDeferredListValuesFilteredRecordCursorFactory(configuration,
                     metadata, frames, keyIndex, keys, excludedKeys, filter, columnIndexes, columnSizeShifts);
         }
+        assert excludedKeys == null || excludedKeys.size() == 0;
+        if (excludedKeys != null) {
+            try {
+                Misc.freeObjList(excludedKeys);
+            } catch (Throwable th) {
+                Misc.free(frames, th);
+                Misc.free(filter, th);
+                Misc.freeObjList(keys, th);
+                throw th;
+            }
+        }
         if (indexRead == ScanPlan.IndexRead.INDEX) {
             return new LatestByValuesIndexedFilteredRecordCursorFactory(configuration,
                     metadata, frames, keyIndex, keys, filter, columnIndexes, columnSizeShifts);
@@ -323,20 +334,49 @@ final class LatestByFactoryGenerator {
             throw th;
         }
         final int keyIndex = keyColumnIds.size() == 0 ? -1 : scan.getOutput().getColumnIndexById(keyColumnIds.getQuick(0));
-        return switch (scan.getAccessPath()) {
-            case LATEST_BY_VALUE ->
-                    generateLatestBySingleKey(table, queryMetadata, frames, keyIndex, keys.getQuick(0), filter,
-                            columnIndexes, columnSizeShifts, scan);
+        final ScanPlan.AccessPath accessPath = scan.getAccessPath();
+        return switch (accessPath) {
+            case LATEST_BY_VALUE -> {
+                assert keys != null && keys.size() == 1 && (excludedKeys == null || excludedKeys.size() == 0);
+                if (excludedKeys != null && excludedKeys.size() > 0) {
+                    try {
+                        Misc.freeObjList(excludedKeys);
+                    } catch (Throwable th) {
+                        Misc.free(frames, th);
+                        Misc.free(filter, th);
+                        Misc.freeObjList(keys, th);
+                        throw th;
+                    }
+                }
+                yield generateLatestBySingleKey(table, queryMetadata, frames, keyIndex, keys.getQuick(0), filter,
+                        columnIndexes, columnSizeShifts, scan);
+            }
             case LATEST_BY_VALUES -> generateLatestByKeyList(table, queryMetadata, frames, keyIndex, keys, excludedKeys,
                     filter, columnIndexes, columnSizeShifts, scan);
-            case LATEST_BY_ALL_INDEXED ->
-                    new LatestByAllIndexedRecordCursorFactory(executionContext.getCairoEngine(), configuration,
-                            queryMetadata, frames, keyIndex, columnIndexes, columnSizeShifts, tmpLongs);
-            case LATEST_BY_STATIC_SYMBOL -> new LatestByDeferredListValuesFilteredRecordCursorFactory(
-                    configuration, queryMetadata, frames, keyIndex, filter, columnIndexes, columnSizeShifts);
-            case LATEST_BY_SYMBOLS, LATEST_BY_ALL ->
-                    generateLatestByAll(frame, queryMetadata, frames, columnIndexes, columnSizeShifts, filter,
-                            scan.getLatestKeyValueCounts(), scan.getAccessPath() == ScanPlan.AccessPath.LATEST_BY_SYMBOLS);
+            case LATEST_BY_ALL_INDEXED, LATEST_BY_STATIC_SYMBOL, LATEST_BY_SYMBOLS, LATEST_BY_ALL -> {
+                assert (keys == null || keys.size() == 0) && (excludedKeys == null || excludedKeys.size() == 0);
+                if (keys != null && keys.size() > 0 || excludedKeys != null && excludedKeys.size() > 0) {
+                    try {
+                        Misc.freeObjList(keys);
+                        Misc.freeObjList(excludedKeys);
+                    } catch (Throwable th) {
+                        Misc.free(frames, th);
+                        Misc.free(filter, th);
+                        Misc.freeObjList(excludedKeys, th);
+                        throw th;
+                    }
+                }
+                yield switch (accessPath) {
+                    case LATEST_BY_ALL_INDEXED ->
+                            new LatestByAllIndexedRecordCursorFactory(executionContext.getCairoEngine(), configuration,
+                                    queryMetadata, frames, keyIndex, columnIndexes, columnSizeShifts, tmpLongs);
+                    case LATEST_BY_STATIC_SYMBOL -> new LatestByDeferredListValuesFilteredRecordCursorFactory(
+                            configuration, queryMetadata, frames, keyIndex, filter, columnIndexes, columnSizeShifts);
+                    default ->
+                            generateLatestByAll(frame, queryMetadata, frames, columnIndexes, columnSizeShifts, filter,
+                                    scan.getLatestKeyValueCounts(), accessPath == ScanPlan.AccessPath.LATEST_BY_SYMBOLS);
+                };
+            }
             default -> {
                 final IllegalStateException failure = new IllegalStateException("scan access path is not a LATEST BY scan");
                 Misc.free(frames, failure);

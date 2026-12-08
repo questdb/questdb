@@ -104,14 +104,22 @@ final class ProjectionFactoryGenerator {
     }
 
     private static RecordCursorFactory newSelected(GenericRecordMetadata metadata, IntList mapping, RecordCursorFactory base, LogicalPlan input) {
-        if (input instanceof JoinPlan && base instanceof SelectedRecordCursorFactory selected) {
-            final IntList inner = selected.getColumnCrossIndex();
-            for (int i = 0, n = mapping.size(); i < n; i++) {
-                mapping.setQuick(i, inner.getQuick(mapping.getQuick(i)));
+        final RecordCursorFactory target;
+        try {
+            if (input instanceof JoinPlan && base instanceof SelectedRecordCursorFactory selected) {
+                final IntList inner = selected.getColumnCrossIndex();
+                for (int i = 0, n = mapping.size(); i < n; i++) {
+                    mapping.setQuick(i, inner.getQuick(mapping.getQuick(i)));
+                }
+                target = selected.getBaseFactory();
+            } else {
+                target = base;
             }
-            return new SelectedRecordCursorFactory(metadata, mapping, selected.getBaseFactory());
+        } catch (Throwable th) {
+            Misc.free(base, th);
+            throw th;
         }
-        return new SelectedRecordCursorFactory(metadata, mapping, base);
+        return new SelectedRecordCursorFactory(metadata, mapping, target);
     }
 
     private static boolean referencesOutput(BoundExpression expression, OutputSchema output, OutputSchema input) {

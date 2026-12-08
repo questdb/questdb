@@ -77,13 +77,13 @@ import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ANY;
 final class FilterFactoryGenerator {
     private static final Log LOG = LogFactory.getLog(FilterFactoryGenerator.class);
     private final CairoConfiguration configuration;
-    private final boolean enableJitDebug;
+    private final boolean isJitDebugEnabled;
     private final FunctionInstantiator functionInstantiator;
     private final MemoryCARW jitIRMem;
     private final CompiledFilterIRSerializer jitIRSerializer;
     private final IntHashSet latestByColumns = new IntHashSet();
     private final PageFrameReduceTaskFactory reduceTaskFactory;
-    private boolean enableJitNullChecks = true;
+    private boolean isJitNullChecksEnabled = true;
 
     FilterFactoryGenerator(
             CairoConfiguration configuration,
@@ -101,7 +101,7 @@ final class FilterFactoryGenerator {
         this.reduceTaskFactory = reduceTaskFactory;
         this.functionInstantiator = functionInstantiator;
         this.jitIRSerializer = new CompiledFilterIRSerializer(characterStore, tmpSink, tmpIndexes, tmpValues, tmpLongs);
-        this.enableJitDebug = configuration.isSqlJitDebugEnabled();
+        this.isJitDebugEnabled = configuration.isSqlJitDebugEnabled();
     }
 
     /**
@@ -147,10 +147,10 @@ final class FilterFactoryGenerator {
             final int jitOptions;
             Throwable cleanupFailure = null;
             try {
-                final boolean forceScalar = executionContext.getJitMode() == SqlJitMode.JIT_MODE_FORCE_SCALAR;
+                final boolean isScalarForced = executionContext.getJitMode() == SqlJitMode.JIT_MODE_FORCE_SCALAR;
                 try (PageFrameCursor cursor = base != null ? base.getPageFrameCursor(executionContext, ORDER_ANY) : null) {
                     jitIRSerializer.of(jitIRMem, executionContext, metadata, input, cursor, bindVarFunctions);
-                    jitOptions = jitIRSerializer.serialize(predicate, forceScalar, enableJitDebug, enableJitNullChecks);
+                    jitOptions = jitIRSerializer.serialize(predicate, isScalarForced, isJitDebugEnabled, isJitNullChecksEnabled);
                 }
                 compiledFilter = new CompiledFilter();
                 compiledFilter.compile(jitIRMem, jitOptions);
@@ -612,7 +612,7 @@ final class FilterFactoryGenerator {
     }
 
     void setEnableJitNullChecks(boolean value) {
-        enableJitNullChecks = value;
+        isJitNullChecksEnabled = value;
     }
 
     /**

@@ -240,8 +240,8 @@ final class SetOperationFactoryGenerator {
     }
 
     private static Function castToArray(int i, int fromTag, int fromType, int toType) {
-        switch (fromTag) {
-            case ARRAY: {
+        return switch (fromTag) {
+            case ARRAY -> {
                 assert decodeArrayElementType(fromType) == DOUBLE;
                 assert decodeArrayElementType(toType) == DOUBLE;
                 final int fromDims = decodeWeakArrayDimensionality(fromType);
@@ -249,16 +249,18 @@ final class SetOperationFactoryGenerator {
                 assert toDims != -1 && fromDims <= toDims;
                 assert fromDims != -1 : "getUnionCastType() rejects arrays of unknown dimensionality";
                 if (fromDims == toDims) {
-                    return ArrayColumn.newInstance(i, fromType);
+                    yield ArrayColumn.newInstance(i, fromType);
                 }
-                return new CastDoubleArrayToDoubleArrayFunctionFactory.Func(ArrayColumn.newInstance(i, fromType), toType, toDims - fromDims);
+                yield new CastDoubleArrayToDoubleArrayFunctionFactory.Func(
+                        ArrayColumn.newInstance(i, fromType), toType, toDims - fromDims
+                );
             }
-            case DOUBLE:
+            case DOUBLE -> {
                 assert decodeArrayElementType(toType) == DOUBLE && decodeWeakArrayDimensionality(toType) != -1;
-                return new CastDoubleToDoubleArray.Func(DoubleColumn.newInstance(i), toType);
-            default:
-                throw unvalidatedCast();
-        }
+                yield new CastDoubleToDoubleArray.Func(DoubleColumn.newInstance(i), toType);
+            }
+            default -> throw unvalidatedCast();
+        };
     }
 
     private static Function castToDecimal(SqlExecutionContext executionContext, int i, int fromTag, int fromType, int toType) throws SqlException {
@@ -286,22 +288,19 @@ final class SetOperationFactoryGenerator {
     }
 
     private static Function castToGeoHash(int i, int fromTag, int fromType, int toTag, int toType) throws SqlException {
-        switch (fromTag) {
-            case STRING:
-                return CastStrToGeoHashFunctionFactory.newInstance(0, toType, new StrColumn(i));
-            case VARCHAR:
-                return CastVarcharToGeoHashFunctionFactory.newInstance(0, toType, new VarcharColumn(i));
-            case GEOBYTE:
-            case GEOSHORT:
-            case GEOINT:
-            case GEOLONG:
+        return switch (fromTag) {
+            case STRING -> CastStrToGeoHashFunctionFactory.newInstance(0, toType, new StrColumn(i));
+            case VARCHAR -> CastVarcharToGeoHashFunctionFactory.newInstance(0, toType, new VarcharColumn(i));
+            case GEOBYTE, GEOSHORT, GEOINT, GEOLONG -> {
                 if (fromTag >= toTag) {
-                    return CastGeoHashToGeoHashFunctionFactory.newInstance(0, geoHashColumn(fromTag, i, fromType), toType, fromType);
+                    yield CastGeoHashToGeoHashFunctionFactory.newInstance(
+                            0, geoHashColumn(fromTag, i, fromType), toType, fromType
+                    );
                 }
-                // fall through
-            default:
                 throw unvalidatedCast();
-        }
+            }
+            default -> throw unvalidatedCast();
+        };
     }
 
     private static Function castToString(RecordMetadata castFromMetadata, int i, int fromTag, int fromType) {
@@ -715,17 +714,21 @@ final class SetOperationFactoryGenerator {
         final LogicalPlan head = operation.getLeft();
         final int headEntry = operation.isHeadShared() ? frame.sharedEntry(head) : -1;
         final RecordCursorFactory left = headEntry >= 0 ? frame.shareCursor(headEntry) : codeGenerator.generate(frame, head, executionContext);
-        RecordCursorFactory right;
+        RecordCursorFactory right = null;
         try {
             if (headEntry < 0 && operation.isHeadShared()) {
                 frame.addShared(head, left);
             }
             right = codeGenerator.generate(frame, operation.getRight(), executionContext);
             if (operation.getRightBranchSort() != null) {
-                right = sortUnionBranch(frame, right, operation.getRightBranchSort(),
-                        operation.getOutput().getColumnIndexById(operation.getRequestedOrderColumnId()), operation.getRequestedOrderDirection());
+                final int orderIndex = operation.getOutput().getColumnIndexById(operation.getRequestedOrderColumnId());
+                final RecordCursorFactory unsorted = right;
+                right = null;
+                right = sortUnionBranch(frame, unsorted, operation.getRightBranchSort(),
+                        orderIndex, operation.getRequestedOrderDirection());
             }
         } catch (Throwable th) {
+            Misc.free(right, th);
             Misc.free(left, th);
             throw th;
         }

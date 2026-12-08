@@ -84,9 +84,11 @@ final class ColumnPruning implements OptimiserPass {
     private final IntList retainedColumnIndexes;
     private final BitSet retainedColumns = new BitSet();
     private final IntHashSet retainedProjectOutputIds = new IntHashSet();
+    private final IntList sortRequiredColumnIds = new IntList();
     private final ObjList<BoundExpression> tmpExpressions;
     private final OutputSchema tmpSchema;
     private LogicalPlan joinInputPlan;
+    private LogicalPlan prunedRoot;
 
     ColumnPruning(
             AggregateInputOrder aggregateInputOrder,
@@ -125,16 +127,17 @@ final class ColumnPruning implements OptimiserPass {
 
     @Override
     public LogicalPlan apply(LogicalPlan plan) throws SqlException {
-        prune(plan);
-        return plan;
+        return prune(plan);
     }
 
     @Override
     public void clear() {
         joinInputPlan = null;
+        prunedRoot = null;
         columnReads.clear();
         childInputIds.clear();
         retainedProjectOutputIds.clear();
+        sortRequiredColumnIds.clear();
     }
 
     @Override
@@ -314,10 +317,17 @@ final class ColumnPruning implements OptimiserPass {
         tmpExpressions.clear();
     }
 
-    private void prune(LogicalPlan root) throws SqlException {
+    private LogicalPlan prune(LogicalPlan root) throws SqlException {
         pruneAncestors.clear();
+        sortRequiredColumnIds.clear();
+        prunedRoot = root;
         columnReads.of(root, requiredColumnIds);
-        pruneColumns(root);
+        try {
+            pruneColumns(root);
+            return prunedRoot;
+        } finally {
+            prunedRoot = null;
+        }
     }
 
     private void pruneColumns(LogicalPlan plan) throws SqlException {
@@ -325,7 +335,9 @@ final class ColumnPruning implements OptimiserPass {
         try {
             pruneColumns0(plan);
         } finally {
-            pruneAncestors.setPos(pruneAncestors.size() - 1);
+            final int last = pruneAncestors.size() - 1;
+            pruneAncestors.setQuick(last, null);
+            pruneAncestors.setPos(last);
         }
     }
 
@@ -416,12 +428,17 @@ final class ColumnPruning implements OptimiserPass {
                 columnReads.collectInputReads(join);
                 // A step reads the rows of an input ordered before it through a source read, whose reads the walk
                 // collects before it prunes that input.
-                for (int i = ordered.size() - 1; i >= 0; i--) {
-                    final JoinInput step = ordered.getQuick(i);
-                    if (step.getInput() != null) {
-                        joinInputPlan = step.getInput();
-                        pruneColumns(step.getInput());
+                final LogicalPlan previousJoinInput = joinInputPlan;
+                try {
+                    for (int i = ordered.size() - 1; i >= 0; i--) {
+                        final JoinInput step = ordered.getQuick(i);
+                        if (step.getInput() != null) {
+                            joinInputPlan = step.getInput();
+                            pruneColumns(step.getInput());
+                        }
                     }
+                } finally {
+                    joinInputPlan = previousJoinInput;
                 }
                 plan.getOutput().clear();
                 for (int i = 0, n = ordered.size(); i < n; i++) {
@@ -513,21 +530,34 @@ final class ColumnPruning implements OptimiserPass {
                 if (sort.getChild() instanceof LatestByPlan || sort.getChild() instanceof FilterPlan) {
                     final LogicalPlan input = sort.getChild();
                     final OutputSchema output = input.getOutput();
-                    final ProjectPlan projection = narrowingProjects.next().of(input, plan.getPosition());
-                    // Predicate and partition keys need not occupy the sorted record.
-                    for (int i = 0, n = output.getColumnCount(); i < n; i++) {
-                        final int columnId = output.getColumnId(i);
-                        if (requiredColumnIds.contains(columnId)) {
-                            projection.getExpressions().add(narrowingColumns.next().of(columnId, output.getColumnType(i), plan.getPosition()));
-                            projection.getOutput().addColumnFrom(output, i);
+                    final int mark = sortRequiredColumnIds.size();
+                    try {
+                        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+                            final int columnId = output.getColumnId(i);
+                            if (requiredColumnIds.contains(columnId)) {
+                                sortRequiredColumnIds.add(columnId);
+                            }
                         }
-                    }
-                    projection.getOutput().setTimestampColumnId(output.getTimestampColumnId());
-                    pruneColumns(input);
-                    if (projection.getOutput().getColumnCount() < input.getOutput().getColumnCount()) {
-                        sort.replaceInput(0, projection);
-                    } else {
-                        sort.deriveOutput();
+                        final int keptCount = sortRequiredColumnIds.size() - mark;
+                        pruneColumns(input);
+                        final OutputSchema prunedOutput = input.getOutput();
+                        if (keptCount < prunedOutput.getColumnCount()) {
+                            final ProjectPlan projection = narrowingProjects.next().of(input, plan.getPosition());
+                            // Predicate and partition keys need not occupy the sorted record.
+                            for (int i = 0; i < keptCount; i++) {
+                                final int columnId = sortRequiredColumnIds.getQuick(mark + i);
+                                final int index = prunedOutput.getColumnIndexById(columnId);
+                                assert index >= 0;
+                                projection.getExpressions().add(narrowingColumns.next().of(columnId, prunedOutput.getColumnType(index), plan.getPosition()));
+                                projection.getOutput().addColumnFrom(prunedOutput, index);
+                            }
+                            projection.getOutput().setTimestampColumnId(prunedOutput.getTimestampColumnId());
+                            sort.replaceInput(0, projection);
+                        } else {
+                            sort.deriveOutput();
+                        }
+                    } finally {
+                        sortRequiredColumnIds.setPos(mark);
                     }
                     return;
                 }
@@ -624,6 +654,7 @@ final class ColumnPruning implements OptimiserPass {
             expressions.setPos(output.getColumnCount());
         }
         if (keys != null) {
+            keys.set(keptKeyCount, keys.size(), null);
             keys.setPos(keptKeyCount);
             grouping.setBucketKeyIndex(bucketKeyIndex);
         }
@@ -816,7 +847,11 @@ final class ColumnPruning implements OptimiserPass {
     private void removeWindow(WindowPlan window) throws SqlException {
         final LogicalPlan input = window.getChild();
         final int depth = pruneAncestors.size();
-        pruneAncestors.getQuick(depth - 2).replaceInput(window, input);
+        if (depth >= 2) {
+            pruneAncestors.getQuick(depth - 2).replaceInput(window, input);
+        } else {
+            prunedRoot = input;
+        }
         pruneAncestors.setQuick(depth - 1, input);
         pruneColumns0(input);
     }

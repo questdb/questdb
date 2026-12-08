@@ -333,7 +333,7 @@ final class ProjectionMerge implements OptimiserPass {
             sort.getColumnIds().setQuick(i, project.getOutput().getColumnId(LogicalPlans.projectedUncastColumnIndex(project, sort.getColumnIds().getQuick(i))));
         }
         project.replaceInput(0, sort.getChild());
-        sort.replaceInput(0, project.rewriteBottomUp(columnProjectCollapses));
+        sort.replaceInput(0, collapseColumnProject(project));
         return sort;
     }
 

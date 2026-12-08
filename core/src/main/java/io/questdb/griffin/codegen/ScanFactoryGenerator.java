@@ -521,6 +521,7 @@ final class ScanFactoryGenerator {
         }
         ObjList<Function> workerFilters = null;
         Function limit = null;
+        PartitionFrameCursorFactory frames = null;
         final BoundExpression limitCount = isCovering ? scan.getCoveredFilterLimit() : scan.getFilterLimit();
         final boolean isParallel = scan.getResidualAlgorithm() == FilterPlan.Algorithm.PARALLEL && stolenFilter == null;
         boolean isTransferred = false;
@@ -531,21 +532,17 @@ final class ScanFactoryGenerator {
                     limit = filterGenerator.instantiateLimit(frame, limitCount, input, executionContext);
                 }
             }
-            final PartitionFrameCursorFactory frames = newFrames(scan, buildIntervals(scan, scanIntervals, table), table, frameOrder(scan));
-            try {
-                configurePushdown(frame, frames, predicate, scan, metadata, table, executionContext);
-            } catch (Throwable th) {
-                Misc.free(frames, th);
-                throw th;
-            }
+            frames = newFrames(scan, buildIntervals(scan, scanIntervals, table), table, frameOrder(scan));
+            configurePushdown(frame, frames, predicate, scan, metadata, table, executionContext);
+            final int limitPosition = limitCount == null ? 0 : limitCount.getPosition();
+            final boolean isTimeFrameSupported = PhysicalProperties.supportsPageFrameTimeFrameCursor(scan, true) == PhysicalProperties.Capability.YES;
             isTransferred = true;
             return generateSymbolPatternIndex(frames, metadata, table, indexes, shifts, filter, predicate, pattern, residual, input,
-                    workerFilters, limit, limitCount == null ? 0 : limitCount.getPosition(), scan.getIndexOrder(), isCovering,
-                    isParallel, scan.isResidualPreTouched(),
-                    PhysicalProperties.supportsPageFrameTimeFrameCursor(scan, true) == PhysicalProperties.Capability.YES, stolenFilter,
-                    executionContext);
+                    workerFilters, limit, limitPosition, scan.getIndexOrder(), isCovering,
+                    isParallel, scan.isResidualPreTouched(), isTimeFrameSupported, stolenFilter, executionContext);
         } catch (Throwable th) {
             if (!isTransferred) {
+                Misc.free(frames, th);
                 Misc.free(filter, th);
                 Misc.freeObjList(workerFilters, th);
                 Misc.free(limit, th);
@@ -875,34 +872,40 @@ final class ScanFactoryGenerator {
             SqlExecutionContext executionContext
     ) {
         if (stolenFilter != null && !isCovering) {
-            final AdaptiveSymbolPatternRecordCursorFactory.NonOwningPartitionFrameCursorFactory stolenFrames =
-                    new AdaptiveSymbolPatternRecordCursorFactory.NonOwningPartitionFrameCursorFactory(frames);
-            stolenFrames.ofStolenFilter(filter, columnIndexes);
-            final RecordCursorFactory leaf;
+            assert workerFilters == null && limit == null;
+            AdaptiveSymbolPatternRecordCursorFactory.NonOwningPartitionFrameCursorFactory stolenFrames = null;
+            RecordCursorFactory leaf = null;
             try {
+                stolenFrames = new AdaptiveSymbolPatternRecordCursorFactory.NonOwningPartitionFrameCursorFactory(frames);
+                stolenFrames.ofStolenFilter(filter, columnIndexes);
+                frames = null;
                 leaf = new PageFrameRecordCursorFactory(configuration, metadata, stolenFrames,
-                        new PageFrameRowCursorFactory(frames.getOrder()), false, null, true, columnIndexes, columnSizeShifts, true,
+                        new PageFrameRowCursorFactory(stolenFrames.getOrder()), false, null, true, columnIndexes, columnSizeShifts, true,
                         isTimeFrameSupported, false);
+                stolenFrames = null;
+                stolenFilter.ofPattern(predicate, input, filter, pattern, residual);
+                return leaf;
             } catch (Throwable th) {
+                Misc.free(leaf, th);
                 Misc.free(stolenFrames, th);
+                Misc.free(frames, th);
                 Misc.free(filter, th);
                 throw th;
             }
-            stolenFilter.ofPattern(predicate, input, filter, pattern, residual);
-            return leaf;
         }
         final IntHashSet filterColumnIndexes = new IntHashSet();
-        FilterFactoryGenerator.collectColumnIndexes(predicate, input, filterColumnIndexes);
-        final int keyColumnIndex = filter.getSymbolColumnIndex();
-        final boolean isNegated = filter.isNegated();
-        final IntList effectiveKeys = new IntList();
-        final AdaptiveSymbolPatternRecordCursorFactory.NonOwningPartitionFrameCursorFactory sharedFrames =
-                new AdaptiveSymbolPatternRecordCursorFactory.NonOwningPartitionFrameCursorFactory(frames);
         RecordCursorFactory coveringDelegate = null;
         RecordCursorFactory indexDelegate = null;
-        RecordCursorFactory scanDelegate;
+        RecordCursorFactory scanDelegate = null;
+        AdaptiveSymbolPatternRecordCursorFactory adaptive = null;
         boolean isSelfFiltering = false;
         try {
+            FilterFactoryGenerator.collectColumnIndexes(predicate, input, filterColumnIndexes);
+            final int keyColumnIndex = filter.getSymbolColumnIndex();
+            final boolean isNegated = filter.isNegated();
+            final IntList effectiveKeys = new IntList();
+            final AdaptiveSymbolPatternRecordCursorFactory.NonOwningPartitionFrameCursorFactory sharedFrames =
+                    new AdaptiveSymbolPatternRecordCursorFactory.NonOwningPartitionFrameCursorFactory(frames);
             indexDelegate = new SymbolPatternIndexRecordCursorFactory(configuration, metadata, sharedFrames, keyColumnIndex,
                     effectiveKeys, indexOrder, IndexReader.DIR_FORWARD, columnIndexes, columnSizeShifts);
             if (isCovering) {
@@ -914,14 +917,38 @@ final class ScanFactoryGenerator {
                     new PageFrameRowCursorFactory(frames.getOrder()), false, null, true, columnIndexes, columnSizeShifts, true,
                     isTimeFrameSupported, false);
             if (coveringDelegate == null && isParallel) {
+                final RecordCursorFactory baseScan = scanDelegate;
+                scanDelegate = null;
                 isSelfFiltering = true;
+                // AsyncFilteredRecordCursorFactory consumes baseScan, filter, workerFilters, and limit on entry.
                 scanDelegate = new AsyncFilteredRecordCursorFactory(executionContext.getCairoEngine(), configuration,
-                        executionContext.getMessageBus(), scanDelegate, filter, filterColumnIndexes, reduceTaskFactory, workerFilters,
+                        executionContext.getMessageBus(), baseScan, filter, filterColumnIndexes, reduceTaskFactory, workerFilters,
                         limit, limitPosition, executionContext.getSharedQueryWorkerCount(), isPreTouchEnabled);
             }
+            final RecordCursorFactory ownedIndex = indexDelegate;
+            final RecordCursorFactory ownedCovering = coveringDelegate;
+            final RecordCursorFactory ownedScan = scanDelegate;
+            final PartitionFrameCursorFactory ownedFrames = frames;
+            indexDelegate = null;
+            coveringDelegate = null;
+            scanDelegate = null;
+            frames = null;
+            // AdaptiveSymbolPatternRecordCursorFactory consumes ownedFrames and all delegates on entry.
+            adaptive = new AdaptiveSymbolPatternRecordCursorFactory(metadata, ownedFrames, sharedFrames, columnIndexes, effectiveKeys,
+                    columnIndexes.getQuick(keyColumnIndex), isNegated, configuration.getSymbolPatternIndexThreshold(), filter,
+                    isSelfFiltering, ownedIndex, ownedCovering, ownedScan);
+            if (isSelfFiltering) {
+                return adaptive;
+            }
+            if (stolenFilter != null) {
+                stolenFilter.ofPattern(predicate, input, filter, pattern, residual);
+                return adaptive;
+            }
         } catch (Throwable th) {
+            Misc.free(adaptive, th);
             Misc.free(coveringDelegate, th);
             Misc.free(indexDelegate, th);
+            Misc.free(scanDelegate, th);
             Misc.free(frames, th);
             if (!isSelfFiltering) {
                 Misc.freeObjList(workerFilters, th);
@@ -929,26 +956,6 @@ final class ScanFactoryGenerator {
                 Misc.free(filter, th);
             }
             throw th;
-        }
-        final AdaptiveSymbolPatternRecordCursorFactory adaptive;
-        try {
-            adaptive = new AdaptiveSymbolPatternRecordCursorFactory(metadata, frames, sharedFrames, columnIndexes, effectiveKeys,
-                    columnIndexes.getQuick(keyColumnIndex), isNegated, configuration.getSymbolPatternIndexThreshold(), filter,
-                    isSelfFiltering, indexDelegate, coveringDelegate, scanDelegate);
-        } catch (Throwable th) {
-            if (!isSelfFiltering) {
-                Misc.freeObjList(workerFilters, th);
-                Misc.free(limit, th);
-                Misc.free(filter, th);
-            }
-            throw th;
-        }
-        if (isSelfFiltering) {
-            return adaptive;
-        }
-        if (stolenFilter != null) {
-            stolenFilter.ofPattern(predicate, input, filter, pattern, residual);
-            return adaptive;
         }
         if (!isParallel) {
             return new FilteredRecordCursorFactory(adaptive, filter);

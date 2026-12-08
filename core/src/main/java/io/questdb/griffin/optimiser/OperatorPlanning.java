@@ -149,7 +149,10 @@ final class OperatorPlanning implements Mutable {
         generatedInputs.clear();
         hashJoinPlanning.clear();
         frameInputLo = 0;
+        keyColumnIds.clear();
         proof.clear();
+        sourceColumnReads.clear();
+        sourceReadColumnIds.clear();
         undecidedInputIndexes.clear();
         undecidedJoins.clear();
         undecidedSteps.clear();

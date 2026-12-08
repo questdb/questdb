@@ -218,6 +218,41 @@ public class SampleByTest extends AbstractCairoTest {
             "WITH maxUncommittedRows=500000, o3MaxLag=600000000us;";
 
     @Test
+    public void testSampleByInterpolateNestedSampleBySubquery() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2024-01-01T00:00:00.000000Z', 'a', 10.0),
+                        ('2024-01-01T00:30:00.000000Z', 'a', 20.0),
+                        ('2024-01-01T02:00:00.000000Z', 'a', 50.0)
+                    """);
+            execute("CREATE TABLE s (ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO s VALUES
+                        ('2024-01-01T00:00:00.000000Z', 'a', 2.0),
+                        ('2024-01-01T02:00:00.000000Z', 'a', 6.0)
+                    """);
+            assertQuery("""
+                    SELECT ts, k,
+                           sum(CASE WHEN k IN (SELECT k FROM (SELECT ts, k, avg(v) AS sv FROM s SAMPLE BY 1h FILL(LINEAR))) THEN v + 2.0 ELSE 0.0 END) AS total
+                    FROM t
+                    WHERE v > 0
+                    SAMPLE BY 1h FILL(LINEAR)
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tk\ttotal
+                            2024-01-01T00:00:00.000000Z\ta\t34.0
+                            2024-01-01T01:00:00.000000Z\ta\t43.0
+                            2024-01-01T02:00:00.000000Z\ta\t52.0
+                            """);
+        });
+    }
+
+    @Test
     public void testSampleByKeyOnQuoteProtectedAlias() throws Exception {
         // A SAMPLE BY key that is a compiler-protected alias (dotted or operator token), referenced
         // through the qualified subquery form, must resolve and surface a clean column name.

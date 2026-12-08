@@ -174,8 +174,10 @@ final class WindowCallMerge implements OptimiserPass, PlanExpressionVisitor, Exp
     }
 
     private static boolean isSameAnchor(WindowSpec spec, WindowSpec other) {
-        return spec.getAnchor() == null ? other.getAnchor() == null
-                : other.getAnchor() != null && LogicalPlans.isSameExpression(spec.getAnchor(), other.getAnchor());
+        final BoundExpression anchor = spec.getAnchor();
+        final BoundExpression otherAnchor = other.getAnchor();
+        return anchor == null ? otherAnchor == null
+                : otherAnchor != null && !LogicalPlans.isVolatile(anchor) && LogicalPlans.isSameExpression(anchor, otherAnchor);
     }
 
     private static boolean isSameSpec(WindowSpec spec, WindowSpec other, LogicalPlan scope) {
@@ -262,6 +264,9 @@ final class WindowCallMerge implements OptimiserPass, PlanExpressionVisitor, Exp
         hash = 31 * hash + spec.getExclusionKind();
         hash = 31 * hash + (spec.isIgnoreNulls() ? 1 : 0);
         hash = 31 * hash + (spec.isSubsampleKeepFlag() ? 1 : 0);
+        if (spec.getAnchor() != null) {
+            hash = 31 * hash + hashExpression(spec.getAnchor());
+        }
         for (int i = 0, n = spec.getOrderByDirections().size(); i < n; i++) {
             hash = 31 * hash + hashColumn(spec.getOrderByColumnIds().getQuick(i), scope);
             hash = 31 * hash + spec.getOrderByDirections().getQuick(i).ordinal();
@@ -381,7 +386,10 @@ final class WindowCallMerge implements OptimiserPass, PlanExpressionVisitor, Exp
     private void mergeWindowCalls0(LogicalPlan plan) {
         ancestors.add(plan);
         for (int i = 0, n = plan.inputCount(); i < n; i++) {
-            mergeWindowCalls0(plan.inputAt(i));
+            final LogicalPlan input = plan.inputAt(i);
+            if (input != null) {
+                mergeWindowCalls0(input);
+            }
         }
         ancestors.setPos(ancestors.size() - 1);
         if (plan instanceof WindowPlan window) {

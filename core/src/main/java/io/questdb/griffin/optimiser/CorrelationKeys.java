@@ -75,6 +75,7 @@ final class CorrelationKeys implements Mutable {
 
     @Override
     public void clear() {
+        conjuncts.clear();
         deferredColumnIds.clear();
         deferredInputs.clear();
         deferredOuterIds.clear();

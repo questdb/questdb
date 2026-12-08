@@ -404,7 +404,10 @@ final class OrderPlanning implements OptimiserPass {
                 replaceReorderedInput(project, LogicalPlans.isOrderTransparent(project) ? reordering : Reordering.NONE, isTimestampRead,
                         resortedAggregate);
                 if (isSorted && project.getChild() instanceof ProjectPlan inner && isHiddenSortKeyPrefix(project, inner)) {
-                    inner.getExpressions().setPos(project.getExpressions().size());
+                    final ObjList<BoundExpression> innerExpressions = inner.getExpressions();
+                    final int keptCount = project.getExpressions().size();
+                    innerExpressions.set(keptCount, innerExpressions.size(), null);
+                    innerExpressions.setPos(keptCount);
                     inner.getOutput().copyFrom(project.getOutput());
                     return inner;
                 }
@@ -497,7 +500,7 @@ final class OrderPlanning implements OptimiserPass {
             case LatestByPlan latest -> {
                 final ScanPlan scan = PlanToFactoryRules.latestByScan(latest);
                 if (scan != null) {
-                    requireScan(scan, SortDirection.DESCENDING, requirements.next().inputOf(requirement));
+                    requireUnfilteredScan(scan, SortDirection.DESCENDING, requirement.isRewound());
                 } else {
                     // a LATEST BY that does not scan a table reads its input twice, in ascending designated timestamp
                     // order: the latest row of each key, then the rows at their positions, which the input must
@@ -513,8 +516,9 @@ final class OrderPlanning implements OptimiserPass {
                 require(fill.getChild(), requirements.next().inputOf(requirement).orderBy(fill.getTimestampColumnId(), SortDirection.ASCENDING)
                         .randomAccessRequired(isReadByRowId(fill, 0), null));
             }
-            case ScanPlan scan -> requireScan(scan, requirement.getOrderColumnId() >= 0
-                    ? scanDirection(scan, requirement.getOrderColumnId(), requirement.getDirection()) : SortDirection.ASCENDING, requirements.next().inputOf(requirement));
+            case ScanPlan scan -> requireUnfilteredScan(scan, requirement.getOrderColumnId() >= 0
+                    ? scanDirection(scan, requirement.getOrderColumnId(), requirement.getDirection())
+                    : SortDirection.ASCENDING, requirement.isRewound());
             case FunctionSourcePlan _, ReadPlan _ -> {
             }
             case DistinctPlan distinct -> requireNothing(distinct.getChild(), requirement);
@@ -620,6 +624,14 @@ final class OrderPlanning implements OptimiserPass {
 
     private void requireNothing(LogicalPlan plan, OrderRequirement consumer) {
         require(plan, requirements.next().inputOf(consumer));
+    }
+
+    private static void requireUnfilteredScan(ScanPlan scan, SortDirection direction, boolean isRewound) {
+        scan.setScanDirection(direction);
+        scan.getRequestedOrder().clear();
+        scan.setRewound(isRewound);
+        scan.setLimit(null, null);
+        scan.setRowOrder(ScanPlan.RowOrder.REQUIRED);
     }
 
     private void requireScan(ScanPlan scan, SortDirection direction, OrderRequirement requirement) {

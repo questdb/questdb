@@ -417,10 +417,11 @@ final class JoinKeyLayout implements Mutable {
             assert LogicalPlans.isJoinKeyTypeCompatible(columnTypeB, columnTypeA);
             if (isVarchar(columnTypeA) || isVarchar(columnTypeB)) {
                 keyTypes.add(VARCHAR);
-                if (isVarchar(columnTypeA)) {
-                    masterStringAsVarchar.set(columnIndexB);
-                } else {
+                if (!isVarchar(columnTypeA)) {
                     slaveStringAsVarchar.set(columnIndexA);
+                }
+                if (!isVarchar(columnTypeB)) {
+                    masterStringAsVarchar.set(columnIndexB);
                 }
                 slaveSymbolAsString.set(columnIndexA);
                 masterSymbolAsString.set(columnIndexB);

@@ -25,10 +25,10 @@
 package io.questdb.griffin.optimiser;
 
 import io.questdb.cairo.ColumnType;
-import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.HashJoinGroupByKeys;
 import io.questdb.griffin.HashJoinGroupByMetadata;
 import io.questdb.griffin.SqlException;
@@ -59,6 +59,7 @@ import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
+import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
@@ -85,7 +86,7 @@ final class HashJoinAggregationPlanning implements Mutable {
     private final ObjList<FilterPlan> filters = new ObjList<>();
     private final ObjectPool<HashJoinAggregation> hashJoins;
     private final OutputSchema joined = new OutputSchema();
-    private final GenericRecordMetadata joinedMetadata = new GenericRecordMetadata();
+    private final OutputSchemaMetadata joinedMetadata = new OutputSchemaMetadata(joined);
     private final IntList projectedIds = new IntList();
     private final ObjList<ProjectPlan> projections = new ObjList<>();
     private final ObjList<BoundExpression> rowFilters = new ObjList<>();
@@ -112,10 +113,10 @@ final class HashJoinAggregationPlanning implements Mutable {
     @Override
     public void clear() {
         filters.clear();
+        projectedIds.clear();
         projections.clear();
         rowFilters.clear();
         joined.clear();
-        joinedMetadata.clear();
         gate = null;
         masterOutput = null;
         onFilter = null;
@@ -337,11 +338,6 @@ final class HashJoinAggregationPlanning implements Mutable {
         joined.copyFrom(probeOutput);
         for (int i = 0, n = buildOutput.getColumnCount(); i < n; i++) {
             joined.addColumnFrom(buildOutput, i);
-        }
-        joinedMetadata.clear();
-        for (int i = 0, n = joined.getColumnCount(); i < n; i++) {
-            joinedMetadata.add(new TableColumnMetadata("c" + joined.getColumnId(i), joined.getColumnType(i), IndexType.NONE, 0,
-                    joined.isSymbolTableStatic(i), null));
         }
         for (int i = 0, n = aggregate.getAggregates().size(); i < n; i++) {
             if (!(resolve(aggregate.getAggregates().getQuick(i)) instanceof FunctionExpression call)
@@ -583,5 +579,81 @@ final class HashJoinAggregationPlanning implements Mutable {
                     ? BuildSide.SLAVE : BuildSide.MASTER, master, masterRead, masterRows, slave, slaveRead, slaveRows, slaveRowScan));
         }
         return hashJoin;
+    }
+
+    /**
+     * Reusable {@link RecordMetadata} view over {@link #joined} for aggregate instantiation without per-column allocations.
+     */
+    private static final class OutputSchemaMetadata implements RecordMetadata {
+        private final OutputSchema schema;
+
+        private OutputSchemaMetadata(OutputSchema schema) {
+            this.schema = schema;
+        }
+
+        @Override
+        public int getColumnCount() {
+            return schema.getColumnCount();
+        }
+
+        @Override
+        public int getColumnIndexQuiet(CharSequence columnName, int lo, int hi) {
+            for (int i = 0, n = schema.getColumnCount(); i < n; i++) {
+                if (Chars.equalsIgnoreCase(schema.getColumnName(i), columnName, lo, hi)) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        @Override
+        public byte getColumnIndexType(int columnIndex) {
+            return IndexType.NONE;
+        }
+
+        @Override
+        public TableColumnMetadata getColumnMetadata(int columnIndex) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public String getColumnName(int columnIndex) {
+            return Chars.toString(schema.getColumnName(columnIndex));
+        }
+
+        @Override
+        public int getColumnType(int columnIndex) {
+            return schema.getColumnType(columnIndex);
+        }
+
+        @Override
+        public int getIndexValueBlockCapacity(int columnIndex) {
+            return 0;
+        }
+
+        @Override
+        public int getTimestampIndex() {
+            return -1;
+        }
+
+        @Override
+        public int getWriterIndex(int columnIndex) {
+            return columnIndex;
+        }
+
+        @Override
+        public boolean hasColumn(int columnIndex) {
+            return columnIndex >= 0 && columnIndex < schema.getColumnCount();
+        }
+
+        @Override
+        public boolean isDedupKey(int columnIndex) {
+            return false;
+        }
+
+        @Override
+        public boolean isSymbolTableStatic(int columnIndex) {
+            return schema.isSymbolTableStatic(columnIndex);
+        }
     }
 }

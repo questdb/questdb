@@ -104,6 +104,52 @@ public class HorizonJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testHorizonJoinNestedHorizonJoinSubquery() throws Exception {
+        assertMemoryLeak(() -> {
+            executeWithRewriteTimestamp(
+                    "CREATE TABLE trades (ts #TIMESTAMP, sym SYMBOL, qty LONG) TIMESTAMP(ts) PARTITION BY DAY",
+                    leftTableTimestampType.getTypeName()
+            );
+            executeWithRewriteTimestamp(
+                    "CREATE TABLE prices (ts #TIMESTAMP, sym SYMBOL, price DOUBLE) TIMESTAMP(ts) PARTITION BY DAY",
+                    rightTableTimestampType.getTypeName()
+            );
+            execute("""
+                    INSERT INTO trades VALUES
+                        ('2024-01-01T00:00:10.000000Z', 'A', 10),
+                        ('2024-01-01T00:00:20.000000Z', 'B', 20)
+                    """);
+            execute("""
+                    INSERT INTO prices VALUES
+                        ('2024-01-01T00:00:00.000000Z', 'A', 100.0),
+                        ('2024-01-01T00:00:00.000000Z', 'B', 200.0)
+                    """);
+            assertQuery("""
+                    SELECT t.sym,
+                           sum(CASE WHEN t.sym IN (
+                               SELECT sym FROM (
+                                   SELECT t2.sym, sum(p2.price) AS inner_sum
+                                   FROM trades t2
+                                   HORIZON JOIN prices p2 ON (t2.sym = p2.sym)
+                                   RANGE FROM 0s TO 0s STEP 1s AS h2
+                               )
+                           ) THEN p.price ELSE 0.0 END) AS total
+                    FROM trades t
+                    HORIZON JOIN prices p ON (t.sym = p.sym)
+                    RANGE FROM 0s TO 0s STEP 1s AS h
+                    ORDER BY t.sym
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            sym\ttotal
+                            A\t100.0
+                            B\t200.0
+                            """);
+        });
+    }
+
+    @Test
     public void testHorizonJoinAsOfMatchAcrossPartitions() throws Exception {
         // Tests that findAsOfRow correctly finds ASOF matches in later partitions
         // when the bookmarked frame is entirely before the target timestamp.

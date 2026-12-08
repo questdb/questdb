@@ -124,13 +124,18 @@ final class SumNormalisation implements OptimiserPass {
     private FunctionExpression bindAggregate(CharSequence name, int position, ColumnExpression argument, OutputSchema input) throws SqlException {
         final ObjList<BoundExpression> arguments = context.getCallArguments();
         final int base = arguments.size();
-        if (argument != null) {
-            arguments.add(argument);
+        try {
+            if (argument != null) {
+                arguments.add(argument);
+            }
+            if (context.bindCall(name, position, base, input) instanceof FunctionExpression function && function.isAggregate()) {
+                return function;
+            }
+            throw new IllegalStateException("aggregate expected");
+        } finally {
+            arguments.set(base, arguments.size(), null);
+            arguments.setPos(base);
         }
-        if (context.bindCall(name, position, base, input) instanceof FunctionExpression function && function.isAggregate()) {
-            return function;
-        }
-        throw new IllegalStateException("aggregate expected");
     }
 
     /**
@@ -256,8 +261,11 @@ final class SumNormalisation implements OptimiserPass {
                     countIndex = addAggregate(grouping, count, "COUNT");
                 }
             }
+            boolean isLiteralShared = isKept;
             for (int k = firstSelection; k >= 0; k = nextSelections.getQuick(k)) {
-                final BoundExpression normalised = normalisedSum(operation, literal, isColumnOnLeft, output, keyCount + sumIndex,
+                final BoundExpression value = isLiteralShared ? context.getRewriter().copy(literal) : literal;
+                isLiteralShared = true;
+                final BoundExpression normalised = normalisedSum(operation, value, isColumnOnLeft, output, keyCount + sumIndex,
                         countIndex < 0 ? -1 : keyCount + countIndex, position);
                 assert normalised.getDataType() == project.getOutput().getColumnType(k);
                 expressions.setQuick(k, normalised);

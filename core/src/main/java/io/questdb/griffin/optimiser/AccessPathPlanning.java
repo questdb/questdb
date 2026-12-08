@@ -67,6 +67,7 @@ import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowJoinStep;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
+import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 
 /**
@@ -87,7 +88,7 @@ import io.questdb.std.ObjList;
  * Once it has planned the inputs of a node, the walk hands the node to {@link OperatorPlanning#planOperators} with the
  * timestamp requirement of its consumer, which rejects what the generator cannot build.
  */
-final class AccessPathPlanning {
+final class AccessPathPlanning implements Mutable {
     private static final int MODEL_NONE = -1;
     private final ObjList<LongList> capturedIntervals = new ObjList<>();
     private final IntList capturedTypes;
@@ -144,6 +145,23 @@ final class AccessPathPlanning {
         this.tableColumnIndexes = tableColumnIndexes;
         this.intervals = new IntervalAnalysis(configuration);
         this.keys = new SymbolKeyExtractor(conjuncts, excludedConjuncts);
+    }
+
+    @Override
+    public void clear() {
+        subqueries.clear();
+        cursors.clear();
+        walkedProducers.clear();
+        capturedIntervals.clear();
+        captureLevel = -1;
+        depth = 0;
+        falseComparisonPosition = -1;
+        horizonSlaveScan = null;
+        isCapturing = false;
+        pendingStep = null;
+        table = null;
+        intervals.of(ColumnType.TIMESTAMP_MICRO);
+        keys.clear();
     }
 
     /**
@@ -532,7 +550,8 @@ final class AccessPathPlanning {
             }
         }
         final TableAccessInfo table = context.getTableAccessInfo(scan);
-        final int index = scan.getSourceColumnIndexes().getQuick(output.getColumnIndexById(key.getColumnId()));
+        final int index = table.getColumnIndex(output.getColumnName(output.getColumnIndexById(key.getColumnId())));
+        assert index > -1 : "bound column is missing from its table version";
         if (!IndexType.isPosting(table.getIndexType(index))
                 || predicate != null && (!intervals.hasIntervalFilters() || intervals.isStatic() && intervals.getStaticIntervals().size() == 0)) {
             return false;
@@ -571,31 +590,35 @@ final class AccessPathPlanning {
 
     private void planSubqueries(LogicalPlan plan) throws SqlException {
         final int mark = cursors.size();
-        plan.visitReads(subqueryCollector);
-        for (int i = mark, n = cursors.size(); i < n; i++) {
-            final Subquery subquery = cursors.getQuick(i).getSubquery();
-            if (subqueries.indexOf(subquery) >= 0) {
-                continue;
+        try {
+            plan.visitReads(subqueryCollector);
+            for (int i = mark, n = cursors.size(); i < n; i++) {
+                final Subquery subquery = cursors.getQuick(i).getSubquery();
+                if (subqueries.indexOf(subquery) >= 0) {
+                    continue;
+                }
+                subqueries.add(subquery);
+                final int savedDepth = depth;
+                final boolean wasCapturing = isCapturing;
+                final WindowJoinStep savedStep = pendingStep;
+                final int enclosingFrameLo = operatorPlanning.enterFrame();
+                depth = savedDepth + 1;
+                isCapturing = false;
+                pendingStep = null;
+                try {
+                    operatorPlanning.countSharedConsumers(subquery.getRoot());
+                    walk(subquery.getRoot(), false);
+                } finally {
+                    depth = savedDepth;
+                    isCapturing = wasCapturing;
+                    pendingStep = savedStep;
+                    operatorPlanning.exitFrame(enclosingFrameLo);
+                }
             }
-            subqueries.add(subquery);
-            final int savedDepth = depth;
-            final boolean wasCapturing = isCapturing;
-            final WindowJoinStep savedStep = pendingStep;
-            final int enclosingFrameLo = operatorPlanning.enterFrame();
-            depth = savedDepth + 1;
-            isCapturing = false;
-            pendingStep = null;
-            try {
-                operatorPlanning.countSharedConsumers(subquery.getRoot());
-                walk(subquery.getRoot(), false);
-            } finally {
-                depth = savedDepth;
-                isCapturing = wasCapturing;
-                pendingStep = savedStep;
-                operatorPlanning.exitFrame(enclosingFrameLo);
-            }
+        } finally {
+            cursors.set(mark, cursors.size(), null);
+            cursors.setPos(mark);
         }
-        cursors.setPos(mark);
     }
 
     /**
@@ -926,8 +949,10 @@ final class AccessPathPlanning {
             operatorPlanning.countSharedConsumers(root);
             walk(root, isTimestampRequired);
             operatorPlanning.readUpdateOrder(root);
-        } finally {
             operatorPlanning.settleMasterSides();
+        } catch (Throwable th) {
+            operatorPlanning.clear();
+            throw th;
         }
     }
 }

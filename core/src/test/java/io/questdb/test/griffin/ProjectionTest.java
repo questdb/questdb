@@ -317,6 +317,33 @@ public class ProjectionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDeepStackedSortOverProjectCompilesLinearly() throws Exception {
+        assertMemoryLeak(() -> {
+            createRows(engine, sqlExecutionContext);
+            StringBuilder query = new StringBuilder(
+                    "SELECT p.id AS a, q.id AS b FROM lp_projection p CROSS JOIN (SELECT 10 AS id) q WHERE p.id IS NOT NULL ORDER BY a"
+            );
+            for (int i = 0; i < 24; i++) {
+                final String inner = query.toString();
+                query.setLength(0);
+                if ((i & 1) == 0) {
+                    query.append("SELECT b, a FROM (").append(inner).append(") ORDER BY a");
+                } else {
+                    query.append("SELECT a, b FROM (").append(inner).append(") ORDER BY a");
+                }
+            }
+            assertQuery(query.toString())
+                    .noLeakCheck()
+                    .returns("""
+                            a\tb
+                            1\t10
+                            2\t10
+                            3\t10
+                            """);
+        });
+    }
+
+    @Test
     public void testPruningWindowInputOnlyForward() throws Exception {
         assertMemoryLeak(() -> {
             final String sql = "SELECT prev FROM (SELECT x, x+1 AS adjusted, lag(adjusted) OVER () AS prev FROM long_sequence(3))";

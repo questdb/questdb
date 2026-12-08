@@ -77,6 +77,7 @@ final class GenerationFrame implements Closeable, Mutable {
     final IntList columnReferenceCounts = new IntList();
     final ObjList<BoundExpression> expressions = new ObjList<>();
     final ObjList<Function> functions = new ObjList<>(2);
+    final ObjList<JoinKeyLayout> horizonKeys = new ObjList<>();
     final IntList intListA = new IntList();
     final IntList intListB = new IntList();
     final IntList intListC = new IntList();
@@ -85,10 +86,17 @@ final class GenerationFrame implements Closeable, Mutable {
     final ArrayColumnTypes keyTypes = new ArrayColumnTypes();
     final ListColumnFilter listColumnFilterA = new ListColumnFilter();
     final ListColumnFilter listColumnFilterB = new ListColumnFilter();
+    final IntList masterSymbolColumns = new IntList();
     final GenericRecordMetadata projectionScopeMetadata = new GenericRecordMetadata();
     final ParquetPushdownExtractor pushdown = new ParquetPushdownExtractor(expressions, intListB);
+    final IntList sampleByFirstLastIndexes = new IntList();
+    final IntList sampleByFirstLastKinds = new IntList();
+    final IntList sampleByFirstLastPositions = new IntList();
+    final IntList sampleByGroupByPositions = new IntList();
     final OutputSchema schema = new OutputSchema();
+    final IntList slaveSymbolColumns = new IntList();
     final BitSet symbolAsString = new BitSet();
+    final IntList symbolKeyFlags = new IntList();
     final ArrayColumnTypes valueTypes = new ArrayColumnTypes();
     final IntList windowFunctionPositions = new IntList();
     final ObjObjHashMap<IntList, WindowFactoryGenerator.SortGroup> windowGroups = new ObjObjHashMap<>();
@@ -153,11 +161,12 @@ final class GenerationFrame implements Closeable, Mutable {
 
     GenerationFrame(
             CairoConfiguration configuration,
-            IntList symbolKeyFlags,
-            IntList masterSymbolColumns,
-            IntList slaveSymbolColumns
+            IntList unusedSymbolKeyFlags,
+            IntList unusedMasterSymbolColumns,
+            IntList unusedSlaveSymbolColumns
     ) {
         this.intervals = new IntervalExtractor(configuration);
+        // Frame owns its own symbol-key scratch lists so nested generations never alias CompilerTemporaries.
         this.joinKeys = new JoinKeyLayout(listColumnFilterA, listColumnFilterB, keyTypes, intListA, intListB, symbolAsString,
                 symbolKeyFlags, masterSymbolColumns, slaveSymbolColumns);
     }
@@ -165,9 +174,17 @@ final class GenerationFrame implements Closeable, Mutable {
     @Override
     public void clear() {
         Throwable failure = Misc.clearBestEffort(null, intervals);
+        horizonKeys.clear();
         intListA.clear();
         intListB.clear();
         intListC.clear();
+        masterSymbolColumns.clear();
+        sampleByFirstLastIndexes.clear();
+        sampleByFirstLastKinds.clear();
+        sampleByFirstLastPositions.clear();
+        sampleByGroupByPositions.clear();
+        slaveSymbolColumns.clear();
+        symbolKeyFlags.clear();
         windowFunctionPositions.clear();
         keyTypes.clear();
         valueTypes.clear();

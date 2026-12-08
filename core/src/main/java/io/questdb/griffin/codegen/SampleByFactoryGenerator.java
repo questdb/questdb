@@ -92,13 +92,9 @@ final class SampleByFactoryGenerator {
     private final AggregateFactoryGenerator aggregateGenerator;
     private final BytecodeAssembler asm;
     private final SqlCodeGenerator codeGenerator;
-    private final IntList columnIndexes;
     private final CairoConfiguration configuration;
     private final EntityColumnFilter entityColumnFilter;
-    private final IntList firstLastKinds;
-    private final IntList firstLastPositions;
     private final FunctionInstantiator functionInstantiator;
-    private final IntList groupByFunctionPositions;
     private final SortFactoryGenerator sortGenerator;
 
     SampleByFactoryGenerator(
@@ -109,10 +105,10 @@ final class SampleByFactoryGenerator {
             EntityColumnFilter entityColumnFilter,
             SortFactoryGenerator sortGenerator,
             AggregateFactoryGenerator aggregateGenerator,
-            IntList columnIndexes,
-            IntList firstLastKinds,
-            IntList firstLastPositions,
-            IntList groupByFunctionPositions
+            IntList unusedColumnIndexes,
+            IntList unusedFirstLastKinds,
+            IntList unusedFirstLastPositions,
+            IntList unusedGroupByFunctionPositions
     ) {
         this.configuration = configuration;
         this.aggregateGenerator = aggregateGenerator;
@@ -121,10 +117,6 @@ final class SampleByFactoryGenerator {
         this.asm = asm;
         this.entityColumnFilter = entityColumnFilter;
         this.sortGenerator = sortGenerator;
-        this.columnIndexes = columnIndexes;
-        this.firstLastKinds = firstLastKinds;
-        this.firstLastPositions = firstLastPositions;
-        this.groupByFunctionPositions = groupByFunctionPositions;
     }
 
     private static void assignUndefinedType(Function func, int type, SqlExecutionContext context) throws SqlException {
@@ -145,17 +137,17 @@ final class SampleByFactoryGenerator {
         final int fillValueCount = fillModes.size();
         for (int i = 0, n = recordFunctions.size(); i < n; i++) {
             Function function = recordFunctions.getQuick(i);
-            if (function instanceof GroupByFunction) {
+            if (function instanceof GroupByFunction groupByFunction) {
                 assert fillIndex < fillValueCount;
                 final FillMode fillMode = fillModes.getQuick(fillIndex++);
                 if (fillMode == FillMode.NULL) {
-                    final Function placeholder = GroupByUtils.nullFillConstant(function.getType());
+                    final Function placeholder = GroupByUtils.nullFillConstant(groupByFunction.getType());
                     assert placeholder != null;
                     placeholderFunctions.add(placeholder);
                 } else if (fillMode == FillMode.PREV) {
-                    placeholderFunctions.add(function);
+                    placeholderFunctions.add(groupByFunction);
                 } else if (fillMode == FillMode.LINEAR) {
-                    GroupByFunction interpolation = InterpolationGroupByFunction.newInstance((GroupByFunction) function);
+                    GroupByFunction interpolation = InterpolationGroupByFunction.newInstance(groupByFunction);
                     placeholderFunctions.add(interpolation);
                     groupByFunctions.set(fillIndex - 1, interpolation);
                     recordFunctions.set(i, interpolation);
@@ -391,16 +383,7 @@ final class SampleByFactoryGenerator {
             if (!isTransferred) {
                 Misc.freeObjList(fillValues, th);
                 Misc.freeObjList(constantFills, th);
-                Misc.free(fillFromFunc, th);
-                if (fillToFunc != fillFromFunc) {
-                    Misc.free(fillToFunc, th);
-                }
-                if (offsetFunc != fillFromFunc && offsetFunc != fillToFunc) {
-                    Misc.free(offsetFunc, th);
-                }
-                if (tzFunc != fillFromFunc && tzFunc != fillToFunc && tzFunc != offsetFunc) {
-                    Misc.free(tzFunc, th);
-                }
+                GroupByUtils.freeSampleByTemporalFunctionsBestEffort(th, tzFunc, offsetFunc, fillFromFunc, fillToFunc);
                 Misc.free(groupByFactory, th);
             }
             throw th;
@@ -447,6 +430,7 @@ final class SampleByFactoryGenerator {
             final ArrayColumnTypes valueTypes = frame.valueTypes;
             final int fillCount = fillModes.size();
             if (algorithm == SampleByPlan.Algorithm.INTERPOLATE) {
+                assert fillConstants == null;
                 isTransferred = true;
                 return new SampleByInterpolateRecordCursorFactory(
                         asm,
@@ -474,6 +458,7 @@ final class SampleByFactoryGenerator {
                 );
             }
             if (algorithm == SampleByPlan.Algorithm.FIRST_LAST_INDEX) {
+                assert fillConstants == null;
                 final SingleSymbolFilter symbolFilter = base.convertToSampleByIndexPageFrameCursorFactory();
                 if (symbolFilter == null) {
                     throw new IllegalStateException("SAMPLE BY base does not read a symbol index");
@@ -492,6 +477,7 @@ final class SampleByFactoryGenerator {
                 );
             }
             if (algorithm == SampleByPlan.Algorithm.FILL_NONE) {
+                assert fillConstants == null;
                 if (keyTypes.getColumnCount() == 0) {
                     isTransferred = true;
                     return new SampleByFillNoneNotKeyedRecordCursorFactory(
@@ -584,8 +570,8 @@ final class SampleByFactoryGenerator {
     }
 
     /**
-     * Consumes the function: a constant bound in a constant timezone converts now, any other bound converts once
-     * it and the timezone have their per-execution values.
+     * Consumes the function on entry, including on failure: a constant bound in a constant timezone converts now,
+     * any other bound converts once it and the timezone have their per-execution values.
      */
     private Function toSampleByUtc(
             Function function,
@@ -600,24 +586,32 @@ final class SampleByFactoryGenerator {
         if (function == driver.getTimestampConstantNull()) {
             return function;
         }
-        if (function.isConstant() && timezone.isConstant()) {
-            final CharSequence zone = timezone.getStrA(null);
-            final long timestamp = driver.from(function.getTimestamp(null), ColumnType.getTimestampType(function.getType()));
-            if (zone == null || timestamp == Numbers.LONG_NULL) {
-                return function;
-            }
-            final long utc = driver.toUTC(timestamp, driver.getTimezoneRules(DateLocaleFactory.EN_LOCALE, zone));
-            Misc.free(function);
-            return TimestampConstant.newInstance(utc, timestampType);
-        }
-        final Function zone = functionInstantiator.instantiate(plan.getTimezone(), input, metadata, executionContext);
+        Function zone = null;
         try {
+            if (function.isConstant() && timezone.isConstant()) {
+                final CharSequence zoneName = timezone.getStrA(null);
+                final long timestamp = driver.from(function.getTimestamp(null), ColumnType.getTimestampType(function.getType()));
+                if (zoneName == null || timestamp == Numbers.LONG_NULL) {
+                    return function;
+                }
+                final long utc = driver.toUTC(timestamp, driver.getTimezoneRules(DateLocaleFactory.EN_LOCALE, zoneName));
+                final Function converted = TimestampConstant.newInstance(utc, timestampType);
+                final Function original = function;
+                function = null;
+                Misc.free(original);
+                return converted;
+            }
+            zone = functionInstantiator.instantiate(plan.getTimezone(), input, metadata, executionContext);
             assignUndefinedType(zone, STRING, executionContext);
+            final Function result = new SampleByUtcBoundFunction(function, zone, plan.getTimezonePosition(), timestampType);
+            function = null;
+            zone = null;
+            return result;
         } catch (Throwable th) {
             Misc.free(zone, th);
+            Misc.free(function, th);
             throw th;
         }
-        return new SampleByUtcBoundFunction(function, zone, plan.getTimezonePosition(), timestampType);
     }
 
     /**
@@ -668,7 +662,7 @@ final class SampleByFactoryGenerator {
 
             final int columnCount = metadata.getColumnCount();
             final int keyCount = ((GroupingPlan) LogicalPlans.skipFilters(plan.getChild())).getGroupingExpressions().size();
-            final IntList columnToEntry = columnIndexes;
+            final IntList columnToEntry = frame.intListC;
             columnToEntry.setAll(columnCount, -1);
             for (int i = 0; i < entryCount; i++) {
                 columnToEntry.setQuick(input.getColumnIndexById(plan.getTargetColumnIds().getQuick(i)), i);
@@ -720,16 +714,7 @@ final class SampleByFactoryGenerator {
             if (!isTransferred) {
                 Misc.freeObjList(values, th);
                 Misc.freeObjList(constants, th);
-                Misc.free(from, th);
-                if (to != from) {
-                    Misc.free(to, th);
-                }
-                if (offset != from && offset != to) {
-                    Misc.free(offset, th);
-                }
-                if (timezone != from && timezone != to && timezone != offset) {
-                    Misc.free(timezone, th);
-                }
+                GroupByUtils.freeSampleByTemporalFunctionsBestEffort(th, timezone, offset, from, to);
                 Misc.free(groupByFactory, th);
             }
             throw th;
@@ -792,8 +777,12 @@ final class SampleByFactoryGenerator {
                     : functionInstantiator.instantiate(plan.getTo(), input, baseMetadata, executionContext);
             assignUndefinedType(to, timestampType, executionContext);
             if (plan.getAlgorithm() != SampleByPlan.Algorithm.INTERPOLATE && plan.getTimezone() != null && CommonUtils.isSubDayUnit(plan.getPeriodUnit())) {
-                from = toSampleByUtc(from, plan, input, baseMetadata, timezone, driver, timestampType, executionContext);
-                to = toSampleByUtc(to, plan, input, baseMetadata, timezone, driver, timestampType, executionContext);
+                final Function rawFrom = from;
+                from = null;
+                from = toSampleByUtc(rawFrom, plan, input, baseMetadata, timezone, driver, timestampType, executionContext);
+                final Function rawTo = to;
+                to = null;
+                to = toSampleByUtc(rawTo, plan, input, baseMetadata, timezone, driver, timestampType, executionContext);
             }
             final TimestampSampler sampler = TimestampSamplerFactory.getInstance(driver, plan.getStride(), plan.getPeriodUnit(), plan.getPeriodUnitPosition());
 
@@ -812,17 +801,22 @@ final class SampleByFactoryGenerator {
             AggregateFactoryGenerator.instantiateAggregates(plan, input, baseMetadata, functionInstantiator, executionContext, aggregates, records, valueTypes);
             AggregateFactoryGenerator.layOutColumnKeys(plan, input, baseMetadata, records, keyTypes, valueTypes, listColumnFilterA, frame.intListA);
             final int fillCount = plan.getFillModes().size();
-            fillConstants = new ObjList<>(fillCount);
-            fillConstants.setPos(fillCount);
-            for (int k = 0, n = Math.min(fillCount, aggregates.size()); k < n; k++) {
-                final BoundExpression value = plan.getFillValues().getQuick(k);
-                if (value != null) {
-                    fillConstants.setQuick(k, functionInstantiator.instantiate(value, input, baseMetadata, executionContext));
+            if (plan.getAlgorithm() == SampleByPlan.Algorithm.FILL_VALUE) {
+                fillConstants = new ObjList<>(fillCount);
+                fillConstants.setPos(fillCount);
+                for (int k = 0, n = Math.min(fillCount, aggregates.size()); k < n; k++) {
+                    final BoundExpression value = plan.getFillValues().getQuick(k);
+                    if (value != null) {
+                        fillConstants.setQuick(k, functionInstantiator.instantiate(value, input, baseMetadata, executionContext));
+                    }
                 }
             }
             final GenericRecordMetadata metadata = new GenericRecordMetadata();
             final boolean isFirstLast = plan.getAlgorithm() == SampleByPlan.Algorithm.FIRST_LAST_INDEX;
-            final IntList firstLastIndexes = columnIndexes;
+            final IntList firstLastIndexes = frame.sampleByFirstLastIndexes;
+            final IntList firstLastKinds = frame.sampleByFirstLastKinds;
+            final IntList firstLastPositions = frame.sampleByFirstLastPositions;
+            final IntList groupByFunctionPositions = frame.sampleByGroupByPositions;
             firstLastIndexes.clear();
             firstLastKinds.clear();
             firstLastPositions.clear();
@@ -881,16 +875,7 @@ final class SampleByFactoryGenerator {
                 Misc.freeObjList(records, th);
                 Misc.freeObjList(fillConstants, th);
                 Misc.free(base, th);
-                Misc.free(timezone, th);
-                if (offset != timezone) {
-                    Misc.free(offset, th);
-                }
-                if (from != timezone && from != offset) {
-                    Misc.free(from, th);
-                }
-                if (to != timezone && to != offset && to != from) {
-                    Misc.free(to, th);
-                }
+                GroupByUtils.freeSampleByTemporalFunctionsBestEffort(th, timezone, offset, from, to);
             }
             throw th;
         }
