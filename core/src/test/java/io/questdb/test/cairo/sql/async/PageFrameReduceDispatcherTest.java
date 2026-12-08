@@ -3608,6 +3608,132 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testQuiesceFastPathSkipsPublicationWhenAllDispatchedOrWindowFull() throws Exception {
+        // Under a quiescing dispatcher on a non-fiber owner with laneCount == 0, completion-tracked
+        // next() must skip tryAcquirePublication() and avoid cancelling when either:
+        // (a) the sequence already dispatched every task (dispatchStartTaskIndex >= taskCount), or
+        // (b) the dispatch window is full (dispatchStartTaskIndex - collectedTaskCount >= limit).
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE tab2 AS (
+                        SELECT x, timestamp_sequence(0, 1_000_000) AS ts
+                        FROM long_sequence(400)
+                    ) TIMESTAMP(ts)
+                    """);
+            execute("""
+                    CREATE TABLE tab10 AS (
+                        SELECT x, timestamp_sequence(0, 1_000_000) AS ts
+                        FROM long_sequence(2_000)
+                    ) TIMESTAMP(ts)
+                    """);
+            drainWalQueue();
+            sqlExecutionContext.changePageFrameSizes(200, 200);
+            final PageFrameReduceDispatcher previousDispatcher = engine.getMessageBus().getPageFrameReduceDispatcher();
+            try {
+                for (boolean isAllDispatched : new boolean[]{true, false}) {
+                    final String tableName = isAllDispatched ? "tab2" : "tab10";
+                    final int expectedTaskCount = isAllDispatched ? 2 : 10;
+                    final int postQuiesceLimit = isAllDispatched ? 2 : 1;
+                    final FiberRuntime runtime = new FiberRuntime(1);
+                    final PageFrameReduceDispatcher dispatcher = new PageFrameReduceDispatcher(
+                            engine,
+                            engine.getMessageBus(),
+                            runtime
+                    );
+                    final PageFrameSequence<StatefulAtom> sequence = new PageFrameSequence<>(
+                            engine,
+                            configuration,
+                            engine.getMessageBus(),
+                            new StatefulAtom() {
+                            },
+                            (_, _, task, _, _) -> {
+                                task.populateFrameMemory();
+                                task.setFilteredRowCount(task.getFrameRowCount());
+                            },
+                            () -> new PageFrameReduceTask(configuration, MemoryTag.NATIVE_OFFLOAD),
+                            1,
+                            PageFrameReduceTask.TYPE_HASH_JOIN,
+                            true
+                    );
+                    try (RecordCursorFactory tableFactory = select(tableName)) {
+                        engine.getMessageBus().setPageFrameReduceDispatcher(null);
+                        engine.getMessageBus().setPageFrameReduceDispatcher(dispatcher);
+                        sequence.of(tableFactory, sqlExecutionContext, null, PartitionFrameCursorFactory.ORDER_ASC);
+                        long heldCursor = -1;
+                        try {
+                            sequence.prepareForDispatch();
+                            Assert.assertEquals(expectedTaskCount, sequence.getTaskCount());
+                            // Dispatch frames 0 and 1, reduce frame 0 via owner steal, then reduce frame 1 via dispatcher.
+                            heldCursor = sequence.next(2, false);
+                            Assert.assertEquals(0, heldCursor);
+                            Assert.assertEquals(2, sequence.getDispatchedFrameCount());
+
+                            final int shard = sequence.getShard();
+                            final long deadline = System.nanoTime() + 5_000_000_000L;
+                            while (sequence.getReduceFinishedCounter().get() < 2) {
+                                Assert.assertTrue("frame 1 was not reduced", System.nanoTime() < deadline);
+                                dispatcher.consumeOrdered(
+                                        -1,
+                                        engine.getMessageBus().getPageFrameReduceQueue(shard),
+                                        engine.getMessageBus().getPageFrameReduceSubSeq(shard),
+                                        null
+                                );
+                                runtime.drain(8);
+                                Os.pause();
+                            }
+
+                            sequence.collect(heldCursor, false);
+                            heldCursor = -1;
+
+                            runtime.beginQuiesce();
+                            final long pubBefore = engine.getMessageBus().getPageFrameReducePubSeq(shard).current();
+
+                            // The dispatcher already reduced frame 1; the fast-path skips tryAcquirePublication() without cancelling.
+                            heldCursor = sequence.next(postQuiesceLimit, false);
+                            Assert.assertEquals(1, heldCursor);
+                            Assert.assertTrue(sequence.isActive());
+                            Assert.assertEquals(1, sequence.getTask(heldCursor).getFrameIndex());
+                            Assert.assertEquals(200, sequence.getTask(heldCursor).getFrameRowCount());
+                            Assert.assertEquals(pubBefore, engine.getMessageBus().getPageFrameReducePubSeq(shard).current());
+
+                            sequence.collect(heldCursor, false);
+                            heldCursor = -1;
+
+                            if (!isAllDispatched) {
+                                // Frame 2 still needs dispatch: next() calls tryAcquirePublication() and cancels on quiesce.
+                                try {
+                                    sequence.next(postQuiesceLimit, false);
+                                    Assert.fail("next() for frame 2 must cancel on quiesce");
+                                } catch (CairoException e) {
+                                    TestUtils.assertContains(e.getFlyweightMessage(), "cancelled by user");
+                                    Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_CANCELLED, e.getInterruptionReason());
+                                }
+                                Assert.assertFalse(sequence.isActive());
+                            }
+                            Assert.assertEquals(0, sequence.getLocalReduceCount());
+                            Assert.assertEquals(pubBefore, engine.getMessageBus().getPageFrameReducePubSeq(shard).current());
+                        } finally {
+                            if (heldCursor > -1) {
+                                sequence.collect(heldCursor, true);
+                            }
+                            sequence.await();
+                            sequence.reset();
+                        }
+                    } finally {
+                        Misc.free(sequence);
+                        close(runtime);
+                        Misc.free(dispatcher);
+                    }
+                }
+            } finally {
+                engine.getMessageBus().setPageFrameReduceDispatcher(null);
+                engine.getMessageBus().setPageFrameReduceDispatcher(previousDispatcher);
+                sqlExecutionContext.restoreToDefaultPageFrameSizes();
+            }
+        });
+    }
+
+    @Test
     public void testQuiesceMidReadStopsDispatchAhead() throws Exception {
         assertMemoryLeak(() -> {
             execute("""

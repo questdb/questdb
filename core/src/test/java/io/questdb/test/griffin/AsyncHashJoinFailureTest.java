@@ -381,8 +381,8 @@ public class AsyncHashJoinFailureTest extends AbstractCairoTest {
     public void testNonCriticalLaterFrameErrorDoesNotFailLimit() throws Exception {
         // Each probe row matches 2 build rows, so frame 0 (16 probe rows -> 32 joined rows) alone
         // satisfies LIMIT 20. Because firstWindow sizes by probe rows (16 < 20), frames 0 and 1
-        // dispatch together. A worker fails frame 1 with a non-critical error before the owner
-        // finishes frame 0: completion-tracked mode must NOT cancel frame 0, so LIMIT 20 returns
+        // dispatch together. Another thread fails frame 1 with a non-critical error before frame 0
+        // finishes: completion-tracked mode must NOT cancel frame 0, so LIMIT 20 returns
         // exact rows matching the serial plan, while reading without LIMIT throws the exact error,
         // releases everything, and allows factory reuse.
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 8);
@@ -406,7 +406,6 @@ public class AsyncHashJoinFailureTest extends AbstractCairoTest {
                 final AtomicBoolean isFailureArmed = new AtomicBoolean(true);
                 final CountDownLatch frame1Failed = new CountDownLatch(1);
                 final AtomicReference<AsyncHashJoinRecordCursorFactory> joinRef = new AtomicReference<>();
-                final Thread owner = Thread.currentThread();
                 TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
                     @Override
                     public boolean onGet(Record rec, int count) {
@@ -418,7 +417,7 @@ public class AsyncHashJoinFailureTest extends AbstractCairoTest {
                             frame1Failed.countDown();
                             throw CairoException.nonCritical().put("injected non-critical error at v=").put(v);
                         }
-                        if (v == 16 && Thread.currentThread() == owner && joinRef.get() != null) {
+                        if (v == 16 && joinRef.get() != null) {
                             try {
                                 Assert.assertTrue("worker did not fail frame 1", frame1Failed.await(30, TimeUnit.SECONDS));
                             } catch (InterruptedException e) {

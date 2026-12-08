@@ -65,6 +65,7 @@ import io.questdb.griffin.engine.table.parquet.ParquetDecoder;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.mp.MCSequence;
+import io.questdb.mp.MPSequence;
 import io.questdb.mp.RingQueue;
 import io.questdb.mp.SCSequence;
 import io.questdb.std.FlyweightMessageContainer;
@@ -468,6 +469,86 @@ public class PageFrameSequenceTest extends AbstractCairoTest {
                     Assert.assertEquals(AHEAD_FRAME_COUNT, ownerRuns.get());
                     Assert.assertEquals(0, sequence.getLocalReduceCount());
                 } finally {
+                    sequence.await();
+                    sequence.reset();
+                }
+            } finally {
+                sqlExecutionContext.restoreToDefaultPageFrameSizes();
+            }
+        });
+    }
+
+    @Test
+    public void testCompletionTrackedDispatchAheadWithLanesPublishesStagedTaskWhenWindowFull() throws Exception {
+        // With laneCount = 2 and a full dispatch window of 4 (tasks 0..1 published, tasks 2..3
+        // staged so dispatchStartTaskIndex == 4 == limit), reducing task 0 with laneRowBudget = 0
+        // frees lane 0 without claiming task 2. A subsequent dispatchAhead(4) must bypass the
+        // laneCount == 0 fast-path and publish owned staged task 2 to reducePubSeq.
+        assertMemoryLeak(() -> {
+            createAheadFramesTable(engine, sqlExecutionContext);
+            final AtomicInteger reducedRuns = new AtomicInteger();
+            try (
+                    RecordCursorFactory factory = select("f");
+                    PageFrameSequence<StatefulAtom> sequence = new PageFrameSequence<>(
+                            engine,
+                            configuration,
+                            engine.getMessageBus(),
+                            new StatefulAtom() {
+                            },
+                            (_, _, task, _, _) -> {
+                                reducedRuns.incrementAndGet();
+                                task.populateFrameMemory();
+                                task.setFilteredRowCount(task.getFrameRowCount());
+                            },
+                            () -> new PageFrameReduceTask(configuration, MemoryTag.NATIVE_OFFLOAD),
+                            2,
+                            PageFrameReduceTask.TYPE_GROUP_BY
+                    );
+                    PageFrameMemoryRecord record = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
+                    PageFrameMemoryRecord workerRecord = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
+                    SqlExecutionCircuitBreakerWrapper circuitBreaker = new SqlExecutionCircuitBreakerWrapper(
+                            engine,
+                            configuration.getCircuitBreakerConfiguration()
+                    )
+            ) {
+                sequence.setLaneCount(2);
+                sequence.of(factory, sqlExecutionContext, null, ORDER_ASC);
+                PageFrameSequence.setLaneRowBudgetForTesting(0);
+                try {
+                    sequence.prepareForDispatch();
+                    final int shard = sequence.getShard();
+                    final MPSequence pubSeq = engine.getMessageBus().getPageFrameReducePubSeq(shard);
+                    final MCSequence subSeq = engine.getMessageBus().getPageFrameReduceSubSeq(shard);
+                    final RingQueue<PageFrameReduceTask> queue = engine.getMessageBus().getPageFrameReduceQueue(shard);
+
+                    final long pubInitial = pubSeq.current();
+                    sequence.dispatchAhead(4);
+                    // dispatchAhead() publishes tasks 0 and 1 into free lanes 0 and 1 and stages tasks 2 and 3 behind them.
+                    Assert.assertEquals(4, sequence.getDispatchedFrameCount());
+                    Assert.assertEquals(pubInitial + 2, pubSeq.current());
+                    Assert.assertEquals(0, reducedRuns.get());
+
+                    // Reduce task 0 with laneRowBudget = 0 so lane 0 frees without claiming staged task 2.
+                    Assert.assertFalse(PageFrameReduceJob.consumeQueue(queue, subSeq, workerRecord, circuitBreaker, null));
+                    Assert.assertEquals(1, reducedRuns.get());
+                    Assert.assertEquals(pubInitial + 2, pubSeq.current());
+
+                    // The dispatch window is full (dispatchStartTaskIndex == 4 == limit), yet dispatchAhead(4)
+                    // must publish owned staged task 2 onto the freed lane 0.
+                    sequence.dispatchAhead(4);
+                    Assert.assertEquals(pubInitial + 3, pubSeq.current());
+                    Assert.assertEquals(4, sequence.getDispatchedFrameCount());
+                    Assert.assertEquals(1, reducedRuns.get());
+
+                    // Draining all frames completes every frame in order with zero local reductions.
+                    for (int f = 0; f < AHEAD_FRAME_COUNT; f++) {
+                        sequence.collect(nextFrame(sequence, 4, record, f), false);
+                    }
+                    Assert.assertEquals(AHEAD_FRAME_COUNT, sequence.getDispatchedFrameCount());
+                    Assert.assertEquals(AHEAD_FRAME_COUNT, reducedRuns.get());
+                    Assert.assertEquals(0, sequence.getLocalReduceCount());
+                } finally {
+                    PageFrameSequence.setLaneRowBudgetForTesting(-1);
                     sequence.await();
                     sequence.reset();
                 }
