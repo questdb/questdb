@@ -1357,6 +1357,138 @@ public class TableNameRegistryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSharedTableIdDropConcurrentWalRenameUpdatesIndexedToken() throws Exception {
+        assertMemoryLeak(() -> {
+            final int sharedId1 = 1_900;
+            final int sharedId2 = 1_901;
+            final AtomicReference<TableToken> pausedCandidate = new AtomicReference<>();
+            final AtomicReference<SOCountDownLatch> enteredLatchRef = new AtomicReference<>();
+            final AtomicReference<SOCountDownLatch> proceedLatchRef = new AtomicReference<>();
+
+            engine.closeNameRegistry();
+            try (TableNameRegistryRW registry = new TableNameRegistryRW(
+                    engine,
+                    new TableFlagResolverImpl(configuration.getSystemTableNamePrefix().toString())
+            ) {
+                @Override
+                protected void onBeforeSharedTableIdReplace(TableToken candidate) {
+                    final SOCountDownLatch entered = enteredLatchRef.get();
+                    final SOCountDownLatch proceed = proceedLatchRef.get();
+                    if (entered != null && proceed != null && pausedCandidate.compareAndSet(null, candidate)) {
+                        entered.countDown();
+                        proceed.await();
+                    }
+                }
+            }) {
+                registry.reload();
+
+                // Case 1: WAL tables A and B share sharedId1. While dropTable(A) pauses before
+                // installing B into tableIdToTableTokenMap, rename B -> bRenamed. dropTable(A)
+                // must advance the indexed token to bRenamed in place without exposing null.
+                final TableToken a1 = registry.lockTableName("wr_a1", "wr_a1~", sharedId1, true, false, true);
+                registry.registerName(a1);
+                final TableToken b1 = registry.lockTableName("wr_b1", "wr_b1~", sharedId1, true, false, true);
+                registry.registerName(b1);
+                Assert.assertSame(a1, registry.getTableTokenByTableId(sharedId1));
+
+                final SOCountDownLatch entered1 = new SOCountDownLatch(1);
+                final SOCountDownLatch proceed1 = new SOCountDownLatch(1);
+                enteredLatchRef.set(entered1);
+                proceedLatchRef.set(proceed1);
+
+                final AtomicBoolean isDone = new AtomicBoolean(false);
+                final AtomicInteger observedNulls = new AtomicInteger();
+                final AtomicReference<Throwable> threadError = new AtomicReference<>();
+
+                final Thread poller = new Thread(() -> {
+                    try {
+                        while (!isDone.get()) {
+                            if (registry.getTableTokenByTableId(sharedId1) == null) {
+                                observedNulls.incrementAndGet();
+                                break;
+                            }
+                            Os.pause();
+                        }
+                    } catch (Throwable t) {
+                        threadError.set(t);
+                    } finally {
+                        Path.clearThreadLocals();
+                    }
+                });
+                final Thread dropA1 = new Thread(() -> {
+                    try {
+                        Assert.assertTrue(registry.dropTable(a1));
+                    } catch (Throwable t) {
+                        threadError.set(t);
+                    } finally {
+                        Path.clearThreadLocals();
+                    }
+                });
+                poller.start();
+                dropA1.start();
+
+                entered1.await();
+                Assert.assertSame(b1, pausedCandidate.get());
+                final TableToken b1Renamed = registry.rename("wr_b1", "wr_b1_renamed", b1);
+                Assert.assertSame(a1, registry.getTableTokenByTableId(sharedId1));
+                proceed1.countDown();
+                dropA1.join();
+                isDone.set(true);
+                poller.join();
+
+                if (threadError.get() != null) {
+                    throw new RuntimeException(threadError.get());
+                }
+                Assert.assertEquals("getTableTokenByTableId returned null during shared-ID drop + WAL rename", 0, observedNulls.get());
+                Assert.assertSame(b1Renamed, registry.getTableTokenByTableId(sharedId1));
+                Assert.assertTrue(registry.dropTable(b1Renamed));
+                Assert.assertNull(registry.getTableTokenByTableId(sharedId1));
+                registry.purgeToken(a1);
+                registry.purgeToken(b1Renamed);
+
+                // Case 2: WAL tables A and B share sharedId2. While dropTable(A) pauses before
+                // installing B, rename B -> bRenamed and then drop bRenamed. dropTable(A) must
+                // observe bRenamed dropped and leave sharedId2 unmapped.
+                pausedCandidate.set(null);
+                final SOCountDownLatch entered2 = new SOCountDownLatch(1);
+                final SOCountDownLatch proceed2 = new SOCountDownLatch(1);
+                enteredLatchRef.set(entered2);
+                proceedLatchRef.set(proceed2);
+
+                final TableToken a2 = registry.lockTableName("wr_a2", "wr_a2~", sharedId2, true, false, true);
+                registry.registerName(a2);
+                final TableToken b2 = registry.lockTableName("wr_b2", "wr_b2~", sharedId2, true, false, true);
+                registry.registerName(b2);
+
+                final Thread dropA2 = new Thread(() -> {
+                    try {
+                        Assert.assertTrue(registry.dropTable(a2));
+                    } catch (Throwable t) {
+                        threadError.set(t);
+                    } finally {
+                        Path.clearThreadLocals();
+                    }
+                });
+                dropA2.start();
+
+                entered2.await();
+                Assert.assertSame(b2, pausedCandidate.get());
+                final TableToken b2Renamed = registry.rename("wr_b2", "wr_b2_renamed", b2);
+                Assert.assertTrue(registry.dropTable(b2Renamed));
+                proceed2.countDown();
+                dropA2.join();
+
+                if (threadError.get() != null) {
+                    throw new RuntimeException(threadError.get());
+                }
+                Assert.assertNull(registry.getTableTokenByTableId(sharedId2));
+                registry.purgeToken(a2);
+                registry.purgeToken(b2Renamed);
+            }
+        });
+    }
+
+    @Test
     public void testSharedTableIdDropRecoversWhenReplacementDroppedConcurrently() throws Exception {
         assertMemoryLeak(() -> {
             final int nonWalSharedId = 1_800;

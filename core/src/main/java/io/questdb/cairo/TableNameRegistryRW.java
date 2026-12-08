@@ -300,19 +300,32 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
         }
     }
 
-    private void reindexSharedTableId(int tableId) {
+    private void reindexSharedTableId(int tableId, @Nullable TableToken published) {
         for (; ; ) {
-            final TableToken replacement = findLiveTokenByTableId(tableId);
-            if (replacement == null || tableIdToTableTokenMap.putIfAbsent(tableId, replacement) != null) {
+            if (published == null) {
+                published = findLiveTokenByTableId(tableId);
+                if (published == null || tableIdToTableTokenMap.putIfAbsent(tableId, published) != null) {
+                    return;
+                }
+            }
+            final ReverseTableMapItem current = dirNameToTableTokenMap.get(published.getDirName());
+            if (current != null && !current.isDropped() && current.getToken().getTableId() == tableId) {
+                final TableToken currentToken = current.getToken();
+                if (currentToken.equals(published)) {
+                    return;
+                }
+                // A concurrent WAL rename updated the token under the same dirName.
+                // Replace the index entry in place without a null window, then re-verify.
+                if (!tableIdToTableTokenMap.replace(tableId, published, currentToken)) {
+                    return;
+                }
+                published = currentToken;
+                continue;
+            }
+            if (!tableIdToTableTokenMap.remove(tableId, published)) {
                 return;
             }
-            final ReverseTableMapItem current = dirNameToTableTokenMap.get(replacement.getDirName());
-            if (current != null && !current.isDropped()) {
-                return;
-            }
-            if (!tableIdToTableTokenMap.remove(tableId, replacement)) {
-                return;
-            }
+            published = null;
         }
     }
 
@@ -414,16 +427,13 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
             if (replacement != null) {
                 onBeforeSharedTableIdReplace(replacement);
                 if (tableIdToTableTokenMap.replace(tableId, indexedToken, replacement)) {
-                    final ReverseTableMapItem current = dirNameToTableTokenMap.get(replacement.getDirName());
-                    if ((current == null || current.isDropped()) && tableIdToTableTokenMap.remove(tableId, replacement)) {
-                        reindexSharedTableId(tableId);
-                    }
+                    reindexSharedTableId(tableId, replacement);
                 }
                 return;
             }
         }
         if (tableIdToTableTokenMap.remove(tableId, indexedToken) && hasSharedTableIds) {
-            reindexSharedTableId(tableId);
+            reindexSharedTableId(tableId, null);
         }
     }
 }
