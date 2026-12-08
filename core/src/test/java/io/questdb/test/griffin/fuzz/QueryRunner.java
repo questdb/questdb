@@ -1834,12 +1834,12 @@ public class QueryRunner {
      * the query returns, where every side must raise it.
      */
     private boolean isCleanWithSerialWindowJoin(String sql, boolean usesParquet, boolean deterministic) {
-        final boolean wasParallelWindowJoinEnabled = executionContext.isParallelWindowJoinEnabled();
+        final boolean isParallelWindowJoinEnabled = executionContext.isParallelWindowJoinEnabled();
         executionContext.setParallelWindowJoinEnabled(false);
         try {
             return runOnce(sql, rowsSerial, usesParquet, deterministic).failure == null;
         } finally {
-            executionContext.setParallelWindowJoinEnabled(wasParallelWindowJoinEnabled);
+            executionContext.setParallelWindowJoinEnabled(isParallelWindowJoinEnabled);
         }
     }
 

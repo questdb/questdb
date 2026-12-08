@@ -82,12 +82,12 @@ public class WindowJoinLimitOverflowTest extends AbstractCairoTest {
             assertLimitOverAsyncWindowJoin("SELECT sym, sum(d) FROM s_p GROUP BY sym LIMIT 1", "Async Group By", false);
             assertLimitOverAsyncWindowJoin("SELECT ts, sum(d) OVER (ORDER BY ts) FROM s_p LIMIT 1", "Window", false);
             // The serial WINDOW JOIN computes a row's aggregates only when the LIMIT reads it.
-            final boolean wasParallelWindowJoinEnabled = sqlExecutionContext.isParallelWindowJoinEnabled();
+            final boolean isParallelWindowJoinEnabled = sqlExecutionContext.isParallelWindowJoinEnabled();
             sqlExecutionContext.setParallelWindowJoinEnabled(false);
             try {
                 assertLimitOverAsyncWindowJoin(WINDOW_JOIN + FRAME + " ORDER BY e0 LIMIT 2", "Window Join", false);
             } finally {
-                sqlExecutionContext.setParallelWindowJoinEnabled(wasParallelWindowJoinEnabled);
+                sqlExecutionContext.setParallelWindowJoinEnabled(isParallelWindowJoinEnabled);
             }
         });
     }
@@ -136,14 +136,14 @@ public class WindowJoinLimitOverflowTest extends AbstractCairoTest {
             final QueryRunner.Result result = runWithRePassOverflow(sql, RE_PASS_TOLERATIONS.length + 1);
             Assert.assertFalse(result.isFailed() || result.isSkipped());
             // The serial WINDOW JOIN computes only the rows the LIMIT reads, so an overflow on a re-pass is a defect.
-            final boolean wasParallelWindowJoinEnabled = sqlExecutionContext.isParallelWindowJoinEnabled();
+            final boolean isParallelWindowJoinEnabled = sqlExecutionContext.isParallelWindowJoinEnabled();
             sqlExecutionContext.setParallelWindowJoinEnabled(false);
             try {
                 for (int i = 0; i < RE_PASS_DEFECTS.length; i++) {
                     assertRePassDefect(sql, i + 1, RE_PASS_DEFECTS[i]);
                 }
             } finally {
-                sqlExecutionContext.setParallelWindowJoinEnabled(wasParallelWindowJoinEnabled);
+                sqlExecutionContext.setParallelWindowJoinEnabled(isParallelWindowJoinEnabled);
             }
         });
     }
