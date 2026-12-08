@@ -1577,22 +1577,52 @@ public class CheckpointTest extends AbstractCairoTest {
 
     @Test
     public void testCheckpointRestoreLeavesDeltaActiveNativePartitionWithoutCatalog() throws Exception {
-        assertRestoreLeavesDeltaActivePartition(false, false, "[s.d, s.pc0.0.0, s.pc1.0.0, s.pci, s.pv.0, ts.d, v.d]");
+        assertRestoreLeavesDeltaActivePartition(false, false, false, "[s.d, s.pc0.0.0, s.pc1.0.0, s.pci, s.pv.0, ts.d, v.d]");
+    }
+
+    @Test
+    public void testCheckpointRestoreLeavesDeltaActiveNativePartitionWithoutCatalogRebuildingIndexes() throws Exception {
+        assertRestoreLeavesDeltaActivePartition(false, false, true, "[s.d, s.pc0.0.0, s.pc1.0.0, s.pci, s.pv.0, ts.d, v.d]");
     }
 
     @Test
     public void testCheckpointRestoreLeavesDeltaActiveParquetPartitionWithoutCatalog() throws Exception {
-        assertRestoreLeavesDeltaActivePartition(true, false, "[_pm, data.parquet, s.pc0.0.0, s.pc1.0.0, s.pci, s.pv.0]");
+        assertRestoreLeavesDeltaActivePartition(true, false, false, "[_pm, data.parquet, s.pc0.0.0, s.pc1.0.0, s.pci, s.pv.0]");
+    }
+
+    @Test
+    public void testCheckpointRestoreLeavesDeltaActiveParquetPartitionWithoutCatalogRebuildingIndexes() throws Exception {
+        assertRestoreLeavesDeltaActivePartition(true, false, true, "[_pm, data.parquet, s.pc0.0.0, s.pc1.0.0, s.pci, s.pv.0]");
     }
 
     @Test
     public void testCheckpointRestoreLeavesDeltaPartitionWithRetiredNativeBase() throws Exception {
-        assertRestoreLeavesDeltaActivePartition(false, true, "[s.pc0.0.0, s.pc1.0.0, s.pci, s.pv.0, ts.d, v.d]");
+        assertRestoreLeavesDeltaActivePartition(false, true, false, "[s.pc0.0.0, s.pc1.0.0, s.pci, s.pv.0, ts.d, v.d]");
+    }
+
+    @Test
+    public void testCheckpointRestoreLeavesDeltaPartitionWithRetiredNativeBaseRebuildingIndexes() throws Exception {
+        assertRestoreLeavesDeltaActivePartition(false, true, true, "[s.pc0.0.0, s.pc1.0.0, s.pci, s.pv.0, ts.d, v.d]");
     }
 
     @Test
     public void testCheckpointRestoreLeavesDeltaPartitionWithRetiredParquetBase() throws Exception {
-        assertRestoreLeavesDeltaActivePartition(true, true, "[_pm, s.pc0.0.0, s.pc1.0.0, s.pci, s.pv.0]");
+        assertRestoreLeavesDeltaActivePartition(true, true, false, "[_pm, s.pc0.0.0, s.pc1.0.0, s.pci, s.pv.0]");
+    }
+
+    @Test
+    public void testCheckpointRestoreLeavesDeltaPartitionWithRetiredParquetBaseRebuildingIndexes() throws Exception {
+        assertRestoreLeavesDeltaActivePartition(true, true, true, "[_pm, s.pc0.0.0, s.pc1.0.0, s.pci, s.pv.0]");
+    }
+
+    @Test
+    public void testCheckpointRestoreLeavesRemoteParquetPartition() throws Exception {
+        assertRestoreLeavesCatalogOwnedPartition(true, false, false, true, "[_pm, data.parquet, s.pc0.0.0, s.pc1.0.0, s.pci, s.pv.0]");
+    }
+
+    @Test
+    public void testCheckpointRestoreLeavesRemoteParquetPartitionRebuildingIndexes() throws Exception {
+        assertRestoreLeavesCatalogOwnedPartition(true, false, true, true, "[_pm, data.parquet, s.pc0.0.0, s.pc1.0.0, s.pci, s.pv.0]");
     }
 
     @Test
@@ -6808,9 +6838,14 @@ public class CheckpointTest extends AbstractCairoTest {
 
     // The Delta catalog owns a Delta-active partition's base and indexes. A base that a compaction retired leaves
     // neither its POSTING index nor its data in the partition directory, and a partition whose catalog setup has not
-    // committed HAS_DELTA keeps its base data. The restore repairs the ordinary partition's missing .pk only, at the
-    // server default and when it rebuilds every column index.
-    private void assertRestoreLeavesDeltaActivePartition(boolean isParquet, boolean hasDelta, String expectedDeltaPartitionFiles) throws Exception {
+    // committed HAS_DELTA keeps its base data. The restore repairs the ordinary partition's missing .pk only.
+    private void assertRestoreLeavesCatalogOwnedPartition(
+            boolean isParquet,
+            boolean hasDelta,
+            boolean isRebuildingIndexes,
+            boolean isRemotelyServed,
+            String expectedDeltaPartitionFiles
+    ) throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (s SYMBOL INDEX TYPE POSTING INCLUDE (v), v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
@@ -6830,8 +6865,13 @@ public class CheckpointTest extends AbstractCairoTest {
                     // The Delta switch stamps a native base; the offset-3 word of a parquet partition is its file size.
                     writer.getTxWriter().setPartitionSeqTxn(partitionIndex, 1);
                 }
-                writer.getTxWriter().setPartitionDeltaActiveByTimestamp(deltaPartitionTimestamp);
-                writer.getTxWriter().setPartitionHasDelta(partitionIndex, hasDelta);
+                if (isRemotelyServed) {
+                    writer.getTxWriter().setPartitionParquetGenerated(partitionIndex, false);
+                    writer.getTxWriter().setPartitionRemote(partitionIndex, true);
+                } else {
+                    writer.getTxWriter().setPartitionDeltaActiveByTimestamp(deltaPartitionTimestamp);
+                    writer.getTxWriter().setPartitionHasDelta(partitionIndex, hasDelta);
+                }
                 writer.bumpPartitionTableVersion();
                 writer.commit();
             }
@@ -6846,29 +6886,35 @@ public class CheckpointTest extends AbstractCairoTest {
             if (hasDelta) {
                 Assert.assertTrue(new File(deltaPartitionDir, isParquet ? "data.parquet" : "s.d").delete());
             }
+            Assert.assertTrue(new File(ordinaryPartitionDir, "s.pk").delete());
             Assert.assertEquals(expectedDeltaPartitionFiles, Arrays.toString(listFiles(deltaPartitionDir, "")));
 
-            for (boolean isRebuildingIndexes : new boolean[]{false, true}) {
-                engine.clear();
-                Assert.assertTrue(new File(ordinaryPartitionDir, "s.pk").delete());
-                try (
-                        Path tablePath = new Path().of(configuration.getDbRoot()).concat(tableToken).slash();
-                        TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
-                ) {
-                    restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), isRebuildingIndexes);
-                }
-
-                Assert.assertEquals(expectedDeltaPartitionFiles, Arrays.toString(listFiles(deltaPartitionDir, "")));
-                Assert.assertTrue(new File(ordinaryPartitionDir, "s.pk").exists());
-                // The Delta catalog serves the Delta-active partition, and OSS has no Delta reader: query the ordinary one.
-                assertQuery("SELECT count(), sum(v) FROM t WHERE ts IN '2024-01-02' AND s = 'a'")
-                        .noLeakCheck()
-                        .noRandomAccess()
-                        .expectSize()
-                        .withPlanContaining("CoveringIndex")
-                        .returns("count\tsum\n1\t3\n");
+            try (
+                    Path tablePath = new Path().of(configuration.getDbRoot()).concat(tableToken).slash();
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+            ) {
+                restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), isRebuildingIndexes);
             }
+
+            Assert.assertEquals(expectedDeltaPartitionFiles, Arrays.toString(listFiles(deltaPartitionDir, "")));
+            Assert.assertTrue(new File(ordinaryPartitionDir, "s.pk").exists());
+            // The Delta catalog serves the Delta-active partition, and OSS has no Delta reader: query the ordinary one.
+            assertQuery("SELECT count(), sum(v) FROM t WHERE ts IN '2024-01-02' AND s = 'a'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("CoveringIndex")
+                    .returns("count\tsum\n1\t3\n");
         });
+    }
+
+    private void assertRestoreLeavesDeltaActivePartition(
+            boolean isParquet,
+            boolean hasDelta,
+            boolean isRebuildingIndexes,
+            String expectedDeltaPartitionFiles
+    ) throws Exception {
+        assertRestoreLeavesCatalogOwnedPartition(isParquet, hasDelta, isRebuildingIndexes, false, expectedDeltaPartitionFiles);
     }
 
     private void assertRestoreRefusesDelta(boolean flaggedAtCapture) throws Exception {

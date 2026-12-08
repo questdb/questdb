@@ -66,6 +66,21 @@ public class CastBooleanToVarcharFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public CharSequence getStrA(Record rec) {
+            return arg.getStrA(rec);
+        }
+
+        @Override
+        public CharSequence getStrB(Record rec) {
+            return arg.getStrB(rec);
+        }
+
+        @Override
+        public int getStrLen(Record rec) {
+            return arg.getStrLen(rec);
+        }
+
+        @Override
         public Utf8Sequence getVarcharA(Record rec) {
             return arg.getVarcharA(rec);
         }
@@ -75,6 +90,7 @@ public class CastBooleanToVarcharFunctionFactory implements FunctionFactory {
             return arg.getVarcharB(rec);
         }
 
+        // Every getter reads the BOOLEAN's immutable "true" or "false", so no state is shared.
         @Override
         public boolean isThreadSafe() {
             return arg.isThreadSafe();
