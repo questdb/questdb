@@ -1023,8 +1023,18 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     @TestOnly
+    public long getScanFilterCopyResidualWalkVisitsForTesting() {
+        return codeGenerator.getScanFilterCopyResidualWalkVisitsForTesting();
+    }
+
+    @TestOnly
+    public long getScanFilterScratchCapacityForTesting() {
+        return codeGenerator.getScanFilterScratchCapacityForTesting();
+    }
+
+    @TestOnly
     public int getScratchReferenceCountForTesting() {
-        return optimiser.getScratchReferenceCountForTesting();
+        return optimiser.getScratchReferenceCountForTesting() + codeGenerator.getScratchReferenceCountForTesting();
     }
 
     @TestOnly

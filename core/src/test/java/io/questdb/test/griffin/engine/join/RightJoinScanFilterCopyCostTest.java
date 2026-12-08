@@ -24,11 +24,13 @@
 
 package io.questdb.test.griffin.engine.join;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
 import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
@@ -40,6 +42,7 @@ import io.questdb.jit.JitUtil;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.Files;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Path;
@@ -2129,6 +2132,564 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                         below.contains(marker) || below.contains("json_extract"));
             }
         });
+    }
+
+    @Test
+    public void testDeepScanFilterCopyAndChainLinearAndIterative() throws Exception {
+        assertMemoryLeak(() -> {
+            createRichTables();
+
+            // 1. Linear O(K) residual scan-filter walk and bounded scratch retention across K=100, 400, 1_600.
+            //    Previously markExtractedScanFilterCopiesSeen() scanned O(K^2) nodes (~1.28M visits at K=1_600)
+            //    and IntHashSet retained peak capacity permanently.
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                for (int k : new int[]{100, 400, 1_600}) {
+                    final String sql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE "
+                            + buildLeftDeepGt("a.v", k) + " ORDER BY a.id, b.k";
+                    final long visitsBefore = compiler.getScanFilterCopyResidualWalkVisitsForTesting();
+                    try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                        Assert.assertNotNull(factory);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            int rows = 0;
+                            while (cursor.hasNext()) {
+                                rows++;
+                            }
+                            Assert.assertEquals("Unexpected row count for K=" + k, 0, rows);
+                        }
+                    }
+                    final long visits = compiler.getScanFilterCopyResidualWalkVisitsForTesting() - visitsBefore;
+                    Assert.assertTrue(
+                            "Expected linear residual walk visits for K=" + k + ", got " + visits,
+                            visits > 0 && visits <= 3L * k
+                    );
+                    Assert.assertTrue(
+                            "Expected bounded scan-filter scratch capacity after K=" + k
+                                    + ", got " + compiler.getScanFilterScratchCapacityForTesting(),
+                            compiler.getScanFilterScratchCapacityForTesting() <= 256
+                    );
+                    compiler.clear();
+                    Assert.assertEquals(0, compiler.getScratchReferenceCountForTesting());
+                }
+
+                // 2. Deep left-deep AND chain (K=3_000, safely under pre-existing optimiseBooleanNot stack ceiling
+                //    even under JaCoCo instrumentation with -Xss1m) across DIRECT (RIGHT/FULL/CTE/NOT-OR), AMPLIFIED,
+                //    and RESCANNED topologies: runs iteratively, matches expected rows, and shrinks scratch back.
+                final int deepK = 3_000;
+                final String deepRight = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.v > 0 AND "
+                        + buildLeftDeepNeq("a.id", deepK - 1) + " ORDER BY a.id, b.k";
+                final String deepFull = "SELECT a.id, b.k FROM a FULL JOIN b ON a.id = b.k WHERE a.v > 0 AND "
+                        + buildLeftDeepNeq("a.id", deepK - 1) + " ORDER BY a.id, b.k";
+                final String deepCte = "WITH c AS (SELECT id, v FROM a WHERE " + buildLeftDeepNeq("a.id", deepK - 1)
+                        + ") SELECT c.id, b.k FROM c RIGHT JOIN b ON c.id = b.k WHERE c.v > 0 ORDER BY c.id, b.k";
+                final String deepAmplified = "SELECT a.id, t1.k tk, b.k bk FROM a CROSS JOIN t1 RIGHT JOIN b ON a.id = b.k WHERE a.v > 0 AND "
+                        + buildLeftDeepNeq("a.id", deepK - 1) + " ORDER BY a.id, tk, bk";
+                final String deepRescanned = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.v > b.v WHERE a.v > 0 AND "
+                        + buildLeftDeepNeq("a.id", deepK - 1) + " ORDER BY a.id, b.k";
+
+                for (String sql : new String[]{deepRight, deepFull, deepCte, deepAmplified, deepRescanned}) {
+                    try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                        Assert.assertNotNull(factory);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            int rows = 0;
+                            while (cursor.hasNext()) {
+                                rows++;
+                            }
+                            Assert.assertTrue("Expected matching rows for: " + sql.substring(0, 80), rows >= 2);
+                        }
+                    }
+                    Assert.assertTrue(compiler.getScanFilterScratchCapacityForTesting() <= 256);
+                    compiler.clear();
+                    Assert.assertEquals(0, compiler.getScratchReferenceCountForTesting());
+                }
+
+                // 3. Verify deep NOT (a.id = ... OR ...) De Morgan rewrite + VIEW holding K-1 ANDs
+                final String deepNotOr = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.v > 0 AND NOT ("
+                        + buildLeftDeepEqOr("a.id", 1_000) + ") ORDER BY a.id, b.k";
+                assertQuery(deepNotOr)
+                        .noLeakCheck()
+                        .returns("""
+                                id\tk
+                                1\t1
+                                2\t2
+                                """);
+
+                execute("CREATE VIEW v_deep_neq AS (SELECT id, v FROM a WHERE " + buildLeftDeepNeq("a.id", 1_000) + ")");
+                assertQuery("SELECT v.id, b.k FROM v_deep_neq v RIGHT JOIN b ON v.id = b.k WHERE v.v > 0 ORDER BY v.id, b.k")
+                        .noLeakCheck()
+                        .returns("""
+                                id\tk
+                                1\t1
+                                2\t2
+                                """);
+            }
+
+            // 4. Balanced AND trees and right-deep AND chains across DIRECT (cheap, mixed cheap+expensive,
+            //    all-expensive), AMPLIFIED, and RESCANNED (pure + mixed with CTE non-copy predicates) — exercises
+            //    the stack-spill branches in hasScanFilterCopy*, collectScanFilterCopyIds*, markScanFilterCopiesSeen,
+            //    removeScanFilterCopiesOfKind, elideEnforcedPostJoinFilters, and compileAndPruneDirectScanFilter.
+            final String balancedCheap = buildBalancedAnd("a.v > -", 1, 64);
+            final String rightDeepCheap = buildRightDeepAnd("a.v > -", 1, 64);
+            final String balancedMixed = "(" + buildBalancedAnd("a.v > -", 1, 16)
+                    + " AND (md5(a.s) IS NOT NULL AND md5(a.s) != ''))"
+                    + " AND ((md5(a.s) IS NOT NULL AND " + buildBalancedAnd("a.id != ", 10_001, 10_016) + "))";
+            final String rightDeepMixed = "md5(a.s) IS NOT NULL AND (a.v > 0 AND (md5(a.s) != '' AND (a.id > 0 AND md5(a.s) != 'x')))";
+            final String balancedAllExpensive = "(md5(a.s) IS NOT NULL AND md5(a.s) != 'a')"
+                    + " AND (md5(a.s) != 'b' AND md5(a.s) != 'c')";
+
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                sqlExecutionContext.setJitMode(jitMode);
+                for (String where : new String[]{balancedCheap, rightDeepCheap, balancedMixed, rightDeepMixed, balancedAllExpensive}) {
+                    final String sql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE " + where + " ORDER BY a.id, b.k";
+                    assertMatchesReference(sql, equiRightJoinRef(where, " ORDER BY a.id, a.k"));
+                }
+
+                // Mixed cheap+expensive in balanced tree: md5 pruned from scan (single post-join eval), cheap kept on scan
+                final String mixedSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE " + balancedMixed + " ORDER BY a.id, b.k";
+                final String mixedPlan = explainPlan(mixedSql);
+                Assert.assertEquals(mixedPlan, 3, countOccurrences(mixedPlan, "md5("));
+                final String belowMixed = slicePlanFrom(mixedPlan, mixedSql, "Hash Join Light");
+                Assert.assertFalse(belowMixed, belowMixed.contains("md5("));
+
+                // All-expensive in balanced tree: entire scan filter pruned, md5 evaluated once post-join
+                final String allExpSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE " + balancedAllExpensive + " ORDER BY a.id, b.k";
+                final String belowAllExp = slicePlanFrom(explainPlan(allExpSql), allExpSql, "Hash Join Light");
+                Assert.assertFalse(belowAllExp, belowAllExp.contains("Filter"));
+
+                // Balanced AMPLIFIED + balanced RESCANNED (pure + mixed with CTE non-copy)
+                final String ampSql = "SELECT a.id, t1.k tk, b.k bk FROM a CROSS JOIN t1 RIGHT JOIN b ON a.id = b.k WHERE "
+                        + balancedCheap + " ORDER BY a.id, tk, bk";
+                assertMatchesReference(
+                        ampSql,
+                        "SELECT a.id, a.tk, a.bk FROM (SELECT a.id, t1.k tk, b.k bk, a.v FROM a CROSS JOIN t1 RIGHT JOIN b ON a.id = b.k LIMIT 1_000_000_000) a"
+                                + " WHERE " + balancedCheap + " ORDER BY a.id, a.tk, a.bk"
+                );
+
+                final String rescPureSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.v > b.v WHERE " + balancedCheap + " ORDER BY a.id, b.k";
+                assertMatchesReference(rescPureSql, nonEquiRightJoinRef(balancedCheap) + " ORDER BY a.id, a.k");
+
+                final String rescMixedSql = "WITH c AS (SELECT id, v FROM a WHERE " + buildBalancedAnd("a.id != ", 20_001, 20_016) + ")"
+                        + " SELECT c.id, b.k FROM c RIGHT JOIN b ON c.v > b.v WHERE " + balancedCheap.replace("a.v", "c.v")
+                        + " ORDER BY c.id, b.k";
+                assertQuery(rescMixedSql)
+                        .noLeakCheck()
+                        .returns("""
+                                id\tk
+                                1\t1
+                                2\t1
+                                2\t2
+                                3\t1
+                                3\t2
+                                3\t9
+                                4\t1
+                                4\t2
+                                4\t9
+                                """);
+
+                // Interval extraction + empty-intrinsic (residualFilter == null) + indexed symbol extraction
+                final String intervalSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.ts IN '2024-01-05' AND "
+                        + balancedCheap + " ORDER BY a.id, b.k";
+                assertMatchesReference(intervalSql, equiRightJoinRef("a.ts IN '2024-01-05' AND " + balancedCheap, " ORDER BY a.id, a.k"));
+
+                final String emptyIntrinsicSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.ts IN '2024-01-05' AND a.ts IN '2024-01-06' AND "
+                        + balancedCheap + " ORDER BY a.id, b.k";
+                assertQuery(emptyIntrinsicSql)
+                        .noLeakCheck()
+                        .returns("id\tk\n");
+
+                final String indexedSymSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.idx_sym = 's1' AND "
+                        + balancedCheap + " ORDER BY a.id, b.k";
+                assertMatchesReference(indexedSymSql, equiRightJoinRef("a.idx_sym = 's1' AND " + balancedCheap, " ORDER BY a.id, a.k"));
+
+                // Indexed symbol exclusion (nKeyExcludedValues > 0) + keySubQuery (a.idx_sym IN (SELECT ...))
+                final String excludedSymSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.idx_sym != 's0' AND "
+                        + balancedCheap + " ORDER BY a.id, b.k";
+                assertMatchesReference(excludedSymSql, equiRightJoinRef("a.idx_sym != 's0' AND " + balancedCheap, " ORDER BY a.id, a.k"));
+
+                // CTE carrying indexed-symbol subquery (keySubQuery != null) paired with an outer
+                // RIGHT JOIN DIRECT copy so markExtractedScanFilterCopiesSeen() runs on the keySubQuery path.
+                final String keySubQuerySql = "WITH c AS (SELECT id, v, idx_sym FROM a WHERE a.idx_sym IN (SELECT a2.idx_sym FROM a a2 WHERE a2.id = 1))"
+                        + " SELECT c.id, b.k FROM c RIGHT JOIN b ON c.id = b.k WHERE c.v > 0 ORDER BY c.id, b.k";
+                assertQuery(keySubQuerySql)
+                        .noLeakCheck()
+                        .returns("""
+                                id\tk
+                                1\t1
+                                """);
+
+                // Two-AND-subtree join: when excluded symbol predicates exceed maxSymbolNotEqualsCount,
+                // SqlCodeGenerator restores keyExcludedNodes (an AND chain) alongside intrinsicModel.filter
+                // (another AND chain), exercising the stack-spill branch in hasScanFilterCopy*,
+                // collectScanFilterCopyIdsToBitSet, and markScanFilterCopiesSeen.
+                node1.setProperty(PropertyKey.CAIRO_SQL_MAX_SYMBOL_NOT_EQUALS_COUNT, 1);
+                try {
+                    final String restoredAndSubtrees = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k"
+                            + " WHERE a.idx_sym != 's0' AND a.idx_sym != 's9' AND a.v > 0 AND a.id != 99"
+                            + " ORDER BY a.id, b.k";
+                    assertMatchesReference(
+                            restoredAndSubtrees,
+                            equiRightJoinRef("a.idx_sym != 's0' AND a.idx_sym != 's9' AND a.v > 0 AND a.id != 99", " ORDER BY a.id, a.k")
+                    );
+                    // Single non-AND lhs (a.v > 0) joined with restored AND rhs (a.idx_sym != 's0' AND a.idx_sym != 's9'):
+                    // exercises the right-spine tail-loop branch (walkLhs=false, walkRhs=true).
+                    final String restoredRightSpine = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k"
+                            + " WHERE a.idx_sym != 's0' AND a.idx_sym != 's9' AND a.v > 0"
+                            + " ORDER BY a.id, b.k";
+                    assertMatchesReference(
+                            restoredRightSpine,
+                            equiRightJoinRef("a.idx_sym != 's0' AND a.idx_sym != 's9' AND a.v > 0", " ORDER BY a.id, a.k")
+                    );
+                    final String restoredRescanned = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.v > b.v"
+                            + " WHERE a.idx_sym != 's0' AND a.idx_sym != 's9' AND a.v > 0 AND a.id != 99"
+                            + " ORDER BY a.id, b.k";
+                    assertMatchesReference(
+                            restoredRescanned,
+                            nonEquiRightJoinRef("a.idx_sym != 's0' AND a.idx_sym != 's9' AND a.v > 0 AND a.id != 99") + " ORDER BY a.id, a.k"
+                    );
+                    final String restoredAmplified = "SELECT a.id, t1.k tk, b.k bk FROM a CROSS JOIN t1 RIGHT JOIN b ON a.id = b.k"
+                            + " WHERE a.idx_sym != 's0' AND a.idx_sym != 's9' AND a.v > 0 AND a.id != 99"
+                            + " ORDER BY a.id, tk, bk";
+                    assertMatchesReference(
+                            restoredAmplified,
+                            "SELECT a.id, a.tk, a.bk FROM (SELECT a.id, t1.k tk, b.k bk, a.idx_sym, a.v FROM a CROSS JOIN t1 RIGHT JOIN b ON a.id = b.k LIMIT 1_000_000_000) a"
+                                    + " WHERE a.idx_sym != 's0' AND a.idx_sym != 's9' AND a.v > 0 AND a.id != 99 ORDER BY a.id, a.tk, a.bk"
+                    );
+                } finally {
+                    node1.setProperty(PropertyKey.CAIRO_SQL_MAX_SYMBOL_NOT_EQUALS_COUNT, 100);
+                }
+            }
+            sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+        });
+    }
+
+    @Test
+    public void testDirectScanFilterReentrancyRollbackAndFailureCleanup() throws Exception {
+        assertMemoryLeak(() -> {
+            createRichTables();
+
+            // 1. Nested subquery re-entrancy into compileAndPruneDirectScanFilter() and preExtractScanFilterCopyIds:
+            //    both outer and inner RIGHT JOINs hold >16 DIRECT conjuncts so inner triggers ObjStack growth
+            //    while outer's stack segment is live (bottom > 0), verifying inner exit does not truncate outer.
+            final String innerWhere = buildLeftDeepAnd("a2.v > -", 1, 24);
+            final String outerLeft = buildLeftDeepAnd("a.v > -", 1, 20);
+            final String outerRight = buildRightDeepAnd("a.id != ", 30_001, 30_020);
+            final String reentrantOk = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE "
+                    + outerLeft
+                    + " AND a.sym IN (SELECT a2.sym FROM a a2 RIGHT JOIN b b2 ON a2.id = b2.k WHERE " + innerWhere + ")"
+                    + " AND " + outerRight
+                    + " ORDER BY a.id, b.k";
+            assertQuery(reentrantOk)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tk
+                            1\t1
+                            2\t2
+                            """);
+
+            // 2. Failure paths: inner subquery throws mid-compile; outer right-deep chain throws after inner
+            //    subquery compiled (many queued Functions on compileScanFilterFuncStack); compiler remains usable
+            //    with zero leaked native memory, zero retained scratch refs, and bounded scratch capacity.
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                final String innerThrows = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE "
+                        + outerLeft
+                        + " AND a.sym IN (SELECT a2.sym FROM a a2 RIGHT JOIN b b2 ON a2.id = b2.k WHERE "
+                        + innerWhere + " AND a2.s ~ '[')"
+                        + " AND " + outerRight;
+                try {
+                    Misc.free(compiler.compile(innerThrows, sqlExecutionContext).getRecordCursorFactory());
+                    Assert.fail("Expected SqlException from invalid inner regex");
+                } catch (SqlException expected) {
+                    Assert.assertTrue(expected.getMessage(), expected.getMessage().contains("Unclosed character class"));
+                }
+                Assert.assertTrue(compiler.getScanFilterScratchCapacityForTesting() <= 256);
+                compiler.clear();
+                Assert.assertEquals(0, compiler.getScratchReferenceCountForTesting());
+
+                // Right-deep outer chain with both pruned (md5) and kept leaves queued on
+                // compileScanFilterFuncStack when the deepest right leaf fails compilation.
+                final String outerThrowsRightDeep = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE "
+                        + "a.v > 0 AND (md5(a.s) IS NOT NULL AND (a.sym IN (SELECT a2.sym FROM a a2 RIGHT JOIN b b2 ON a2.id = b2.k WHERE " + innerWhere + ")"
+                        + " AND (" + buildRightDeepAnd("a.v > -", 1, 30) + " AND a.s ~ '[')))";
+                try {
+                    Misc.free(compiler.compile(outerThrowsRightDeep, sqlExecutionContext).getRecordCursorFactory());
+                    Assert.fail("Expected SqlException from invalid outer regex");
+                } catch (SqlException expected) {
+                    Assert.assertTrue(expected.getMessage(), expected.getMessage().contains("Unclosed character class"));
+                }
+                Assert.assertTrue(compiler.getScanFilterScratchCapacityForTesting() <= 256);
+                compiler.clear();
+                Assert.assertEquals(0, compiler.getScratchReferenceCountForTesting());
+
+                // Pruned DIRECT leaf (md5) sitting on compileScanFilterFuncStack as PRUNED_SCAN_FILTER_FUNC
+                // when its right sibling fails compilation: catch must skip freeing the sentinel.
+                final String prunedThenThrows = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k"
+                        + " WHERE md5(a.s) IS NOT NULL AND a.s ~ '['";
+                try {
+                    Misc.free(compiler.compile(prunedThenThrows, sqlExecutionContext).getRecordCursorFactory());
+                    Assert.fail("Expected SqlException from invalid regex after pruned md5");
+                } catch (SqlException expected) {
+                    Assert.assertTrue(expected.getMessage(), expected.getMessage().contains("Unclosed character class"));
+                }
+                Assert.assertTrue(compiler.getScanFilterScratchCapacityForTesting() <= 256);
+                compiler.clear();
+                Assert.assertEquals(0, compiler.getScratchReferenceCountForTesting());
+
+                // Verify compiler still produces exact results immediately after repeated compile failures.
+                try (RecordCursorFactory factory = compiler.compile(reentrantOk, sqlExecutionContext).getRecordCursorFactory()) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        int rows = 0;
+                        while (cursor.hasNext()) {
+                            rows++;
+                        }
+                        Assert.assertEquals(2, rows);
+                    }
+                }
+                compiler.clear();
+                Assert.assertEquals(0, compiler.getScratchReferenceCountForTesting());
+                Assert.assertTrue(compiler.getScanFilterScratchCapacityForTesting() <= 256);
+            }
+
+            // 3. Constant-false folding inside iterative conjoin() frees folded Functions cleanly.
+            final String constFalseSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE "
+                    + buildBalancedAnd("a.v > -", 1, 16) + " AND false AND " + buildRightDeepAnd("a.id != ", 40_001, 40_016);
+            assertQuery(constFalseSql)
+                    .noLeakCheck()
+                    .returns("id\tk\n");
+
+            // 4. Bare scalar boolean subquery surfacing when all DIRECT siblings are pruned.
+            final String scalarCursorSurfaceSql = "WITH c AS (SELECT id, s FROM a WHERE (SELECT true))"
+                    + " SELECT c.id, b.k FROM c RIGHT JOIN b ON c.id = b.k"
+                    + " WHERE md5(c.s) IS NOT NULL AND md5(c.s) != 'z' ORDER BY c.id, b.k";
+            assertQuery(scalarCursorSurfaceSql)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tk
+                            1\t1
+                            2\t2
+                            """);
+
+            // 5. Speculative symbol-pattern index path + rollback (exercises collectAndConjuncts and
+            //    BitSet snapshot/restore both when hasScanFilterCopyIds starts false and when it starts true).
+            final String symPatternBalanced = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k"
+                    + " WHERE a.idx_sym ~ 's[12]' AND " + buildBalancedAnd("a.v > -", 1, 16)
+                    + " ORDER BY a.id, b.k";
+            assertMatchesReference(
+                    symPatternBalanced,
+                    equiRightJoinRef("a.idx_sym ~ 's[12]' AND " + buildBalancedAnd("a.v > -", 1, 16), " ORDER BY a.id, a.k")
+            );
+
+            // Non-thread-safe residual (subquery IN) triggers speculative bailout in
+            // tryGenerateSymbolPatternIndex(), exercising BitSet rollback from both empty and populated states.
+            final String symPatternBailout = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k"
+                    + " WHERE a.idx_sym ~ 's[12]' AND a.sym IN (SELECT a2.sym FROM a a2 WHERE a2.id > 0) AND "
+                    + buildBalancedAnd("a.v > -", 1, 16)
+                    + " ORDER BY a.id, b.k";
+            assertMatchesReference(
+                    symPatternBailout,
+                    equiRightJoinRef("a.idx_sym ~ 's[12]' AND a.sym IN (SELECT a2.sym FROM a a2 WHERE a2.id > 0) AND "
+                            + buildBalancedAnd("a.v > -", 1, 16), " ORDER BY a.id, a.k")
+            );
+
+            // Chained RIGHT JOIN so an earlier table populates seenScanFilterCopyIds before the second
+            // table hits symbol-pattern speculative bailout (exercises non-null BitSet snapshot/restore).
+            final String symPatternBailoutPopulated = "SELECT a1.id, a2.id id2, b.k FROM a a1"
+                    + " RIGHT JOIN b ON a1.id = b.k"
+                    + " RIGHT JOIN a a2 ON b.k = a2.id"
+                    + " WHERE a1.v > 0 AND a2.idx_sym ~ 's[12]' AND a2.sym IN (SELECT a3.sym FROM a a3 WHERE a3.id > 0)"
+                    + " AND " + buildBalancedAnd("a2.v > -", 1, 16)
+                    + " ORDER BY a1.id, id2, b.k";
+            assertQuery(symPatternBailoutPopulated)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tid2\tk
+                            1\t1\t1
+                            2\t2\t2
+                            """);
+
+            // 6. HashJoinGroupBy fused path + build-retry without scan-filter copies
+            //    (restoreHashJoinBuildWithoutScanFilterCopies -> iterative removeScanFilterCopies())
+            //    + speculative rollback restoring BitSet snapshots (both empty and populated).
+            //    b_big has 6 rows >= a's 5 rows so RIGHT JOIN qualifies to build a and probe b_big.
+            execute("CREATE TABLE b_big (k INT, v INT)");
+            execute("INSERT INTO b_big VALUES (1, 50), (2, 150), (9, 250), (10, 350), (11, 450), (12, 550)");
+
+            final String hjGbFusedRetry = "SELECT b.k, count(a.id) cnt FROM a RIGHT JOIN b_big b ON a.id = b.k"
+                    + " WHERE a.idx_sym = 's1' AND a.v > 0 AND a.id != 99"
+                    + " GROUP BY b.k ORDER BY b.k";
+            assertQuery(hjGbFusedRetry)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Async Hash Join Group By")
+                    .returns("""
+                            k\tcnt
+                            1\t1
+                            """);
+
+            // Build side mixes a non-copy CTE predicate with a scan-filter copy so removeScanFilterCopies()
+            // rewires the AND tree keeping the CTE predicate while dropping the indexed-symbol copy.
+            final String hjGbFusedMixed = "WITH c AS (SELECT id, v, idx_sym FROM a WHERE a.id != 99 AND a.v > -10)"
+                    + " SELECT b.k, count(c.id) cnt FROM c RIGHT JOIN b_big b ON c.id = b.k"
+                    + " WHERE c.idx_sym = 's1' AND c.v > 0"
+                    + " GROUP BY b.k ORDER BY b.k";
+            assertQuery(hjGbFusedMixed)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Async Hash Join Group By")
+                    .returns("""
+                            k\tcnt
+                            1\t1
+                            """);
+
+            // Non-framed probe (LIMIT subquery) causes generateHashJoinGroupBy() to bail out after compiling
+            // the build side, exercising BitSet rollback from both empty and >256-bit oversized states.
+            final String hjGbBailout = "SELECT b.k, count(a.id) cnt FROM a RIGHT JOIN (SELECT k FROM b_big LIMIT 100) b ON a.id = b.k"
+                    + " WHERE " + buildLeftDeepNeq("a.id", 300) + " AND a.v > 0"
+                    + " GROUP BY b.k ORDER BY b.k";
+            assertQuery(hjGbBailout)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanNotContaining("Async Hash Join Group By")
+                    .returns("""
+                            k\tcnt
+                            1\t1
+                            2\t1
+                            """);
+
+            // Symbol-pattern bailout when speculative compile grows seenScanFilterCopyIds > 256 bits
+            // while saved was empty (exercises restoreBitSet(dst, null) resetCapacity branch).
+            final String symPatternLargeBailout = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k"
+                    + " WHERE a.idx_sym ~ 's[12]' AND a.sym IN (SELECT a2.sym FROM a a2 WHERE a2.id > 0) AND "
+                    + buildLeftDeepNeq("a.id", 300) + " AND a.v > 0"
+                    + " ORDER BY a.id, b.k";
+            assertQuery(symPatternLargeBailout)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tk
+                            1\t1
+                            2\t2
+                            """);
+
+            // Populated (>0 saved) + speculative growth > 256 bits bailout: both a1 and a2 sit on the
+            // master side of RIGHT JOIN b, so a1 populates seenScanFilterCopyIds (capacity 256) before a2
+            // grows it past 256 bits inside tryGenerateSymbolPatternIndex() and bails out, exercising
+            // restoreBitSet(dst, saved) shrinking dst back to initial capacity.
+            final String symPatternPopulatedLargeBailout = "SELECT a1.id, a2.id id2, b.k FROM a a1"
+                    + " INNER JOIN a a2 ON a1.id = a2.id"
+                    + " RIGHT JOIN b ON a2.id = b.k"
+                    + " WHERE a1.v > 0 AND a2.idx_sym ~ 's[12]' AND a2.sym IN (SELECT a3.sym FROM a a3 WHERE a3.id > 0)"
+                    + " AND " + buildLeftDeepNeq("a2.id", 300) + " AND a2.v > 0"
+                    + " ORDER BY a1.id, id2, b.k";
+            assertQuery(symPatternPopulatedLargeBailout)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tid2\tk
+                            1\t1\t1
+                            2\t2\t2
+                            """);
+
+            // Nested build with single non-AND non-copy WHERE on outer subquery + indexed copy on inner table:
+            // exercises removeScanFilterCopies() single-leaf return path inside restoreHashJoinBuildWithoutScanFilterCopies().
+            final String hjGbNestedSingleLeaf = "WITH inner_a AS (SELECT id, v, idx_sym FROM a)"
+                    + " SELECT b.k, count(outer_a.id) cnt"
+                    + " FROM (SELECT id, v, idx_sym FROM inner_a WHERE v > -10) outer_a"
+                    + " RIGHT JOIN b_big b ON outer_a.id = b.k"
+                    + " WHERE outer_a.idx_sym = 's1'"
+                    + " GROUP BY b.k ORDER BY b.k";
+            assertQuery(hjGbNestedSingleLeaf)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tcnt
+                            1\t1
+                            """);
+
+            final String hjGbSql = "SELECT a.id, count() cnt FROM a RIGHT JOIN b ON a.id = b.k"
+                    + " WHERE " + buildBalancedAnd("a.v > -", 1, 16)
+                    + " AND a.sym IN (SELECT a2.sym FROM a a2 WHERE a2.id > 0)"
+                    + " GROUP BY a.id ORDER BY a.id";
+            assertQuery(hjGbSql)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tcnt
+                            1\t1
+                            2\t1
+                            """);
+        });
+    }
+
+    private static String buildBalancedAnd(String prefix, int lo, int hi) {
+        final StringBuilder sb = new StringBuilder();
+        appendBalancedAnd(sb, prefix, lo, hi);
+        return sb.toString();
+    }
+
+    private static void appendBalancedAnd(StringBuilder sb, String prefix, int lo, int hi) {
+        if (lo == hi) {
+            sb.append(prefix).append(lo);
+            return;
+        }
+        final int mid = (lo + hi) >>> 1;
+        sb.append('(');
+        appendBalancedAnd(sb, prefix, lo, mid);
+        sb.append(" AND ");
+        appendBalancedAnd(sb, prefix, mid + 1, hi);
+        sb.append(')');
+    }
+
+    private static String buildLeftDeepAnd(String prefix, int lo, int hi) {
+        final StringBuilder sb = new StringBuilder();
+        for (int i = lo; i <= hi; i++) {
+            if (i > lo) {
+                sb.append(" AND ");
+            }
+            sb.append(prefix).append(i);
+        }
+        return sb.toString();
+    }
+
+    private static String buildLeftDeepEqOr(String col, int count) {
+        final StringBuilder sb = new StringBuilder(count * 18);
+        for (int i = 1; i <= count; i++) {
+            if (i > 1) {
+                sb.append(" OR ");
+            }
+            sb.append(col).append(" = ").append(100_000 + i);
+        }
+        return sb.toString();
+    }
+
+    private static String buildLeftDeepGt(String col, int count) {
+        final StringBuilder sb = new StringBuilder(count * 16);
+        for (int i = 1; i <= count; i++) {
+            if (i > 1) {
+                sb.append(" AND ");
+            }
+            sb.append(col).append(" > ").append(500 + i);
+        }
+        return sb.toString();
+    }
+
+    private static String buildLeftDeepNeq(String col, int count) {
+        final StringBuilder sb = new StringBuilder(count * 18);
+        for (int i = 1; i <= count; i++) {
+            if (i > 1) {
+                sb.append(" AND ");
+            }
+            sb.append(col).append(" != ").append(100_000 + i);
+        }
+        return sb.toString();
+    }
+
+    private static String buildRightDeepAnd(String prefix, int lo, int hi) {
+        final StringBuilder sb = new StringBuilder();
+        for (int i = lo; i < hi; i++) {
+            sb.append(prefix).append(i).append(" AND (");
+        }
+        sb.append(prefix).append(hi);
+        for (int i = lo; i < hi; i++) {
+            sb.append(')');
+        }
+        return sb.toString();
     }
 
     private static void appendBalancedOr(StringBuilder sb, int lo, int hi) {

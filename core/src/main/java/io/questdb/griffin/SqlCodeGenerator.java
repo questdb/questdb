@@ -419,6 +419,7 @@ import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.BitSet;
 import io.questdb.std.BufferWindowCharSequence;
+import io.questdb.std.ByteList;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.Chars;
 import io.questdb.std.Decimals;
@@ -553,6 +554,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private static final IntObjHashMap<VectorAggregateFunctionConstructor> maxConstructors = new IntObjHashMap<>();
     private static final IntObjHashMap<VectorAggregateFunctionConstructor> minConstructors = new IntObjHashMap<>();
     private static final IntObjHashMap<VectorAggregateFunctionConstructor> nsumConstructors = new IntObjHashMap<>();
+    // Private sentinels for ObjStack (whose pop() treats null as empty): never escape their methods
+    // or enter Misc.free(), and compare by identity only.
+    private static final ExpressionNode PRUNED_SCAN_FILTER_EXPR = ExpressionNode.FACTORY.newInstance();
+    private static final Function PRUNED_SCAN_FILTER_FUNC = new IntConstant(0);
+    private static final byte REMOVE_ANY_SCAN_FILTER_COPY = -1;
     // Per-node own-complexity cutoff for dropping a DIRECT scan-filter copy (see
     // ExpressionNode.SCAN_FILTER_COPY_DIRECT and isExpensiveDirectScanFilter()). Checked per node
     // rather than as a subtree sum, so arbitrarily many cheap comparisons, arithmetic, fixed-width
@@ -560,6 +566,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     // single allocating/copying/parsing/O(N) operator (concat, substring, trim, replace, lower/upper,
     // date/string parsers, array ops, geo, regex, md5/sha, json_extract, subqueries) stays post-join.
     private static final int SCAN_FILTER_COPY_MAX_COMPLEXITY = Function.COMPLEXITY_STRING_OP;
+    private static final int SCAN_FILTER_COPY_SET_INITIAL_BITS = 256;
+    private static final int SCAN_FILTER_SCRATCH_MAX_CAPACITY = 256;
     private static final IntObjHashMap<VectorAggregateFunctionConstructor> sumConstructors = new IntObjHashMap<>();
     public static boolean ALLOW_FUNCTION_MEMOIZATION = true;
     private final ArrayColumnTypes arrayColumnTypes = new ArrayColumnTypes();
@@ -586,10 +594,24 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private boolean lastTableQueryUsedAccessPath;
     // Delegating RecordMetadata wrapper that exposes isSymbolTableStatic=false for conditional scan-filter probes.
     private final NonStaticProbeMetadata nonStaticProbeMetadata = new NonStaticProbeMetadata();
-    // Per top-level generate() tracking of scanFilterCopyId values enforced vs pruned on table scans.
-    private final IntHashSet prunedScanFilterCopyIds = new IntHashSet();
+    // Re-entrant mark-segmented scratch for compileAndPruneDirectScanFilter() and generateTableQuery0()
+    // pre-extract tracking. Kept separate from the non-re-entrant AST walk scratch below because leaf
+    // compilation can compile nested sub-queries and re-enter SqlCodeGenerator.generate().
+    private final ObjStack<ExpressionNode> compileScanFilterExprStack = new ObjStack<>();
+    private final ObjStack<Function> compileScanFilterFuncStack = new ObjStack<>();
+    private final ObjStack<ExpressionNode> compileScanFilterNodeStack = new ObjStack<>();
+    private final ByteList compileScanFilterStateStack = new ByteList();
+    private final IntList conjoinArgPositions = new IntList(2);
+    private final ObjList<Function> conjoinArgs = new ObjList<>(2);
+    private final IntList preExtractScanFilterCopyIds = new IntList();
+    // Per top-level generate() tracking of dense 1-based scanFilterCopyId values enforced vs pruned.
+    private final BitSet prunedScanFilterCopyIds = new BitSet(SCAN_FILTER_COPY_SET_INITIAL_BITS);
+    private final BitSet residualScanFilterCopyIds = new BitSet(SCAN_FILTER_COPY_SET_INITIAL_BITS);
     private final ObjStack<Function> scanFilterComplexityStack = new ObjStack<>();
-    private final IntHashSet seenScanFilterCopyIds = new IntHashSet();
+    private final ObjStack<ExpressionNode> scanFilterNodeStack = new ObjStack<>();
+    private final ObjStack<ExpressionNode> scanFilterResultStack = new ObjStack<>();
+    private final ByteList scanFilterStateStack = new ByteList();
+    private final BitSet seenScanFilterCopyIds = new BitSet(SCAN_FILTER_COPY_SET_INITIAL_BITS);
     // this list is used to generate record sinks
     private final ListColumnFilter listColumnFilterA = new ListColumnFilter();
     private final ListColumnFilter listColumnFilterB = new ListColumnFilter();
@@ -662,7 +684,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private boolean enableJitNullChecks = true;
     private boolean fullFatJoins = false;
     private int generateCallCount;
+    private boolean hasScanFilterCopyIds;
     private int maxSubQueryCompiles = DEFAULT_MAX_SUBQUERY_COMPILES;
+    private long scanFilterCopyResidualWalkVisits;
     // Only this RHS leaf must retain a time-frame-capable scan beneath its residual filter.
     private IQueryModel horizonJoinSlaveModel;
     // Set while the input of LATEST ON generates, so joins and set operations copy their stream inputs at the source.
@@ -874,6 +898,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         if (scanFilterComplexityStack.getCapacity() > ObjStack.DEFAULT_INITIAL_CAPACITY) {
             scanFilterComplexityStack.resetCapacity();
         }
+        clearScanFilterScratch();
+        clearScanFilterCopyIds();
         functionWalkStack.clear();
         for (int i = 0, n = workerBorrowMaps.size(); i < n; i++) {
             workerBorrowMaps.getQuick(i).clear();
@@ -1067,8 +1093,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         final boolean isOutermost = whereClauseParserDepth == 0;
         if (isOutermost) {
             generateCallCount = 0;
-            seenScanFilterCopyIds.clear();
-            prunedScanFilterCopyIds.clear();
+            clearScanFilterCopyIds();
         } else {
             if (++generateCallCount > maxSubQueryCompiles) {
                 throw SqlException.$(model.getModelPosition(), "sub-query compilation limit exceeded [limit=").put(maxSubQueryCompiles).put(']');
@@ -1087,8 +1112,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 generateCallCount = 0;
                 generationState.clear();
                 clearSharedFactories();
-                seenScanFilterCopyIds.clear();
-                prunedScanFilterCopyIds.clear();
+                clearScanFilterCopyIds();
                 symbolPatternSubQueryDepth = 0;
                 symbolPatternSubQuerySpeculated = false;
             }
@@ -1229,6 +1253,41 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
     public RecordComparatorCompiler getRecordComparatorCompiler() {
         return recordComparatorCompiler;
+    }
+
+    @TestOnly
+    public long getScanFilterCopyResidualWalkVisitsForTesting() {
+        return scanFilterCopyResidualWalkVisits;
+    }
+
+    @TestOnly
+    public long getScanFilterScratchCapacityForTesting() {
+        return Math.max(
+                Math.max(
+                        Math.max(seenScanFilterCopyIds.capacity(), prunedScanFilterCopyIds.capacity()),
+                        Math.max(residualScanFilterCopyIds.capacity(), preExtractScanFilterCopyIds.capacity())
+                ),
+                Math.max(
+                        Math.max(
+                                Math.max(scanFilterNodeStack.getCapacity(), scanFilterResultStack.getCapacity()),
+                                Math.max(scanFilterStateStack.capacity(), compileScanFilterStateStack.capacity())
+                        ),
+                        Math.max(
+                                Math.max(compileScanFilterNodeStack.getCapacity(), compileScanFilterExprStack.getCapacity()),
+                                compileScanFilterFuncStack.getCapacity()
+                        )
+                )
+        );
+    }
+
+    @TestOnly
+    public int getScratchReferenceCountForTesting() {
+        return scanFilterNodeStack.sizeRaw()
+                + scanFilterResultStack.sizeRaw()
+                + compileScanFilterNodeStack.sizeRaw()
+                + compileScanFilterExprStack.sizeRaw()
+                + compileScanFilterFuncStack.sizeRaw()
+                + conjoinArgs.size();
     }
 
     @TestOnly
@@ -2448,28 +2507,80 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return false;
     }
 
-    // True when the WHERE clause is a copy that SqlOptimiser made of a conjunct before a master-nulling join,
-    // see ExpressionNode.scanFilterCopyKind, or ANDs one with other conjuncts.
-    private static boolean hasScanFilterCopy(@Nullable ExpressionNode node) {
-        if (node == null) {
-            return false;
-        }
-        if (node.scanFilterCopyKind != ExpressionNode.SCAN_FILTER_COPY_NONE) {
-            return true;
-        }
-        return node.type == OPERATION && isAndKeyword(node.token)
-                && (hasScanFilterCopy(node.lhs) || hasScanFilterCopy(node.rhs));
+    private static boolean isAndOperation(@Nullable ExpressionNode node) {
+        return node != null && node.paramCount == 2 && node.type == OPERATION && isAndKeyword(node.token);
     }
 
-    private static boolean hasScanFilterCopyOfKind(@Nullable ExpressionNode node, byte kind) {
-        if (node == null) {
-            return false;
+    private static boolean isSplittableDirectScanAnd(ExpressionNode node) {
+        return node.scanFilterCopyKind == ExpressionNode.SCAN_FILTER_COPY_NONE
+                && node.paramCount == 2
+                && node.type == OPERATION
+                && isAndKeyword(node.token);
+    }
+
+    private static boolean isSplittablePostJoinAnd(ExpressionNode node) {
+        return node.scanFilterOriginId == 0
+                && !node.isNullExtensionFilter
+                && node.paramCount == 2
+                && node.type == OPERATION
+                && isAndKeyword(node.token);
+    }
+
+    private static boolean matchesScanFilterCopyKind(ExpressionNode node, byte kind) {
+        return kind == REMOVE_ANY_SCAN_FILTER_COPY
+                ? node.scanFilterCopyKind != ExpressionNode.SCAN_FILTER_COPY_NONE
+                : node.scanFilterCopyKind == kind;
+    }
+
+    private static void resetBitSet(BitSet set) {
+        if (set.capacity() > SCAN_FILTER_COPY_SET_INITIAL_BITS) {
+            set.resetCapacity();
+        } else {
+            set.clear();
         }
-        if (node.scanFilterCopyKind == kind) {
-            return true;
+    }
+
+    private static void resetByteList(ByteList list) {
+        if (list.capacity() > SCAN_FILTER_SCRATCH_MAX_CAPACITY) {
+            list.restoreInitialCapacity();
+        } else {
+            list.clear();
         }
-        return node.type == OPERATION && isAndKeyword(node.token)
-                && (hasScanFilterCopyOfKind(node.lhs, kind) || hasScanFilterCopyOfKind(node.rhs, kind));
+    }
+
+    private static void resetIntList(IntList list) {
+        if (list.capacity() > SCAN_FILTER_SCRATCH_MAX_CAPACITY) {
+            list.restoreInitialCapacity();
+        } else {
+            list.clear();
+        }
+    }
+
+    private static void resetObjStack(ObjStack<?> stack) {
+        stack.clear();
+        if (stack.getCapacity() > ObjStack.DEFAULT_INITIAL_CAPACITY) {
+            stack.resetCapacity();
+        }
+    }
+
+    private static void restoreBitSet(BitSet dst, @Nullable BitSet saved) {
+        if (saved == null) {
+            resetBitSet(dst);
+            return;
+        }
+        if (dst.capacity() > Math.max(SCAN_FILTER_COPY_SET_INITIAL_BITS, saved.capacity())) {
+            dst.resetCapacity();
+        } else {
+            dst.clear();
+        }
+        dst.copyBelow(saved, (int) saved.capacity());
+    }
+
+    private static BitSet snapshotBitSet(BitSet src) {
+        final int bits = (int) src.capacity();
+        final BitSet copy = new BitSet(bits);
+        copy.copyBelow(src, bits);
+        return copy;
     }
 
     // SymbolTranslatingRecord translates each column it reads through the symbol table of one partner column.
@@ -2842,97 +2953,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             }
             default -> false;
         };
-    }
-
-    private static void collectScanFilterCopyIds(@Nullable ExpressionNode node, IntList out) {
-        if (node == null) {
-            return;
-        }
-        if (node.scanFilterCopyKind != ExpressionNode.SCAN_FILTER_COPY_NONE) {
-            if (node.scanFilterCopyId > 0) {
-                out.add(node.scanFilterCopyId);
-            }
-            return;
-        }
-        if (node.type == OPERATION && isAndKeyword(node.token)) {
-            collectScanFilterCopyIds(node.lhs, out);
-            collectScanFilterCopyIds(node.rhs, out);
-        }
-    }
-
-    private static boolean containsScanFilterCopyId(@Nullable ExpressionNode node, int copyId) {
-        if (node == null) {
-            return false;
-        }
-        if (node.scanFilterCopyKind != ExpressionNode.SCAN_FILTER_COPY_NONE) {
-            return node.scanFilterCopyId == copyId;
-        }
-        return node.type == OPERATION
-                && isAndKeyword(node.token)
-                && (containsScanFilterCopyId(node.lhs, copyId) || containsScanFilterCopyId(node.rhs, copyId));
-    }
-
-    // Returns the WHERE clause without the conjuncts that ExpressionNode.scanFilterCopyKind marks, or null
-    // when it holds no other conjunct. It rewires the AND nodes of the clause, which the caller owns.
-    @Nullable
-    private static ExpressionNode removeScanFilterCopies(
-            @Nullable ExpressionNode node,
-            @Nullable IntHashSet prunedIds
-    ) {
-        if (node == null) {
-            return null;
-        }
-        if (node.scanFilterCopyKind != ExpressionNode.SCAN_FILTER_COPY_NONE) {
-            if (prunedIds != null && node.scanFilterCopyId > 0) {
-                prunedIds.add(node.scanFilterCopyId);
-            }
-            return null;
-        }
-        if (node.type == OPERATION && isAndKeyword(node.token)) {
-            final ExpressionNode lhs = removeScanFilterCopies(node.lhs, prunedIds);
-            final ExpressionNode rhs = removeScanFilterCopies(node.rhs, prunedIds);
-            if (lhs == null) {
-                return rhs;
-            }
-            if (rhs == null) {
-                return lhs;
-            }
-            node.lhs = lhs;
-            node.rhs = rhs;
-        }
-        return node;
-    }
-
-    // Returns the WHERE clause without conjuncts carrying the given scanFilterCopyKind, or null when
-    // none remain. Rewires the AND nodes of the clause, which the caller owns.
-    @Nullable
-    private static ExpressionNode removeScanFilterCopiesOfKind(
-            @Nullable ExpressionNode node,
-            byte kind,
-            @Nullable IntHashSet prunedIds
-    ) {
-        if (node == null) {
-            return null;
-        }
-        if (node.scanFilterCopyKind == kind) {
-            if (prunedIds != null && node.scanFilterCopyId > 0) {
-                prunedIds.add(node.scanFilterCopyId);
-            }
-            return null;
-        }
-        if (node.type == OPERATION && isAndKeyword(node.token)) {
-            final ExpressionNode lhs = removeScanFilterCopiesOfKind(node.lhs, kind, prunedIds);
-            final ExpressionNode rhs = removeScanFilterCopiesOfKind(node.rhs, kind, prunedIds);
-            if (lhs == null) {
-                return rhs;
-            }
-            if (rhs == null) {
-                return lhs;
-            }
-            node.lhs = lhs;
-            node.rhs = rhs;
-        }
-        return node;
     }
 
     // Rewrites each master column that the expression reads into the slave key column that slaveKeyColumns
@@ -4006,70 +4026,437 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         sharedPlaces.truncate(sharedPlaceMark, sharedPlaceGateMark);
     }
 
-    // Compiles node in a single pass while dropping SCAN_FILTER_COPY_DIRECT leaves whose complexity
-    // reaches SCAN_FILTER_COPY_MAX_COMPLEXITY. Publishes the surviving AST in lastPrunedFilterExpr
-    // (null when every conjunct was dropped, in which case this method returns null).
+    private void clearScanFilterCopyIds() {
+        if (!hasScanFilterCopyIds) {
+            return;
+        }
+        resetBitSet(seenScanFilterCopyIds);
+        resetBitSet(prunedScanFilterCopyIds);
+        hasScanFilterCopyIds = false;
+    }
+
+    private void clearScanFilterNodeStack() {
+        resetObjStack(scanFilterNodeStack);
+    }
+
+    private void clearScanFilterRewriteStacks() {
+        resetObjStack(scanFilterNodeStack);
+        resetObjStack(scanFilterResultStack);
+        resetByteList(scanFilterStateStack);
+    }
+
+    private void clearScanFilterScratch() {
+        clearScanFilterRewriteStacks();
+        shrinkCompileScanFilterStacks();
+        resetIntList(preExtractScanFilterCopyIds);
+        resetBitSet(residualScanFilterCopyIds);
+        conjoinArgs.clear();
+        conjoinArgPositions.clear();
+    }
+
+    private void shrinkCompileScanFilterStacks() {
+        resetObjStack(compileScanFilterNodeStack);
+        resetObjStack(compileScanFilterExprStack);
+        resetObjStack(compileScanFilterFuncStack);
+        resetByteList(compileScanFilterStateStack);
+    }
+
+    private void markPrunedScanFilterCopyId(int copyId) {
+        prunedScanFilterCopyIds.set(copyId);
+        hasScanFilterCopyIds = true;
+    }
+
+    private void markSeenScanFilterCopyId(int copyId) {
+        seenScanFilterCopyIds.set(copyId);
+        hasScanFilterCopyIds = true;
+    }
+
+    // Collects every positive scanFilterCopyId under AND chains into outList or outBits.
+    // Tail-loops along left-deep and right-deep spines without touching scanFilterNodeStack.
+    private void collectScanFilterCopyIds(@NotNull ExpressionNode node, IntList out) {
+        collectScanFilterCopyIds0(node, out, null, false);
+    }
+
+    private boolean collectScanFilterCopyIdsToBitSet(@NotNull ExpressionNode node, BitSet out, boolean countVisits) {
+        return collectScanFilterCopyIds0(node, null, out, countVisits);
+    }
+
+    private boolean collectScanFilterCopyIds0(
+            @NotNull ExpressionNode node,
+            @Nullable IntList outList,
+            @Nullable BitSet outBits,
+            boolean countVisits
+    ) {
+        assert (outList == null) != (outBits == null);
+        if (countVisits) {
+            scanFilterCopyResidualWalkVisits++;
+        }
+        if (node.scanFilterCopyKind != ExpressionNode.SCAN_FILTER_COPY_NONE) {
+            if (node.scanFilterCopyId > 0) {
+                if (outList != null) {
+                    outList.add(node.scanFilterCopyId);
+                } else {
+                    outBits.set(node.scanFilterCopyId);
+                }
+                return true;
+            }
+            return false;
+        }
+        if (!isAndOperation(node)) {
+            return false;
+        }
+        boolean anySet = false;
+        boolean usedStack = false;
+        try {
+            ExpressionNode cur = node;
+            while (cur != null) {
+                assert isAndOperation(cur) && cur.scanFilterCopyKind == ExpressionNode.SCAN_FILTER_COPY_NONE && cur.lhs != null && cur.rhs != null;
+                if (countVisits && cur != node) {
+                    scanFilterCopyResidualWalkVisits++;
+                }
+                final ExpressionNode lhs = cur.lhs;
+                final ExpressionNode rhs = cur.rhs;
+                final boolean walkLhs = isAndOperation(lhs) && lhs.scanFilterCopyKind == ExpressionNode.SCAN_FILTER_COPY_NONE;
+                final boolean walkRhs = isAndOperation(rhs) && rhs.scanFilterCopyKind == ExpressionNode.SCAN_FILTER_COPY_NONE;
+                if (walkLhs && walkRhs) {
+                    if (!usedStack) {
+                        scanFilterNodeStack.clear();
+                        usedStack = true;
+                    }
+                    scanFilterNodeStack.push(rhs);
+                    cur = lhs;
+                    continue;
+                }
+                if (!walkLhs) {
+                    if (countVisits) {
+                        scanFilterCopyResidualWalkVisits++;
+                    }
+                    if (lhs.scanFilterCopyKind != ExpressionNode.SCAN_FILTER_COPY_NONE && lhs.scanFilterCopyId > 0) {
+                        if (outList != null) {
+                            outList.add(lhs.scanFilterCopyId);
+                        } else {
+                            outBits.set(lhs.scanFilterCopyId);
+                        }
+                        anySet = true;
+                    }
+                }
+                if (!walkRhs) {
+                    if (countVisits) {
+                        scanFilterCopyResidualWalkVisits++;
+                    }
+                    if (rhs.scanFilterCopyKind != ExpressionNode.SCAN_FILTER_COPY_NONE && rhs.scanFilterCopyId > 0) {
+                        if (outList != null) {
+                            outList.add(rhs.scanFilterCopyId);
+                        } else {
+                            outBits.set(rhs.scanFilterCopyId);
+                        }
+                        anySet = true;
+                    }
+                }
+                if (walkLhs) {
+                    cur = lhs;
+                    continue;
+                }
+                if (walkRhs) {
+                    cur = rhs;
+                    continue;
+                }
+                cur = usedStack ? scanFilterNodeStack.pop() : null;
+            }
+            return anySet;
+        } finally {
+            if (usedStack) {
+                clearScanFilterNodeStack();
+            }
+        }
+    }
+
+    // True when the WHERE clause is a copy that SqlOptimiser made of a conjunct before a master-nulling join,
+    // see ExpressionNode.scanFilterCopyKind, or ANDs one with other conjuncts.
+    private boolean hasScanFilterCopy(@Nullable ExpressionNode node) {
+        return hasScanFilterCopy0(node, REMOVE_ANY_SCAN_FILTER_COPY);
+    }
+
+    private boolean hasScanFilterCopyOfKind(@Nullable ExpressionNode node, byte kind) {
+        return hasScanFilterCopy0(node, kind);
+    }
+
+    private boolean hasScanFilterCopy0(@Nullable ExpressionNode node, byte kind) {
+        if (node == null) {
+            return false;
+        }
+        if (matchesScanFilterCopyKind(node, kind)) {
+            return true;
+        }
+        if (!isAndOperation(node)) {
+            return false;
+        }
+        boolean usedStack = false;
+        try {
+            ExpressionNode cur = node;
+            while (cur != null) {
+                assert isAndOperation(cur) && !matchesScanFilterCopyKind(cur, kind) && cur.lhs != null && cur.rhs != null;
+                final ExpressionNode lhs = cur.lhs;
+                final ExpressionNode rhs = cur.rhs;
+                final boolean walkLhs = isAndOperation(lhs) && !matchesScanFilterCopyKind(lhs, kind);
+                final boolean walkRhs = isAndOperation(rhs) && !matchesScanFilterCopyKind(rhs, kind);
+                if (walkLhs && walkRhs) {
+                    if (!usedStack) {
+                        scanFilterNodeStack.clear();
+                        usedStack = true;
+                    }
+                    scanFilterNodeStack.push(rhs);
+                    cur = lhs;
+                    continue;
+                }
+                if (!walkLhs && matchesScanFilterCopyKind(lhs, kind)) {
+                    return true;
+                }
+                if (!walkRhs && matchesScanFilterCopyKind(rhs, kind)) {
+                    return true;
+                }
+                if (walkLhs) {
+                    cur = lhs;
+                    continue;
+                }
+                if (walkRhs) {
+                    cur = rhs;
+                    continue;
+                }
+                cur = usedStack ? scanFilterNodeStack.pop() : null;
+            }
+            return false;
+        } finally {
+            if (usedStack) {
+                clearScanFilterNodeStack();
+            }
+        }
+    }
+
+    // Returns the WHERE clause without the conjuncts that ExpressionNode.scanFilterCopyKind marks, or null
+    // when it holds no other conjunct. Rewires the AND nodes of the clause, which the caller owns.
+    @Nullable
+    private ExpressionNode removeScanFilterCopies(@Nullable ExpressionNode node) {
+        return removeScanFilterCopies0(node, REMOVE_ANY_SCAN_FILTER_COPY);
+    }
+
+    // Returns the WHERE clause without conjuncts carrying the given scanFilterCopyKind, or null when
+    // none remain. Rewires the AND nodes of the clause, which the caller owns.
+    @Nullable
+    private ExpressionNode removeScanFilterCopiesOfKind(@Nullable ExpressionNode node, byte kind) {
+        return removeScanFilterCopies0(node, kind);
+    }
+
+    @Nullable
+    private ExpressionNode removeScanFilterCopies0(@Nullable ExpressionNode node, byte kind) {
+        if (node == null) {
+            return null;
+        }
+        if (matchesScanFilterCopyKind(node, kind)) {
+            if (node.scanFilterCopyId > 0) {
+                markPrunedScanFilterCopyId(node.scanFilterCopyId);
+            }
+            return null;
+        }
+        if (!isAndOperation(node)) {
+            return node;
+        }
+        scanFilterNodeStack.clear();
+        scanFilterResultStack.clear();
+        scanFilterStateStack.clear();
+        try {
+            scanFilterNodeStack.push(node);
+            scanFilterStateStack.add((byte) 0);
+            while (scanFilterNodeStack.size() > 0) {
+                final ExpressionNode cur = scanFilterNodeStack.peek();
+                final int stateIdx = scanFilterStateStack.size() - 1;
+                final byte state = scanFilterStateStack.getQuick(stateIdx);
+                if (state == 0) {
+                    if (matchesScanFilterCopyKind(cur, kind)) {
+                        if (cur.scanFilterCopyId > 0) {
+                            markPrunedScanFilterCopyId(cur.scanFilterCopyId);
+                        }
+                        scanFilterNodeStack.pop();
+                        scanFilterStateStack.setPos(stateIdx);
+                        scanFilterResultStack.push(PRUNED_SCAN_FILTER_EXPR);
+                    } else if (isAndOperation(cur)) {
+                        assert cur.lhs != null && cur.rhs != null;
+                        scanFilterStateStack.setQuick(stateIdx, (byte) 1);
+                        scanFilterNodeStack.push(cur.lhs);
+                        scanFilterStateStack.add((byte) 0);
+                    } else {
+                        scanFilterNodeStack.pop();
+                        scanFilterStateStack.setPos(stateIdx);
+                        scanFilterResultStack.push(cur);
+                    }
+                } else if (state == 1) {
+                    scanFilterStateStack.setQuick(stateIdx, (byte) 2);
+                    scanFilterNodeStack.push(cur.rhs);
+                    scanFilterStateStack.add((byte) 0);
+                } else {
+                    scanFilterNodeStack.pop();
+                    scanFilterStateStack.setPos(stateIdx);
+                    final ExpressionNode rawRhs = scanFilterResultStack.pop();
+                    final ExpressionNode rawLhs = scanFilterResultStack.pop();
+                    if (rawLhs == PRUNED_SCAN_FILTER_EXPR) {
+                        scanFilterResultStack.push(rawRhs);
+                    } else if (rawRhs == PRUNED_SCAN_FILTER_EXPR) {
+                        scanFilterResultStack.push(rawLhs);
+                    } else {
+                        cur.lhs = rawLhs;
+                        cur.rhs = rawRhs;
+                        scanFilterResultStack.push(cur);
+                    }
+                }
+            }
+            final ExpressionNode rawResult = scanFilterResultStack.pop();
+            assert scanFilterResultStack.size() == 0;
+            return rawResult == PRUNED_SCAN_FILTER_EXPR ? null : rawResult;
+        } finally {
+            clearScanFilterRewriteStacks();
+        }
+    }
+
+    // Compiles node in a single iterative post-order pass while dropping SCAN_FILTER_COPY_DIRECT leaves
+    // whose complexity reaches SCAN_FILTER_COPY_MAX_COMPLEXITY. Publishes the surviving AST in
+    // lastPrunedFilterExpr (null when every conjunct was dropped, in which case this method returns null).
     //
-    // Each conjunct is compiled at most once, so sibling SCAN_FILTER_COPY_NONE subqueries never
-    // recompile against QueryModels whose whereClause/latestBy the first pass already consumed.
+    // Preserves exact binary AND pairing and left-to-right leaf compilation order, matching FunctionParser
+    // so owner and per-worker filters share the exact same Function tree shape. Each conjunct compiles at
+    // most once, so sibling SCAN_FILTER_COPY_NONE subqueries never recompile against QueryModels whose
+    // whereClause/latestBy the first pass already consumed.
     @Nullable
     private Function compileAndPruneDirectScanFilter(
+            ExpressionNode node,
+            RecordMetadata metadata,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        if (!isSplittableDirectScanAnd(node)) {
+            return compileAndPruneDirectScanFilterLeaf(node, metadata, executionContext, false);
+        }
+        final int prevNodeBottom = compileScanFilterNodeStack.getBottom();
+        final int prevExprBottom = compileScanFilterExprStack.getBottom();
+        final int prevFuncBottom = compileScanFilterFuncStack.getBottom();
+        final int stateMark = compileScanFilterStateStack.size();
+        compileScanFilterNodeStack.setBottom(compileScanFilterNodeStack.sizeRaw());
+        compileScanFilterExprStack.setBottom(compileScanFilterExprStack.sizeRaw());
+        compileScanFilterFuncStack.setBottom(compileScanFilterFuncStack.sizeRaw());
+        Function lhsFunc = null;
+        Function rhsFunc = null;
+        try {
+            compileScanFilterNodeStack.push(node);
+            compileScanFilterStateStack.add((byte) 0);
+            while (compileScanFilterNodeStack.size() > 0) {
+                final ExpressionNode cur = compileScanFilterNodeStack.peek();
+                final int stateIdx = compileScanFilterStateStack.size() - 1;
+                final byte state = compileScanFilterStateStack.getQuick(stateIdx);
+                if (state == 0) {
+                    if (isSplittableDirectScanAnd(cur)) {
+                        assert cur.lhs != null && cur.rhs != null;
+                        compileScanFilterStateStack.setQuick(stateIdx, (byte) 1);
+                        compileScanFilterNodeStack.push(cur.lhs);
+                        compileScanFilterStateStack.add((byte) 0);
+                    } else {
+                        compileScanFilterNodeStack.pop();
+                        compileScanFilterStateStack.setPos(stateIdx);
+                        final Function leafFunc = compileAndPruneDirectScanFilterLeaf(cur, metadata, executionContext, true);
+                        compileScanFilterFuncStack.push(leafFunc != null ? leafFunc : PRUNED_SCAN_FILTER_FUNC);
+                        compileScanFilterExprStack.push(leafFunc != null ? cur : PRUNED_SCAN_FILTER_EXPR);
+                    }
+                } else if (state == 1) {
+                    compileScanFilterStateStack.setQuick(stateIdx, (byte) 2);
+                    compileScanFilterNodeStack.push(cur.rhs);
+                    compileScanFilterStateStack.add((byte) 0);
+                } else {
+                    compileScanFilterNodeStack.pop();
+                    compileScanFilterStateStack.setPos(stateIdx);
+                    final Function rawRhsFunc = compileScanFilterFuncStack.pop();
+                    final Function rawLhsFunc = compileScanFilterFuncStack.pop();
+                    final ExpressionNode rawRhsExpr = compileScanFilterExprStack.pop();
+                    final ExpressionNode rawLhsExpr = compileScanFilterExprStack.pop();
+                    rhsFunc = rawRhsFunc == PRUNED_SCAN_FILTER_FUNC ? null : rawRhsFunc;
+                    lhsFunc = rawLhsFunc == PRUNED_SCAN_FILTER_FUNC ? null : rawLhsFunc;
+                    if (lhsFunc == null) {
+                        compileScanFilterFuncStack.push(rawRhsFunc);
+                        compileScanFilterExprStack.push(rawRhsExpr);
+                        rhsFunc = null;
+                    } else if (rhsFunc == null) {
+                        compileScanFilterFuncStack.push(rawLhsFunc);
+                        compileScanFilterExprStack.push(rawLhsExpr);
+                        lhsFunc = null;
+                    } else {
+                        final Function combined = conjoin(
+                                lhsFunc,
+                                rawLhsExpr.position,
+                                rhsFunc,
+                                rawRhsExpr.position,
+                                cur.position,
+                                executionContext
+                        );
+                        lhsFunc = null;
+                        rhsFunc = null;
+                        cur.lhs = rawLhsExpr;
+                        cur.rhs = rawRhsExpr;
+                        compileScanFilterFuncStack.push(combined);
+                        compileScanFilterExprStack.push(cur);
+                    }
+                }
+            }
+            final Function rawResult = compileScanFilterFuncStack.pop();
+            final ExpressionNode rawExpr = compileScanFilterExprStack.pop();
+            assert compileScanFilterFuncStack.size() == 0 && compileScanFilterExprStack.size() == 0;
+            lastPrunedFilterExpr = rawExpr == PRUNED_SCAN_FILTER_EXPR ? null : rawExpr;
+            return rawResult == PRUNED_SCAN_FILTER_FUNC ? null : rawResult;
+        } catch (Throwable th) {
+            Misc.free(lhsFunc, th);
+            Misc.free(rhsFunc, th);
+            while (compileScanFilterFuncStack.size() > 0) {
+                final Function f = compileScanFilterFuncStack.pop();
+                if (f != PRUNED_SCAN_FILTER_FUNC) {
+                    Misc.free(f, th);
+                }
+            }
+            throw th;
+        } finally {
+            while (compileScanFilterNodeStack.size() > 0) {
+                compileScanFilterNodeStack.pop();
+            }
+            while (compileScanFilterExprStack.size() > 0) {
+                compileScanFilterExprStack.pop();
+            }
+            assert compileScanFilterFuncStack.size() == 0;
+            compileScanFilterStateStack.setPos(stateMark);
+            compileScanFilterNodeStack.setBottom(prevNodeBottom);
+            compileScanFilterExprStack.setBottom(prevExprBottom);
+            compileScanFilterFuncStack.setBottom(prevFuncBottom);
+            if (stateMark == 0) {
+                assert compileScanFilterNodeStack.sizeRaw() == 0
+                        && compileScanFilterExprStack.sizeRaw() == 0
+                        && compileScanFilterFuncStack.sizeRaw() == 0;
+                shrinkCompileScanFilterStacks();
+            }
+        }
+    }
+
+    @Nullable
+    private Function compileAndPruneDirectScanFilterLeaf(
             ExpressionNode node,
             RecordMetadata metadata,
             SqlExecutionContext executionContext,
             boolean inAnd
     ) throws SqlException {
-        if (node.scanFilterCopyKind == ExpressionNode.SCAN_FILTER_COPY_NONE
-                && node.paramCount == 2
-                && node.type == OPERATION
-                && isAndKeyword(node.token)) {
-            Function lhsFunc = null;
-            Function rhsFunc = null;
-            try {
-                lhsFunc = compileAndPruneDirectScanFilter(node.lhs, metadata, executionContext, true);
-                final ExpressionNode lhsExpr = lastPrunedFilterExpr;
-                rhsFunc = compileAndPruneDirectScanFilter(node.rhs, metadata, executionContext, true);
-                final ExpressionNode rhsExpr = lastPrunedFilterExpr;
-                if (lhsFunc == null) {
-                    lastPrunedFilterExpr = rhsExpr;
-                    return rhsFunc;
-                }
-                if (rhsFunc == null) {
-                    lastPrunedFilterExpr = lhsExpr;
-                    return lhsFunc;
-                }
-                final Function combined = conjoin(
-                        lhsFunc,
-                        lhsExpr.position,
-                        rhsFunc,
-                        rhsExpr.position,
-                        node.position,
-                        executionContext
-                );
-                lhsFunc = null;
-                rhsFunc = null;
-                node.lhs = lhsExpr;
-                node.rhs = rhsExpr;
-                lastPrunedFilterExpr = node;
-                return combined;
-            } catch (Throwable th) {
-                Misc.free(lhsFunc, th);
-                Misc.free(rhsFunc, th);
-                throw th;
-            }
-        }
         final Function filter = compileScanFilterLeaf(node, metadata, executionContext, inAnd);
         if (node.scanFilterCopyKind == ExpressionNode.SCAN_FILTER_COPY_DIRECT
                 && isExpensiveDirectScanFilter(filter, scanFilterComplexityStack)) {
             if (node.scanFilterCopyId > 0) {
-                prunedScanFilterCopyIds.add(node.scanFilterCopyId);
+                markPrunedScanFilterCopyId(node.scanFilterCopyId);
             }
             Misc.free(filter);
             lastPrunedFilterExpr = null;
             return null;
         }
         if (node.scanFilterCopyKind != ExpressionNode.SCAN_FILTER_COPY_NONE && node.scanFilterCopyId > 0) {
-            seenScanFilterCopyIds.add(node.scanFilterCopyId);
+            markSeenScanFilterCopyId(node.scanFilterCopyId);
         }
         lastPrunedFilterExpr = node;
         return filter;
@@ -4130,7 +4517,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             return filter;
         }
         if (hasScanFilterCopyOfKind(filterExpr, ExpressionNode.SCAN_FILTER_COPY_RESCANNED)) {
-            filterExpr = removeScanFilterCopiesOfKind(filterExpr, ExpressionNode.SCAN_FILTER_COPY_RESCANNED, prunedScanFilterCopyIds);
+            filterExpr = removeScanFilterCopiesOfKind(filterExpr, ExpressionNode.SCAN_FILTER_COPY_RESCANNED);
             if (filterExpr == null) {
                 lastPrunedFilterExpr = null;
                 return null;
@@ -4142,7 +4529,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             lastPrunedFilterExpr = filterExpr;
             return filter;
         }
-        final Function filter = compileAndPruneDirectScanFilter(filterExpr, metadata, executionContext, false);
+        final Function filter = compileAndPruneDirectScanFilter(filterExpr, metadata, executionContext);
         if (filter != null && !isBoolean(filter.getType())) {
             // Every sibling of a scalar boolean CURSOR leaf was pruned, so it surfaced as the root.
             try {
@@ -4158,36 +4545,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     }
 
     @Nullable
-    private ExpressionNode elideEnforcedPostJoinFilters(
-            @Nullable ExpressionNode node,
+    private ExpressionNode elideEnforcedPostJoinFilterLeaf(
+            ExpressionNode node,
             boolean downgradedThisJoin,
             int lastNonDowngradedNullingExecPos
     ) {
-        if (node == null) {
-            return null;
-        }
-        if (node.scanFilterOriginId == 0
-                && !node.isNullExtensionFilter
-                && node.paramCount == 2
-                && node.type == OPERATION
-                && isAndKeyword(node.token)) {
-            final ExpressionNode lhs = elideEnforcedPostJoinFilters(node.lhs, downgradedThisJoin, lastNonDowngradedNullingExecPos);
-            final ExpressionNode rhs = elideEnforcedPostJoinFilters(node.rhs, downgradedThisJoin, lastNonDowngradedNullingExecPos);
-            if (lhs == null) {
-                return rhs;
-            }
-            if (rhs == null) {
-                return lhs;
-            }
-            if (lhs == node.lhs && rhs == node.rhs) {
-                return node;
-            }
-            final ExpressionNode combined = expressionNodePool.next().of(OPERATION, node.token, node.precedence, node.position);
-            combined.paramCount = 2;
-            combined.lhs = lhs;
-            combined.rhs = rhs;
-            return combined;
-        }
         if (node.isNullExtensionFilter) {
             if (downgradedThisJoin && lastNonDowngradedNullingExecPos < node.scanFilterOriginExecPos) {
                 return null;
@@ -4198,15 +4560,78 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 && lastNonDowngradedNullingExecPos < node.scanFilterOriginExecPos
                 && isScanFilterCopyEnforced(node.scanFilterOriginId)) {
             if (node.scanFilterCopyId > 0) {
-                seenScanFilterCopyIds.add(node.scanFilterCopyId);
+                markSeenScanFilterCopyId(node.scanFilterCopyId);
             }
             return null;
         }
         return node;
     }
 
+    @Nullable
+    private ExpressionNode elideEnforcedPostJoinFilters(
+            @NotNull ExpressionNode node,
+            boolean downgradedThisJoin,
+            int lastNonDowngradedNullingExecPos
+    ) {
+        if (!isSplittablePostJoinAnd(node)) {
+            return elideEnforcedPostJoinFilterLeaf(node, downgradedThisJoin, lastNonDowngradedNullingExecPos);
+        }
+        scanFilterNodeStack.clear();
+        scanFilterResultStack.clear();
+        scanFilterStateStack.clear();
+        try {
+            scanFilterNodeStack.push(node);
+            scanFilterStateStack.add((byte) 0);
+            while (scanFilterNodeStack.size() > 0) {
+                final ExpressionNode cur = scanFilterNodeStack.peek();
+                final int stateIdx = scanFilterStateStack.size() - 1;
+                final byte state = scanFilterStateStack.getQuick(stateIdx);
+                if (state == 0) {
+                    if (isSplittablePostJoinAnd(cur)) {
+                        assert cur.lhs != null && cur.rhs != null;
+                        scanFilterStateStack.setQuick(stateIdx, (byte) 1);
+                        scanFilterNodeStack.push(cur.lhs);
+                        scanFilterStateStack.add((byte) 0);
+                    } else {
+                        scanFilterNodeStack.pop();
+                        scanFilterStateStack.setPos(stateIdx);
+                        final ExpressionNode kept = elideEnforcedPostJoinFilterLeaf(cur, downgradedThisJoin, lastNonDowngradedNullingExecPos);
+                        scanFilterResultStack.push(kept != null ? kept : PRUNED_SCAN_FILTER_EXPR);
+                    }
+                } else if (state == 1) {
+                    scanFilterStateStack.setQuick(stateIdx, (byte) 2);
+                    scanFilterNodeStack.push(cur.rhs);
+                    scanFilterStateStack.add((byte) 0);
+                } else {
+                    scanFilterNodeStack.pop();
+                    scanFilterStateStack.setPos(stateIdx);
+                    final ExpressionNode rawRhs = scanFilterResultStack.pop();
+                    final ExpressionNode rawLhs = scanFilterResultStack.pop();
+                    if (rawLhs == PRUNED_SCAN_FILTER_EXPR) {
+                        scanFilterResultStack.push(rawRhs);
+                    } else if (rawRhs == PRUNED_SCAN_FILTER_EXPR) {
+                        scanFilterResultStack.push(rawLhs);
+                    } else if (rawLhs == cur.lhs && rawRhs == cur.rhs) {
+                        scanFilterResultStack.push(cur);
+                    } else {
+                        final ExpressionNode combined = expressionNodePool.next().of(OPERATION, cur.token, cur.precedence, cur.position);
+                        combined.paramCount = 2;
+                        combined.lhs = rawLhs;
+                        combined.rhs = rawRhs;
+                        scanFilterResultStack.push(combined);
+                    }
+                }
+            }
+            final ExpressionNode rawResult = scanFilterResultStack.pop();
+            assert scanFilterResultStack.size() == 0;
+            return rawResult == PRUNED_SCAN_FILTER_EXPR ? null : rawResult;
+        } finally {
+            clearScanFilterRewriteStacks();
+        }
+    }
+
     private boolean isScanFilterCopyEnforced(int copyId) {
-        return copyId > 0 && seenScanFilterCopyIds.contains(copyId) && !prunedScanFilterCopyIds.contains(copyId);
+        return copyId > 0 && hasScanFilterCopyIds && seenScanFilterCopyIds.get(copyId) && !prunedScanFilterCopyIds.get(copyId);
     }
 
     /**
@@ -4296,31 +4721,37 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return isExpensiveDirectScanFilter(f, new ObjStack<>());
     }
 
-    private void markExtractedScanFilterCopiesSeen(@Nullable IntList preExtractCopyIds, @Nullable ExpressionNode residualFilter) {
-        if (preExtractCopyIds == null) {
+    private void markExtractedScanFilterCopiesSeen(int preExtractMark, int preExtractEnd, @Nullable ExpressionNode residualFilter) {
+        if (preExtractMark == preExtractEnd) {
             return;
         }
-        for (int i = 0, n = preExtractCopyIds.size(); i < n; i++) {
-            final int id = preExtractCopyIds.getQuick(i);
-            if (!containsScanFilterCopyId(residualFilter, id)) {
-                seenScanFilterCopyIds.add(id);
+        if (residualFilter == null) {
+            for (int i = preExtractMark; i < preExtractEnd; i++) {
+                markSeenScanFilterCopyId(preExtractScanFilterCopyIds.getQuick(i));
+            }
+            return;
+        }
+        boolean anyResidual = false;
+        try {
+            anyResidual = collectScanFilterCopyIdsToBitSet(residualFilter, residualScanFilterCopyIds, true);
+            for (int i = preExtractMark; i < preExtractEnd; i++) {
+                final int id = preExtractScanFilterCopyIds.getQuick(i);
+                if (!anyResidual || !residualScanFilterCopyIds.get(id)) {
+                    markSeenScanFilterCopyId(id);
+                }
+            }
+        } finally {
+            if (residualScanFilterCopyIds.capacity() > SCAN_FILTER_COPY_SET_INITIAL_BITS) {
+                residualScanFilterCopyIds.resetCapacity();
+            } else if (anyResidual) {
+                residualScanFilterCopyIds.clear();
             }
         }
     }
 
     private void markScanFilterCopiesSeen(@Nullable ExpressionNode node) {
-        if (node == null) {
-            return;
-        }
-        if (node.scanFilterCopyKind != ExpressionNode.SCAN_FILTER_COPY_NONE) {
-            if (node.scanFilterCopyId > 0) {
-                seenScanFilterCopyIds.add(node.scanFilterCopyId);
-            }
-            return;
-        }
-        if (node.type == OPERATION && isAndKeyword(node.token)) {
-            markScanFilterCopiesSeen(node.lhs);
-            markScanFilterCopiesSeen(node.rhs);
+        if (collectScanFilterCopyIdsToBitSet(node, seenScanFilterCopyIds, false)) {
+            hasScanFilterCopyIds = true;
         }
     }
 
@@ -8269,10 +8700,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         // Child compilation can overwrite the models' usual backup fields. Preserve
         // separate snapshots so a rejected candidate leaves the ordinary plan intact.
         snapshotHashJoinFilters(model, inputModels, whereClauses, backups, conditionalScanFilters);
-        final IntHashSet savedSeenScanFilterCopyIds = new IntHashSet(seenScanFilterCopyIds.size());
-        savedSeenScanFilterCopyIds.addAll(seenScanFilterCopyIds);
-        final IntHashSet savedPrunedScanFilterCopyIds = new IntHashSet(prunedScanFilterCopyIds.size());
-        savedPrunedScanFilterCopyIds.addAll(prunedScanFilterCopyIds);
+        final boolean savedHasScanFilterCopyIds = hasScanFilterCopyIds;
+        final BitSet savedSeenScanFilterCopyIds = savedHasScanFilterCopyIds ? snapshotBitSet(seenScanFilterCopyIds) : null;
+        final BitSet savedPrunedScanFilterCopyIds = savedHasScanFilterCopyIds ? snapshotBitSet(prunedScanFilterCopyIds) : null;
         boolean fusedSucceeded = false;
         executionContext.pushTimestampRequiredFlag(false);
         // A join input compiled while hasInterval() is 0 publishes its interval to the enclosing
@@ -8434,7 +8864,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 for (int i = 0, n = resolvedPost.size(); i < n; i++) {
                     final ExpressionNode f = resolvedPost.getQuick(i);
                     if (f.scanFilterCopyId > 0) {
-                        seenScanFilterCopyIds.add(f.scanFilterCopyId);
+                        markSeenScanFilterCopyId(f.scanFilterCopyId);
                     }
                 }
                 fusedSucceeded = true;
@@ -8444,10 +8874,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             executionContext.popHasInterval();
             executionContext.popTimestampRequiredFlag();
             if (!fusedSucceeded) {
-                seenScanFilterCopyIds.clear();
-                seenScanFilterCopyIds.addAll(savedSeenScanFilterCopyIds);
-                prunedScanFilterCopyIds.clear();
-                prunedScanFilterCopyIds.addAll(savedPrunedScanFilterCopyIds);
+                restoreBitSet(seenScanFilterCopyIds, savedSeenScanFilterCopyIds);
+                restoreBitSet(prunedScanFilterCopyIds, savedPrunedScanFilterCopyIds);
+                hasScanFilterCopyIds = savedHasScanFilterCopyIds;
             }
             for (int i = 0; i < inputModels.size(); i++) {
                 inputModels.getQuick(i).setWhereClause(whereClauses.getQuick(i));
@@ -16862,6 +17291,27 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             @Transient @Nullable TableReader reader,
             @Transient TableRecordMetadata metadata
     ) throws SqlException {
+        final int preExtractMark = preExtractScanFilterCopyIds.size();
+        try {
+            return generateTableQuery0Inner(model, executionContext, latestBy, supportsRandomAccess, reader, metadata, preExtractMark);
+        } finally {
+            if (preExtractMark == 0) {
+                resetIntList(preExtractScanFilterCopyIds);
+            } else {
+                preExtractScanFilterCopyIds.setPos(preExtractMark);
+            }
+        }
+    }
+
+    private RecordCursorFactory generateTableQuery0Inner(
+            @Transient IQueryModel model,
+            @Transient SqlExecutionContext executionContext,
+            ObjList<ExpressionNode> latestBy,
+            boolean supportsRandomAccess,
+            @Transient @Nullable TableReader reader,
+            @Transient TableRecordMetadata metadata,
+            int preExtractMark
+    ) throws SqlException {
         // create metadata based on top-down columns that are required
         lastTableQueryUsedAccessPath = false;
         final IntList columnIndexes = new IntList();
@@ -16941,12 +17391,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
         ExpressionNode viewExpr = model.getViewNameExpr();
         ExpressionNode whereClause = model.getWhereClause();
-        IntList preExtractCopyIds = null;
-        if (hasScanFilterCopy(whereClause)) {
-            preExtractCopyIds = new IntList();
-            collectScanFilterCopyIds(whereClause, preExtractCopyIds);
-        }
         if (whereClause != null || executionContext.isOverriddenIntrinsics(reader.getTableToken()) || pushedIntervalModel != null) {
+            if (whereClause != null) {
+                collectScanFilterCopyIds(whereClause, preExtractScanFilterCopyIds);
+            }
+            final int preExtractEnd = preExtractScanFilterCopyIds.size();
             final IntrinsicModel intrinsicModel;
             if (whereClause != null) {
                 CharSequence preferredKeyColumn = null;
@@ -17053,12 +17502,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 // ownership of any interval-bound functions (e.g. a runtime timestamp bound) out of the
                 // builder; free them here so they are not orphaned
                 intrinsicModel.clearIntervalFilters();
-                markExtractedScanFilterCopiesSeen(preExtractCopyIds, null);
+                markExtractedScanFilterCopiesSeen(preExtractMark, preExtractEnd, null);
                 return new EmptyTableRecordCursorFactory(queryMeta);
             }
 
             if (latestByColumnCount > 0) {
-                markExtractedScanFilterCopiesSeen(preExtractCopyIds, intrinsicModel.filter);
+                markExtractedScanFilterCopiesSeen(preExtractMark, preExtractEnd, intrinsicModel.filter);
                 Function filter = compileFilter(intrinsicModel, queryMeta, executionContext);
                 if (filter != null && filter.isConstant() && !filter.getBool(null)) {
                     // the residual filter is a constant false, so the result is empty; clear the latest-by
@@ -17151,7 +17600,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         try {
                             rcf = generate(intrinsicModel.keySubQuery, executionContext);
                             func = validateSubQueryColumnAndGetGetter(intrinsicModel, rcf.getMetadata());
-                            markExtractedScanFilterCopiesSeen(preExtractCopyIds, intrinsicModel.filter);
+                            markExtractedScanFilterCopiesSeen(preExtractMark, preExtractEnd, intrinsicModel.filter);
                             filter = compileFilter(intrinsicModel, queryMeta, executionContext);
                         } catch (Throwable th) {
                             Misc.free(rcf);
@@ -17225,7 +17674,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
                     if (nKeyExcludedValues == 0) {
                         lastTableQueryUsedAccessPath = true;
-                        markExtractedScanFilterCopiesSeen(preExtractCopyIds, intrinsicModel.filter);
+                        markExtractedScanFilterCopiesSeen(preExtractMark, preExtractEnd, intrinsicModel.filter);
                         Function filter = compileFilter(intrinsicModel, queryMeta, executionContext);
                         if (filter != null && filter.isConstant()) {
                             try {
@@ -17438,7 +17887,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     } else if (nKeyExcludedValues > 0) {
                         if (reader.getSymbolMapReader(columnIndexes.getQuick(keyColumnIndex)).getSymbolCount() < configuration.getMaxSymbolNotEqualsCount()) {
                             lastTableQueryUsedAccessPath = true;
-                            markExtractedScanFilterCopiesSeen(preExtractCopyIds, intrinsicModel.filter);
+                            markExtractedScanFilterCopiesSeen(preExtractMark, preExtractEnd, intrinsicModel.filter);
                             Function filter = compileFilter(intrinsicModel, queryMeta, executionContext);
                             if (filter != null && filter.isConstant()) {
                                 try {
@@ -17536,7 +17985,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     }
                     if (f != null) {
                         lastTableQueryUsedAccessPath = true;
-                        markExtractedScanFilterCopiesSeen(preExtractCopyIds, preSymbolPatternFilter);
+                        markExtractedScanFilterCopiesSeen(preExtractMark, preExtractEnd, preSymbolPatternFilter);
                         dfcFactory = null; // ownership transferred to f
                         return f;
                     }
@@ -17603,7 +18052,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
                 final RowCursorFactory rowFactory = new PageFrameRowCursorFactory(model.isForceBackwardScan() ? ORDER_DESC : ORDER_ASC);
 
-                markExtractedScanFilterCopiesSeen(preExtractCopyIds, intrinsicModel.filter);
+                markExtractedScanFilterCopiesSeen(preExtractMark, preExtractEnd, intrinsicModel.filter);
                 model.setWhereClause(intrinsicModel.filter);
                 return new PageFrameRecordCursorFactory(
                         configuration,
@@ -18456,15 +18905,29 @@ public class SqlCodeGenerator implements Mutable, Closeable {
      * Collects the top-level AND-spine conjuncts of {@code node} into {@code out}. A node whose token is
      * {@code AND} is decomposed into its two operands (recursively); any other node is a leaf conjunct.
      */
-    private void collectAndConjuncts(ExpressionNode node, ObjList<ExpressionNode> out) {
+    private void collectAndConjuncts(@Nullable ExpressionNode node, ObjList<ExpressionNode> out) {
         if (node == null) {
             return;
         }
-        if (node.paramCount == 2 && node.type == OPERATION && isAndKeyword(node.token)) {
-            collectAndConjuncts(node.lhs, out);
-            collectAndConjuncts(node.rhs, out);
-        } else {
+        if (!isAndOperation(node)) {
             out.add(node);
+            return;
+        }
+        scanFilterNodeStack.clear();
+        try {
+            ExpressionNode cur = node;
+            while (cur != null) {
+                if (isAndOperation(cur)) {
+                    assert cur.lhs != null && cur.rhs != null;
+                    scanFilterNodeStack.push(cur.rhs);
+                    cur = cur.lhs;
+                    continue;
+                }
+                out.add(cur);
+                cur = scanFilterNodeStack.pop();
+            }
+        } finally {
+            clearScanFilterNodeStack();
         }
     }
 
@@ -18528,25 +18991,30 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         if (lhs == null) {
             return rhs;
         }
-        final ObjList<Function> args = new ObjList<>(2);
-        args.add(lhs);
-        args.add(rhs);
-        // Fold runtime-constant boundaries before CURSOR -> BooleanSubQueryFunction coercion,
-        // matching FunctionParser.visit() -> createFunction() so main and per-worker filters
-        // always share the exact same Function tree shape.
-        RuntimeConstFunction.foldBoundaryArgs(args, 2);
-        for (int i = 0; i < 2; i++) {
-            final Function arg = args.getQuick(i);
-            if (!isBoolean(arg.getType())) {
-                final Function coerced = BooleanSubQueryFunction.maybeWrap(arg, i == 0 ? lhsPosition : rhsPosition);
-                assert coerced != null;
-                args.setQuick(i, coerced);
+        conjoinArgs.clear();
+        conjoinArgPositions.clear();
+        try {
+            conjoinArgs.add(lhs);
+            conjoinArgs.add(rhs);
+            // Fold runtime-constant boundaries before CURSOR -> BooleanSubQueryFunction coercion,
+            // matching FunctionParser.visit() -> createFunction() so main and per-worker filters
+            // always share the exact same Function tree shape.
+            RuntimeConstFunction.foldBoundaryArgs(conjoinArgs, 2);
+            for (int i = 0; i < 2; i++) {
+                final Function arg = conjoinArgs.getQuick(i);
+                if (!isBoolean(arg.getType())) {
+                    final Function coerced = BooleanSubQueryFunction.maybeWrap(arg, i == 0 ? lhsPosition : rhsPosition);
+                    assert coerced != null;
+                    conjoinArgs.setQuick(i, coerced);
+                }
             }
+            conjoinArgPositions.add(lhsPosition);
+            conjoinArgPositions.add(rhsPosition);
+            return AND_FUNCTION_FACTORY.newInstance(position, conjoinArgs, conjoinArgPositions, configuration, executionContext);
+        } finally {
+            conjoinArgs.clear();
+            conjoinArgPositions.clear();
         }
-        final IntList argPositions = new IntList(2);
-        argPositions.add(lhsPosition);
-        argPositions.add(rhsPosition);
-        return AND_FUNCTION_FACTORY.newInstance(position, args, argPositions, configuration, executionContext);
     }
 
     private ExpressionNode conjoin(@Nullable ExpressionNode lhs, ExpressionNode rhs) {
@@ -18776,8 +19244,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             }
             final boolean mayBailOutOnThreadSafety = coveringMapping == null && executionContext.isParallelFilterEnabled();
 
-            IntHashSet savedSeenCopyIds = null;
-            IntHashSet savedPrunedCopyIds = null;
+            boolean isScanFilterCopyIdsSaved = false;
+            boolean savedHasScanFilterCopyIds = false;
+            BitSet savedSeenCopyIds = null;
+            BitSet savedPrunedCopyIds = null;
             QueryModelGenerationState.Snapshot subQuerySnapshot = null;
             if (residualRoot != null) {
                 final boolean residualHasSubQuery = mayBailOutOnThreadSafety && hasSubQuery(residualRoot);
@@ -18786,10 +19256,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     return null;
                 }
                 if (mayBailOutOnThreadSafety && (hasScanFilterCopy(residualRoot) || residualHasSubQuery)) {
-                    savedSeenCopyIds = new IntHashSet(seenScanFilterCopyIds.size());
-                    savedSeenCopyIds.addAll(seenScanFilterCopyIds);
-                    savedPrunedCopyIds = new IntHashSet(prunedScanFilterCopyIds.size());
-                    savedPrunedCopyIds.addAll(prunedScanFilterCopyIds);
+                    isScanFilterCopyIdsSaved = true;
+                    savedHasScanFilterCopyIds = hasScanFilterCopyIds;
+                    if (savedHasScanFilterCopyIds) {
+                        savedSeenCopyIds = snapshotBitSet(seenScanFilterCopyIds);
+                        savedPrunedCopyIds = snapshotBitSet(prunedScanFilterCopyIds);
+                    }
                 }
                 if (residualHasSubQuery && !generationState.isReady()) {
                     subQuerySnapshot = QueryModelGenerationState.Snapshot.captureSubQueries(residualRoot);
@@ -18873,11 +19345,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             // the adaptive factory cannot expose page frames, so an outer filter would run serially.
             // Return to the ordinary scan path, which already compiles and owns those worker clones.
             if (coveringDelegate == null && executionContext.isParallelFilterEnabled() && !preparedFilter.isThreadSafe()) {
-                if (savedSeenCopyIds != null) {
-                    seenScanFilterCopyIds.clear();
-                    seenScanFilterCopyIds.addAll(savedSeenCopyIds);
-                    prunedScanFilterCopyIds.clear();
-                    prunedScanFilterCopyIds.addAll(savedPrunedCopyIds);
+                if (isScanFilterCopyIdsSaved) {
+                    restoreBitSet(seenScanFilterCopyIds, savedSeenCopyIds);
+                    restoreBitSet(prunedScanFilterCopyIds, savedPrunedCopyIds);
+                    hasScanFilterCopyIds = savedHasScanFilterCopyIds;
                 }
                 if (subQuerySnapshot != null) {
                     subQuerySnapshot.restore(expressionNodePool);
@@ -19503,7 +19974,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         for (int i = 0, n = inputModels.size(); i < n; i++) {
             final IQueryModel model = inputModels.getQuick(i);
             if (isOnNestedChain(buildModel, model)) {
-                model.setWhereClause(removeScanFilterCopies(deepClone(expressionNodePool, whereClauses.getQuick(i)), prunedScanFilterCopyIds));
+                model.setWhereClause(removeScanFilterCopies(deepClone(expressionNodePool, whereClauses.getQuick(i))));
                 model.setBackupWhereClause(deepClone(expressionNodePool, backups.getQuick(i)));
                 model.setConditionalScanFilter(null);
             }
