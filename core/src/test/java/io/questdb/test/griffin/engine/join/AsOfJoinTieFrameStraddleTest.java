@@ -75,6 +75,9 @@ public class AsOfJoinTieFrameStraddleTest extends AbstractCairoTest {
         // crosses the default page frame boundaries
         failures.clear();
         assertMemoryLeak(() -> {
+            // the execution context outlives the test method, and the other tests leave 1000-row
+            // frames in it, so the test restores the default sizes
+            sqlExecutionContext.restoreToDefaultPageFrameSizes();
             execute("CREATE TABLE quotes AS (SELECT " +
                     "'2024-01-01'::timestamp + (CASE WHEN x BETWEEN 900_000 AND 1_300_000 THEN 900_000 ELSE x END) * 10_000L ts, " +
                     "(CASE WHEN x IN (500, 1_300_000) THEN 'K' WHEN x % 2 = 0 THEN 'A' ELSE 'B' END)::symbol sym, " +
@@ -190,7 +193,8 @@ public class AsOfJoinTieFrameStraddleTest extends AbstractCairoTest {
             assertJoin("", "trades t ASOF JOIN quotes q", "AsOf Join Fast", false, expected);
             assertJoin("", "trades t ASOF JOIN (SELECT * FROM quotes WHERE bid > 0) q", "Filtered AsOf Join Fast", false, expected);
             assertJoin("", "trades t ASOF JOIN (SELECT ts, sym, bid FROM quotes WHERE bid > 0) q", "Filtered AsOf Join Fast", false, expected);
-            assertJoin("asof_linear(t q)", "trades t ASOF JOIN quotes q", "AsOf Join", false, expected);
+            // "\n" ends the plan line, so the check does not match "AsOf Join Fast"
+            assertJoin("asof_linear(t q)", "trades t ASOF JOIN quotes q", "AsOf Join\n", false, expected);
 
             // TOLERANCE: the row the defect returned (x = 500 at 500 s) is outside it, the right one inside
             final String keyedTol = "trades t ASOF JOIN quotes q ON (sym) TOLERANCE 1m";
@@ -212,7 +216,8 @@ public class AsOfJoinTieFrameStraddleTest extends AbstractCairoTest {
                     "2024-01-01T00:15:00.000001Z\tK\t2024-01-01T00:15:00.000000Z\tK\t" + tieHi + ".0\n";
             assertJoin("", "trades_lt t LT JOIN quotes q ON (sym)", "Lt Join Light", true, expectedLtKeyed);
             assertJoin("", "trades_lt t LT JOIN quotes q", "Lt Join Fast", false, expectedLtNoKey);
-            assertJoin("asof_linear(t q)", "trades_lt t LT JOIN quotes q", "Lt Join", false, expectedLtNoKey);
+            // "\n" ends the plan line, so the check does not match "Lt Join Fast"
+            assertJoin("asof_linear(t q)", "trades_lt t LT JOIN quotes q", "Lt Join\n", false, expectedLtNoKey);
             assertJoin("", "trades_lt t LT JOIN quotes q TOLERANCE 1m", "Lt Join Fast", false, expectedLtNoKey);
             assertJoin("", "trades_lt t LT JOIN quotes q ON (sym) TOLERANCE 1m", "Lt Join Light", true, expectedLtKeyed);
 
@@ -227,6 +232,64 @@ public class AsOfJoinTieFrameStraddleTest extends AbstractCairoTest {
                     "RANGE BETWEEN 0 seconds PRECEDING AND 0 seconds PRECEDING INCLUDE PREVAILING ORDER BY t.ts", expectedBids);
             assertAggregate("SELECT t.ts, t.sym, last(q.bid) bid FROM trades t WINDOW JOIN quotes q " +
                     "RANGE BETWEEN 0 seconds PRECEDING AND 0 seconds PRECEDING INCLUDE PREVAILING ORDER BY t.ts", expectedBids);
+
+            // Master rows after the tie group: when the group ends at the last row of a frame, the
+            // lookup peeks at the next frame and steps back. Later master rows must still get the
+            // tie's last row, scan back from it to other keys, and move on to later frames.
+            // WINDOW JOIN above resets the context's page frame sizes to the defaults, which makes the
+            // native partition a single frame, so the block sets the 1000-row frames again.
+            sqlExecutionContext.changePageFrameSizes(1000, 1000);
+            execute("CREATE TABLE trades_next (ts TIMESTAMP, sym SYMBOL, s VARCHAR, px DOUBLE) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO trades_next VALUES
+                    ('2024-01-01T00:00:10.000000Z', 'A', 'A', 1), ('2024-01-01T00:15:00.000000Z', 'K', 'K', 2),
+                    ('2024-01-01T00:15:00.000000Z', 'A', 'A', 3), ('2024-01-01T00:15:50.000000Z', 'B', 'B', 4),
+                    ('2024-01-01T00:41:40.000000Z', 'A', 'A', 5), ('2024-01-01T00:41:40.000000Z', 'K', 'K', 6)
+                    """);
+            execute("CREATE TABLE trades_next_lt (ts TIMESTAMP, sym SYMBOL, s VARCHAR, px DOUBLE) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO trades_next_lt VALUES
+                    ('2024-01-01T00:00:10.000001Z', 'A', 'A', 1), ('2024-01-01T00:15:00.000001Z', 'K', 'K', 2),
+                    ('2024-01-01T00:15:00.000001Z', 'A', 'A', 3), ('2024-01-01T00:15:50.000001Z', 'B', 'B', 4),
+                    ('2024-01-01T00:41:40.000001Z', 'A', 'A', 5), ('2024-01-01T00:41:40.000001Z', 'K', 'K', 6)
+                    """);
+            final String expectedNextKeyed = """
+                    ts\tsym\tqts\tqsym\tbid
+                    2024-01-01T00:00:10.000000Z\tA\t2024-01-01T00:00:10.000000Z\tA\t10.0
+                    2024-01-01T00:15:00.000000Z\tK\t2024-01-01T00:15:00.000000Z\tK\t%1$d.0
+                    2024-01-01T00:15:00.000000Z\tA\t2024-01-01T00:15:00.000000Z\tA\t%2$d.0
+                    2024-01-01T00:15:50.000000Z\tB\t2024-01-01T00:15:00.000000Z\tB\t%3$d.0
+                    2024-01-01T00:41:40.000000Z\tA\t2024-01-01T00:41:40.000000Z\tA\t2500.0
+                    2024-01-01T00:41:40.000000Z\tK\t2024-01-01T00:15:00.000000Z\tK\t%1$d.0
+                    """.formatted(tieHi, tieHi - 2, tieHi - 1);
+            final String expectedNextNoKey = """
+                    ts\tsym\tqts\tqsym\tbid
+                    2024-01-01T00:00:10.000000Z\tA\t2024-01-01T00:00:10.000000Z\tA\t10.0
+                    2024-01-01T00:15:00.000000Z\tK\t2024-01-01T00:15:00.000000Z\tK\t%1$d.0
+                    2024-01-01T00:15:00.000000Z\tA\t2024-01-01T00:15:00.000000Z\tK\t%1$d.0
+                    2024-01-01T00:15:50.000000Z\tB\t2024-01-01T00:15:00.000000Z\tK\t%1$d.0
+                    2024-01-01T00:41:40.000000Z\tA\t2024-01-01T00:41:40.000000Z\tA\t2500.0
+                    2024-01-01T00:41:40.000000Z\tK\t2024-01-01T00:41:40.000000Z\tA\t2500.0
+                    """.formatted(tieHi);
+            final String expectedNextLtNoKey = """
+                    ts\tsym\tqts\tqsym\tbid
+                    2024-01-01T00:00:10.000001Z\tA\t2024-01-01T00:00:10.000000Z\tA\t10.0
+                    2024-01-01T00:15:00.000001Z\tK\t2024-01-01T00:15:00.000000Z\tK\t%1$d.0
+                    2024-01-01T00:15:00.000001Z\tA\t2024-01-01T00:15:00.000000Z\tK\t%1$d.0
+                    2024-01-01T00:15:50.000001Z\tB\t2024-01-01T00:15:00.000000Z\tK\t%1$d.0
+                    2024-01-01T00:41:40.000001Z\tA\t2024-01-01T00:41:40.000000Z\tA\t2500.0
+                    2024-01-01T00:41:40.000001Z\tK\t2024-01-01T00:41:40.000000Z\tA\t2500.0
+                    """.formatted(tieHi);
+            final String keyedNext = "trades_next t ASOF JOIN quotes q ON (sym)";
+            assertJoin("", keyedNext, "AsOf Join Fast", true, expectedNextKeyed);
+            assertJoin("asof_memoized(t q)", keyedNext, "AsOf Join Memoized Scan", true, expectedNextKeyed);
+            assertJoin("asof_memoized_driveby(t q)", keyedNext, "driveByCache: true", true, expectedNextKeyed);
+            assertJoin("asof_index(t q)", "trades_next t ASOF JOIN quotes_ix q ON (sym)", "AsOf Join Indexed Scan", true, expectedNextKeyed);
+            assertJoin("", "trades_next t ASOF JOIN (SELECT * FROM quotes WHERE sym IN ('A', 'B', 'K')) q ON (sym)", "Filtered AsOf Join Fast", true, expectedNextKeyed);
+            assertJoin("", "trades_next t ASOF JOIN quotes q ON (s)", "AsOf Join Fast", true, expectedNextKeyed);
+            assertJoin("", "trades_next t ASOF JOIN quotes q", "AsOf Join Fast", false, expectedNextNoKey);
+            assertJoin("", "trades_next t ASOF JOIN (SELECT * FROM quotes WHERE bid > 0) q", "Filtered AsOf Join Fast", false, expectedNextNoKey);
+            assertJoin("", "trades_next_lt t LT JOIN quotes q", "Lt Join Fast", false, expectedNextLtNoKey);
             assertNoFailures();
         });
     }
