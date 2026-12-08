@@ -29,24 +29,30 @@ import io.questdb.std.str.Path;
 import java.io.Closeable;
 
 public interface IDGenerator extends Closeable {
+    void close();
+
+    void ensureAtLeast(long minId);
+
+    long getCurrentId();
+
+    long getNextId();
+
     default void open() {
         open(null);
     }
 
     void open(Path path);
 
-    long getCurrentId();
-
-    long getNextId();
-
     /**
      * Makes sure that {@link #getNextId()} never returns an id at or below {@code id} again, after a reopen too.
      * Ids are allocated elsewhere and recorded here: a replica registers tables with the ids their primary gave
      * them, and its own ids must not collide with them once it is promoted. Never lowers the counter.
      */
-    void raiseTo(long id);
+    default void raiseTo(long id) {
+        ensureAtLeast(id);
+    }
 
     void reset();
 
-    void close();
+    void resync();
 }
