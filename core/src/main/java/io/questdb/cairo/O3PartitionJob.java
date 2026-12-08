@@ -6723,6 +6723,9 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             // The designated timestamp is the only key: any order is the key order.
             return 0;
         }
+        if (isSort) {
+            tableWriter.addDedupKeyOrderSort();
+        }
         final FilesFacade ff = tableWriter.getFilesFacade();
         final long disorderCount;
         try {

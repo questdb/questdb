@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -311,6 +312,110 @@ public class DedupSortedPartitionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testKeyOrderedMergeSkipsPostMergeSort() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, k LONG, s SYMBOL, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, k, s)");
+            final TableToken token = engine.verifyTableName("x");
+            execute("""
+                    INSERT INTO x VALUES
+                    ('2024-01-01T00:00:00', 20, 'b', 1),
+                    ('2024-01-01T00:00:00', 10, 'a', 2),
+                    ('2024-01-01T00:00:10', 30, 'c', 3),
+                    ('2024-01-01T00:00:10', 10, 'b', 4),
+                    ('2024-01-01T00:00:20', 40, 'a', 5),
+                    ('2024-01-02T00:00:00', 1, 'a', 6)
+                    """);
+            drainWalQueue();
+            assertSortedBits(token, true, true);
+            assertKeyOrder(token);
+            Assert.assertEquals(0, getDedupKeyOrderSortCount());
+
+            // O3 merge spanning the whole day into a key-sorted partition must use the two-pointer
+            // merge and skip orderDedupMergeIndexKeys while preserving exact key order.
+            execute("""
+                    INSERT INTO x VALUES
+                    ('2024-01-01T00:00:00', 15, 'a', 10),
+                    ('2024-01-01T00:00:00', 10, 'a', 20),
+                    ('2024-01-01T00:00:10', 5, 'a', 30),
+                    ('2024-01-01T00:00:20', 20, 'b', 40)
+                    """);
+            drainWalQueue();
+            assertSortedBits(token, true, true);
+            assertKeyOrder(token);
+            Assert.assertEquals("key-sorted O3 merge must not run post-merge key sort", 0, getDedupKeyOrderSortCount());
+
+            // Control: clearing the sorted bit via DEDUP ENABLE forces the full-day merge to run
+            // orderDedupMergeIndexKeys to reclaim the sorted bit.
+            execute("ALTER TABLE x DEDUP ENABLE UPSERT KEYS(ts, k, s)");
+            drainWalQueue();
+            assertSortedBits(token, false, false);
+            execute("""
+                    INSERT INTO x VALUES
+                    ('2024-01-01T00:00:00', 1, 'a', 50),
+                    ('2024-01-01T00:00:20', 50, 'c', 60)
+                    """);
+            drainWalQueue();
+            assertSortedBits(token, true, false);
+            assertKeyOrder(token, 0);
+            Assert.assertTrue("unsorted full-partition O3 merge must run post-merge key sort", getDedupKeyOrderSortCount() > 0);
+        });
+    }
+
+    @Test
+    public void testPieceKeyOrderedMergeSkipsPostMergeSort() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, k LONG, s SYMBOL, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, k, s)");
+            final TableToken token = engine.verifyTableName("x");
+            execute("""
+                    INSERT INTO x VALUES
+                    ('2024-01-01T00:00:00', 20, 'b', 1),
+                    ('2024-01-01T00:00:00', 10, 'a', 2),
+                    ('2024-01-01T00:00:10', 30, 'c', 3),
+                    ('2024-01-01T00:00:10', 10, 'b', 4),
+                    ('2024-01-02T00:00:00', 1, 'a', 5)
+                    """);
+            drainWalQueue();
+            Assert.assertEquals(0, getDedupKeyOrderSortCount());
+
+            // First O3 merge into day 1 creates a key-sorted composite piece without post-merge sort.
+            execute("""
+                    INSERT INTO x VALUES
+                    ('2024-01-01T00:00:00', 15, 'a', 10),
+                    ('2024-01-01T00:00:10', 5, 'a', 20)
+                    """);
+            drainWalQueue();
+            Assert.assertEquals(0, getDedupKeyOrderSortCount());
+            try (TableReader reader = engine.getReader(token)) {
+                Assert.assertTrue(reader.getGeometry().getPieceCount(0) > 0);
+                final long dedupVersion = reader.getMetadata().getDedupVersion();
+                for (int p = 0, n = reader.getGeometry().getPieceCount(0); p < n; p++) {
+                    Assert.assertEquals(dedupVersion, reader.getGeometry().getPieceDedupSortVersion(0, p));
+                }
+            }
+            assertDayOneKeyOrder();
+
+            // Second O3 merge into the same key-sorted piece also skips post-merge sort.
+            execute("""
+                    INSERT INTO x VALUES
+                    ('2024-01-01T00:00:00', 12, 'b', 30),
+                    ('2024-01-01T00:00:10', 10, 'b', 40)
+                    """);
+            drainWalQueue();
+            Assert.assertEquals("key-sorted piece merge must not run post-merge key sort", 0, getDedupKeyOrderSortCount());
+            assertDayOneKeyOrder();
+
+            // Control: bumping dedupVersion invalidates piece dedupSortVersion, so merging into the
+            // piece runs orderDedupMergeIndexKeys to restore key order.
+            execute("ALTER TABLE x DEDUP ENABLE UPSERT KEYS(ts, k, s)");
+            execute("INSERT INTO x VALUES ('2024-01-01T00:00:00', 1, 'a', 50)");
+            drainWalQueue();
+            Assert.assertTrue("unsorted piece merge must run post-merge key sort", getDedupKeyOrderSortCount() > 0);
+            assertDayOneKeyOrder();
+        });
+    }
+
+    @Test
     public void testSplitPartitionKeyOrder() throws Exception {
         node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 1024);
         assertMemoryLeak(() -> {
@@ -373,6 +478,44 @@ public class DedupSortedPartitionTest extends AbstractCairoTest {
                     2024-01-01T00:00:01.000000Z\t10\ta\t2
                     """);
         });
+    }
+
+    private static void assertDayOneKeyOrder() throws Exception {
+        try (
+                RecordCursorFactory factory = select("SELECT ts, k, s FROM x WHERE ts IN '2024-01-01'");
+                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+        ) {
+            final Record record = cursor.getRecord();
+            long prevTs = Long.MIN_VALUE;
+            long prevK = Long.MIN_VALUE;
+            int prevSym = Integer.MIN_VALUE;
+            int rows = 0;
+            while (cursor.hasNext()) {
+                final long ts = record.getTimestamp(0);
+                final long k = record.getLong(1);
+                final int sym = record.getInt(2);
+                if (rows > 0) {
+                    Assert.assertTrue("ts out of order", prevTs <= ts);
+                    if (prevTs == ts) {
+                        Assert.assertTrue("k out of order: " + prevK + " before " + k, prevK <= k);
+                        if (prevK == k) {
+                            Assert.assertTrue("symbol key out of order: " + prevSym + " before " + sym, prevSym <= sym);
+                        }
+                    }
+                }
+                prevTs = ts;
+                prevK = k;
+                prevSym = sym;
+                rows++;
+            }
+            Assert.assertTrue(rows > 0);
+        }
+    }
+
+    private static long getDedupKeyOrderSortCount() {
+        try (TableWriter writer = getWriter("x")) {
+            return writer.getDedupKeyOrderSortCount();
+        }
     }
 
     private static void assertKeyOrder(TableToken token) {
