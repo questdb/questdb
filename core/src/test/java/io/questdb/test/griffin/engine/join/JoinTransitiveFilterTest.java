@@ -780,16 +780,24 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     {"2147483648", "2147483648\t2147483648\n"},
                     {"-2147483648", "-2147483648\t-2147483648\n"},
                     {"1 + 41", "42\t42\n"},
+                    {"43 - 1", "42\t42\n"},
                     {"~(-43)", "42\t42\n"},
+                    {"~41", "-42\t-42\n"},
                     {"-(40 + 2)", "-42\t-42\n"}
             };
+            final String unfilteredHashBranch = """
+                            Hash
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: r_idx
+                    """;
             for (String[] pair : nonCanonical) {
                 final String literal = pair[0];
                 final String expected = "sym\tsym1\n" + pair[1];
                 assertQuery("SELECT l.sym, r_idx.sym FROM l JOIN r_idx ON l.sym = r_idx.sym WHERE l.sym = " + literal)
                         .noLeakCheck()
                         .noRandomAccess()
-                        .withPlanNotContaining("Index forward scan on: sym")
+                        .withPlanContaining(unfilteredHashBranch)
                         .returns(expected);
             }
             assertExceptionNoLeakCheck(
