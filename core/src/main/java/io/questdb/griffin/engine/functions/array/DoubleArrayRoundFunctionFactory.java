@@ -67,8 +67,10 @@ public class DoubleArrayRoundFunctionFactory implements FunctionFactory {
             int scaleValue = scale.getInt(null);
             if (scaleValue > -1) {
                 if (scaleValue + 2 < pow10max) {
+                    Misc.free(scale);
                     return new PositiveScaleFunc(configuration, arg, scaleValue, position);
                 }
+                Misc.free(scale);
                 return new DegenerateScaleFunc(configuration, arg, position);
             }
         }
