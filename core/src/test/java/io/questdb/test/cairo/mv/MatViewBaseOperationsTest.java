@@ -27,9 +27,11 @@ package io.questdb.test.cairo.mv;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.file.BlockFileReader;
 import io.questdb.cairo.lv.LiveViewInstance;
+import io.questdb.cairo.mv.DependentViewGraph;
 import io.questdb.cairo.mv.ForwardingMatViewStateStore;
 import io.questdb.cairo.mv.MatViewRefreshJob;
 import io.questdb.cairo.mv.MatViewRefreshTask;
@@ -45,19 +47,28 @@ import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.Files;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.datetime.microtime.Micros;
+import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
+import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.BeforeClass;
 import org.junit.Test;
+
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static io.questdb.cairo.TableUtils.DETACHED_DIR_MARKER;
 
@@ -1922,6 +1933,1401 @@ public class MatViewBaseOperationsTest extends AbstractCairoTest {
                     2024-01-03T00:00:00.000000Z\tc\t31.0
                     """);
             assertCacheEmpty("price_1h");
+            assertViewValidAndCaughtUp("price_1h");
+        });
+    }
+
+    @Test
+    public void testAttachNewestPartitionConfigureAppendPositionFailurePublishesRange() throws Exception {
+        final AtomicBoolean failAppendPositionOpenRW = new AtomicBoolean(false);
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (failAppendPositionOpenRW.get()
+                        && Utf8s.containsAscii(name, "base~")
+                        && Utf8s.containsAscii(name, "2024-01-01")
+                        && Utf8s.containsAscii(name, "price.d")) {
+                    return -1;
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, false);
+            createBase();
+            execute("""
+                    INSERT INTO base VALUES
+                    ('a', 10.0, '2024-01-01T00:10:00.000000Z'),
+                    ('b', 20.0, '2024-01-02T00:10:00.000000Z')
+                    """);
+            drainWalQueue();
+            execute("ALTER TABLE base DETACH PARTITION LIST '2024-01-01'");
+            drainWalQueue();
+            makeAttachable("2024-01-01");
+
+            // Empty base so attaching 2024-01-01 sets appendPartitionAttached = true.
+            execute("TRUNCATE TABLE base");
+            createView("price_1h", "IMMEDIATE");
+            drainWalAndMatViewQueues();
+
+            // Inject openRW failure so TableWriter.attachPartition commits _txn and then throws
+            // in configureAppendPosition().
+            failAppendPositionOpenRW.set(true);
+            execute("ALTER TABLE base ATTACH PARTITION LIST '2024-01-01'");
+            drainWalAndMatViewQueues();
+
+            assertQuery("SELECT suspended FROM wal_tables() WHERE name = 'base'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("suspended\ntrue\n");
+
+            failAppendPositionOpenRW.set(false);
+            engine.releaseAllWriters();
+            execute("ALTER TABLE base RESUME WAL");
+            execute("INSERT INTO base VALUES ('c', 30.0, '2024-01-03T00:10:00.000000Z')");
+            drainWalAndMatViewQueues();
+
+            assertViewRows("""
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t10.0
+                    2024-01-03T00:00:00.000000Z\tc\t30.0
+                    """);
+            assertViewValidAndCaughtUp("price_1h");
+        });
+    }
+
+    @Test
+    public void testAttachThenFailingTxnInSameBatchResumed() throws Exception {
+        final AtomicBoolean failPartition2OpenRW = new AtomicBoolean(false);
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (failPartition2OpenRW.get()
+                        && Utf8s.containsAscii(name, "2024-01-02")
+                        && Utf8s.containsAscii(name, "price.d.")) {
+                    return -1;
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createBaseWithAttachableDay();
+            createView("price_1h", "IMMEDIATE");
+            drainWalAndMatViewQueues();
+            assertViewRows(VIEW_ROWS_BEFORE_ATTACH);
+
+            failPartition2OpenRW.set(true);
+            execute("ALTER TABLE base ATTACH PARTITION LIST '2024-01-01'");
+            execute("UPDATE base SET price = 33.0 WHERE sym = 'c'");
+            drainWalAndMatViewQueues();
+
+            assertQuery("SELECT suspended FROM wal_tables() WHERE name = 'base'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("suspended\ntrue\n");
+
+            failPartition2OpenRW.set(false);
+            execute("ALTER TABLE base RESUME WAL");
+            drainWalAndMatViewQueues();
+
+            assertViewRows("""
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t1.0
+                    2024-01-01T10:00:00.000000Z\tb\t2.0
+                    2024-01-02T00:00:00.000000Z\tc\t33.0
+                    """);
+            assertViewValidAndCaughtUp("price_1h");
+        });
+    }
+
+    @Test
+    public void testPartialAttachListNonTolerableFailurePublishesAttachedRange() throws Exception {
+        final AtomicBoolean failPartition2Attach = new AtomicBoolean(false);
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public int hardLink(LPSZ src, LPSZ dst) {
+                if (failPartition2Attach.get() && Utf8s.containsAscii(src, "2024-01-02")) {
+                    return -1;
+                }
+                return super.hardLink(src, dst);
+            }
+
+            @Override
+            public int rename(LPSZ from, LPSZ to) {
+                if (failPartition2Attach.get() && Utf8s.containsAscii(from, "2024-01-02")) {
+                    return -1;
+                }
+                return super.rename(from, to);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createBase();
+            execute("""
+                    INSERT INTO base VALUES
+                    ('a', 1.0, '2024-01-01T00:10:00.000000Z'),
+                    ('b', 2.0, '2024-01-02T00:10:00.000000Z'),
+                    ('c', 3.0, '2024-01-03T00:10:00.000000Z')
+                    """);
+            drainWalQueue();
+            execute("ALTER TABLE base DETACH PARTITION LIST '2024-01-01', '2024-01-02'");
+            drainWalQueue();
+            makeAttachable("2024-01-01");
+            makeAttachable("2024-01-02");
+            createView("price_1h", "IMMEDIATE");
+            drainWalAndMatViewQueues();
+
+            failPartition2Attach.set(true);
+            execute("ALTER TABLE base ATTACH PARTITION LIST '2024-01-01', '2024-01-02'");
+            drainWalAndMatViewQueues();
+
+            assertQuery("SELECT suspended FROM wal_tables() WHERE name = 'base'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("suspended\ntrue\n");
+
+            failPartition2Attach.set(false);
+            execute("ALTER TABLE base RESUME WAL");
+            execute("INSERT INTO base VALUES ('d', 4.0, '2024-01-04T00:10:00.000000Z')");
+            drainWalAndMatViewQueues();
+
+            assertViewRows("""
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t1.0
+                    2024-01-03T00:00:00.000000Z\tc\t3.0
+                    2024-01-04T00:00:00.000000Z\td\t4.0
+                    """);
+            assertViewValidAndCaughtUp("price_1h");
+        });
+    }
+
+    @Test
+    public void testPartialAttachListReverseOrderFailurePublishesUnion() throws Exception {
+        final AtomicBoolean failPartition2Attach = new AtomicBoolean(false);
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public int hardLink(LPSZ src, LPSZ dst) {
+                if (failPartition2Attach.get() && Utf8s.containsAscii(src, "2024-01-02")) {
+                    return -1;
+                }
+                return super.hardLink(src, dst);
+            }
+
+            @Override
+            public int rename(LPSZ from, LPSZ to) {
+                if (failPartition2Attach.get() && Utf8s.containsAscii(from, "2024-01-02")) {
+                    return -1;
+                }
+                return super.rename(from, to);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createBase();
+            execute("""
+                    INSERT INTO base VALUES
+                    ('a', 1.0, '2024-01-01T00:10:00.000000Z'),
+                    ('b', 2.0, '2024-01-02T00:10:00.000000Z'),
+                    ('c', 3.0, '2024-01-03T00:10:00.000000Z'),
+                    ('d', 4.0, '2024-01-04T00:10:00.000000Z')
+                    """);
+            drainWalQueue();
+            execute("ALTER TABLE base DETACH PARTITION LIST '2024-01-01', '2024-01-02', '2024-01-03'");
+            drainWalQueue();
+            makeAttachable("2024-01-01");
+            makeAttachable("2024-01-02");
+            makeAttachable("2024-01-03");
+            createView("price_1h", "IMMEDIATE");
+            drainWalAndMatViewQueues();
+
+            // Attach partitions in reverse order: 2024-01-03 and 2024-01-01 commit
+            // before 2024-01-02 fails non-tolerably, exercising reverse-order unioning
+            // inside TableWriter.recordCommittedChangedPartitionTimestamps().
+            failPartition2Attach.set(true);
+            execute("ALTER TABLE base ATTACH PARTITION LIST '2024-01-03', '2024-01-01', '2024-01-02'");
+            drainWalAndMatViewQueues();
+
+            assertQuery("SELECT suspended FROM wal_tables() WHERE name = 'base'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("suspended\ntrue\n");
+
+            failPartition2Attach.set(false);
+            execute("ALTER TABLE base RESUME WAL");
+            drainWalAndMatViewQueues();
+
+            assertViewRows("""
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t1.0
+                    2024-01-03T00:00:00.000000Z\tc\t3.0
+                    2024-01-04T00:00:00.000000Z\td\t4.0
+                    """);
+            assertSqlCursors(VIEW_SQL + " ORDER BY ts, sym", "price_1h ORDER BY ts, sym");
+            assertViewValidAndCaughtUp("price_1h");
+        });
+    }
+
+    @Test
+    public void testPublishChangedRangeExceptionDoesNotMaskBatchFailure() throws Exception {
+        final AtomicBoolean failPartition2OpenRW = new AtomicBoolean(false);
+        final AtomicInteger mv1EnqueueAttempts = new AtomicInteger();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (failPartition2OpenRW.get()
+                        && Utf8s.containsAscii(name, "2024-01-02")
+                        && Utf8s.containsAscii(name, "price.d.")) {
+                    return -1;
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            final DefaultTestCairoConfiguration conf = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath()) {
+                @Override
+                public FilesFacade getFilesFacade() {
+                    return ff;
+                }
+            };
+            try (CairoEngine customEngine = new CairoEngine(conf) {
+                @Override
+                protected MatViewStateStore createMatViewStateStore() {
+                    return new MatViewStateStoreImpl(this) {
+                        @Override
+                        public void enqueueAddRefreshRange(
+                                TableToken matViewToken,
+                                TableToken baseTableToken,
+                                long rangeFrom,
+                                long rangeTo,
+                                long baseTableTxn
+                        ) {
+                            if ("mv1".equals(matViewToken.getTableName())) {
+                                mv1EnqueueAttempts.incrementAndGet();
+                                throw new RuntimeException("simulated mv1 enqueue failure");
+                            }
+                            super.enqueueAddRefreshRange(matViewToken, baseTableToken, rangeFrom, rangeTo, baseTableTxn);
+                        }
+                    };
+                }
+            }) {
+                customEngine.load();
+                try (SqlExecutionContextImpl context = TestUtils.createSqlExecutionCtx(customEngine, 1)) {
+                    customEngine.execute("CREATE TABLE base (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL", context);
+                    customEngine.execute("""
+                            INSERT INTO base VALUES
+                            ('a', 10.0, '2024-01-01T00:10:00.000000Z'),
+                            ('b', 20.0, '2024-01-02T00:10:00.000000Z')
+                            """, context);
+                    customEngine.execute("CREATE MATERIALIZED VIEW mv1 REFRESH IMMEDIATE AS (" + VIEW_SQL + ") PARTITION BY DAY", context);
+                    customEngine.execute("CREATE MATERIALIZED VIEW mv2 REFRESH IMMEDIATE AS (" + VIEW_SQL + ") PARTITION BY DAY", context);
+                    drainWalAndMatViewQueues(customEngine);
+
+                    failPartition2OpenRW.set(true);
+                    customEngine.execute("UPDATE base SET price = 999.0 WHERE sym = 'a'", context);
+                    customEngine.execute("UPDATE base SET price = 888.0 WHERE sym = 'b'", context);
+                    drainWalAndMatViewQueues(customEngine);
+
+                    // Original batch I/O failure still suspends base (not masked by mv1's enqueue throw).
+                    assertQuery("SELECT suspended, errorMessage LIKE '%could not open read-write%' AS io_err FROM wal_tables() WHERE name = 'base'")
+                            .withEngine(customEngine)
+                            .withContext(context)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .returns("suspended\tio_err\ntrue\ttrue\n");
+                    Assert.assertEquals(1, mv1EnqueueAttempts.get());
+
+                    // Sibling mv2 still received the range and refreshed 2024-01-01 despite mv1 throwing.
+                    assertQuery("SELECT ts, sym, price FROM mv2 ORDER BY ts, sym")
+                            .withEngine(customEngine)
+                            .withContext(context)
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .expectSize()
+                            .returns("""
+                                    ts\tsym\tprice
+                                    2024-01-01T00:00:00.000000Z\ta\t999.0
+                                    2024-01-02T00:00:00.000000Z\tb\t20.0
+                                    """);
+
+                    failPartition2OpenRW.set(false);
+                    customEngine.execute("ALTER TABLE base RESUME WAL", context);
+                    drainWalAndMatViewQueues(customEngine);
+
+                    assertQuery("SELECT ts, sym, price FROM mv2 ORDER BY ts, sym")
+                            .withEngine(customEngine)
+                            .withContext(context)
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .expectSize()
+                            .returns("""
+                                    ts\tsym\tprice
+                                    2024-01-01T00:00:00.000000Z\ta\t999.0
+                                    2024-01-02T00:00:00.000000Z\tb\t888.0
+                                    """);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testPublishChangedRangeOuterCatchDoesNotMaskBatchFailure() throws Exception {
+        final AtomicBoolean failPartition2OpenRW = new AtomicBoolean(false);
+        final AtomicBoolean failGetDependentViews = new AtomicBoolean(false);
+        final AtomicInteger getDependentViewsFailures = new AtomicInteger();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (failPartition2OpenRW.get()
+                        && Utf8s.containsAscii(name, "2024-01-02")
+                        && Utf8s.containsAscii(name, "price.d.")) {
+                    return -1;
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            final DefaultTestCairoConfiguration conf = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath()) {
+                @Override
+                public FilesFacade getFilesFacade() {
+                    return ff;
+                }
+            };
+            try (CairoEngine customEngine = new CairoEngine(conf) {
+                @Override
+                protected @NotNull DependentViewGraph createDependentViewGraph() {
+                    return new DependentViewGraph() {
+                        @Override
+                        public void getDependentViews(TableToken baseTableToken, ObjList<TableToken> sink) {
+                            if (failGetDependentViews.get() && "base".equals(baseTableToken.getTableName())) {
+                                getDependentViewsFailures.incrementAndGet();
+                                throw new RuntimeException("simulated graph failure");
+                            }
+                            super.getDependentViews(baseTableToken, sink);
+                        }
+                    };
+                }
+            }) {
+                customEngine.load();
+                try (SqlExecutionContextImpl context = TestUtils.createSqlExecutionCtx(customEngine, 1)) {
+                    customEngine.execute("CREATE TABLE base (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL", context);
+                    customEngine.execute("""
+                            INSERT INTO base VALUES
+                            ('a', 10.0, '2024-01-01T00:10:00.000000Z'),
+                            ('b', 20.0, '2024-01-02T00:10:00.000000Z')
+                            """, context);
+                    customEngine.execute("CREATE MATERIALIZED VIEW price_1h REFRESH IMMEDIATE AS (" + VIEW_SQL + ") PARTITION BY DAY", context);
+                    drainWalAndMatViewQueues(customEngine);
+
+                    failPartition2OpenRW.set(true);
+                    failGetDependentViews.set(true);
+                    customEngine.execute("UPDATE base SET price = 999.0 WHERE sym = 'a'", context);
+                    customEngine.execute("UPDATE base SET price = 888.0 WHERE sym = 'b'", context);
+                    drainWalAndMatViewQueues(customEngine);
+
+                    // Original I/O failure still suspends base, and publishChangedRange attempted graph lookup once.
+                    Assert.assertEquals(1, getDependentViewsFailures.get());
+                    assertQuery("SELECT suspended, errorMessage LIKE '%could not open read-write%' AS io_err FROM wal_tables() WHERE name = 'base'")
+                            .withEngine(customEngine)
+                            .withContext(context)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .returns("suspended\tio_err\ntrue\ttrue\n");
+
+                    failPartition2OpenRW.set(false);
+                    failGetDependentViews.set(false);
+                    customEngine.execute("ALTER TABLE base RESUME WAL", context);
+                    drainWalAndMatViewQueues(customEngine);
+
+                    assertQuery("SELECT suspended FROM wal_tables() WHERE name = 'base'")
+                            .withEngine(customEngine)
+                            .withContext(context)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .returns("suspended\nfalse\n");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testUpdateBatchFailurePreservesRangeForManualPeriodAndBacklogViews() throws Exception {
+        final AtomicBoolean failPartition2OpenRW = new AtomicBoolean(false);
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (failPartition2OpenRW.get()
+                        && Utf8s.containsAscii(name, "2024-01-02")
+                        && Utf8s.containsAscii(name, "price.d.")) {
+                    return -1;
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            node1.setProperty(PropertyKey.DEV_MODE_ENABLED, true);
+            currentMicros = parseFloorPartialTimestamp("2024-01-01T00:00:00.000000Z");
+            createBase();
+            execute("""
+                    INSERT INTO base VALUES
+                    ('a', 10.0, '2024-01-01T00:10:00.000000Z'),
+                    ('b', 20.0, '2024-01-02T00:10:00.000000Z')
+                    """);
+            createView("mv_manual", "MANUAL");
+            execute("CREATE MATERIALIZED VIEW mv_period REFRESH EVERY 1h PERIOD (LENGTH 1d) AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            createView("mv_backlog", "IMMEDIATE");
+            execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM NOW AS " +
+                    "SELECT ts, sym, price, count(*) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 1_000_000 PRECEDING AND CURRENT ROW) AS rn FROM base");
+            drainWalQueue();
+
+            execute("REFRESH MATERIALIZED VIEW mv_manual INCREMENTAL");
+            currentMicros = parseFloorPartialTimestamp("2024-01-02T12:00:00.000000Z");
+            engine.getMatViewStateStore().enqueueIncrementalRefresh(engine.verifyTableName("mv_period"));
+            drainWalAndMatViewQueues();
+
+            final LiveViewInstance lv = engine.getLiveViewRegistry().getViewInstance("lv");
+            Assert.assertNotNull(lv);
+            Assert.assertFalse(lv.isInvalid());
+
+            // Invalidate mv_backlog so it tracks ranges in its backlog while invalid.
+            engine.getMatViewStateStore().enqueueInvalidate(engine.verifyTableName("mv_backlog"), "forced invalidation");
+            drainWalAndMatViewQueues();
+            assertViewStatus("mv_backlog", "invalid", "forced invalidation");
+
+            failPartition2OpenRW.set(true);
+            currentMicros = parseFloorPartialTimestamp("2024-01-02T12:30:00.000000Z");
+            execute("UPDATE base SET price = 999.0 WHERE sym = 'a'");
+            execute("UPDATE base SET price = 888.0 WHERE sym = 'b'");
+            drainWalAndMatViewQueues();
+
+            assertQuery("SELECT suspended FROM wal_tables() WHERE name = 'base'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("suspended\ntrue\n");
+
+            // The live view must be invalidated by the committed UPDATE on 2024-01-01.
+            Assert.assertTrue(lv.isInvalid());
+            Assert.assertEquals("update operation", lv.getInvalidationReason().toString());
+
+            failPartition2OpenRW.set(false);
+            execute("ALTER TABLE base RESUME WAL");
+            drainWalAndMatViewQueues();
+
+            // Manual view must recompute both 2024-01-01 and 2024-01-02 on incremental refresh.
+            execute("REFRESH MATERIALIZED VIEW mv_manual INCREMENTAL");
+            drainWalAndMatViewQueues();
+            assertQuery("mv_manual ORDER BY ts, sym")
+                    .timestamp("ts")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            ts\tsym\tprice
+                            2024-01-01T00:00:00.000000Z\ta\t999.0
+                            2024-01-02T00:00:00.000000Z\tb\t888.0
+                            """);
+            assertViewValidAndCaughtUp("mv_manual");
+
+            // Period view must recompute the completed 2024-01-01 period on its next incremental refresh.
+            currentMicros = parseFloorPartialTimestamp("2024-01-03T12:00:00.000000Z");
+            engine.getMatViewStateStore().enqueueIncrementalRefresh(engine.verifyTableName("mv_period"));
+            drainWalAndMatViewQueues();
+            assertQuery("mv_period ORDER BY ts, sym")
+                    .timestamp("ts")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            ts\tsym\tprice
+                            2024-01-01T00:00:00.000000Z\ta\t999.0
+                            2024-01-02T00:00:00.000000Z\tb\t888.0
+                            """);
+            assertViewValidAndCaughtUp("mv_period");
+
+            // Invalid view with tracked backlog must recover via plain RESUME with both updated rows.
+            execute("REFRESH MATERIALIZED VIEW mv_backlog RESUME");
+            drainWalAndMatViewQueues();
+            assertQuery("mv_backlog ORDER BY ts, sym")
+                    .timestamp("ts")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            ts\tsym\tprice
+                            2024-01-01T00:00:00.000000Z\ta\t999.0
+                            2024-01-02T00:00:00.000000Z\tb\t888.0
+                            """);
+            assertViewValidAndCaughtUp("mv_backlog");
+            execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    @Test
+    public void testUpdateBatchFailurePublishesMultiPartitionUnion() throws Exception {
+        final AtomicBoolean failPartition2OpenRW = new AtomicBoolean(false);
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (failPartition2OpenRW.get()
+                        && Utf8s.containsAscii(name, "2024-01-02")
+                        && Utf8s.containsAscii(name, "price.d.")) {
+                    return -1;
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createBase();
+            execute(UPDATE_BASE_ROWS);
+            createView("price_1h", "IMMEDIATE");
+            drainWalAndMatViewQueues();
+
+            failPartition2OpenRW.set(true);
+            execute("UPDATE base SET price = 11.0 WHERE sym = 'a'");
+            execute("UPDATE base SET price = 33.0 WHERE sym = 'c'");
+            execute("UPDATE base SET price = 22.0 WHERE sym = 'b'");
+            drainWalQueue();
+
+            assertQuery("SELECT suspended FROM wal_tables() WHERE name = 'base'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("suspended\ntrue\n");
+
+            final ObjList<MatViewRefreshTask> tasks = dequeueTasks();
+            final MatViewRefreshTask rangeTask = removeRangeTask(tasks);
+            Assert.assertEquals(parseFloorPartialTimestamp("2024-01-01T00:00:00.000000Z"), rangeTask.rangeFrom);
+            Assert.assertEquals(parseFloorPartialTimestamp("2024-01-04T00:00:00.000000Z") - 1, rangeTask.rangeTo);
+            engine.getMatViewStateStore().reenqueueRefreshTask(rangeTask);
+            reenqueueTasks(tasks);
+
+            failPartition2OpenRW.set(false);
+            execute("ALTER TABLE base RESUME WAL");
+            drainWalAndMatViewQueues();
+
+            assertViewRows("""
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t11.0
+                    2024-01-02T00:00:00.000000Z\tb\t22.0
+                    2024-01-02T10:00:00.000000Z\tx\t7.0
+                    2024-01-03T00:00:00.000000Z\tc\t33.0
+                    """);
+            assertViewValidAndCaughtUp("price_1h");
+        });
+    }
+
+    @Test
+    public void testUpdateBatchFailureRangePersistedInManualViewState() throws Exception {
+        final AtomicBoolean failPartition2OpenRW = new AtomicBoolean(false);
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (failPartition2OpenRW.get()
+                        && Utf8s.containsAscii(name, "2024-01-02")
+                        && Utf8s.containsAscii(name, "price.d.")) {
+                    return -1;
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            final DefaultTestCairoConfiguration conf = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath()) {
+                @Override
+                public FilesFacade getFilesFacade() {
+                    return ff;
+                }
+            };
+            final long expectedRangeLo = parseFloorPartialTimestamp("2024-01-01T00:00:00.000000Z");
+            final long expectedRangeHi = parseFloorPartialTimestamp("2024-01-02T00:00:00.000000Z") - 1;
+            try (CairoEngine first = new CairoEngine(conf)) {
+                first.load();
+                try (SqlExecutionContextImpl context = TestUtils.createSqlExecutionCtx(first, 1)) {
+                    first.execute("CREATE TABLE base (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL", context);
+                    first.execute("""
+                            INSERT INTO base VALUES
+                            ('a', 10.0, '2024-01-01T00:10:00.000000Z'),
+                            ('b', 20.0, '2024-01-02T00:10:00.000000Z')
+                            """, context);
+                    first.execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL AS (" + VIEW_SQL + ") PARTITION BY DAY", context);
+                    drainWalQueue(first);
+                    first.execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL", context);
+                    drainWalAndMatViewQueues(first);
+
+                    failPartition2OpenRW.set(true);
+                    first.execute("UPDATE base SET price = 999.0 WHERE sym = 'a'", context);
+                    first.execute("UPDATE base SET price = 888.0 WHERE sym = 'b'", context);
+                    drainWalAndMatViewQueues(first);
+
+                    // Before RESUME WAL and before restart, _mv.s must persist the [lo, hi] interval.
+                    final TableToken viewToken = first.verifyTableName("price_1h");
+                    try (Path path = new Path(); BlockFileReader reader = new BlockFileReader(conf)) {
+                        path.of(conf.getDbRoot()).concat(viewToken).concat(MatViewState.MAT_VIEW_STATE_FILE_NAME);
+                        reader.of(path.$());
+                        final MatViewStateReader persisted = new MatViewStateReader().of(reader, viewToken);
+                        final LongList expected = new LongList();
+                        expected.add(expectedRangeLo);
+                        expected.add(expectedRangeHi);
+                        TestUtils.assertEquals(expected, persisted.getRefreshIntervals());
+                    }
+                }
+            }
+            failPartition2OpenRW.set(false);
+            try (CairoEngine second = new CairoEngine(conf)) {
+                second.load();
+                second.hydrateMatViewStateStore();
+                try (SqlExecutionContextImpl context = TestUtils.createSqlExecutionCtx(second, 1)) {
+                    second.execute("ALTER TABLE base RESUME WAL", context);
+                    drainWalAndMatViewQueues(second);
+                    second.execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL", context);
+                    drainWalAndMatViewQueues(second);
+
+                    assertQuery("price_1h ORDER BY ts, sym")
+                            .withEngine(second)
+                            .withContext(context)
+                            .timestamp("ts")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
+                                    ts\tsym\tprice
+                                    2024-01-01T00:00:00.000000Z\ta\t999.0
+                                    2024-01-02T00:00:00.000000Z\tb\t888.0
+                                    """);
+                    assertQuery("SELECT view_status, invalidation_reason, refresh_base_table_txn = base_table_txn AS caught_up FROM materialized_views() WHERE view_name = 'price_1h'")
+                            .withEngine(second)
+                            .withContext(context)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .returns("view_status\tinvalidation_reason\tcaught_up\nvalid\t\ttrue\n");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testUpdateBatchFailureRangeTaskRunsBeforeWriterReleased() throws Exception {
+        final AtomicBoolean failPartition2OpenRW = new AtomicBoolean(false);
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (failPartition2OpenRW.get()
+                        && Utf8s.containsAscii(name, "2024-01-02")
+                        && Utf8s.containsAscii(name, "price.d.")) {
+                    return -1;
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createBase();
+            execute("""
+                    INSERT INTO base VALUES
+                    ('a', 10.0, '2024-01-01T00:10:00.000000Z'),
+                    ('b', 20.0, '2024-01-02T00:10:00.000000Z')
+                    """);
+            createView("price_1h", "IMMEDIATE");
+            drainWalAndMatViewQueues();
+
+            final TableToken baseToken = engine.verifyTableName("base");
+            final long firstUpdateSeqTxn = engine.getTableSequencerAPI().lastTxn(baseToken) + 1;
+            failPartition2OpenRW.set(true);
+            execute("UPDATE base SET price = 999.0 WHERE sym = 'a'");
+            execute("UPDATE base SET price = 888.0 WHERE sym = 'b'");
+
+            // Run the ADD_REFRESH_RANGE task immediately during catch (Throwable th) before the apply job
+            // releases TableWriter and before RESUME WAL.
+            final LongList seen = new LongList();
+            final MatViewRangeTaskSeamStateStore stateStore = (MatViewRangeTaskSeamStateStore) engine.getMatViewStateStore();
+            stateStore.armEarlyRangeTaskRun((baseTableToken, baseTableTxn) -> {
+                seen.add(baseTableTxn);
+                seen.add(engine.getTableSequencerAPI().getTxnTracker(baseTableToken).getWriterTxn());
+            });
+            try {
+                drainWalQueue();
+            } finally {
+                stateStore.disarmEarlyRangeTaskRun();
+            }
+
+            Assert.assertEquals("the refresh job must run the range task during catch", 2, seen.size());
+            Assert.assertEquals(firstUpdateSeqTxn, seen.getQuick(0));
+            Assert.assertEquals(firstUpdateSeqTxn, seen.getQuick(1));
+
+            // Drain mv WAL and refresh queues before RESUME WAL: mv already reflects 999.0 on 2024-01-01.
+            drainWalAndMatViewQueues();
+            assertViewRows("""
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t999.0
+                    2024-01-02T00:00:00.000000Z\tb\t20.0
+                    """);
+
+            failPartition2OpenRW.set(false);
+            execute("ALTER TABLE base RESUME WAL");
+            drainWalAndMatViewQueues();
+
+            assertViewRows("""
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t999.0
+                    2024-01-02T00:00:00.000000Z\tb\t888.0
+                    """);
+            assertViewValidAndCaughtUp("price_1h");
+        });
+    }
+
+    @Test
+    public void testUpdateBatchFailureRefreshesChainedMatView() throws Exception {
+        final AtomicBoolean failPartition2OpenRW = new AtomicBoolean(false);
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (failPartition2OpenRW.get()
+                        && Utf8s.containsAscii(name, "base~")
+                        && Utf8s.containsAscii(name, "2024-01-02")
+                        && Utf8s.containsAscii(name, "price.d.")) {
+                    return -1;
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createParentAndChild();
+
+            failPartition2OpenRW.set(true);
+            execute("UPDATE base SET price = 99.0 WHERE ts = '2024-01-01T10:10:00.000000Z'");
+            execute("UPDATE base SET price = 88.0 WHERE ts = '2024-01-02T00:10:00.000000Z'");
+            drainParentAndChild();
+
+            assertQuery("SELECT suspended FROM wal_tables() WHERE name = 'base'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("suspended\ntrue\n");
+
+            failPartition2OpenRW.set(false);
+            execute("ALTER TABLE base RESUME WAL");
+            drainParentAndChild();
+
+            assertChildRows("""
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t99.0
+                    2024-01-02T00:00:00.000000Z\ta\t88.0
+                    """);
+            assertViewValidAndCaughtUp("parent");
+            assertViewValidAndCaughtUp("child");
+        });
+    }
+
+    @Test
+    public void testUpdateBatchFailureWithNanosecondTimestamp() throws Exception {
+        final AtomicBoolean failPartition2OpenRW = new AtomicBoolean(false);
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (failPartition2OpenRW.get()
+                        && Utf8s.containsAscii(name, "2024-01-02")
+                        && Utf8s.containsAscii(name, "price.d.")) {
+                    return -1;
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE base (sym SYMBOL, price DOUBLE, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO base VALUES
+                    ('a', 10.0, '2024-01-01T00:10:00.000000123Z'),
+                    ('b', 20.0, '2024-01-02T00:10:00.000000456Z')
+                    """);
+            createView("price_1h", "IMMEDIATE");
+            drainWalAndMatViewQueues();
+
+            failPartition2OpenRW.set(true);
+            execute("UPDATE base SET price = 999.0 WHERE sym = 'a'");
+            execute("UPDATE base SET price = 888.0 WHERE sym = 'b'");
+            drainWalAndMatViewQueues();
+
+            assertQuery("SELECT suspended FROM wal_tables() WHERE name = 'base'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("suspended\ntrue\n");
+
+            failPartition2OpenRW.set(false);
+            execute("ALTER TABLE base RESUME WAL");
+            drainWalAndMatViewQueues();
+
+            assertViewRows("""
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000000Z\ta\t999.0
+                    2024-01-02T00:00:00.000000000Z\tb\t888.0
+                    """);
+            assertViewValidAndCaughtUp("price_1h");
+        });
+    }
+
+    @Test
+    public void testUpdateHousekeepingFailurePublishesRange() throws Exception {
+        final AtomicBoolean failSymbolCopy = new AtomicBoolean(false);
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public int copy(LPSZ from, LPSZ to) {
+                if (failSymbolCopy.get()
+                        && Utf8s.containsAscii(from, "base~")
+                        && Utf8s.containsAscii(from, "sym.o")) {
+                    return -1;
+                }
+                return super.copy(from, to);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            execute("""
+                    CREATE TABLE base (
+                        sym SYMBOL CAPACITY 2,
+                        price DOUBLE,
+                        ts TIMESTAMP
+                    ) TIMESTAMP(ts) PARTITION BY DAY WAL
+                    """);
+            execute("""
+                    INSERT INTO base VALUES
+                    ('a', 10.0, '2024-01-01T00:10:00.000000Z'),
+                    ('a', 20.0, '2024-01-02T00:10:00.000000Z')
+                    """);
+            createView("price_1h", "IMMEDIATE");
+            drainWalAndMatViewQueues();
+
+            // Adding a 2nd symbol value triggers scaleSymbolCapacities() in TableWriter.housekeep()
+            // after commit00() has already published _txn.
+            failSymbolCopy.set(true);
+            execute("UPDATE base SET sym = 'c', price = 999.0 WHERE ts = '2024-01-01T00:10:00.000000Z'");
+            drainWalAndMatViewQueues();
+
+            assertQuery("SELECT suspended FROM wal_tables() WHERE name = 'base'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("suspended\ntrue\n");
+
+            failSymbolCopy.set(false);
+            execute("ALTER TABLE base RESUME WAL");
+            execute("INSERT INTO base VALUES ('d', 40.0, '2024-01-03T00:10:00.000000Z')");
+            drainWalAndMatViewQueues();
+
+            assertViewRows("""
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\tc\t999.0
+                    2024-01-02T00:00:00.000000Z\ta\t20.0
+                    2024-01-03T00:00:00.000000Z\td\t40.0
+                    """);
+            assertViewValidAndCaughtUp("price_1h");
+        });
+    }
+
+    @Test
+    public void testUpdatePostCommitOpenLastPartitionFailurePublishesRange() throws Exception {
+        final AtomicBoolean armOpenLastPartitionFail = new AtomicBoolean(false);
+        final AtomicInteger openNewPriceCount = new AtomicInteger();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (armOpenLastPartitionFail.get()
+                        && Utf8s.containsAscii(name, "base~")
+                        && Utf8s.containsAscii(name, "2024-01-02")
+                        && Utf8s.containsAscii(name, "price.d.")) {
+                    // 1st openRW creates the rewritten price.d.<txn>; 2nd openRW runs inside
+                    // tableWriter.openLastPartition() after tableWriter.commit() published _txn.
+                    if (openNewPriceCount.incrementAndGet() == 2) {
+                        return -1;
+                    }
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, false);
+            createBase();
+            execute("""
+                    INSERT INTO base VALUES
+                    ('a', 10.0, '2024-01-01T00:10:00.000000Z'),
+                    ('b', 20.0, '2024-01-02T00:10:00.000000Z')
+                    """);
+            createView("price_1h", "IMMEDIATE");
+            drainWalAndMatViewQueues();
+
+            armOpenLastPartitionFail.set(true);
+            execute("UPDATE base SET price = 888.0 WHERE sym = 'b'");
+            drainWalAndMatViewQueues();
+
+            Assert.assertEquals(2, openNewPriceCount.get());
+            assertQuery("SELECT suspended FROM wal_tables() WHERE name = 'base'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("suspended\ntrue\n");
+
+            armOpenLastPartitionFail.set(false);
+            engine.releaseAllWriters();
+            execute("ALTER TABLE base RESUME WAL");
+            execute("INSERT INTO base VALUES ('c', 30.0, '2024-01-03T00:10:00.000000Z')");
+            drainWalAndMatViewQueues();
+
+            assertViewRows("""
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t10.0
+                    2024-01-02T00:00:00.000000Z\tb\t888.0
+                    2024-01-03T00:00:00.000000Z\tc\t30.0
+                    """);
+            assertViewValidAndCaughtUp("price_1h");
+        });
+    }
+
+    @Test
+    public void testUpdateThenOomFailureInSameBatchResumed() throws Exception {
+        assertMemoryLeak(() -> {
+            node1.setProperty(PropertyKey.DEV_MODE_ENABLED, true);
+            node1.setProperty(PropertyKey.CAIRO_WAL_APPLY_MEMORY_LIMIT_BYTES, 512 * 1024L);
+            createBase();
+            execute("""
+                    INSERT INTO base VALUES
+                    ('a', 10.0, '2024-01-01T00:10:00.000000Z'),
+                    ('b', 20.0, '2024-01-02T00:10:00.000000Z')
+                    """);
+            createView("price_1h", "IMMEDIATE");
+            drainWalAndMatViewQueues();
+
+            execute("UPDATE base SET price = 999.0 WHERE sym = 'a'");
+            execute("UPDATE base SET price = alloc_tracked(1_048_576)::double WHERE sym = 'b'");
+            drainWalAndMatViewQueues();
+
+            assertQuery("SELECT suspended, errorMessage LIKE '%query memory limit exceeded%' AS oom FROM wal_tables() WHERE name = 'base'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("suspended\toom\ntrue\ttrue\n");
+
+            node1.setProperty(PropertyKey.CAIRO_WAL_APPLY_MEMORY_LIMIT_BYTES, 4 * 1024 * 1024L);
+            execute("ALTER TABLE base RESUME WAL");
+            drainWalAndMatViewQueues();
+
+            assertViewRows("""
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t999.0
+                    2024-01-02T00:00:00.000000Z\tb\t42.0
+                    """);
+            assertViewValidAndCaughtUp("price_1h");
+        });
+    }
+
+    @Test
+    public void testUpdateThenParquetUpdateFailureInSameBatchSkipped() throws Exception {
+        assertMemoryLeak(() -> {
+            createBase();
+            execute("""
+                    INSERT INTO base VALUES
+                    ('a', 10.0, '2024-01-01T00:10:00.000000Z'),
+                    ('b', 20.0, '2024-01-02T00:10:00.000000Z')
+                    """);
+            createView("price_1h", "IMMEDIATE");
+            drainWalAndMatViewQueues();
+
+            execute("UPDATE base SET price = 999.0 WHERE sym = 'a'");
+            execute("ALTER TABLE base CONVERT PARTITION TO PARQUET LIST '2024-01-02'");
+            execute("UPDATE base SET price = 888.0 WHERE sym = 'b'");
+            drainWalAndMatViewQueues();
+
+            assertQuery("SELECT suspended FROM wal_tables() WHERE name = 'base'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("suspended\ntrue\n");
+
+            final TableToken baseToken = engine.verifyTableName("base");
+            final long seqTxn = engine.getTableSequencerAPI().getTxnTracker(baseToken).getSeqTxn();
+            execute("ALTER TABLE base RESUME WAL FROM TXN " + (seqTxn + 1));
+            execute("ALTER TABLE base CONVERT PARTITION TO NATIVE LIST '2024-01-02'");
+            drainWalAndMatViewQueues();
+            execute("UPDATE base SET price = 888.0 WHERE sym = 'b'");
+            drainWalAndMatViewQueues();
+
+            assertViewRows("""
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t999.0
+                    2024-01-02T00:00:00.000000Z\tb\t888.0
+                    """);
+            assertViewValidAndCaughtUp("price_1h");
+        });
+    }
+
+    @Test
+    public void testUpdateThenTransientIoFailureInSameBatchResumed() throws Exception {
+        final AtomicBoolean failPartition2OpenRW = new AtomicBoolean(false);
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (failPartition2OpenRW.get()
+                        && Utf8s.containsAscii(name, "2024-01-02")
+                        && Utf8s.containsAscii(name, "price.d.")) {
+                    return -1;
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createBase();
+            execute("""
+                    INSERT INTO base VALUES
+                    ('a', 10.0, '2024-01-01T00:10:00.000000Z'),
+                    ('b', 20.0, '2024-01-02T00:10:00.000000Z')
+                    """);
+            createView("price_1h", "IMMEDIATE");
+            drainWalAndMatViewQueues();
+
+            failPartition2OpenRW.set(true);
+            execute("UPDATE base SET price = 999.0 WHERE sym = 'a'");
+            execute("UPDATE base SET price = 888.0 WHERE sym = 'b'");
+            drainWalAndMatViewQueues();
+
+            assertQuery("SELECT suspended FROM wal_tables() WHERE name = 'base'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("suspended\ntrue\n");
+
+            failPartition2OpenRW.set(false);
+            execute("ALTER TABLE base RESUME WAL");
+            execute("INSERT INTO base VALUES ('c', 30.0, '2024-01-03T00:10:00.000000Z')");
+            drainWalAndMatViewQueues();
+
+            assertViewRows("""
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t999.0
+                    2024-01-02T00:00:00.000000Z\tb\t888.0
+                    2024-01-03T00:00:00.000000Z\tc\t30.0
+                    """);
+            assertViewValidAndCaughtUp("price_1h");
+        });
+    }
+
+    @Test
+    public void testUpdateThenTruncateThenFailureInSameBatchDropsPreTruncateRange() throws Exception {
+        final AtomicBoolean failPartition4OpenRW = new AtomicBoolean(false);
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (failPartition4OpenRW.get()
+                        && Utf8s.containsAscii(name, "2024-01-04")
+                        && Utf8s.containsAscii(name, "price.d.")) {
+                    return -1;
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createBase();
+            execute("""
+                    INSERT INTO base VALUES
+                    ('a', 1.0, '2024-01-01T00:10:00.000000Z'),
+                    ('c', 3.0, '2024-01-03T00:10:00.000000Z'),
+                    ('d', 4.0, '2024-01-04T00:10:00.000000Z')
+                    """);
+            drainWalQueue();
+            execute("ALTER TABLE base DETACH PARTITION LIST '2024-01-03'");
+            drainWalQueue();
+            makeAttachable("2024-01-03");
+            createView("price_1h", "IMMEDIATE");
+            drainWalAndMatViewQueues();
+            assertViewRows("""
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t1.0
+                    2024-01-04T00:00:00.000000Z\td\t4.0
+                    """);
+
+            // Queue in one batch: UPDATE 2024-01-01, TRUNCATE (clears pre-truncate range),
+            // ATTACH 2024-01-03, INSERT 2024-01-04, failing UPDATE 2024-01-04.
+            // Only 2024-01-03's range is published; 2024-01-01 stays at pre-truncate 1.0.
+            failPartition4OpenRW.set(true);
+            execute("UPDATE base SET price = 99.0 WHERE sym = 'a'");
+            execute("TRUNCATE TABLE base");
+            execute("ALTER TABLE base ATTACH PARTITION LIST '2024-01-03'");
+            execute("INSERT INTO base VALUES ('d', 40.0, '2024-01-04T00:10:00.000000Z')");
+            execute("UPDATE base SET price = 44.0 WHERE sym = 'd'");
+            drainWalQueue();
+
+            assertQuery("SELECT suspended FROM wal_tables() WHERE name = 'base'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("suspended\ntrue\n");
+
+            final ObjList<MatViewRefreshTask> tasks = dequeueTasks();
+            final MatViewRefreshTask rangeTask = removeRangeTask(tasks);
+            Assert.assertEquals(parseFloorPartialTimestamp("2024-01-03T00:00:00.000000Z"), rangeTask.rangeFrom);
+            Assert.assertEquals(parseFloorPartialTimestamp("2024-01-04T00:00:00.000000Z") - 1, rangeTask.rangeTo);
+            engine.getMatViewStateStore().reenqueueRefreshTask(rangeTask);
+            reenqueueTasks(tasks);
+
+            failPartition4OpenRW.set(false);
+            execute("ALTER TABLE base RESUME WAL");
+            drainWalAndMatViewQueues();
+
+            assertViewRows("""
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t1.0
+                    2024-01-03T00:00:00.000000Z\tc\t3.0
+                    2024-01-04T00:00:00.000000Z\td\t44.0
+                    """);
+            assertViewValidAndCaughtUp("price_1h");
+        });
+    }
+
+    @Test
+    public void testAttachPreCommitFailureQueuesNoRange() throws Exception {
+        final AtomicLong baseTxnFd = new AtomicLong(-1L);
+        final AtomicBoolean failTxnExtend = new AtomicBoolean(false);
+        final AtomicBoolean txnExtendFailed = new AtomicBoolean(false);
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean allocate(long fd, long size) {
+                if (failTxnExtend.get() && fd == baseTxnFd.get()) {
+                    txnExtendFailed.set(true);
+                    return false;
+                }
+                return super.allocate(fd, size);
+            }
+
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                final long fd = super.openRW(name, opts);
+                if (fd > -1 && Utf8s.containsAscii(name, "base~") && Utf8s.endsWithAscii(name, "_txn")) {
+                    baseTxnFd.set(fd);
+                }
+                return fd;
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createBase();
+            execute("""
+                    INSERT INTO base VALUES
+                    ('a', 1.0, '2024-01-01T00:10:00.000000Z'),
+                    ('b', 2.0, '2024-01-02T00:10:00.000000Z')
+                    """);
+            drainWalQueue();
+            execute("ALTER TABLE base DETACH PARTITION LIST '2024-01-01'");
+            drainWalQueue();
+            makeAttachable("2024-01-01");
+
+            // Fill _txn to the maximum partition count that still fits in a single PAGE_SIZE so attaching
+            // 2024-01-01 forces TxWriter.mapWriteArea() to extend _txn before baseVersion advances.
+            final int recordOverhead = TableUtils.TX_RECORD_HEADER_SIZE + Long.BYTES;
+            final int partitionEntryBytes = TableUtils.LONGS_PER_TX_ATTACHED_PARTITION * Long.BYTES;
+            final int maxPartitionsInOnePage = (int) ((Files.PAGE_SIZE - TableUtils.TX_BASE_HEADER_SIZE - 2L * recordOverhead) / (2L * partitionEntryBytes));
+            execute("INSERT INTO base SELECT 'b'::symbol, 2.0, timestamp_sequence('2024-01-03T00:10:00.000000Z', 86_400_000_000L) FROM long_sequence("
+                    + (maxPartitionsInOnePage - 1) + ")");
+            createView("price_1h", "IMMEDIATE");
+            drainWalAndMatViewQueues();
+
+            failTxnExtend.set(true);
+            execute("ALTER TABLE base ATTACH PARTITION LIST '2024-01-01'");
+            drainWalQueue();
+
+            Assert.assertTrue("expected _txn extend failure inside commitTxWriter()", txnExtendFailed.get());
+            assertQuery("SELECT suspended FROM wal_tables() WHERE name = 'base'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("suspended\ntrue\n");
+
+            final ObjList<MatViewRefreshTask> tasks = dequeueTasks();
+            for (int i = 0, n = tasks.size(); i < n; i++) {
+                Assert.assertNotEquals("pre-commit ATTACH failure must not enqueue a range task",
+                        MatViewRefreshTask.ADD_REFRESH_RANGE, tasks.getQuick(i).operation);
+            }
+            reenqueueTasks(tasks);
+
+            failTxnExtend.set(false);
+            execute("ALTER TABLE base RESUME WAL");
+            drainWalAndMatViewQueues();
+
+            assertQuery("SELECT ts, sym, price FROM price_1h WHERE ts IN '2024-01-01' ORDER BY ts, sym")
+                    .timestamp("ts")
+                    .noLeakCheck()
+                    .returns("""
+                            ts\tsym\tprice
+                            2024-01-01T00:00:00.000000Z\ta\t1.0
+                            """);
+            assertViewValidAndCaughtUp("price_1h");
+        });
+    }
+
+    @Test
+    public void testNoOpUpdateBeforeBatchFailureQueuesNoRange() throws Exception {
+        final AtomicBoolean failPartition2OpenRW = new AtomicBoolean(false);
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (failPartition2OpenRW.get()
+                        && Utf8s.containsAscii(name, "2024-01-02")
+                        && Utf8s.containsAscii(name, "price.d.")) {
+                    return -1;
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createBase();
+            execute("""
+                    INSERT INTO base VALUES
+                    ('a', 10.0, '2024-01-01T00:10:00.000000Z'),
+                    ('b', 20.0, '2024-01-02T00:10:00.000000Z')
+                    """);
+            createView("price_1h", "IMMEDIATE");
+            drainWalAndMatViewQueues();
+
+            failPartition2OpenRW.set(true);
+            execute("UPDATE base SET price = 999.0 WHERE sym = 'missing'");
+            execute("UPDATE base SET price = 888.0 WHERE sym = 'b'");
+            drainWalQueue();
+
+            assertQuery("SELECT suspended FROM wal_tables() WHERE name = 'base'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("suspended\ntrue\n");
+
+            final ObjList<MatViewRefreshTask> tasks = dequeueTasks();
+            for (int i = 0, n = tasks.size(); i < n; i++) {
+                Assert.assertNotEquals("0-row UPDATE before failure must not enqueue a range task",
+                        MatViewRefreshTask.ADD_REFRESH_RANGE, tasks.getQuick(i).operation);
+            }
+            reenqueueTasks(tasks);
+
+            failPartition2OpenRW.set(false);
+            execute("ALTER TABLE base RESUME WAL");
+            drainWalAndMatViewQueues();
+
+            assertViewRows("""
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t10.0
+                    2024-01-02T00:00:00.000000Z\tb\t888.0
+                    """);
+            assertViewValidAndCaughtUp("price_1h");
+        });
+    }
+
+    @Test
+    public void testNotifyBaseTableCommitFailureDoesNotDoublePublishChangedRange() throws Exception {
+        final AtomicBoolean failNotifyCommit = new AtomicBoolean(false);
+        final AtomicInteger rangeEnqueueCount = new AtomicInteger();
+        assertMemoryLeak(() -> {
+            final DefaultTestCairoConfiguration conf = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath());
+            try (CairoEngine customEngine = new CairoEngine(conf) {
+                @Override
+                protected MatViewStateStore createMatViewStateStore() {
+                    return new MatViewStateStoreImpl(this) {
+                        @Override
+                        public void enqueueAddRefreshRange(
+                                TableToken matViewToken,
+                                TableToken baseTableToken,
+                                long rangeFrom,
+                                long rangeTo,
+                                long baseTableTxn
+                        ) {
+                            if ("price_1h".equals(matViewToken.getTableName())) {
+                                rangeEnqueueCount.incrementAndGet();
+                            }
+                            super.enqueueAddRefreshRange(matViewToken, baseTableToken, rangeFrom, rangeTo, baseTableTxn);
+                        }
+
+                        @Override
+                        public void notifyBaseTableCommit(MatViewRefreshTask task, long seqTxn) {
+                            if (failNotifyCommit.compareAndSet(true, false)
+                                    && "base".equals(task.baseTableToken.getTableName())) {
+                                throw new RuntimeException("simulated notifyBaseTableCommit failure");
+                            }
+                            super.notifyBaseTableCommit(task, seqTxn);
+                        }
+                    };
+                }
+            }) {
+                customEngine.load();
+                try (SqlExecutionContextImpl context = TestUtils.createSqlExecutionCtx(customEngine, 1)) {
+                    customEngine.execute("CREATE TABLE base (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL", context);
+                    customEngine.execute("INSERT INTO base VALUES ('a', 10.0, '2024-01-01T00:10:00.000000Z')", context);
+                    customEngine.execute("CREATE MATERIALIZED VIEW price_1h REFRESH IMMEDIATE AS (" + VIEW_SQL + ") PARTITION BY DAY", context);
+                    drainWalAndMatViewQueues(customEngine);
+
+                    failNotifyCommit.set(true);
+                    customEngine.execute("UPDATE base SET price = 999.0 WHERE sym = 'a'", context);
+                    drainWalQueue(customEngine);
+
+                    // publishChangedRange() ran before notifyBaseTableCommit() threw, and catch (Throwable th)
+                    // called publishChangedRange() again; idempotent clearChangedRange() must prevent a duplicate task.
+                    Assert.assertEquals(1, rangeEnqueueCount.get());
+                    assertQuery("SELECT suspended, errorMessage LIKE '%simulated notifyBaseTableCommit failure%' AS expected_err FROM wal_tables() WHERE name = 'base'")
+                            .withEngine(customEngine)
+                            .withContext(context)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .returns("suspended\texpected_err\ntrue\ttrue\n");
+
+                    customEngine.execute("ALTER TABLE base RESUME WAL", context);
+                    drainWalAndMatViewQueues(customEngine);
+
+                    assertQuery("price_1h ORDER BY ts, sym")
+                            .withEngine(customEngine)
+                            .withContext(context)
+                            .timestamp("ts")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
+                                    ts\tsym\tprice
+                                    2024-01-01T00:00:00.000000Z\ta\t999.0
+                                    """);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testUpdatePreCommitFailureQueuesNoRange() throws Exception {
+        final AtomicLong baseCvFd = new AtomicLong(-1L);
+        final AtomicBoolean failCvExtend = new AtomicBoolean(false);
+        final AtomicBoolean cvExtendFailed = new AtomicBoolean(false);
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean allocate(long fd, long size) {
+                if (failCvExtend.get() && fd == baseCvFd.get()) {
+                    cvExtendFailed.set(true);
+                    return false;
+                }
+                return super.allocate(fd, size);
+            }
+
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                final long fd = super.openRW(name, opts);
+                if (fd > -1 && Utf8s.containsAscii(name, "base~") && Utf8s.endsWithAscii(name, "_cv")) {
+                    baseCvFd.set(fd);
+                }
+                return fd;
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createBase();
+            // Rewrite enough partitions in one UPDATE so columnVersionWriter.commit() inside tableWriter.commit()
+            // must extend _cv past PAGE_SIZE and throws before txWriter.commit() publishes _txn.
+            final int partitionCount = (int) (Files.PAGE_SIZE / (4L * Long.BYTES)) + 8;
+            execute("INSERT INTO base SELECT 'a'::symbol, 10.0, timestamp_sequence('2024-01-01T00:10:00.000000Z', 86_400_000_000L) FROM long_sequence("
+                    + partitionCount + ")");
+            createView("price_1h", "IMMEDIATE");
+            drainWalAndMatViewQueues();
+
+            failCvExtend.set(true);
+            execute("UPDATE base SET price = 999.0");
+            drainWalQueue();
+
+            Assert.assertTrue("expected _cv extend failure inside tableWriter.commit()", cvExtendFailed.get());
+            assertQuery("SELECT suspended FROM wal_tables() WHERE name = 'base'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("suspended\ntrue\n");
+
+            final ObjList<MatViewRefreshTask> tasks = dequeueTasks();
+            for (int i = 0, n = tasks.size(); i < n; i++) {
+                Assert.assertNotEquals("pre-commit UPDATE failure must not enqueue a range task",
+                        MatViewRefreshTask.ADD_REFRESH_RANGE, tasks.getQuick(i).operation);
+            }
+            reenqueueTasks(tasks);
+
+            failCvExtend.set(false);
+            execute("ALTER TABLE base RESUME WAL");
+            drainWalAndMatViewQueues();
+
+            assertQuery("SELECT count(), min(price), max(price) FROM price_1h")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\tmin\tmax\n" + partitionCount + "\t999.0\t999.0\n");
             assertViewValidAndCaughtUp("price_1h");
         });
     }

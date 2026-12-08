@@ -151,6 +151,9 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
     private static final String OPS_DDL_LISTENER_FAILURE = "fuzz DDL listener failure";
     // The thread that armed the DDL listener of testViewAndBaseOperations() to fail, null while it is not armed.
     private static final AtomicReference<Thread> opsDdlListenerFailureThread = new AtomicReference<>();
+    // The partition directory name (e.g. "2024-01-06") on which openRW fails for base's price.d.* during
+    // BASE_RANGE_OP_BATCH_FAILURE, null while not armed.
+    private static final AtomicReference<String> opsFailBaseOpenRwPartition = new AtomicReference<>();
     // The DDL listener of testViewAndBaseOperations(): a WAL writer calls it when it applies a view ADD or DROP COLUMN
     // to itself, after the view's sequencer took the change, and it fails there once, on the thread that armed it, see
     // MatViewFuzzOpGenerator.COLUMN_CHANGE_WRITER_APPLY_FAILING.
@@ -1349,7 +1352,20 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         final int steps = Integer.getInteger("questdb.fuzz.matview.steps", -1);
         // short WAL segments, so that the WAL purges between the operations find closed segments to purge
         setProperty(PropertyKey.CAIRO_WAL_SEGMENT_ROLLOVER_ROW_COUNT, 4);
-        assertMemoryLeak(() -> {
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                final String partition = opsFailBaseOpenRwPartition.get();
+                if (partition != null
+                        && Utf8s.containsAscii(name, "base~")
+                        && Utf8s.containsAscii(name, partition)
+                        && Utf8s.containsAscii(name, "price.d.")) {
+                    return -1;
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
             final Rnd rnd = generateRandom(LOG);
             // every WAL writer of the rounds' tables takes the listener when it is built
             engine.setDdlListener(OPS_DDL_LISTENER);
@@ -2663,6 +2679,73 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         }
     }
 
+    // Runs a committed base UPDATE or ATTACH PARTITION on op.day followed by a failing UPDATE on op.dayHi in the same
+    // WAL apply batch, then recovers via plain RESUME WAL (transient openRW fault cleared) or RESUME WAL FROM TXN
+    // (parquet UPDATE skipped + CONVERT TO NATIVE). Applies only the base table's WAL so pending view definitions and
+    // suspended view WAL states remain untouched.
+    private static void runOperationsFuzzBatchFailure(MatViewFuzzOpGenerator.Op op, MatViewFuzzOracle oracle) throws Exception {
+        final TableToken baseToken = engine.verifyTableName("base");
+        // Materialize pending base rows so op.day and op.dayHi exist on disk before queueing the failing batch.
+        try (ApplyWal2TableJob walApplyJob = createWalApplyJob()) {
+            walApplyJob.applyWalDirect(baseToken, Job.RUNNING_STATUS);
+        }
+        LOG.info().$("fuzz: base range op batch failure [day=").$(op.day)
+                .$(", failDay=").$(op.dayHi)
+                .$(", attach=").$(op.isBatchFailureAttach)
+                .$(", parquet=").$(op.isBatchFailureParquet)
+                .I$();
+        if (op.isBatchFailureAttach) {
+            attachOperationsFuzzDay(op.day, oracle);
+        } else {
+            updateOperationsFuzzDay(op.day, oracle);
+        }
+        final StringSink sql = new StringSink();
+        if (op.isBatchFailureParquet) {
+            sql.put("ALTER TABLE base CONVERT PARTITION TO PARQUET LIST ");
+            appendDay(sql, op.dayHi);
+            execute(sql);
+
+            // Queue failing UPDATE on the parquet partition; we skip it via RESUME WAL FROM TXN so the oracle is not updated for dayHi.
+            sql.clear();
+            sql.put("UPDATE base SET price = price + 1.5, qty = qty + 1 WHERE ts >= ");
+            appendDay(sql, op.dayHi);
+            sql.put(" AND ts < ");
+            appendDay(sql, op.dayHi + 1);
+            execute(sql);
+
+            try (ApplyWal2TableJob walApplyJob = createWalApplyJob()) {
+                walApplyJob.applyWalDirect(baseToken, Job.RUNNING_STATUS);
+            }
+            if (engine.getTableSequencerAPI().isSuspended(baseToken)) {
+                final long failedSeqTxn = engine.getTableSequencerAPI().getTxnTracker(baseToken).getSeqTxn();
+                execute("ALTER TABLE base RESUME WAL FROM TXN " + (failedSeqTxn + 1));
+            }
+            sql.clear();
+            sql.put("ALTER TABLE base CONVERT PARTITION TO NATIVE LIST ");
+            appendDay(sql, op.dayHi);
+            execute(sql);
+            try (ApplyWal2TableJob walApplyJob = createWalApplyJob()) {
+                walApplyJob.applyWalDirect(baseToken, Job.RUNNING_STATUS);
+            }
+        } else {
+            updateOperationsFuzzDay(op.dayHi, oracle);
+            final StringSink dirName = new StringSink();
+            MicrosFormatUtils.appendDateTimeUSec(dirName, OPS_DAY_LO + op.dayHi * Micros.DAY_MICROS);
+            opsFailBaseOpenRwPartition.set(dirName.subSequence(0, 10).toString());
+            try (ApplyWal2TableJob walApplyJob = createWalApplyJob()) {
+                walApplyJob.applyWalDirect(baseToken, Job.RUNNING_STATUS);
+            } finally {
+                opsFailBaseOpenRwPartition.set(null);
+            }
+            if (engine.getTableSequencerAPI().isSuspended(baseToken)) {
+                execute("ALTER TABLE base RESUME WAL");
+                try (ApplyWal2TableJob walApplyJob = createWalApplyJob()) {
+                    walApplyJob.applyWalDirect(baseToken, Job.RUNNING_STATUS);
+                }
+            }
+        }
+    }
+
     // An UPDATE that changes every row of the day.
     private static void updateOperationsFuzzDay(int day, MatViewFuzzOracle oracle) throws SqlException {
         final StringSink sql = new StringSink();
@@ -2699,7 +2782,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             // the operations that touch the view's buckets other than through a refresh, see
             // MatViewFuzzOracle.onPostAlterRowsUnchecked()
             case BASE_DROP_PARTITION_LIST, BASE_DROP_PARTITION_WHERE, BASE_DETACH_PARTITION, BASE_ATTACH_PARTITION,
-                 BASE_TRUNCATE, BASE_TRUNCATE_ATTACH_UPDATE, BASE_UPDATE, BASE_SET_TTL, BASE_REPLACE,
+                 BASE_TRUNCATE, BASE_TRUNCATE_ATTACH_UPDATE, BASE_RANGE_OP_BATCH_FAILURE, BASE_UPDATE, BASE_SET_TTL, BASE_REPLACE,
                  BASE_REPLACE_FULL_RESTART, BASE_REPLACE_RESUME_RESTART, VIEW_ADD_COLUMN, VIEW_DROP_PARTITION_LIST,
                  VIEW_DROP_PARTITION_WHERE, VIEW_INVALIDATE, VIEW_RESUME, BACKLOG_UPDATE, RESTART, BOOT_LOAD ->
                     oracle.onPostAlterRowsUnchecked();
@@ -2751,6 +2834,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                 updateOperationsFuzzDay(op.day, oracle);
                 applyOperationsFuzzWalWithEarlyRangeTask(op.day, oracle);
             }
+            case BASE_RANGE_OP_BATCH_FAILURE -> runOperationsFuzzBatchFailure(op, oracle);
             case BASE_UPDATE -> {
                 updateOperationsFuzzDay(op.day, oracle);
                 if (op.invalidationShape != MatViewFuzzOpGenerator.INVALIDATE_NONE) {
@@ -3158,6 +3242,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         if (isColumnChangeFormRound) {
             generator.withColumnChangeForms();
         }
+        generator.withBaseRangeOpBatchFailures();
         final MatViewFuzzOpGenerator.Op op = new MatViewFuzzOpGenerator.Op();
         createOperationsFuzzBase(timestampType);
         // a third of the views take their columns from a column list that differs from the SQL's

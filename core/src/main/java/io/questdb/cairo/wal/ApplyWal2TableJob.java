@@ -798,7 +798,11 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 // We could have been applying multiple txns, and we failed somewhere in the middle. The writer will
                 // be returned to the pool and dirty writes will be rolled back. We have to update the sequencer
                 // on the state of the writer and revert any dirty txns that might have advanced.
-                engine.getTableSequencerAPI().updateWriterTxns(tableToken, writer.getSeqTxn(), writer.getSeqTxn());
+                try {
+                    engine.getTableSequencerAPI().updateWriterTxns(tableToken, writer.getSeqTxn(), writer.getSeqTxn());
+                } finally {
+                    publishChangedRange(writer.getTableToken());
+                }
                 throw th;
             } finally {
                 operationExecutor.releaseMemoryTracker(memoryTracker);
@@ -888,12 +892,13 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
     }
 
     // Adds the partitions that the SQL transaction just applied attached or rewrote to the batch's changed range.
-    private void collectChangedRange(TableWriter writer, OperationExecutor operationExecutor, long seqTxn) {
-        final long partitionTimestampLo = operationExecutor.getChangedPartitionTimestampLo();
+    private void collectChangedRange(TableWriter writer, long seqTxn) {
+        final long partitionTimestampLo = writer.getCommittedChangedPartitionTimestampLo();
         if (partitionTimestampLo == Numbers.LONG_NULL) {
             return;
         }
-        final long partitionTimestampHi = operationExecutor.getChangedPartitionTimestampHi();
+        final long partitionTimestampHi = writer.getCommittedChangedPartitionTimestampHi();
+        writer.clearCommittedChangedPartitionTimestamps();
         final TimestampDriver.TimestampCeilMethod partitionCeilMethod = ColumnType.getTimestampDriver(writer.getTimestampType())
                 .getPartitionCeilMethod(writer.getPartitionBy());
         // A WAL table is always partitioned by time.
@@ -1173,16 +1178,20 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     final WalEventCursor walEventCursor = eventReader.of(walPath, segmentTxn);
                     final WalEventCursor.SqlInfo sqlInfo = walEventCursor.getSqlInfo();
                     walTelemetryFacade.store(WAL_TXN_APPLY_START, writer.getTableToken(), walId, seqTxn, -1L, -1L, start - commitTimestamp, Numbers.LONG_NULL, Numbers.LONG_NULL);
-                    processWalSql(writer, sqlInfo, operationExecutor, seqTxn);
+                    writer.clearCommittedChangedPartitionTimestamps();
+                    try {
+                        processWalSql(writer, sqlInfo, operationExecutor, seqTxn);
+                    } finally {
+                        // An ATTACH PARTITION or an UPDATE that published a _txn commit records the partitions it
+                        // changed, including a partial ATTACH or a post-commit failure inside TableWriter.
+                        collectChangedRange(writer, seqTxn);
+                    }
                     if (writer.getTableToken().isMatView()) {
                         // The ALTER applied, was tolerated or was skipped for good, and a SET REFRESH LIMIT replaced
                         // the view's definition already. Recorded before the next transaction, which can change the
                         // limit again.
                         recordMatViewWalApplied(writer.getTableToken(), seqTxn);
                     }
-                    // An ATTACH PARTITION or an UPDATE that changed rows reports the partitions it changed,
-                    // including an ATTACH whose WAL-tolerable failure skipped the rest of its list.
-                    collectChangedRange(writer, operationExecutor, seqTxn);
                     walTelemetryFacade.store(WAL_TXN_SQL_APPLIED, writer.getTableToken(), walId, seqTxn, -1L, -1L, microClock.getTicks() - start, Numbers.LONG_NULL, Numbers.LONG_NULL);
                     lastCommittedRows = 0;
                     return 1;
@@ -1387,30 +1396,39 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
         if (changedRangeSeqTxn == Numbers.LONG_NULL) {
             return;
         }
-        dependentViewSink.clear();
-        engine.getDependentViewGraph().getDependentViews(baseTableToken, dependentViewSink);
-        for (int i = 0, n = dependentViewSink.size(); i < n; i++) {
-            final TableToken viewToken = dependentViewSink.getQuick(i);
-            if (!viewToken.isMatView()) {
-                continue;
+        try {
+            dependentViewSink.clear();
+            engine.getDependentViewGraph().getDependentViews(baseTableToken, dependentViewSink);
+            for (int i = 0, n = dependentViewSink.size(); i < n; i++) {
+                final TableToken viewToken = dependentViewSink.getQuick(i);
+                if (!viewToken.isMatView()) {
+                    continue;
+                }
+                try {
+                    engine.getMatViewStateStore().enqueueAddRefreshRange(
+                            viewToken,
+                            baseTableToken,
+                            changedRangeLo,
+                            changedRangeHi,
+                            changedRangeSeqTxn
+                    );
+                } catch (Throwable th) {
+                    LOG.error().$("could not queue base table range for materialized view refresh [view=").$(viewToken)
+                            .$(", baseTable=").$(baseTableToken)
+                            .$(", seqTxn=").$(changedRangeSeqTxn)
+                            .$(", error=").$(th)
+                            .I$();
+                }
             }
-            try {
-                engine.getMatViewStateStore().enqueueAddRefreshRange(
-                        viewToken,
-                        baseTableToken,
-                        changedRangeLo,
-                        changedRangeHi,
-                        changedRangeSeqTxn
-                );
-            } catch (Throwable th) {
-                LOG.error().$("could not queue base table range for materialized view refresh [view=").$(viewToken)
-                        .$(", baseTable=").$(baseTableToken)
-                        .$(", seqTxn=").$(changedRangeSeqTxn)
-                        .$(", error=").$(th)
-                        .I$();
-            }
+        } catch (Throwable th) {
+            LOG.error().$("could not resolve dependent views to queue base table range [baseTable=").$(baseTableToken)
+                    .$(", seqTxn=").$(changedRangeSeqTxn)
+                    .$(", error=").$(th)
+                    .I$();
+        } finally {
+            dependentViewSink.clear();
+            clearChangedRange();
         }
-        dependentViewSink.clear();
     }
 
     private void processWalSql(TableWriter tableWriter, WalEventCursor.SqlInfo sqlInfo, OperationExecutor operationExecutor, long seqTxn) {

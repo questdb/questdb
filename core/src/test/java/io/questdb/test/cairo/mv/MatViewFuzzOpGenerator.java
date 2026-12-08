@@ -243,6 +243,10 @@ public final class MatViewFuzzOpGenerator {
     private boolean isBareNameViewInvalid;
     // a base column change switched the bare count of the bare-name round's SQL, and no FULL rebuilt the view since
     private boolean isBareNameSwitchStanding;
+    // the weight of BASE_RANGE_OP_BATCH_FAILURE when withBaseRangeOpBatchFailures() is enabled
+    private static final int BASE_RANGE_OP_BATCH_FAILURE_WEIGHT = 4;
+    // the generator draws BASE_RANGE_OP_BATCH_FAILURE, see withBaseRangeOpBatchFailures()
+    private boolean isBaseRangeOpBatchFailureDrawn;
     // the generator draws the forms of a view ADD or DROP COLUMN, see withColumnChangeForms()
     private boolean isColumnChangeFormDrawn;
     // the test ran a view ADD or DROP COLUMN and has not applied the view's WAL since, as far as it has told
@@ -426,6 +430,8 @@ public final class MatViewFuzzOpGenerator {
             case BASE_ATTACH_PARTITION -> 8;
             // so does a reload of the base, which needs one of a complete day in a period view's round
             case BASE_TRUNCATE_ATTACH_UPDATE -> 8;
+            // only rounds of withBaseRangeOpBatchFailures() draw it
+            case BASE_RANGE_OP_BATCH_FAILURE -> 0;
             case BASE_DROP_PARTITION_LIST, BASE_DETACH_PARTITION, VIEW_DROP_COLUMN, VIEW_DROP_PARTITION_LIST,
                  VIEW_RANGE, VIEW_RESUME -> 3;
             case BASE_DROP_PARTITION_WHERE, VIEW_DROP_PARTITION_WHERE, VIEW_FULL, BACKLOG_UPDATE, PURGE_WAL -> 2;
@@ -647,7 +653,7 @@ public final class MatViewFuzzOpGenerator {
         } else {
             int pick = rnd.nextInt(totalWeight);
             for (Kind k : Kind.values()) {
-                pick -= isBareNameRound ? bareNameRoundWeight(k) : weight(k, isPeriodView);
+                pick -= isBareNameRound ? bareNameRoundWeight(k) : kindWeight(k);
                 if (pick < 0) {
                     kind = k;
                     break;
@@ -715,6 +721,42 @@ public final class MatViewFuzzOpGenerator {
                 op.day = pickAttachableDay(rnd, isPeriodView ? completeDays : dayCount);
                 if (op.day < 0) {
                     return insteadInsert(rnd, op);
+                }
+            }
+            case BASE_RANGE_OP_BATCH_FAILURE -> {
+                final int newest = newestBaseDay();
+                if (newest <= 0) {
+                    return insteadInsert(rnd, op);
+                }
+                op.dayHi = newest;
+                op.isBatchFailureParquet = rnd.nextBoolean();
+                final int attachDay = pickAttachableDay(rnd, newest);
+                if (attachDay > -1 && rnd.nextBoolean()) {
+                    op.day = attachDay;
+                    op.isBatchFailureAttach = true;
+                } else {
+                    final int limit = isPeriodView && completeDays > 0 ? Math.min(completeDays, newest) : newest;
+                    op.day = -1;
+                    if (limit > 0) {
+                        final int start = rnd.nextInt(limit);
+                        for (int i = 0; i < limit; i++) {
+                            final int day = (start + i) % limit;
+                            if (baseDays[day]) {
+                                op.day = day;
+                                break;
+                            }
+                        }
+                    }
+                    if (op.day < 0) {
+                        if (attachDay > -1) {
+                            op.day = attachDay;
+                            op.isBatchFailureAttach = true;
+                        } else {
+                            return insteadInsert(rnd, op);
+                        }
+                    } else {
+                        op.isBatchFailureAttach = false;
+                    }
                 }
             }
             case BASE_SET_TTL -> op.day = 1 + rnd.nextInt(dayCount - 1);
@@ -919,11 +961,28 @@ public final class MatViewFuzzOpGenerator {
         isPolicyChangePending = false;
     }
 
+    // Makes the generator draw BASE_RANGE_OP_BATCH_FAILURE operations (committed base UPDATE or ATTACH followed by a
+    // failing later txn in the same WAL apply batch).
+    public MatViewFuzzOpGenerator withBaseRangeOpBatchFailures() {
+        if (!isBaseRangeOpBatchFailureDrawn) {
+            isBaseRangeOpBatchFailureDrawn = true;
+            totalWeight += BASE_RANGE_OP_BATCH_FAILURE_WEIGHT;
+        }
+        return this;
+    }
+
     // Makes the generator draw a view ADD or DROP COLUMN in each of its forms, see COLUMN_CHANGE_*, rather than the
     // executed form only.
     public MatViewFuzzOpGenerator withColumnChangeForms() {
         isColumnChangeFormDrawn = true;
         return this;
+    }
+
+    private int kindWeight(Kind kind) {
+        if (kind == Kind.BASE_RANGE_OP_BATCH_FAILURE) {
+            return isBaseRangeOpBatchFailureDrawn ? BASE_RANGE_OP_BATCH_FAILURE_WEIGHT : 0;
+        }
+        return weight(kind, isPeriodView);
     }
 
     // Adds a random racer to the raced change: one CREATE of mv2 at most, a second draw of it runs the refresh job.
@@ -1019,6 +1078,12 @@ public final class MatViewFuzzOpGenerator {
                 }
                 baseDays[op.day] = true;
                 attachableDays[op.day] = false;
+            }
+            case BASE_RANGE_OP_BATCH_FAILURE -> {
+                if (op.isBatchFailureAttach) {
+                    baseDays[op.day] = true;
+                    attachableDays[op.day] = false;
+                }
             }
             case BASE_REPLACE, BASE_REPLACE_FULL_RESTART, BASE_REPLACE_RESUME_RESTART -> {
                 for (int d = 0; d < dayCount; d++) {
@@ -1434,7 +1499,10 @@ public final class MatViewFuzzOpGenerator {
         RESET_VIEW_TRACKER,
         VIEW_SUSPEND_WAL,
         // RESUME WAL of the view, or RESUME WAL FROM TXN past the pending definition event alone, see Op.isSkipDefinition
-        VIEW_RESUME_WAL
+        VIEW_RESUME_WAL,
+        // a committed base UPDATE or ATTACH PARTITION followed by a failing txn in the same WAL apply batch, recovered
+        // via plain RESUME WAL (transient I/O fault cleared) or RESUME WAL FROM TXN (parquet UPDATE skipped + CONVERT TO NATIVE)
+        BASE_RANGE_OP_BATCH_FAILURE
     }
 
     public static final class Op {
@@ -1461,6 +1529,10 @@ public final class MatViewFuzzOpGenerator {
         // the shape of a VIEW_INVALIDATE, one of INVALIDATE_*, and of the invalidation that follows a BASE_UPDATE or
         // BASE_ATTACH_PARTITION, INVALIDATE_NONE for none
         public int invalidationShape;
+        // a BASE_RANGE_OP_BATCH_FAILURE runs ATTACH PARTITION on op.day (when true) or UPDATE on op.day (when false)
+        public boolean isBatchFailureAttach;
+        // a BASE_RANGE_OP_BATCH_FAILURE fails via parquet UPDATE + RESUME WAL FROM TXN (when true) or transient openRW + RESUME WAL (when false)
+        public boolean isBatchFailureParquet;
         // a BASE_RACED_BARE_NAME_COLUMN_CHANGE adds the column count, rather than drops it
         public boolean isColumnAdded;
         // the SQL of an ALTER ... AS copies by position, see viewSql(ObjList, boolean)
@@ -1493,6 +1565,8 @@ public final class MatViewFuzzOpGenerator {
             columnType = null;
             expireClause = null;
             invalidationShape = INVALIDATE_NONE;
+            isBatchFailureAttach = false;
+            isBatchFailureParquet = false;
             isColumnAdded = false;
             isPositional = false;
             isProbed = false;

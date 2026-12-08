@@ -524,6 +524,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     private BlockFileWriter blockFileWriter;
     private int columnCount;
     private long commitRowCount;
+    // Highest and lowest partition timestamps whose ATTACH PARTITION or UPDATE published a _txn commit
+    // since the last clearCommittedChangedPartitionTimestamps() call; LONG_NULL when none published.
+    private long committedChangedPartitionTimestampHi = Numbers.LONG_NULL;
+    private long committedChangedPartitionTimestampLo = Numbers.LONG_NULL;
     private long committedMasterRef;
     // Rows partition compaction has copied over this writer's lifetime, isolating what reclamation cost.
     private long compactionWrittenRows;
@@ -1786,7 +1790,14 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
             columnVersionWriter.commit();
             txWriter.setColumnVersion(columnVersionWriter.getVersion());
-            commitTxWriter();
+            final long committedTxnBefore = txWriter.getCommittedTxn();
+            try {
+                commitTxWriter();
+            } finally {
+                if (txWriter.getCommittedTxn() != committedTxnBefore) {
+                    recordCommittedChangedPartitionTimestamps(timestamp, timestamp);
+                }
+            }
             if (keepsAttachable) {
                 attachablesAfterSavePoint.add(timestamp, getTxn());
             }
@@ -1828,6 +1839,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     public void bumpPartitionTableVersion() {
         txWriter.bumpPartitionTableVersion();
         commitTxWithStorageVersionSync();
+    }
+
+    public void clearCommittedChangedPartitionTimestamps() {
+        committedChangedPartitionTimestampLo = Numbers.LONG_NULL;
+        committedChangedPartitionTimestampHi = Numbers.LONG_NULL;
     }
 
     @Override
@@ -3891,6 +3907,18 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         return columnVersionWriter;
     }
 
+    public long getCommittedChangedPartitionTimestampHi() {
+        return committedChangedPartitionTimestampHi;
+    }
+
+    public long getCommittedChangedPartitionTimestampLo() {
+        return committedChangedPartitionTimestampLo;
+    }
+
+    public long getCommittedTxn() {
+        return txWriter.getCommittedTxn();
+    }
+
     public long getCompactionWrittenRows() {
         return compactionWrittenRows;
     }
@@ -5187,6 +5215,19 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             if (committed && securityContext != null) {
                 ddlListener.onColumnDropped(tableToken, columnName);
             }
+        }
+    }
+
+    public void recordCommittedChangedPartitionTimestamps(long partitionTimestampLo, long partitionTimestampHi) {
+        assert partitionTimestampLo != Numbers.LONG_NULL;
+        assert partitionTimestampHi != Numbers.LONG_NULL;
+        assert partitionTimestampLo <= partitionTimestampHi;
+        if (committedChangedPartitionTimestampLo == Numbers.LONG_NULL) {
+            committedChangedPartitionTimestampLo = partitionTimestampLo;
+            committedChangedPartitionTimestampHi = partitionTimestampHi;
+        } else {
+            committedChangedPartitionTimestampLo = Math.min(committedChangedPartitionTimestampLo, partitionTimestampLo);
+            committedChangedPartitionTimestampHi = Math.max(committedChangedPartitionTimestampHi, partitionTimestampHi);
         }
     }
 

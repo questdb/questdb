@@ -50,7 +50,6 @@ import io.questdb.log.LogRecord;
 import io.questdb.std.Chars;
 import io.questdb.std.LongList;
 import io.questdb.std.Mutable;
-import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.DirectString;
 import io.questdb.tasks.TableWriterTask;
@@ -118,10 +117,6 @@ public class AlterOperation extends AbstractOperation implements Mutable {
     private final LongList extraInfo;
     private final ObjCharSequenceList extraStrInfo;
     private CharSequenceList activeExtraStrInfo;
-    // The highest and the lowest partition timestamp an ATTACH PARTITION attached, LONG_NULL before it
-    // attached any. The WAL apply job queues the attached range for the base's materialized views.
-    private long attachedPartitionTimestampHi = Numbers.LONG_NULL;
-    private long attachedPartitionTimestampLo = Numbers.LONG_NULL;
     // The EXPIRE ROWS predicate, null for none, that the compiler checked a materialized view DROP COLUMN against,
     // see verifyCompiledState()
     private String checkedExpiryPredicate;
@@ -183,8 +178,6 @@ public class AlterOperation extends AbstractOperation implements Mutable {
     @Override
     public long apply(MetadataService svc, boolean contextAllowsAnyStructureChanges) throws AlterTableContextException {
         final QueryRegistry queryRegistry = sqlExecutionContext != null ? getCairoEngine().getQueryRegistry() : null;
-        attachedPartitionTimestampLo = Numbers.LONG_NULL;
-        attachedPartitionTimestampHi = Numbers.LONG_NULL;
         long queryId = -1;
         try {
             if (queryRegistry != null) {
@@ -269,8 +262,6 @@ public class AlterOperation extends AbstractOperation implements Mutable {
         directExtraStrInfo.clear();
         activeExtraStrInfo = extraStrInfo;
         extraInfo.clear();
-        attachedPartitionTimestampLo = Numbers.LONG_NULL;
-        attachedPartitionTimestampHi = Numbers.LONG_NULL;
         clearCheckedState();
         clearCommandCorrelationId();
     }
@@ -344,23 +335,6 @@ public class AlterOperation extends AbstractOperation implements Mutable {
         }
         directExtraStrInfo.of(buffer, readPtr, offsetHi);
         activeExtraStrInfo = directExtraStrInfo;
-    }
-
-    /**
-     * Returns the highest partition timestamp that the last {@link #apply} of an ATTACH PARTITION attached, or
-     * {@link Numbers#LONG_NULL} when it attached none or the command is another one. An ATTACH that fails part-way
-     * reports the partitions it attached before the failure.
-     */
-    public long getAttachedPartitionTimestampHi() {
-        return attachedPartitionTimestampHi;
-    }
-
-    /**
-     * Returns the lowest partition timestamp that the last {@link #apply} of an ATTACH PARTITION attached, or
-     * {@link Numbers#LONG_NULL}, see {@link #getAttachedPartitionTimestampHi()}.
-     */
-    public long getAttachedPartitionTimestampLo() {
-        return attachedPartitionTimestampLo;
     }
 
     @Override
@@ -698,12 +672,6 @@ public class AlterOperation extends AbstractOperation implements Mutable {
                     );
                 }
                 attached = true;
-                if (attachedPartitionTimestampLo == Numbers.LONG_NULL || partitionTimestamp < attachedPartitionTimestampLo) {
-                    attachedPartitionTimestampLo = partitionTimestamp;
-                }
-                if (partitionTimestamp > attachedPartitionTimestampHi) {
-                    attachedPartitionTimestampHi = partitionTimestamp;
-                }
             }
         } finally {
             // An attach consumes its .attachable directory, so no WAL replay can redo it. One durable epoch covers

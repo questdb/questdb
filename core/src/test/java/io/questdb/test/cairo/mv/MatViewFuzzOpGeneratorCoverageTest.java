@@ -142,6 +142,84 @@ public class MatViewFuzzOpGeneratorCoverageTest {
     private static final int STEPS_PER_ROUND = 60;
 
     @Test
+    public void testBaseRangeOpBatchFailureShapes() {
+        // Rounds of MatViewFuzzOpGenerator.withBaseRangeOpBatchFailures() draw BASE_RANGE_OP_BATCH_FAILURE across
+        // both non-period and period views, covering UPDATE and ATTACH PARTITION paired with both plain RESUME WAL
+        // and parquet-partition RESUME WAL FROM TXN recovery. Default rounds draw none so existing coverage pins stay
+        // exact.
+        final Rnd rnd = new Rnd(42, 42);
+        int updateResume = 0;
+        int updateParquet = 0;
+        int attachResume = 0;
+        int attachParquet = 0;
+        int periodCount = 0;
+        final MatViewFuzzOpGenerator.Op op = new MatViewFuzzOpGenerator.Op();
+        for (int round = 0; round < ROUNDS; round++) {
+            final boolean isPeriodView = round % 2 == 1;
+            final boolean isEnabled = round % 3 != 0;
+            final MatViewFuzzOpGenerator generator = new MatViewFuzzOpGenerator(DAY_COUNT, isPeriodView);
+            if (isEnabled) {
+                generator.withBaseRangeOpBatchFailures();
+            }
+            generator.initView(rnd);
+            for (int day = 0; day < DAY_COUNT; day++) {
+                generator.initRows(rnd, day, op);
+            }
+            final boolean[] isDetached = new boolean[DAY_COUNT];
+            for (int step = 0; step < STEPS_PER_ROUND; step++) {
+                generator.next(rnd, op);
+                if (!isEnabled) {
+                    Assert.assertNotEquals(MatViewFuzzOpGenerator.Kind.BASE_RANGE_OP_BATCH_FAILURE, op.kind);
+                }
+                switch (op.kind) {
+                    case BASE_DETACH_PARTITION -> isDetached[op.day] = true;
+                    case BASE_ATTACH_PARTITION, BASE_TRUNCATE_ATTACH_UPDATE -> isDetached[op.day] = false;
+                    case BASE_REPLACE, BASE_REPLACE_FULL_RESTART, BASE_REPLACE_RESUME_RESTART -> {
+                        for (int d = 0; d < DAY_COUNT; d++) {
+                            isDetached[d] = false;
+                        }
+                    }
+                    case INSERT -> {
+                        for (int i = 0, n = op.rowTs.size(); i < n; i++) {
+                            isDetached[(int) (op.rowTs.getQuick(i) / Micros.DAY_MICROS)] = false;
+                        }
+                    }
+                    case BASE_RANGE_OP_BATCH_FAILURE -> {
+                        Assert.assertNotEquals("target day must differ from failing day", op.day, op.dayHi);
+                        Assert.assertTrue("failing day must exist", generator.isBaseDay(op.dayHi));
+                        if (isPeriodView) {
+                            periodCount++;
+                        }
+                        if (op.isBatchFailureAttach) {
+                            Assert.assertTrue("ATTACH of a partition that did not detach: " + op.day, isDetached[op.day]);
+                            isDetached[op.day] = false;
+                            if (op.isBatchFailureParquet) {
+                                attachParquet++;
+                            } else {
+                                attachResume++;
+                            }
+                        } else {
+                            Assert.assertTrue("UPDATE of a day without base partition: " + op.day, generator.isBaseDay(op.day));
+                            if (op.isBatchFailureParquet) {
+                                updateParquet++;
+                            } else {
+                                updateResume++;
+                            }
+                        }
+                    }
+                    default -> {
+                    }
+                }
+            }
+        }
+        assertShare("batch failure UPDATE + plain RESUME WAL", updateResume, 200);
+        assertShare("batch failure UPDATE + parquet RESUME WAL FROM TXN", updateParquet, 200);
+        assertShare("batch failure ATTACH + plain RESUME WAL", attachResume, 15);
+        assertShare("batch failure ATTACH + parquet RESUME WAL FROM TXN", attachParquet, 15);
+        assertShare("batch failure in period view rounds", periodCount, 200);
+    }
+
+    @Test
     public void testColumnListShapes() {
         // The column lists of the views that MatViewFuzzTest#testViewAndBaseOperations() creates with one, see
         // MatViewFuzzOpGenerator.initViewWithColumnList(): a list column the SQL does not produce, a SQL column the list
