@@ -346,7 +346,9 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
      * Attempts to remove writer from the pool and delete the files. In that order,
      * specifically for windows. Sometimes there is writer in the context of this call.
      * In any case, this method will try to lock the writer and hold the lock until
-     * table's files are removed.
+     * table's files are removed. It takes only a writer the pool already holds; with none
+     * there, it locks the pool entry rather than open a writer, because an earlier attempt
+     * may have deleted some of the files and a writer cannot open over what is left.
      *
      * @param tableToken table token of the table to be purged
      * @param writer     writer instance if we have one
@@ -361,16 +363,27 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
     ) {
         if (engine.lockReadersAndMetadata(tableToken)) {
             TableWriter writerToClose = null;
+            boolean isWriterLocked = false;
             try {
                 final CairoConfiguration configuration = engine.getConfiguration();
                 if (writer == null && TableUtils.exists(configuration.getFilesFacade(), tempPath, configuration.getDbRoot(), tableToken.getDirName()) == TABLE_EXISTS) {
-                    try {
-                        writer = writerToClose = engine.getWriterUnsafe(tableToken, WAL_2_TABLE_WRITE_REASON);
-                    } catch (EntryUnavailableException ex) {
-                        // Table is being written to, we cannot destroy it at the moment
+                    if (engine.getWriterId(tableToken) != -1) {
+                        // The pool holds a writer, take it to release its files below.
+                        try {
+                            writer = writerToClose = engine.getWriterUnsafe(tableToken, WAL_2_TABLE_WRITE_REASON);
+                        } catch (EntryUnavailableException ex) {
+                            // Table is being written to, we cannot destroy it at the moment
+                            return;
+                        } catch (CairoException ex) {
+                            // The pool closed, or the reaper evicted the writer and a new one failed to open:
+                            // remove the files without a writer.
+                        }
+                    } else if (engine.lockTableWriter(tableToken, WAL_2_TABLE_WRITE_REASON) == null) {
+                        isWriterLocked = true;
+                    } else {
+                        // Another thread owns the writer pool entry, or another process holds the table lock:
+                        // a later purge removes the files.
                         return;
-                    } catch (CairoException ex) {
-                        // Ignore it, table can be half deleted.
                     }
                 }
                 // we want to release files, so that we can remove them, but we do not want
@@ -387,6 +400,9 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 }
             } finally {
                 Misc.free(writerToClose);
+                if (isWriterLocked) {
+                    engine.unlockTableWriter(tableToken);
+                }
                 engine.unlockReadersAndMetadata(tableToken);
             }
         } else {

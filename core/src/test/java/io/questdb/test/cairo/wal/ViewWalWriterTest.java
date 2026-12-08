@@ -25,19 +25,29 @@
 package io.questdb.test.cairo.wal;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.file.BlockFileReader;
 import io.questdb.cairo.view.ViewDefinition;
+import io.questdb.cairo.wal.DefaultWalDirectoryPolicy;
+import io.questdb.cairo.wal.DefaultWalListener;
 import io.questdb.cairo.wal.ViewWalWriter;
 import io.questdb.cairo.wal.WalEventCursor;
 import io.questdb.cairo.wal.WalEventReader;
+import io.questdb.cairo.wal.WalListener;
+import io.questdb.cairo.wal.WalLocker;
 import io.questdb.cairo.wal.WalTxnType;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.Test;
+
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.Assert.*;
 
@@ -87,6 +97,68 @@ public class ViewWalWriterTest extends AbstractCairoTest {
                 assertEquals(2, readColumns.size());
                 assertTrue(readColumns.contains("id"));
                 assertTrue(readColumns.contains("name"));
+            }
+        });
+    }
+
+    @Test
+    public void testCloseReleasesWalLockOnEventsTruncateFailure() throws Exception {
+        final AtomicBoolean failTruncate = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean truncate(long fd, long size) {
+                if (failTruncate.compareAndSet(true, false)) {
+                    throw CairoException.critical(5).put("injected events truncate failure");
+                }
+                return super.truncate(fd, size);
+            }
+        };
+
+        assertMemoryLeak(ff, () -> {
+            execute("create table base_table (id int, name string)");
+            execute("create view test_view as select * from base_table");
+
+            assertCloseFailsAndReleasesWalLock(
+                    engine.verifyTableName("test_view"),
+                    "injected events truncate failure",
+                    () -> failTruncate.set(true)
+            );
+        });
+    }
+
+    @Test
+    public void testCloseReleasesWalLockOnWalListenerFailure() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table base_table (id int, name string)");
+            execute("create view test_view as select * from base_table");
+
+            final TableToken viewToken = engine.verifyTableName("test_view");
+            final WalListener prevListener = engine.getWalListener();
+            try {
+                final AtomicBoolean walClosedCalled = new AtomicBoolean();
+                engine.setWalListener(new DefaultWalListener() {
+                    @Override
+                    public void segmentClosed(TableToken tableToken, long txn, int walId, int segmentId) {
+                        throw CairoException.critical(0).put("injected segmentClosed failure");
+                    }
+
+                    @Override
+                    public void walClosed(TableToken tableToken, long txn, int walId) {
+                        walClosedCalled.set(true);
+                    }
+                });
+                assertCloseFailsAndReleasesWalLock(viewToken, "injected segmentClosed failure", null);
+                assertTrue("walClosed must still run after segmentClosed throws", walClosedCalled.get());
+
+                engine.setWalListener(new DefaultWalListener() {
+                    @Override
+                    public void walClosed(TableToken tableToken, long txn, int walId) {
+                        throw CairoException.critical(0).put("injected walClosed failure");
+                    }
+                });
+                assertCloseFailsAndReleasesWalLock(viewToken, "injected walClosed failure", null);
+            } finally {
+                engine.setWalListener(prevListener);
             }
         });
     }
@@ -646,5 +718,29 @@ public class ViewWalWriterTest extends AbstractCairoTest {
         columns.add("name");
         dependencies.put("base_table", columns);
         return dependencies;
+    }
+
+    private void assertCloseFailsAndReleasesWalLock(TableToken viewToken, String expectedError, Runnable armFault) {
+        final WalLocker walLocker = engine.getWalLocker();
+        final ViewWalWriter writer = new ViewWalWriter(
+                configuration,
+                viewToken,
+                engine.getTableSequencerAPI(),
+                DefaultWalDirectoryPolicy.INSTANCE,
+                walLocker
+        );
+        final int walId = writer.getWalId();
+        writer.replaceViewDefinition("select * from base_table where id > 1", getDependencies(), ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION);
+        if (armFault != null) {
+            armFault.run();
+        }
+        try {
+            writer.close();
+            fail("expected close to surface: " + expectedError);
+        } catch (CairoException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), expectedError);
+        }
+        walLocker.lockWriter(viewToken, walId, 0);
+        walLocker.unlockWriter(viewToken, walId);
     }
 }
