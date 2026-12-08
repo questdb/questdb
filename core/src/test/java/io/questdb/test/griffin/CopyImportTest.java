@@ -73,6 +73,152 @@ public class CopyImportTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCopySerialAfterDropColumnErrors() throws Exception {
+        final String oldInputRoot = inputRoot;
+        try {
+            final File dir = temp.newFolder();
+            TestUtils.writeStringToFile(new File(dir, "missing_ts.csv"), "cnt\n42\n");
+            TestUtils.writeStringToFile(new File(dir, "dup_col.csv"), "bogus,ts\n2024-01-01T00:00:00.000000Z,2024-01-01T00:00:01.000000Z\n");
+            inputRoot = dir.getAbsolutePath();
+
+            testCopy(
+                    () -> {
+                        execute("CREATE TABLE t_err1 (a INT, ts TIMESTAMP, cnt LONG) TIMESTAMP(ts) PARTITION BY NONE");
+                        execute("ALTER TABLE t_err1 DROP COLUMN a");
+                        runAndFetchCopyID("COPY t_err1 FROM 'missing_ts.csv' WITH HEADER true", sqlExecutionContext);
+                    },
+                    () -> {
+                        assertQuery("SELECT status, message FROM " + configuration.getSystemTableNamePrefix() + "text_import_log LIMIT -1")
+                                .noLeakCheck()
+                                .expectSize()
+                                .returns("status\tmessage\nfailed\tinvalid timestamp column 'ts'\n");
+                        execute("INSERT INTO t_err1 VALUES ('2024-01-01T00:00:00.000000Z', 1)");
+                        assertQuery("SELECT ts, cnt FROM t_err1")
+                                .noLeakCheck()
+                                .timestamp("ts")
+                                .expectSize()
+                                .returns("ts\tcnt\n2024-01-01T00:00:00.000000Z\t1\n");
+                    }
+            );
+
+            testCopy(
+                    () -> {
+                        execute("CREATE TABLE t_err2 (a INT, ts TIMESTAMP, cnt LONG) TIMESTAMP(ts) PARTITION BY NONE");
+                        execute("ALTER TABLE t_err2 DROP COLUMN a");
+                        runAndFetchCopyID("COPY t_err2 FROM 'dup_col.csv' WITH HEADER true", sqlExecutionContext);
+                    },
+                    () -> {
+                        assertQuery("SELECT status, message FROM " + configuration.getSystemTableNamePrefix() + "text_import_log LIMIT -1")
+                                .noLeakCheck()
+                                .expectSize()
+                                .returns("status\tmessage\nfailed\t[-1] duplicate column mapping [column=ts, table=t_err2]\n");
+                        execute("INSERT INTO t_err2 VALUES ('2024-01-01T00:00:00.000000Z', 2)");
+                        assertQuery("SELECT ts, cnt FROM t_err2")
+                                .noLeakCheck()
+                                .timestamp("ts")
+                                .expectSize()
+                                .returns("ts\tcnt\n2024-01-01T00:00:00.000000Z\t2\n");
+                    }
+            );
+        } finally {
+            inputRoot = oldInputRoot;
+        }
+    }
+
+    @Test
+    public void testCopySerialAfterDropColumnHeaderlessAndCaseMismatched() throws Exception {
+        final String oldInputRoot = inputRoot;
+        try {
+            final File dir = temp.newFolder();
+            TestUtils.writeStringToFile(new File(dir, "headerless.csv"), "01/02/2024 03:04:05,10\n02/02/2024 03:04:05,20\n");
+            TestUtils.writeStringToFile(new File(dir, "upper_header.csv"), "TS,cnt\n03/02/2024 03:04:05,30\n");
+            inputRoot = dir.getAbsolutePath();
+
+            testCopy(
+                    () -> {
+                        execute("CREATE TABLE t_ser (a INT, ts TIMESTAMP, cnt LONG) TIMESTAMP(ts) PARTITION BY NONE");
+                        execute("ALTER TABLE t_ser DROP COLUMN a");
+                        runAndFetchCopyID("COPY t_ser FROM 'headerless.csv' WITH HEADER false FORMAT 'dd/MM/yyyy HH:mm:ss'", sqlExecutionContext);
+                    },
+                    () -> {
+                        assertQuery("SELECT status, rows_imported, errors FROM " + configuration.getSystemTableNamePrefix() + "text_import_log LIMIT -1")
+                                .noLeakCheck()
+                                .expectSize()
+                                .returns("status\trows_imported\terrors\nfinished\t2\t0\n");
+                        assertQuery("SELECT ts, cnt FROM t_ser")
+                                .noLeakCheck()
+                                .timestamp("ts")
+                                .expectSize()
+                                .returns("""
+                                        ts\tcnt
+                                        2024-02-01T03:04:05.000000Z\t10
+                                        2024-02-02T03:04:05.000000Z\t20
+                                        """);
+                    }
+            );
+
+            testCopy(
+                    () -> {
+                        execute("CREATE TABLE t_ser2 (a INT, ts TIMESTAMP, cnt LONG) TIMESTAMP(ts) PARTITION BY NONE");
+                        execute("ALTER TABLE t_ser2 DROP COLUMN a");
+                        runAndFetchCopyID("COPY t_ser2 FROM 'upper_header.csv' WITH HEADER true FORMAT 'dd/MM/yyyy HH:mm:ss'", sqlExecutionContext);
+                    },
+                    () -> {
+                        assertQuery("SELECT status, rows_imported, errors FROM " + configuration.getSystemTableNamePrefix() + "text_import_log LIMIT -1")
+                                .noLeakCheck()
+                                .expectSize()
+                                .returns("status\trows_imported\terrors\nfinished\t1\t0\n");
+                        assertQuery("SELECT ts, cnt FROM t_ser2")
+                                .noLeakCheck()
+                                .timestamp("ts")
+                                .expectSize()
+                                .returns("""
+                                        ts\tcnt
+                                        2024-02-03T03:04:05.000000Z\t30
+                                        """);
+                    }
+            );
+        } finally {
+            inputRoot = oldInputRoot;
+        }
+    }
+
+    @Test
+    public void testCopySerialAfterDropColumnTimestampNsFormat() throws Exception {
+        final String oldInputRoot = inputRoot;
+        try {
+            final File dir = temp.newFolder();
+            TestUtils.writeStringToFile(new File(dir, "ns_micros_fmt.csv"), "2024-01-01 01:02:03,10\n2024-01-02 01:02:03,20\n");
+            inputRoot = dir.getAbsolutePath();
+
+            testCopy(
+                    () -> {
+                        execute("CREATE TABLE t_ser_ns (a INT, ts TIMESTAMP_NS, cnt LONG) TIMESTAMP(ts) PARTITION BY NONE");
+                        execute("ALTER TABLE t_ser_ns DROP COLUMN a");
+                        runAndFetchCopyID("COPY t_ser_ns FROM 'ns_micros_fmt.csv' WITH HEADER false FORMAT 'yyyy-MM-dd HH:mm:ss'", sqlExecutionContext);
+                    },
+                    () -> {
+                        assertQuery("SELECT status, rows_imported, errors FROM " + configuration.getSystemTableNamePrefix() + "text_import_log LIMIT -1")
+                                .noLeakCheck()
+                                .expectSize()
+                                .returns("status\trows_imported\terrors\nfinished\t2\t0\n");
+                        assertQuery("SELECT ts, cnt FROM t_ser_ns")
+                                .noLeakCheck()
+                                .timestamp("ts")
+                                .expectSize()
+                                .returns("""
+                                        ts\tcnt
+                                        2024-01-01T01:02:03.000000000Z\t10
+                                        2024-01-02T01:02:03.000000000Z\t20
+                                        """);
+                    }
+            );
+        } finally {
+            inputRoot = oldInputRoot;
+        }
+    }
+
+    @Test
     public void testCopyCancelExtras() throws Exception {
         assertQuery("copy 'foobar' cancel aw beans;")
                 .fails(21, "unexpected token [aw]");

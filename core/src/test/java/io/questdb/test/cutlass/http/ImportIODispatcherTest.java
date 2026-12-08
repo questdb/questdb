@@ -798,6 +798,161 @@ public class ImportIODispatcherTest extends AbstractTest {
     }
 
     @Test
+    public void testImportMatViewBackfillAfterDropColumn() throws Exception {
+        getSimpleTester().run(newChunkedTxnLogConfiguration(), (engine, context) -> {
+            engine.load();
+            // 1. Mat view (sym, ts, cnt) + DROP COLUMN sym: headerless JSON & plain text, case-mismatched TS,cnt,
+            // and skipCol / skipRow / abort atomicity modes
+            engine.execute("CREATE TABLE base1 (sym SYMBOL, ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL", context);
+            engine.execute("INSERT INTO base1 VALUES ('a', '1970-01-01T02:00:00.000000Z', 1)", context);
+            drainWalQueue(engine);
+            engine.execute("CREATE MATERIALIZED VIEW mv1 WITH BASE base1 REFRESH IMMEDIATE AS (SELECT sym, ts, count() AS cnt FROM base1 SAMPLE BY 1h) PARTITION BY DAY", context);
+            drainWalAndMatViewQueues(engine);
+            engine.execute("ALTER MATERIALIZED VIEW mv1 SET REFRESH LIMIT 1 HOUR", context);
+            drainWalAndMatViewQueues(engine);
+            engine.execute("ALTER MATERIALIZED VIEW mv1 DROP COLUMN sym", context);
+            drainWalAndMatViewQueues(engine);
+
+            new SendAndReceiveRequestBuilder().execute(
+                    importRawCsvRequest("name=mv1&fmt=json", """
+                            1970-01-01T00:01:40.000000Z,10\r
+                            1970-01-01T00:01:41.000000Z,20\r
+                            """),
+                    importResponse(true, "{\"status\":\"OK\",\"location\":\"mv1\",\"rowsRejected\":0,\"rowsImported\":2,\"header\":false,\"partitionBy\":\"DAY\",\"timestamp\":\"ts\",\"columns\":[{\"name\":\"ts\",\"type\":\"TIMESTAMP\",\"size\":8,\"errors\":0},{\"name\":\"cnt\",\"type\":\"LONG\",\"size\":8,\"errors\":0}]}")
+            );
+            // Plain text response on consecutive upload with case-mismatched header TS,cnt
+            new SendAndReceiveRequestBuilder().execute(
+                    importRawCsvRequest("name=mv1", """
+                            TS,cnt\r
+                            1970-01-01T00:02:40.000000Z,30\r
+                            """),
+                    importResponse(false, """
+                            +-----------------------------------------------------------------------------------------------------------------+\r
+                            |      Location:  |                                               mv1  |        Pattern  | Locale  |      Errors  |\r
+                            |   Partition by  |                                               DAY  |                 |         |              |\r
+                            |      Timestamp  |                                                ts  |                 |         |              |\r
+                            +-----------------------------------------------------------------------------------------------------------------+\r
+                            |   Rows handled  |                                                 1  |                 |         |              |\r
+                            |  Rows imported  |                                                 1  |                 |         |              |\r
+                            +-----------------------------------------------------------------------------------------------------------------+\r
+                            |              0  |                                                ts  |                TIMESTAMP  |           0  |\r
+                            |              1  |                                               cnt  |                     LONG  |           0  |\r
+                            +-----------------------------------------------------------------------------------------------------------------+\r
+                            """)
+            );
+            // skipCol / skipRow / abort atomicity modes with a bad-syntax timestamp row after DROP COLUMN,
+            // using a JSON schema part for "ts" matched case-insensitively against CSV header "TS"
+            final String tsSchema = "[{\"name\":\"ts\",\"type\":\"TIMESTAMP\",\"pattern\":\"dd/MM/yyyy HH:mm:ss\"}]";
+            new SendAndReceiveRequestBuilder().execute(
+                    importRawCsvWithSchemaRequest("name=mv1&fmt=json&atomicity=skipCol", tsSchema, """
+                            TS,cnt\r
+                            not_a_ts,99\r
+                            01/01/1970 00:03:00,40\r
+                            """),
+                    importResponse(true, "{\"status\":\"OK\",\"location\":\"mv1\",\"rowsRejected\":1,\"rowsImported\":1,\"header\":true,\"partitionBy\":\"DAY\",\"timestamp\":\"ts\",\"columns\":[{\"name\":\"ts\",\"type\":\"TIMESTAMP\",\"size\":8,\"errors\":1},{\"name\":\"cnt\",\"type\":\"LONG\",\"size\":8,\"errors\":0}]}")
+            );
+            new SendAndReceiveRequestBuilder().execute(
+                    importRawCsvWithSchemaRequest("name=mv1&fmt=json&atomicity=skipRow", tsSchema, """
+                            TS,cnt\r
+                            not_a_ts,99\r
+                            01/01/1970 00:03:01,41\r
+                            """),
+                    importResponse(true, "{\"status\":\"OK\",\"location\":\"mv1\",\"rowsRejected\":1,\"rowsImported\":1,\"header\":true,\"partitionBy\":\"DAY\",\"timestamp\":\"ts\",\"columns\":[{\"name\":\"ts\",\"type\":\"TIMESTAMP\",\"size\":8,\"errors\":1},{\"name\":\"cnt\",\"type\":\"LONG\",\"size\":8,\"errors\":0}]}")
+            );
+            new SendAndReceiveRequestBuilder().execute(
+                    importRawCsvWithSchemaRequest("name=mv1&fmt=json&atomicity=abort", tsSchema, """
+                            TS,cnt\r
+                            01/01/1970 00:03:02,42\r
+                            not_a_ts,99\r
+                            """),
+                    importErrorResponse(true, "bad syntax [line=1, col=0]")
+            );
+            drainWalAndMatViewQueues(engine);
+            assertQuery("SELECT ts, cnt FROM mv1")
+                    .withEngine(engine)
+                    .withContext(context)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tcnt
+                            1970-01-01T00:01:40.000000Z\t10
+                            1970-01-01T00:01:41.000000Z\t20
+                            1970-01-01T00:02:40.000000Z\t30
+                            1970-01-01T00:03:00.000000Z\t40
+                            1970-01-01T00:03:01.000000Z\t41
+                            1970-01-01T02:00:00.000000Z\t1
+                            """);
+
+            // 2. Mat view (a, ts, ts2) + DROP COLUMN a: second TIMESTAMP at old sparse slot + fence check
+            engine.execute("CREATE TABLE base2 (a INT, ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL", context);
+            engine.execute("INSERT INTO base2 VALUES (1, '1970-01-01T02:00:00.000000Z', '1970-01-01T02:00:00.000000Z')", context);
+            drainWalQueue(engine);
+            engine.execute("CREATE MATERIALIZED VIEW mv2 WITH BASE base2 REFRESH IMMEDIATE AS (SELECT a, ts, max(ts2) AS ts2 FROM base2 SAMPLE BY 1h) PARTITION BY DAY", context);
+            drainWalAndMatViewQueues(engine);
+            engine.execute("ALTER MATERIALIZED VIEW mv2 SET REFRESH LIMIT 1 HOUR", context);
+            drainWalAndMatViewQueues(engine);
+            engine.execute("ALTER MATERIALIZED VIEW mv2 DROP COLUMN a", context);
+            drainWalAndMatViewQueues(engine);
+
+            new SendAndReceiveRequestBuilder().execute(
+                    importRawCsvRequest("name=mv2&fmt=json&delimiter=,", """
+                            1970-01-01T00:01:40.000000Z,1970-01-01T01:30:00.000000Z\r
+                            """),
+                    importResponse(true, "{\"status\":\"OK\",\"location\":\"mv2\",\"rowsRejected\":0,\"rowsImported\":1,\"header\":false,\"partitionBy\":\"DAY\",\"timestamp\":\"ts\",\"columns\":[{\"name\":\"ts\",\"type\":\"TIMESTAMP\",\"size\":8,\"errors\":0},{\"name\":\"ts2\",\"type\":\"TIMESTAMP\",\"size\":8,\"errors\":0}]}")
+            );
+            new SendAndReceiveRequestBuilder().execute(
+                    importRawCsvRequest("name=mv2&fmt=json&delimiter=,", """
+                            1970-01-01T01:30:00.000000Z,1970-01-01T00:01:40.000000Z\r
+                            """),
+                    importErrorResponse(true, "backfill row falls in or past the managed zone of materialized view [view=mv2, maxRowTs=1970-01-01T01:30:00.000000Z, rowBucket=[1970-01-01T01:00:00.000000Z, 1970-01-01T02:00:00.000000Z), boundaryBucketFloor=1970-01-01T01:00:00.000000Z]; backfill bucket end must be at-or-before the boundary bucket floor")
+            );
+            // Mismatched timestamp=ts2 with unparseable ts reports "not a timestamp 'ts'" (not 'ts2')
+            new SendAndReceiveRequestBuilder().execute(
+                    importRawCsvRequest("name=mv2&timestamp=ts2", """
+                            ts,ts2\r
+                            not_a_ts,1970-01-01T00:01:40.000000Z\r
+                            """),
+                    importErrorResponse(false, "not a timestamp 'ts'")
+            );
+            // Headed CSV omitting ts and duplicate mapping bogus,ts return clean HTTP errors without breaking follow-up import
+            new SendAndReceiveRequestBuilder().execute(
+                    importRawCsvRequest("name=mv2&fmt=json&delimiter=,", """
+                            ts2\r
+                            1970-01-01T00:01:40.000000Z\r
+                            """),
+                    importErrorResponse(true, "invalid timestamp column 'ts'")
+            );
+            new SendAndReceiveRequestBuilder().execute(
+                    importRawCsvRequest("name=mv2&fmt=json", """
+                            bogus,ts\r
+                            1970-01-01T01:30:00.000000Z,1970-01-01T00:01:40.000000Z\r
+                            """),
+                    importErrorResponse(true, "duplicate column mapping [column=ts, table=mv2]")
+            );
+            new SendAndReceiveRequestBuilder().execute(
+                    importRawCsvRequest("name=mv2&fmt=json&delimiter=,", """
+                            1970-01-01T00:01:41.000000Z,1970-01-01T01:31:00.000000Z\r
+                            """),
+                    importResponse(true, "{\"status\":\"OK\",\"location\":\"mv2\",\"rowsRejected\":0,\"rowsImported\":1,\"header\":false,\"partitionBy\":\"DAY\",\"timestamp\":\"ts\",\"columns\":[{\"name\":\"ts\",\"type\":\"TIMESTAMP\",\"size\":8,\"errors\":0},{\"name\":\"ts2\",\"type\":\"TIMESTAMP\",\"size\":8,\"errors\":0}]}")
+            );
+            drainWalAndMatViewQueues(engine);
+            assertQuery("SELECT ts, ts2 FROM mv2")
+                    .withEngine(engine)
+                    .withContext(context)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tts2
+                            1970-01-01T00:01:40.000000Z\t1970-01-01T01:30:00.000000Z
+                            1970-01-01T00:01:41.000000Z\t1970-01-01T01:31:00.000000Z
+                            1970-01-01T02:00:00.000000Z\t1970-01-01T02:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
     public void testImportIntoMatViewFailsAtRejectedBatch() throws Exception {
         // Each case imports into a fresh REFRESH LIMIT 1 HOUR view over a base row at 02:00 and commits every
         // maxUncommittedRows rows. The first batch the frozen-zone check rejects fails the import with the check's
@@ -1828,6 +1983,46 @@ public class ImportIODispatcherTest extends AbstractTest {
                 "{\"name\":\"ts\",\"type\":\"" + timestampType + "\",\"size\":8,\"errors\":0}," +
                 "{\"name\":\"cnt\",\"type\":\"LONG\",\"size\":8,\"errors\":0}" +
                 "]}";
+    }
+
+    // A POST /imp of a raw CSV payload (headerless or custom headers).
+    private static String importRawCsvRequest(String urlQuery, String csvContent) {
+        final String body = "--" + MULTIPART_BOUNDARY + "\r\n" +
+                "Content-Disposition: form-data; name=\"data\"; filename=\"backfill.csv\"\r\n" +
+                "Content-Type: application/octet-stream\r\n" +
+                "\r\n" +
+                csvContent +
+                "\r\n--" + MULTIPART_BOUNDARY + "--";
+        return "POST /imp?" + urlQuery + " HTTP/1.1\r\n" +
+                "Host: localhost:9001\r\n" +
+                "User-Agent: curl/7.64.0\r\n" +
+                "Accept: */*\r\n" +
+                "Content-Length: " + body.length() + "\r\n" +
+                "Content-Type: multipart/form-data; boundary=" + MULTIPART_BOUNDARY + "\r\n" +
+                "\r\n" +
+                body;
+    }
+
+    // A POST /imp of a JSON schema part followed by a raw CSV payload.
+    private static String importRawCsvWithSchemaRequest(String urlQuery, String schemaJson, String csvContent) {
+        final String body = "--" + MULTIPART_BOUNDARY + "\r\n" +
+                "Content-Disposition: form-data; name=\"schema\"\r\n" +
+                "\r\n" +
+                schemaJson + "\r\n" +
+                "--" + MULTIPART_BOUNDARY + "\r\n" +
+                "Content-Disposition: form-data; name=\"data\"; filename=\"backfill.csv\"\r\n" +
+                "Content-Type: application/octet-stream\r\n" +
+                "\r\n" +
+                csvContent +
+                "\r\n--" + MULTIPART_BOUNDARY + "--";
+        return "POST /imp?" + urlQuery + " HTTP/1.1\r\n" +
+                "Host: localhost:9001\r\n" +
+                "User-Agent: curl/7.64.0\r\n" +
+                "Accept: */*\r\n" +
+                "Content-Length: " + body.length() + "\r\n" +
+                "Content-Type: multipart/form-data; boundary=" + MULTIPART_BOUNDARY + "\r\n" +
+                "\r\n" +
+                body;
     }
 
     // A POST /imp of a CSV with the header ts,cnt and the rows, each {ts, cnt}.
