@@ -1750,11 +1750,13 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
             return;
         }
 
-        // A prior error broke the ordered pipeline: committing a later pipelined
-        // frame would advance committed data past the gap the acked watermark
-        // stopped at. Consume the sequence without touching the engine; the
-        // client replays it from its acked watermark on a fresh connection.
-        if (state.hasUnresolvedSequence()) {
+        // A prior error (or permanently unreplicable committed work awaiting other
+        // tables' durable ACKs before emitting SCHEMA_MISMATCH) broke the ordered
+        // pipeline: committing a later pipelined frame would advance committed data
+        // past the gap the acked watermark stopped at. Consume the sequence without
+        // touching the engine; the client replays it from its acked watermark on a
+        // fresh connection.
+        if (state.hasUnresolvedSequence() || state.hasUnreplicablePendingWork()) {
             LOG.debug().$("WebSocket frame refused, connection pipeline broken by a prior error [fd=").$(context.getFd())
                     .$(", seq=").$(seq).I$();
             state.markSequenceUnresolved(seq);
@@ -1898,7 +1900,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
             }
 
             if (isNormalPath) {
-                state.processPreparedMessage();
+                state.processPreparedMessage(seq);
 
                 if (state.isOk() && !deferCommit) {
                     // Capture BEFORE commit(): a successful commitAll() clears the
@@ -1911,7 +1913,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
                     // a frame commits through commit(), which clears the rowless
                     // marker, and never opens a commit batch.
                     closesDeferredGroup = state.hasUncommittedDeferredRows() || state.hasWithheldRowlessDeferredFrame();
-                    state.commit();
+                    state.commit(seq);
                 }
                 if (state.isOk() && deferCommit) {
                     // Capture BEFORE the refresh below, for the same reason the
@@ -1919,7 +1921,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
                     // frames are still withheld, an ack that finally covers them
                     // must flush eagerly rather than wait for unrelated traffic.
                     closesDeferredGroup = state.hasUncommittedDeferredRows();
-                    state.commitIfMaxUncommittedRowsReached();
+                    state.commitIfMaxUncommittedRowsReached(seq);
                     if (state.isOk()) {
                         // The force-commit above fires per-table at the
                         // max-uncommitted-rows cap, so it may have covered
@@ -3110,21 +3112,6 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
      * @throws PeerIsSlowToReadException if the client's receive buffer is full (transitions to SEND_STATE_RESUME_ACK)
      * @throws PeerDisconnectedException if the client disconnected
      */
-    private void trySendUnreplicableDurableError(HttpConnectionContext context, QwpIngressProcessorState state)
-            throws PeerDisconnectedException, PeerIsSlowToReadException {
-        if (!state.hasUnreplicablePendingWork()
-                || state.isUnreplicableErrorSent()
-                || !state.isSendReady()
-                || state.hasSentClose()
-                || state.isRoleChangeCloseDeferred()) {
-            return;
-        }
-        final long seq = state.getUnreplicableSequence();
-        state.markSequenceUnresolved(seq);
-        state.markUnreplicableErrorSent();
-        sendErrorResponse(context, state, seq, STATUS_SCHEMA_MISMATCH, state.buildUnreplicableDurableErrorMessage());
-    }
-
     private void trySendAck(HttpConnectionContext context, QwpIngressProcessorState state)
             throws PeerDisconnectedException, PeerIsSlowToReadException {
         assert state.isSendReady() : "trySendAck called in wrong state";
@@ -3227,6 +3214,22 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
 
         state.collectDurableProgress(engine.getDurableAckRegistry());
         trySendCollectedDurableAck(context, state);
+    }
+
+    private void trySendUnreplicableDurableError(HttpConnectionContext context, QwpIngressProcessorState state)
+            throws PeerDisconnectedException, PeerIsSlowToReadException {
+        if (!state.hasUnreplicablePendingWork()
+                || state.isUnreplicableErrorSent()
+                || !state.isDurableProgressSnapshotFullyUploaded()
+                || !state.isSendReady()
+                || state.hasSentClose()
+                || state.isRoleChangeCloseDeferred()) {
+            return;
+        }
+        final long seq = state.getUnreplicableSequence();
+        state.markSequenceUnresolved(seq);
+        state.markUnreplicableErrorSent();
+        sendErrorResponse(context, state, seq, STATUS_SCHEMA_MISMATCH, state.buildUnreplicableDurableErrorMessage());
     }
 
     // Per-connection holder for the byte count of a 4xx upgrade rejection
