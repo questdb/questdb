@@ -79,9 +79,9 @@ public class TablePartitionsFunctionFactory implements FunctionFactory {
                 timestampType = metadata.getTimestampType();
             }
         } catch (CairoException e) {
-            if (e.isAuthorizationError()) {
-                // e.g. a reader of the enclosing view without SELECT on it, see
-                // SqlExecutionContext.isTableFunctionVisible(): it stays an authorization error
+            if (e.isAuthorizationError() || e.isOutOfMemory() || e.isInterruption() || e.isCancellation()) {
+                // Authorization, OOM, interruption and cancellation errors keep their identity instead
+                // of turning into a SQL error, e.g. a reader without SELECT on the enclosing view.
                 throw e;
             }
             throw SqlException.$(argPos.getQuick(0), e.getFlyweightMessage());

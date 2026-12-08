@@ -617,7 +617,11 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
             throw SqlException.position(selectTextPosition)
                     .put("materialized view query is required to have designated timestamp");
         }
-        createTableOperation.validateAndUpdateMetadataFromSelect(selectMetadata, scanDirection);
+        createTableOperation.validateAndUpdateMetadataFromSelect(
+                selectMetadata,
+                scanDirection,
+                configuration.getMaxFileNameLength()
+        );
         if (passthrough) {
             // Refresh uses base-table intervals as output replacement ranges, so the designated
             // timestamp must pass through unchanged, including through aliases and nested selects.

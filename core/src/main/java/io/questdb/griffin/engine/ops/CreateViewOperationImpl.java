@@ -28,6 +28,7 @@ import io.questdb.cairo.IndexType;
 import io.questdb.cairo.OperationCodes;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.view.ViewDefinition;
@@ -230,6 +231,10 @@ public class CreateViewOperationImpl implements CreateViewOperation {
 
     @Override
     public void validateAndUpdateMetadataFromSelect(RecordMetadata selectMetadata, int scanDirection) throws SqlException {
-        createTableOperation.validateAndUpdateMetadataFromSelect(selectMetadata, scanDirection);
+        createTableOperation.validateAndUpdateMetadataFromSelect(
+                selectMetadata,
+                scanDirection,
+                TableUtils.MAX_SELECT_COLUMN_NAME_LENGTH
+        );
     }
 }

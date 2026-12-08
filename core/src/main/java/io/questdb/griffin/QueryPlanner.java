@@ -66,8 +66,6 @@ import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
-import java.io.Closeable;
-
 /**
  * The logical-plan planner of one compiler: it binds the queries of the statements the compiler hands it into a
  * logical plan, optimises and authorizes the plan, and generates its factories. It owns the binder, the optimiser and
@@ -104,9 +102,9 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     private final BindScopeStack scopes = new BindScopeStack();
     private final ObjectPool<ExpressionNode> sqlNodePool;
     private final SqlParser sqlParser;
-    private final StatementExpressionStep<Boolean> statementExpressionNull = this::isNullBoundStatementExpression;
-    private final StatementExpressionStep<Integer> statementExpressionType = this::boundStatementExpressionType;
-    private final StatementExpressionStep<Function> statementFunction = this::instantiateStatementExpression;
+    private final StatementBooleanStep statementExpressionNull = this::isNullBoundStatementExpression;
+    private final StatementIntStep statementExpressionType = this::boundStatementExpressionType;
+    private final StatementFunctionStep statementFunction = this::instantiateStatementExpression;
     private final ObjList<Subquery> subqueries = new ObjList<>();
     private final CompilerTemporaries temporaries;
     private final PostOrderTreeTraversalAlgo traversalAlgo;
@@ -177,7 +175,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     public int bindStatementExpressionType(ExpressionNode expression, RecordMetadata metadata, SqlExecutionContext executionContext)
             throws SqlException {
         return expression == null ? ColumnType.UNDEFINED
-                : bindStatementExpression(expression, metadata, ColumnType.UNDEFINED, statementExpressionType, executionContext);
+                : bindStatementInt(expression, metadata, ColumnType.UNDEFINED, statementExpressionType, executionContext);
     }
 
     @Override
@@ -268,7 +266,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     @Override
     public boolean isNullStatementExpression(ExpressionNode expression, RecordMetadata metadata, SqlExecutionContext executionContext)
             throws SqlException {
-        return bindStatementExpression(expression, metadata, ColumnType.UNDEFINED, statementExpressionNull, executionContext);
+        return bindStatementBoolean(expression, metadata, ColumnType.UNDEFINED, statementExpressionNull, executionContext);
     }
 
     /**
@@ -514,8 +512,8 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
             viewDefinitionReads.authorize(executionContext, root, planTables);
         }
         nonDeterministicCalls.reject(root, executionContext);
-        if (viewDefinitionDependencies != null || isCreateTableSelectCompile) {
-            validateSelectColumnNames();
+        if (viewDefinitionDependencies != null || isCreateTableSelectCompile || executionContext.isLiveViewCreateCompile()) {
+            validateSelectColumnNames(isCreateTableSelectCompile || executionContext.isLiveViewCreateCompile());
         }
     }
 
@@ -567,26 +565,75 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     }
 
     /**
+     * Binds a stand-alone expression of a statement over a schema built from {@code metadata} and returns the
+     * primitive boolean {@code step} computes without boxing. What the binding prepared closes before this returns.
+     */
+    private boolean bindStatementBoolean(
+            ExpressionNode expression,
+            RecordMetadata metadata,
+            int preferredType,
+            StatementBooleanStep step,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        initStatementExpressionScope(metadata);
+        try {
+            final boolean result = step.apply(expression, metadata, preferredType, executionContext);
+            clearExpressions();
+            return result;
+        } catch (Throwable th) {
+            final Throwable failure = closePrepared(th);
+            assert failure == th;
+            throw th;
+        } finally {
+            expressionScope.clear();
+        }
+    }
+
+    /**
      * Binds a stand-alone expression of a statement over a schema built from {@code metadata} and returns what
      * {@code step} makes of it. What the binding prepared and the result did not adopt closes before this returns;
      * a failure also frees the result.
      */
-    private <T> T bindStatementExpression(ExpressionNode expression, RecordMetadata metadata, int preferredType, StatementExpressionStep<T> step,
-                                          SqlExecutionContext executionContext) throws SqlException {
-        assert root == null;
-        expressionScope.clear();
-        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
-            expressionScope.addColumnFrom(metadata, i, i);
-        }
-        T result = null;
+    private Function bindStatementExpression(
+            ExpressionNode expression,
+            RecordMetadata metadata,
+            int preferredType,
+            StatementFunctionStep step,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        initStatementExpressionScope(metadata);
+        Function result = null;
         try {
             result = step.apply(expression, metadata, preferredType, executionContext);
             clearExpressions();
             return result;
         } catch (Throwable th) {
-            if (result instanceof Closeable closeable) {
-                Misc.free(closeable, th);
-            }
+            Misc.free(result, th);
+            final Throwable failure = closePrepared(th);
+            assert failure == th;
+            throw th;
+        } finally {
+            expressionScope.clear();
+        }
+    }
+
+    /**
+     * Binds a stand-alone expression of a statement over a schema built from {@code metadata} and returns the
+     * primitive int {@code step} computes without boxing. What the binding prepared closes before this returns.
+     */
+    private int bindStatementInt(
+            ExpressionNode expression,
+            RecordMetadata metadata,
+            int preferredType,
+            StatementIntStep step,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        initStatementExpressionScope(metadata);
+        try {
+            final int result = step.apply(expression, metadata, preferredType, executionContext);
+            clearExpressions();
+            return result;
+        } catch (Throwable th) {
             final Throwable failure = closePrepared(th);
             assert failure == th;
             throw th;
@@ -599,8 +646,12 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
      * The type of a stand-alone expression of a statement, whose root binds as the overload it selects, see
      * {@link #bindStatementExpressionType}.
      */
-    private Integer boundStatementExpressionType(ExpressionNode expression, RecordMetadata metadata, int preferredType,
-                                                 SqlExecutionContext executionContext) throws SqlException {
+    private int boundStatementExpressionType(
+            ExpressionNode expression,
+            RecordMetadata metadata,
+            int preferredType,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
         final BoundExpression bound = binder.bindExpressionClassifyingRoot(expression, expressionScope, executionContext);
         if (bound instanceof FunctionExpression call && call.isAggregate()) {
             throw SqlException.$(bound.getPosition(), "aggregate functions are not supported");
@@ -689,6 +740,14 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
         return subquery;
     }
 
+    private void initStatementExpressionScope(RecordMetadata metadata) {
+        assert root == null;
+        expressionScope.clear();
+        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+            expressionScope.addColumnFrom(metadata, i, i);
+        }
+    }
+
     /**
      * The function a stand-alone expression of a statement instantiates once its sub-queries optimise, see
      * {@link #bindStatementExpression(ExpressionNode, RecordMetadata, int, SqlExecutionContext)}.
@@ -712,8 +771,12 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     /**
      * Whether a stand-alone expression of a statement binds to a constant NULL, see {@link #isNullStatementExpression}.
      */
-    private Boolean isNullBoundStatementExpression(ExpressionNode expression, RecordMetadata metadata, int preferredType,
-                                                   SqlExecutionContext executionContext) throws SqlException {
+    private boolean isNullBoundStatementExpression(
+            ExpressionNode expression,
+            RecordMetadata metadata,
+            int preferredType,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
         return binder.bindExpression(expression, expressionScope, preferredType, executionContext) instanceof ConstantExpression constant
                 && constant.isNull();
     }
@@ -757,16 +820,15 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
 
     /**
      * Rejects an output column of the optimised plan of the SELECT whose name a table column cannot take, at the
-     * position of the column in the SELECT: CREATE TABLE AS SELECT names the columns of the table it creates after
-     * them, and a view records them as its own. CREATE VIEW, ALTER VIEW, the compile that records a view definition
-     * again after a row-expiry policy change and CREATE TABLE AS SELECT all run it, so a view keeps the names a table
-     * keeps. CREATE TABLE AS SELECT stores each column in files named after it, so its names also fit the file name
-     * length CREATE TABLE allows, {@link CairoConfiguration#getMaxFileNameLength()}; a view stores no column files.
+     * position of the column in the SELECT: CREATE TABLE AS SELECT and CREATE LIVE VIEW name the columns of their
+     * physical tables after them, and a logical view records them as its own. Table-backed statements
+     * ({@code isTableBacked}) enforce {@link CairoConfiguration#getMaxFileNameLength()}; logical views store no
+     * column files and allow {@link TableUtils#MAX_SELECT_COLUMN_NAME_LENGTH}.
      */
-    private void validateSelectColumnNames() throws SqlException {
+    private void validateSelectColumnNames(boolean isTableBacked) throws SqlException {
         final OutputSchema output = root.getOutput();
         final IntList positions = binder.getOutputColumnPositions(root);
-        final int maxLength = isCreateTableSelectCompile
+        final int maxLength = isTableBacked
                 ? configuration.getMaxFileNameLength()
                 : TableUtils.MAX_SELECT_COLUMN_NAME_LENGTH;
         for (int i = 0, n = output.getColumnCount(); i < n; i++) {
@@ -782,11 +844,33 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
         }
     }
 
-    /**
-     * What a statement makes of a stand-alone expression it binds, see {@link #bindStatementExpression}.
-     */
     @FunctionalInterface
-    private interface StatementExpressionStep<T> {
-        T apply(ExpressionNode expression, RecordMetadata metadata, int preferredType, SqlExecutionContext executionContext) throws SqlException;
+    private interface StatementBooleanStep {
+        boolean apply(
+                ExpressionNode expression,
+                RecordMetadata metadata,
+                int preferredType,
+                SqlExecutionContext executionContext
+        ) throws SqlException;
+    }
+
+    @FunctionalInterface
+    private interface StatementFunctionStep {
+        Function apply(
+                ExpressionNode expression,
+                RecordMetadata metadata,
+                int preferredType,
+                SqlExecutionContext executionContext
+        ) throws SqlException;
+    }
+
+    @FunctionalInterface
+    private interface StatementIntStep {
+        int apply(
+                ExpressionNode expression,
+                RecordMetadata metadata,
+                int preferredType,
+                SqlExecutionContext executionContext
+        ) throws SqlException;
     }
 }

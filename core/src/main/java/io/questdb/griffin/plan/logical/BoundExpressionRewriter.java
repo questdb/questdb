@@ -167,7 +167,9 @@ public final class BoundExpressionRewriter implements Mutable {
         final int rightType = right.getDataType();
         if (leftType != ColumnType.BOOLEAN && leftType != ColumnType.NULL
                 || rightType != ColumnType.BOOLEAN && rightType != ColumnType.NULL) {
-            // Match the single AND registration's first mismatching argument.
+            // Intentionally check leftType != BOOLEAN (not != NULL) to match FunctionResolver and
+            // legacy FunctionParser's AND(BOOLEAN, BOOLEAN) overload error reporting, which reports
+            // argument 0 (NULL) when argument 1 is non-boolean (e.g. NULL AND 1).
             final BoundExpression invalid = leftType != ColumnType.BOOLEAN ? left : right;
             throw SqlException.$(invalid.getPosition(), "expression type mismatch, expected: BOOLEAN, actual: ")
                     .put(ColumnType.nameOf(invalid.getDataType()));

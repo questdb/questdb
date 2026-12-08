@@ -181,6 +181,16 @@ public class SqlUtil {
                 outTableNames.add(unquote(viewNameExpr.token));
             }
 
+            final ObjList<ExpressionNode> expressionModels = m.getExpressionModels();
+            for (int i = 0, n = expressionModels.size(); i < n; i++) {
+                // null once the optimiser converts the sub-query into a join; the join model
+                // below then carries the same table.
+                final QueryModel expressionModel = expressionModels.getQuick(i).queryModel;
+                if (expressionModel != null) {
+                    pending.add(expressionModel);
+                }
+            }
+
             // Every expression a SELECT model can hold that the grammar lets a sub-query appear in.
             collectSubQueryModels(m.getWhereClause(), pending);
             collectSubQueryModels(m.getJoinCriteria(), pending);

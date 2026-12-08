@@ -6126,7 +6126,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                             RecordCursor cursor = newCursor
                     ) {
                         final RecordMetadata metadata = factory.getMetadata();
-                        createTableOp.validateAndUpdateMetadataFromSelect(metadata, factory.getScanDirection());
+                        createTableOp.validateAndUpdateMetadataFromSelect(
+                                metadata,
+                                factory.getScanDirection(),
+                                configuration.getMaxFileNameLength()
+                        );
                         boolean keepLock = !createTableOp.isWalEnabled();
                         // A kept lock belongs to the carrier thread, so the copy must not suspend and resume elsewhere.
                         final SuspensionScope.CarrierScope suspensionScope = keepLock ? SuspensionScope.scope() : null;
@@ -7658,9 +7662,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 }
             }
         } catch (SqlException | CairoException | ImplicitCastException e) {
-            // A missing SELECT on a column the probe reads keeps its identity, so the caller reports it as
-            // forbidden, the same way the scalar policy's authorizeExpiryPredicateSelect does.
-            if (e instanceof CairoException ce && ce.isAuthorizationError()) {
+            // Authorization, OOM, interruption and cancellation errors keep their identity so callers
+            // report or handle them as such instead of wrapping them as an invalid EXPIRE ROWS policy.
+            if (e instanceof CairoException ce
+                    && (ce.isAuthorizationError() || ce.isOutOfMemory() || ce.isInterruption() || ce.isCancellation())) {
                 throw ce;
             }
             // ImplicitCastException extends RuntimeException, not CairoException: a raw WHEN window

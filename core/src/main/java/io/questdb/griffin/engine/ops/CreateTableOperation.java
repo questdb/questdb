@@ -83,4 +83,12 @@ public interface CreateTableOperation extends TableStructure, Operation {
     void updateOperationFutureTableToken(TableToken tableToken);
 
     void validateAndUpdateMetadataFromSelect(RecordMetadata metadata, int scanDirection) throws SqlException;
+
+    default void validateAndUpdateMetadataFromSelect(
+            RecordMetadata metadata,
+            int scanDirection,
+            int maxColumnNameLength
+    ) throws SqlException {
+        validateAndUpdateMetadataFromSelect(metadata, scanDirection);
+    }
 }

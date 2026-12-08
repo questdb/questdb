@@ -176,7 +176,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     private final SqlExecutionRequirements executionRequirements = new SqlExecutionRequirements();
     private final FunctionFactoryCache functionFactoryCache;
     private final Long256Impl long256Sink = new Long256Impl();
-    private boolean cursorFunctionInstantiated;
+    private boolean isCursorFunctionInstantiated;
     private FunctionResolver equalityResolver;
     private int executionRequirementPosition = -1;
     private RequirementFact firstNonDeterministicCall;
@@ -405,29 +405,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
      * such a subtree is wrapped.
      */
     public static void wrapRuntimeConstants(ObjList<Function> args) {
-        if (args.size() < 2) {
-            return;
-        }
-        boolean allConstOrRuntimeConst = true;
-        boolean anyRuntimeConst = false;
-        for (int i = 0, n = args.size(); i < n; i++) {
-            final Function arg = args.getQuick(i);
-            final boolean isRuntimeConstant = arg != null && arg.isRuntimeConstant();
-            if (arg == null || (!isRuntimeConstant && !arg.isConstant())) {
-                allConstOrRuntimeConst = false;
-            } else if (isRuntimeConstant) {
-                // a function is never both constant and runtime constant (see Function.isRuntimeConstant)
-                anyRuntimeConst = true;
-            }
-        }
-        if (anyRuntimeConst && !allConstOrRuntimeConst) {
-            for (int i = 0, n = args.size(); i < n; i++) {
-                final Function arg = args.getQuick(i);
-                if (RuntimeConstFunction.isFoldable(arg)) {
-                    args.setQuick(i, RuntimeConstFunction.newInstance(arg));
-                }
-            }
-        }
+        wrapRuntimeConstantsInternal(null, args);
     }
 
     /**
@@ -436,27 +414,8 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
      * built arguments, which a shared scalar subquery bound does not: its reference is runtime constant.
      */
     public static void wrapRuntimeConstants(FunctionExpression call, ObjList<Function> args) {
-        if (args.size() < 2) {
-            return;
-        }
-        boolean allConstOrRuntimeConst = true;
-        boolean anyRuntimeConst = false;
-        for (int i = 0, n = args.size(); i < n; i++) {
-            final int flags = call.argumentAt(i).getFunctionFlags();
-            if ((flags & (BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT)) == 0) {
-                allConstOrRuntimeConst = false;
-            } else if ((flags & BoundExpression.RUNTIME_CONSTANT) != 0) {
-                anyRuntimeConst = true;
-            }
-        }
-        if (anyRuntimeConst && !allConstOrRuntimeConst) {
-            for (int i = 0, n = args.size(); i < n; i++) {
-                final Function arg = args.getQuick(i);
-                if (RuntimeConstFunction.isFoldable(arg, call.argumentAt(i).getFunctionFlags())) {
-                    args.setQuick(i, RuntimeConstFunction.newInstance(arg));
-                }
-            }
-        }
+        assert call != null;
+        wrapRuntimeConstantsInternal(call, args);
     }
 
     /**
@@ -501,6 +460,9 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         } catch (SqlException | ImplicitCastException e) {
             throw e;
         } catch (Throwable e) {
+            if (e instanceof CairoException ce && isPassthroughFactoryError(ce)) {
+                throw ce;
+            }
             LOG.error().$("exception in function factory: ").$(e).$();
             throw SqlException.factoryFailure(position, e);
         }
@@ -545,7 +507,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         executionRequirementPosition = -1;
         firstNonDeterministicCall = null;
         nonDeterministicCallIndex = -1;
-        cursorFunctionInstantiated = false;
+        isCursorFunctionInstantiated = false;
         equalityResolution.clear();
         if (equalityResolver != null) {
             equalityResolver.clear();
@@ -589,12 +551,12 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
 
         final FunctionFactory candidate = candidateDescriptor.getFactory();
         int candidateSigArgCount = candidateDescriptor.getSigArgCount();
-        boolean candidateSigVarArgConst = false;
+        boolean isCandidateSigVarArgConst = false;
         if (candidateSigArgCount > 0) {
             final int lastSigArgTypeWithFlags = candidateDescriptor.getArgTypeWithFlags(candidateSigArgCount - 1);
             if (FunctionFactoryDescriptor.toTypeTag(lastSigArgTypeWithFlags) == ColumnType.VAR_ARG) {
                 candidateSigArgCount--;
-                candidateSigVarArgConst = FunctionFactoryDescriptor.isConstant(lastSigArgTypeWithFlags);
+                isCandidateSigVarArgConst = FunctionFactoryDescriptor.isConstant(lastSigArgTypeWithFlags);
             }
         }
 
@@ -608,7 +570,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
                     }
                 }
             }
-            if (candidateSigVarArgConst) {
+            if (isCandidateSigVarArgConst) {
                 for (int k = candidateSigArgCount; k < argCount; k++) {
                     Function func = args.getQuick(k);
                     if (!(func.isConstant() || func.isRuntimeConstant())) {
@@ -1001,12 +963,10 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
             Misc.freeObjList(args, e);
             throw e;
         } catch (Throwable e) {
-            if (e instanceof CairoException ce && (ce.isAuthorizationError() || ce.isOutOfMemory())) {
-                // A factory that authorizes the caller, e.g. a table-name function in a view the caller
-                // may see but not read, failed the caller, not itself: keep the authorization error, which
-                // the protocols report as such, and do not log it as an internal error. Likewise a factory
-                // that allocates met a memory limit, not a fault of its own: keep the out-of-memory error,
-                // which WAL apply, live view refresh and the protocols treat as memory pressure.
+            if (e instanceof CairoException ce && isPassthroughFactoryError(ce)) {
+                // Authorization, OOM, interruption and cancellation errors come from caller policy,
+                // resource limits or execution cancellation rather than a factory bug: keep their
+                // identity and do not log them as internal errors.
                 Misc.freeObjList(args, ce);
                 throw ce;
             }
@@ -1043,7 +1003,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
             args.clear(); // To enforce that args are not used after this point
         }
         if (ColumnType.isCursor(function.getType())) {
-            cursorFunctionInstantiated = true;
+            isCursorFunctionInstantiated = true;
         }
         return function;
     }
@@ -1231,7 +1191,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
      * @see #markCursorFunctionInstantiated()
      */
     public boolean isCursorFunctionInstantiated() {
-        return cursorFunctionInstantiated;
+        return isCursorFunctionInstantiated;
     }
 
     /**
@@ -1244,7 +1204,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
      * side of it.
      */
     public void markCursorFunctionInstantiated() {
-        cursorFunctionInstantiated = true;
+        isCursorFunctionInstantiated = true;
     }
 
     /**
@@ -1275,7 +1235,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     }
 
     public void resetCursorFunctionInstantiated() {
-        cursorFunctionInstantiated = false;
+        isCursorFunctionInstantiated = false;
     }
 
     /**
@@ -1433,16 +1393,16 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
             return candidateDescriptor;
         }
 
-        boolean coerced = false;
+        boolean isCoerced = false;
         for (int i = 0; i < argCount; i++) {
             assert argPositions != null;
             final Function wrapped = BooleanSubQueryFunction.maybeWrap(args.getQuick(i), argPositions.getQuick(i));
             if (wrapped != null) {
                 args.setQuick(i, wrapped);
-                coerced = true;
+                isCoerced = true;
             }
         }
-        if (coerced) {
+        if (isCoerced) {
             return null;
         }
 
@@ -1561,14 +1521,11 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         // A decimal type is of the format DECIMAL[_p[_s]], to this point we have only validated `DECIMAL_`.
         int precision;
         int scale = 0;
-        if (tok instanceof GenericLexer.FloatingSequencePair) {
-            CharSequence cs1 = ((GenericLexer.FloatingSequencePair) tok).cs1;
-            precision = DecimalUtil.parsePrecision(position, cs1, 0, cs1.length());
-        } else if (tok instanceof GenericLexer.FloatingSequenceTriple) {
-            CharSequence cs1 = ((GenericLexer.FloatingSequenceTriple) tok).cs1;
-            CharSequence cs2 = ((GenericLexer.FloatingSequenceTriple) tok).cs2;
-            precision = DecimalUtil.parsePrecision(position, cs1, 0, cs1.length());
-            scale = DecimalUtil.parseScale(position, cs2, 0, cs2.length());
+        if (tok instanceof GenericLexer.FloatingSequencePair pair) {
+            precision = DecimalUtil.parsePrecision(position, pair.cs1, 0, pair.cs1.length());
+        } else if (tok instanceof GenericLexer.FloatingSequenceTriple triple) {
+            precision = DecimalUtil.parsePrecision(position, triple.cs1, 0, triple.cs1.length());
+            scale = DecimalUtil.parseScale(position, triple.cs2, 0, triple.cs2.length());
         } else {
             // Slower path
             if (len == DECIMAL_KEYWORD_LENGTH) {
@@ -1690,12 +1647,14 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
                         final int typeWithFlags = descriptor.getArgTypeWithFlags(i);
                         final int expectedType = FunctionFactoryDescriptor.toTypeTag(typeWithFlags);
                         final int actualType = args.getQuick(i).getType();
-                        final boolean expectedConstant = FunctionFactoryDescriptor.isConstant(typeWithFlags);
-                        final boolean actualConstant = args.getQuick(i).isConstant();
+                        final boolean isExpectedConstant = FunctionFactoryDescriptor.isConstant(typeWithFlags);
+                        final boolean isActualConstant = args.getQuick(i).isConstant();
 
                         if (FunctionFactoryDescriptor.isArray(typeWithFlags)) {
                             // we expect arg to be a compatible array
-                            if (ColumnType.isArray(actualType) && expectedType == ColumnType.decodeArrayElementType(actualType) && (!expectedConstant || actualConstant)) {
+                            if (ColumnType.isArray(actualType)
+                                    && expectedType == ColumnType.decodeArrayElementType(actualType)
+                                    && (!isExpectedConstant || isActualConstant)) {
                                 continue;
                             }
                             ex.put(" expected: ").put(ColumnType.nameOf(expectedType)).put("[]");
@@ -1706,7 +1665,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
                             ex.setPosition(argPositions.getQuick(i));
                             break;
                         } else {
-                            if (expectedType != actualType || (expectedConstant && !actualConstant)) {
+                            if (expectedType != actualType || (isExpectedConstant && !isActualConstant)) {
                                 handleExpectedAndActual(argPositions, ex, i, expectedType, actualType);
                                 break;
                             }
@@ -1717,11 +1676,11 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
                     for (int i = 0, n = descriptor.getSigArgCount(); i < n; i++) {
                         final int typeWithFlags = descriptor.getArgTypeWithFlags(i);
                         final int expectedType = FunctionFactoryDescriptor.toTypeTag(typeWithFlags);
-                        final boolean expectedConstant = FunctionFactoryDescriptor.isConstant(typeWithFlags);
+                        final boolean isExpectedConstant = FunctionFactoryDescriptor.isConstant(typeWithFlags);
                         final int actualType = args.getQuick(i).getType();
-                        final boolean actualConstant = args.getQuick(i).isConstant();
+                        final boolean isActualConstant = args.getQuick(i).isConstant();
 
-                        if (expectedType != actualType || (expectedConstant && !actualConstant)) {
+                        if (expectedType != actualType || (isExpectedConstant && !isActualConstant)) {
                             ex.put(" at #").put(i + 1);
                             handleExpectedAndActual(argPositions, ex, i, expectedType, actualType);
                         }
@@ -1907,6 +1866,49 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         }
     }
 
+    private static boolean isPassthroughFactoryError(CairoException ce) {
+        return ce.isAuthorizationError() || ce.isOutOfMemory() || ce.isInterruption() || ce.isCancellation();
+    }
+
+    private static void wrapRuntimeConstantsInternal(@Nullable FunctionExpression call, ObjList<Function> args) {
+        final int n = args.size();
+        if (n < 2) {
+            return;
+        }
+        boolean isAllConstOrRuntimeConst = true;
+        boolean hasRuntimeConst = false;
+        for (int i = 0; i < n; i++) {
+            final boolean isRuntimeConstant;
+            final boolean isConstant;
+            if (call != null) {
+                final int flags = call.argumentAt(i).getFunctionFlags();
+                isRuntimeConstant = (flags & BoundExpression.RUNTIME_CONSTANT) != 0;
+                isConstant = (flags & BoundExpression.CONSTANT) != 0;
+            } else {
+                final Function arg = args.getQuick(i);
+                isRuntimeConstant = arg != null && arg.isRuntimeConstant();
+                isConstant = arg != null && !isRuntimeConstant && arg.isConstant();
+            }
+            if (!isRuntimeConstant && !isConstant) {
+                isAllConstOrRuntimeConst = false;
+            } else if (isRuntimeConstant) {
+                // a function is never both constant and runtime constant (see Function.isRuntimeConstant)
+                hasRuntimeConst = true;
+            }
+        }
+        if (hasRuntimeConst && !isAllConstOrRuntimeConst) {
+            for (int i = 0; i < n; i++) {
+                final Function arg = args.getQuick(i);
+                final boolean isFoldable = call != null
+                        ? RuntimeConstFunction.isFoldable(arg, call.argumentAt(i).getFunctionFlags())
+                        : RuntimeConstFunction.isFoldable(arg);
+                if (isFoldable) {
+                    args.setQuick(i, RuntimeConstFunction.newInstance(arg));
+                }
+            }
+        }
+    }
+
     private FunctionFactoryDescriptor castConversion(Class<? extends FunctionFactory> factoryClass) {
         final FunctionFactoryDescriptor cast = functionFactoryCache.getCastOverload(factoryClass);
         if (cast == null) {
@@ -1916,11 +1918,15 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     }
 
     @Nullable
-    private Function createImplicitCastOrNull(int position, Function function, int toType, SqlExecutionContext sqlExecutionContext) throws SqlException {
+    private Function createImplicitCastOrNull(
+            int position,
+            Function function,
+            int toType,
+            SqlExecutionContext sqlExecutionContext
+    ) throws SqlException {
         int fromType = function.getType();
         switch (fromType) {
-            case ColumnType.STRING:
-            case ColumnType.SYMBOL:
+            case ColumnType.STRING, ColumnType.SYMBOL -> {
                 if (toType == ColumnType.UUID) {
                     return new CastStrToUuidFunctionFactory.Func(function);
                 } else if (ColumnType.isTimestamp(toType)) {
@@ -1931,10 +1937,12 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
                 } else if (ColumnType.isGeoHash(toType)) {
                     return CastStrToGeoHashFunctionFactory.newInstance(position, toType, function);
                 } else if (ColumnType.isDecimal(toType)) {
-                    return CastStrToDecimalFunctionFactory.newInstance(sqlExecutionContext.getDecimal256(), position, toType, function);
+                    return CastStrToDecimalFunctionFactory.newInstance(
+                            sqlExecutionContext.getDecimal256(), position, toType, function
+                    );
                 }
-                break;
-            case ColumnType.VARCHAR:
+            }
+            case ColumnType.VARCHAR -> {
                 if (toType == ColumnType.UUID) {
                     return new CastVarcharToUuidFunctionFactory.Func(function);
                 } else if (ColumnType.isTimestamp(toType)) {
@@ -1942,32 +1950,36 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
                 } else if (ColumnType.isGeoHash(toType)) {
                     return CastVarcharToGeoHashFunctionFactory.newInstance(position, toType, function);
                 } else if (ColumnType.isDecimal(toType)) {
-                    return CastVarcharToDecimalFunctionFactory.newInstance(sqlExecutionContext.getDecimal256(), position, toType, function);
+                    return CastVarcharToDecimalFunctionFactory.newInstance(
+                            sqlExecutionContext.getDecimal256(), position, toType, function
+                    );
                 }
-                break;
-            case ColumnType.UUID:
+            }
+            case ColumnType.UUID -> {
                 if (toType == ColumnType.STRING) {
                     return new CastUuidToStrFunctionFactory.Func(function);
                 } else if (toType == ColumnType.VARCHAR) {
                     return new CastUuidToVarcharFunctionFactory.Func(function);
                 }
-                break;
-            case ColumnType.CHAR:
+            }
+            case ColumnType.CHAR -> {
                 if (toType == ColumnType.SYMBOL) {
                     return new CastCharToSymbolFunctionFactory.Func(function);
                 } else if (ColumnType.isDecimal(toType)) {
-                    return CastStrToDecimalFunctionFactory.newInstance(sqlExecutionContext.getDecimal256(), position, toType, function);
+                    return CastStrToDecimalFunctionFactory.newInstance(
+                            sqlExecutionContext.getDecimal256(), position, toType, function
+                    );
                 }
-                break;
-            case ColumnType.IPv4:
+            }
+            case ColumnType.IPv4 -> {
                 if (toType == ColumnType.STRING) {
                     return new CastIPv4ToStrFunctionFactory.Func(function);
                 }
                 if (toType == ColumnType.VARCHAR) {
                     return new CastIPv4ToVarcharFunctionFactory.Func(function);
                 }
-                break;
-            default:
+            }
+            default -> {
                 if (ColumnType.isGeoHash(fromType)) {
                     int fromGeoBits = ColumnType.getGeoHashBits(fromType);
                     int toGeoBits = ColumnType.getGeoHashBits(toType);
@@ -1975,7 +1987,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
                         return CastGeoHashToGeoHashFunctionFactory.newInstance(position, function, toType, fromType);
                     }
                 }
-                break;
+            }
         }
         if (ColumnType.isDecimal(toType)) {
             return DecimalUtil.getImplicitCastFunction(function, position, toType, sqlExecutionContext);
@@ -2012,189 +2024,110 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
 
     private Function functionToConstant0(Function function) {
         int type = function.getType();
-        switch (ColumnType.tagOf(type)) {
-            case ColumnType.INT:
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.INT -> {
                 if (function instanceof IntConstant) {
-                    return function;
-                } else {
-                    final int intConst = function.getInt(null);
-                    return intConst == Numbers.INT_NULL ? IntConstant.NULL : IntConstant.newInstance(intConst);
+                    yield function;
                 }
-            case ColumnType.BOOLEAN:
-                if (function instanceof BooleanConstant) {
-                    return function;
-                } else {
-                    return BooleanConstant.of(function.getBool(null));
-                }
-            case ColumnType.BYTE:
-                if (function instanceof ByteConstant) {
-                    return function;
-                } else {
-                    return ByteConstant.newInstance(function.getByte(null));
-                }
-            case ColumnType.SHORT:
-                if (function instanceof ShortConstant) {
-                    return function;
-                } else {
-                    return ShortConstant.newInstance(function.getShort(null));
-                }
-            case ColumnType.CHAR:
-                if (function instanceof CharConstant) {
-                    return function;
-                } else {
-                    return CharConstant.newInstance(function.getChar(null));
-                }
-            case ColumnType.FLOAT:
-                if (function instanceof FloatConstant) {
-                    return function;
-                } else {
-                    return FloatConstant.newInstance(function.getFloat(null));
-                }
-            case ColumnType.DOUBLE:
-                if (function instanceof DoubleConstant) {
-                    return function;
-                } else {
-                    return DoubleConstant.newInstance(function.getDouble(null));
-                }
-            case ColumnType.LONG:
-                if (function instanceof LongConstant) {
-                    return function;
-                } else {
-                    return LongConstant.newInstance(function.getLong(null));
-                }
-            case ColumnType.LONG256:
-                if (function instanceof Long256Constant) {
-                    return function;
-                } else {
-                    return new Long256Constant(function.getLong256A(null));
-                }
-            case ColumnType.GEOBYTE:
-                if (function instanceof GeoByteConstant) {
-                    return function;
-                } else {
-                    return new GeoByteConstant(function.getGeoByte(null), type);
-                }
-            case ColumnType.GEOSHORT:
-                if (function instanceof GeoShortConstant) {
-                    return function;
-                } else {
-                    return new GeoShortConstant(function.getGeoShort(null), type);
-                }
-            case ColumnType.GEOINT:
-                if (function instanceof GeoIntConstant) {
-                    return function;
-                } else {
-                    return new GeoIntConstant(function.getGeoInt(null), type);
-                }
-            case ColumnType.GEOLONG:
-                if (function instanceof GeoLongConstant) {
-                    return function;
-                } else {
-                    return new GeoLongConstant(function.getGeoLong(null), type);
-                }
-            case ColumnType.DATE:
-                if (function instanceof DateConstant) {
-                    return function;
-                } else {
-                    return DateConstant.newInstance(function.getDate(null));
-                }
-            case ColumnType.STRING:
-                if (function instanceof StrConstant) {
-                    return function;
-                } else {
-                    return StrConstant.fromValue(function.getStrA(null));
-                }
-            case ColumnType.VARCHAR:
-                if (function instanceof VarcharConstant) {
-                    return function;
-                } else {
-                    return VarcharConstant.fromValue(function.getVarcharA(null));
-                }
-            case ColumnType.SYMBOL:
-                if (function instanceof SymbolConstant) {
-                    return function;
-                }
-                return SymbolConstant.fromValue(function.getSymbol(null));
-            case ColumnType.TIMESTAMP:
-                if (function instanceof TimestampConstant) {
-                    return function;
-                } else {
-                    return TimestampConstant.newInstance(function.getTimestamp(null), type);
-                }
-            case ColumnType.UUID:
-                if (function instanceof UuidConstant) {
-                    return function;
-                } else {
-                    return new UuidConstant(function.getLong128Lo(null), function.getLong128Hi(null));
-                }
-            case ColumnType.IPv4:
-                if (function instanceof IPv4Constant) {
-                    return function;
-                } else {
-                    return IPv4Constant.newInstance(function.getIPv4(null));
-                }
-            case ColumnType.ARRAY:
+                final int intConst = function.getInt(null);
+                yield intConst == Numbers.INT_NULL ? IntConstant.NULL : IntConstant.newInstance(intConst);
+            }
+            case ColumnType.BOOLEAN -> function instanceof BooleanConstant
+                    ? function
+                    : BooleanConstant.of(function.getBool(null));
+            case ColumnType.BYTE -> function instanceof ByteConstant
+                    ? function
+                    : ByteConstant.newInstance(function.getByte(null));
+            case ColumnType.SHORT -> function instanceof ShortConstant
+                    ? function
+                    : ShortConstant.newInstance(function.getShort(null));
+            case ColumnType.CHAR -> function instanceof CharConstant
+                    ? function
+                    : CharConstant.newInstance(function.getChar(null));
+            case ColumnType.FLOAT -> function instanceof FloatConstant
+                    ? function
+                    : FloatConstant.newInstance(function.getFloat(null));
+            case ColumnType.DOUBLE -> function instanceof DoubleConstant
+                    ? function
+                    : DoubleConstant.newInstance(function.getDouble(null));
+            case ColumnType.LONG -> function instanceof LongConstant
+                    ? function
+                    : LongConstant.newInstance(function.getLong(null));
+            case ColumnType.LONG256 -> function instanceof Long256Constant
+                    ? function
+                    : new Long256Constant(function.getLong256A(null));
+            case ColumnType.GEOBYTE -> function instanceof GeoByteConstant
+                    ? function
+                    : new GeoByteConstant(function.getGeoByte(null), type);
+            case ColumnType.GEOSHORT -> function instanceof GeoShortConstant
+                    ? function
+                    : new GeoShortConstant(function.getGeoShort(null), type);
+            case ColumnType.GEOINT -> function instanceof GeoIntConstant
+                    ? function
+                    : new GeoIntConstant(function.getGeoInt(null), type);
+            case ColumnType.GEOLONG -> function instanceof GeoLongConstant
+                    ? function
+                    : new GeoLongConstant(function.getGeoLong(null), type);
+            case ColumnType.DATE -> function instanceof DateConstant
+                    ? function
+                    : DateConstant.newInstance(function.getDate(null));
+            case ColumnType.STRING -> function instanceof StrConstant
+                    ? function
+                    : StrConstant.fromValue(function.getStrA(null));
+            case ColumnType.VARCHAR -> function instanceof VarcharConstant
+                    ? function
+                    : VarcharConstant.fromValue(function.getVarcharA(null));
+            case ColumnType.SYMBOL -> function instanceof SymbolConstant
+                    ? function
+                    : SymbolConstant.fromValue(function.getSymbol(null));
+            case ColumnType.TIMESTAMP -> function instanceof TimestampConstant
+                    ? function
+                    : TimestampConstant.newInstance(function.getTimestamp(null), type);
+            case ColumnType.UUID -> function instanceof UuidConstant
+                    ? function
+                    : new UuidConstant(function.getLong128Lo(null), function.getLong128Hi(null));
+            case ColumnType.IPv4 -> function instanceof IPv4Constant
+                    ? function
+                    : IPv4Constant.newInstance(function.getIPv4(null));
+            case ColumnType.ARRAY -> {
                 if (function instanceof ArrayConstant) {
-                    return function;
+                    yield function;
                 }
-                ArrayView array = function.getArray(null);
-                if (array instanceof FunctionArray) {
-                    return new ArrayConstant((FunctionArray) array);
+                if (function.getArray(null) instanceof FunctionArray array) {
+                    yield new ArrayConstant(array);
                 }
-                return function;
-            case ColumnType.DECIMAL8:
-                if (function instanceof Decimal8Constant) {
-                    return function;
-                } else {
-                    return new Decimal8Constant(function.getDecimal8(null), type);
-                }
-            case ColumnType.DECIMAL16:
-                if (function instanceof Decimal16Constant) {
-                    return function;
-                } else {
-                    return new Decimal16Constant(function.getDecimal16(null), type);
-                }
-            case ColumnType.DECIMAL32:
-                if (function instanceof Decimal32Constant) {
-                    return function;
-                } else {
-                    return new Decimal32Constant(function.getDecimal32(null), type);
-                }
-            case ColumnType.DECIMAL64:
-                if (function instanceof Decimal64Constant) {
-                    return function;
-                } else {
-                    return new Decimal64Constant(function.getDecimal64(null), type);
-                }
-            case ColumnType.DECIMAL128:
+                yield function;
+            }
+            case ColumnType.DECIMAL8 -> function instanceof Decimal8Constant
+                    ? function
+                    : new Decimal8Constant(function.getDecimal8(null), type);
+            case ColumnType.DECIMAL16 -> function instanceof Decimal16Constant
+                    ? function
+                    : new Decimal16Constant(function.getDecimal16(null), type);
+            case ColumnType.DECIMAL32 -> function instanceof Decimal32Constant
+                    ? function
+                    : new Decimal32Constant(function.getDecimal32(null), type);
+            case ColumnType.DECIMAL64 -> function instanceof Decimal64Constant
+                    ? function
+                    : new Decimal64Constant(function.getDecimal64(null), type);
+            case ColumnType.DECIMAL128 -> {
                 if (function instanceof Decimal128Constant) {
-                    return function;
-                } else {
-                    Decimal128 d = Misc.getThreadLocalDecimal128();
-                    function.getDecimal128(null, d);
-                    return new Decimal128Constant(
-                            d.getHigh(),
-                            d.getLow(),
-                            type
-                    );
+                    yield function;
                 }
-            case ColumnType.DECIMAL256:
+                Decimal128 d = Misc.getThreadLocalDecimal128();
+                function.getDecimal128(null, d);
+                yield new Decimal128Constant(d.getHigh(), d.getLow(), type);
+            }
+            case ColumnType.DECIMAL256 -> {
                 if (function instanceof Decimal256Constant) {
-                    return function;
-                } else {
-                    Decimal256 d = Misc.getThreadLocalDecimal256();
-                    function.getDecimal256(null, d);
-                    return new Decimal256Constant(
-                            d.getHh(),
-                            d.getHl(),
-                            d.getLh(),
-                            d.getLl(),
-                            type
-                    );
+                    yield function;
                 }
-            default:
-                return function;
-        }
+                Decimal256 d = Misc.getThreadLocalDecimal256();
+                function.getDecimal256(null, d);
+                yield new Decimal256Constant(d.getHh(), d.getHl(), d.getLh(), d.getLl(), type);
+            }
+            default -> function;
+        };
     }
 
     // Whether the innermost open capture has no fact at the offset yet; the captures enclosing it then may lack one too.

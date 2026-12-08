@@ -385,7 +385,11 @@ public class CopyExportContext {
                 );
                 createOp.setTableKind(TableUtils.TABLE_KIND_TEMP_PARQUET_EXPORT);
                 createOp.setBatchSize(engine.getConfiguration().getParquetExportBatchSize());
-                createOp.validateAndUpdateMetadataFromSelect(rcf.getMetadata(), rcf.getScanDirection());
+                createOp.validateAndUpdateMetadataFromSelect(
+                        rcf.getMetadata(),
+                        rcf.getScanDirection(),
+                        engine.getConfiguration().getMaxFileNameLength()
+                );
                 CopyExportRequestTask.validateBloomFilterColumns(bloomFilterColumns, rcf.getMetadata(), bloomFilterColumnsPosition - tableOrSelectTextPos);
             }
         } catch (SqlException ex) {

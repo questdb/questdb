@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin.plan.logical;
 
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableRowCountProbe;
@@ -36,6 +37,8 @@ import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.PlanFacts;
 import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.PlanStage;
+import io.questdb.griffin.plan.logical.PlanTable;
+import io.questdb.griffin.plan.logical.PlanTables;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.WindowSpec;
@@ -80,6 +83,63 @@ public class PlanFactsTest extends AbstractCairoTest {
         pools.scans.peekQuick(0).setHints(ScanPlan.HINT_NO_INDEX);
         final AssertionError error = Assert.assertThrows(AssertionError.class, pools::clear);
         TestUtils.assertContains(error.getMessage(), PlanFacts.CLEARED_FACT + ": ScanPlan.hints");
+    }
+
+    @Test
+    public void testClearedExpressionAndJoinGraphPoolsAreVerified() {
+        final PlanNodePools pools = new PlanNodePools(configuration);
+        pools.columns.next().of(1, ColumnType.INT, 5);
+        pools.joinDependencies.next().of(2);
+        pools.joinEqualities.next().of(0, 1, "a", 2, 1, 2, "b", 4);
+        pools.joinGraphs.next().getLateInputs().add(1);
+        pools.clear();
+
+        pools.columns.peekQuick(0).of(1, ColumnType.INT, 5);
+        final AssertionError exprErr = Assert.assertThrows(AssertionError.class, pools::clearExpressions);
+        TestUtils.assertContains(exprErr.getMessage(), PlanFacts.CLEARED_FACT + ": ColumnExpression");
+        pools.columns.peekQuick(0).clear();
+        pools.clearExpressions();
+
+        pools.joinDependencies.peekQuick(0).of(3);
+        final AssertionError depErr = Assert.assertThrows(AssertionError.class, pools::clear);
+        TestUtils.assertContains(depErr.getMessage(), PlanFacts.CLEARED_FACT + ": JoinDependency");
+        pools.joinDependencies.peekQuick(0).clear();
+
+        pools.joinGraphs.peekQuick(0).getLateInputs().add(1);
+        final AssertionError graphErr = Assert.assertThrows(AssertionError.class, pools::clear);
+        TestUtils.assertContains(graphErr.getMessage(), PlanFacts.CLEARED_FACT + ": JoinGraph");
+        pools.joinGraphs.peekQuick(0).clear();
+        pools.clear();
+    }
+
+    @Test
+    public void testPlanTableClearResetsAllState() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE pt (ts TIMESTAMP, s SYMBOL, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO pt VALUES ('2024-01-01', 'a', 1)");
+            final PlanTables planTables = new PlanTables();
+            final TableToken token = engine.verifyTableName("pt");
+            final PlanTable table = planTables.acquire(token, 17, sqlExecutionContext);
+            table.markReadByPlan();
+            Assert.assertEquals(3, table.getColumnCount());
+            Assert.assertEquals(1, table.getRowCount());
+            Assert.assertEquals(0, table.getTimestampIndex());
+            Assert.assertTrue(table.isReadByPlan());
+
+            planTables.clear();
+            Assert.assertEquals(0, planTables.getTableCount());
+            Assert.assertEquals(0, table.getColumnCount());
+            Assert.assertNull(table.getTableToken());
+            Assert.assertFalse(table.isReadByPlan());
+            Assert.assertEquals(0, table.getRowCount());
+            Assert.assertEquals(0, table.getMetadataVersion());
+            Assert.assertEquals(0, table.getPartitionedBy());
+            Assert.assertEquals(0, table.getPartitionTableVersion());
+            Assert.assertEquals(-1, table.getTimestampIndex());
+            Assert.assertFalse(table.hasParquetPartitions());
+            Assert.assertFalse(table.hasParquetConvertedColumns());
+            Assert.assertNull(table.getColumnName(0));
+        });
     }
 
     @Test

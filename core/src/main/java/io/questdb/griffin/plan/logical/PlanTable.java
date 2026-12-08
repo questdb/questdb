@@ -60,16 +60,30 @@ public final class PlanTable implements Mutable, TableAccessInfo {
     private int position;
     private long rowCount;
     private TableToken tableToken;
-    private int timestampIndex;
+    private int timestampIndex = -1;
     private int timestampType;
 
     @Override
     public void clear() {
+        for (int i = 0; i < columnCount; i++) {
+            columns.getQuick(i).clear();
+        }
         columnCount = 0;
         columnIndexes.clear();
+        symbolColumnIndexes.clear();
         descriptor = null;
+        hasConvertedColumns = false;
+        hasParquetConvertedColumns = false;
+        hasParquetPartitions = false;
         isReadByPlan = false;
+        metadataVersion = 0;
+        partitionBy = 0;
+        partitionTableVersion = 0;
+        position = 0;
+        rowCount = 0;
         tableToken = null;
+        timestampIndex = -1;
+        timestampType = 0;
     }
 
     public int getColumnCount() {
@@ -275,6 +289,24 @@ public final class PlanTable implements Mutable, TableAccessInfo {
         private int symbolCount;
         private int type;
         private int writerIndex;
+
+        private void clear() {
+            coveredWriterIndexes.clear();
+            declaredSymbolCapacity = 0;
+            indexType = 0;
+            indexValueBlockCapacity = 0;
+            isDedupKey = false;
+            isSymbolCached = false;
+            isSymbolTableStatic = false;
+            name = null;
+            originalWriterIndex = 0;
+            parquetEncodingConfig = 0;
+            replacingIndex = 0;
+            symbolCapacity = 0;
+            symbolCount = 0;
+            type = 0;
+            writerIndex = 0;
+        }
 
         private TableColumnMetadata newColumnMetadata(String name) {
             final TableColumnMetadata column = new TableColumnMetadata(name, type, indexType, indexValueBlockCapacity,

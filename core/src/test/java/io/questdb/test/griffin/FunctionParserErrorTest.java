@@ -24,10 +24,101 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.FunctionFactoryDescriptor;
+import io.questdb.griffin.FunctionResolver;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.IntFunction;
+import io.questdb.std.IntList;
+import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.function.Supplier;
+
 public class FunctionParserErrorTest extends AbstractCairoTest {
+
+    @Test
+    public void testAdmitUnconstructedAndCreateFunctionPassthroughErrors() throws Exception {
+        assertMemoryLeak(() -> {
+            final FunctionResolver resolver = new FunctionResolver(configuration, engine.getFunctionFactoryCache());
+            final ObjList<Supplier<CairoException>> passthroughErrors = new ObjList<>();
+            passthroughErrors.add(() -> CairoException.authorization().put("forbidden"));
+            passthroughErrors.add(() -> CairoException.nonCritical().setOutOfMemory(true).put("oom"));
+            passthroughErrors.add(() -> CairoException.nonCritical().setInterruption(true).put("interrupted"));
+            passthroughErrors.add(() -> CairoException.queryCancelled());
+
+            final IntList positions = new IntList();
+            positions.add(3);
+            for (int i = 0, n = passthroughErrors.size(); i < n; i++) {
+                final Supplier<CairoException> supplier = passthroughErrors.getQuick(i);
+                final FunctionFactoryDescriptor descriptor = new FunctionFactoryDescriptor(new ThrowingFactory(supplier));
+                final TrackingIntFunction deferArg = new TrackingIntFunction();
+                final ObjList<Function> deferArgs = new ObjList<>();
+                deferArgs.add(deferArg);
+                final CairoException deferThrown = Assert.assertThrows(
+                        CairoException.class,
+                        () -> resolver.admitUnconstructed(descriptor, 7, "throwing_fn", deferArgs, positions, sqlExecutionContext)
+                );
+                Assert.assertTrue(
+                        deferThrown.isAuthorizationError()
+                                || deferThrown.isOutOfMemory()
+                                || deferThrown.isInterruption()
+                                || deferThrown.isCancellation()
+                );
+                // admitUnconstructed leaves argument ownership with the caller.
+                Assert.assertEquals(0, deferArg.closeCount);
+
+                final TrackingIntFunction createArg = new TrackingIntFunction();
+                final ObjList<Function> createArgs = new ObjList<>();
+                createArgs.add(createArg);
+                final CairoException createThrown = Assert.assertThrows(
+                        CairoException.class,
+                        () -> resolver.createFunction(descriptor, 7, "throwing_fn", createArgs, positions, sqlExecutionContext)
+                );
+                Assert.assertTrue(
+                        createThrown.isAuthorizationError()
+                                || createThrown.isOutOfMemory()
+                                || createThrown.isInterruption()
+                                || createThrown.isCancellation()
+                );
+                // createFunction owns and closes arguments on failure.
+                Assert.assertEquals(1, createArg.closeCount);
+            }
+
+            // A regular non-passthrough CairoException still wraps into SqlException.factoryFailure.
+            final FunctionFactoryDescriptor nonPassthrough = new FunctionFactoryDescriptor(
+                    new ThrowingFactory(() -> CairoException.nonCritical().put("internal bug"))
+            );
+            final TrackingIntFunction deferArg = new TrackingIntFunction();
+            final ObjList<Function> deferArgs = new ObjList<>();
+            deferArgs.add(deferArg);
+            final SqlException deferWrapped = Assert.assertThrows(
+                    SqlException.class,
+                    () -> resolver.admitUnconstructed(nonPassthrough, 7, "throwing_fn", deferArgs, positions, sqlExecutionContext)
+            );
+            Assert.assertEquals(7, deferWrapped.getPosition());
+            TestUtils.assertContains(deferWrapped.getFlyweightMessage(), "internal bug");
+            Assert.assertEquals(0, deferArg.closeCount);
+
+            final TrackingIntFunction createArg = new TrackingIntFunction();
+            final ObjList<Function> createArgs = new ObjList<>();
+            createArgs.add(createArg);
+            final SqlException createWrapped = Assert.assertThrows(
+                    SqlException.class,
+                    () -> resolver.createFunction(nonPassthrough, 7, "throwing_fn", createArgs, positions, sqlExecutionContext)
+            );
+            Assert.assertEquals(7, createWrapped.getPosition());
+            TestUtils.assertContains(createWrapped.getFlyweightMessage(), "internal bug");
+            Assert.assertEquals(1, createArg.closeCount);
+        });
+    }
 
     @Test
     public void testFunctionParserErrorIsNotPersistent() throws Exception {
@@ -66,5 +157,53 @@ public class FunctionParserErrorTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .ddl(null)
                 .returns("x\n1\n");
+    }
+
+    private static final class ThrowingFactory implements FunctionFactory {
+        private final Supplier<CairoException> supplier;
+
+        private ThrowingFactory(Supplier<CairoException> supplier) {
+            this.supplier = supplier;
+        }
+
+        @Override
+        public String getSignature() {
+            return "throwing_fn(I)";
+        }
+
+        @Override
+        public boolean isConstructionDeferrable(
+                int position,
+                ObjList<Function> args,
+                IntList argPositions,
+                CairoConfiguration configuration
+        ) {
+            throw supplier.get();
+        }
+
+        @Override
+        public Function newInstance(
+                int position,
+                ObjList<Function> args,
+                IntList argPositions,
+                CairoConfiguration configuration,
+                SqlExecutionContext sqlExecutionContext
+        ) {
+            throw supplier.get();
+        }
+    }
+
+    private static final class TrackingIntFunction extends IntFunction {
+        private int closeCount;
+
+        @Override
+        public void close() {
+            closeCount++;
+        }
+
+        @Override
+        public int getInt(io.questdb.cairo.sql.Record rec) {
+            return 0;
+        }
     }
 }

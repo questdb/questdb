@@ -44,6 +44,7 @@ import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.std.Chars;
+import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
@@ -51,7 +52,7 @@ import io.questdb.std.ObjList;
 import static io.questdb.griffin.bind.BindContext.*;
 import static io.questdb.griffin.bind.TemporalJoinBinder.designateTimestampOffset;
 
-final class OrderBinder {
+final class OrderBinder implements Mutable {
     private final BindContext ctx;
     private final SampleByBinder sampleByBinder;
     private final ObjList<ExpressionNode> selectExpressions = new ObjList<>();
@@ -59,6 +60,11 @@ final class OrderBinder {
     OrderBinder(BindContext ctx, SampleByBinder sampleByBinder) {
         this.ctx = ctx;
         this.sampleByBinder = sampleByBinder;
+    }
+
+    @Override
+    public void clear() {
+        selectExpressions.clear();
     }
 
     private static boolean isRepeatedColumn(ProjectPlan project, int columnId) {

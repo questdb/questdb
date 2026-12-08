@@ -1751,6 +1751,7 @@ public class CairoEngine implements Closeable, WriterSource {
                     if (isCompiledByLegacyPlanner) {
                         validateLiveViewTimestamp(metadata, baseTimestampName, op.getViewNamePosition());
                     }
+                    validateLiveViewColumnNames(metadata, op.getSelectColumnPositions(), configuration.getMaxFileNameLength());
                     validateLiveViewColumnTypes(metadata, op.getSelectColumnPositions());
 
                     // Resolved by the same helper the repair's uniqueness check reads, so the pair the
@@ -4597,6 +4598,29 @@ public class CairoEngine implements Closeable, WriterSource {
         final int len = dir.length() > 1 && dir.charAt(dir.length() - 1) == Files.SEPARATOR ? dir.length() - 1 : dir.length();
         return Chars.startsWith(path, dir.substring(0, len))
                 && (path.length() == len || path.charAt(len) == Files.SEPARATOR);
+    }
+
+    /**
+     * Rejects an output column whose name a physical table cannot store, enforcing
+     * {@link CairoConfiguration#getMaxFileNameLength()} for both planners.
+     */
+    private static void validateLiveViewColumnNames(
+            RecordMetadata metadata,
+            IntList columnPositions,
+            int maxColumnNameLength
+    ) throws SqlException {
+        assert columnPositions.size() == metadata.getColumnCount();
+        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+            final CharSequence columnName = metadata.getColumnName(i);
+            if (!TableUtils.isValidColumnName(columnName, maxColumnNameLength)) {
+                throw SqlException.position(columnPositions.getQuick(i))
+                        .put("invalid column name [name=")
+                        .put(columnName)
+                        .put(", position=")
+                        .put(i)
+                        .put(']');
+            }
+        }
     }
 
     /**

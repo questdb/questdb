@@ -135,8 +135,9 @@ public final class TableUtils {
     public static final String LEGACY_CHECKPOINT_DIRECTORY = "snapshot";
     public static final int LONGS_PER_TX_ATTACHED_PARTITION = 4;
     public static final int LONGS_PER_TX_ATTACHED_PARTITION_MSB = Numbers.msb(LONGS_PER_TX_ATTACHED_PARTITION);
-    // The longest name of a column CREATE TABLE AS SELECT, CREATE MATERIALIZED VIEW and the view statements take from
-    // their SELECT: most file systems allow a file name of at most 255 bytes.
+    // The longest column name CREATE VIEW and ALTER VIEW accept from their SELECT. Logical views
+    // store no column files on disk; table-backed statements (CREATE TABLE AS SELECT, materialized
+    // views, live views and export temp tables) enforce CairoConfiguration#getMaxFileNameLength().
     public static final int MAX_SELECT_COLUMN_NAME_LENGTH = 255;
     public static final int MAX_SYMBOL_NULL_SCAN_ROWS = 1 << 20;
     // Largest data file of a var-size column (STRING, BINARY, VARCHAR, arrays) that readers accept

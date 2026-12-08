@@ -710,6 +710,15 @@ public class CreateTableOperationImpl implements CreateTableOperation {
 
     @Override
     public void validateAndUpdateMetadataFromSelect(RecordMetadata metadata, int scanDirection) throws SqlException {
+        validateAndUpdateMetadataFromSelect(metadata, scanDirection, TableUtils.MAX_SELECT_COLUMN_NAME_LENGTH);
+    }
+
+    @Override
+    public void validateAndUpdateMetadataFromSelect(
+            RecordMetadata metadata,
+            int scanDirection,
+            int maxColumnNameLength
+    ) throws SqlException {
         // This method must only be called in case of "create-as-select".
         // Here we remap data keyed on column names (from cast maps) to
         // data keyed on column index. We assume that "columnBits" are free to use
@@ -774,7 +783,7 @@ public class CreateTableOperationImpl implements CreateTableOperation {
         for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
             final String columnName = metadata.getColumnName(i);
             final TableColumnMetadata augMeta = this.augmentedColumnMetadata.get(columnName);
-            if (!TableUtils.isValidColumnName(columnName, TableUtils.MAX_SELECT_COLUMN_NAME_LENGTH)) {
+            if (!TableUtils.isValidColumnName(columnName, maxColumnNameLength)) {
                 throw SqlException.position(this.tableNamePosition)
                         .put("invalid column name [name=")
                         .put(columnName)

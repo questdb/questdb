@@ -54,6 +54,22 @@ public final class PhysicalProperties {
     private static final int RANDOM_ACCESS = 0;
     private static final int EMPTY = properties(Capability.YES, Capability.NO, Capability.NO, Capability.NO, ScanDirection.FORWARD);
 
+    static {
+        if (Capability.values().length > 4
+                || Capability.NO.ordinal() != 0
+                || Capability.YES.ordinal() != 1
+                || Capability.UNKNOWN.ordinal() != 2) {
+            throw new AssertionError("Capability ordinals do not match 2-bit packing");
+        }
+        if (ScanDirection.values().length > 4
+                || ScanDirection.FORWARD.ordinal() != 0
+                || ScanDirection.BACKWARD.ordinal() != 1
+                || ScanDirection.OTHER.ordinal() != 2
+                || ScanDirection.UNKNOWN.ordinal() != 3) {
+            throw new AssertionError("ScanDirection ordinals do not match 2-bit packing");
+        }
+    }
+
     private PhysicalProperties() {
     }
 
@@ -96,7 +112,9 @@ public final class PhysicalProperties {
     public static Capability followsOrderAdvice(LogicalPlan plan, OrderProof proof) {
         final Capability isFollowed = followsOrderAdvice(plan);
         if (proof.isRecording() && isFollowed == Capability.YES) {
-            for (LogicalPlan node = plan; node != null && followsOrderAdvice(node) == Capability.YES; node = orderedInput(node)) {
+            // Once plan follows order advice, every step reachable through orderedInput() follows it too
+            // (orderedInput stops at joins that break master order, e.g. markout or master-nulling joins).
+            for (LogicalPlan node = plan; node != null; node = orderedInput(node)) {
                 if (node instanceof JoinPlan join) {
                     proof.addSteps(join, join.getOrderedInputs().size());
                 }

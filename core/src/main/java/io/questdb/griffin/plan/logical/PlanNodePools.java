@@ -26,6 +26,7 @@ package io.questdb.griffin.plan.logical;
 
 import io.questdb.ParanoiaState;
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.StaticTypeFunction;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
@@ -91,7 +92,20 @@ public final class PlanNodePools implements Mutable {
     private final IntList factPoolPeaks = ParanoiaState.PLAN_PARANOIA_MODE ? new IntList() : null;
     private final ObjList<PlanFactRecorder> newFacts = ParanoiaState.PLAN_PARANOIA_MODE ? new ObjList<>() : null;
     private int checkedObjectCount;
+    private int columnPoolPeak;
+    private int constantPoolPeak;
+    private int cursorPoolPeak;
+    private int functionPoolPeak;
+    private int groupingSetPoolPeak;
+    private int hashJoinAggregationPoolPeak;
+    private int joinDependencyPoolPeak;
+    private int joinEqualityPoolPeak;
+    private int joinGraphPoolPeak;
     private int nextColumnId;
+    private int outerColumnPoolPeak;
+    private int parameterPoolPeak;
+    private int subqueryPoolPeak;
+    private int typePoolPeak;
 
     public PlanNodePools(CairoConfiguration configuration) {
         final int expressionCapacity = configuration.getSqlExpressionPoolCapacity();
@@ -175,6 +189,11 @@ public final class PlanNodePools implements Mutable {
             for (int i = 0, n = factPools.size(); i < n; i++) {
                 factPoolPeaks.setQuick(i, Math.max(factPoolPeaks.getQuick(i), factPools.getQuick(i).getPeakPos()));
             }
+            groupingSetPoolPeak = Math.max(groupingSetPoolPeak, groupingSets.getPeakPos());
+            hashJoinAggregationPoolPeak = Math.max(hashJoinAggregationPoolPeak, hashJoinAggregations.getPeakPos());
+            joinDependencyPoolPeak = Math.max(joinDependencyPoolPeak, joinDependencies.getPeakPos());
+            joinEqualityPoolPeak = Math.max(joinEqualityPoolPeak, joinEqualities.getPeakPos());
+            joinGraphPoolPeak = Math.max(joinGraphPoolPeak, joinGraphs.getPeakPos());
         }
         clearExpressions();
         aggregates.clear();
@@ -217,6 +236,16 @@ public final class PlanNodePools implements Mutable {
      * keeps only the function it instantiated.
      */
     public void clearExpressions() {
+        if (clearedFacts != null) {
+            columnPoolPeak = Math.max(columnPoolPeak, columns.getPeakPos());
+            constantPoolPeak = Math.max(constantPoolPeak, constants.getPeakPos());
+            cursorPoolPeak = Math.max(cursorPoolPeak, cursors.getPeakPos());
+            functionPoolPeak = Math.max(functionPoolPeak, functions.getPeakPos());
+            outerColumnPoolPeak = Math.max(outerColumnPoolPeak, outerColumns.getPeakPos());
+            parameterPoolPeak = Math.max(parameterPoolPeak, parameters.getPeakPos());
+            subqueryPoolPeak = Math.max(subqueryPoolPeak, subqueries.getPeakPos());
+            typePoolPeak = Math.max(typePoolPeak, types.getPeakPos());
+        }
         columns.clear();
         constants.clear();
         cursors.clear();
@@ -225,6 +254,9 @@ public final class PlanNodePools implements Mutable {
         parameters.clear();
         subqueries.clear();
         types.clear();
+        if (clearedFacts != null) {
+            verifyClearedExpressions();
+        }
     }
 
     /**
@@ -251,6 +283,18 @@ public final class PlanNodePools implements Mutable {
         newFacts.add(facts);
     }
 
+    private static void assertCleared(boolean isCleared, String name) {
+        if (!isCleared) {
+            throw new AssertionError(PlanFacts.CLEARED_FACT + ": " + name);
+        }
+    }
+
+    private static void assertClearedBoundExpression(BoundExpression expr, String typeName) {
+        assertCleared(expr.getDataType() == ColumnType.UNDEFINED, typeName + ".dataType");
+        assertCleared(expr.getFunctionFlags() == 0, typeName + ".functionFlags");
+        assertCleared(expr.getPosition() == -1, typeName + ".position");
+    }
+
     /**
      * Fails when an object a pool keeps, which clearing the pool cleared, holds a fact a new object does not. A pool
      * keeps the objects past the most it handed out at once as it created them, cleared, out of every user's reach.
@@ -269,6 +313,115 @@ public final class PlanNodePools implements Mutable {
                     throw new AssertionError(PlanFacts.CLEARED_FACT + ": " + object.getClass().getSimpleName() + '.' + fact);
                 }
             }
+        }
+        for (int j = 0, m = Math.min(groupingSetPoolPeak, groupingSets.getCapacity()); j < m; j++) {
+            assertCleared(groupingSets.peekQuick(j).size() == 0, "IntList.groupingSet");
+        }
+        for (int j = 0, m = Math.min(hashJoinAggregationPoolPeak, hashJoinAggregations.getCapacity()); j < m; j++) {
+            final HashJoinAggregation agg = hashJoinAggregations.peekQuick(j);
+            assertCleared(agg.getKeys().size() == 0
+                    && agg.getRequiredBuildColumns().size() == 0
+                    && agg.getAggregate() == null
+                    && agg.getAlternate() == null
+                    && agg.getBuildAlias() == null
+                    && agg.getBuildInput() == null
+                    && agg.getBuildOnFilter() == null
+                    && agg.getBuildOutput() == null
+                    && agg.getBuildRead() == null
+                    && agg.getBuildSide() == null
+                    && agg.getGate() == null
+                    && !agg.isKeyCapacityPresized()
+                    && agg.getJoinType() == null
+                    && agg.getPostJoinFilter() == null
+                    && agg.getProbeAlias() == null
+                    && agg.getProbeInput() == null
+                    && agg.getProbeOutput() == null
+                    && agg.getProbeRead() == null, "HashJoinAggregation");
+        }
+        for (int j = 0, m = Math.min(joinDependencyPoolPeak, joinDependencies.getCapacity()); j < m; j++) {
+            final JoinDependency dep = joinDependencies.peekQuick(j);
+            assertCleared(dep.getKeys().size() == 0
+                    && dep.getParents().size() == 0
+                    && dep.getSlave() == -1, "JoinDependency");
+        }
+        for (int j = 0, m = Math.min(joinEqualityPoolPeak, joinEqualities.getCapacity()); j < m; j++) {
+            final JoinEquality eq = joinEqualities.peekQuick(j);
+            assertCleared(eq.getOwners().size() == 0
+                    && eq.getLeftColumnId() == -1
+                    && eq.getRightColumnId() == -1
+                    && eq.getLeftName() == null
+                    && eq.getRightName() == null
+                    && eq.getLeftPosition() == -1
+                    && eq.getRightPosition() == -1
+                    && eq.getLeftSource() == -1
+                    && eq.getRightSource() == -1
+                    && eq.getReplacedKey() == null, "JoinEquality");
+        }
+        for (int j = 0, m = Math.min(joinGraphPoolPeak, joinGraphs.getCapacity()); j < m; j++) {
+            final JoinGraph graph = joinGraphs.peekQuick(j);
+            assertCleared(graph.getConstantFilters().size() == 0
+                    && graph.getDependencies().size() == 0
+                    && graph.getLateInputs().size() == 0
+                    && graph.getLateralDependencies().size() == 0
+                    && graph.getOrderingConstraints().size() == 0
+                    && graph.getResiduals().size() == 0, "JoinGraph");
+        }
+    }
+
+    private void verifyClearedExpressions() {
+        for (int j = 0, m = Math.min(columnPoolPeak, columns.getCapacity()); j < m; j++) {
+            final ColumnExpression expr = columns.peekQuick(j);
+            assertClearedBoundExpression(expr, "ColumnExpression");
+            assertCleared(expr.getColumnId() == -1 && !expr.isCast() && expr.isDirectReference(), "ColumnExpression");
+        }
+        for (int j = 0, m = Math.min(constantPoolPeak, constants.getCapacity()); j < m; j++) {
+            final ConstantExpression expr = constants.peekQuick(j);
+            assertClearedBoundExpression(expr, "ConstantExpression");
+            assertCleared(expr.getAdministrativeFact() == null
+                    && expr.getIntervalSearch() == null
+                    && !expr.isLiteral()
+                    && expr.getSource() == null
+                    && expr.getLongValue() == 0, "ConstantExpression");
+        }
+        for (int j = 0, m = Math.min(cursorPoolPeak, cursors.getCapacity()); j < m; j++) {
+            final CursorExpression expr = cursors.peekQuick(j);
+            assertClearedBoundExpression(expr, "CursorExpression");
+            assertCleared(expr.getSubquery() == null, "CursorExpression");
+        }
+        for (int j = 0, m = Math.min(functionPoolPeak, functions.getCapacity()); j < m; j++) {
+            final FunctionExpression expr = functions.peekQuick(j);
+            assertClearedBoundExpression(expr, "FunctionExpression");
+            assertCleared(expr.getArgumentCount() == 0
+                    && expr.getArgumentPositions().size() == 0
+                    && expr.getOverload() == null
+                    && expr.getAdministrativeFact() == null
+                    && !expr.isConversion()
+                    && !expr.isPolicyPredicate()
+                    && !expr.isSetOperation()
+                    && !expr.isProjectedOffset()
+                    && expr.getOrderArgumentIndex() == -1
+                    && !expr.isOrderIdentity()
+                    && expr.getTimestampArgumentIndex() == -1, "FunctionExpression");
+        }
+        for (int j = 0, m = Math.min(outerColumnPoolPeak, outerColumns.getCapacity()); j < m; j++) {
+            final OuterColumnExpression expr = outerColumns.peekQuick(j);
+            assertClearedBoundExpression(expr, "OuterColumnExpression");
+            assertCleared(expr.getColumnId() == -1, "OuterColumnExpression");
+        }
+        for (int j = 0, m = Math.min(parameterPoolPeak, parameters.getCapacity()); j < m; j++) {
+            final BindVariableExpression expr = parameters.peekQuick(j);
+            assertClearedBoundExpression(expr, "BindVariableExpression");
+            assertCleared(expr.isDirectReference() && !expr.isPredefined() && expr.getName() == null, "BindVariableExpression");
+        }
+        for (int j = 0, m = Math.min(subqueryPoolPeak, subqueries.getCapacity()); j < m; j++) {
+            final Subquery sq = subqueries.peekQuick(j);
+            assertCleared(sq.getDepth() == 0
+                    && !sq.isStable()
+                    && sq.getRoot() == null
+                    && sq.getOutputMetadata().getMetadata().getColumnCount() == 0, "Subquery");
+        }
+        for (int j = 0, m = Math.min(typePoolPeak, types.getCapacity()); j < m; j++) {
+            assertClearedBoundExpression(types.peekQuick(j), "TypeExpression");
         }
     }
 }
