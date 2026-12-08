@@ -457,6 +457,95 @@ public class QueryFuzzTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFusedEmptyInnerBuildShortCircuitTolerated() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE l (k INT, lk LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE r (k INT, lk LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            // l has more rows than r so the primary fused orientation builds r while the
+            // BuildChoice alternate orientation builds l when l's timestamp interval is empty.
+            execute("INSERT INTO l SELECT (x % 5)::INT, 100 + x, timestamp_sequence('2024-01-01', 1_000_000L) FROM long_sequence(20)");
+            execute("INSERT INTO r SELECT (x % 5)::INT, 100 + x, timestamp_sequence('2024-01-01', 1_000_000L) FROM long_sequence(5)");
+
+            final String[] queries = {
+                    // Empty l via interval (BuildChoice picks alternate)
+                    """
+                    SELECT count(), count(r.k)
+                    FROM l JOIN r ON l.k = r.k
+                    WHERE abs(r.lk)::DECIMAL(2,2) <= 1 AND l.ts IN '2099-01-01'""",
+                    // Empty r via interval (BuildChoice picks primary)
+                    """
+                    SELECT count(), count(r.k)
+                    FROM l JOIN r ON l.k = r.k
+                    WHERE abs(l.lk)::DECIMAL(2,2) <= 1 AND r.ts IN '2099-01-01'""",
+                    // Empty r via build-side filter (no BuildChoice)
+                    """
+                    SELECT count(), count(r.k)
+                    FROM l JOIN r ON l.k = r.k
+                    WHERE r.k = -999 AND abs(l.lk)::DECIMAL(2,2) <= 1""",
+                    // Keyed INNER JOIN with empty build via interval
+                    """
+                    SELECT l.k, count(), count(r.k)
+                    FROM l JOIN r ON l.k = r.k
+                    WHERE abs(r.lk)::DECIMAL(2,2) <= 1 AND l.ts IN '2099-01-01'
+                    GROUP BY l.k"""
+            };
+
+            final QueryRunner runner = new QueryRunner(
+                    engine, sqlExecutionContext,
+                    true, false, true, false, null, true, new ObjList<>(), null
+            );
+            for (String sql : queries) {
+                // Confirm the ordinary plan actually throws ImplicitCastException on this query.
+                sqlExecutionContext.setParallelHashJoinGroupByEnabled(false);
+                try {
+                    try (RecordCursorFactory factory = engine.select(sql, sqlExecutionContext);
+                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        while (cursor.hasNext()) {
+                            // consume
+                        }
+                        Assert.fail("ordinary plan must throw ImplicitCastException for: " + sql);
+                    } catch (ImplicitCastException expected) {
+                        // expected
+                    }
+                } finally {
+                    sqlExecutionContext.setParallelHashJoinGroupByEnabled(true);
+                }
+
+                final QueryRunner.Result result = runner.run(
+                        new GeneratedQuery(sql, true).withShape(QueryShape.HASH_JOIN_GROUP_BY));
+                Assert.assertFalse(
+                        "empty INNER fused build short-circuit must be tolerated, not failed: "
+                                + (result.getFailure() != null ? result.getFailure().getMessage() : ""),
+                        result.isFailed());
+            }
+            Assert.assertEquals(queries.length, runner.getFusedAxisRuns());
+            Assert.assertEquals(queries.length, runner.getFusedAxisSelected());
+
+            // LEFT JOIN with an empty build (ON-clause filter empties r) must still probe, so both
+            // fused and ordinary throw ImplicitCastException on the probe-side filter.
+            final String leftJoinSql = """
+                    SELECT count(), count(r.k)
+                    FROM l LEFT JOIN r ON l.k = r.k AND r.ts IN '2099-01-01'
+                    WHERE abs(l.lk)::DECIMAL(2,2) <= 1""";
+            try (RecordCursorFactory factory = engine.select(leftJoinSql, sqlExecutionContext);
+                 RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                while (cursor.hasNext()) {
+                    // consume
+                }
+                Assert.fail("fused LEFT JOIN must probe even on an empty build");
+            } catch (ImplicitCastException expected) {
+                // expected
+            }
+            final QueryRunner.Result leftJoinResult = runner.run(
+                    new GeneratedQuery(leftJoinSql, true).withShape(QueryShape.HASH_JOIN_GROUP_BY));
+            Assert.assertFalse(
+                    "LEFT JOIN where both plans throw ImplicitCastException must not fail: "
+                            + (leftJoinResult.getFailure() != null ? leftJoinResult.getFailure().getMessage() : ""),
+                    leftJoinResult.isFailed());
+        });
+    }
+
+    @Test
     public void testFusedShareGuard() {
         // A working planner drew 2 fused of 26 completed comparisons on CI, which the old 15% floor
         // failed. Every share at or above the baseline passes.
@@ -773,95 +862,6 @@ public class QueryFuzzTest extends AbstractCairoTest {
             } finally {
                 sqlExecutionContext.setParallelHorizonJoinEnabled(savedParallelHorizonJoin);
             }
-        });
-    }
-
-    @Test
-    public void testFusedEmptyInnerBuildShortCircuitTolerated() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE l (k INT, lk LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE r (k INT, lk LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            // l has more rows than r so the primary fused orientation builds r while the
-            // BuildChoice alternate orientation builds l when l's timestamp interval is empty.
-            execute("INSERT INTO l SELECT (x % 5)::INT, 100 + x, timestamp_sequence('2024-01-01', 1_000_000L) FROM long_sequence(20)");
-            execute("INSERT INTO r SELECT (x % 5)::INT, 100 + x, timestamp_sequence('2024-01-01', 1_000_000L) FROM long_sequence(5)");
-
-            final String[] queries = {
-                    // Empty l via interval (BuildChoice picks alternate)
-                    """
-                    SELECT count(), count(r.k)
-                    FROM l JOIN r ON l.k = r.k
-                    WHERE abs(r.lk)::DECIMAL(2,2) <= 1 AND l.ts IN '2099-01-01'""",
-                    // Empty r via interval (BuildChoice picks primary)
-                    """
-                    SELECT count(), count(r.k)
-                    FROM l JOIN r ON l.k = r.k
-                    WHERE abs(l.lk)::DECIMAL(2,2) <= 1 AND r.ts IN '2099-01-01'""",
-                    // Empty r via build-side filter (no BuildChoice)
-                    """
-                    SELECT count(), count(r.k)
-                    FROM l JOIN r ON l.k = r.k
-                    WHERE r.k = -999 AND abs(l.lk)::DECIMAL(2,2) <= 1""",
-                    // Keyed INNER JOIN with empty build via interval
-                    """
-                    SELECT l.k, count(), count(r.k)
-                    FROM l JOIN r ON l.k = r.k
-                    WHERE abs(r.lk)::DECIMAL(2,2) <= 1 AND l.ts IN '2099-01-01'
-                    GROUP BY l.k"""
-            };
-
-            final QueryRunner runner = new QueryRunner(
-                    engine, sqlExecutionContext,
-                    true, false, true, false, null, true, new ObjList<>(), null
-            );
-            for (String sql : queries) {
-                // Confirm the ordinary plan actually throws ImplicitCastException on this query.
-                sqlExecutionContext.setParallelHashJoinGroupByEnabled(false);
-                try {
-                    try (RecordCursorFactory factory = engine.select(sql, sqlExecutionContext);
-                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        while (cursor.hasNext()) {
-                            // consume
-                        }
-                        Assert.fail("ordinary plan must throw ImplicitCastException for: " + sql);
-                    } catch (ImplicitCastException expected) {
-                        // expected
-                    }
-                } finally {
-                    sqlExecutionContext.setParallelHashJoinGroupByEnabled(true);
-                }
-
-                final QueryRunner.Result result = runner.run(
-                        new GeneratedQuery(sql, true).withShape(QueryShape.HASH_JOIN_GROUP_BY));
-                Assert.assertFalse(
-                        "empty INNER fused build short-circuit must be tolerated, not failed: "
-                                + (result.getFailure() != null ? result.getFailure().getMessage() : ""),
-                        result.isFailed());
-            }
-            Assert.assertEquals(queries.length, runner.getFusedAxisRuns());
-            Assert.assertEquals(queries.length, runner.getFusedAxisSelected());
-
-            // LEFT JOIN with an empty build (ON-clause filter empties r) must still probe, so both
-            // fused and ordinary throw ImplicitCastException on the probe-side filter.
-            final String leftJoinSql = """
-                    SELECT count(), count(r.k)
-                    FROM l LEFT JOIN r ON l.k = r.k AND r.ts IN '2099-01-01'
-                    WHERE abs(l.lk)::DECIMAL(2,2) <= 1""";
-            try (RecordCursorFactory factory = engine.select(leftJoinSql, sqlExecutionContext);
-                 RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                while (cursor.hasNext()) {
-                    // consume
-                }
-                Assert.fail("fused LEFT JOIN must probe even on an empty build");
-            } catch (ImplicitCastException expected) {
-                // expected
-            }
-            final QueryRunner.Result leftJoinResult = runner.run(
-                    new GeneratedQuery(leftJoinSql, true).withShape(QueryShape.HASH_JOIN_GROUP_BY));
-            Assert.assertFalse(
-                    "LEFT JOIN where both plans throw ImplicitCastException must not fail: "
-                            + (leftJoinResult.getFailure() != null ? leftJoinResult.getFailure().getMessage() : ""),
-                    leftJoinResult.isFailed());
         });
     }
 

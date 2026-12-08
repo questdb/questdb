@@ -829,43 +829,6 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
     }
 
     @Test
-    public void testSampleByJoinSubqueryQuotedDottedAliasResolvesTimestampPrecision() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE x (id INT, ts TIMESTAMP)");
-            execute("CREATE TABLE y (id INT, ts TIMESTAMP_NS)");
-            execute("CREATE TABLE r_us (ts TIMESTAMP)");
-            execute("CREATE TABLE r_ns (ts TIMESTAMP_NS)");
-
-            // Quoted dotted table alias "y.t".ts in a SAMPLE BY join subquery must strip protective quotes
-            // during rewriteSampleBy() (before resolveJoinColumns()) and resolve y.ts as TIMESTAMP_NS:
-            // numeric filter does not push onto r_us (TIMESTAMP), and does push onto r_ns (TIMESTAMP_NS).
-            final IQueryModel usModel = compileModel("""
-                    SELECT a.ts, r_us.ts
-                    FROM (
-                        SELECT ts, count() c
-                        FROM (SELECT "y.t".ts AS ts FROM x JOIN y "y.t" ON x.id = "y.t".id) TIMESTAMP(ts)
-                        SAMPLE BY 1m
-                    ) a
-                    JOIN r_us ON a.ts = r_us.ts
-                    WHERE a.ts = 60_000_000_000""");
-            final String usStr = usModel.toString0();
-            TestUtils.assertNotContains(usStr, "from r_us where");
-
-            final IQueryModel nsModel = compileModel("""
-                    SELECT a.ts, r_ns.ts
-                    FROM (
-                        SELECT ts, count() c
-                        FROM (SELECT "y.t".ts AS ts FROM x JOIN y "y.t" ON x.id = "y.t".id) TIMESTAMP(ts)
-                        SAMPLE BY 1m
-                    ) a
-                    JOIN r_ns ON a.ts = r_ns.ts
-                    WHERE a.ts = 60_000_000_000""");
-            final String nsStr = nsModel.toString0();
-            TestUtils.assertContains(nsStr, "from r_ns where ts = 60_000_000_000");
-        });
-    }
-
-    @Test
     public void testFilterOnOutputThatReadsNoColumnScansNarrowestComputedColumn() throws Exception {
         // A sub-query that takes no column as is keeps the column it computes from the fewest bytes of each row, rather
         // than every column. A filter on a constant output named like a column of the sub-query once made it compute
@@ -6265,6 +6228,43 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                     Interval forward scan on: trades
                                       intervals: [("2024-08-11T10:13:00.000000Z","2024-08-11T10:15:59.999999Z")]
                             """);
+        });
+    }
+
+    @Test
+    public void testSampleByJoinSubqueryQuotedDottedAliasResolvesTimestampPrecision() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (id INT, ts TIMESTAMP)");
+            execute("CREATE TABLE y (id INT, ts TIMESTAMP_NS)");
+            execute("CREATE TABLE r_us (ts TIMESTAMP)");
+            execute("CREATE TABLE r_ns (ts TIMESTAMP_NS)");
+
+            // Quoted dotted table alias "y.t".ts in a SAMPLE BY join subquery must strip protective quotes
+            // during rewriteSampleBy() (before resolveJoinColumns()) and resolve y.ts as TIMESTAMP_NS:
+            // numeric filter does not push onto r_us (TIMESTAMP), and does push onto r_ns (TIMESTAMP_NS).
+            final IQueryModel usModel = compileModel("""
+                    SELECT a.ts, r_us.ts
+                    FROM (
+                        SELECT ts, count() c
+                        FROM (SELECT "y.t".ts AS ts FROM x JOIN y "y.t" ON x.id = "y.t".id) TIMESTAMP(ts)
+                        SAMPLE BY 1m
+                    ) a
+                    JOIN r_us ON a.ts = r_us.ts
+                    WHERE a.ts = 60_000_000_000""");
+            final String usStr = usModel.toString0();
+            TestUtils.assertNotContains(usStr, "from r_us where");
+
+            final IQueryModel nsModel = compileModel("""
+                    SELECT a.ts, r_ns.ts
+                    FROM (
+                        SELECT ts, count() c
+                        FROM (SELECT "y.t".ts AS ts FROM x JOIN y "y.t" ON x.id = "y.t".id) TIMESTAMP(ts)
+                        SAMPLE BY 1m
+                    ) a
+                    JOIN r_ns ON a.ts = r_ns.ts
+                    WHERE a.ts = 60_000_000_000""");
+            final String nsStr = nsModel.toString0();
+            TestUtils.assertContains(nsStr, "from r_ns where ts = 60_000_000_000");
         });
     }
 
