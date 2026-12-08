@@ -33,6 +33,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.DoubleFunction;
 import io.questdb.griffin.engine.functions.constants.DoubleConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
@@ -49,7 +50,8 @@ public class RoundDownDoubleFunctionFactory implements FunctionFactory {
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         Function scale = args.getQuick(1);
         if (scale.isConstant()) {
-            int scaleValue = scale.getInt(null);
+            final int scaleValue = scale.getInt(null);
+            Misc.free(scale);
             if (scaleValue != Numbers.INT_NULL) {
                 if (scaleValue > -1 && scaleValue < Numbers.pow10max) {
                     return new FuncPosConst(args.getQuick(0), scaleValue);
@@ -58,6 +60,7 @@ public class RoundDownDoubleFunctionFactory implements FunctionFactory {
                     return new FuncNegConst(args.getQuick(0), -scaleValue);
                 }
             }
+            Misc.free(args.getQuick(0));
             return DoubleConstant.NULL;
         }
         return new Func(args.getQuick(0), args.getQuick(1));
