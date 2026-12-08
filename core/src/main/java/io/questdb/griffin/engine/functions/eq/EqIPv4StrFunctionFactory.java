@@ -36,6 +36,7 @@ import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class EqIPv4StrFunctionFactory implements FunctionFactory {
@@ -62,6 +63,7 @@ public class EqIPv4StrFunctionFactory implements FunctionFactory {
         Function strFunc = args.getQuick(1);
         if (strFunc.isConstant()) {
             int ipv4 = strFunc.getIPv4(null);
+            Misc.free(strFunc);
             return new ConstStrFunc(ipv4, ipv4Func);
         } else if (strFunc.isRuntimeConstant()) {
             return new RuntimeConstStrFunc(strFunc, ipv4Func);

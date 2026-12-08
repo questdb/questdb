@@ -33,6 +33,7 @@ import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.UuidFunction;
 import io.questdb.griffin.engine.functions.constants.UuidConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public final class LongsToUuidFunctionFactory implements FunctionFactory {
@@ -47,7 +48,9 @@ public final class LongsToUuidFunctionFactory implements FunctionFactory {
         final Function loLong = args.getQuick(0);
         final Function hiLong = args.getQuick(1);
         if (loLong.isConstant() && hiLong.isConstant()) {
-            return new UuidConstant(loLong.getLong(null), hiLong.getLong(null));
+            final Function result = new UuidConstant(loLong.getLong(null), hiLong.getLong(null));
+            Misc.freeObjList(args);
+            return result;
         }
         return new LongsToUuidFunction(loLong, hiLong);
     }

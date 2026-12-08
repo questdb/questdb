@@ -41,6 +41,7 @@ import io.questdb.std.Long256;
 import io.questdb.std.Long256Acceptor;
 import io.questdb.std.Long256FromCharSequenceDecoder;
 import io.questdb.std.Long256Impl;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 
@@ -71,10 +72,12 @@ public class EqLong256StrFunctionFactory implements FunctionFactory {
         if (strFunc.isConstant()) {
             CharSequence value = strFunc.getStrA(null);
             if (value == null) {
+                Misc.free(strFunc);
                 return new ConstStrFunc(long256Func);
             }
             Long256ConstDecoder decoder = DECODER.get();
             decoder.decode(value);
+            Misc.free(strFunc);
             return new ConstStrFunc(long256Func, decoder.long0, decoder.long1, decoder.long2, decoder.long3);
         } else if (strFunc.isRuntimeConstant()) {
             return new RuntimeConstStrFunc(long256Func, strFunc);

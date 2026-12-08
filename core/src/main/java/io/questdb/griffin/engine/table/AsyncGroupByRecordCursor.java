@@ -150,14 +150,7 @@ class AsyncGroupByRecordCursor implements RecordCursor {
     public void longTopK(DirectLongLongSortedList list, int columnIndex) {
         buildMapConditionally();
         final Function recordFunction = recordFunctions.getQuick(columnIndex);
-        // Only run in parallel when the function is thread-safe. This is a simplified check that won't
-        // pass for functions like count(varchar), but it's good enough for now since it'll pass for
-        // count() and count() over a fixed-size column.
-        //
-        // Later on, we can introduce a special method for GroupByFunction that will stand for aggregation
-        // thread-safety (the current value of the isThreadSafe() flag) while the isThreadSafe() flag
-        // will stand for read thread-safety, just like for non-GROUP BY functions.
-        if (recordFunction.isThreadSafe() && mapCursor == shardedCursor && mapCursor.size() > configuration.getGroupByParallelTopKThreshold()) {
+        if (mapCursor == shardedCursor && mapCursor.size() > configuration.getGroupByParallelTopKThreshold() && frameSequence.getAtom().supportsParallelLongTopK(recordFunction)) {
             parallelLongTopK(list, recordFunction);
         } else {
             mapCursor.longTopK(list, recordFunction);
@@ -237,6 +230,7 @@ class AsyncGroupByRecordCursor implements RecordCursor {
         isDataMapBuilt = true;
     }
 
+    // The owner thread reads through longFunc; a worker reads through its own copy when the atom holds one.
     private void parallelLongTopK(DirectLongLongSortedList destList, Function longFunc) {
         postAggregationCircuitBreaker.reset();
         postAggregationStartedCounter.set(0);
@@ -402,15 +396,6 @@ class AsyncGroupByRecordCursor implements RecordCursor {
             return cachedNonSharded;
         } else {
             return ownerMap.newCursor();
-        }
-    }
-
-    void longTopK(DirectLongLongSortedList list, Function recordFunction, MapRecordCursor sharedMapCursor) {
-        final AsyncGroupByAtom atom = frameSequence.getAtom();
-        if (recordFunction.isThreadSafe() && atom.isSharded() && sharedMapCursor.size() > configuration.getGroupByParallelTopKThreshold()) {
-            parallelLongTopK(list, recordFunction);
-        } else {
-            sharedMapCursor.longTopK(list, recordFunction);
         }
     }
 
