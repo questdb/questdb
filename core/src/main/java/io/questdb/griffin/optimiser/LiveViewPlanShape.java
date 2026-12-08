@@ -201,7 +201,11 @@ public final class LiveViewPlanShape {
             PlanTable table,
             int selectPosition
     ) throws SqlException {
-        final CharSequence baseName = table.getColumnName(table.getTimestampIndex());
+        final int baseTimestampIndex = table.getTimestampIndex();
+        if (baseTimestampIndex < 0) {
+            throw SqlException.$(scan.getPosition(), "live view base table must have a designated timestamp");
+        }
+        final CharSequence baseName = table.getColumnName(baseTimestampIndex);
         final OutputSchema output = root.getOutput();
         final int timestampIndex = output.getTimestampIndex();
         // Computing a new column over the timestamp leaves no designated timestamp, even aliased back to its name, so

@@ -38,6 +38,7 @@ import io.questdb.cairo.PartitionGeometry;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.TxReader;
@@ -51,6 +52,7 @@ import io.questdb.cairo.map.Map;
 import io.questdb.cairo.pool.ex.EntryLockedException;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCARW;
+import io.questdb.cairo.vm.api.MemoryCMR;
 import io.questdb.cairo.vm.api.MemoryCR;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrame;
@@ -587,6 +589,10 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
     private final StringSink walNameSink = new StringSink();
     private final Path walPath = new Path();
     private final WalSegmentRecordCursor walRecordCursor;
+    // Reusable read-only mapping for direct designated-timestamp column scans in
+    // lowestRowTsAtOrAbove. Bypasses WalReader so straddling-commit scans never open
+    // _event or symbol maps, and respects getBypassWalFdCache() on replicas.
+    private final MemoryCMR walTimestampMem;
     // Output holder truncateOrRetireTimelineOnO3 fills for its caller. One instance per
     // worker; every truncate rewrites it before returning.
     private final TruncatedHead truncatedHead = new TruncatedHead();
@@ -627,6 +633,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         this.walFrameCursor = new WalSegmentPageFrameCursor(engine.getConfiguration());
         this.memoryPool = new PageFrameMemoryPool(engine.getConfiguration(), 0L);
         this.walRecordCursor = new WalSegmentRecordCursor(addressCache, memoryPool);
+        this.walTimestampMem = Vm.getCMRInstance(engine.getConfiguration().getBypassWalFdCache());
         this.rowsBounds = new LiveViewCheckpointRowsBounds(engine.getConfiguration());
     }
 
@@ -642,6 +649,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         Misc.free(blockFileWriter);
         Misc.free(walFrameCursor);
         Misc.free(walRecordCursor);
+        Misc.free(walTimestampMem);
         Misc.free(addressCache);
         Misc.free(memoryPool);
         Misc.free(applyJob);
@@ -2330,11 +2338,13 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         if (drainResult.isStoppedBehindLead) {
             // The drain stops only behind rows readers have seen: a lead it published on an
             // earlier pass, or rows it derived again for a lead a runtime restore discarded,
-            // which it publishes before it stops after at least one commit. Either way their
-            // commits sit above the flushed point.
+            // which it publishes before it stops after at least one commit. finishLeadRefresh
+            // may already have taken an emergency flush (stale or dual-pinned tier), leaving
+            // refreshedUpTo == lastProcessed, in which case the lead is already on disk.
             final long refreshedUpTo = instance.getRefreshedUpToSeqTxn();
-            assert refreshedUpTo > instance.getLastProcessedSeqTxn();
-            flushPublishedLead(instance);
+            if (refreshedUpTo > instance.getLastProcessedSeqTxn()) {
+                flushPublishedLead(instance);
+            }
             incrementalRefreshPass(instance, refreshedUpTo, toSeqTxn, true);
         }
     }
@@ -2655,7 +2665,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             final LiveViewLeadState leadState = instance.getLeadState();
             final boolean isLeadHeld = instance.getLeadRowCount() > 0;
             if (leadState.hasUnflushedServedRows(fromSeqTxn)
-                    && leadRemovalCheck.isRemovalPossible(instance, reader, fromSeqTxn, LiveViewLeadRemovalCheck.Derivation.APPLIED_BASE)) {
+                    && leadRemovalCheck.isRemovalPossibleOrUnknown(instance, reader)) {
                 // The base turned deduplicating while the view held an un-flushed lead, or after a
                 // runtime restore discarded one before a lead drain derived its rows again. The
                 // overlap below would derive those rows from this reader, which may lack base rows
@@ -2673,7 +2683,9 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                         return;
                     }
                 }
-                flushPublishedLead(instance);
+                if (instance.getRefreshedUpToSeqTxn() > instance.getLastProcessedSeqTxn()) {
+                    flushPublishedLead(instance);
+                }
                 drainAppliedBase(instance, instance.getLastProcessedSeqTxn(), toSeqTxn);
                 return;
             }
@@ -2687,8 +2699,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             long batchMinTs = Numbers.LONG_NULL;
             try (
                     TransactionLogCursor txnCursor = engine.getTableSequencerAPI().getCursor(baseToken, fromSeqTxn);
-                    WalEventReader eventReader = walEventReader;
-                    QuietCloseable segmentRelease = walSegmentRelease
+                    WalEventReader eventReader = walEventReader
             ) {
                 while (txnCursor.hasNext()) {
                     final long txn = txnCursor.getTxn();
@@ -3560,9 +3571,9 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
     /**
      * The lowest designated timestamp at or above {@code floorTs} among the rows of one
      * raw-WAL DATA commit whose maximum sits at or above {@code floorTs}, so such a row
-     * exists. Reads the segment's designated timestamp column alone, by its base-table writer
-     * index, the way {@link #classifyChangeSetSegments} does, so either drain can ask. The
-     * caller releases the segment mapping.
+     * exists. Maps the segment's designated timestamp {@code .d} file directly (each row is
+     * stored as a 16-byte {@code (timestamp, rowId)} pair) without opening {@code WalReader},
+     * {@code _event}, or symbol maps, and releases the mapping before returning.
      */
     private long lowestRowTsAtOrAbove(
             LiveViewInstance instance,
@@ -3572,40 +3583,42 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             WalEventCursor.DataInfo dataInfo,
             long floorTs
     ) {
-        segmentClassifyColumnIndexes.clear();
-        try (TableMetadata baseTableMetadata = engine.getTableMetadata(baseToken)) {
-            segmentClassifyColumnIndexes.add(baseTableMetadata.getWriterIndex(baseTableMetadata.getTimestampIndex()));
-        }
-        segmentClassifyColumnSizeShifts.clear();
-        segmentClassifyColumnSizeShifts.add(3);
-        walNameSink.clear();
-        walNameSink.put(WAL_NAME_BASE).put(walId);
         final long startRow = dataInfo.getStartRowID();
         final long endRow = dataInfo.getEndRowID();
-        walFrameCursor.of(
-                baseToken,
-                walNameSink,
-                segmentId,
-                endRow,
-                startRow,
-                endRow,
-                instance.getCompiledPlan().getBaseScanMetadata(),
-                segmentClassifyColumnIndexes,
-                segmentClassifyColumnSizeShifts,
-                null
-        );
-        final PageFrame frame = walFrameCursor.next(0);
-        assert frame != null : "a commit reaching floorTs holds rows";
-        final long address = frame.getPageAddress(0);
-        long lowestTs = Long.MAX_VALUE;
-        for (long row = 0, rowCount = endRow - startRow; row < rowCount; row++) {
-            final long ts = Unsafe.getUnsafe().getLong(address + (row << 3));
-            if (ts >= floorTs && ts < lowestTs) {
-                lowestTs = ts;
-            }
+        if (startRow < 0 || endRow <= startRow || endRow > (Long.MAX_VALUE >> 4)) {
+            throw CairoException.critical(0)
+                    .put("invalid WAL commit row range [startRow=").put(startRow)
+                    .put(", endRow=").put(endRow).put(']');
         }
-        assert lowestTs != Long.MAX_VALUE : "a commit reaching floorTs holds a row at or above it";
-        return lowestTs;
+        final RecordMetadata baseMetadata = instance.getCompiledPlan().getBaseScanMetadata();
+        final CharSequence timestampColumnName = baseMetadata.getColumnName(baseMetadata.getTimestampIndex());
+        final CairoConfiguration configuration = engine.getConfiguration();
+        walPath.of(configuration.getDbRoot())
+                .concat(baseToken)
+                .concat(WAL_NAME_BASE).put(walId).slash().put(segmentId);
+        TableUtils.dFile(walPath, timestampColumnName);
+        final long requiredBytes = endRow << 4;
+        try {
+            walTimestampMem.of(configuration.getFilesFacade(), walPath.$(), 0, -1, MemoryTag.MMAP_TABLE_WAL_READER);
+            if (walTimestampMem.size() < requiredBytes) {
+                throw CairoException.critical(0)
+                        .put("WAL timestamp column file is too small [path=").put(walPath)
+                        .put(", expectedBytes=").put(requiredBytes)
+                        .put(", actualBytes=").put(walTimestampMem.size()).put(']');
+            }
+            final long address = walTimestampMem.getPageAddress(0);
+            long lowestTs = Long.MAX_VALUE;
+            for (long row = startRow; row < endRow; row++) {
+                final long ts = Unsafe.getUnsafe().getLong(address + (row << 4));
+                if (ts >= floorTs && ts < lowestTs) {
+                    lowestTs = ts;
+                }
+            }
+            assert lowestTs != Long.MAX_VALUE : "a commit reaching floorTs holds a row at or above it";
+            return lowestTs;
+        } finally {
+            walTimestampMem.close();
+        }
     }
 
     /**

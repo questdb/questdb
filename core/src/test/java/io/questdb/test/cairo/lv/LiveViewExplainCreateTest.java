@@ -221,6 +221,30 @@ public class LiveViewExplainCreateTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testExplainRejectsNonTimestampBaseTable() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE non_ts (id INT, v LONG, ts TIMESTAMP)");
+            final String message = "live view base table must have a designated timestamp";
+            final String[] selects = {
+                    "SELECT id, sum(v) OVER (ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) s FROM non_ts",
+                    "SELECT ts, sum(v) OVER (ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) s FROM non_ts TIMESTAMP(ts)"
+            };
+            for (String select : selects) {
+                for (String create : new String[]{
+                        PREFIX + select,
+                        PREFIX + "(" + select + ")",
+                        PREFIX + "( /* c */\n  " + select + "\n)"
+                }) {
+                    final String explain = "EXPLAIN " + create;
+                    final int pos = explain.indexOf("non_ts", "EXPLAIN ".length() + PREFIX.length());
+                    Assert.assertTrue(explain, pos > -1);
+                    assertRejectedAt(explain, pos, message);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testExplainRejectsWhatCreateRejects() throws Exception {
         assertMemoryLeak(() -> {
             createBase();
