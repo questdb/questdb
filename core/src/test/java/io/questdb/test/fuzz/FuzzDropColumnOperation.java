@@ -54,4 +54,9 @@ public class FuzzDropColumnOperation implements FuzzTransactionOperation {
         }
         return true;
     }
+
+    // in the letter case that the SQL of the drop uses
+    public String getColumnName() {
+        return columnName;
+    }
 }
