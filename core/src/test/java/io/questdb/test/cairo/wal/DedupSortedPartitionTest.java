@@ -26,12 +26,16 @@ package io.questdb.test.cairo.wal;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.PartitionCompactionScanJob;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.vm.api.MemoryCR;
+import io.questdb.std.datetime.Clock;
+import io.questdb.std.datetime.microtime.Micros;
+import io.questdb.std.datetime.microtime.MicrosecondClockImpl;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.test.AbstractCairoTest;
@@ -39,6 +43,8 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
+
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * The dedup sorted bit of a native partition in {@code _txn}: set while the rows of each timestamp are stored in
@@ -346,6 +352,77 @@ public class DedupSortedPartitionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSquashSplitPartitionsDedupKeyOrder() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 1024);
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MAX_SPLITS, 20);
+        assertMemoryLeak(() -> {
+            final TableToken token = createThreeSplitDaysWithMixedKeyOrder();
+
+            execute("ALTER TABLE x SQUASH PARTITIONS");
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
+
+            try (TableReader reader = engine.getReader(token)) {
+                Assert.assertEquals(4, reader.getPartitionCount());
+            }
+            // Day 1 ([true, false]) and Day 2 ([false, true]) must stay unmarked; Day 3 ([true, true]) keeps the bit.
+            assertSortedBits(token, false, false, true, false);
+            assertKeyOrder(token, 2);
+            assertResendDeduplicatesAllThreeDays(token);
+        });
+    }
+
+    @Test
+    public void testAutoSquashSplitPartitionsDedupKeyOrder() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 1024);
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MAX_SPLITS, 20);
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_HOT_COMMITS, 0);
+        assertMemoryLeak(() -> {
+            final TableToken token = createThreeSplitDaysWithMixedKeyOrder();
+            // Lowering the split cap triggers non-forced squashSplitPartitions on the next commit.
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MAX_SPLITS, 1);
+            execute("INSERT INTO x VALUES ('2024-01-05', 1, 'a', 1)");
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
+
+            try (TableReader reader = engine.getReader(token)) {
+                Assert.assertEquals(5, reader.getPartitionCount());
+            }
+            assertSortedBits(token, false, false, true, false, true);
+            assertKeyOrder(token, 2);
+            assertResendDeduplicatesAllThreeDays(token);
+        });
+    }
+
+    @Test
+    public void testCompactionMergeSplitPartitionsDedupKeyOrder() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 1024);
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MAX_SPLITS, 20);
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_HOT_COMMITS, 0);
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_IDLE_TIMEOUT, "1h");
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_CHECK_INTERVAL, "0ms");
+        assertMemoryLeak(() -> {
+            setCurrentMicros(1);
+            final TableToken token = createThreeSplitDaysWithMixedKeyOrder();
+
+            final AtomicLong ticks = new AtomicLong(MicrosecondClockImpl.INSTANCE.getTicks() + 2 * Micros.HOUR_MICROS);
+            final Clock idleClock = ticks::incrementAndGet;
+            try (PartitionCompactionScanJob job = new PartitionCompactionScanJob(engine, configuration.getFilesFacade(), idleClock)) {
+                job.run();
+            }
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
+
+            try (TableReader reader = engine.getReader(token)) {
+                Assert.assertEquals(4, reader.getPartitionCount());
+            }
+            assertSortedBits(token, false, false, true, false);
+            assertKeyOrder(token, 2);
+            assertResendDeduplicatesAllThreeDays(token);
+        });
+    }
+
+    @Test
     public void testTouchingTimestampAppendKeyOrder() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x (ts TIMESTAMP, k LONG, s SYMBOL, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, k, s)");
@@ -562,6 +639,80 @@ public class DedupSortedPartitionTest extends AbstractCairoTest {
                 """;
         execute(sql.replace("%s", "x"));
         drainWalQueue();
+    }
+
+    /**
+     * Creates a DEDUP WAL table with 3 split days plus a 4th anchor day:
+     * Day 1: [sorted, unsorted] (prefix rewritten in key order, split suffix still unsorted)
+     * Day 2: [unsorted, sorted] (prefix still unsorted, split suffix rewritten in key order)
+     * Day 3: [sorted, sorted] (both parts written under DEDUP)
+     * Day 4: [unsorted] (anchor written before DEDUP ENABLE)
+     */
+    private static TableToken createThreeSplitDaysWithMixedKeyOrder() throws Exception {
+        execute("CREATE TABLE x (ts TIMESTAMP, k LONG, s SYMBOL, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        final TableToken token = engine.verifyTableName("x");
+        // Days 1 and 2 written without dedup, 4 rows per timestamp in descending key order.
+        execute("INSERT INTO x SELECT dateadd('s', ((x - 1) / 4)::INT, '2024-01-01'::TIMESTAMP), 100_000 - x, 's' || (x % 3), x::INT FROM long_sequence(4000)");
+        execute("INSERT INTO x SELECT dateadd('s', ((x - 1) / 4)::INT, '2024-01-02'::TIMESTAMP), 100_000 - x, 's' || (x % 3), x::INT FROM long_sequence(4000)");
+        execute("INSERT INTO x VALUES ('2024-01-04', 1, 'a', 1)");
+        drainWalQueue();
+
+        execute("ALTER TABLE x DEDUP ENABLE UPSERT KEYS(ts, k, s)");
+        drainWalQueue();
+        assertSortedBits(token, false, false, false);
+
+        // Day 3 written after DEDUP ENABLE so it starts in key order.
+        execute("INSERT INTO x SELECT dateadd('s', ((x - 1) / 4)::INT, '2024-01-03'::TIMESTAMP), 100_000 - x, 's' || (x % 3), x::INT FROM long_sequence(4000)");
+        drainWalQueue();
+        assertSortedBits(token, false, false, true, false);
+
+        // Split each of the first three days near the end (00:16:30).
+        execute("INSERT INTO x VALUES ('2024-01-01T00:16:30', 7, 'a', -1)");
+        execute("INSERT INTO x VALUES ('2024-01-02T00:16:30', 7, 'a', -1)");
+        execute("INSERT INTO x VALUES ('2024-01-03T00:16:30', 7, 'a', -1)");
+        drainWalQueue();
+        assertSortedBits(token, false, false, false, false, true, true, false);
+
+        // Rewrite ONLY Day 1's first split folder (span 00:00:00..00:16:29) so Day 1 becomes [true, false].
+        execute("INSERT INTO x VALUES ('2024-01-01T00:00:00', -1, 'a', -2), ('2024-01-01T00:16:29', -1, 'a', -3)");
+        // Rewrite ONLY Day 2's second split folder (span 00:16:30..00:16:39) so Day 2 becomes [false, true].
+        execute("INSERT INTO x VALUES ('2024-01-02T00:16:30', -1, 'a', -2), ('2024-01-02T00:16:39', -1, 'a', -3)");
+        drainWalQueue();
+        assertSortedBits(token, true, false, false, true, true, true, false);
+        return token;
+    }
+
+    private void assertResendDeduplicatesAllThreeDays(TableToken token) throws Exception {
+        // Re-send existing keys from the unsorted regions of Day 1 (suffix at 00:16:35) and Day 2 (prefix at 00:00:05),
+        // as well as Day 3 (sorted). A false dedup-sorted bit on Day 1 or Day 2 would let the two-pointer merge miss
+        // the existing key and store duplicates.
+        // At second S (0-based), x in [4*S+1 .. 4*S+4] has k = 100_000 - x, s = 's' || (x % 3).
+        // Day 1 suffix: S = 995 (00:16:35) -> x = 3984, k = 96016, s = 's0' (smallest k at that timestamp, stored last).
+        // Day 2 prefix: S = 5 (00:00:05) -> x = 24, k = 99976, s = 's0' (smallest k at that timestamp, stored last).
+        // Day 3 sorted: S = 500 (00:08:20) -> x = 2004, k = 97996, s = 's0'.
+        execute("INSERT INTO x VALUES " +
+                "('2024-01-01T00:16:35', 96016, 's0', 777001)," +
+                "('2024-01-02T00:00:05', 99976, 's0', 777002)," +
+                "('2024-01-03T00:08:20', 97996, 's0', 777003)");
+        drainWalQueue();
+        Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
+
+        assertQuery("SELECT count() FROM (SELECT ts, k, s, count() c FROM x GROUP BY ts, k, s) WHERE c > 1")
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .returns("count\n0\n");
+        assertQuery("SELECT ts, k, s, v FROM x WHERE v >= 777000 ORDER BY ts")
+                .noLeakCheck()
+                .inferTimestamp()
+                .inferRandomAccess()
+                .sizeMayVary()
+                .returns("""
+                        ts\tk\ts\tv
+                        2024-01-01T00:16:35.000000Z\t96016\ts0\t777001
+                        2024-01-02T00:00:05.000000Z\t99976\ts0\t777002
+                        2024-01-03T00:08:20.000000Z\t97996\ts0\t777003
+                        """);
     }
 
     private void assertOracle() throws Exception {
