@@ -776,7 +776,7 @@ final class JoinOperatorPlanning implements Mutable {
                 throw SqlException.position(step.getPosition()).put("right side of window join must be a table, not sub-query");
             }
             step.setAlgorithm(!isParallel ? WindowJoinStep.Algorithm.SERIAL
-                    : isFilterStolen ? WindowJoinStep.Algorithm.PARALLEL_STOLEN_FILTER : WindowJoinStep.Algorithm.PARALLEL,
+                            : isFilterStolen ? WindowJoinStep.Algorithm.PARALLEL_STOLEN_FILTER : WindowJoinStep.Algorithm.PARALLEL,
                     isWindowJoinVectorized(step));
         }
     }
