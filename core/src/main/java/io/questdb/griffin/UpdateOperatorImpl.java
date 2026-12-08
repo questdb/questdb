@@ -94,6 +94,9 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
         this.tableWriter = tableWriter;
         this.rootLen = rootLen;
         this.purgingOperator = purgingOperator;
+        // The builder keeps its default NOSYNC commit mode: the update rebuilds its indexes under new column name
+        // txns, and under SYNC finishPartitionUpdate() fsyncs the partition directory before the commit that names
+        // them.
         this.indexBuilder = new IndexBuilder(configuration);
         this.dataAppendPageSize = tableWriter.getDataAppendPageSize();
         this.fileOpenOpts = configuration.getWriterFileOpenOpts();
