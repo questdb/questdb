@@ -110,7 +110,7 @@ public class WalApplyDeltaBlockTest extends AbstractCairoTest {
                         assertEquals(firstSeqTxn == seqTxn, rowTxnOffsetsAddr == 0);
                         final int rows = (int) (srcOooHi - srcOooLo + 1);
                         final long valuesAddr = o3Columns.getQuick(TableWriter.getPrimaryColumnIndex(0)).addressOf(0);
-                        final Publication publication = new Publication(partitionTimestamp, firstSeqTxn, seqTxn, rows);
+                        final Publication publication = new Publication(partitionTimestamp, srcOooLo, firstSeqTxn, seqTxn, rows);
                         for (int r = 0; r < rows; r++) {
                             final long row = srcOooLo + r;
                             // The timestamp index holds (timestamp, row) pairs
@@ -319,6 +319,41 @@ public class WalApplyDeltaBlockTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testSortedBlockWritingNativeThenDeltaPartition() throws Exception {
+        assertMemoryLeak(() -> {
+            // Only 2020-01-05 is delta-active. Its slice of the sorted block starts after the rows of the native
+            // 2020-01-01, whose transactions come in another order.
+            final long applied = createTableOfThreePartitions("native_then_delta", 4);
+            insertOverlappingIntoDays1And5("native_then_delta");
+            drainWalQueue();
+            assertEquals(1, publications.size());
+            final Publication publication = publications.getQuick(0);
+            assertEquals(DAY_2020_01_01 + 4 * DAY_MICROS, publication.partitionTimestamp);
+            assertEquals(5, publication.srcOooLo);
+            assertPublication(publication, applied + 1, applied + 5, 10, applied);
+        });
+    }
+
+    @Test
+    public void testSortedBlockWritingTwoDeltaPartitions() throws Exception {
+        assertMemoryLeak(() -> {
+            // The slice of 2020-01-05 starts after the rows of 2020-01-01, whose transactions come in another order
+            final long applied = createTableOfThreePartitions("two_delta", 0, 4);
+            insertOverlappingIntoDays1And5("two_delta");
+            drainWalQueue();
+            assertEquals(2, publications.size());
+            final Publication first = publications.getQuick(0);
+            assertEquals(DAY_2020_01_01, first.partitionTimestamp);
+            assertEquals(0, first.srcOooLo);
+            assertPublication(first, applied + 1, applied + 5, 5, applied);
+            final Publication second = publications.getQuick(1);
+            assertEquals(DAY_2020_01_01 + 4 * DAY_MICROS, second.partitionTimestamp);
+            assertEquals(5, second.srcOooLo);
+            assertPublication(second, applied + 1, applied + 5, 10, applied);
+        });
+    }
+
     /**
      * Checks a publication's bounds and rows: timestamp order with equal timestamps in transaction order, each
      * row's transaction the one its value names, and every row inside the bounds.
@@ -356,6 +391,22 @@ public class WalApplyDeltaBlockTest extends AbstractCairoTest {
         }
     }
 
+    // A table with partitions on 2020-01-01, 2020-01-05 and the native last 2020-01-10, of which those at the given
+    // day offsets from 2020-01-01 are delta-active; returns the applied seqTxn.
+    private static long createTableOfThreePartitions(String name, int... deltaDayOffsets) throws Exception {
+        execute("CREATE TABLE " + name + " (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("INSERT INTO " + name + " VALUES (-1, '2020-01-01T00:00:00'), (-2, '2020-01-05T00:00:00'), (-3, '2020-01-10T00:00:00')");
+        drainWalQueue();
+        try (TableWriter writer = getWriter(name)) {
+            for (int dayOffset : deltaDayOffsets) {
+                writer.getTxWriter().setPartitionDeltaActiveByTimestamp(DAY_2020_01_01 + dayOffset * DAY_MICROS);
+            }
+            writer.bumpPartitionTableVersion();
+            writer.commit();
+            return writer.getSeqTxn();
+        }
+    }
+
     // One WAL transaction, the test's k-th, with rows at the given minutes of 2020-01-01.
     private static void insert(String table, int k, long... minutes) throws Exception {
         final StringBuilder sql = new StringBuilder("INSERT INTO ").append(table).append(" VALUES ");
@@ -376,6 +427,15 @@ public class WalApplyDeltaBlockTest extends AbstractCairoTest {
     private static void insertRows(String table, int k, int rows, long afterSecond) throws Exception {
         execute("INSERT INTO " + table + " SELECT (" + k * 100 + " + x % 100)::INT, (" + DAY_2020_01_01
                 + " + (" + afterSecond + " + x) * 1_000_000)::TIMESTAMP FROM long_sequence(" + rows + ")");
+    }
+
+    // Transactions 0 to 4, which overlap, so their block sorts. Each writes one row of 2020-01-01, where the sort
+    // orders them 4 to 0, and two of 2020-01-05, where it orders them 0 to 4, then 4 to 0.
+    private static void insertOverlappingIntoDays1And5(String table) throws Exception {
+        final long day5 = 4 * DAY_MICROS / MINUTE_MICROS;
+        for (int k = 0; k < 5; k++) {
+            insert(table, k, 50 - k, day5 + k, day5 + 30 - 2L * k);
+        }
     }
 
     private void assertLastPartitionTakesNoFastAppend() throws Exception {
@@ -412,11 +472,14 @@ public class WalApplyDeltaBlockTest extends AbstractCairoTest {
         final long partitionTimestamp;
         final long seqTxn;
         final long[] seqTxns;
+        // The slice's first row in the block's O3 rows
+        final long srcOooLo;
         final long[] timestamps;
         final int[] values;
 
-        Publication(long partitionTimestamp, long firstSeqTxn, long seqTxn, int rows) {
+        Publication(long partitionTimestamp, long srcOooLo, long firstSeqTxn, long seqTxn, int rows) {
             this.partitionTimestamp = partitionTimestamp;
+            this.srcOooLo = srcOooLo;
             this.firstSeqTxn = firstSeqTxn;
             this.seqTxn = seqTxn;
             this.seqTxns = new long[rows];
@@ -427,6 +490,7 @@ public class WalApplyDeltaBlockTest extends AbstractCairoTest {
         @Override
         public String toString() {
             return "publication [seqTxn=" + firstSeqTxn + ".." + seqTxn
+                    + ", srcOooLo=" + srcOooLo
                     + ", values=" + Arrays.toString(values)
                     + ", seqTxns=" + Arrays.toString(seqTxns) + ']';
         }
