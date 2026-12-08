@@ -973,6 +973,45 @@ public class SqlOptimiser implements Mutable {
         return baseModel.getFillStride() != null && hasNonNoneFill(baseModel.getFillValues());
     }
 
+    // Whether constNode is a canonical base-10 INT literal (either a non-negative CONSTANT such as 0 or 42, or
+    // unary minus over a positive INT CONSTANT such as -42; no underscores, leading zeros, 'L' suffix, or
+    // Numbers.INT_NULL). WhereClauseParser looks up indexed SYMBOL constants by token text verbatim, while
+    // EqSymLongFunctionFactory formats the parsed integer, so only canonical INT literals match identically on
+    // indexed and unindexed SYMBOL columns.
+    private static boolean isCanonicalIntConstant(ExpressionNode constNode) {
+        if (constNode.type == CONSTANT) {
+            return isCanonicalNonNegativeInt(constNode.token);
+        }
+        if (constNode.type == OPERATION
+                && constNode.paramCount == 1
+                && Chars.equals(constNode.token, '-')
+                && constNode.rhs.type == CONSTANT) {
+            final CharSequence token = constNode.rhs.token;
+            return !Chars.equals(token, '0') && isCanonicalNonNegativeInt(token);
+        }
+        return false;
+    }
+
+    private static boolean isCanonicalNonNegativeInt(CharSequence token) {
+        final int len = token.length();
+        assert len > 0;
+        if (token.charAt(0) == '0') {
+            return len == 1;
+        }
+        for (int i = 0; i < len; i++) {
+            final char c = token.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        try {
+            Numbers.parseInt(token);
+            return true;
+        } catch (NumericException e) {
+            return false;
+        }
+    }
+
     // Returns true when every leaf in the expression tree is a literal constant
     // (no function calls, bind variables, or column references). Used to decide
     // whether a constWhereClause can be evaluated at compile time by the code
@@ -986,39 +1025,6 @@ public class SqlOptimiser implements Mutable {
             case ExpressionNode.OPERATION -> isCompileTimeConstant(node.lhs) && isCompileTimeConstant(node.rhs);
             default -> false;
         };
-    }
-
-    // Whether every text type compares with the constant as text: a text literal, or a bind variable of a text type.
-    // A bind variable without a type takes the type that the first function FunctionParser parses it in gives it, and
-    // a comparison with a text column, which both the original predicate and its copy are, gives it STRING. A named
-    // bind variable without a value fails the compilation either way.
-    private static boolean isTextConstant(ExpressionNode constNode, @Nullable BindVariableService bindVariableService) {
-        if (constNode.type == CONSTANT) {
-            return Chars.isQuoted(constNode.token);
-        }
-        if (constNode.type != BIND_VARIABLE || bindVariableService == null) {
-            return false;
-        }
-        final CharSequence token = constNode.token;
-        final Function variable;
-        if (token.charAt(0) == ':') {
-            variable = bindVariableService.getFunction(token);
-        } else {
-            try {
-                final int index = Numbers.parseInt(token, 1, token.length());
-                if (index < 1) {
-                    return false;
-                }
-                variable = bindVariableService.getFunction(index - 1);
-            } catch (NumericException e) {
-                return false;
-            }
-        }
-        if (variable == null) {
-            return true;
-        }
-        final int type = variable.getType();
-        return ColumnType.isString(type) || ColumnType.isVarchar(type) || ColumnType.isChar(type);
     }
 
     private static boolean hasTimeSeriesJoin(IQueryModel model) {
@@ -1138,6 +1144,49 @@ public class SqlOptimiser implements Mutable {
         return countDistinctExpr.rhs.type == LITERAL
                 && nested.getAliasToColumnMap().get(countDistinctExpr.rhs.token) != null
                 && nested.getAliasToColumnMap().get(countDistinctExpr.rhs.token).getColumnType() == ColumnType.SYMBOL;
+    }
+
+    // Whether every text type compares with the constant as text: a text literal, a cast to a text type,
+    // a text runtime-constant function (current_user / session_user), or a bind variable of a text type.
+    // An untyped indexed bind variable takes its type from the first predicate FunctionParser parses it in
+    // (typically STRING for a comparison with a text column). A named bind variable without a value fails
+    // compilation either way.
+    private static boolean isTextConstant(ExpressionNode constNode, @Nullable BindVariableService bindVariableService) {
+        if (constNode.type == CONSTANT) {
+            return Chars.isQuoted(constNode.token);
+        }
+        if (constNode.type == FUNCTION) {
+            if (isCastKeyword(constNode.token)) {
+                assert constNode.paramCount == 2 && constNode.rhs != null && constNode.rhs.type == CONSTANT;
+                final int type = ColumnType.typeOf(constNode.rhs.token);
+                return ColumnType.isSymbolOrStringOrVarchar(type) || ColumnType.isChar(type);
+            }
+            return Chars.equalsIgnoreCase(constNode.token, "current_user")
+                    || Chars.equalsIgnoreCase(constNode.token, "session_user");
+        }
+        if (constNode.type != BIND_VARIABLE || bindVariableService == null) {
+            return false;
+        }
+        final CharSequence token = constNode.token;
+        final Function variable;
+        if (token.charAt(0) == ':') {
+            variable = bindVariableService.getFunction(token);
+        } else {
+            try {
+                final int index = Numbers.parseInt(token, 1, token.length());
+                if (index < 1) {
+                    return false;
+                }
+                variable = bindVariableService.getFunction(index - 1);
+            } catch (NumericException e) {
+                return false;
+            }
+        }
+        if (variable == null) {
+            return true;
+        }
+        final int type = variable.getType();
+        return ColumnType.isString(type) || ColumnType.isVarchar(type) || ColumnType.isChar(type);
     }
 
     /**
@@ -6813,13 +6862,7 @@ public class SqlOptimiser implements Mutable {
             if (ast == null || ast.type != LITERAL || model == null) {
                 return -1;
             }
-            column = findOutputColumn(model, ast.token);
-            if (column == null) {
-                final CharSequence alias = model.getColumnNameToAliasMap().get(ast.token);
-                if (alias != null) {
-                    column = model.getAliasToColumnMap().get(alias);
-                }
-            }
+            return getSourceColumnType(model, ast.token);
         }
         return column != null ? column.getColumnType() : -1;
     }
@@ -7834,10 +7877,11 @@ public class SqlOptimiser implements Mutable {
      *     {@code '2024-01-01'::TIMESTAMP}.</li>
      *     <li>A TIMESTAMP reads the number 1000 as microseconds, a TIMESTAMP_NS as nanoseconds.</li>
      * </ul>
-     * A text column therefore takes the copy of a text constant only, which every text type compares as text, and
-     * a timestamp the copy of a constant only from a timestamp of its own precision. A join key pairs two columns of
-     * one type otherwise, so the type of either column decides, while the optimiser may not have resolved the
-     * other. A regular expression matches the text of every text type the same way.
+     * A text column therefore takes the copy of a text constant only, which every text type compares as text
+     * (or a canonical INT literal when both columns are SYMBOL), and a timestamp the copy of a constant only from
+     * a timestamp of its own precision. A join key pairs two columns of one type otherwise, so the type of either
+     * column decides, while the optimiser may not have resolved the other. A regular expression matches the text
+     * of every text type the same way.
      */
     private boolean isTransitiveFilterTypeSafe(
             ObjList<IQueryModel> joinModels,
@@ -7855,6 +7899,11 @@ public class SqlOptimiser implements Mutable {
         final int sourceType = getJoinColumnType(joinModels, sourceIndex, sourceName);
         final int targetType = getJoinColumnType(joinModels, targetIndex, targetName);
         if (ColumnType.isSymbolOrStringOrVarchar(sourceType) || ColumnType.isSymbolOrStringOrVarchar(targetType)) {
+            if (sourceType == ColumnType.SYMBOL
+                    && targetType == ColumnType.SYMBOL
+                    && isCanonicalIntConstant(constNode)) {
+                return true;
+            }
             return isTextConstant(constNode, sqlExecutionContext.getBindVariableService());
         }
         if ((sourceType >= 0 && ColumnType.isTimestamp(sourceType))
@@ -13002,9 +13051,11 @@ public class SqlOptimiser implements Mutable {
                 tsFloorFunc.args.add(tsFloorTsParam);
                 tsFloorFunc.args.add(tsFloorIntervalParam);
 
+                final int timestampType = getSourceColumnType(nested, timestampColumn);
+                final int bucketType = ColumnType.isTimestamp(timestampType) ? timestampType : -1;
                 model.getBottomUpColumns().setQuick(
                         timestampPos,
-                        queryColumnPool.next().of(timestampAlias, tsFloorFunc)
+                        queryColumnPool.next().of(timestampAlias, tsFloorFunc, true, bucketType)
                 );
 
                 // The node that becomes the bucket column of the group-by model.

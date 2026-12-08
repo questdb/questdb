@@ -193,13 +193,39 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .withPlanContaining("filter: sym='x'", "filter: vk='x'")
                     .returns("sym\tvk\n");
 
-            // A regular expression matches the text of every text type the same way.
+            // A regular expression matches the text of every text type the same way, including on
+            // computed text columns and expression patterns.
             assertQuery("SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym ~ '4'")
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("filter: sym ~ 4", "filter: vk ~ 4")
                     .returns("""
                             sym\tvk
+                            -42\t-42
+                            """);
+            assertQuery("SELECT a.vk, b.vk FROM (SELECT concat(vk, '') vk FROM r) a JOIN (SELECT concat(vk, '') vk FROM r) b ON a.vk = b.vk WHERE a.vk ~ '4'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlan("""
+                            SelectedRecord
+                                Hash Join Light
+                                  condition: vk=a.vk
+                                    Filter filter: vk ~ 4
+                                        VirtualRecord
+                                          functions: [concat([vk,''])]
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: r
+                                    Hash
+                                        Filter filter: vk ~ 4
+                                            VirtualRecord
+                                              functions: [concat([vk,''])]
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: r
+                            """)
+                    .returns("""
+                            vk\tvk1
                             -42\t-42
                             """);
         });
@@ -316,6 +342,19 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .withPlanContaining("filter: sym='7'")
                     .returns("vk\tsym\n");
 
+            // Base text column paired with a computed text column: numeric constant must not copy onto
+            // the computed side, which would fail to cast non-numeric rows such as 'x'.
+            execute("CREATE TABLE l_txt (vk VARCHAR)");
+            execute("INSERT INTO l_txt VALUES ('-42'), ('x')");
+            assertQuery("SELECT a.sym, b.vk FROM r a JOIN (SELECT concat(vk, '') vk FROM l_txt) b ON a.sym = b.vk WHERE a.sym = -42")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("filter: vk")
+                    .returns("""
+                            sym\tvk
+                            -42\t-42
+                            """);
+
             // A timestamp pairs with a computed timestamp of either precision, so nothing copies.
             assertQuery("SELECT a.ts, b.ts FROM l a JOIN (SELECT dateadd('h', 0, ts) ts FROM r) b ON a.ts = b.ts WHERE a.ts = '2024-01-01'")
                     .noLeakCheck()
@@ -348,6 +387,21 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .returns("""
                             ts\tts1
                             2024-01-01T00:00:00.000000Z\t2024-01-01T00:00:00.000000Z
+                            """);
+
+            // TIMESTAMP_NS paired with a computed TIMESTAMP column must not copy numeric constants.
+            execute("CREATE TABLE l_us (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE r_ns (ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO l_us VALUES (1_000), (2_000)");
+            execute("INSERT INTO r_ns VALUES (1_000), (1_000_000)");
+            assertQuery("SELECT r_ns.ts, b.ts FROM r_ns JOIN (SELECT dateadd('h', 0, ts) ts FROM l_us) b ON r_ns.ts = b.ts WHERE r_ns.ts = 1_000_000")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanNotContaining("filter: ts", "Interval forward scan on: l_us")
+                    .returns("""
+                            ts\tts1
+                            1970-01-01T00:00:00.001000000Z\t1970-01-01T00:00:00.001000Z
                             """);
         });
     }
@@ -649,20 +703,364 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
         });
     }
 
-    private void assertFusedAndOrdinary(String query, String expected) throws Exception {
-        try {
-            for (boolean isFused : new boolean[]{true, false}) {
-                sqlExecutionContext.setParallelHashJoinGroupByEnabled(isFused);
-                final String operator = "Hash Join Group By";
-                if (isFused) {
-                    assertQuery(query).noLeakCheck().noRandomAccess().expectSize().withPlanContaining(operator).returns(expected);
+    @Test
+    public void testCanonicalIntConstantCopiedBetweenSymbolKeys() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE l (sym SYMBOL)");
+            execute("CREATE TABLE r (sym SYMBOL)");
+            execute("CREATE TABLE r_idx (sym SYMBOL INDEX)");
+            final String rows = """
+                    INSERT INTO %s VALUES
+                        ('0'), ('42'), ('-42'), ('1000'), ('042'), ('-0'), ('2147483647'), ('-2147483647'),
+                        ('2147483648'), ('-2147483648'), ('x'), (null)
+                    """;
+            execute(String.format(rows, "l"));
+            execute(String.format(rows, "r"));
+            execute(String.format(rows, "r_idx"));
+
+            // Canonical INT literals copy between SYMBOL = SYMBOL keys on both indexed and unindexed tables.
+            for (String literal : new String[]{"0", "42", "-42", "2147483647", "-2147483647"}) {
+                final String expected = "sym\tsym1\n" + literal + "\t" + literal + "\n";
+                assertQuery("SELECT l.sym, r.sym FROM l JOIN r ON l.sym = r.sym WHERE l.sym = " + literal)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlan("SelectedRecord\n" +
+                                "    Hash Join Light\n" +
+                                "      condition: r.sym=l.sym\n" +
+                                "      symbolKeyJoin: true\n" +
+                                "        Async JIT Filter workers: 1\n" +
+                                "          filter: sym='" + literal + "'\n" +
+                                "            PageFrame\n" +
+                                "                Row forward scan\n" +
+                                "                Frame forward scan on: l\n" +
+                                "        Hash\n" +
+                                "            Async JIT Filter workers: 1\n" +
+                                "              filter: sym='" + literal + "'\n" +
+                                "                PageFrame\n" +
+                                "                    Row forward scan\n" +
+                                "                    Frame forward scan on: r\n")
+                        .returns(expected);
+                if (literal.charAt(0) == '-') {
+                    // Unary minus is an OPERATION node, so r_idx falls back to Async JIT Filter rather than index scan.
+                    assertQuery("SELECT l.sym, r_idx.sym FROM l JOIN r_idx ON l.sym = r_idx.sym WHERE l.sym = " + literal)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .withPlan("SelectedRecord\n" +
+                                    "    Hash Join Light\n" +
+                                    "      condition: r_idx.sym=l.sym\n" +
+                                    "      symbolKeyJoin: true\n" +
+                                    "        Async JIT Filter workers: 1\n" +
+                                    "          filter: sym='" + literal + "'\n" +
+                                    "            PageFrame\n" +
+                                    "                Row forward scan\n" +
+                                    "                Frame forward scan on: l\n" +
+                                    "        Hash\n" +
+                                    "            Async JIT Filter workers: 1\n" +
+                                    "              filter: sym='" + literal + "'\n" +
+                                    "                PageFrame\n" +
+                                    "                    Row forward scan\n" +
+                                    "                    Frame forward scan on: r_idx\n")
+                            .returns(expected);
                 } else {
-                    assertQuery(query).noLeakCheck().noRandomAccess().expectSize().withPlanNotContaining(operator).returns(expected);
+                    assertQuery("SELECT l.sym, r_idx.sym FROM l JOIN r_idx ON l.sym = r_idx.sym WHERE l.sym = " + literal)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .withPlanContaining("Index forward scan on: sym deferred: true\n                  filter: sym='" + literal + "'")
+                            .returns(expected);
                 }
             }
-        } finally {
-            sqlExecutionContext.setParallelHashJoinGroupByEnabled(configuration.isSqlParallelHashJoinGroupByEnabled());
-        }
+
+            // Non-canonical or out-of-INT-range numeric literals do not copy because WhereClauseParser
+            // looks up indexed symbols by verbatim token text while EqSymLong formats the parsed value.
+            final String[][] nonCanonical = {
+                    {"1_000", "1000\t1000\n"},
+                    {"042", "42\t42\n"},
+                    {"-0", "0\t0\n"},
+                    {"42L", "42\t42\n"},
+                    {"2147483648", "2147483648\t2147483648\n"},
+                    {"-2147483648", "-2147483648\t-2147483648\n"},
+                    {"1 + 41", "42\t42\n"},
+                    {"~(-43)", "42\t42\n"},
+                    {"-(40 + 2)", "-42\t-42\n"}
+            };
+            for (String[] pair : nonCanonical) {
+                final String literal = pair[0];
+                final String expected = "sym\tsym1\n" + pair[1];
+                assertQuery("SELECT l.sym, r_idx.sym FROM l JOIN r_idx ON l.sym = r_idx.sym WHERE l.sym = " + literal)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanNotContaining("Index forward scan on: sym")
+                        .returns(expected);
+            }
+            assertExceptionNoLeakCheck(
+                    "SELECT l.sym, r_idx.sym FROM l JOIN r_idx ON l.sym = r_idx.sym WHERE l.sym = 42.0",
+                    75,
+                    "there is no matching operator `=` with the argument types: SYMBOL = DOUBLE"
+            );
+        });
+    }
+
+    @Test
+    public void testJoinSubqueryNonFirstTableColumnTypeResolved() throws Exception {
+        assertMemoryLeak(() -> {
+            // x deliberately omits k and ts so resolving a.ts and a.k must inspect non-first table y.
+            execute("CREATE TABLE x (id INT, x_ts TIMESTAMP) TIMESTAMP(x_ts) PARTITION BY DAY");
+            execute("CREATE TABLE y (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE r (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO x VALUES
+                        (1, '2024-02-20T00:00:00.000000Z'),
+                        (2, '2024-02-21T00:00:00.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO y VALUES
+                        (1, 1, '2024-02-20T00:00:00.000000Z'),
+                        (2, 2, '2024-02-21T00:00:00.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO r VALUES
+                        (1, '2024-02-20T00:00:00.000000Z'),
+                        (2, '2024-02-21T00:00:00.000000Z')
+                    """);
+
+            final String tsExpected = """
+                    ts\tts1
+                    2024-02-20T00:00:00.000000Z\t2024-02-20T00:00:00.000000Z
+                    """;
+            // Non-first table's timestamp column in a join subquery preserves interval pruning on r.
+            assertQuery("""
+                    SELECT a.ts, r.ts
+                    FROM (SELECT y.ts FROM x JOIN y ON x.id = y.id) a
+                    JOIN r ON a.ts = r.ts
+                    WHERE a.ts = '2024-02-20'""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("Interval forward scan on: r")
+                    .returns(tsExpected);
+
+            // Reverse order preserves interval pruning into y inside the join subquery.
+            assertQuery("""
+                    SELECT a.ts, r.ts
+                    FROM r
+                    JOIN (SELECT y.ts FROM x JOIN y ON x.id = y.id) a ON r.ts = a.ts
+                    WHERE r.ts = '2024-02-20'""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .timestamp("ts1")
+                    .withPlanContaining("Interval forward scan on: y")
+                    .returns(tsExpected);
+
+            // Two join subqueries on INT = INT push the filter into both inner tables.
+            assertQuery("""
+                    SELECT a.k, b.k
+                    FROM (SELECT y.k FROM x JOIN y ON x.id = y.id) a
+                    JOIN (SELECT y.k FROM x JOIN y ON x.id = y.id) b ON a.k = b.k
+                    WHERE a.k = 1""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("filter: k=1")
+                    .returns("""
+                            k\tk1
+                            1\t1
+                            """);
+
+            // Shadowed column: inner join first table x has TIMESTAMP while projected y_ns.ts is TIMESTAMP_NS.
+            // Resolving y_ns.ts via getSourceColumnType keeps the numeric filter on r (TIMESTAMP) from
+            // copying onto y_ns (TIMESTAMP_NS) and dropping the matching row.
+            execute("CREATE TABLE x_us (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE y_ns (id INT, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE r_us (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO x_us VALUES (1, 9_999)");
+            execute("INSERT INTO y_ns VALUES (1, 1_000_000)");
+            execute("INSERT INTO r_us VALUES (1_000)");
+            assertQuery("""
+                    SELECT r_us.ts, a.ts
+                    FROM r_us
+                    JOIN (SELECT y_ns.ts ts FROM x_us JOIN y_ns ON x_us.id = y_ns.id) a ON r_us.ts = a.ts
+                    WHERE r_us.ts = 1_000""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .timestamp("ts")
+                    .withPlanNotContaining("Interval forward scan on: y_ns")
+                    .returns("""
+                            ts\tts1
+                            1970-01-01T00:00:00.001000Z\t1970-01-01T00:00:00.001000000Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testSampleByTimestampCopiedAcrossMatchingPrecision() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE l (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE r (val INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO l VALUES
+                        (10, '2024-02-20T01:00:00.000000Z'),
+                        (20, '2024-02-21T01:00:00.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO r VALUES
+                        (100, '2024-02-20T00:00:00.000000Z'),
+                        (200, '2024-02-21T00:00:00.000000Z')
+                    """);
+
+            // Calendar-aligned SAMPLE BY preserves the TIMESTAMP column type, keeping interval pruning on r.
+            assertQuery("""
+                    SELECT a.ts, a.v, b.val
+                    FROM (SELECT ts, avg(x) v FROM l SAMPLE BY 1d) a
+                    JOIN r b ON a.ts = b.ts
+                    WHERE a.ts = '2024-02-20'""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: r")
+                    .returns("""
+                            ts\tv\tval
+                            2024-02-20T00:00:00.000000Z\t10.0\t100
+                            """);
+
+            // Same for TIMESTAMP_NS tables.
+            execute("CREATE TABLE l_ns (x INT, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE r_ns (val INT, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO l_ns VALUES
+                        (10, '2024-02-20T01:00:00.000000000Z'),
+                        (20, '2024-02-21T01:00:00.000000000Z')
+                    """);
+            execute("""
+                    INSERT INTO r_ns VALUES
+                        (100, '2024-02-20T00:00:00.000000000Z'),
+                        (200, '2024-02-21T00:00:00.000000000Z')
+                    """);
+            assertQuery("""
+                    SELECT a.ts, a.v, b.val
+                    FROM (SELECT ts, avg(x) v FROM l_ns SAMPLE BY 1d) a
+                    JOIN r_ns b ON a.ts = b.ts
+                    WHERE a.ts = '2024-02-20'""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: r_ns")
+                    .returns("""
+                            ts\tv\tval
+                            2024-02-20T00:00:00.000000000Z\t10.0\t100
+                            """);
+
+            // Cross-precision SAMPLE BY (TIMESTAMP) joined with TIMESTAMP_NS still blocks numeric pushdown.
+            assertQuery("""
+                    SELECT a.ts, a.v, b.val
+                    FROM (SELECT ts, avg(x) v FROM l SAMPLE BY 1d) a
+                    JOIN r_ns b ON a.ts = b.ts
+                    WHERE a.ts = 1_708_387_200_000_000""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanNotContaining("Interval forward scan on: r_ns")
+                    .returns("""
+                            ts\tv\tval
+                            2024-02-20T00:00:00.000000Z\t10.0\t100
+                            """);
+
+            // SAMPLE BY over a computed designated timestamp leaves bucketType unresolved (-1) and
+            // does not copy onto the joined table.
+            assertQuery("""
+                    SELECT a.ts, a.v, b.val
+                    FROM (SELECT ts, avg(x) v FROM (SELECT dateadd('h', 0, ts) ts, x FROM l) TIMESTAMP(ts) SAMPLE BY 1d) a
+                    JOIN r b ON a.ts = b.ts
+                    WHERE a.ts = '2024-02-20'""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanNotContaining("Interval forward scan on: r")
+                    .returns("""
+                            ts\tv\tval
+                            2024-02-20T00:00:00.000000Z\t10.0\t100
+                            """);
+        });
+    }
+
+    @Test
+    public void testTextCastAndCurrentUserCopiedAcrossTextKey() throws Exception {
+        assertMemoryLeak(() -> {
+            createSymbolVarcharTables();
+            execute("CREATE TABLE r_sym (sym SYMBOL INDEX)");
+            execute("INSERT INTO r_sym VALUES ('42'), ('s2'), ('042'), ('x')");
+
+            final String expected = """
+                    sym\tvk
+                    42\t42
+                    """;
+            // Explicit casts to text types copy across SYMBOL = VARCHAR and SYMBOL = SYMBOL keys.
+            for (String expr : new String[]{"'42'::VARCHAR", "cast('42' as STRING)", "'42'::SYMBOL", "42::VARCHAR"}) {
+                assertQuery("SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym = " + expr)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining("filter: vk='42'")
+                        .returns(expected);
+                assertQuery("SELECT l.sym, r_sym.sym FROM l JOIN r_sym ON l.sym = r_sym.sym WHERE l.sym = " + expr)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining("Index forward scan on: sym deferred: true\n                  filter: sym='42'")
+                        .returns("""
+                                sym\tsym1
+                                42\t42
+                                """);
+            }
+
+            // Cast to CHAR copies as text without throwing on non-numeric rows.
+            assertQuery("SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym = 'x'::CHAR")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("filter: vk='x'")
+                    .returns("sym\tvk\n");
+
+            // Cast of a bind variable to VARCHAR copies even when the bind variable is INT.
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 42);
+            assertQuery("SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym = $1::VARCHAR")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("filter: vk=$0::int::varchar")
+                    .returns(expected);
+
+            // Runtime-constant text functions current_user() and session_user() copy onto the slave.
+            for (String fn : new String[]{"current_user()", "session_user()"}) {
+                assertQuery("SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym = " + fn)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining("filter: " + fn + "=vk")
+                        .returns("sym\tvk\n");
+            }
+
+            // Cast to a non-text type (INT) and non-text runtime constant (now()) do not copy onto VARCHAR.
+            assertQuery("SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym = 42::INT")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("filter: vk", "=vk")
+                    .returns(expected);
+            execute("CREATE TABLE l_ts_sym (sym SYMBOL)");
+            execute("INSERT INTO l_ts_sym VALUES ('2024-01-01T00:00:00.000000Z')");
+            assertQuery("SELECT l_ts_sym.sym, r.vk FROM l_ts_sym JOIN r ON l_ts_sym.sym = r.vk WHERE l_ts_sym.sym = now()")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("filter: vk", "=vk")
+                    .returns("sym\tvk\n");
+
+            // NULL::VARCHAR does not copy across a RIGHT JOIN (does not reject NULL).
+            assertQuery("SELECT l.sym, r.vk FROM l RIGHT JOIN r ON l.sym = r.vk WHERE l.sym = NULL::VARCHAR")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("filter: vk", "=vk")
+                    .returns("""
+                            sym\tvk
+                            \ts2
+                            \t042
+                            """);
+        });
     }
 
     // l.sym = 42 holds for one l row, which joins with one r row; r.vk = 's2' fails to convert to INT, and
@@ -681,5 +1079,21 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     ('s2', '2024-01-01T01:00:00.000000Z'),
                     ('042', '2024-01-01T02:00:00.000000Z')
                 """);
+    }
+
+    private void assertFusedAndOrdinary(String query, String expected) throws Exception {
+        try {
+            for (boolean isFused : new boolean[]{true, false}) {
+                sqlExecutionContext.setParallelHashJoinGroupByEnabled(isFused);
+                final String operator = "Hash Join Group By";
+                if (isFused) {
+                    assertQuery(query).noLeakCheck().noRandomAccess().expectSize().withPlanContaining(operator).returns(expected);
+                } else {
+                    assertQuery(query).noLeakCheck().noRandomAccess().expectSize().withPlanNotContaining(operator).returns(expected);
+                }
+            }
+        } finally {
+            sqlExecutionContext.setParallelHashJoinGroupByEnabled(configuration.isSqlParallelHashJoinGroupByEnabled());
+        }
     }
 }

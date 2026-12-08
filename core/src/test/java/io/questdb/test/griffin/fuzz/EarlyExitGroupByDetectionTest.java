@@ -24,13 +24,19 @@
 
 package io.questdb.test.griffin.fuzz;
 
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.engine.groupby.GroupByNotKeyedRecordCursorFactory;
+import io.questdb.std.ObjList;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 /**
  * Locks in the two factory-shape predicates the query fuzzer's swallow oracle
@@ -135,14 +141,14 @@ public class EarlyExitGroupByDetectionTest extends AbstractCairoTest {
                     "SELECT count(), count(r.k) FROM l JOIN r ON l.k = r.k WHERE r.k = -999 LIMIT 0",
                     true, false
             );
-            // LEFT JOIN with empty build: outer join still probes, so isOuter == true -> false.
+            // LEFT JOIN with empty build via ON-clause filter: build produces 0 rows, yet outer join still probes, so isOuter == true -> false.
             assertFusedProbeSkipped(
-                    "SELECT count(), count(r.k) FROM l LEFT JOIN r ON l.k = r.k WHERE r.ts IN '2099-01-01'",
+                    "SELECT count(), count(r.k) FROM l LEFT JOIN r ON l.k = r.k AND r.ts IN '2099-01-01'",
                     true, false
             );
-            // RIGHT JOIN with empty build: r has fewer rows than l so the planner fuses it, and the outer join still probes.
+            // RIGHT JOIN with empty build via ON-clause filter: r is the build side and produces 0 rows, yet outer join still probes.
             assertFusedProbeSkipped(
-                    "SELECT count(), count(l.k) FROM r RIGHT JOIN l ON r.k = l.k WHERE r.ts IN '2099-01-01'",
+                    "SELECT count(), count(l.k) FROM r RIGHT JOIN l ON r.k = l.k AND r.ts IN '2099-01-01'",
                     true, false
             );
             // Non-fused plan (plain scan).
@@ -161,6 +167,79 @@ public class EarlyExitGroupByDetectionTest extends AbstractCairoTest {
                 sqlExecutionContext.setParallelHashJoinGroupByEnabled(true);
             }
         });
+    }
+
+    @Test
+    public void testFusedEmptyInnerBuildReconcileGuards() {
+        final QueryRunner runner = new QueryRunner(
+                engine, sqlExecutionContext,
+                false, false, false, false, null, true, new ObjList<>(), null
+        );
+        final String sql = "SELECT count() FROM l JOIN r ON l.k = r.k";
+        final StringSink rows = new StringSink();
+        rows.put("0\n");
+        final StringSink empty = new StringSink();
+
+        final QueryRunner.Outcome succeedingEmptyInner = QueryRunner.Outcome.ok(
+                1, false, false, true, true, false, new boolean[0]
+        );
+        final QueryRunner.Outcome succeedingNormalFused = QueryRunner.Outcome.ok(
+                1, false, false, true, false, false, new boolean[0]
+        );
+        final ImplicitCastException castError = ImplicitCastException.inconvertibleValue(
+                "101", ColumnType.LONG, ColumnType.DECIMAL
+        );
+        final QueryRunner.Outcome nonFusedCastError = QueryRunner.Outcome.error(
+                castError, "inconvertible", false, false
+        );
+        final QueryRunner.Outcome fusedCastError = QueryRunner.Outcome.error(
+                castError, "inconvertible", false, true
+        );
+        final QueryRunner.Outcome nonFusedRuntimeError = QueryRunner.Outcome.error(
+                new RuntimeException("boom"), "boom", false, false
+        );
+
+        // Non-fused ImplicitCastException vs succeeding empty-INNER fused plan is skipped in either order.
+        QueryRunner.Result r1 = runner.reconcilePair(
+                sql, nonFusedCastError, succeedingEmptyInner, empty, rows, true, "fused diff", "ordinary", "fused"
+        );
+        assertFalse(r1.isFailed());
+        assertTrue(r1.isSkipped());
+        assertEquals("fused-empty-inner-build ImplicitCastException", r1.getSkipReason());
+
+        QueryRunner.Result r2 = runner.reconcilePair(
+                sql, succeedingEmptyInner, nonFusedCastError, rows, empty, true, "fused diff", "fused", "ordinary"
+        );
+        assertFalse(r2.isFailed());
+        assertTrue(r2.isSkipped());
+        assertEquals("fused-empty-inner-build ImplicitCastException", r2.getSkipReason());
+
+        // Two fused runs (erroring side also fused) must NOT be skipped.
+        QueryRunner.Result r3 = runner.reconcilePair(
+                sql, fusedCastError, succeedingEmptyInner, empty, rows, true, "JIT diff", "jit-off", "jit-on"
+        );
+        assertTrue(r3.isFailed());
+        assertFalse(r3.isSkipped());
+
+        QueryRunner.Result r4 = runner.reconcilePair(
+                sql, succeedingEmptyInner, fusedCastError, rows, empty, true, "JIT diff", "jit-on", "jit-off"
+        );
+        assertTrue(r4.isFailed());
+        assertFalse(r4.isSkipped());
+
+        // Non-ImplicitCastException error must NOT be skipped.
+        QueryRunner.Result r5 = runner.reconcilePair(
+                sql, nonFusedRuntimeError, succeedingEmptyInner, empty, rows, true, "fused diff", "ordinary", "fused"
+        );
+        assertTrue(r5.isFailed());
+        assertFalse(r5.isSkipped());
+
+        // Succeeding fused plan that did not skip probing must NOT be skipped.
+        QueryRunner.Result r6 = runner.reconcilePair(
+                sql, nonFusedCastError, succeedingNormalFused, empty, rows, true, "fused diff", "ordinary", "fused"
+        );
+        assertTrue(r6.isFailed());
+        assertFalse(r6.isSkipped());
     }
 
     @Test

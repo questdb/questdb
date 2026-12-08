@@ -767,6 +767,22 @@ public class QueryRunner {
     }
 
     /**
+     * Erroring side threw a per-row runtime cast error on a non-fused plan while the
+     * succeeding side ran a fused INNER hash join GROUP BY whose chosen build was empty.
+     * {@code AsyncHashJoinGroupByRecordCursor} skips probing when an INNER build produces
+     * zero rows ({@code !atom.isProbeNeeded()}), so a probe-side filter that throws
+     * {@link ImplicitCastException} never runs on the fused plan, whereas the ordinary plan
+     * still scans that input and throws. Requiring {@code !erroring.hasFusedHashJoin} keeps
+     * two fused runs (for example JIT on vs. JIT off) from hiding a build-side divergence.
+     */
+    private static boolean isFusedEmptyInnerBuildAsymmetry(Outcome erroring, Outcome succeeding) {
+        if (succeeding.failure != null || !succeeding.hasFusedEmptyInnerBuild || erroring.hasFusedHashJoin) {
+            return false;
+        }
+        return isPerRowRuntimeError(erroring.failure);
+    }
+
+    /**
      * Erroring side threw a per-row runtime cast error, succeeding side
      * reached the index-driven access path. An index probe filters rows out
      * before they reach the residual filter, so a row that would have
@@ -939,22 +955,6 @@ public class QueryRunner {
                 || o.exceptionMessage.contains("cannot compare")
                 || o.exceptionMessage.contains("decimal places but scale is limited to")
                 || (o.exceptionMessage.contains("right side column") && o.exceptionMessage.contains("is of unsupported type"));
-    }
-
-    /**
-     * Erroring side threw a per-row runtime cast error on a non-fused plan while the
-     * succeeding side ran a fused INNER hash join GROUP BY whose chosen build was empty.
-     * {@code AsyncHashJoinGroupByRecordCursor} skips probing when an INNER build produces
-     * zero rows ({@code !atom.isProbeNeeded()}), so a probe-side filter that throws
-     * {@link ImplicitCastException} never runs on the fused plan, whereas the ordinary plan
-     * still scans that input and throws. Requiring {@code !erroring.hasFusedHashJoin} keeps
-     * two fused runs (for example JIT on vs. JIT off) from hiding a build-side divergence.
-     */
-    private static boolean isFusedEmptyInnerBuildAsymmetry(Outcome erroring, Outcome succeeding) {
-        if (succeeding.failure != null || !succeeding.hasFusedEmptyInnerBuild || erroring.hasFusedHashJoin) {
-            return false;
-        }
-        return isPerRowRuntimeError(erroring.failure);
     }
 
     private static boolean isUnsatisfiableShortCircuitAsymmetry(Outcome erroring, Outcome succeeding) {
@@ -1667,8 +1667,8 @@ public class QueryRunner {
      * (modulo per-row message variance on non-deterministic queries) when
      * both throw.
      */
-    private Result reconcilePair(String sql, Outcome a, Outcome b, StringSink rowsA, StringSink rowsB,
-                                 boolean deterministic, String diffName, String labelA, String labelB) {
+    Result reconcilePair(String sql, Outcome a, Outcome b, StringSink rowsA, StringSink rowsB,
+                         boolean deterministic, String diffName, String labelA, String labelB) {
         // Both succeeded.
         if (a.failure == null && b.failure == null) {
             if (rowsetEquals(rowsA, rowsB)) {
@@ -2402,7 +2402,7 @@ public class QueryRunner {
      * the outcome rather than on the runner so a reconcile always intersects the
      * masks of the two runs it is actually comparing.
      */
-    private record Outcome(
+    record Outcome(
             int rowsRead,
             boolean hasIndex,
             boolean hasPushedLimit,

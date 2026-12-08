@@ -841,12 +841,12 @@ public class QueryFuzzTest extends AbstractCairoTest {
             Assert.assertEquals(queries.length, runner.getFusedAxisRuns());
             Assert.assertEquals(queries.length, runner.getFusedAxisSelected());
 
-            // LEFT JOIN with an empty build must still probe, so both fused and ordinary
-            // throw ImplicitCastException on the probe-side filter.
+            // LEFT JOIN with an empty build (ON-clause filter empties r) must still probe, so both
+            // fused and ordinary throw ImplicitCastException on the probe-side filter.
             final String leftJoinSql = """
                     SELECT count(), count(r.k)
-                    FROM l LEFT JOIN r ON l.k = r.k
-                    WHERE abs(l.lk)::DECIMAL(2,2) <= 1 AND r.ts IN '2099-01-01'""";
+                    FROM l LEFT JOIN r ON l.k = r.k AND r.ts IN '2099-01-01'
+                    WHERE abs(l.lk)::DECIMAL(2,2) <= 1""";
             try (RecordCursorFactory factory = engine.select(leftJoinSql, sqlExecutionContext);
                  RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                 while (cursor.hasNext()) {
