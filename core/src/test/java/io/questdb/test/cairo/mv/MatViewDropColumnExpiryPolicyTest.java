@@ -804,15 +804,20 @@ public class MatViewDropColumnExpiryPolicyTest extends AbstractCairoTest {
 
     @Test
     public void testCleanupDefersOnConcurrentSchemaChange() throws Exception {
-        // Four concurrent unapplied structural-ALTER interleavings injected at getWalWriter:
+        // Five concurrent unapplied structural-ALTER interleavings injected at getWalWriter, each
+        // seeded with two non-active partially expired partitions plus one active partition so the
+        // test verifies both schema-mismatch detection and immediate sweep stop (break vs continue):
         // 1. DROP COLUMN extra -> fromColCount != compressColumnCount(writerMeta) -> defer
-        // 2. DROP COLUMN extra + ADD COLUMN extra2 DOUBLE -> writerIdx < 0 -> defer
-        // 3. DROP COLUMN extra + ADD COLUMN extra LONG -> columnType mismatch -> defer
-        // 4. DROP COLUMN extra + ADD COLUMN extra DOUBLE -> new sparse slot, buildSurvivorColumnFilter
+        // 2. ADD COLUMN added DOUBLE -> fromColCount != compressColumnCount(writerMeta) -> defer
+        // 3. DROP COLUMN extra + ADD COLUMN extra2 DOUBLE -> writerIdx < 0 -> defer
+        // 4. DROP COLUMN extra + ADD COLUMN extra LONG -> columnType mismatch -> defer
+        // 5. DROP COLUMN extra + ADD COLUMN extra DOUBLE -> new sparse slot, buildSurvivorColumnFilter
         //    returns true, replacePartition copies without error, commitWithFence rejects and rolls back.
         final String[][] cases = {
                 {"drop_only", "deferred expired-rows compaction; table schema changed concurrently",
                         "ALTER MATERIALIZED VIEW mv DROP COLUMN extra"},
+                {"add_only", "deferred expired-rows compaction; table schema changed concurrently",
+                        "ALTER MATERIALIZED VIEW mv ADD COLUMN added DOUBLE"},
                 {"drop_and_add_different_name", "deferred expired-rows compaction; table schema changed concurrently",
                         "ALTER MATERIALIZED VIEW mv DROP COLUMN extra",
                         "ALTER MATERIALIZED VIEW mv ADD COLUMN extra2 DOUBLE"},
@@ -833,7 +838,9 @@ public class MatViewDropColumnExpiryPolicyTest extends AbstractCairoTest {
                 execute("INSERT INTO " + baseName + " VALUES "
                         + "(1.5, 0, 10, '2024-01-01T01:00:00.000000Z'), "
                         + "(2.5, 42, 777, '2024-01-01T02:00:00.000000Z'), "
-                        + "(3.5, 99, 888, '2024-01-02T01:00:00.000000Z')");
+                        + "(3.5, 0, 20, '2024-01-02T01:00:00.000000Z'), "
+                        + "(4.5, 55, 888, '2024-01-02T02:00:00.000000Z'), "
+                        + "(5.5, 99, 999, '2024-01-03T01:00:00.000000Z')");
                 drainWalQueue();
                 execute("CREATE MATERIALIZED VIEW " + viewName + " AS (SELECT * FROM " + baseName
                         + ") PARTITION BY DAY EXPIRE ROWS WHEN a = 0");
@@ -872,12 +879,16 @@ public class MatViewDropColumnExpiryPolicyTest extends AbstractCairoTest {
                     final String[] testCase = cases[c];
                     final String caseName = testCase[0];
                     final String expectedDeferralLog = testCase[1];
+                    final String unexpectedDeferralLog = "drop_and_add_same_type".equals(caseName)
+                            ? "deferred expired-rows compaction; table schema changed concurrently"
+                            : "deferred expired-rows compaction; table changed concurrently";
                     final int alterCount = testCase.length - 2;
                     final String viewName = "mv_" + c;
 
                     final TableToken viewToken = hookEngine.verifyTableName(viewName);
                     final String predicate = getExpiryPredicate(hookEngine, viewToken);
                     final long seqTxnBefore = hookEngine.getTableSequencerAPI().lastTxn(viewToken);
+                    final long scansBefore = job.getScalarPartitionScanCount();
 
                     targetView[0] = viewName;
                     pendingAlters[0] = testCase;
@@ -892,15 +903,25 @@ public class MatViewDropColumnExpiryPolicyTest extends AbstractCairoTest {
                     }
                     Assert.assertFalse("getWalWriter hook must have fired for " + caseName, shouldInjectAlter.get());
                     Assert.assertEquals(
+                            "deferred sweep must stop on the first non-active partition for " + caseName,
+                            1,
+                            job.getScalarPartitionScanCount() - scansBefore
+                    );
+                    Assert.assertEquals(
                             "only injected ALTER txns may land in the sequencer for " + caseName,
                             seqTxnBefore + alterCount,
                             hookEngine.getTableSequencerAPI().lastTxn(viewToken)
                     );
                     logCapture.assertNotLogged("row-expiry partition cleanup failed");
                     logCapture.assertNotLogged("row-expiry cleanup failed");
-                    logCapture.assertLogged(expectedDeferralLog);
+                    logCapture.assertNotLogged(unexpectedDeferralLog);
+                    Assert.assertEquals(
+                            "deferral log must appear exactly once for " + caseName,
+                            1,
+                            logCapture.countOccurrences(expectedDeferralLog)
+                    );
 
-                    // Drain the injected ALTERs, then verify a follow-up sweep compacts cleanly.
+                    // Drain the injected ALTERs, then verify a follow-up sweep compacts both non-active partitions cleanly.
                     drainWalAndMatViewQueues(hookEngine);
                     Assert.assertTrue("follow-up sweep must compact after drain for " + caseName,
                             job.cleanupTable(viewToken, predicate));
@@ -915,6 +936,7 @@ public class MatViewDropColumnExpiryPolicyTest extends AbstractCairoTest {
                                     name\tnumRows
                                     2024-01-01\t1
                                     2024-01-02\t1
+                                    2024-01-03\t1
                                     """);
                     hookEngine.execute("ALTER MATERIALIZED VIEW " + viewName + " DROP EXPIRE", hookCtx);
                     drainWalAndMatViewQueues(hookEngine);
@@ -922,8 +944,18 @@ public class MatViewDropColumnExpiryPolicyTest extends AbstractCairoTest {
                             .withEngine(hookEngine).withContext(hookCtx).timestamp("ts").noLeakCheck().expectSize().returns("""
                                     a\tc\tts
                                     42\t777\t2024-01-01T02:00:00.000000Z
-                                    99\t888\t2024-01-02T01:00:00.000000Z
+                                    55\t888\t2024-01-02T02:00:00.000000Z
+                                    99\t999\t2024-01-03T01:00:00.000000Z
                                     """);
+                    if ("add_only".equals(caseName)) {
+                        assertQuery("SELECT extra, a, c, added, ts FROM " + viewName + " ORDER BY ts")
+                                .withEngine(hookEngine).withContext(hookCtx).timestamp("ts").noLeakCheck().expectSize().returns("""
+                                        extra\ta\tc\tadded\tts
+                                        2.5\t42\t777\tnull\t2024-01-01T02:00:00.000000Z
+                                        4.5\t55\t888\tnull\t2024-01-02T02:00:00.000000Z
+                                        5.5\t99\t999\tnull\t2024-01-03T01:00:00.000000Z
+                                        """);
+                    }
                 }
             }
         });
@@ -1028,6 +1060,115 @@ public class MatViewDropColumnExpiryPolicyTest extends AbstractCairoTest {
                                 """);
             } finally {
                 logCapture.stop();
+            }
+        });
+    }
+
+    @Test
+    public void testCleanupSchemaMismatchDeferralRetriesOnBackoff() throws Exception {
+        // When buildSurvivorColumnFilter defers on a concurrent schema change, cleanupTable0 sets
+        // isLastCleanupDeferred so runSerially() schedules a retry on the one-tick deferral backoff
+        // (1s = GLOBAL_CHECK_INTERVAL_MICROS) instead of waiting the full CLEANUP EVERY 1h cadence.
+        final long startMicros = MicrosFormatUtils.parseTimestamp("2024-01-10T00:00:00.000000Z");
+        assertMemoryLeak(() -> {
+            setCurrentMicros(startMicros);
+            try {
+                execute("CREATE TABLE base (extra DOUBLE, a INT, c INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("""
+                        INSERT INTO base VALUES
+                        (1.5, 0, 10, '2024-01-01T01:00:00.000000Z'),
+                        (2.5, 42, 777, '2024-01-01T02:00:00.000000Z'),
+                        (3.5, 99, 888, '2024-01-02T01:00:00.000000Z')
+                        """);
+                drainWalQueue();
+                execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) PARTITION BY DAY EXPIRE ROWS WHEN a = 0 CLEANUP EVERY 1h");
+                drainWalAndMatViewQueues();
+                engine.releaseInactive();
+                engine.releaseAllWriters();
+
+                final AtomicBoolean shouldInjectDrop = new AtomicBoolean(true);
+                try (
+                        CairoEngine hookEngine = new CairoEngine(configuration) {
+                            @Override
+                            public WalWriter getWalWriter(TableToken tableToken) {
+                                if ("mv".equals(tableToken.getTableName()) && shouldInjectDrop.compareAndSet(true, false)) {
+                                    try (SqlExecutionContext alterCtx = TestUtils.createSqlExecutionCtx(this)) {
+                                        this.execute("ALTER MATERIALIZED VIEW mv DROP COLUMN extra", alterCtx);
+                                    } catch (SqlException e) {
+                                        throw new RuntimeException(e);
+                                    }
+                                }
+                                return super.getWalWriter(tableToken);
+                            }
+                        };
+                        SqlExecutionContext hookCtx = TestUtils.createSqlExecutionCtx(hookEngine);
+                        RowExpiryCleanupJob job = new RowExpiryCleanupJob(hookEngine)
+                ) {
+                    hookEngine.load();
+                    hookEngine.buildViewGraphs();
+                    hookEngine.getMetadataCache().hydrateAllTables();
+
+                    final TableToken viewToken = hookEngine.verifyTableName("mv");
+                    final long seqTxnBefore = hookEngine.getTableSequencerAPI().lastTxn(viewToken);
+
+                    final LogCapture logCapture = new LogCapture();
+                    logCapture.start();
+                    try {
+                        Assert.assertFalse("first runNow() must defer on concurrent DROP COLUMN", job.runNow());
+                    } finally {
+                        logCapture.drain();
+                        logCapture.stop();
+                    }
+                    Assert.assertFalse("getWalWriter hook must have fired", shouldInjectDrop.get());
+                    Assert.assertEquals(
+                            "only the injected DROP COLUMN txn may land in the sequencer",
+                            seqTxnBefore + 1,
+                            hookEngine.getTableSequencerAPI().lastTxn(viewToken)
+                    );
+                    logCapture.assertNotLogged("row-expiry partition cleanup failed");
+                    logCapture.assertNotLogged("row-expiry cleanup failed");
+                    logCapture.assertNotLogged("deferred expired-rows compaction; table changed concurrently");
+                    logCapture.assertLogged("deferred expired-rows compaction; table schema changed concurrently");
+
+                    drainWalAndMatViewQueues(hookEngine);
+                    assertQuery("SELECT name, numRows FROM table_partitions('mv') ORDER BY name")
+                            .withEngine(hookEngine).withContext(hookCtx).noLeakCheck().expectSize().returns("""
+                                    name\tnumRows
+                                    2024-01-01\t2
+                                    2024-01-02\t1
+                                    """);
+
+                    // Inside the one-tick backoff window (999_999 us < 1s): not due yet.
+                    setCurrentMicros(startMicros + 999_999L);
+                    Assert.assertFalse("retry must not run before backoff elapses", job.runNow());
+
+                    // After one global tick (1s = GLOBAL_CHECK_INTERVAL_MICROS << 1h): the deferral backoff
+                    // fires and compacts the non-active partition cleanly.
+                    setCurrentMicros(startMicros + 1_000_000L);
+                    Assert.assertTrue("schema-change deferral must retry on the backoff, not wait CLEANUP EVERY 1h", job.runNow());
+                    drainWalAndMatViewQueues(hookEngine);
+
+                    Assert.assertFalse(hookEngine.getTableSequencerAPI().isSuspended(viewToken));
+                    assertQuery("SELECT view_status, invalidation_reason FROM materialized_views() WHERE view_name = 'mv'")
+                            .withEngine(hookEngine).withContext(hookCtx).noLeakCheck().noRandomAccess()
+                            .returns("view_status\tinvalidation_reason\nvalid\t\n");
+                    assertQuery("SELECT name, numRows FROM table_partitions('mv') ORDER BY name")
+                            .withEngine(hookEngine).withContext(hookCtx).noLeakCheck().expectSize().returns("""
+                                    name\tnumRows
+                                    2024-01-01\t1
+                                    2024-01-02\t1
+                                    """);
+                    hookEngine.execute("ALTER MATERIALIZED VIEW mv DROP EXPIRE", hookCtx);
+                    drainWalAndMatViewQueues(hookEngine);
+                    assertQuery("SELECT a, c, ts FROM mv ORDER BY ts")
+                            .withEngine(hookEngine).withContext(hookCtx).timestamp("ts").noLeakCheck().expectSize().returns("""
+                                    a\tc\tts
+                                    42\t777\t2024-01-01T02:00:00.000000Z
+                                    99\t888\t2024-01-02T01:00:00.000000Z
+                                    """);
+                }
+            } finally {
+                setCurrentMicros(-1);
             }
         });
     }
