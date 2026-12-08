@@ -6856,61 +6856,85 @@ public class SqlOptimiser implements Mutable {
     }
 
     private int getQueryColumnType(IQueryModel model, QueryColumn column) {
-        while (column != null && column.getColumnType() < 0) {
-            final ExpressionNode ast = column.getAst();
-            model = model.getNestedModel();
-            if (ast == null || ast.type != LITERAL || model == null) {
+        while (column != null) {
+            if (column.getColumnType() > -1) {
+                return column.getColumnType();
+            }
+            final IQueryModel nested = model.getNestedModel();
+            if (nested == null) {
                 return -1;
             }
-            return getSourceColumnType(model, ast.token);
+            if (model.getSelectModelType() == SELECT_MODEL_NONE) {
+                final CharSequence alias = column.getAlias();
+                assert alias != null;
+                model = nested;
+                column = nested.getAliasToColumnMap().get(alias);
+                continue;
+            }
+            final ExpressionNode ast = column.getAst();
+            assert ast != null;
+            return ast.type == LITERAL ? getSourceColumnType(nested, ast.token) : -1;
         }
-        return column != null ? column.getColumnType() : -1;
+        return -1;
     }
 
     // The type of the column of the FROM clause of a model, source, that a column name names, resolved through the
-    // models under it like getQueryColumnType() does: of the join model a qualified name names, or else of the one join
-    // model that has a column of the name, or -1 when the optimiser has not resolved it. getQueryColumnType() looks a
-    // name up in the first model of a join only.
+    // models under it: of the join model a qualified name names, or else of the one join model that has a column of
+    // the name, or -1 when the optimiser has not resolved it.
     private int getSourceColumnType(IQueryModel source, CharSequence token) {
         final ObjList<IQueryModel> joinModels = source.getJoinModels();
         final int dot = Chars.indexOfLastUnquoted(token, '.');
-        final int joinIndex = dot > -1 ? source.getModelAliasIndex(token, 0, dot) : -1;
+        final int joinIndex = dot > 0 ? source.getModelAliasIndex(token, 0, dot) : -1;
         IQueryModel model = source;
         QueryColumn column = null;
         if (joinIndex > -1) {
             model = joinModels.getQuick(joinIndex);
             column = model.getAliasToColumnMap().get(token, dot + 1, token.length());
-        } else if (dot == -1 && joinModels.size() > 1) {
-            for (int i = 0, n = joinModels.size(); i < n; i++) {
-                final IQueryModel joinModel = joinModels.getQuick(i);
-                final QueryColumn joinColumn = joinModel.getAliasToColumnMap().get(token);
-                if (joinColumn != null) {
-                    if (column != null) {
-                        // ambiguous
-                        return -1;
+        } else if (joinModels.size() > 1) {
+            if (dot == -1) {
+                for (int i = 0, n = joinModels.size(); i < n; i++) {
+                    final IQueryModel joinModel = joinModels.getQuick(i);
+                    final QueryColumn joinColumn = joinModel.getAliasToColumnMap().get(token);
+                    if (joinColumn != null) {
+                        if (column != null) {
+                            // ambiguous
+                            return -1;
+                        }
+                        model = joinModel;
+                        column = joinColumn;
                     }
-                    model = joinModel;
-                    column = joinColumn;
+                }
+            } else {
+                // Before resolveJoinColumns() (e.g. during rewriteSampleBy()), modelAliasIndexes is not
+                // populated for every join branch. Match the qualifier against each branch's alias or
+                // table name instead of falling back to joinModels[0].
+                int start = 0;
+                int end = dot;
+                if (end - start > 1 && token.charAt(start) == '"' && token.charAt(end - 1) == '"') {
+                    start++;
+                    end--;
+                }
+                for (int i = 0, n = joinModels.size(); i < n; i++) {
+                    final IQueryModel joinModel = joinModels.getQuick(i);
+                    final ExpressionNode aliasExpr = joinModel.getAlias() != null ? joinModel.getAlias() : joinModel.getTableNameExpr();
+                    if (aliasExpr != null && Chars.equalsIgnoreCase(aliasExpr.token, token, start, end)) {
+                        if (column != null) {
+                            // ambiguous
+                            return -1;
+                        }
+                        final QueryColumn joinColumn = joinModel.getAliasToColumnMap().get(token, dot + 1, token.length());
+                        if (joinColumn == null) {
+                            return -1;
+                        }
+                        model = joinModel;
+                        column = joinColumn;
+                    }
                 }
             }
         } else {
             column = findOutputColumn(source, token);
-            if (column == null) {
-                final CharSequence alias = source.getColumnNameToAliasMap().get(token);
-                if (alias != null) {
-                    column = source.getAliasToColumnMap().get(alias);
-                }
-            }
         }
-        if (column == null) {
-            return -1;
-        }
-        if (column.getColumnType() > -1) {
-            return column.getColumnType();
-        }
-        final ExpressionNode ast = column.getAst();
-        final IQueryModel nested = model.getNestedModel();
-        return ast != null && ast.type == LITERAL && nested != null ? getSourceColumnType(nested, ast.token) : -1;
+        return getQueryColumnType(model, column);
     }
 
     /**

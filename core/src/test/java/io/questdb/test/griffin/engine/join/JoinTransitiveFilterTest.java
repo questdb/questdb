@@ -1063,6 +1063,496 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testJoinSubqueryCollidingAndAutoAliasedRightJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (id INT, flag BYTE)");
+            execute("CREATE TABLE y (id INT, v INT)");
+            execute("CREATE TABLE b (k BYTE)");
+            execute("INSERT INTO x VALUES (1, 0)");
+            execute("INSERT INTO y VALUES (1, 10)");
+            execute("INSERT INTO b VALUES (0), (1)");
+
+            final String expectedRight = """
+                    k\tk1
+                    0\t0
+                    0\t1
+                    """;
+            // Explicit colliding alias: y.v AS flag, x.flag AS k must resolve sub.k as BYTE (zero-default),
+            // so RIGHT JOIN and FULL JOIN do not push k=0 onto b and drop the unmatched row.
+            assertQuery("""
+                    SELECT sub.k, b.k
+                    FROM (SELECT y.v AS flag, x.flag AS k FROM x JOIN y ON x.id = y.id) sub
+                    RIGHT JOIN b ON sub.k = b.k
+                    WHERE sub.k = 0""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("filter: k=0", "filter: 0=k")
+                    .returns(expectedRight);
+
+            assertQuery("""
+                    SELECT sub.k, b.k
+                    FROM (SELECT y.v AS flag, x.flag AS k FROM x JOIN y ON x.id = y.id) sub
+                    FULL JOIN b ON sub.k = b.k
+                    WHERE sub.k = 0""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("filter: k=0", "filter: 0=k")
+                    .returns(expectedRight);
+
+            // Positive control: sub.flag is INT (rejects NULL), so WHERE sub.flag = 10 pushes onto b_int.
+            execute("CREATE TABLE b_int (k INT)");
+            execute("INSERT INTO b_int VALUES (0), (10)");
+            assertQuery("""
+                    SELECT sub.flag, b_int.k
+                    FROM (SELECT y.v AS flag, x.flag AS k FROM x JOIN y ON x.id = y.id) sub
+                    RIGHT JOIN b_int ON sub.flag = b_int.k
+                    WHERE sub.flag = 10""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("filter: k=10")
+                    .returns("""
+                            flag\tk
+                            10\t10
+                            """);
+
+            // Unqualified multi-join lookup (dot == -1): sub.k resolves x.flag (BYTE) and does not push,
+            // while sub.flag resolves y.v (INT) and pushes onto b_int.
+            assertQuery("""
+                    SELECT sub.k, b.k
+                    FROM (SELECT v AS flag, flag AS k FROM x JOIN y ON x.id = y.id) sub
+                    RIGHT JOIN b ON sub.k = b.k
+                    WHERE sub.k = 0""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("filter: k=0", "filter: 0=k")
+                    .returns(expectedRight);
+
+            assertQuery("""
+                    SELECT sub.flag, b_int.k
+                    FROM (SELECT v AS flag, flag AS k FROM x JOIN y ON x.id = y.id) sub
+                    RIGHT JOIN b_int ON sub.flag = b_int.k
+                    WHERE sub.flag = 10""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("filter: k=10")
+                    .returns("""
+                            flag\tk
+                            10\t10
+                            """);
+
+            // Auto-aliased flag1: y2.flag claims "flag" (INT), x2.flag gets "flag1" (BYTE).
+            execute("CREATE TABLE x2 (id INT, flag BYTE)");
+            execute("CREATE TABLE y2 (id INT, flag INT)");
+            execute("INSERT INTO x2 VALUES (1, 0)");
+            execute("INSERT INTO y2 VALUES (1, 10)");
+
+            assertQuery("""
+                    SELECT sub.flag1, b.k
+                    FROM (SELECT y2.flag, x2.flag FROM x2 JOIN y2 ON x2.id = y2.id) sub
+                    RIGHT JOIN b ON sub.flag1 = b.k
+                    WHERE sub.flag1 = 0""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("filter: k=0", "filter: 0=k")
+                    .returns("""
+                            flag1\tk
+                            0\t0
+                            0\t1
+                            """);
+        });
+    }
+
+    @Test
+    public void testSingleTableSwappedAliasesAndDottedAliasRightJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (v INT, flag BYTE)");
+            execute("CREATE TABLE b (k BYTE)");
+            execute("INSERT INTO t VALUES (10, 0)");
+            execute("INSERT INTO b VALUES (0), (1)");
+
+            final String expectedRight = """
+                    k\tk1
+                    0\t0
+                    0\t1
+                    """;
+            // Single-table swapped aliases.
+            assertQuery("""
+                    SELECT sub.k, b.k
+                    FROM (SELECT v AS flag, flag AS k FROM t) sub
+                    RIGHT JOIN b ON sub.k = b.k
+                    WHERE sub.k = 0""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("filter: k=0", "filter: 0=k")
+                    .returns(expectedRight);
+
+            // Dotted alias "a.b" colliding with table alias "a" must not strip "a." to resolve "b" (INT).
+            assertQuery("""
+                    SELECT sub."a.b", b.k
+                    FROM (SELECT a.v AS b, a.flag AS "a.b" FROM t a) sub
+                    RIGHT JOIN b ON sub."a.b" = b.k
+                    WHERE sub."a.b" = 0""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("filter: k=0", "filter: 0=k")
+                    .returns("""
+                            a.b\tk
+                            0\t0
+                            0\t1
+                            """);
+
+            // Positive control for dotted-alias subquery: sub.b is INT and pushes onto b_int.
+            execute("CREATE TABLE b_int (k INT)");
+            execute("INSERT INTO b_int VALUES (0), (10)");
+            assertQuery("""
+                    SELECT sub.b, b_int.k
+                    FROM (SELECT a.v AS b, a.flag AS "a.b" FROM t a) sub
+                    RIGHT JOIN b_int ON sub.b = b_int.k
+                    WHERE sub.b = 10""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("filter: k=10")
+                    .returns("""
+                            b\tk
+                            10\t10
+                            """);
+
+            // Multi-layer SELECT_MODEL_NONE nested subqueries.
+            assertQuery("""
+                    SELECT sub.k, b.k
+                    FROM (SELECT k FROM (SELECT v AS flag, flag AS k FROM t)) sub
+                    RIGHT JOIN b ON sub.k = b.k
+                    WHERE sub.k = 0""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("filter: k=0", "filter: 0=k")
+                    .returns(expectedRight);
+
+            // View over swapped aliases (exercises view expansion + stacked choose models).
+            execute("CREATE VIEW v_swap AS (SELECT v AS flag, flag AS k FROM t)");
+            assertQuery("""
+                    SELECT v_swap.k, b.k
+                    FROM v_swap
+                    RIGHT JOIN b ON v_swap.k = b.k
+                    WHERE v_swap.k = 0""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("filter: k=0", "filter: 0=k")
+                    .returns(expectedRight);
+
+            // Shared CTE referenced twice (second reference wraps the model in QueryModelWrapper).
+            execute("CREATE TABLE x (id INT, flag BYTE)");
+            execute("CREATE TABLE y (id INT, v INT)");
+            execute("INSERT INTO x VALUES (1, 0)");
+            execute("INSERT INTO y VALUES (1, 10)");
+            assertQuery("""
+                    WITH c AS (SELECT y.v AS flag, x.flag AS k FROM x JOIN y ON x.id = y.id)
+                    SELECT c2.k, b.k
+                    FROM c c1
+                    JOIN c c2 ON c1.k = c2.k
+                    RIGHT JOIN b ON c2.k = b.k
+                    WHERE c2.k = 0""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("filter: k=0", "filter: 0=k")
+                    .returns(expectedRight);
+        });
+    }
+
+    @Test
+    public void testSwappedIntSymbolWithComputedVarchar() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t1 (k INT, sym SYMBOL)");
+            execute("CREATE TABLE b_vk (vk VARCHAR)");
+            execute("CREATE TABLE b_int (k INT)");
+            execute("INSERT INTO t1 VALUES (42, '42')");
+            execute("INSERT INTO b_vk VALUES ('42'), ('s2')");
+            execute("INSERT INTO b_int VALUES (42), (99)");
+
+            // sub.k is SYMBOL (swapped with k INT); numeric filter must not copy onto computed VARCHAR
+            // (which would fail with ImplicitCastException on 's2').
+            assertQuery("""
+                    SELECT sub.k, b.vk
+                    FROM (SELECT k AS sym, sym AS k FROM t1) sub
+                    JOIN (SELECT concat(vk, '') vk FROM b_vk) b ON sub.k = b.vk
+                    WHERE sub.k = 42""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("filter: vk=42", "filter: 42=vk", "concat(vk,'')=42")
+                    .returns("""
+                            k\tvk
+                            42\t42
+                            """);
+
+            // Positive control: sub.sym is INT, so WHERE sub.sym = 42 copies onto b_int.k (INT).
+            assertQuery("""
+                    SELECT sub.sym, b_int.k
+                    FROM (SELECT k AS sym, sym AS k FROM t1) sub
+                    JOIN b_int ON sub.sym = b_int.k
+                    WHERE sub.sym = 42""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("filter: k=42")
+                    .returns("""
+                            sym\tk
+                            42\t42
+                            """);
+        });
+    }
+
+    @Test
+    public void testSwappedTimestampAliasesAndSampleByJoinSubquery() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t1 (ts TIMESTAMP, ts_ns TIMESTAMP_NS)");
+            execute("CREATE TABLE r_us (ts TIMESTAMP)");
+            execute("CREATE TABLE r_ns (ts TIMESTAMP_NS)");
+            execute("INSERT INTO t1 VALUES (0, 1_000_000), (0, 60_000_000_000)");
+            execute("INSERT INTO r_us VALUES (1_000), (60_000_000)");
+            execute("INSERT INTO r_ns VALUES (1_000_000), (60_000_000_000)");
+
+            // Swapped TIMESTAMP / TIMESTAMP_NS: numeric filter on r_us (us) must not push onto sub.ts (ns).
+            assertQuery("""
+                    SELECT sub.ts, r_us.ts
+                    FROM r_us
+                    JOIN (SELECT ts AS ts_ns, ts_ns AS ts FROM t1) sub ON sub.ts = r_us.ts
+                    WHERE r_us.ts = 1_000""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("filter: ts_ns=1000", "filter: 1000=ts_ns")
+                    .returns("""
+                            ts\tts1
+                            1970-01-01T00:00:00.001000000Z\t1970-01-01T00:00:00.001000Z
+                            """);
+
+            // Positive control: matching TIMESTAMP_NS precision pushes onto t1.ts_ns.
+            assertQuery("""
+                    SELECT sub.ts, r_ns.ts
+                    FROM r_ns
+                    JOIN (SELECT ts AS ts_ns, ts_ns AS ts FROM t1) sub ON sub.ts = r_ns.ts
+                    WHERE r_ns.ts = 1_000_000""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("filter: 1000000=ts_ns")
+                    .returns("""
+                            ts\tts1
+                            1970-01-01T00:00:00.001000000Z\t1970-01-01T00:00:00.001000000Z
+                            """);
+
+            final String expectedSampleByUs = """
+                    ts\tts1
+                    1970-01-01T00:01:00.000000000Z\t1970-01-01T00:01:00.000000Z
+                    """;
+            final String expectedSampleByNs = """
+                    ts\tts1
+                    1970-01-01T00:01:00.000000000Z\t1970-01-01T00:01:00.000000000Z
+                    """;
+            // SAMPLE BY over swapped timestamps: a.ts is TIMESTAMP_NS, so filter does not push onto r_us (us)
+            // and does push onto r_ns (ns).
+            assertQuery("""
+                    SELECT a.ts, r_us.ts
+                    FROM (SELECT ts, count() c FROM (SELECT ts AS ts_ns, ts_ns AS ts FROM t1) TIMESTAMP(ts) SAMPLE BY 1m) a
+                    JOIN r_us ON a.ts = r_us.ts
+                    WHERE a.ts = 60_000_000_000""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanNotContaining("60000000000=ts", "Async JIT Filter")
+                    .returns(expectedSampleByUs);
+
+            assertQuery("""
+                    SELECT a.ts, r_ns.ts
+                    FROM (SELECT ts, count() c FROM (SELECT ts AS ts_ns, ts_ns AS ts FROM t1) TIMESTAMP(ts) SAMPLE BY 1m) a
+                    JOIN r_ns ON a.ts = r_ns.ts
+                    WHERE a.ts = 60_000_000_000""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanContaining("Async JIT Filter workers: 1\n              filter: ts=60000000000L")
+                    .returns(expectedSampleByNs);
+
+            // SAMPLE BY over join subquery (runs before resolveJoinColumns): second branch y.ts is TIMESTAMP_NS
+            // while first branch x.ts is TIMESTAMP.
+            execute("CREATE TABLE x (id INT, ts TIMESTAMP)");
+            execute("CREATE TABLE y (id INT, ts TIMESTAMP_NS)");
+            execute("INSERT INTO x VALUES (1, 0)");
+            execute("INSERT INTO y VALUES (1, 60_000_000_000)");
+
+            // Unquoted table name qualifier y.ts.
+            assertQuery("""
+                    SELECT a.ts, r_us.ts
+                    FROM (
+                        SELECT ts, count() c
+                        FROM (SELECT y.ts AS ts FROM x JOIN y ON x.id = y.id) TIMESTAMP(ts)
+                        SAMPLE BY 1m
+                    ) a
+                    JOIN r_us ON a.ts = r_us.ts
+                    WHERE a.ts = 60_000_000_000""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanNotContaining("60000000000=ts", "Async JIT Filter")
+                    .returns(expectedSampleByUs);
+
+            assertQuery("""
+                    SELECT a.ts, r_ns.ts
+                    FROM (
+                        SELECT ts, count() c
+                        FROM (SELECT y.ts AS ts FROM x JOIN y ON x.id = y.id) TIMESTAMP(ts)
+                        SAMPLE BY 1m
+                    ) a
+                    JOIN r_ns ON a.ts = r_ns.ts
+                    WHERE a.ts = 60_000_000_000""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanContaining("Async JIT Filter workers: 1\n              filter: ts=60000000000L")
+                    .returns(expectedSampleByNs);
+
+            // Quoted table alias qualifier "y t".ts.
+            assertQuery("""
+                    SELECT a.ts, r_us.ts
+                    FROM (
+                        SELECT ts, count() c
+                        FROM (SELECT "y t".ts AS ts FROM x JOIN y "y t" ON x.id = "y t".id) TIMESTAMP(ts)
+                        SAMPLE BY 1m
+                    ) a
+                    JOIN r_us ON a.ts = r_us.ts
+                    WHERE a.ts = 60_000_000_000""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanNotContaining("60000000000=ts", "Async JIT Filter")
+                    .returns(expectedSampleByUs);
+
+            assertQuery("""
+                    SELECT a.ts, r_ns.ts
+                    FROM (
+                        SELECT ts, count() c
+                        FROM (SELECT "y t".ts AS ts FROM x JOIN y "y t" ON x.id = "y t".id) TIMESTAMP(ts)
+                        SAMPLE BY 1m
+                    ) a
+                    JOIN r_ns ON a.ts = r_ns.ts
+                    WHERE a.ts = 60_000_000_000""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanContaining("Async JIT Filter workers: 1\n              filter: ts=60000000000L")
+                    .returns(expectedSampleByNs);
+
+            // Second join branch is a subquery (joinColumn == null before resolveJoinColumns): must return -1
+            // instead of falling back to x.ts (TIMESTAMP) and dropping the row.
+            assertQuery("""
+                    SELECT a.ts, r_us.ts
+                    FROM (
+                        SELECT ts, count() c
+                        FROM (SELECT y_sub.ts AS ts FROM x JOIN (SELECT id, ts FROM y) y_sub ON x.id = y_sub.id) TIMESTAMP(ts)
+                        SAMPLE BY 1m
+                    ) a
+                    JOIN r_us ON a.ts = r_us.ts
+                    WHERE a.ts = 60_000_000_000""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanNotContaining("60000000000=ts", "Async JIT Filter")
+                    .returns(expectedSampleByUs);
+
+            // Unqualified timestamp from a subquery second branch (neither branch has ts in aliasToColumnMap
+            // before resolveJoinColumns): column resolves to null -> getQueryColumnType returns -1.
+            execute("CREATE TABLE x_no_ts (id INT)");
+            execute("INSERT INTO x_no_ts VALUES (1)");
+            assertQuery("""
+                    SELECT a.ts, r_us.ts
+                    FROM (
+                        SELECT ts, count() c
+                        FROM (SELECT ts FROM x_no_ts JOIN (SELECT id, ts FROM y) y_sub ON x_no_ts.id = y_sub.id) TIMESTAMP(ts)
+                        SAMPLE BY 1m
+                    ) a
+                    JOIN r_us ON a.ts = r_us.ts
+                    WHERE a.ts = 60_000_000_000""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanNotContaining("60000000000=ts", "Async JIT Filter")
+                    .returns(expectedSampleByUs);
+
+            // Unaliased first-branch subquery (aliasExpr == null) joined with y: must skip the null aliasExpr
+            // and resolve y.ts as TIMESTAMP_NS (blocking pushdown onto r_us, pushing onto r_ns).
+            assertQuery("""
+                    SELECT a.ts, r_us.ts
+                    FROM (
+                        SELECT ts, count() c
+                        FROM (SELECT y.ts AS ts FROM (SELECT id xid FROM x) JOIN y ON xid = y.id) TIMESTAMP(ts)
+                        SAMPLE BY 1m
+                    ) a
+                    JOIN r_us ON a.ts = r_us.ts
+                    WHERE a.ts = 60_000_000_000""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanNotContaining("60000000000=ts", "Async JIT Filter")
+                    .returns(expectedSampleByUs);
+
+            assertQuery("""
+                    SELECT a.ts, r_ns.ts
+                    FROM (
+                        SELECT ts, count() c
+                        FROM (SELECT y.ts AS ts FROM (SELECT id xid FROM x) JOIN y ON xid = y.id) TIMESTAMP(ts)
+                        SAMPLE BY 1m
+                    ) a
+                    JOIN r_ns ON a.ts = r_ns.ts
+                    WHERE a.ts = 60_000_000_000""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanContaining("Async JIT Filter workers: 1\n              filter: ts=60000000000L")
+                    .returns(expectedSampleByNs);
+
+            // Ambiguous unqualified column and duplicate table alias in SAMPLE BY join subquery return -1
+            // during rewriteSampleBy() and still report the expected SqlException in resolveJoinColumns().
+            assertExceptionNoLeakCheck(
+                    "SELECT ts, count() c FROM (SELECT ts FROM x JOIN y ON x.id = y.id) TIMESTAMP(ts) SAMPLE BY 1m",
+                    34,
+                    "Ambiguous column [name=ts]"
+            );
+            assertExceptionNoLeakCheck(
+                    "SELECT ts, count() c FROM (SELECT dup.ts AS ts FROM x dup JOIN y dup ON dup.id = dup.id) TIMESTAMP(ts) SAMPLE BY 1m",
+                    65,
+                    "Duplicate table or alias: dup"
+            );
+        });
+    }
+
+    @Test
+    public void testUnnestUnresolvedColumnTypeRightJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE d (v INT, payload VARCHAR)");
+            execute("CREATE TABLE b (k SHORT)");
+            execute("INSERT INTO d VALUES (10, '[{\"k\":0}]')");
+            execute("INSERT INTO b VALUES (0), (1)");
+
+            // UNNEST produces a nested == null model with columnType == -1; colliding alias d.v AS k must not
+            // cause sub.k_out (from u.k) to resolve as INT and push k=0 onto b.
+            assertQuery("""
+                    SELECT sub.k_out, b.k
+                    FROM (
+                        SELECT d.v AS k, u.k AS k_out
+                        FROM d
+                        CROSS JOIN UNNEST(d.payload COLUMNS(k SHORT)) u
+                    ) sub
+                    RIGHT JOIN b ON sub.k_out = b.k
+                    WHERE sub.k_out = 0""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("filter: k=0", "filter: 0=k")
+                    .returns("""
+                            k_out\tk
+                            0\t0
+                            0\t1
+                            """);
+        });
+    }
+
     // l.sym = 42 holds for one l row, which joins with one r row; r.vk = 's2' fails to convert to INT, and
     // r.vk = '042' converts to 42. The r rows precede the l rows, for the ASOF and LT JOIN to find them.
     private static void createSymbolVarcharTables() throws Exception {
