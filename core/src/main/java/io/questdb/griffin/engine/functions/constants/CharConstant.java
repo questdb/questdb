@@ -25,7 +25,6 @@
 package io.questdb.griffin.engine.functions.constants;
 
 import io.questdb.cairo.TableUtils;
-import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.engine.functions.CharFunction;
@@ -76,17 +75,6 @@ public class CharConstant extends CharFunction implements ConstantFunction {
     @Override
     public int getVarcharSize(Record rec) {
         return utf8Value != null ? utf8Value.size() : TableUtils.NULL_LEN;
-    }
-
-    @Override
-    public boolean isEquivalentTo(Function obj) {
-        if (this == obj) {
-            return true;
-        }
-        if (obj instanceof CharConstant that) {
-            return this.value == that.value;
-        }
-        return false;
     }
 
     // A constant serves every getter from immutable state.

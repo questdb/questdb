@@ -3311,6 +3311,8 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
     }
 
     // LIKE residuals own mutable matcher state and require one filter clone per worker.
+    // The new planner compiles per-worker filter clones inside AdaptiveSymbolPattern's scan route,
+    // keeping both the selective index route and parallel worker clones.
     @Test
     public void testNonThreadSafeResidualPreservesParallelFilter() throws Exception {
         assertMemoryLeak(() -> {
@@ -3324,18 +3326,17 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                         (null, 'xxaZbyy', 4)
                     """);
 
-            assertQuery("SELECT sym, txt FROM t WHERE sym LIKE 'a%' AND txt LIKE '%a_b%'")
-                    .withPlanContaining("Async Filter workers: 1")
-                    .withPlanNotContaining("AdaptiveSymbolPattern")
+            final String query = "SELECT sym, txt FROM t WHERE sym LIKE 'a%' AND txt LIKE '%a_b%'";
+            assertQuery(query)
+                    .withPlanContaining("AdaptiveSymbolPattern", "Async Filter workers: 1")
                     .returns("sym\ttxt\naa\txxaZbyy\n");
         });
     }
 
-    // A residual that workers cannot share keeps the ordinary parallel filter, which pushes a LIMIT
-    // into the scan and reads backward for ORDER BY ts DESC LIMIT. The adaptive route ran such a
-    // residual on one thread on its index route, and under ORDER BY ts DESC LIMIT handed its filter to
-    // a top-K that reads the whole table. Every residual below keeps the even v; 'c' holds the
-    // multiples of 100 (1% of the table, under the 5% policy), 'b' the non-multiples of 10.
+    // Forward scans with non-thread-safe residuals keep AdaptiveSymbolPattern with per-worker
+    // filter clones and pushed LIMIT on its scan route; ORDER BY ts DESC LIMIT bypasses
+    // AdaptiveSymbolPattern in AccessPathPlanning.planPattern() so the ordinary parallel filter
+    // reads backward and stops early instead of handing the filter to a parallel top-K.
     @Test
     public void testNonThreadSafeResidualKeepsLimitedParallelFilter() throws Exception {
         assertMemoryLeak(() -> {
@@ -3365,13 +3366,12 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     final String where = "SELECT v FROM t WHERE sym LIKE '" + pattern + "%' AND " + residual;
                     assertQuery(where)
                             .noLeakCheck()
-                            .withPlanContaining("Async Filter workers: 1", "Row forward scan")
-                            .withPlanNotContaining("AdaptiveSymbolPattern", "limit:")
+                            .withPlanContaining("AdaptiveSymbolPattern", "Async Filter workers: 1", "Row forward scan")
+                            .withPlanNotContaining("limit:")
                             .returns(expectedEvenV(pattern, false, Integer.MAX_VALUE));
                     assertQuery(where + " LIMIT 3")
                             .noLeakCheck()
-                            .withPlanContaining("Async Filter workers: 1", "limit: 3", "Row forward scan")
-                            .withPlanNotContaining("AdaptiveSymbolPattern")
+                            .withPlanContaining("AdaptiveSymbolPattern", "Async Filter workers: 1", "limit: 3", "Row forward scan")
                             .returns(expectedEvenV(pattern, false, 3));
                     assertQuery(where + " ORDER BY ts DESC LIMIT 3")
                             .noLeakCheck()

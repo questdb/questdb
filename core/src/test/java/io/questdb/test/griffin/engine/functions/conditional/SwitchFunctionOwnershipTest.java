@@ -51,16 +51,29 @@ public class SwitchFunctionOwnershipTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             final FunctionParser parser = new FunctionParser(configuration, engine.getFunctionFactoryCache());
             final FunctionFactoryDescriptor descriptor = new FunctionFactoryDescriptor(new SwitchFunctionFactory());
-            for (int branch = 0; branch < 3; branch++) {
-                final CountingBoolean discarded = new CountingBoolean(true);
-                final ObjList<Function> args = args(branch, discarded);
-                final Function key = args.getQuick(0);
-                try (Function ignored = parser.getFunctionResolver().createFunction(descriptor, 0, "switch", args, positions(args.size()), sqlExecutionContext)) {
+            // Unused BOOLEAN ELSE branch is discarded inside SwitchFunctionFactory; if closing it fails,
+            // FunctionResolver must not close it a second time.
+            final CountingBoolean discarded = new CountingBoolean(true);
+            final ObjList<Function> args = args(0, discarded);
+            try (Function ignored = parser.getFunctionResolver().createFunction(descriptor, 0, "switch", args, positions(args.size()), sqlExecutionContext)) {
+                Assert.fail();
+            } catch (SqlException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "discarded CASE branch");
+            }
+            Assert.assertEquals(1, discarded.closeCount);
+
+            // Duplicate WHEN NULL on STRING and SYMBOL rejects with "duplicate branch", and FunctionResolver
+            // closes every argument exactly once (preserving the duplicate-branch error if a close also fails).
+            for (int branch = 1; branch < 3; branch++) {
+                final CountingBoolean firstNullBranch = new CountingBoolean(true);
+                final ObjList<Function> dupArgs = args(branch, firstNullBranch);
+                final Function key = dupArgs.getQuick(0);
+                try (Function ignored = parser.getFunctionResolver().createFunction(descriptor, 0, "switch", dupArgs, positions(dupArgs.size()), sqlExecutionContext)) {
                     Assert.fail();
                 } catch (SqlException e) {
-                    TestUtils.assertContains(e.getFlyweightMessage(), "discarded CASE branch");
+                    TestUtils.assertContains(e.getFlyweightMessage(), "duplicate branch");
                 }
-                Assert.assertEquals(1, discarded.closeCount);
+                Assert.assertEquals(1, firstNullBranch.closeCount);
                 if (key instanceof CountingSymbol symbol) {
                     Assert.assertEquals(1, symbol.closeCount);
                 }
@@ -116,20 +129,30 @@ public class SwitchFunctionOwnershipTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testUnusedBooleanElseAndOverwrittenNullBranchesCloseExactlyOnce() throws Exception {
+    public void testUnusedBooleanElseAndDuplicateNullBranchesCloseExactlyOnce() throws Exception {
         assertMemoryLeak(() -> {
-            final SwitchFunctionFactory factory = new SwitchFunctionFactory();
-            for (int branch = 0; branch < 3; branch++) {
-                final CountingBoolean discarded = new CountingBoolean(false);
-                final ObjList<Function> args = args(branch, discarded);
-                final Function key = args.getQuick(0);
-                try (Function result = factory.newInstance(0, args, positions(args.size()), configuration, sqlExecutionContext)) {
-                    Assert.assertEquals(1, discarded.closeCount);
-                    if (branch < 2) {
-                        Assert.assertTrue(result.getBool(null));
-                    }
-                }
+            final FunctionParser parser = new FunctionParser(configuration, engine.getFunctionFactoryCache());
+            final FunctionFactoryDescriptor descriptor = new FunctionFactoryDescriptor(new SwitchFunctionFactory());
+            // Unused BOOLEAN ELSE branch is closed once during factory construction.
+            final CountingBoolean discarded = new CountingBoolean(false);
+            final ObjList<Function> args = args(0, discarded);
+            try (Function result = parser.getFunctionResolver().createFunction(descriptor, 0, "switch", args, positions(args.size()), sqlExecutionContext)) {
                 Assert.assertEquals(1, discarded.closeCount);
+                Assert.assertTrue(result.getBool(null));
+            }
+            Assert.assertEquals(1, discarded.closeCount);
+
+            // Duplicate WHEN NULL on STRING and SYMBOL throws "duplicate branch" and closes every argument once.
+            for (int branch = 1; branch < 3; branch++) {
+                final CountingBoolean firstNullBranch = new CountingBoolean(false);
+                final ObjList<Function> dupArgs = args(branch, firstNullBranch);
+                final Function key = dupArgs.getQuick(0);
+                try (Function ignored = parser.getFunctionResolver().createFunction(descriptor, 0, "switch", dupArgs, positions(dupArgs.size()), sqlExecutionContext)) {
+                    Assert.fail();
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "duplicate branch");
+                }
+                Assert.assertEquals(1, firstNullBranch.closeCount);
                 if (key instanceof CountingSymbol symbol) {
                     Assert.assertEquals(1, symbol.closeCount);
                 }
