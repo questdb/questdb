@@ -4949,11 +4949,11 @@ public class TextLoaderTest extends AbstractCairoTest {
             assertQuery("SELECT \"column\", type, designated FROM table_columns('new_no_ts')")
                     .noLeakCheck()
                     .noRandomAccess()
-                    .returns("""
-                            column\ttype\tdesignated
-                            name\tVARCHAR\tfalse
-                            val\tINT\tfalse
-                            """);
+                    .returns(
+                            "column\ttype\tdesignated\n" +
+                                    "name\t" + stringTypeName + "\tfalse\n" +
+                                    "val\tINT\tfalse\n"
+                    );
             assertQuery("SELECT name, val FROM new_no_ts")
                     .noLeakCheck()
                     .expectSize()
@@ -5002,6 +5002,125 @@ public class TextLoaderTest extends AbstractCairoTest {
                     .returns("""
                             TS\tval
                             2024-02-01T03:04:05.000000Z\t70
+                            """);
+        });
+    }
+
+    @Test
+    public void testNonNullTimestampParamOnNonDesignatedTable() throws Exception {
+        assertNoLeak(textLoader -> {
+            execute("CREATE TABLE nondesig (a INT, b INT, c INT)");
+            execute("ALTER TABLE nondesig DROP COLUMN c");
+
+            // Non-null timestamp parameter against an existing table without a designated timestamp
+            // (designatedTimestampColumnName == null) raises TIMESTAMP_MISMATCH without NPE and imports cleanly.
+            int warnings = importCsv(textLoader, "nondesig", "a", null, Atomicity.SKIP_COL, PartitionBy.NONE, false, (byte) ',', """
+                    10,20
+                    30,40
+                    """);
+            Assert.assertEquals(TextLoadWarning.TIMESTAMP_MISMATCH, warnings);
+
+            // Also verify with a caller timestampFormat and headed CSV: still warns TIMESTAMP_MISMATCH and imports cleanly.
+            warnings = importCsv(textLoader, "nondesig", "a", "dd/MM/yyyy HH:mm:ss", Atomicity.SKIP_COL, PartitionBy.NONE, false, (byte) ',', """
+                    a,b
+                    50,60
+                    70,80
+                    """);
+            Assert.assertEquals(TextLoadWarning.TIMESTAMP_MISMATCH, warnings);
+
+            assertQuery("SELECT a, b FROM nondesig")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a\tb
+                            10\t20
+                            30\t40
+                            50\t60
+                            70\t80
+                            """);
+        });
+    }
+
+    @Test
+    public void testImmediateWriterReleaseOnTimestampResolutionTextException() throws Exception {
+        assertNoLeak(textLoader -> {
+            execute("CREATE TABLE nonwal_ts (ts TIMESTAMP, cnt LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("CREATE TABLE wal_ts (ts TIMESTAMP, cnt LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+
+            // 1. Non-WAL table, missing designated timestamp: prepareTable() releases the writer before textLoader.clear().
+            textLoader.clear();
+            textLoader.configureDestination(new Utf8String("nonwal_ts"), false, Atomicity.SKIP_COL, PartitionBy.DAY, null, null);
+            textLoader.configureColumnDelimiter((byte) ',');
+            textLoader.setState(TextLoader.ANALYZE_STRUCTURE);
+            try {
+                playText0(textLoader, """
+                        cnt
+                        42
+                        """, 1024, NOOP_TRANSFORMER);
+                Assert.fail("missing designated timestamp must fail");
+            } catch (TextException e) {
+                Assert.assertEquals("invalid timestamp column 'ts'", e.getMessage());
+            }
+            Assert.assertEquals(0, engine.getBusyWriterCount());
+            textLoader.clear();
+
+            // 2. Non-WAL table, unparseable designated timestamp: prepareTable() releases the writer before textLoader.clear().
+            textLoader.configureDestination(new Utf8String("nonwal_ts"), false, Atomicity.SKIP_COL, PartitionBy.DAY, new Utf8String("ts"), null);
+            textLoader.configureColumnDelimiter((byte) ',');
+            textLoader.setState(TextLoader.ANALYZE_STRUCTURE);
+            try {
+                playText0(textLoader, """
+                        ts,cnt
+                        not_a_ts,42
+                        """, 1024, NOOP_TRANSFORMER);
+                Assert.fail("unparseable designated timestamp must fail");
+            } catch (TextException e) {
+                Assert.assertEquals("not a timestamp 'ts'", e.getMessage());
+            }
+            Assert.assertEquals(0, engine.getBusyWriterCount());
+            textLoader.clear();
+
+            // 3. WAL table, missing designated timestamp: prepareTable() releases the WAL writer before textLoader.clear().
+            textLoader.configureDestination(new Utf8String("wal_ts"), false, Atomicity.SKIP_COL, PartitionBy.DAY, null, null);
+            textLoader.configureColumnDelimiter((byte) ',');
+            textLoader.setState(TextLoader.ANALYZE_STRUCTURE);
+            try {
+                playText0(textLoader, """
+                        cnt
+                        42
+                        """, 1024, NOOP_TRANSFORMER);
+                Assert.fail("missing designated timestamp on WAL table must fail");
+            } catch (TextException e) {
+                Assert.assertEquals("invalid timestamp column 'ts'", e.getMessage());
+            }
+            Assert.assertEquals(0, engine.getBusyWalWriterCount());
+            textLoader.clear();
+
+            // Follow-up clean imports succeed on both tables.
+            importCsv(textLoader, "nonwal_ts", null, null, Atomicity.SKIP_COL, false, (byte) ',', """
+                    ts,cnt
+                    1970-01-01T00:01:40.000000Z,10
+                    """);
+            importCsv(textLoader, "wal_ts", null, null, Atomicity.SKIP_COL, false, (byte) ',', """
+                    ts,cnt
+                    1970-01-01T00:01:40.000000Z,20
+                    """);
+            drainWalQueue();
+            assertQuery("SELECT ts, cnt FROM nonwal_ts")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tcnt
+                            1970-01-01T00:01:40.000000Z\t10
+                            """);
+            assertQuery("SELECT ts, cnt FROM wal_ts")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tcnt
+                            1970-01-01T00:01:40.000000Z\t20
                             """);
         });
     }
@@ -5061,12 +5180,26 @@ public class TextLoaderTest extends AbstractCairoTest {
             byte delimiter,
             String csv
     ) throws TextException {
+        return importCsv(loader, table, timestampCol, timestampFormat, atomicity, PartitionBy.DAY, overwrite, delimiter, csv);
+    }
+
+    private static int importCsv(
+            TextLoader loader,
+            String table,
+            String timestampCol,
+            String timestampFormat,
+            int atomicity,
+            int partitionBy,
+            boolean overwrite,
+            byte delimiter,
+            String csv
+    ) throws TextException {
         loader.clear();
         loader.configureDestination(
                 new Utf8String(table),
                 overwrite,
                 atomicity,
-                PartitionBy.DAY,
+                partitionBy,
                 timestampCol != null ? new Utf8String(timestampCol) : null,
                 timestampFormat != null ? new Utf8String(timestampFormat) : null
         );
