@@ -281,6 +281,9 @@ public class AsyncGroupingSetsRecordCursorFactory extends AbstractRecordCursorFa
         int slotId = atom.acquireSlot(workerId, owner, circuitBreaker);
         PageFrameMemoryPool memoryPool = null;
         try {
+            if (!frameSequence.isActive()) {
+                return;
+            }
             memoryPool = atom.getFilterContext().getMemoryPool(slotId);
             PageFrameMemory frameMemory = memoryPool.navigateTo(frameIndex);
             record.init(frameMemory);
@@ -293,6 +296,9 @@ public class AsyncGroupingSetsRecordCursorFactory extends AbstractRecordCursorFa
                 record.setRowIndex(row);
                 aggregateRow(atom, slotId, record, baseRowId + row, recordSink, functionSink, updater);
             }
+        } catch (Throwable th) {
+            frameSequence.onReducerError(th);
+            throw th;
         } finally {
             try {
                 if (memoryPool != null) {
@@ -354,6 +360,9 @@ public class AsyncGroupingSetsRecordCursorFactory extends AbstractRecordCursorFa
         // navigateTo() decodes the frame and can throw, so it sits inside the try that releases
         // the slot.
         try {
+            if (!frameSequence.isActive()) {
+                return;
+            }
             PageFrameMemory frameMemory = memoryPool.navigateTo(frameIndex);
             record.init(frameMemory);
 
@@ -386,6 +395,9 @@ public class AsyncGroupingSetsRecordCursorFactory extends AbstractRecordCursorFa
                 record.setRowIndex(row);
                 aggregateRow(atom, slotId, record, baseRowId + row, recordSink, functionSink, updater);
             }
+        } catch (Throwable th) {
+            frameSequence.onReducerError(th);
+            throw th;
         } finally {
             try {
                 memoryPool.releaseDecodedFrameBuffers();

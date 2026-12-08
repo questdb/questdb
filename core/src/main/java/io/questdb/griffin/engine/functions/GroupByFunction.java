@@ -150,7 +150,12 @@ public interface GroupByFunction extends Function, Mutable {
             record.setRowIndex(rowIndex);
             mapValue.of(baseValueAddr + valueOffset);
             if (isNew) {
-                computeFirst(mapValue, record, baseRowId + rowIndex);
+                try {
+                    computeFirst(mapValue, record, baseRowId + rowIndex);
+                } catch (Throwable th) {
+                    setEmpty(mapValue);
+                    throw th;
+                }
             } else {
                 computeNext(mapValue, record, baseRowId + rowIndex);
             }

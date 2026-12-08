@@ -1547,6 +1547,10 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
             }
         } catch (Throwable th) {
             if (isReducerFailureReportable(th)) {
+                // Route the error through the local task so the collector sees it via
+                // task.hasError() and can re-throw the original class via task.buildError().
+                // Record the error before logging so other workers stop immediately.
+                onReducerError(task, th);
                 LOG.error()
                         .$("local reduce error [error=").$(th)
                         .$(", id=").$(id)
@@ -1554,11 +1558,6 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
                         .$(", taskIndex=").$(task.getTaskIndex())
                         .$(", taskCount=").$(taskCount)
                         .I$();
-                // Route the error through the local task so the collector sees it via
-                // task.hasError() and can re-throw the original class via task.buildError().
-                // Re-throwing here would let the outer catch in the collector wrap the
-                // typed exception into a generic CairoException, losing the original class.
-                onReducerError(task, th);
             }
         } finally {
             if (isFiberSuspendable) {

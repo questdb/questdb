@@ -24,6 +24,8 @@
 
 package io.questdb.test.cairo.sql.async;
 
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerWrapper;
@@ -31,6 +33,7 @@ import io.questdb.cairo.sql.StatefulAtom;
 import io.questdb.cairo.sql.async.UnorderedPageFrameReduceJob;
 import io.questdb.cairo.sql.async.UnorderedPageFrameReduceTask;
 import io.questdb.cairo.sql.async.UnorderedPageFrameSequence;
+import io.questdb.griffin.engine.PerWorkerLocks;
 import io.questdb.mp.MCSequence;
 import io.questdb.mp.MPSequence;
 import io.questdb.mp.RingQueue;
@@ -39,7 +42,11 @@ import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class UnorderedPageFrameReduceJobTest extends AbstractCairoTest {
     @Test
@@ -64,6 +71,107 @@ public class UnorderedPageFrameReduceJobTest extends AbstractCairoTest {
             assertContendedClaim(contendedClaimCount, true, false, false);
             assertContendedClaim(contendedClaimCount, true, false, true);
         }
+    }
+
+    @Test
+    public void testOnReducerErrorCancelsBeforeSlotRelease() throws Exception {
+        assertMemoryLeak(() -> {
+            final PerWorkerLocks locks = new PerWorkerLocks(configuration, 1);
+            final CountDownLatch slotAcquiredByFirst = new CountDownLatch(1);
+            final CountDownLatch secondWaiting = new CountDownLatch(1);
+            final AtomicBoolean secondSawActive = new AtomicBoolean(true);
+            final AtomicReference<Throwable> threadError = new AtomicReference<>();
+
+            try (
+                    UnorderedPageFrameSequence<StatefulAtom> frameSequence = new UnorderedPageFrameSequence<>(
+                            engine,
+                            configuration,
+                            engine.getMessageBus(),
+                            new StatefulAtom() {
+                            },
+                            (_, _, _, _, _, _) -> {
+                            },
+                            1
+                    ) {
+                        @Override
+                        public SqlExecutionCircuitBreaker getCircuitBreaker() {
+                            return SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
+                        }
+                    }
+            ) {
+                Assert.assertTrue(frameSequence.isActive());
+
+                // First thread holds slot 0, records a reducer error, then releases slot 0.
+                // Second thread waits for slot 0 and must observe !isActive() upon acquisition.
+                final Thread waiter = new Thread(() -> {
+                    try {
+                        Assert.assertTrue(slotAcquiredByFirst.await(10, TimeUnit.SECONDS));
+                        secondWaiting.countDown();
+                        int slot = locks.acquireSlot(0, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+                        try {
+                            secondSawActive.set(frameSequence.isActive());
+                        } finally {
+                            locks.releaseSlot(slot);
+                        }
+                    } catch (Throwable th) {
+                        threadError.set(th);
+                    }
+                });
+                waiter.start();
+
+                int slot = locks.acquireSlot(0, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+                try {
+                    slotAcquiredByFirst.countDown();
+                    Assert.assertTrue(secondWaiting.await(10, TimeUnit.SECONDS));
+                    final ImplicitCastException err = ImplicitCastException.instance().put("inconvertible value: `s1`");
+                    frameSequence.onReducerError(err);
+                    Assert.assertFalse(frameSequence.isActive());
+                } finally {
+                    locks.releaseSlot(slot);
+                }
+
+                waiter.join(10_000);
+                Assert.assertNull(threadError.get());
+                Assert.assertFalse("waiter acquiring slot after reducer error must see inactive sequence", secondSawActive.get());
+
+                // A collateral interruption after the reducer error must not overwrite the first error.
+                frameSequence.onReducerError(CairoException.queryCancelled());
+                RuntimeException built = frameSequence.buildError();
+                Assert.assertTrue(built instanceof ImplicitCastException);
+                Assert.assertTrue(built.getMessage().contains("inconvertible value: `s1`"));
+            }
+        });
+    }
+
+    @Test
+    public void testSetErrorAlwaysCancelsOnConcurrentFailure() throws Exception {
+        assertMemoryLeak(() -> {
+            try (
+                    UnorderedPageFrameSequence<StatefulAtom> frameSequence = new UnorderedPageFrameSequence<>(
+                            engine,
+                            configuration,
+                            engine.getMessageBus(),
+                            new StatefulAtom() {
+                            },
+                            (_, _, _, _, _, _) -> {
+                            },
+                            1
+                    ) {
+                        @Override
+                        public SqlExecutionCircuitBreaker getCircuitBreaker() {
+                            return SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
+                        }
+                    }
+            ) {
+                frameSequence.setError(ImplicitCastException.instance().put("first"));
+                Assert.assertFalse(frameSequence.isActive());
+                frameSequence.setError(ImplicitCastException.instance().put("second"));
+                Assert.assertFalse(frameSequence.isActive());
+                RuntimeException built = frameSequence.buildError();
+                Assert.assertTrue(built instanceof ImplicitCastException);
+                Assert.assertEquals("first", built.getMessage());
+            }
+        });
     }
 
     private void assertContendedClaim(

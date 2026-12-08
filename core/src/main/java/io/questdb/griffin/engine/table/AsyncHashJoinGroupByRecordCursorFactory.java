@@ -292,6 +292,9 @@ public final class AsyncHashJoinGroupByRecordCursorFactory extends AbstractRecor
         final AsyncHashJoinGroupByAtom atom = (AsyncHashJoinGroupByAtom) sequence.getAtom();
         final int slotId = atom.maybeAcquire(workerId, stealingSequence == sequence, breaker);
         try {
+            if (!sequence.isActive()) {
+                return;
+            }
             final AsyncHashJoinGroupByAtom.Slot slot = atom.getSlot(slotId);
             final PageFrameMemoryPool pool = atom.getFilterContext().getMemoryPool(slotId);
             try {
@@ -354,6 +357,9 @@ public final class AsyncHashJoinGroupByRecordCursorFactory extends AbstractRecor
             } finally {
                 pool.releaseDecodedFrameBuffers();
             }
+        } catch (Throwable th) {
+            sequence.onReducerError(th);
+            throw th;
         } finally {
             atom.release(slotId);
         }
@@ -1938,6 +1944,9 @@ public final class AsyncHashJoinGroupByRecordCursorFactory extends AbstractRecor
         final AsyncHashJoinGroupByAtom atom = (AsyncHashJoinGroupByAtom) sequence.getAtom();
         final int slotId = atom.maybeAcquire(workerId, stealingSequence == sequence, breaker);
         try {
+            if (!sequence.isActive()) {
+                return;
+            }
             final AsyncHashJoinGroupByAtom.Slot slot = atom.getSlot(slotId);
             final AsyncFilterContext filterCtx = atom.getFilterContext();
             final PageFrameMemoryPool pool = filterCtx.getMemoryPool(slotId);
@@ -2024,6 +2033,9 @@ public final class AsyncHashJoinGroupByRecordCursorFactory extends AbstractRecor
             } finally {
                 pool.releaseDecodedFrameBuffers();
             }
+        } catch (Throwable th) {
+            sequence.onReducerError(th);
+            throw th;
         } finally {
             atom.release(slotId);
         }
