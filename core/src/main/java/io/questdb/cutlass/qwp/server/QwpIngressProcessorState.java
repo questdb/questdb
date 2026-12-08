@@ -299,7 +299,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     // server never wrote. Enforced in setHighestProcessedSequence.
     private long firstUnresolvedSequence = -1;
     private SecurityContext securityContext;
-    private boolean schemaEnabled;
+    private boolean isSchemaEnabled;
     // Lowest sequence of a FLAG_DEFER_COMMIT frame that appended NO rows and is
     // still uncovered; -1 when there is none. Survives per-message clear();
     // reset by a successful commitAll and by onDisconnected().
@@ -934,7 +934,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     }
 
     public void finishMessageSchemaFeedback(boolean success, boolean committed) {
-        if (!schemaEnabled) {
+        if (!isSchemaEnabled) {
             return;
         }
         if (success) {
@@ -1150,7 +1150,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     }
 
     public boolean isSchemaEnabled() {
-        return schemaEnabled;
+        return isSchemaEnabled;
     }
 
     /**
@@ -1680,7 +1680,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         firstUnresolvedSequence = -1;
         firstRowlessDeferredSequence = -1;
         wsHandshakeSent = false;
-        schemaEnabled = false;
+        isSchemaEnabled = false;
         if (tudCache != null) {
             tudCache.setFailedSchemaFeedback(null);
         }
@@ -2134,10 +2134,10 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         this.recvBufferLen = recvBufferLen;
     }
 
-    public void setSchemaEnabled(boolean schemaEnabled) {
-        this.schemaEnabled = schemaEnabled;
+    public void setSchemaEnabled(boolean isSchemaEnabled) {
+        this.isSchemaEnabled = isSchemaEnabled;
         if (tudCache != null) {
-            tudCache.setFailedSchemaFeedback(schemaEnabled ? messageSchemaFeedback : null);
+            tudCache.setFailedSchemaFeedback(isSchemaEnabled ? messageSchemaFeedback : null);
         }
     }
 
@@ -2276,7 +2276,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             WalTableUpdateDetails tud,
             LowerCaseCharSequenceObjHashMap<String> target
     ) {
-        if (!schemaEnabled) {
+        if (!isSchemaEnabled) {
             return;
         }
         String tableName = tud.getTableToken().getTableName();
@@ -2284,7 +2284,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     }
 
     private void captureSchemaFeedback(WalTableUpdateDetails tud) {
-        if (!schemaEnabled) {
+        if (!isSchemaEnabled) {
             return;
         }
         String tableName = tud.getTableToken().getTableName();
@@ -2306,7 +2306,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     }
 
     private void captureFailedTableSchemaFeedback(QwpTableBlockCursor tableBlock, CairoException failure) {
-        if (!schemaEnabled || failure.isAuthorizationError()) {
+        if (!isSchemaEnabled || failure.isAuthorizationError()) {
             return;
         }
         schemaControlTableName.clear();

@@ -2965,6 +2965,57 @@ public class QwpSenderE2ETest extends AbstractQwpWebSocketTest {
     }
 
     @Test
+    public void testDeferredCommitSchemaMismatchRollsBack() throws Exception {
+        runInContext((port) -> {
+            try (QwpWebSocketSender sender = connectWs(port)) {
+                sender.table("defer_mismatch_off_a")
+                        .doubleColumn("px", 1.5)
+                        .at(1_000_000, ChronoUnit.MICROS);
+                sender.flush();
+            }
+            drainWalQueue();
+
+            // Under schema_mode=off, the STRING value reaches the server and rolls back deferred rows.
+            CompletableFuture<SenderError> errorFut = new CompletableFuture<>();
+            try (QwpWebSocketSender sender = connectWs(port, errorFut::complete, 1, Sender.SchemaMode.OFF)) {
+                sender.setDeferCommit(true);
+                for (int i = 0; i < 10; i++) {
+                    sender.table("defer_mismatch_off_b")
+                            .longColumn("id", i)
+                            .at(1_000_000_000_000L + i * 1000L, ChronoUnit.MICROS);
+                }
+                sender.flush();
+
+                sender.table("defer_mismatch_off_a")
+                        .stringColumn("px", "not-a-double")
+                        .at(2_000_000, ChronoUnit.MICROS);
+                sender.flush();
+
+                SenderError err = errorFut.get(10, TimeUnit.SECONDS);
+                Assert.assertEquals(SenderError.Category.SCHEMA_MISMATCH, err.getCategory());
+            }
+
+            drainWalQueue();
+
+            assertQuery("SELECT px FROM defer_mismatch_off_a")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("px\n1.5\n");
+
+            try {
+                assertQuery("SELECT count() FROM defer_mismatch_off_b")
+                        .noLeakCheck()
+                        .expectSize().noRandomAccess()
+                        .returns("count\n0\n");
+            } catch (AssertionError e) {
+                if (!e.getMessage().contains("defer_mismatch_off_b")) {
+                    throw e;
+                }
+            }
+        });
+    }
+
+    @Test
     public void testDeferredCommitSingleDeferredMessage() throws Exception {
         runInContext((port) -> {
             try (QwpWebSocketSender sender = connectWs(port)) {

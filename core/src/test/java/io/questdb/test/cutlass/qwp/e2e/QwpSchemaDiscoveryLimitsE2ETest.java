@@ -25,14 +25,20 @@
 package io.questdb.test.cutlass.qwp.e2e;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.client.Sender;
+import io.questdb.client.SenderConnectionEvent;
 import io.questdb.client.cutlass.http.client.WebSocketClient;
+import io.questdb.client.cutlass.http.client.WebSocketFrameHandler;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
 import io.questdb.client.cutlass.qwp.protocol.QwpSchemaProtocol;
 import io.questdb.client.cutlass.qwp.protocol.QwpSchemaResponse;
+import io.questdb.cutlass.qwp.websocket.WebSocketCloseCode;
+import io.questdb.std.MemoryTag;
+import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.TableModel;
 import org.junit.After;
@@ -41,6 +47,7 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.connectSchemaClient;
 import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.describe;
@@ -49,10 +56,16 @@ public class QwpSchemaDiscoveryLimitsE2ETest extends AbstractQwpWebSocketTest {
     // 80 chars: within the client's 127-char limit, over the lowered server limit
     private static final String OVER_LIMIT_TABLE_NAME = "t" + "x".repeat(79);
     private static final AtomicBoolean READ_ONLY = new AtomicBoolean();
+    private static final AtomicBoolean READ_ONLY_INSTANCE = new AtomicBoolean();
 
     @BeforeClass
     public static void setUpStatic() throws Exception {
-        AbstractCairoTest.engineFactory = configuration -> new CairoEngine(configuration) {
+        AbstractCairoTest.engineFactory = configuration -> new CairoEngine(new CairoConfigurationWrapper(configuration) {
+            @Override
+            public boolean isReadOnlyInstance() {
+                return READ_ONLY_INSTANCE.get() || super.isReadOnlyInstance();
+            }
+        }) {
             @Override
             public boolean isReadOnlyMode() {
                 return READ_ONLY.get() || super.isReadOnlyMode();
@@ -64,6 +77,7 @@ public class QwpSchemaDiscoveryLimitsE2ETest extends AbstractQwpWebSocketTest {
     @After
     public void resetReadOnly() {
         READ_ONLY.set(false);
+        READ_ONLY_INSTANCE.set(false);
     }
 
     @Test
@@ -244,20 +258,91 @@ public class QwpSchemaDiscoveryLimitsE2ETest extends AbstractQwpWebSocketTest {
     }
 
     @Test
-    public void testLiveReadOnlyReturnsUnavailableAndConnectionRemainsUsable() throws Exception {
-        execute("create table schema_role_change (x long)");
+    public void testInPlaceDemoteClosesConnectionOnDescribe() throws Exception {
+        execute("create table schema_demote_close (x long)");
 
         runInContext(port -> {
             try (WebSocketClient client = connectSchemaClient(port)) {
-                Assert.assertEquals(QwpSchemaProtocol.RESULT_KNOWN, describe(client, 1, "schema_role_change").getResult());
+                Assert.assertEquals(QwpSchemaProtocol.RESULT_KNOWN, describe(client, 1, "schema_demote_close").getResult());
 
+                // In-place demote: isReadOnlyMode() == true while isReadOnlyInstance() == false.
                 READ_ONLY.set(true);
-                Assert.assertEquals(QwpSchemaProtocol.RESULT_UNAVAILABLE, describe(client, 2, "schema_role_change").getResult());
+                byte[] frame = QwpSchemaProtocol.encodeDescribe(2, "schema_demote_close");
+                long ptr = Unsafe.malloc(frame.length, MemoryTag.NATIVE_DEFAULT);
+                try {
+                    for (int i = 0; i < frame.length; i++) {
+                        Unsafe.putByte(ptr + i, frame[i]);
+                    }
+                    client.sendBinary(ptr, frame.length);
+                } finally {
+                    Unsafe.free(ptr, frame.length, MemoryTag.NATIVE_DEFAULT);
+                }
 
-                READ_ONLY.set(false);
-                Assert.assertEquals(QwpSchemaProtocol.RESULT_KNOWN, describe(client, 3, "schema_role_change").getResult());
+                AtomicInteger closeCode = new AtomicInteger(-1);
+                AtomicBoolean sawBinary = new AtomicBoolean();
+                Assert.assertTrue(client.receiveFrame(new WebSocketFrameHandler() {
+                    @Override
+                    public void onBinaryMessage(long payloadPtr, int payloadLen) {
+                        sawBinary.set(true);
+                    }
+
+                    @Override
+                    public void onClose(int code, String reason) {
+                        closeCode.set(code);
+                    }
+                }, 5_000));
+                Assert.assertFalse("demoted primary must close instead of answering DESCRIBE", sawBinary.get());
+                Assert.assertEquals(WebSocketCloseCode.NORMAL_CLOSURE, closeCode.get());
             }
         });
+    }
+
+    @Test
+    public void testIdleDemoteTriggersReconnectInStrictMode() throws Exception {
+        execute("create table schema_strict_demote (x long, ts timestamp) timestamp(ts) partition by day wal");
+
+        runInContext(port -> {
+            try (Sender sender = Sender.builder(Sender.Transport.WEBSOCKET)
+                    .address("localhost:" + port)
+                    .schemaMode(Sender.SchemaMode.STRICT)
+                    .schemaWaitMillis(10_000)
+                    .closeFlushTimeoutMillis(0)
+                    .connectionListener(event -> {
+                        if (event.getKind() == SenderConnectionEvent.Kind.DISCONNECTED) {
+                            READ_ONLY.set(false);
+                        }
+                    })
+                    .build()) {
+                QwpWebSocketSender ws = (QwpWebSocketSender) sender;
+                READ_ONLY.set(true);
+
+                sender.table("schema_strict_demote").longColumn("x", 42).atNow();
+                Assert.assertTrue(sender.drain(10_000));
+                Assert.assertTrue(
+                        "strict sender must observe server CLOSE and reconnect instead of staying pinned",
+                        ws.getTotalReconnectAttempts() > 0
+                );
+            }
+            drainWalQueue();
+            assertQuery("select x from schema_strict_demote")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("x\n42\n");
+        });
+    }
+
+    @Test
+    public void testStaticReadOnlyInstanceReturnsUnavailableAndConnectionRemainsUsable() throws Exception {
+        execute("create table schema_role_change (x long)");
+
+        READ_ONLY_INSTANCE.set(true);
+        READ_ONLY.set(true);
+        runInContext(port -> {
+            try (WebSocketClient client = connectSchemaClient(port)) {
+                Assert.assertEquals(QwpSchemaProtocol.RESULT_UNAVAILABLE, describe(client, 1, "schema_role_change").getResult());
+                Assert.assertEquals(QwpSchemaProtocol.RESULT_UNAVAILABLE, describe(client, 2, "schema_role_change").getResult());
+            }
+        }, 65_536, Integer.MAX_VALUE, 1);
     }
 
     /**

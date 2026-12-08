@@ -2327,6 +2327,63 @@ public class QwpWebSocketSenderReceiverTest extends AbstractQwpWebSocketTest {
     }
 
     /**
+     * Tests that a server-side type-mismatch error surfaces on flush() when
+     * {@code schema_mode=off} lets the mismatched wire frame reach the server.
+     */
+    @Test
+    public void testImmediateErrorPropagation_typeMismatchOnFlush() throws Exception {
+        runInContext((port) -> {
+            try (QwpWebSocketSender sender = createSender(port)) {
+                sender.table("ws_error_propagation_test")
+                        .longColumn("value", 42)
+                        .at(1_000_000_000_000L, ChronoUnit.MICROS);
+                sender.flush();
+            }
+
+            drainWalQueue();
+
+            CompletableFuture<SenderError> firstErrFut = new CompletableFuture<>();
+            CompletableFuture<SenderError> terminalFut = new CompletableFuture<>();
+            QwpWebSocketSender sender = (QwpWebSocketSender) Sender.builder(Sender.Transport.WEBSOCKET)
+                    .address("localhost:" + port)
+                    .schemaMode(Sender.SchemaMode.OFF)
+                    .errorHandler(err -> {
+                        if (err.getAppliedPolicy() == SenderError.Policy.TERMINAL) {
+                            terminalFut.complete(err);
+                        }
+                        firstErrFut.complete(err);
+                    })
+                    .build();
+            SenderError.Category expectedTerminalCategory = null;
+            try {
+                sender.table("ws_error_propagation_test")
+                        .stringColumn("value", "not a number")
+                        .at(1_000_000_000_001L, ChronoUnit.MICROS);
+                try {
+                    sender.flush();
+                } catch (LineSenderServerException ignored) {
+                    // The I/O thread latched the terminal before flush()'s own error poll ran.
+                }
+
+                SenderError err = firstErrFut.get(10, TimeUnit.SECONDS);
+                Assert.assertEquals(SenderError.Category.SCHEMA_MISMATCH, err.getCategory());
+                Assert.assertSame(SenderError.Policy.TERMINAL, err.getAppliedPolicy());
+                String msg = err.getServerMessage();
+                Assert.assertTrue("Error message should indicate server error: " + msg,
+                        msg != null && (msg.contains("WRITE_ERROR")
+                                || msg.contains("Processing failed")
+                                || msg.contains("Server error")
+                                || msg.contains("inconvertible")
+                                || msg.contains("not a number")
+                                || msg.contains("cannot")));
+                expectedTerminalCategory = SenderError.Category.SCHEMA_MISMATCH;
+            } finally {
+                assertRejectionTerminalOnClose(sender, terminalFut, expectedTerminalCategory);
+            }
+        });
+    }
+
+    /**
      * Tests the QWP-specific intColumn() method that encodes a native INT wire type.
      * Pre-creates an INT column to verify the client sends the correct type code.
      */

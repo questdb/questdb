@@ -16,6 +16,9 @@
 # limitations under the License.
 #
 
+# Manual release-check compatibility matrix between a released pre-schema
+# client/server pair and the current build. Not wired into PR CI because it
+# downloads Maven Central release JARs.
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -65,11 +68,15 @@ download_verified() {
 
     mkdir -p "$(dirname "$path")"
     local partial="${path}.qwp-compat.$$"
-    "$curl_cmd" --fail --location --silent --show-error \
+    if ! "$curl_cmd" --fail --location --silent --show-error \
         --connect-timeout 10 --max-time 120 --retry 3 --retry-delay 1 \
-        --output "$partial" "$url"
+        --output "$partial" "$url"; then
+        rm -f "$partial"
+        return 1
+    fi
     actual=$("$sha256_cmd" "$partial" | awk '{print $1}')
     if [[ "$actual" != "$expected" ]]; then
+        rm -f "$partial"
         echo "artifact checksum mismatch [url=$url, expected=$expected, actual=$actual]" >&2
         return 1
     fi
@@ -146,6 +153,9 @@ stop_server() {
 
 cleanup() {
     stop_server
+    if [[ -n "${run_dir:-}" && -d "$run_dir" ]]; then
+        rm -rf "$run_dir"
+    fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT

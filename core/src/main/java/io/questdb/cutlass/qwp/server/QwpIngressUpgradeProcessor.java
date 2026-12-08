@@ -991,6 +991,11 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
             case QwpIngressProcessorState.SEND_STATE_RESUME_SCHEMA -> {
                 context.resumeResponseSend();
                 state.onResumeSchemaComplete();
+                assert !state.isRoleChangeCloseDeferred();
+                if (engine.isReadOnlyMode() && !engine.getConfiguration().isReadOnlyInstance()) {
+                    roleChangeCloseWithUploadGrace(context, state, CairoException.READ_ONLY_ACCESS_MESSAGE);
+                    break;
+                }
                 if (state.hasPendingAck()) {
                     trySendAck(context, state);
                 }
@@ -1781,6 +1786,14 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
             throws PeerDisconnectedException, PeerIsSlowToReadException, ServerDisconnectException {
         if (!state.isSchemaEnabled()) {
             sendFatalClose(context, state, WebSocketCloseCode.PROTOCOL_ERROR, "schema control was not negotiated");
+            return;
+        }
+        if (state.isRoleChangeCloseDeferred()) {
+            roleChangeCloseWithUploadGrace(context, state, state.getRoleChangeCloseReason());
+            return;
+        }
+        if (engine.isReadOnlyMode() && !engine.getConfiguration().isReadOnlyInstance()) {
+            roleChangeCloseWithUploadGrace(context, state, CairoException.READ_ONLY_ACCESS_MESSAGE);
             return;
         }
         HttpRawSocket rawSocket = context.getRawResponseSocket();

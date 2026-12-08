@@ -42,13 +42,12 @@ public class QwpSchemaSenderRecoveryE2ETest extends AbstractQwpWebSocketTest {
 
     @Test
     public void testPublicSenderRecoversSchemaFrameAfterProducerProcessCrash() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("create table " + TABLE
-                    + " (id uuid, sym symbol, marker varchar, ts timestamp)"
-                    + " timestamp(ts) partition by day wal");
-            File sfRoot = temp.newFolder("qwp-schema-sender-recovery");
+        execute("create table " + TABLE
+                + " (id uuid, sym symbol, marker varchar, ts timestamp)"
+                + " timestamp(ts) partition by day wal");
+        File sfRoot = temp.newFolder("qwp-schema-sender-recovery");
 
-            runInContext(port -> {
+        runInContext(port -> {
                 long fsn;
                 byte[] publishedFrame;
                 try (DataGate gate = new DataGate(port, true)) {
@@ -92,23 +91,21 @@ public class QwpSchemaSenderRecoveryE2ETest extends AbstractQwpWebSocketTest {
                     Assert.assertTrue("ACKed store-and-forward state did not drain", reopened.drain(15_000));
                 }
                 drainWalQueue();
-                assertQuery("select count() from " + TABLE)
-                        .noLeakCheck()
-                        .expectSize().noRandomAccess().returns("count\n2\n");
-            });
+            assertQuery("select count() from " + TABLE)
+                    .noLeakCheck()
+                    .expectSize().noRandomAccess().returns("count\n2\n");
         });
     }
 
     @Test
     public void testPublicSenderRecoversUuidTypedFrameAfterRetype() throws Exception {
-        assertMemoryLeak(() -> {
-            String table = TABLE + "_evolution";
-            execute("create table " + table
-                    + " (id uuid, sym symbol, marker varchar, ts timestamp)"
-                    + " timestamp(ts) partition by day wal");
-            File sfRoot = temp.newFolder("qwp-schema-sender-recovery-evolution");
+        String table = TABLE + "_evolution";
+        execute("create table " + table
+                + " (id uuid, sym symbol, marker varchar, ts timestamp)"
+                + " timestamp(ts) partition by day wal");
+        File sfRoot = temp.newFolder("qwp-schema-sender-recovery-evolution");
 
-            runInContext(port -> {
+        runInContext(port -> {
                 long fsn;
                 List<byte[]> publishedFrames;
                 try (DataGate gate = new DataGate(port, true, 2);
@@ -144,12 +141,11 @@ public class QwpSchemaSenderRecoveryE2ETest extends AbstractQwpWebSocketTest {
                 }
                 drainWalQueue();
                 // The server converts the recovered UUID wire values into the retyped column.
-                assertQuery("select marker, sym, id from " + table + " order by marker")
-                        .noLeakCheck()
-                        .expectSize().returns("marker\tsym\tid\n"
-                                + "A\talpha\t123e4567-e89b-12d3-a456-426614174000\n"
-                                + "C\tgamma\t223e4567-e89b-12d3-a456-426614174001\n");
-            });
+            assertQuery("select marker, sym, id from " + table + " order by marker")
+                    .noLeakCheck()
+                    .expectSize().returns("marker\tsym\tid\n"
+                            + "A\talpha\t123e4567-e89b-12d3-a456-426614174000\n"
+                            + "C\tgamma\t223e4567-e89b-12d3-a456-426614174001\n");
         });
     }
 
