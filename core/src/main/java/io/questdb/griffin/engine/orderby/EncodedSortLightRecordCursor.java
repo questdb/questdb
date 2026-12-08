@@ -250,11 +250,12 @@ class EncodedSortLightRecordCursor implements DelegatingRecordCursor, RecordCurs
         }
         // Pre-allocate if size is known
         long estimatedSize = baseCursor.sizeEstimate();
+        final boolean isExactSize = estimatedSize > 0 && baseCursor.isSizeCheap();
         long maxEntries = SortKeyEncoder.maxEntries(keyCapBytes, valueCapBytes, keyType);
         long maxEntryMemBytes = maxEntries * entrySize;
         if (estimatedSize > 0) {
             if (estimatedSize > maxEntries) {
-                if (baseCursor.isSizeCheap()) {
+                if (isExactSize) {
                     SortKeyEncoder.throwSortHeapOverflow(maxEntryMemBytes, true);
                 }
                 estimatedSize = maxEntries;
@@ -279,7 +280,7 @@ class EncodedSortLightRecordCursor implements DelegatingRecordCursor, RecordCurs
                     SortKeyEncoder.throwSortHeapOverflow(maxEntryMemBytes, true);
                 }
             }
-        } else if (estimatedSize > 0) {
+        } else if (isExactSize) {
             while (baseCursor.hasNext()) {
                 circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                 long addr = entryMem.getAppendAddress();
