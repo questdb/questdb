@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.plan.logical;
 
+import io.questdb.ParanoiaState;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -212,10 +213,13 @@ public final class PhysicalProperties {
         return switch (plan) {
             case FunctionSourcePlan source -> source.isEmpty();
             case JoinPlan join -> isJoinKnownEmpty(join);
-            default -> {
+            case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FilterPlan _, LimitPlan _, ProjectPlan _,
+                 SortPlan _, SourceReadPlan _, WindowPlan _ -> {
                 final LogicalPlan input = boundingInput(plan);
                 yield input != null && isKnownEmpty(input);
             }
+            case FillPlan _, HorizonJoinPlan _, LatestByPlan _, SampleByPlan _, ScanPlan _, SetOperationPlan _,
+                 WindowJoinPlan _ -> false;
         };
     }
 
@@ -302,7 +306,9 @@ public final class PhysicalProperties {
             case ProjectPlan project ->
                     PlanToFactoryRules.projectionFactory(project) == PlanToFactoryRules.ProjectionFactory.VIRTUAL
                             || PlanToFactoryRules.projectionFactory(project) == PlanToFactoryRules.ProjectionFactory.SELECTION;
-            default -> false;
+            case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _,
+                 HorizonJoinPlan _, JoinPlan _, LatestByPlan _, SampleByPlan _, ScanPlan _, SetOperationPlan _,
+                 SourceReadPlan _, WindowJoinPlan _, WindowPlan _ -> false;
         };
     }
 
@@ -480,7 +486,8 @@ public final class PhysicalProperties {
             case JoinPlan join ->
                     masterOrder(join, join.getOrderedInputs().size()) == Capability.YES ? join.getOrderedInputs().getQuick(0).getInput() : null;
             case SetOperationPlan operation -> operation.getOperation().isUnion() ? null : operation.getLeft();
-            default -> null;
+            case AggregatePlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _, SampleByPlan _, ScanPlan _,
+                 SourceReadPlan _ -> null;
         };
     }
 
@@ -499,7 +506,11 @@ public final class PhysicalProperties {
             case SetOperationPlan operation -> operation.getOperation().isUnion() ? null : operation.getLeft();
             case JoinPlan join ->
                     join.getOrderedInputs().size() == 1 ? join.getOrderedInputs().getQuick(0).getInput() : null;
-            default -> isRandomAccessPassedThrough(plan) ? plan.inputAt(0) : null;
+            case FilterPlan _, LimitPlan _, ProjectPlan _, SortPlan _ ->
+                    isRandomAccessPassedThrough(plan) ? plan.inputAt(0) : null;
+            case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _,
+                 HorizonJoinPlan _, SampleByPlan _, ScanPlan _, SourceReadPlan _, WindowJoinPlan _,
+                 WindowPlan _ -> null;
         };
     }
 
@@ -814,7 +825,8 @@ public final class PhysicalProperties {
                 final ScanPlan scan = PlanToFactoryRules.latestByScan(latest);
                 yield scan != null ? scanTableToken(scan) : null;
             }
-            default -> null;
+            case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _,
+                 HorizonJoinPlan _, SampleByPlan _, SetOperationPlan _, SourceReadPlan _, WindowPlan _ -> null;
         };
     }
 
@@ -955,7 +967,8 @@ public final class PhysicalProperties {
             case WindowPlan window -> window.getChild();
             case ReadPlan read -> read.getTarget();
             case LimitPlan limit -> limit.getChild();
-            default -> null;
+            case FillPlan _, FunctionSourcePlan _, HorizonJoinPlan _, JoinPlan _, LatestByPlan _, SampleByPlan _,
+                 ScanPlan _, SetOperationPlan _, WindowJoinPlan _ -> null;
         };
     }
 
@@ -1022,6 +1035,22 @@ public final class PhysicalProperties {
     }
 
     private static int derive(LogicalPlan plan, @Nullable LimitPlan sortedLimit) {
+        if (sortedLimit == null && plan.isPhysicalFrozen()) {
+            final int cached = plan.getCachedDerivedProperties();
+            if (cached != LogicalPlan.UNSET_DERIVED_PROPERTIES) {
+                if (ParanoiaState.PLAN_PARANOIA_MODE && cached != deriveUncached(plan, null)) {
+                    throw new AssertionError("cached derived properties mismatch on " + plan.getClass().getSimpleName());
+                }
+                return cached;
+            }
+            final int derived = deriveUncached(plan, null);
+            plan.setCachedDerivedProperties(derived);
+            return derived;
+        }
+        return deriveUncached(plan, sortedLimit);
+    }
+
+    private static int deriveUncached(LogicalPlan plan, @Nullable LimitPlan sortedLimit) {
         final RowCopy copy = plan.getOutputCopy();
         return copy != null ? copied(copy, operator(plan, sortedLimit)) : operator(plan, sortedLimit);
     }
@@ -1478,7 +1507,8 @@ public final class PhysicalProperties {
                     input = project.getChild();
                     columnIndex = input.getOutput().getColumnIndexById(LogicalPlans.orderSourceColumnId(project, project.getOutput().getColumnId(columnIndex)));
                 }
-                default -> {
+                case DistinctPlan _, FilterPlan _, HorizonJoinPlan _, JoinPlan _, LatestByPlan _, LimitPlan _,
+                     SetOperationPlan _, WindowJoinPlan _, WindowPlan _ -> {
                     input = orderedInput(plan);
                     if (input == null) {
                         return ScanDirection.OTHER;
@@ -1489,6 +1519,9 @@ public final class PhysicalProperties {
                     final OutputSchema output = plan.getOutput();
                     final int inputIndex = plan instanceof SetOperationPlan ? columnIndex : input.getOutput().getColumnIndexById(output.getColumnId(columnIndex));
                     columnIndex = inputIndex >= 0 && input.getOutput().getColumnType(inputIndex) == output.getColumnType(columnIndex) ? inputIndex : -1;
+                }
+                case DomainReadPlan _, SourceReadPlan _ -> {
+                    return ScanDirection.OTHER;
                 }
             }
             plan = input;
@@ -1577,7 +1610,8 @@ public final class PhysicalProperties {
             }
             case JoinPlan join -> join.getOrderedInputs().size() == 1
                     ? supportsSharedCursors(join.getOrderedInputs().getQuick(0).getInput(), null) : Capability.NO;
-            default -> Capability.NO;
+            case DistinctPlan _, FillPlan _, FunctionSourcePlan _, HorizonJoinPlan _, LatestByPlan _,
+                 SampleByPlan _, ScanPlan _, SetOperationPlan _, WindowJoinPlan _, WindowPlan _ -> Capability.NO;
         };
     }
 
@@ -1830,7 +1864,10 @@ public final class PhysicalProperties {
                 case REGENERATED -> streamInput(targetRead.getTarget(), read);
                 case null -> Capability.UNKNOWN;
             };
-            default -> {
+            case FunctionSourcePlan _, ScanPlan _ -> Capability.NO;
+            case AggregatePlan _, DistinctPlan _, FillPlan _, FilterPlan _, HorizonJoinPlan _, JoinPlan _,
+                 LatestByPlan _, LimitPlan _, ProjectPlan _, SampleByPlan _, SetOperationPlan _, SortPlan _,
+                 WindowJoinPlan _, WindowPlan _ -> {
                 if (read == StreamRead.RANDOM_ACCESS) {
                     final LogicalPlan input = randomAccessInput(plan);
                     yield input != null ? streamInput(input, read) : Capability.NO;
@@ -1924,7 +1961,8 @@ public final class PhysicalProperties {
             case LimitPlan limit -> LogicalPlans.hasSortUnderStableProjects(limit.getChild())
                     ? supportsLongTopK(limit.getChild(), limit, columnIndex) : Capability.NO;
             case WindowJoinPlan windowJoin -> windowJoinLongTopK(windowJoin, columnIndex);
-            default -> Capability.NO;
+            case DistinctPlan _, FillPlan _, FunctionSourcePlan _, HorizonJoinPlan _, JoinPlan _, LatestByPlan _,
+                 SampleByPlan _, ScanPlan _, SetOperationPlan _, WindowPlan _ -> Capability.NO;
         };
     }
 
@@ -1966,7 +2004,8 @@ public final class PhysicalProperties {
                 case REGENERATED -> supportsTimeFrameCursor(read.getSource().getInput(), null, isConcurrent);
                 case null -> Capability.UNKNOWN;
             };
-            default -> Capability.NO;
+            case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _,
+                 HorizonJoinPlan _, LatestByPlan _, SampleByPlan _, SetOperationPlan _, WindowPlan _ -> Capability.NO;
         };
     }
 
@@ -2002,6 +2041,22 @@ public final class PhysicalProperties {
      * delivers that order and it builds nothing.
      */
     private static int timestamp(LogicalPlan plan, @Nullable LimitPlan sortedLimit, boolean isSource) {
+        if (sortedLimit == null && !isSource && plan.isPhysicalFrozen()) {
+            final int cached = plan.getCachedTimestampIndex();
+            if (cached != LogicalPlan.UNSET_TIMESTAMP_INDEX) {
+                if (ParanoiaState.PLAN_PARANOIA_MODE && cached != timestampUncached(plan, null, false)) {
+                    throw new AssertionError("cached timestamp index mismatch on " + plan.getClass().getSimpleName());
+                }
+                return cached;
+            }
+            final int timestampIndex = timestampUncached(plan, null, false);
+            plan.setCachedTimestampIndex(timestampIndex);
+            return timestampIndex;
+        }
+        return timestampUncached(plan, sortedLimit, isSource);
+    }
+
+    private static int timestampUncached(LogicalPlan plan, @Nullable LimitPlan sortedLimit, boolean isSource) {
         return switch (plan) {
             case ProjectPlan project -> projectionTimestamp(project, sortedLimit, isSource);
             case LimitPlan limit ->

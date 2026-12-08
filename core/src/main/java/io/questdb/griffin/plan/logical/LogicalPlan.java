@@ -32,17 +32,58 @@ import io.questdb.griffin.SqlException;
  */
 public abstract sealed class LogicalPlan implements PlanFactSource
         permits HorizonJoinPlan, JoinPlan, LeafPlan, SetOperationPlan, UnaryPlan, WindowJoinPlan {
+    public static final int UNSET_DERIVED_PROPERTIES = -1;
+    public static final int UNSET_TIMESTAMP_INDEX = Integer.MIN_VALUE;
+    private static final PlanVisitor FREEZE_PHYSICAL = plan -> {
+        plan.freezePhysicalPropertiesNode();
+        return TreeWalk.CONTINUE;
+    };
+    private static final PlanVisitor UNFREEZE_PHYSICAL = plan -> {
+        plan.unfreezePhysicalPropertiesNode();
+        return TreeWalk.CONTINUE;
+    };
     private final OutputSchema output = new OutputSchema();
+    private int cachedDerivedProperties = UNSET_DERIVED_PROPERTIES;
+    private int cachedTimestampIndex = UNSET_TIMESTAMP_INDEX;
+    private boolean isPhysicalFrozen;
     private RowCopy outputCopy;
     private int position = -1;
     private PlanStage stage;
 
     @Override
     public void clear() {
+        cachedDerivedProperties = UNSET_DERIVED_PROPERTIES;
+        cachedTimestampIndex = UNSET_TIMESTAMP_INDEX;
+        isPhysicalFrozen = false;
         output.clearAndTrim();
         outputCopy = null;
         position = -1;
         stage = null;
+    }
+
+    /**
+     * Marks every node of this plan tree as read-only for {@link PhysicalProperties} memoization and clears any
+     * previously cached properties. Call only once physical planning is complete and no node or helper object in the
+     * tree will mutate; pair with {@link #unfreezePhysicalProperties()} before mutating the plan again.
+     */
+    public void freezePhysicalProperties() {
+        walkTopDown(FREEZE_PHYSICAL);
+    }
+
+    /**
+     * The cached bit-packed physical properties derived while frozen, see {@link #freezePhysicalProperties()}, or
+     * {@link #UNSET_DERIVED_PROPERTIES} when not cached.
+     */
+    public int getCachedDerivedProperties() {
+        return cachedDerivedProperties;
+    }
+
+    /**
+     * The cached designated timestamp index derived while frozen, see {@link #freezePhysicalProperties()}, or
+     * {@link #UNSET_TIMESTAMP_INDEX} when not cached.
+     */
+    public int getCachedTimestampIndex() {
+        return cachedTimestampIndex;
     }
 
     public OutputSchema getOutput() {
@@ -78,6 +119,14 @@ public abstract sealed class LogicalPlan implements PlanFactSource
      */
     public final boolean isPhysicalFactReadable() {
         return stage == null || stage.isRewritten();
+    }
+
+    /**
+     * Whether this node is frozen for read-only {@link PhysicalProperties} memoization, see
+     * {@link #freezePhysicalProperties()}.
+     */
+    public boolean isPhysicalFrozen() {
+        return isPhysicalFrozen;
     }
 
     /**
@@ -141,6 +190,8 @@ public abstract sealed class LogicalPlan implements PlanFactSource
     public void setOutputCopy(RowCopy outputCopy) {
         assert this.outputCopy == null || outputCopy == null : "the node's rows have a copy";
         this.outputCopy = outputCopy;
+        cachedDerivedProperties = UNSET_DERIVED_PROPERTIES;
+        cachedTimestampIndex = UNSET_TIMESTAMP_INDEX;
     }
 
     public void setPosition(int position) {
@@ -149,10 +200,23 @@ public abstract sealed class LogicalPlan implements PlanFactSource
 
     public void setStage(PlanStage stage) {
         this.stage = stage;
+        isPhysicalFrozen = false;
+        cachedDerivedProperties = UNSET_DERIVED_PROPERTIES;
+        cachedTimestampIndex = UNSET_TIMESTAMP_INDEX;
+    }
+
+    /**
+     * Clears the read-only physical-property memoization seal and drops cached values across this plan tree.
+     */
+    public void unfreezePhysicalProperties() {
+        walkTopDown(UNFREEZE_PHYSICAL);
     }
 
     @Override
     public void visitFacts(PlanFactRecorder visitor) {
+        visitor.fact("cachedDerivedProperties", cachedDerivedProperties);
+        visitor.fact("cachedTimestampIndex", cachedTimestampIndex);
+        visitor.fact("isPhysicalFrozen", isPhysicalFrozen);
         visitor.output("output", output);
         visitor.fact("outputCopy", outputCopy);
         visitor.fact("position", position);
@@ -226,5 +290,25 @@ public abstract sealed class LogicalPlan implements PlanFactSource
      */
     protected final void visitPassedRead(int outputIndex, PlanExpressionVisitor visitor) {
         visitor.visitColumnId(getOutput().getColumnId(outputIndex), -1);
+    }
+
+    void setCachedDerivedProperties(int properties) {
+        this.cachedDerivedProperties = properties;
+    }
+
+    void setCachedTimestampIndex(int timestampIndex) {
+        this.cachedTimestampIndex = timestampIndex;
+    }
+
+    private void freezePhysicalPropertiesNode() {
+        isPhysicalFrozen = true;
+        cachedDerivedProperties = UNSET_DERIVED_PROPERTIES;
+        cachedTimestampIndex = UNSET_TIMESTAMP_INDEX;
+    }
+
+    private void unfreezePhysicalPropertiesNode() {
+        isPhysicalFrozen = false;
+        cachedDerivedProperties = UNSET_DERIVED_PROPERTIES;
+        cachedTimestampIndex = UNSET_TIMESTAMP_INDEX;
     }
 }

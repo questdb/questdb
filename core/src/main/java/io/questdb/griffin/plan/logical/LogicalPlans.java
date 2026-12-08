@@ -134,7 +134,9 @@ public final class LogicalPlans {
                     isOrderIndependent(filter.getPredicate()) && canPushSetTimestampThrough(filter, columnIndex);
             case SortPlan sort -> canPushSetTimestampThrough(sort, columnIndex);
             case SetOperationPlan operation -> canPushSetTimestampThrough(operation, columnIndex);
-            default -> false;
+            case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _,
+                 HorizonJoinPlan _, JoinPlan _, LatestByPlan _, LimitPlan _, SampleByPlan _, SourceReadPlan _,
+                 WindowJoinPlan _, WindowPlan _ -> false;
         };
     }
 
@@ -221,7 +223,10 @@ public final class LogicalPlans {
     public static LogicalPlan columnSource(LogicalPlan plan, int id, boolean isLeftBranchFollowed) {
         while (true) {
             switch (plan) {
-                case SetOperationPlan operation when isLeftBranchFollowed -> {
+                case SetOperationPlan operation -> {
+                    if (!isLeftBranchFollowed) {
+                        return plan;
+                    }
                     final int index = operation.getOutput().getColumnIndexById(id);
                     plan = operation.getLeft();
                     id = plan.getOutput().getColumnId(index);
@@ -245,8 +250,10 @@ public final class LogicalPlans {
                     }
                     plan = source.getInput();
                 }
-                default -> {
-                    // LIMIT, grouping, DISTINCT and set operators define their own
+                case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _,
+                     HorizonJoinPlan _, LatestByPlan _, LimitPlan _, SampleByPlan _, ScanPlan _, SourceReadPlan _,
+                     WindowJoinPlan _, WindowPlan _ -> {
+                    // LIMIT, grouping, DISTINCT and other operators define their own
                     // predicate scope. Existing timestamp provenance also stops here.
                     return plan;
                 }
@@ -283,7 +290,9 @@ public final class LogicalPlans {
             }
             case SampleByPlan sample -> sample.isTimestampRequired();
             case HorizonJoinPlan _, WindowJoinPlan _ -> true;
-            default -> false;
+            case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FilterPlan _, FunctionSourcePlan _,
+                 LatestByPlan _, LimitPlan _, ProjectPlan _, ScanPlan _, SetOperationPlan _, SortPlan _,
+                 SourceReadPlan _, WindowPlan _ -> false;
         };
     }
 
@@ -891,7 +900,7 @@ public final class LogicalPlans {
                     Chars.equals(variable.getName(), ((BindVariableExpression) other).getName());
             case TypeExpression _ -> true;
             case FunctionExpression call -> isSameCall(call, (FunctionExpression) other);
-            default -> false;
+            case CursorExpression _, OuterColumnExpression _ -> false;
         };
     }
 
@@ -1449,14 +1458,19 @@ public final class LogicalPlans {
      */
     public static int unorderedTimestampColumnId(LogicalPlan plan) {
         return switch (plan) {
-            case SortPlan sort when sort.getOutput().getTimestampIndex() < 0 ->
-                    sort.getChild().getOutput().getTimestampColumnId();
+            case SortPlan sort ->
+                    sort.getOutput().getTimestampIndex() < 0 ? sort.getChild().getOutput().getTimestampColumnId() : -1;
             case FilterPlan filter -> unorderedTimestampColumnId(filter.getChild());
-            case ProjectPlan project when isColumnProjection(project) -> {
+            case ProjectPlan project -> {
+                if (!isColumnProjection(project)) {
+                    yield -1;
+                }
                 final int index = projectedColumnIndex(project, unorderedTimestampColumnId(project.getChild()));
                 yield index < 0 ? -1 : project.getOutput().getColumnId(index);
             }
-            default -> -1;
+            case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _,
+                 HorizonJoinPlan _, JoinPlan _, LatestByPlan _, LimitPlan _, SampleByPlan _, ScanPlan _,
+                 SetOperationPlan _, SourceReadPlan _, WindowJoinPlan _, WindowPlan _ -> -1;
         };
     }
 
@@ -1628,7 +1642,8 @@ public final class LogicalPlans {
                     stability(distinct.getChild(), isParallelGroupByEnabled, readColumnIds) & RESULT_STABLE;
             case SetOperationPlan operation -> stability(operation.getLeft(), isParallelGroupByEnabled, readColumnIds)
                     & stability(operation.getRight(), isParallelGroupByEnabled, readColumnIds);
-            default -> 0;
+            case DomainReadPlan _, FillPlan _, HorizonJoinPlan _, JoinPlan _, LatestByPlan _, SampleByPlan _,
+                 SourceReadPlan _, WindowJoinPlan _ -> 0;
         };
     }
 

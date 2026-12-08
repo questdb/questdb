@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin.plan.logical;
 
+import io.questdb.ParanoiaState;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -31,16 +32,20 @@ import io.questdb.cairo.sql.TableRowCountProbe;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.plan.logical.BuildSide;
 import io.questdb.griffin.plan.logical.BuildSideRule;
+import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinKind;
 import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.PlanFacts;
 import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.PlanStage;
 import io.questdb.griffin.plan.logical.PlanTable;
 import io.questdb.griffin.plan.logical.PlanTables;
+import io.questdb.griffin.plan.logical.RowCopy;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
+import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
@@ -110,6 +115,194 @@ public class PlanFactsTest extends AbstractCairoTest {
         TestUtils.assertContains(graphErr.getMessage(), PlanFacts.CLEARED_FACT + ": JoinGraph");
         pools.joinGraphs.peekQuick(0).clear();
         pools.clear();
+    }
+
+    @Test
+    public void testPhysicalPropertiesCacheClearedOnPoolReset() {
+        final PlanNodePools pools = new PlanNodePools(configuration);
+        final ScanPlan scan = pools.scans.next().of(tableToken(), 2, 0);
+        scan.getOutput().add(0, "ts", ColumnType.TIMESTAMP, true);
+        scan.getOutput().setTimestampIndex(0);
+        scan.setAccessPath(ScanPlan.AccessPath.PAGE_FRAMES, null);
+        final SortPlan sort = pools.sorts.next().of(scan, 0);
+        sort.setAlgorithm(SortPlan.Algorithm.INPUT_ORDER);
+        LogicalPlan current = sort;
+        for (int i = 0; i < 8; i++) {
+            final FilterPlan filter = pools.filters.next().of(current, pools.constants.next().ofBoolean(true, 0), 0);
+            filter.setAlgorithm(FilterPlan.Algorithm.SERIAL);
+            current = filter;
+        }
+        final LogicalPlan root = current;
+        root.freezePhysicalProperties();
+        Assert.assertEquals(PhysicalProperties.Capability.YES, PhysicalProperties.supportsRandomAccess(root));
+        Assert.assertEquals(0, PhysicalProperties.timestampIndex(root));
+        root.walkTopDown(node -> {
+            Assert.assertTrue(node.isPhysicalFrozen());
+            Assert.assertNotEquals(LogicalPlan.UNSET_DERIVED_PROPERTIES, node.getCachedDerivedProperties());
+            Assert.assertNotEquals(LogicalPlan.UNSET_TIMESTAMP_INDEX, node.getCachedTimestampIndex());
+            return TreeWalk.CONTINUE;
+        });
+
+        root.setOutputCopy(RowCopy.REPLAY);
+        Assert.assertEquals(LogicalPlan.UNSET_DERIVED_PROPERTIES, root.getCachedDerivedProperties());
+        Assert.assertEquals(LogicalPlan.UNSET_TIMESTAMP_INDEX, root.getCachedTimestampIndex());
+        Assert.assertEquals(PhysicalProperties.Capability.NO, PhysicalProperties.supportsRandomAccess(root));
+        Assert.assertNotEquals(LogicalPlan.UNSET_DERIVED_PROPERTIES, root.getCachedDerivedProperties());
+
+        pools.clear();
+        Assert.assertFalse(scan.isPhysicalFrozen());
+        Assert.assertEquals(LogicalPlan.UNSET_DERIVED_PROPERTIES, scan.getCachedDerivedProperties());
+        Assert.assertEquals(LogicalPlan.UNSET_TIMESTAMP_INDEX, scan.getCachedTimestampIndex());
+        Assert.assertFalse(root.isPhysicalFrozen());
+        Assert.assertEquals(LogicalPlan.UNSET_DERIVED_PROPERTIES, root.getCachedDerivedProperties());
+        Assert.assertEquals(LogicalPlan.UNSET_TIMESTAMP_INDEX, root.getCachedTimestampIndex());
+
+        // Pool verification catches a leaked freeze/cache flag on a cleared node.
+        pools.scans.peekQuick(0).freezePhysicalProperties();
+        final AssertionError error = Assert.assertThrows(AssertionError.class, pools::clear);
+        TestUtils.assertContains(error.getMessage(), PlanFacts.CLEARED_FACT + ": ScanPlan.isPhysicalFrozen");
+        pools.scans.peekQuick(0).clear();
+        pools.clear();
+    }
+
+    @Test
+    public void testPhysicalPropertiesMemoizedWhenFrozen() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    RecordCursorFactory ignored = compiler.compile(
+                            "SELECT x, ts FROM (SELECT x, ts FROM t WHERE x > 1) WHERE x < 10 ORDER BY ts LIMIT 3",
+                            sqlExecutionContext
+                    ).getRecordCursorFactory()
+            ) {
+                final LogicalPlan plan = compiler.getPlanForTesting();
+                // Unfrozen plan does not cache properties.
+                final PhysicalProperties.Capability randomAccess = PhysicalProperties.supportsRandomAccess(plan);
+                final PhysicalProperties.Capability pageFrames = PhysicalProperties.supportsPageFrameCursor(plan);
+                final PhysicalProperties.Capability implementsLimit = PhysicalProperties.implementsLimit(plan);
+                final PhysicalProperties.Capability followsAdvice = PhysicalProperties.followsOrderAdvice(plan);
+                final PhysicalProperties.ScanDirection scanDirection = PhysicalProperties.scanDirection(plan);
+                final int timestampIndex = PhysicalProperties.timestampIndex(plan);
+                Assert.assertEquals(1, timestampIndex);
+                plan.walkTopDown(node -> {
+                    Assert.assertFalse(node.isPhysicalFrozen());
+                    Assert.assertEquals(LogicalPlan.UNSET_DERIVED_PROPERTIES, node.getCachedDerivedProperties());
+                    Assert.assertEquals(LogicalPlan.UNSET_TIMESTAMP_INDEX, node.getCachedTimestampIndex());
+                    return TreeWalk.CONTINUE;
+                });
+
+                // Freezing enables zero-GC memoization with exact parity against uncached values.
+                plan.freezePhysicalProperties();
+                Assert.assertEquals(randomAccess, PhysicalProperties.supportsRandomAccess(plan));
+                Assert.assertEquals(pageFrames, PhysicalProperties.supportsPageFrameCursor(plan));
+                Assert.assertEquals(implementsLimit, PhysicalProperties.implementsLimit(plan));
+                Assert.assertEquals(followsAdvice, PhysicalProperties.followsOrderAdvice(plan));
+                Assert.assertEquals(scanDirection, PhysicalProperties.scanDirection(plan));
+                Assert.assertEquals(timestampIndex, PhysicalProperties.timestampIndex(plan));
+                Assert.assertNotEquals(LogicalPlan.UNSET_DERIVED_PROPERTIES, plan.getCachedDerivedProperties());
+                Assert.assertNotEquals(LogicalPlan.UNSET_TIMESTAMP_INDEX, plan.getCachedTimestampIndex());
+                final int cachedRootProps = plan.getCachedDerivedProperties();
+                final int cachedRootTs = plan.getCachedTimestampIndex();
+
+                // Unfreezing clears the seal and cached values across the tree.
+                plan.unfreezePhysicalProperties();
+                plan.walkTopDown(node -> {
+                    Assert.assertFalse(node.isPhysicalFrozen());
+                    Assert.assertEquals(LogicalPlan.UNSET_DERIVED_PROPERTIES, node.getCachedDerivedProperties());
+                    Assert.assertEquals(LogicalPlan.UNSET_TIMESTAMP_INDEX, node.getCachedTimestampIndex());
+                    return TreeWalk.CONTINUE;
+                });
+
+                // Stage transition also clears freeze and caches.
+                plan.freezePhysicalProperties();
+                Assert.assertEquals(randomAccess, PhysicalProperties.supportsRandomAccess(plan));
+                Assert.assertEquals(timestampIndex, PhysicalProperties.timestampIndex(plan));
+                Assert.assertEquals(cachedRootProps, plan.getCachedDerivedProperties());
+                Assert.assertEquals(cachedRootTs, plan.getCachedTimestampIndex());
+                plan.setStage(PlanStage.PHYSICAL);
+                Assert.assertFalse(plan.isPhysicalFrozen());
+                Assert.assertEquals(LogicalPlan.UNSET_DERIVED_PROPERTIES, plan.getCachedDerivedProperties());
+                Assert.assertEquals(LogicalPlan.UNSET_TIMESTAMP_INDEX, plan.getCachedTimestampIndex());
+
+                // Verify cache reuse without recomputation (non-paranoia) and staleness detection (paranoia).
+                final ScanPlan scan = find(plan, ScanPlan.class);
+                Assert.assertNotNull(scan);
+                scan.freezePhysicalProperties();
+                final PhysicalProperties.Capability scanRandomAccess = PhysicalProperties.supportsRandomAccess(scan);
+                final int scanTs = PhysicalProperties.timestampIndex(scan);
+                Assert.assertTrue(scanTs >= 0);
+
+                // Mutate scan timestamp dropped bit while frozen: paranoia catches staleness,
+                // while non-paranoia returns the cached timestamp index without recomputing.
+                scan.setTimestampDropped(true);
+                final AssertionError tsError = Assert.assertThrows(AssertionError.class, () -> PhysicalProperties.timestampIndex(scan));
+                TestUtils.assertContains(tsError.getMessage(), "cached timestamp index mismatch");
+                final boolean wasParanoia = ParanoiaState.PLAN_PARANOIA_MODE;
+                try {
+                    ParanoiaState.PLAN_PARANOIA_MODE = false;
+                    Assert.assertEquals(scanTs, PhysicalProperties.timestampIndex(scan));
+                } finally {
+                    ParanoiaState.PLAN_PARANOIA_MODE = wasParanoia;
+                }
+                scan.freezePhysicalProperties();
+                Assert.assertEquals(-1, PhysicalProperties.timestampIndex(scan));
+
+                // Same proof for cachedDerivedProperties: clearing access path changes derived properties.
+                Assert.assertEquals(scanRandomAccess, PhysicalProperties.supportsRandomAccess(scan));
+                scan.clearAccessPath();
+                final AssertionError propsError = Assert.assertThrows(AssertionError.class, () -> PhysicalProperties.supportsRandomAccess(scan));
+                TestUtils.assertContains(propsError.getMessage(), "cached derived properties mismatch");
+                try {
+                    ParanoiaState.PLAN_PARANOIA_MODE = false;
+                    Assert.assertEquals(scanRandomAccess, PhysicalProperties.supportsRandomAccess(scan));
+                } finally {
+                    ParanoiaState.PLAN_PARANOIA_MODE = wasParanoia;
+                }
+                scan.freezePhysicalProperties();
+                Assert.assertEquals(PhysicalProperties.Capability.UNKNOWN, PhysicalProperties.supportsRandomAccess(scan));
+            }
+        });
+    }
+
+    @Test
+    public void testFrozenPhysicalPropertiesParityAcrossPlanShapes() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (k SYMBOL, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE b (k SYMBOL, y INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            final String[] queries = {
+                    "SELECT k, sum(x) FROM a GROUP BY k ORDER BY k LIMIT 5",
+                    "SELECT a.ts, a.x, b.y FROM a JOIN b ON a.k = b.k ORDER BY a.ts LIMIT 10",
+                    "SELECT a.ts, a.x, b.y FROM a ASOF JOIN b ON (k)",
+                    "SELECT ts, x, sum(x) OVER (PARTITION BY k ORDER BY ts) FROM a",
+                    "SELECT x, ts FROM a UNION ALL SELECT y, ts FROM b ORDER BY ts LIMIT 5",
+                    "SELECT ts, count() FROM a SAMPLE BY 1h FILL(NULL)"
+            };
+            for (String sql : queries) {
+                try (
+                        SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                        RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()
+                ) {
+                    final LogicalPlan root = compiler.getPlanForTesting();
+                    root.freezePhysicalProperties();
+                    // First walk populates caches; second walk hits caches and runs PLAN_PARANOIA_MODE parity checks.
+                    for (int pass = 0; pass < 2; pass++) {
+                        root.walkTopDown(node -> {
+                            PhysicalProperties.supportsRandomAccess(node);
+                            PhysicalProperties.supportsPageFrameCursor(node);
+                            PhysicalProperties.implementsLimit(node);
+                            PhysicalProperties.followsOrderAdvice(node);
+                            PhysicalProperties.scanDirection(node);
+                            PhysicalProperties.timestampIndex(node);
+                            Assert.assertNotEquals(LogicalPlan.UNSET_DERIVED_PROPERTIES, node.getCachedDerivedProperties());
+                            Assert.assertNotEquals(LogicalPlan.UNSET_TIMESTAMP_INDEX, node.getCachedTimestampIndex());
+                            return TreeWalk.CONTINUE;
+                        });
+                    }
+                    root.unfreezePhysicalProperties();
+                }
+            }
+        });
     }
 
     @Test
