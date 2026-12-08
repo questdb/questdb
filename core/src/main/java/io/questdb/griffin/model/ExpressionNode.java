@@ -80,6 +80,10 @@ public class ExpressionNode implements Mutable, Sinkable {
     public boolean innerPredicate = false;
     public int intrinsicValue = IntrinsicModel.UNDEFINED;
     public boolean isConstantExpression;
+    // SqlParser.expandExpiringTable() sets it on the nodes it parses from the EXPIRE ROWS policy of a
+    // table, which every read of the table evaluates as its keep-filter. A TICK expression there
+    // evaluates without the range order check, see CompiledTickExpression.setExpiryPolicy().
+    public boolean isExpiryPolicy;
     // SqlOptimiser.wrapInAndOffset sets it on the and_offset wrappers it inserts during predicate
     // pushdown, which tells them from a hand-written and_offset call.
     public boolean isOptimiserAndOffset;
@@ -106,6 +110,10 @@ public class ExpressionNode implements Mutable, Sinkable {
     // speculative pruning-bound compile was declined, so the residual filter re-compiled from this
     // same node reuses that already-generated sub-query instead of generating it a second time.
     public ScalarSubQueryCompileCache scalarBoundCompileCache;
+    // Compile-time link (like scalarBoundHolder): WhereClauseParser sets this on a non-exact
+    // monotonic IN node so the primary residual filter reuses the inverter's CompiledTickExpression
+    // and published raw intervals instead of compiling and evaluating the TICK literal twice.
+    public TimestampMonotonicInverter sharedTickInverter;
     // Compile-time link (like scalarBoundHolder): set on a sub-query QUERY node written inside a view, so
     // that every compile of the sub-query, the re-compiled residual and per-worker filters included,
     // reads its table-name functions through that view, see SqlExecutionContext.isTableFunctionVisible().
@@ -338,6 +346,7 @@ public class ExpressionNode implements Mutable, Sinkable {
         paramCount = 0;
         intrinsicValue = IntrinsicModel.UNDEFINED;
         isConstantExpression = false;
+        isExpiryPolicy = false;
         isOptimiserAndOffset = false;
         isTimestampOrderInherited = false;
         queryModel = null;
@@ -350,6 +359,7 @@ public class ExpressionNode implements Mutable, Sinkable {
         isConstFoldWidening = false;
         scalarBoundHolder = null;
         scalarBoundCompileCache = null;
+        sharedTickInverter = null;
         tableFunctionView = null;
     }
 
@@ -369,8 +379,10 @@ public class ExpressionNode implements Mutable, Sinkable {
         this.intrinsicValue = other.intrinsicValue;
         this.scalarBoundHolder = other.scalarBoundHolder;
         this.scalarBoundCompileCache = other.scalarBoundCompileCache;
+        this.sharedTickInverter = other.sharedTickInverter;
         this.tableFunctionView = other.tableFunctionView;
         this.isConstantExpression = other.isConstantExpression;
+        this.isExpiryPolicy = other.isExpiryPolicy;
         this.isOptimiserAndOffset = other.isOptimiserAndOffset;
         this.isTimestampOrderInherited = other.isTimestampOrderInherited;
         this.innerPredicate = other.innerPredicate;
@@ -876,8 +888,13 @@ public class ExpressionNode implements Mutable, Sinkable {
         // parked compile, and later clones (per-worker filters) find the slot empty and generate
         // their own copy, which they need anyway - a sub-query factory is not thread-safe
         copy.scalarBoundCompileCache = node.scalarBoundCompileCache;
+        // shared by reference like scalarBoundCompileCache: the first primary residual filter
+        // claims the inverter exclusively, worker clones take the deferred compile branch, and any
+        // extra non-worker clone sees the claim taken and compiles its own expression
+        copy.sharedTickInverter = node.sharedTickInverter;
         copy.tableFunctionView = node.tableFunctionView;
         copy.isConstantExpression = node.isConstantExpression;
+        copy.isExpiryPolicy = node.isExpiryPolicy;
         copy.isOptimiserAndOffset = node.isOptimiserAndOffset;
         copy.isTimestampOrderInherited = node.isTimestampOrderInherited;
         copy.innerPredicate = node.innerPredicate;

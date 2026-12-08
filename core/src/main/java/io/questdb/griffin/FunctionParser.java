@@ -36,6 +36,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.engine.functions.CursorFunction;
+import io.questdb.griffin.engine.functions.ExpiryPolicyFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.RuntimeConstFunction;
 import io.questdb.griffin.engine.functions.ScalarSubQueryBoundRefFunction;
@@ -43,6 +44,7 @@ import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.bind.IndexedParameterLinkFunction;
 import io.questdb.griffin.engine.functions.bind.NamedParameterLinkFunction;
 import io.questdb.griffin.engine.functions.bool.BooleanSubQueryFunction;
+import io.questdb.griffin.engine.functions.bool.InTimestampTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastByteToDecimalFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastCharToSymbolFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastGeoHashToGeoHashFunctionFactory;
@@ -546,7 +548,11 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                     }
                 }
             }
-            functionStack.push(createFunction(node, mutableArgs, mutableArgPositions));
+            final Function function = createFunction(node, mutableArgs, mutableArgPositions);
+            if (node.isExpiryPolicy && function instanceof ExpiryPolicyFunction expiryPolicyFunction) {
+                expiryPolicyFunction.setExpiryPolicy(true);
+            }
+            functionStack.push(function);
         }
         positionStack.push(node.position);
     }
@@ -861,17 +867,27 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                     .$(" -> ").$safe(factory.getSignature())
                     .$("[factory=").$(factory)
                     .I$();
-            function = factory.newInstance(position, args, argPositions, configuration, sqlExecutionContext);
+            if (node.sharedTickInverter != null && factory instanceof InTimestampTimestampFunctionFactory inFactory) {
+                function = inFactory.newInstanceWithSharedTick(
+                        args,
+                        argPositions,
+                        configuration,
+                        sqlExecutionContext,
+                        node.sharedTickInverter
+                );
+            } else {
+                function = factory.newInstance(position, args, argPositions, configuration, sqlExecutionContext);
+            }
         } catch (SqlException | ImplicitCastException e) {
             // Best-effort cleanup: keep closing args even if one close() throws, and fold any
             // close failure into the original error as suppressed instead of masking it.
             Misc.freeObjList(args, e);
             throw e;
         } catch (Throwable e) {
-            if (e instanceof CairoException ce && ce.isAuthorizationError()) {
-                // A factory that authorizes the caller, e.g. a table-name function in a view the caller
-                // may see but not read, failed the caller, not itself: keep the authorization error, which
-                // the protocols report as such, and do not log it as an internal error.
+            if (e instanceof CairoException ce && (ce.isAuthorizationError() || ce.isInterruption())) {
+                // A factory that authorizes the caller or checks the execution circuit breaker
+                // failed the caller or was interrupted, not itself: preserve the error so the
+                // protocols report it as such, and do not log it as an internal error.
                 Misc.freeObjList(args, ce);
                 throw ce;
             }

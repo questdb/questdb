@@ -90,6 +90,15 @@ public final class FiberLocal<T> {
         return newValue(slots);
     }
 
+    /**
+     * Returns the current fiber or carrier's value without invoking the factory.
+     */
+    @SuppressWarnings("unchecked")
+    public T getIfPresent() {
+        final ObjList<Object> slots = holder(CarrierIdentity.current()).current;
+        return index < slots.size() ? (T) slots.getQuick(index) : null;
+    }
+
     public void removeAndFree() {
         final ObjList<Object> slots = holder(CarrierIdentity.current()).current;
         if (index < slots.size()) {

@@ -25,8 +25,10 @@
 package io.questdb.test.griffin.model;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.ScalarTimestampBoundHolder;
+import io.questdb.griffin.model.TimestampMonotonicInverter;
 import io.questdb.std.ObjectPool;
 import io.questdb.std.str.AsciiCharSequence;
 import io.questdb.std.str.Utf8String;
@@ -56,6 +58,29 @@ public class ExpressionNodeTest {
     }
 
     @Test
+    public void testClearResetsExpiryPolicy() {
+        // SqlParser marks the nodes of an EXPIRE ROWS policy, whose TICK ranges evaluate without the
+        // range order check. ExpressionNode instances are pooled, so a mark surviving clear() would
+        // let the reader's own range land on a recycled node and stop failing.
+        final ObjectPool<ExpressionNode> pool = new ObjectPool<>(ExpressionNode.FACTORY, 1);
+        final ExpressionNode node = pool.next().of(ExpressionNode.CONSTANT, "'$today..$now'", 0, 0);
+        Assert.assertFalse(node.isExpiryPolicy);
+
+        node.isExpiryPolicy = true;
+        node.clear();
+        Assert.assertFalse(node.isExpiryPolicy);
+
+        node.isExpiryPolicy = true;
+        node.of(ExpressionNode.CONSTANT, "'$today..$now'", 0, 0);
+        Assert.assertFalse(node.isExpiryPolicy);
+
+        node.isExpiryPolicy = true;
+        pool.clear();
+        Assert.assertSame(node, pool.next());
+        Assert.assertFalse(node.isExpiryPolicy);
+    }
+
+    @Test
     public void testClearResetsOptimiserAndOffset() {
         // WhereClauseParser rebuilds an and_offset wrapper that SqlOptimiser marked over any column,
         // and rejects an unmarked one over a non-timestamp column as a hand-written call. ExpressionNode
@@ -77,6 +102,34 @@ public class ExpressionNodeTest {
         pool.clear();
         Assert.assertSame(node, pool.next());
         Assert.assertFalse(node.isOptimiserAndOffset);
+    }
+
+    @Test
+    public void testDeepCloneAndCopyFromCarryExpiryPolicy() {
+        // a copy of a node of an EXPIRE ROWS policy is still part of the policy
+        final ObjectPool<ExpressionNode> pool = new ObjectPool<>(ExpressionNode.FACTORY, 8);
+        final ExpressionNode node = pool.next().of(ExpressionNode.FUNCTION, "in", 0, 0);
+        node.paramCount = 2;
+        node.lhs = pool.next().of(ExpressionNode.LITERAL, "ts", 0, 0);
+        node.rhs = pool.next().of(ExpressionNode.CONSTANT, "'$today..$now'", 0, 6);
+        node.isExpiryPolicy = true;
+        node.rhs.isExpiryPolicy = true;
+
+        final ExpressionNode clone = ExpressionNode.deepClone(pool, node);
+        Assert.assertNotSame(node, clone);
+        Assert.assertTrue(clone.isExpiryPolicy);
+        Assert.assertTrue(clone.rhs.isExpiryPolicy);
+        // the mark follows each node, not the tree
+        Assert.assertFalse(clone.lhs.isExpiryPolicy);
+
+        final ExpressionNode copy = pool.next().copyFrom(node);
+        Assert.assertTrue(copy.isExpiryPolicy);
+
+        node.isExpiryPolicy = false;
+        Assert.assertTrue(clone.isExpiryPolicy);
+        copy.copyFrom(node);
+        Assert.assertFalse(copy.isExpiryPolicy);
+        Assert.assertFalse(ExpressionNode.deepClone(pool, node).isExpiryPolicy);
     }
 
     @Test
@@ -170,6 +223,26 @@ public class ExpressionNodeTest {
 
         node.clear();
         Assert.assertNull(node.scalarBoundHolder);
+    }
+
+    @Test
+    public void testDeepCloneAndCopyFromCarrySharedTickInverter() {
+        final ObjectPool<ExpressionNode> pool = new ObjectPool<>(ExpressionNode.FACTORY, 8);
+        try (TimestampMonotonicInverter inverter = new TimestampMonotonicInverter(
+                null, null, (short) 0, Long.MIN_VALUE, null, (short) 0, Long.MAX_VALUE, false, MicrosTimestampDriver.INSTANCE
+        )) {
+            final ExpressionNode node = pool.next().of(ExpressionNode.FUNCTION, "in", 0, 0);
+            node.sharedTickInverter = inverter;
+
+            final ExpressionNode clone = ExpressionNode.deepClone(pool, node);
+            Assert.assertSame(inverter, clone.sharedTickInverter);
+
+            final ExpressionNode copy = pool.next().copyFrom(node);
+            Assert.assertSame(inverter, copy.sharedTickInverter);
+
+            node.clear();
+            Assert.assertNull(node.sharedTickInverter);
+        }
     }
 
     @Test

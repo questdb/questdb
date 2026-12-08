@@ -27,6 +27,7 @@ package io.questdb.griffin;
 
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.TimestampDriver;
@@ -113,7 +114,7 @@ public final class InsertRowImpl implements QuietCloseable {
             try {
                 return tableWriter.newRow(
                         timestampDriver.fromStr(
-                                timestampFunction.getStrA(null),
+                                timestampValue,
                                 tupleIndex,
                                 timestampFunction.getType(),
                                 timestampType
@@ -124,9 +125,11 @@ public final class InsertRowImpl implements QuietCloseable {
                     e.position(timestampFunctionPosition);
                 }
                 throw e;
+            } catch (ImplicitCastException e) {
+                throw e.position(timestampFunctionPosition);
             }
         }
-        throw CairoException.nonCritical().put("designated timestamp column cannot be NULL");
+        throw CairoException.nonCritical().position(timestampFunctionPosition).put("designated timestamp column cannot be NULL");
     }
 
     private TableWriter.Row getRowWithTimestamp(TableWriterAPI tableWriter) {
@@ -134,6 +137,11 @@ public final class InsertRowImpl implements QuietCloseable {
             return tableWriter.newRow(timestampFunction.getTimestamp(null));
         } catch (CairoException e) {
             if (!e.isCritical()) {
+                e.position(timestampFunctionPosition);
+            }
+            throw e;
+        } catch (ImplicitCastException e) {
+            if (e.getPosition() == 0) {
                 e.position(timestampFunctionPosition);
             }
             throw e;
@@ -145,6 +153,11 @@ public final class InsertRowImpl implements QuietCloseable {
             return tableWriter.newRow(timestampFunctionConverter.convert(timestampFunction.getTimestamp(null)));
         } catch (CairoException e) {
             if (!e.isCritical()) {
+                e.position(timestampFunctionPosition);
+            }
+            throw e;
+        } catch (ImplicitCastException e) {
+            if (e.getPosition() == 0) {
                 e.position(timestampFunctionPosition);
             }
             throw e;

@@ -24,6 +24,11 @@
 
 package io.questdb.griffin.engine.functions.date;
 
+import io.questdb.cairo.TimestampDriver;
+import io.questdb.std.Interval;
+import io.questdb.std.LongList;
+import io.questdb.std.datetime.TimeZoneRules;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * Floors timestamps with modulo relative to a timestamp from 1970-01-01, as
@@ -36,6 +41,39 @@ package io.questdb.griffin.engine.functions.date;
  */
 public class TimestampFloorFromOffsetFunctionFactory extends AbstractTimestampFloorFromOffsetFunctionFactory {
     private static final String NAME = TimestampFloorFunctionFactory.NAME;
+
+    /**
+     * Exposes {@link #invertFloorNamedTzIntervals} to tests outside this package so they can pass
+     * counting or synthetic {@link TimeZoneRules} directly.
+     */
+    @TestOnly
+    public static int invertFloorNamedTzIntervalsForTesting(
+            LongList intervals,
+            int startIndex,
+            Interval scratch,
+            TimestampDriver timestampDriver,
+            TimeZoneRules tzRules,
+            char unit,
+            int stride,
+            long minTimestamp,
+            long maxTimestamp
+    ) {
+        final TimestampDriver.TimestampFloorWithOffsetMethod floorFunc = timestampDriver.getTimestampFloorWithOffsetMethod(unit);
+        final long invertBucketWidth = computeFloorBucketWidth(timestampDriver, floorFunc, unit, stride, 0);
+        return invertFloorNamedTzIntervals(
+                intervals,
+                startIndex,
+                scratch,
+                timestampDriver,
+                tzRules,
+                floorFunc,
+                unit,
+                stride,
+                invertBucketWidth,
+                minTimestamp,
+                maxTimestamp
+        );
+    }
 
     @Override
     public String getSignature() {

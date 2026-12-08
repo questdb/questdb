@@ -43,6 +43,11 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.math.BigInteger;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
 
 import static io.questdb.std.datetime.DateLocaleFactory.EN_LOCALE;
@@ -157,6 +162,262 @@ public class NanosTest {
                 "1888-05-13T00:00:00.000000000Z",
                 Nanos.ceilDD(parseNSecUTC("1888-05-12T23:45:51.045807102Z"))
         );
+    }
+
+    @Test
+    public void testCeilDDExtremeAndNegativeBoundaries() {
+        final long firstBoundary = Math.floorDiv(Long.MIN_VALUE, Nanos.DAY_NANOS) * Nanos.DAY_NANOS + Nanos.DAY_NANOS;
+        final long topBucket = (Long.MAX_VALUE / Nanos.DAY_NANOS) * Nanos.DAY_NANOS;
+        final long[] inputs = {
+                Long.MIN_VALUE + 1,
+                Long.MIN_VALUE + 2,
+                firstBoundary - 1,
+                firstBoundary,
+                firstBoundary + 1,
+                -9_214_629_984_000_000_000L, // -292 * AVG_YEAR_NANOS (1677-12-31T04:33:36Z)
+                -9_214_629_983_999_999_999L,
+                -9_214_560_000_000_000_001L, // 1677-12-31T23:59:59.999999999Z
+                -9_214_560_000_000_000_000L, // 1678-01-01T00:00:00Z
+                -8_614_944_000_000_000_001L, // 1696-12-31T23:59:59.999999999Z
+                -157_766_400_000_000_001L,   // 1964-12-31T23:59:59.999999999Z
+                -Nanos.DAY_NANOS - 1,
+                -Nanos.DAY_NANOS,
+                -1,
+                0,
+                1,
+                Nanos.DAY_NANOS - 1,
+                Nanos.DAY_NANOS,
+                topBucket - 1,
+                topBucket,
+                Long.MAX_VALUE
+        };
+        for (long x : inputs) {
+            final long expected = (Math.floorDiv(x, Nanos.DAY_NANOS) + 1) * Nanos.DAY_NANOS;
+            final long actual = Nanos.ceilDD(x);
+            Assert.assertEquals("ceilDD(" + x + ")", expected, actual);
+            if (x < topBucket) {
+                Assert.assertEquals("day boundary for " + x, 0, Math.floorMod(actual, Nanos.DAY_NANOS));
+            }
+        }
+    }
+
+    @Test
+    public void testGetYearExhaustiveBoundaries() {
+        final long minDay = Math.floorDiv(Long.MIN_VALUE + 1, Nanos.DAY_NANOS);
+        final long maxDay = Math.floorDiv(Long.MAX_VALUE, Nanos.DAY_NANOS);
+        for (long day = minDay; day <= maxDay; day++) {
+            final int expectedYear = LocalDate.ofEpochDay(day).getYear();
+            final long start = day == minDay ? Long.MIN_VALUE + 1 : day * Nanos.DAY_NANOS;
+            final long end = day == maxDay ? Long.MAX_VALUE : (day + 1) * Nanos.DAY_NANOS - 1;
+            Assert.assertEquals("day start " + day, expectedYear, Nanos.getYear(start));
+            Assert.assertEquals("day end " + day, expectedYear, Nanos.getYear(end));
+        }
+    }
+
+    @Test
+    public void testYear1677CalendarFormatAndParse() throws NumericException {
+        // Long.MIN_VALUE + 1 is 1677-09-21T00:12:43.145224193Z.
+        assertNanos("1677-09-21T00:12:43.145224193Z", Long.MIN_VALUE + 1);
+        final long sep21 = Instant.parse("1677-09-21T00:13:10Z").getEpochSecond() * Nanos.SECOND_NANOS;
+        assertNanos("1677-09-21T00:13:10.000000000Z", sep21);
+        Assert.assertEquals(1677, Nanos.getYear(sep21));
+        Assert.assertEquals(9, Nanos.getMonthOfYear(sep21));
+        Assert.assertEquals(21, Nanos.getDayOfMonth(sep21, 1677, 9, false));
+        Assert.assertEquals(264, Nanos.getDayOfYear(sep21));
+        Assert.assertEquals(264, Nanos.getDoy(sep21));
+        Assert.assertEquals(sep21, Nanos.toNanos(1677, false, 21, 9, 0, 13, 10, 0, 0, 0));
+        Assert.assertEquals(
+                Instant.parse("1677-09-22T00:00:00Z").getEpochSecond() * Nanos.SECOND_NANOS,
+                Nanos.toNanos(1677, false, 9, 22)
+        );
+        final long nextYearSep21 = Instant.parse("1678-09-21T00:13:10Z").getEpochSecond() * Nanos.SECOND_NANOS;
+        final long oct21 = Instant.parse("1677-10-21T00:13:10Z").getEpochSecond() * Nanos.SECOND_NANOS;
+        Assert.assertEquals(sep21, Nanos.addYears(nextYearSep21, -1));
+        Assert.assertEquals(nextYearSep21, Nanos.addYears(sep21, 1));
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.addYears(sep21, -1));
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.addYears(Instant.parse("1678-09-21T00:05:00Z").getEpochSecond() * Nanos.SECOND_NANOS, -1));
+        Assert.assertEquals(sep21, Nanos.addMonths(oct21, -1));
+        Assert.assertEquals(oct21, Nanos.addMonths(sep21, 1));
+        Assert.assertEquals(
+                Instant.parse("1678-01-21T00:13:10Z").getEpochSecond() * Nanos.SECOND_NANOS,
+                Nanos.addMonths(sep21, 4)
+        );
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.addMonths(sep21, -1));
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.addMonths(sep21, -12));
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.addMonths(sep21, Integer.MIN_VALUE));
+        final long jun15 = parseNSecUTC("1970-06-15T12:00:00.000000000Z");
+        final long maxMonthTarget = Nanos.toNanos(
+                1970 + (int) Math.floorDiv(5L + Integer.MAX_VALUE, 12),
+                Math.floorMod(5L + Integer.MAX_VALUE, 12) + 1,
+                15
+        ) + 12 * Nanos.HOUR_NANOS;
+        Assert.assertNotEquals(Long.MIN_VALUE, maxMonthTarget);
+        Assert.assertEquals(maxMonthTarget, Nanos.addMonths(jun15, Integer.MAX_VALUE));
+        Assert.assertEquals(1, Nanos.getMonthsBetween(sep21, oct21));
+
+        // Upward rounding in 1677 lands on exact calendar boundaries.
+        assertNanos("1677-10-01T00:00:00.000000000Z", Nanos.ceilMM(sep21));
+        assertNanos("1678-01-01T00:00:00.000000000Z", Nanos.ceilYYYY(sep21));
+
+        // Downward rounding in 1677 returns exact starts when representable and clamps to LONG_NULL otherwise.
+        final long oct15 = Instant.parse("1677-10-15T12:00:00Z").getEpochSecond() * Nanos.SECOND_NANOS;
+        final long nextOct15 = Instant.parse("1678-10-15T12:00:00Z").getEpochSecond() * Nanos.SECOND_NANOS;
+        final long feb15 = Instant.parse("1678-02-15T12:00:00Z").getEpochSecond() * Nanos.SECOND_NANOS;
+        final long pos2024 = parseNSecUTC("2024-05-15T12:00:00.000000000Z");
+        assertNanos("1677-10-01T00:00:00.000000000Z", Nanos.floorMM(oct15));
+        assertNanos("2024-05-01T00:00:00.000000000Z", Nanos.floorMM(pos2024));
+        assertNanos("1677-10-01T00:00:00.000000000Z", Nanos.floorMM(oct15, 3));
+        assertNanos("1678-01-01T00:00:00.000000000Z", Nanos.floorMM(feb15, 3));
+        assertNanos("2024-04-01T00:00:00.000000000Z", Nanos.floorMM(pos2024, 3));
+        assertNanos("1677-10-01T00:00:00.000000000Z", Nanos.floorQuarter(oct15));
+        assertNanos("2024-04-01T00:00:00.000000000Z", Nanos.floorQuarter(pos2024));
+        assertNanos("1677-09-21T00:13:10.000000000Z", Nanos.floorMM(oct15, 1, sep21));
+        assertNanos("1677-09-21T00:13:10.000000000Z", Nanos.floorYYYY(oct15, 1, sep21));
+        assertNanos("1678-09-21T00:13:10.000000000Z", Nanos.floorYYYY(nextOct15, 1, sep21));
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.floorMM(sep21));
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.floorMM(sep21, 3));
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.floorQuarter(sep21));
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.floorYYYY(oct15));
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.yearNanos(1677, false));
+        // Multi-wrap years (e.g. 1370 wraps modulo 2^64 back to negative 1954-07-22) must also clamp to Long.MIN_VALUE.
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.yearNanos(1370, false));
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.yearNanos(0, true));
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.yearNanos(-1_000_000, true));
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.floorYYYY(-1L, 600));
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.floorYYYY(-1L, Integer.MAX_VALUE));
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.floorMM(-1L, 7_200));
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.floorMM(-1L, Integer.MAX_VALUE));
+
+        // toNanosClamped() saturates out-of-range dates and offsets while preserving representable boundary instants.
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.toNanosClamped(Long.MIN_VALUE, 1, 1, 0));
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.toNanosClamped(1676, 12, 31, Nanos.HOUR_NANOS));
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.toNanosClamped(1677, 1, 1, 0));
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.toNanosClamped(1677, 9, 21, 0));
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.toNanosClamped(1677, 9, 21, 12 * Nanos.MINUTE_NANOS));
+        Assert.assertEquals(sep21, Nanos.toNanosClamped(1677, 9, 21, 13 * Nanos.MINUTE_NANOS + 10 * Nanos.SECOND_NANOS));
+        Assert.assertEquals(
+                Instant.parse("1677-09-21T23:00:00Z").getEpochSecond() * Nanos.SECOND_NANOS,
+                Nanos.toNanosClamped(1677, 9, 22, -Nanos.HOUR_NANOS)
+        );
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.toNanosClamped(1677, 9, 22, -Nanos.DAY_NANOS));
+        Assert.assertEquals(
+                parseNSecUTC("2023-02-28T01:00:00.000000000Z"),
+                Nanos.toNanosClamped(2023, 2, 29, Nanos.HOUR_NANOS)
+        );
+        Assert.assertEquals(
+                parseNSecUTC("2024-02-29T01:00:00.000000000Z"),
+                Nanos.toNanosClamped(2024, 2, 29, Nanos.HOUR_NANOS)
+        );
+        Assert.assertEquals(
+                parseNSecUTC("2262-04-11T23:00:00.000000000Z"),
+                Nanos.toNanosClamped(2262, 4, 11, 23 * Nanos.HOUR_NANOS)
+        );
+        Assert.assertEquals(
+                parseNSecUTC("2262-04-11T23:00:00.000000000Z"),
+                Nanos.toNanosClamped(2262, 4, 12, -Nanos.HOUR_NANOS)
+        );
+        Assert.assertEquals(Long.MAX_VALUE, Nanos.toNanosClamped(2262, 4, 11, Nanos.DAY_NANOS));
+        Assert.assertEquals(Long.MAX_VALUE, Nanos.toNanosClamped(2262, 4, 12, 0));
+        Assert.assertEquals(Long.MAX_VALUE, Nanos.toNanosClamped(2263, 1, 1, -Nanos.HOUR_NANOS));
+        Assert.assertEquals(Long.MAX_VALUE, Nanos.toNanosClamped(Long.MAX_VALUE, 1, 1, 0));
+        try {
+            Nanos.validateParsedNanos(2262, -1L);
+            Assert.fail();
+        } catch (NumericException ignored) {
+        }
+        try {
+            Nanos.validateParsedNanos(2263, 1L);
+            Assert.fail();
+        } catch (NumericException ignored) {
+        }
+
+        // NanosFormatUtils parses representable 1677 and 2262 instants and rejects out-of-range ones.
+        Assert.assertEquals(Long.MIN_VALUE + 1, NanosFormatUtils.parseNanos("1677-09-21T00:12:43.145224193Z"));
+        Assert.assertEquals(sep21, NanosFormatUtils.parseNanos("1677-09-21T00:13:10Z"));
+        Assert.assertEquals(Long.MAX_VALUE, NanosFormatUtils.parseNanos("2262-04-11T23:47:16.854775807Z"));
+        Assert.assertEquals(
+                Instant.parse("1677-09-21T00:30:00Z").getEpochSecond() * Nanos.SECOND_NANOS,
+                NanosFormatUtils.parseNanos("1677-09-20T23:30:00-01:00")
+        );
+        Assert.assertEquals(
+                Instant.parse("2262-04-11T23:15:00Z").getEpochSecond() * Nanos.SECOND_NANOS,
+                NanosFormatUtils.parseNanos("2262-04-12T00:15:00+01:00")
+        );
+        expectExceptionDateTime("1677-09-21T00:12:43.145224192Z");
+        expectExceptionDateTime("1677-01-01T00:00:00.000000000Z");
+        expectExceptionDateTime("1676-12-31T23:59:59.999999999Z");
+        expectExceptionDateTime("1677-09-21T00:12:43.145224193+01:00");
+        expectExceptionDateTime("2262-04-11T23:47:16.854775808Z");
+        expectExceptionDateTime("2262-04-12T00:00:00.000000000Z");
+        expectExceptionDateTime("2263-01-01T00:00:00.000000000Z");
+        expectExceptionDateTime("2262-04-11T23:30:00-01:00");
+
+        // ISO week format in NanosFormatUtils across 1677 and 2262 boundaries.
+        final NanosFormatCompiler compiler = new NanosFormatCompiler();
+        final DateFormat isoWeekFmt = NanosFormatUtils.WEEK_FORMAT;
+        Assert.assertEquals(
+                LocalDate.parse("1677-W39-1", DateTimeFormatter.ISO_WEEK_DATE)
+                        .atStartOfDay().toEpochSecond(ZoneOffset.UTC) * Nanos.SECOND_NANOS,
+                isoWeekFmt.parse("1677-W39", EN_LOCALE)
+        );
+        Assert.assertEquals(
+                LocalDate.parse("2262-W01-1", DateTimeFormatter.ISO_WEEK_DATE)
+                        .atStartOfDay().toEpochSecond(ZoneOffset.UTC) * Nanos.SECOND_NANOS,
+                isoWeekFmt.parse("2262-W01", EN_LOCALE)
+        );
+        Assert.assertEquals(
+                LocalDate.parse("2262-W15-1", DateTimeFormatter.ISO_WEEK_DATE)
+                        .atStartOfDay().toEpochSecond(ZoneOffset.UTC) * Nanos.SECOND_NANOS,
+                isoWeekFmt.parse("2262-W15", EN_LOCALE)
+        );
+        for (String invalidWeek : new String[]{"1677-W38", "2262-W16"}) {
+            try {
+                isoWeekFmt.parse(invalidWeek, EN_LOCALE);
+                Assert.fail("Expected NumericException for ISO week " + invalidWeek);
+            } catch (NumericException expected) {
+            }
+        }
+
+        // Named timezone format in NanosFormatUtils across 1677 and 2262 boundaries, including
+        // local times that wrap past Long.MIN_VALUE / Long.MAX_VALUE before offset subtraction.
+        final DateFormat namedTzFmt = compiler.compile("yyyy-MM-ddTHH:mm:ss.SSSUUUNNN Z");
+        Assert.assertEquals(
+                Instant.parse("1677-09-21T01:08:45Z").getEpochSecond() * Nanos.SECOND_NANOS + 145_224_193L,
+                namedTzFmt.parse("1677-09-20T20:12:43.145224193 America/New_York", EN_LOCALE)
+        );
+        Assert.assertEquals(
+                Long.MIN_VALUE + 4L * Nanos.HOUR_NANOS + 56L * Nanos.MINUTE_NANOS + 2L * Nanos.SECOND_NANOS,
+                namedTzFmt.parse("1677-09-21T00:12:43.145224192 America/New_York", EN_LOCALE)
+        );
+        Assert.assertEquals(
+                Long.MIN_VALUE + 1,
+                namedTzFmt.parse("1677-09-21T09:31:42.145224193 Asia/Tokyo", EN_LOCALE)
+        );
+        Assert.assertEquals(
+                Instant.parse("2262-04-11T18:00:00Z").getEpochSecond() * Nanos.SECOND_NANOS,
+                namedTzFmt.parse("2262-04-12T03:00:00.000000000 Asia/Tokyo", EN_LOCALE)
+        );
+        Assert.assertEquals(
+                Long.MAX_VALUE,
+                namedTzFmt.parse("2262-04-11T23:47:16.854775807 UTC", EN_LOCALE)
+        );
+        Assert.assertEquals(
+                parseNSecUTC("2024-06-15T12:00:00.000000000Z"),
+                namedTzFmt.parse("2024-06-15T12:00:00.000000000 UTC", EN_LOCALE)
+        );
+        for (String invalidNamedTz : new String[]{
+                "1677-09-21T00:12:43.145224192 UTC",
+                "1677-09-21T09:31:42.145224192 Asia/Tokyo",
+                "1677-01-01T00:00:00.000000000 America/New_York",
+                "2262-04-12T08:47:16.854775808 Asia/Tokyo",
+                "2262-12-31T23:59:59.000000000 Asia/Tokyo"
+        }) {
+            try {
+                namedTzFmt.parse(invalidNamedTz, EN_LOCALE);
+                Assert.fail("Expected NumericException for named timezone literal " + invalidNamedTz);
+            } catch (NumericException expected) {
+            }
+        }
     }
 
     @Test
@@ -275,6 +536,77 @@ public class NanosTest {
                 "2021-09-06T00:00:00.000000000Z",
                 Nanos.floorDD(parseNSecUTC("2021-09-09T22:44:56.784123789Z"), 12)
         );
+    }
+
+    @Test
+    public void testFloorFixedUnitsNegativeOffsetOverflow() throws NumericException {
+        final long origin1734 = parseNSecUTC("1734-01-01T00:00:00.000000000Z");
+        final long origin1734Aug = parseNSecUTC("1734-08-28T00:00:00.000000000Z");
+        final long[] offsets = {origin1734, origin1734Aug, Long.MIN_VALUE + 1};
+        final char[] units = {'d', 'h', 'm', 's', 'T', 'U', 'n'};
+        final long[] unitNanos = {
+                Nanos.DAY_NANOS,
+                Nanos.HOUR_NANOS,
+                Nanos.MINUTE_NANOS,
+                Nanos.SECOND_NANOS,
+                Nanos.MILLI_NANOS,
+                Nanos.MICRO_NANOS,
+                1L
+        };
+        final int[] strides = {1, 3, 10};
+
+        // Concrete regression check: 2026-04-12 is 106,752 days after 1734-01-01, so 10d floor
+        // must match Micros.floorDD and land on 2026-04-10T00:00:00Z, not wrap to 2026-04-03T23:34:33.709551616Z.
+        assertNanos(
+                "2026-04-10T00:00:00.000000000Z",
+                Nanos.floorDD(parseNSecUTC("2026-04-12T00:00:00.000000000Z"), 10, origin1734)
+        );
+        assertNanos(
+                "2026-12-06T00:00:00.000000000Z",
+                Nanos.floorDD(parseNSecUTC("2026-12-06T23:55:00.000000000Z"), 1, origin1734Aug)
+        );
+
+        for (long offset : offsets) {
+            final long crossover = Long.MAX_VALUE + offset;
+            final BigInteger bigOffset = BigInteger.valueOf(offset);
+            for (int u = 0; u < units.length; u++) {
+                final char unit = units[u];
+                for (int stride : strides) {
+                    final long width = stride * unitNanos[u];
+                    final BigInteger bigWidth = BigInteger.valueOf(width);
+                    final long[] probes = {
+                            offset == Long.MIN_VALUE + 1 ? Long.MIN_VALUE + 1 : offset - 1,
+                            offset,
+                            offset + 1,
+                            crossover - 1,
+                            crossover,
+                            crossover + 1,
+                            crossover <= Long.MAX_VALUE - width ? crossover + width : Long.MAX_VALUE,
+                            Long.MAX_VALUE
+                    };
+                    for (long ts : probes) {
+                        final long expected = ts < offset
+                                ? offset
+                                : ts - BigInteger.valueOf(ts).subtract(bigOffset).mod(bigWidth).longValueExact();
+                        final long actual = switch (unit) {
+                            case 'd' -> Nanos.floorDD(ts, stride, offset);
+                            case 'h' -> Nanos.floorHH(ts, stride, offset);
+                            case 'm' -> Nanos.floorMI(ts, stride, offset);
+                            case 's' -> Nanos.floorSS(ts, stride, offset);
+                            case 'T' -> Nanos.floorMS(ts, stride, offset);
+                            case 'U' -> Nanos.floorMC(ts, stride, offset);
+                            case 'n' -> Nanos.floorNS(ts, stride, offset);
+                            default -> throw new AssertionError("unexpected unit: " + unit);
+                        };
+                        Assert.assertEquals(
+                                "unit=" + stride + unit + ", offset=" + offset + ", ts=" + ts,
+                                expected,
+                                actual
+                        );
+                    }
+                }
+            }
+        }
     }
 
     @Test

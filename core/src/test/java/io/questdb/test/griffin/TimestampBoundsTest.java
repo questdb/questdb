@@ -25,7 +25,11 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TxWriter;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewState;
@@ -34,6 +38,7 @@ import io.questdb.cairo.wal.WalUtils;
 import io.questdb.std.Chars;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.datetime.microtime.Micros;
@@ -571,6 +576,208 @@ public class TimestampBoundsTest extends AbstractCairoTest {
     }
 
     /**
+     * Legacy {@code TIMESTAMP_NS} rows near {@code Long.MAX_VALUE} must survive multi-interval
+     * date-variable TICK predicates over calendar {@code dateadd('M'|'y', ...)} (with or without
+     * timezone) whose wrapped output lands inside one of the TICK intervals.
+     */
+    @Test
+    public void testDesignatedNanosTimestampOutOfBoundsRowSurvivesCalendarDateaddTick() throws Exception {
+        Assume.assumeFalse(walEnabled);
+        assertMemoryLeak(() -> {
+            setCurrentMicros(MicrosTimestampDriver.floor("2024-06-12T12:00:00.000000Z"));
+            try {
+                seedLegacyCeilTopBucketRows();
+                final String legacyThreeRows = """
+                        x\tts
+                        2\t2262-04-11T23:46:59.999999999Z
+                        3\t2262-04-11T23:47:00.000000000Z
+                        4\t2262-04-11T23:47:16.854775806Z
+                        """;
+                for (String predicate : new String[]{
+                        "dateadd('y', 1, {col}, 'Pacific/Kiritimati') IN '[1678-09-22, $today]'",
+                        "dateadd('y', 300, {col}) IN '[1977-09-21;48h, $today]'",
+                        "dateadd('y', 300, {col}, 'Pacific/Kiritimati') IN '[1977-09-21;48h, $today]'",
+                        "dateadd('M', 3_600, {col}) IN '[1977-09-21;48h, $today]'",
+                        "dateadd('y', 0, {col}, 'Pacific/Kiritimati') IN '[1677-09-22, $today]'"
+                }) {
+                    final String sql = "SELECT x, ts FROM legacy_ceil WHERE " + predicate.replace("{col}", "ts");
+                    assertSqlCursors("SELECT x, ts FROM legacy_ceil WHERE " + predicate.replace("{col}", "ts2"), sql);
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .withPlanContaining("filter:")
+                            .returns(legacyThreeRows);
+                }
+                // Negative calendar dateadd clamps underflow to NULL instead of shifting Long.MIN_VALUE by -firstWall.
+                final String manilaNegSql = "SELECT x, ts FROM legacy_ceil WHERE dateadd('y', -1, ts, 'Asia/Manila') IN '[1677-09-21T12:00;12h, $today]'";
+                assertSqlCursors(
+                        "SELECT x, ts FROM legacy_ceil WHERE dateadd('y', -1, ts2, 'Asia/Manila') IN '[1677-09-21T12:00;12h, $today]'",
+                        manilaNegSql
+                );
+                assertQuery(manilaNegSql)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("filter:")
+                        .returns("x\tts\n");
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    /**
+     * Legacy rows in the top partial minute bucket of the nano range must survive an open-upper
+     * {@code timestamp_ceil('m', ts)} predicate. The ceil of every timestamp in
+     * {@code [2262-04-11T23:47:00Z, Long.MAX_VALUE]} lies past {@code Long.MAX_VALUE} and wraps to
+     * {@code 1677-09-21T00:13:26.290448384Z}, which passes any lower bound at or below it. The
+     * inversion used to cap the open upper end at {@code 2262-04-11T23:46:59.999999999Z} whatever
+     * the lower bound, so the scan never read those rows: a constant bound dropped them silently,
+     * and the residual filter that a bind variable keeps never saw them. The lower bounds here sit
+     * between the first minute boundary above {@code Long.MIN_VALUE},
+     * {@code 1677-09-21T00:13:00Z}, and the wrapped value: a lower one overflows the inverted lower
+     * end, which declines the inversion anyway.
+     * <p>
+     * The non-designated {@code ts2} column holds the same values, so the same predicate on it,
+     * which no interval can prune, is the reference.
+     */
+    @Test
+    public void testDesignatedNanosTimestampOutOfBoundsRowSurvivesCeilOpenUpper() throws Exception {
+        Assume.assumeFalse(walEnabled);
+        assertMemoryLeak(() -> {
+            seedLegacyCeilTopBucketRows();
+            final String allRows = """
+                    x\tts
+                    1\t2024-01-01T00:00:00.000000000Z
+                    2\t2262-04-11T23:46:59.999999999Z
+                    3\t2262-04-11T23:47:00.000000000Z
+                    4\t2262-04-11T23:47:16.854775806Z
+                    """;
+            // 1677-09-21T00:13:10Z
+            final String lo = "-9_223_372_010_000_000_000L::TIMESTAMP_NS";
+            for (String predicate : new String[]{
+                    "timestamp_ceil('m', {col}) >= " + lo,
+                    "timestamp_ceil('m', {col}) > " + lo,
+                    // the wrapped value itself
+                    "timestamp_ceil('m', {col}) >= -9_223_371_993_709_551_616L::TIMESTAMP_NS",
+                    "timestamp_ceil('m', {col}) BETWEEN " + lo + " AND 9_223_372_036_854_775_807L::TIMESTAMP_NS"
+            }) {
+                final String sql = "SELECT x, ts FROM legacy_ceil WHERE " + predicate.replace("{col}", "ts");
+                assertSqlCursors("SELECT x, ts FROM legacy_ceil WHERE " + predicate.replace("{col}", "ts2"), sql);
+                assertQuery(sql).noLeakCheck().timestamp("ts").withPlanContaining("filter:").returns(allRows);
+            }
+
+            // a runtime bound keeps its residual filter, so it is the scan that has to read the top bucket
+            bindVariableService.clear();
+            bindVariableService.setTimestampNano(0, -9_223_372_010_000_000_000L);
+            assertQuery("SELECT x, ts FROM legacy_ceil WHERE timestamp_ceil('m', ts) >= $1")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns(allRows);
+
+            // above the wrapped value the top bucket fails the predicate, and the interval scan skips it
+            final String aboveWrapped = "timestamp_ceil('m', {col}) >= -9_223_371_990_000_000_000L::TIMESTAMP_NS";
+            final String aboveWrappedSql = "SELECT x, ts FROM legacy_ceil WHERE " + aboveWrapped.replace("{col}", "ts");
+            assertSqlCursors("SELECT x, ts FROM legacy_ceil WHERE " + aboveWrapped.replace("{col}", "ts2"), aboveWrappedSql);
+            assertQuery(aboveWrappedSql)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: legacy_ceil")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            x\tts
+                            1\t2024-01-01T00:00:00.000000000Z
+                            2\t2262-04-11T23:46:59.999999999Z
+                            """);
+        });
+    }
+
+    /**
+     * Legacy {@code TIMESTAMP_NS} rows near {@code Long.MAX_VALUE} must survive finite
+     * {@code BETWEEN} and {@code and_offset} calendar predicates whose forward evaluation wraps past
+     * {@code Long.MAX_VALUE} into {@code [lo, hi]}:
+     * <ul>
+     *   <li>non-positive fixed timezone shifts ({@code Europe/London} {@code stride = 0},
+     *       {@code Pacific/Kiritimati} {@code stride = -1h}) whose initial {@code ts + offset}
+     *       wraps into negative historic {@code firstWall};</li>
+     *   <li>positive calendar shifts with and without a timezone ({@code 'M'} and {@code 'y'}) whose
+     *       inverted lower bound clamps to {@code Long.MIN_VALUE} or lands within the 4-day
+     *       Gregorian leap/month duration spread.</li>
+     * </ul>
+     */
+    @Test
+    public void testDesignatedNanosTimestampOutOfBoundsRowSurvivesDateaddBetweenAndPushdown() throws Exception {
+        Assume.assumeFalse(walEnabled);
+        assertMemoryLeak(() -> {
+            seedLegacyCeilTopBucketRows();
+            final String row4 = """
+                    x\tts
+                    4\t2262-04-11T23:47:16.854775806Z
+                    """;
+            final String allRows = """
+                    x\tts
+                    1\t2024-01-01T00:00:00.000000000Z
+                    2\t2262-04-11T23:46:59.999999999Z
+                    3\t2262-04-11T23:47:00.000000000Z
+                    4\t2262-04-11T23:47:16.854775806Z
+                    """;
+            final String[][] cases = {
+                    {
+                            "dateadd('s', 0, {c}, 'Europe/London') BETWEEN (-9_223_368_426_854_775_808L)::TIMESTAMP_NS AND '2024-01-01'",
+                            allRows
+                    },
+                    {
+                            "dateadd('h', -1, {c}, 'Pacific/Kiritimati') BETWEEN (-9_223_307_236_854_775_808L)::TIMESTAMP_NS AND '2024-01-01'",
+                            allRows
+                    },
+                    {
+                            "dateadd('M', 1, {c}, 'America/New_York') BETWEEN (-9_220_776_674_854_775_811L)::TIMESTAMP_NS AND '2024-01-01'",
+                            row4
+                    },
+                    {
+                            "dateadd('M', 1, {c}, 'Pacific/Kiritimati') BETWEEN (-9_220_691_876_854_775_811L)::TIMESTAMP_NS AND '2024-01-01'",
+                            row4
+                    },
+                    {
+                            "dateadd('y', 1, {c}, 'America/New_York') BETWEEN (-9_191_832_674_854_775_811L)::TIMESTAMP_NS AND '2024-01-01'",
+                            row4
+                    },
+                    {
+                            "dateadd('y', 2, {c}) BETWEEN (-9_160_213_636_854_775_811L)::TIMESTAMP_NS AND '2024-01-01'",
+                            row4
+                    },
+                    {
+                            "dateadd('M', 6, {c}) BETWEEN (-9_207_560_836_854_775_811L)::TIMESTAMP_NS AND '2024-01-01'",
+                            row4
+                    }
+            };
+            for (String[] tc : cases) {
+                final String sql = "SELECT x, ts FROM legacy_ceil WHERE " + tc[0].replace("{c}", "ts");
+                assertSqlCursors("SELECT x, ts FROM legacy_ceil WHERE " + tc[0].replace("{c}", "ts2"), sql);
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Frame forward scan on: legacy_ceil")
+                        .withPlanContaining("filter:")
+                        .returns(tc[1]);
+            }
+
+            // Subquery and_offset pushdown: 2262-04-11 + 2y includes leap day 2264-02-29 and wraps to
+            // 1679-09-22, so subtracting 2y leaves lo at Long.MIN_VALUE + 1d (within Gregorian spread).
+            final String pushdownSql = "SELECT count() FROM (SELECT dateadd('y', 2, ts) tt FROM legacy_ceil) WHERE tt IN '1679-09-22'";
+            assertSqlCursors(
+                    "SELECT count() FROM (SELECT dateadd('y', 2, ts2) tt FROM legacy_ceil) WHERE tt IN '1679-09-22'",
+                    pushdownSql
+            );
+            assertQuery(pushdownSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Frame forward scan on: legacy_ceil")
+                    .returns("count\n3\n");
+        });
+    }
+
+    /**
      * A legacy row above the nano ceiling must survive a predicate the interval scan is free to
      * prune, which is why {@code NanosTimestampDriver.getMaxDesignatedTimestamp()} reports
      * {@code Long.MAX_VALUE} rather than {@code CommonUtils.MAX_TIMESTAMP}. That value is the
@@ -811,6 +1018,24 @@ public class TimestampBoundsTest extends AbstractCairoTest {
     }
 
     /**
+     * Replaces the max timestamp of {@code tableName}'s {@code _txn} through {@code TxWriter}, which
+     * commits it as a new transaction and stamps the record checksum. The current max is checked to
+     * really be {@code expected} first.
+     */
+    private static void rewriteTxnMaxTimestamp(String tableName, int timestampType, int partitionBy, long expected, long replacement) {
+        try (
+                Path path = new Path();
+                TxWriter txWriter = new TxWriter(configuration.getFilesFacade(), configuration)
+        ) {
+            path.of(configuration.getDbRoot()).concat(engine.verifyTableName(tableName)).concat(TableUtils.TXN_FILE_NAME);
+            txWriter.ofRW(path.$(), timestampType, partitionBy);
+            Assert.assertEquals("unexpected max timestamp in " + path, expected, txWriter.getMaxTimestamp());
+            txWriter.setMaxTimestamp(replacement);
+            txWriter.commit(new ObjList<>());
+        }
+    }
+
+    /**
      * Replaces the designated timestamp of row {@code rowIndex} of the first WAL segment of
      * {@code tableName}, whose single transaction holds {@code rowCount} rows written in timestamp
      * order, so that the pending transaction carries a value the WAL apply job imports but no writer
@@ -915,5 +1140,49 @@ public class TimestampBoundsTest extends AbstractCairoTest {
                         shifted\tx
                         -9222507273709551616\t1
                         """);
+    }
+
+    /**
+     * Seeds the non-partitioned {@code legacy_ceil} with rows at and next to the top partial minute
+     * bucket of the nano range, the on-disk state that builds without the nano ceiling, 9.1.0 to
+     * 10.0.x, wrote. No partitioned table can hold such rows, as the partition of 2262-04-11 would
+     * end past {@code Long.MAX_VALUE}, and the writer on this build rejects them. So the table takes
+     * the last legal nanoseconds first, and the seed then rewrites them in {@code ts.d} and raises the
+     * max timestamp in {@code _txn} to match. The non-designated {@code ts2} takes the final values
+     * directly. The ceil of rows 3 and 4 wraps to {@code -9_223_371_993_709_551_616}.
+     */
+    private void seedLegacyCeilTopBucketRows() throws Exception {
+        final long[] legacy = {
+                9_223_372_019_999_999_999L, // 2262-04-11T23:46:59.999999999Z, the last one whose ceil fits
+                9_223_372_020_000_000_000L, // 2262-04-11T23:47:00.000000000Z, the top bucket starts
+                Long.MAX_VALUE - 1          // 2262-04-11T23:47:16.854775806Z
+        };
+        execute("CREATE TABLE legacy_ceil (ts TIMESTAMP_NS, ts2 TIMESTAMP_NS, x LONG) TIMESTAMP(ts)");
+        execute("INSERT INTO legacy_ceil VALUES "
+                + "('2024-01-01T00:00:00.000000000Z', '2024-01-01T00:00:00.000000000Z', 1), "
+                + "(" + (CommonUtils.MAX_TIMESTAMP - 2) + ", " + legacy[0] + ", 2), "
+                + "(" + (CommonUtils.MAX_TIMESTAMP - 1) + ", " + legacy[1] + ", 3), "
+                + "(" + CommonUtils.MAX_TIMESTAMP + ", " + legacy[2] + ", 4)");
+        engine.releaseAllWriters();
+        engine.releaseAllReaders();
+        try (Path path = new Path()) {
+            path.of(configuration.getDbRoot())
+                    .concat(engine.verifyTableName("legacy_ceil"))
+                    .concat(TableUtils.DEFAULT_PARTITION_NAME)
+                    .concat("ts.d");
+            for (int i = 0; i < legacy.length; i++) {
+                // row i + 1 holds the placeholder MAX_TIMESTAMP - 2 + i
+                rewriteLongs(configuration.getFilesFacade(), path, CommonUtils.MAX_TIMESTAMP - 2 + i, legacy[i], (i + 1L) * Long.BYTES);
+            }
+        }
+        rewriteTxnMaxTimestamp("legacy_ceil", ColumnType.TIMESTAMP_NANO, PartitionBy.NONE, CommonUtils.MAX_TIMESTAMP, legacy[2]);
+
+        assertQuery("SELECT x, ts, ts2 FROM legacy_ceil").noLeakCheck().timestamp("ts").expectSize().returns("""
+                x\tts\tts2
+                1\t2024-01-01T00:00:00.000000000Z\t2024-01-01T00:00:00.000000000Z
+                2\t2262-04-11T23:46:59.999999999Z\t2262-04-11T23:46:59.999999999Z
+                3\t2262-04-11T23:47:00.000000000Z\t2262-04-11T23:47:00.000000000Z
+                4\t2262-04-11T23:47:16.854775806Z\t2262-04-11T23:47:16.854775806Z
+                """);
     }
 }

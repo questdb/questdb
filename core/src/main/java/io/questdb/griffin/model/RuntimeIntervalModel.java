@@ -24,7 +24,6 @@
 
 package io.questdb.griffin.model;
 
-import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.PartitionBy;
@@ -93,37 +92,7 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
 
     @Override
     public LongList calculateIntervals(SqlExecutionContext sqlExecutionContext) throws SqlException {
-        if (isStatic()) {
-            return intervals;
-        }
-
-        final long currentIntervalPlanGeneration = sqlExecutionContext.getIntervalPlanGeneration();
-        intervalPlanContext = null;
-        intervalPlanGeneration = 0;
-        if (outIntervals == null) {
-            outIntervals = new LongList();
-        } else {
-            outIntervals.clear();
-        }
-
-        // Copy static part
-        int dynamicStart = intervals.size() - dynamicRangeList.size() * STATIC_LONGS_PER_DYNAMIC_INTERVAL;
-        outIntervals.add(intervals, 0, dynamicStart);
-
-        // Evaluate intervals involving functions
-        int oldIntervalType = sqlExecutionContext.getIntervalFunctionType();
-        try {
-            sqlExecutionContext.setIntervalFunctionType(IntervalUtils.getIntervalType(timestampDriver.getTimestampType()));
-            addEvaluateDynamicIntervals(outIntervals, sqlExecutionContext);
-        } finally {
-            sqlExecutionContext.setIntervalFunctionType(oldIntervalType);
-        }
-
-        if (currentIntervalPlanGeneration < 0) {
-            intervalPlanContext = sqlExecutionContext;
-            intervalPlanGeneration = -currentIntervalPlanGeneration;
-        }
-        return outIntervals;
+        return calculateIntervals(sqlExecutionContext, true);
     }
 
     @Override
@@ -192,7 +161,7 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
                         && intervalPlanGeneration != 0
                         && intervalPlanGeneration == executionContext.getIntervalPlanGeneration()
                         ? outIntervals
-                        : calculateIntervals(executionContext);
+                        : calculateIntervals(executionContext, false);
                 for (int i = 0, n = planIntervals.size(); i < n; i += 2) {
                     if (i > 0) {
                         sink.val(',');
@@ -223,7 +192,11 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
         }
     }
 
-    private void addEvaluateDynamicIntervals(LongList outIntervals, SqlExecutionContext sqlExecutionContext) throws SqlException {
+    private void addEvaluateDynamicIntervals(
+            LongList outIntervals,
+            SqlExecutionContext sqlExecutionContext,
+            boolean canPublish
+    ) throws SqlException {
         int size = intervals.size();
         int dynamicStart = size - dynamicRangeList.size() * STATIC_LONGS_PER_DYNAMIC_INTERVAL;
         int cursorFunctionIndex = 0;
@@ -231,6 +204,12 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
         boolean firstFuncApplied = false;
         // Start index of a pending run of batched UNION leaves, or -1 when no run is open.
         int unionRunStart = -1;
+        // A tick expression resolves against the "now" of the query, which WAL apply fixes to the
+        // commit time of the transaction. An engine job, and a cursor that the compiler holds to
+        // inspect a query, do not fail on it, see IntervalUtils.isTickEvaluationLenient(),
+        // CompiledTickExpression and parseStrInterval()
+        final long now = sqlExecutionContext.getNow(timestampDriver.getTimestampType());
+        final boolean isLenient = IntervalUtils.isTickEvaluationLenient(sqlExecutionContext);
 
         for (int i = dynamicStart; i < size; i += STATIC_LONGS_PER_DYNAMIC_INTERVAL) {
             Function dynamicFunction = dynamicRangeList.getQuick(dynamicIndex);
@@ -272,8 +251,7 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
                 case CompiledTickExpression compiled -> {
                     // Compiled tick expression with date variables ($now, $today, etc.)
                     // Re-evaluates the expression with the current "now" timestamp
-                    compiled.init(null, sqlExecutionContext);
-                    compiled.evaluate(outIntervals);
+                    compiled.evaluate(outIntervals, sqlExecutionContext);
                     if (operation == IntervalOperation.SUBTRACT_INTERVALS) {
                         if (outIntervals.size() == divider) {
                             // Subtracting an empty range preserves the accumulated set.
@@ -283,10 +261,8 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
                         IntervalUtils.invert(outIntervals, divider);
                     }
                 }
-                case TimestampMonotonicInverter inverter -> {
-                    inverter.init(null, sqlExecutionContext);
-                    inverter.evaluate(outIntervals);
-                }
+                case TimestampMonotonicInverter inverter ->
+                        inverter.evaluate(outIntervals, sqlExecutionContext, canPublish);
                 default -> {
                     long lo = IntervalUtils.decodeIntervalLo(intervals, i);
                     long hi = IntervalUtils.decodeIntervalHi(intervals, i);
@@ -347,6 +323,7 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
                             }
                             if (!negated) {
                                 // return an empty set if it's not negated
+                                disarmRemainingTickInverters(dynamicIndex);
                                 outIntervals.clear();
                                 return;
                             } else {
@@ -360,6 +337,7 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
                             // a strict bound just past the timestamp domain matches nothing;
                             // the adjustment would wrap around to Long.MIN_VALUE and select every row
                             if (!negated) {
+                                disarmRemainingTickInverters(dynamicIndex);
                                 outIntervals.clear();
                                 return;
                             } else {
@@ -394,21 +372,20 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
                         } else {
                             // This is subtraction or intersection with a string interval (not a single timestamp)
                             final CharSequence strInterval = dynamicFunction.getStrA(null);
-                            final CairoConfiguration configuration = sqlExecutionContext.getCairoEngine().getConfiguration();
-                            if (operation == IntervalOperation.INTERSECT_INTERVALS) {
-                                // This is an intersection
-                                if (tryParseInterval(outIntervals, strInterval, configuration)) {
-                                    // return an empty set
+                            if (strInterval == null || !parseStrInterval(strInterval, outIntervals, i, sqlExecutionContext, now, isLenient)) {
+                                // A null interval, or, where the evaluation is lenient, one that does
+                                // not parse, see parseStrInterval()
+                                if (operation == IntervalOperation.INTERSECT_INTERVALS) {
+                                    // a null interval matches nothing: return an empty set
+                                    disarmRemainingTickInverters(dynamicIndex);
                                     outIntervals.clear();
                                     return;
                                 }
-                            } else {
-                                // This is a subtraction
-                                if (tryParseInterval(outIntervals, strInterval, configuration)) {
-                                    // full set
-                                    negatedNothing(outIntervals, divider, firstFuncApplied);
-                                    continue;
-                                }
+                                // nothing to subtract: full set
+                                negatedNothing(outIntervals, divider, firstFuncApplied);
+                                continue;
+                            }
+                            if (operation == IntervalOperation.SUBTRACT_INTERVALS) {
                                 IntervalUtils.invert(outIntervals, divider);
                             }
                         }
@@ -460,6 +437,48 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
     private void applyInterval(LongList outIntervals, Interval interval) {
         IntervalUtils.encodeInterval(interval, IntervalOperation.INTERSECT, outIntervals);
         IntervalUtils.applyLastEncodedInterval(timestampDriver, outIntervals);
+    }
+
+    private LongList calculateIntervals(SqlExecutionContext sqlExecutionContext, boolean canPublish) throws SqlException {
+        if (isStatic()) {
+            return intervals;
+        }
+
+        final long currentIntervalPlanGeneration = sqlExecutionContext.getIntervalPlanGeneration();
+        intervalPlanContext = null;
+        intervalPlanGeneration = 0;
+        if (outIntervals == null) {
+            outIntervals = new LongList();
+        } else {
+            outIntervals.clear();
+        }
+
+        // Copy static part
+        int dynamicStart = intervals.size() - dynamicRangeList.size() * STATIC_LONGS_PER_DYNAMIC_INTERVAL;
+        outIntervals.add(intervals, 0, dynamicStart);
+
+        // Evaluate intervals involving functions
+        int oldIntervalType = sqlExecutionContext.getIntervalFunctionType();
+        try {
+            sqlExecutionContext.setIntervalFunctionType(IntervalUtils.getIntervalType(timestampDriver.getTimestampType()));
+            addEvaluateDynamicIntervals(outIntervals, sqlExecutionContext, canPublish);
+        } finally {
+            sqlExecutionContext.setIntervalFunctionType(oldIntervalType);
+        }
+
+        if (currentIntervalPlanGeneration < 0) {
+            intervalPlanContext = sqlExecutionContext;
+            intervalPlanGeneration = -currentIntervalPlanGeneration;
+        }
+        return outIntervals;
+    }
+
+    private void disarmRemainingTickInverters(int fromDynamicIndex) {
+        for (int j = fromDynamicIndex, n = dynamicRangeList.size(); j < n; j++) {
+            if (dynamicRangeList.getQuick(j) instanceof TimestampMonotonicInverter inverter) {
+                inverter.clearPublishedRaw();
+            }
+        }
     }
 
     private int getCursorFunctionPosition(int cursorFunctionIndex) {
@@ -535,15 +554,60 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
         }
     }
 
-    private boolean tryParseInterval(LongList outIntervals, CharSequence strInterval, CairoConfiguration configuration) {
-        if (strInterval != null) {
-            try {
-                IntervalUtils.parseTickExprAndIntersect(timestampDriver, configuration, strInterval, outIntervals, 0, sink);
-            } catch (SqlException e) {
-                return true;
+    /**
+     * Parses the tick expression of a bind variable or another function against the "now" of the
+     * query, as a literal resolves against it, and fails the query the way a literal does, with
+     * the parser's message at the position of the function, which the entry at {@code index}
+     * carries in its lo.
+     * <p>
+     * An engine job has no caller to report a failure to, and WAL apply would suspend the table on
+     * an UPDATE that the client was told succeeded. A cursor that the compiler holds to inspect a
+     * query hands nobody its results, and its "now" need not be the one the query runs at. In both,
+     * see {@link IntervalUtils#isTickEvaluationLenient}, a range that starts after it ends adds no
+     * interval, as in a literal, and a value that does not parse, or that has more intervals than
+     * the limit, which nothing checked before, acts as a null value: the method returns false. Null
+     * is the only answer that NOT IN agrees with in every plan, since a row filter computes NOT IN
+     * as the negation of IN. A value of an EXPIRE ROWS policy evaluates that way in every context:
+     * the hi of its entry is 1, see
+     * {@link RuntimeIntervalModelBuilder#intersectRuntimeIntervals(Function, int, boolean)} and
+     * {@link RuntimeIntervalModelBuilder#subtractRuntimeIntervals(Function, int, boolean)}.
+     */
+    private boolean parseStrInterval(
+            CharSequence strInterval,
+            LongList outIntervals,
+            int index,
+            SqlExecutionContext sqlExecutionContext,
+            long now,
+            boolean isLenient
+    ) throws SqlException {
+        final int outStart = outIntervals.size();
+        final int functionPosition = (int) IntervalUtils.decodeIntervalLo(intervals, index);
+        final boolean isExpiryPolicy = IntervalUtils.decodeIntervalHi(intervals, index) != 0;
+        final boolean isFunctionLenient = isLenient || isExpiryPolicy;
+        final int disallowDateVars = !isExpiryPolicy && !sqlExecutionContext.allowNonDeterministicFunctions()
+                ? IntervalUtils.TICK_CHECK_NO_DATE_VARIABLES
+                : 0;
+        try {
+            IntervalUtils.parseTickExprAndIntersect(
+                    timestampDriver,
+                    sqlExecutionContext.getCairoEngine().getConfiguration(),
+                    strInterval,
+                    outIntervals,
+                    functionPosition,
+                    sink,
+                    now,
+                    (isFunctionLenient ? IntervalUtils.TICK_CHECK_INTERVAL_LIMIT : IntervalUtils.TICK_CHECK_ALL) | disallowDateVars,
+                    sqlExecutionContext.getCircuitBreaker()
+            );
+            return true;
+        } catch (SqlException e) {
+            if (isFunctionLenient) {
+                outIntervals.setPos(outStart);
+                return false;
             }
-            return false;
+            // the parser can point into the value, which is not part of the SQL text
+            e.setPosition(functionPosition);
+            throw e;
         }
-        return true;
     }
 }

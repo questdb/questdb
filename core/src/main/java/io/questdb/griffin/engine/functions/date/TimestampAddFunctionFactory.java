@@ -137,6 +137,14 @@ public class TimestampAddFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public long minOutputTimestamp() {
+            if (!CommonUtils.isFixedDurationUnit(period)) {
+                return Long.MIN_VALUE + 1;
+            }
+            return MonotonicTimestampFunction.shiftedFloor(shiftInputFloor(), periodAddFunction.add(0, stride), shiftInputCeiling(getType()));
+        }
+
+        @Override
         public boolean preservesTimestampOrder() {
             if (timestampFunc.getType() != getType()
                     || (stride != 0 && period != 'u' && period != 'H' && !CommonUtils.isFixedDurationUnit(period))) {
@@ -156,21 +164,27 @@ public class TimestampAddFunctionFactory implements FunctionFactory {
             if (period == 'M' || period == 'y') {
                 // Calendar add clamps day-of-month, so it is non-monotonic by up to
                 // one unit; widen the naive inverse and keep the residual filter.
-                if (MonotonicTimestampFunction.calendarShiftWrapsIntoRange(stride, lo, hi)) {
+                if (MonotonicTimestampFunction.calendarShiftWrapsIntoRange(stride, lo, hi, shiftInputFloor())) {
                     return NONE;
                 }
                 if (lo != Numbers.LONG_NULL) {
                     final long m = periodAddFunction.add(lo, -stride);
+                    if (MonotonicTimestampFunction.calendarAddOutOfRange(periodAddFunction, lo, m, -stride)) {
+                        return NONE;
+                    }
                     final long w = periodAddFunction.add(m, -1);
-                    if (addOverflows(lo, m, -stride) || w >= m) {
+                    if (MonotonicTimestampFunction.calendarAddOutOfRange(periodAddFunction, m, w, -1)) {
                         return NONE;
                     }
                     lo = w;
                 }
                 if (hi != Long.MAX_VALUE) {
                     final long m = periodAddFunction.add(hi, -stride);
+                    if (MonotonicTimestampFunction.calendarAddOutOfRange(periodAddFunction, hi, m, -stride)) {
+                        return NONE;
+                    }
                     final long w = periodAddFunction.add(m, 1);
-                    if (addOverflows(hi, m, -stride) || w <= m) {
+                    if (MonotonicTimestampFunction.calendarAddOutOfRange(periodAddFunction, m, w, 1)) {
                         return NONE;
                     }
                     hi = w;
@@ -180,7 +194,14 @@ public class TimestampAddFunctionFactory implements FunctionFactory {
             }
             if (CommonUtils.isFixedDurationUnit(period)) {
                 // a fixed unit adds the same constant to every timestamp
-                return MonotonicTimestampFunction.invertConstantShift(io, periodAddFunction.add(0, stride), shiftInputCeiling(getType()));
+                return MonotonicTimestampFunction.invertConstantShift(
+                        io,
+                        periodAddFunction.add(0, stride),
+                        shiftInputFloor(),
+                        shiftInputCeiling(getType()),
+                        hasOpenLowerCastUnderflow(),
+                        hasOpenUpperCastOverflow()
+                );
             }
             return NONE;
         }
@@ -188,10 +209,6 @@ public class TimestampAddFunctionFactory implements FunctionFactory {
         @Override
         public void toPlan(PlanSink sink) {
             sink.val("dateadd('").val(period).val("',").val(stride).val(',').val(timestampFunc).val(')');
-        }
-
-        private static boolean addOverflows(long base, long result, int units) {
-            return units > 0 ? result <= base : units < 0 && result >= base;
         }
     }
 

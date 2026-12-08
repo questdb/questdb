@@ -48,6 +48,7 @@ public class SqlException extends Exception implements Sinkable, FlyweightMessag
     private int error;
     private boolean isTableBusy;
     private boolean isTableLocked;
+    private boolean isTickEvalLimit;
     private int position;
 
     public static SqlException $(int position, CharSequence message) {
@@ -267,6 +268,14 @@ public class SqlException extends Exception implements Sinkable, FlyweightMessag
         return isTableLocked;
     }
 
+    /**
+     * Identifies a clock- or limit-dependent TICK evaluation failure (interval cap, expanded-leaf
+     * budget, or timestamp range overflow) without changing the SQL error code.
+     */
+    public boolean isTickEvalLimit() {
+        return isTickEvalLimit;
+    }
+
     public boolean isMaterializationExpiryConflict() {
         return error == EXCEPTION_MATERIALIZATION_EXPIRY_CONFLICT;
     }
@@ -340,6 +349,17 @@ public class SqlException extends Exception implements Sinkable, FlyweightMessag
         return this;
     }
 
+    public SqlException setTickEvalLimit(boolean isTickEvalLimit) {
+        this.isTickEvalLimit = isTickEvalLimit;
+        return this;
+    }
+
+    public SqlException setWalRecoverable() {
+        assert error == 0 || error == EXCEPTION_WAL_RECOVERABLE;
+        this.error = EXCEPTION_WAL_RECOVERABLE;
+        return this;
+    }
+
     @Override
     public void toSink(@NotNull CharSink<?> sink) {
         sink.putAscii('[').put(position).putAscii("]: ").put(message);
@@ -351,6 +371,7 @@ public class SqlException extends Exception implements Sinkable, FlyweightMessag
         error = 0;
         isTableBusy = false;
         isTableLocked = false;
+        isTickEvalLimit = false;
         return this;
     }
 

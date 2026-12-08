@@ -65,6 +65,7 @@ import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.ExecutionModel;
 import io.questdb.griffin.model.IQueryModel;
+import io.questdb.jit.JitUtil;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.Chars;
@@ -79,6 +80,7 @@ import io.questdb.std.ObjectPool;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
+import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
@@ -6868,6 +6870,125 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                     .inferRandomAccess()
                     .sizeMayVary()
                     .returns(expected);
+        });
+    }
+
+    @Test
+    public void testJitIRMemoryAllocatesSinglePagePerCompiler() throws Exception {
+        assertMemoryLeak(() -> {
+            // Each SqlCompilerImpl must reserve only one JIT IR page (jitIRMem), not a second
+            // lean buffer: doubling the page size from 8 KiB to 16 KiB must add exactly 8 KiB.
+            setProperty(PropertyKey.CAIRO_SQL_JIT_IR_MEMORY_PAGE_SIZE, 8192);
+            long before8k = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_SQL_COMPILER);
+            long delta8k;
+            try (SqlCompilerImpl compiler8k = new SqlCompilerImpl(engine)) {
+                delta8k = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_SQL_COMPILER) - before8k;
+            }
+            Assert.assertEquals(before8k, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_SQL_COMPILER));
+
+            setProperty(PropertyKey.CAIRO_SQL_JIT_IR_MEMORY_PAGE_SIZE, 16384);
+            long before16k = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_SQL_COMPILER);
+            long delta16k;
+            try (SqlCompilerImpl compiler16k = new SqlCompilerImpl(engine)) {
+                delta16k = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_SQL_COMPILER) - before16k;
+            }
+            Assert.assertEquals(before16k, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_SQL_COMPILER));
+            Assert.assertEquals(8192L, delta16k - delta8k);
+
+            // Compiling lean-eligible JIT filters (both page-frame and LATEST ON) must compact
+            // jitIRMem in place without retaining any additional NATIVE_SQL_COMPILER memory.
+            // Filter on non-designated timestamp ts2 so the optimizer keeps the predicate on the
+            // JIT filter path instead of pushing it down to a designated-timestamp interval scan.
+            setProperty(PropertyKey.CAIRO_SQL_JIT_IR_MEMORY_PAGE_SIZE, 8192);
+            execute("CREATE TABLE t (sym SYMBOL, ts2 TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute(
+                    """
+                            INSERT INTO t VALUES
+                                ('a', '2024-06-15T00:30:10.000000Z', '2024-06-15T00:30:10.000000Z'),
+                                ('a', '2024-06-15T01:30:10.000000Z', '2024-06-15T01:30:10.000000Z'),
+                                ('a', '2024-10-27T00:30:10.000000Z', '2024-10-27T00:30:10.000000Z'),
+                                ('b', '2024-10-27T01:30:10.000000Z', '2024-10-27T01:30:10.000000Z')
+                            """
+            );
+
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                long memAfterNew = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_SQL_COMPILER);
+                try (
+                        RecordCursorFactory filterFactory = compiler.compile(
+                                "SELECT sym, ts2, ts FROM t WHERE ts2 IN '$todayT01:30@Europe/London'",
+                                sqlExecutionContext
+                        ).getRecordCursorFactory();
+                        RecordCursorFactory countFactory = compiler.compile(
+                                "SELECT count() FROM t WHERE ts2 IN '$todayT01:30@Europe/London'",
+                                sqlExecutionContext
+                        ).getRecordCursorFactory();
+                        RecordCursorFactory latestByFactory = compiler.compile(
+                                "SELECT sym, ts2, ts FROM t WHERE ts2 IN '$todayT01:30@Europe/London' LATEST ON ts PARTITION BY sym",
+                                sqlExecutionContext
+                        ).getRecordCursorFactory()
+                ) {
+                    Assert.assertEquals(memAfterNew, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_SQL_COMPILER));
+                    if (JitUtil.isJitSupported()) {
+                        Assert.assertTrue(filterFactory.usesCompiledFilter());
+                    }
+
+                    // Normal day (BST = UTC+1): lean path runs with 1 interval [00:30, 00:31) UTC.
+                    setCurrentMicros(Micros.toMicros(2024, 6, 15, 12, 0));
+                    assertFactory(filterFactory)
+                            .withContext(sqlExecutionContext)
+                            .timestamp("ts")
+                            .returns("""
+                                    sym\tts2\tts
+                                    a\t2024-06-15T00:30:10.000000Z\t2024-06-15T00:30:10.000000Z
+                                    """);
+                    assertFactory(countFactory)
+                            .withContext(sqlExecutionContext)
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("""
+                                    count
+                                    1
+                                    """);
+                    assertFactory(latestByFactory)
+                            .withContext(sqlExecutionContext)
+                            .timestamp("ts")
+                            .expectSize()
+                            .returns("""
+                                    sym\tts2\tts
+                                    a\t2024-06-15T00:30:10.000000Z\t2024-06-15T00:30:10.000000Z
+                                    """);
+
+                    // DST fall-back day in Europe/London: full filter runs with 2 intervals (00:30 and 01:30 UTC).
+                    setCurrentMicros(Micros.toMicros(2024, 10, 27, 12, 0));
+                    assertFactory(filterFactory)
+                            .withContext(sqlExecutionContext)
+                            .timestamp("ts")
+                            .returns("""
+                                    sym\tts2\tts
+                                    a\t2024-10-27T00:30:10.000000Z\t2024-10-27T00:30:10.000000Z
+                                    b\t2024-10-27T01:30:10.000000Z\t2024-10-27T01:30:10.000000Z
+                                    """);
+                    assertFactory(countFactory)
+                            .withContext(sqlExecutionContext)
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("""
+                                    count
+                                    2
+                                    """);
+                    assertFactory(latestByFactory)
+                            .withContext(sqlExecutionContext)
+                            .timestamp("ts")
+                            .expectSize()
+                            .returns("""
+                                    sym\tts2\tts
+                                    a\t2024-10-27T00:30:10.000000Z\t2024-10-27T00:30:10.000000Z
+                                    b\t2024-10-27T01:30:10.000000Z\t2024-10-27T01:30:10.000000Z
+                                    """);
+                } finally {
+                    setCurrentMicros(-1);
+                }
+            }
         });
     }
 

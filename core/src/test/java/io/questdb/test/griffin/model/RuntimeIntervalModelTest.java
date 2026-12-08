@@ -24,31 +24,46 @@
 
 package io.questdb.test.griffin.model;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TimestampDriver;
+import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.security.DenyAllSecurityContext;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.griffin.engine.functions.bind.IndexedParameterLinkFunction;
+import io.questdb.griffin.engine.functions.constants.LongConstant;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
+import io.questdb.griffin.engine.functions.date.AddLongToTimestampFunctionFactory;
+import io.questdb.griffin.model.CompiledTickExpression;
 import io.questdb.griffin.model.IntervalDynamicIndicator;
 import io.questdb.griffin.model.IntervalOperation;
 import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.griffin.model.RuntimeIntervalModel;
 import io.questdb.griffin.model.RuntimeIntervalModelBuilder;
 import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
+import io.questdb.griffin.model.TimestampMonotonicInverter;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.ObjList;
+import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.lang.ref.Reference;
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
 
 /**
  * Covers sparse cursor-position handling in {@link RuntimeIntervalModel}. Models without a cursor
@@ -506,6 +521,152 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTickExpressionAndMonotonicInverterReleaseCircuitBreaker() throws Exception {
+        assertMemoryLeak(() -> {
+            final long fri = Micros.toMicros(2024, 1, 5, 10, 0);
+            final long friStart = Micros.toMicros(2024, 1, 5, 0, 0);
+            final long friEnd = Micros.toMicros(2024, 1, 6, 0, 0) - 1;
+            final long sat = Micros.toMicros(2024, 1, 6, 10, 0);
+            final long satStart = Micros.toMicros(2024, 1, 6, 0, 0);
+            final long satEnd = Micros.toMicros(2024, 1, 7, 0, 0) - 1;
+            final TimestampDriver driver = ColumnType.getTimestampDriver(ColumnType.TIMESTAMP);
+
+            // 1. RuntimeIntervalModel with CompiledTickExpression releases breaker after calculateIntervals().
+            final RuntimeIntervalModelBuilder tickBuilder = new RuntimeIntervalModelBuilder();
+            tickBuilder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration, false);
+            tickBuilder.intersectIntervals("$today", 0, "$today".length(), 0, false);
+            try (RuntimeIntrinsicIntervalModel model = tickBuilder.build()) {
+                final ReferenceQueue<NetworkSqlExecutionCircuitBreaker> queue = new ReferenceQueue<>();
+                final WeakReference<NetworkSqlExecutionCircuitBreaker> cbRef = calculateIntervalsWithFreshBreaker(
+                        model,
+                        fri,
+                        queue,
+                        null,
+                        friStart,
+                        friEnd
+                );
+                assertCollected("RuntimeIntervalModel retained closed breaker for CompiledTickExpression", cbRef, queue);
+                setCurrentMicros(sat);
+                sqlExecutionContext.initNow();
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), satStart, satEnd);
+                Reference.reachabilityFence(model);
+            }
+
+            // 2. RuntimeIntervalModel with CompiledTickExpression throwing on reversed range still releases breaker.
+            final RuntimeIntervalModelBuilder reversedBuilder = new RuntimeIntervalModelBuilder();
+            reversedBuilder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration, false);
+            reversedBuilder.intersectIntervals("[$tomorrow..$yesterday]", 0, "[$tomorrow..$yesterday]".length(), 0, false);
+            try (RuntimeIntrinsicIntervalModel model = reversedBuilder.build()) {
+                final ReferenceQueue<NetworkSqlExecutionCircuitBreaker> queue = new ReferenceQueue<>();
+                final WeakReference<NetworkSqlExecutionCircuitBreaker> cbRef = calculateIntervalsWithFreshBreaker(
+                        model,
+                        fri,
+                        queue,
+                        "Invalid date range: start is after end"
+                );
+                assertCollected("RuntimeIntervalModel retained closed breaker after evaluate() throw", cbRef, queue);
+                Reference.reachabilityFence(model);
+            }
+
+            // 3. RuntimeIntervalModel with TimestampMonotonicInverter (tickExpr != null) releases breaker.
+            final long shift = Micros.HOUR_MICROS;
+            final ObjList<Function> shiftArgs = new ObjList<>();
+            shiftArgs.add(new StabilityFunction(true));
+            shiftArgs.add(LongConstant.newInstance(shift));
+            final IntList shiftPos = new IntList();
+            shiftPos.add(0);
+            shiftPos.add(4);
+            final Function shiftedHead = new AddLongToTimestampFunctionFactory().newInstance(
+                    0,
+                    shiftArgs,
+                    shiftPos,
+                    configuration,
+                    sqlExecutionContext
+            );
+            final CompiledTickExpression inverterTick = IntervalUtils.compileTickExpr(
+                    driver,
+                    configuration,
+                    "$today",
+                    0,
+                    "$today".length(),
+                    0
+            );
+            final RuntimeIntervalModelBuilder inverterBuilder = new RuntimeIntervalModelBuilder();
+            inverterBuilder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration, false);
+            inverterBuilder.intersectMonotonicTimestamp(new TimestampMonotonicInverter(shiftedHead, inverterTick, driver, true, 0));
+            try (RuntimeIntrinsicIntervalModel model = inverterBuilder.build()) {
+                final ReferenceQueue<NetworkSqlExecutionCircuitBreaker> queue = new ReferenceQueue<>();
+                final WeakReference<NetworkSqlExecutionCircuitBreaker> cbRef = calculateIntervalsWithFreshBreaker(
+                        model,
+                        fri,
+                        queue,
+                        null,
+                        friStart - shift,
+                        friEnd - shift
+                );
+                assertCollected("RuntimeIntervalModel retained closed breaker for TimestampMonotonicInverter", cbRef, queue);
+                Reference.reachabilityFence(model);
+            }
+
+            // 3b. Direct TimestampMonotonicInverter init() + 1-arg evaluate(out) stays compatible.
+            final ObjList<Function> directShiftArgs = new ObjList<>();
+            directShiftArgs.add(new StabilityFunction(true));
+            directShiftArgs.add(LongConstant.newInstance(shift));
+            final Function directShiftedHead = new AddLongToTimestampFunctionFactory().newInstance(
+                    0,
+                    directShiftArgs,
+                    shiftPos,
+                    configuration,
+                    sqlExecutionContext
+            );
+            final CompiledTickExpression directTick = IntervalUtils.compileTickExpr(
+                    driver,
+                    configuration,
+                    "$today",
+                    0,
+                    "$today".length(),
+                    0
+            );
+            try (TimestampMonotonicInverter directInverter = new TimestampMonotonicInverter(directShiftedHead, directTick, driver, true, 0)) {
+                setCurrentMicros(fri);
+                sqlExecutionContext.initNow();
+                directInverter.init(null, sqlExecutionContext);
+                final LongList directOut = new LongList();
+                directInverter.evaluate(directOut);
+                assertIntervals(directOut, friStart - shift, friEnd - shift);
+            }
+
+            // 4. RuntimeIntervalModel with TimestampMonotonicInverter in point-bound mode (tickExpr == null).
+            final ObjList<Function> pointShiftArgs = new ObjList<>();
+            pointShiftArgs.add(new StabilityFunction(true));
+            pointShiftArgs.add(LongConstant.newInstance(shift));
+            final Function pointShiftedHead = new AddLongToTimestampFunctionFactory().newInstance(
+                    0,
+                    pointShiftArgs,
+                    shiftPos,
+                    configuration,
+                    sqlExecutionContext
+            );
+            final RuntimeIntervalModelBuilder pointBuilder = new RuntimeIntervalModelBuilder();
+            pointBuilder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration, false);
+            pointBuilder.intersectMonotonicTimestamp(new TimestampMonotonicInverter(
+                    pointShiftedHead,
+                    TimestampConstant.newInstance(friStart, ColumnType.TIMESTAMP),
+                    (short) 0,
+                    Long.MIN_VALUE,
+                    TimestampConstant.newInstance(friEnd, ColumnType.TIMESTAMP),
+                    (short) 0,
+                    Long.MAX_VALUE,
+                    true,
+                    driver
+            ));
+            try (RuntimeIntrinsicIntervalModel model = pointBuilder.build()) {
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), friStart - shift, friEnd - shift);
+            }
+        });
+    }
+
+    @Test
     public void testUnionLeafRunsMergeOnceAndMatchIncrementalSemantics() throws Exception {
         assertMemoryLeak(() -> {
             // shuffled OR-ed point leaves with duplicates, adjacent values and a NULL: the NULL
@@ -532,6 +693,20 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
                 );
             }
         });
+    }
+
+    private static void assertCollected(
+            String message,
+            WeakReference<NetworkSqlExecutionCircuitBreaker> ref,
+            ReferenceQueue<NetworkSqlExecutionCircuitBreaker> queue
+    ) throws InterruptedException {
+        for (int i = 0; i < 40 && ref.get() != null; i++) {
+            System.gc();
+            if (queue.remove(50) != null) {
+                break;
+            }
+        }
+        Assert.assertNull(message, ref.get());
     }
 
     private static void assertIntervals(LongList actual, long... expectedLoHiPairs) {
@@ -697,6 +872,37 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
         )) {
             Assert.assertEquals(expectedIntervalCount, model.calculateIntervals(sqlExecutionContext).size());
         }
+    }
+
+    private WeakReference<NetworkSqlExecutionCircuitBreaker> calculateIntervalsWithFreshBreaker(
+            RuntimeIntrinsicIntervalModel model,
+            long now,
+            ReferenceQueue<NetworkSqlExecutionCircuitBreaker> queue,
+            String expectedErrorSubstring,
+            long... expectedLoHiPairs
+    ) throws SqlException {
+        final NetworkSqlExecutionCircuitBreaker cb = new NetworkSqlExecutionCircuitBreaker(
+                engine,
+                new DefaultSqlExecutionCircuitBreakerConfiguration()
+        );
+        try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1)) {
+            ctx.with(AllowAllSecurityContext.INSTANCE, null, null, -1, cb);
+            setCurrentMicros(now);
+            ctx.initNow();
+            if (expectedErrorSubstring == null) {
+                assertIntervals(model.calculateIntervals(ctx), expectedLoHiPairs);
+            } else {
+                try {
+                    model.calculateIntervals(ctx);
+                    Assert.fail("Expected CairoException containing: " + expectedErrorSubstring);
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), expectedErrorSubstring);
+                }
+            }
+            cb.close();
+            ctx.with(DenyAllSecurityContext.INSTANCE, null, null, -1, null);
+        }
+        return new WeakReference<>(cb, queue);
     }
 
     private void createTwoRowTable() throws SqlException {

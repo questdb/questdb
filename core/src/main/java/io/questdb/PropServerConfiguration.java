@@ -630,6 +630,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final int sqlInsertModelPoolCapacity;
     private final int sqlIntervalIncrementalMergeThreshold;
     private final int sqlIntervalMaxBracketDepth;
+    private final int sqlIntervalMaxExpandedLeaves;
     private final int sqlIntervalMaxIntervalsAfterMerge;
     private final int sqlJitBindVarsMemoryMaxPages;
     private final int sqlJitBindVarsMemoryPageSize;
@@ -2280,12 +2281,32 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.sqlIntervalMaxBracketDepth = getInt(properties, env, PropertyKey.CAIRO_SQL_INTERVAL_MAX_BRACKET_DEPTH, 8);
             this.sqlIntervalMaxIntervalsAfterMerge = getInt(properties, env, PropertyKey.CAIRO_SQL_INTERVAL_MAX_INTERVALS_AFTER_MERGE, 1024);
             this.sqlIntervalIncrementalMergeThreshold = getInt(properties, env, PropertyKey.CAIRO_SQL_INTERVAL_INCREMENTAL_MERGE_THRESHOLD, 256);
+            if (this.sqlIntervalIncrementalMergeThreshold < 1) {
+                throw new ServerConfigurationException(
+                        PropertyKey.CAIRO_SQL_INTERVAL_INCREMENTAL_MERGE_THRESHOLD.getPropertyPath()
+                                + " (" + this.sqlIntervalIncrementalMergeThreshold + ") must be at least 1"
+                );
+            }
             if (this.sqlIntervalMaxIntervalsAfterMerge <= this.sqlIntervalIncrementalMergeThreshold) {
                 throw new ServerConfigurationException(
                         PropertyKey.CAIRO_SQL_INTERVAL_MAX_INTERVALS_AFTER_MERGE.getPropertyPath()
                                 + " (" + this.sqlIntervalMaxIntervalsAfterMerge + ") must be greater than "
                                 + PropertyKey.CAIRO_SQL_INTERVAL_INCREMENTAL_MERGE_THRESHOLD.getPropertyPath()
                                 + " (" + this.sqlIntervalIncrementalMergeThreshold + ")"
+                );
+            }
+            this.sqlIntervalMaxExpandedLeaves = getInt(
+                    properties,
+                    env,
+                    PropertyKey.CAIRO_SQL_INTERVAL_MAX_EXPANDED_LEAVES,
+                    Math.max(4_194_304, this.sqlIntervalMaxIntervalsAfterMerge)
+            );
+            if (this.sqlIntervalMaxExpandedLeaves < this.sqlIntervalMaxIntervalsAfterMerge) {
+                throw new ServerConfigurationException(
+                        PropertyKey.CAIRO_SQL_INTERVAL_MAX_EXPANDED_LEAVES.getPropertyPath()
+                                + " (" + this.sqlIntervalMaxExpandedLeaves + ") must be at least "
+                                + PropertyKey.CAIRO_SQL_INTERVAL_MAX_INTERVALS_AFTER_MERGE.getPropertyPath()
+                                + " (" + this.sqlIntervalMaxIntervalsAfterMerge + ")"
                 );
             }
             this.cairoSqlLegacyOperatorPrecedence = getBoolean(properties, env, PropertyKey.CAIRO_SQL_LEGACY_OPERATOR_PRECEDENCE, false);
@@ -6005,6 +6026,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public int getSqlIntervalMaxBracketDepth() {
             return sqlIntervalMaxBracketDepth;
+        }
+
+        @Override
+        public int getSqlIntervalMaxExpandedLeaves() {
+            return sqlIntervalMaxExpandedLeaves;
         }
 
         @Override

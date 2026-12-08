@@ -41,6 +41,9 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.math.BigInteger;
+import java.time.LocalDate;
+
 import static io.questdb.cairo.PartitionBy.getPartitionDirFormatMethod;
 import static io.questdb.std.datetime.DateLocaleFactory.EN_LOCALE;
 import static io.questdb.std.datetime.TimeZoneRuleFactory.RESOLUTION_MICROS;
@@ -135,6 +138,167 @@ public class MicrosTest {
         long micros = MicrosFormatUtils.parseTimestamp("1888-05-12T23:45:51.045045Z");
         MicrosFormatUtils.appendDateTimeUSec(sink, Micros.ceilDD(micros));
         TestUtils.assertEquals("1888-05-13T00:00:00.000000Z", sink);
+    }
+
+    @Test
+    public void testCeilDDExtremeAndNegativeBoundaries() {
+        final long firstBoundary = Math.floorDiv(Long.MIN_VALUE, Micros.DAY_MICROS) * Micros.DAY_MICROS + Micros.DAY_MICROS;
+        final long topBucket = (Long.MAX_VALUE / Micros.DAY_MICROS) * Micros.DAY_MICROS;
+        final long[] inputs = {
+                Long.MIN_VALUE + 1,
+                Long.MIN_VALUE + 2,
+                firstBoundary - 1,
+                firstBoundary,
+                firstBoundary + 1,
+                -9_223_371_259_704_000_000L, // -292277 * AVG_YEAR_MICROS
+                -9_223_371_259_703_999_999L,
+                -9_223_371_158_400_000_001L, // -290308-12-31T23:59:59.999999Z
+                -9_223_371_158_400_000_000L, // -290307-01-01T00:00:00Z
+                -157_766_400_000_001L,       // 1964-12-31T23:59:59.999999Z
+                -Micros.DAY_MICROS - 1,
+                -Micros.DAY_MICROS,
+                -1,
+                0,
+                1,
+                Micros.DAY_MICROS - 1,
+                Micros.DAY_MICROS,
+                Micros.YEAR_10000 - 1,
+                topBucket - 1,
+                topBucket,
+                Long.MAX_VALUE
+        };
+        for (long x : inputs) {
+            final long expected = (Math.floorDiv(x, Micros.DAY_MICROS) + 1) * Micros.DAY_MICROS;
+            final long actual = Micros.ceilDD(x);
+            Assert.assertEquals("ceilDD(" + x + ")", expected, actual);
+            if (x < topBucket) {
+                Assert.assertEquals("day boundary for " + x, 0, Math.floorMod(actual, Micros.DAY_MICROS));
+            }
+        }
+    }
+
+    @Test
+    public void testGetYearExhaustiveBoundaries() {
+        for (int y = -290_308; y <= 294_247; y++) {
+            final long epochDay = LocalDate.of(y, 1, 1).toEpochDay();
+            final long ys = epochDay * Micros.DAY_MICROS;
+            if (y > -290_308) {
+                Assert.assertEquals("end of " + (y - 1), y - 1, Micros.getYear(ys - 1));
+                Assert.assertEquals("start of " + y, y, Micros.getYear(ys));
+            }
+            final long approx = (y - 1970L) * Micros.AVG_YEAR_MICROS;
+            for (long delta : new long[]{-1, 0, 1}) {
+                final long ts = approx + delta;
+                if (ts <= Long.MIN_VALUE || ts == Long.MAX_VALUE) {
+                    continue;
+                }
+                final int expected = LocalDate.ofEpochDay(Math.floorDiv(ts, Micros.DAY_MICROS)).getYear();
+                Assert.assertEquals("approx " + ts, expected, Micros.getYear(ts));
+            }
+        }
+        Assert.assertEquals(-290_308, Micros.getYear(Long.MIN_VALUE + 1));
+        Assert.assertEquals(294_247, Micros.getYear(Long.MAX_VALUE));
+    }
+
+    @Test
+    public void testMinYearCalendarAndFormat() throws NumericException {
+        // Long.MIN_VALUE + 1 is -290308-12-21T19:59:05.224193Z (year -290308 is a leap year).
+        final long minPlus1 = Long.MIN_VALUE + 1;
+        sink.clear();
+        MicrosFormatUtils.appendDateTimeUSec(sink, minPlus1);
+        TestUtils.assertEquals("-290308-12-21T19:59:05.224193Z", sink);
+        Assert.assertEquals(-290_308, Micros.getYear(minPlus1));
+        Assert.assertEquals(12, Micros.getMonthOfYear(minPlus1));
+        Assert.assertEquals(21, Micros.getDayOfMonth(minPlus1, -290_308, 12, true));
+        Assert.assertEquals(356, Micros.getDayOfYear(minPlus1));
+        Assert.assertEquals(356, Micros.getDoy(minPlus1));
+
+        final long dec22 = LocalDate.of(-290_308, 12, 22).toEpochDay() * Micros.DAY_MICROS;
+        final long nextJan22 = LocalDate.of(-290_307, 1, 22).toEpochDay() * Micros.DAY_MICROS;
+        final long nextDec22 = LocalDate.of(-290_307, 12, 22).toEpochDay() * Micros.DAY_MICROS;
+        Assert.assertEquals(dec22, Micros.toMicros(-290_308, 12, 22));
+        Assert.assertEquals(dec22, Micros.toMicros(-290_308, true, 12, 22));
+        Assert.assertEquals(dec22, Micros.toMicros(-290_308, true, 22, 12, 0, 0, 0, 0, 0));
+        Assert.assertEquals(dec22, Micros.addYears(nextDec22, -1));
+        Assert.assertEquals(nextDec22, Micros.addYears(dec22, 1));
+        Assert.assertEquals(Long.MIN_VALUE, Micros.addYears(dec22, -1));
+        Assert.assertEquals(Long.MIN_VALUE, Micros.addYears(LocalDate.of(-290_307, 12, 21).toEpochDay() * Micros.DAY_MICROS, -1));
+        Assert.assertEquals(dec22, Micros.addMonths(nextJan22, -1));
+        Assert.assertEquals(nextJan22, Micros.addMonths(dec22, 1));
+        Assert.assertEquals(Long.MIN_VALUE, Micros.addMonths(dec22, -1));
+        Assert.assertEquals(Long.MIN_VALUE, Micros.addMonths(dec22, -12));
+        Assert.assertEquals(Long.MIN_VALUE, Micros.addMonths(dec22, Integer.MIN_VALUE));
+        final long jun15 = MicrosFormatUtils.parseTimestamp("1970-06-15T12:00:00.000000Z");
+        final long maxMonthTarget = Micros.toMicros(
+                1970 + (int) Math.floorDiv(5L + Integer.MAX_VALUE, 12),
+                Math.floorMod(5L + Integer.MAX_VALUE, 12) + 1,
+                15
+        ) + 12 * Micros.HOUR_MICROS;
+        Assert.assertNotEquals(Long.MIN_VALUE, maxMonthTarget);
+        Assert.assertEquals(maxMonthTarget, Micros.addMonths(jun15, Integer.MAX_VALUE));
+        Assert.assertEquals(1, Micros.getMonthsBetween(dec22, nextJan22));
+
+        final long nextYearStart = Micros.yearMicros(-290_307, false);
+        Assert.assertEquals(nextYearStart, Micros.ceilMM(minPlus1));
+        Assert.assertEquals(nextYearStart, Micros.ceilYYYY(minPlus1));
+        // Dec 1 of -290308 is below Long.MIN_VALUE, so floorMM/floorQuarter/floorYYYY clamp to LONG_NULL;
+        // representable negative and positive timestamps floor to exact starts.
+        final long nextMay15 = LocalDate.of(-290_307, 5, 15).toEpochDay() * Micros.DAY_MICROS;
+        final long nextMay01 = LocalDate.of(-290_307, 5, 1).toEpochDay() * Micros.DAY_MICROS;
+        final long nextApr01 = LocalDate.of(-290_307, 4, 1).toEpochDay() * Micros.DAY_MICROS;
+        final long nextFeb15 = LocalDate.of(-290_307, 2, 15).toEpochDay() * Micros.DAY_MICROS;
+        final long pos2024 = MicrosFormatUtils.parseTimestamp("2024-05-15T12:00:00.000000Z");
+        final long posMay01 = MicrosFormatUtils.parseTimestamp("2024-05-01T00:00:00.000000Z");
+        final long posApr01 = MicrosFormatUtils.parseTimestamp("2024-04-01T00:00:00.000000Z");
+        Assert.assertEquals(Long.MIN_VALUE, Micros.floorMM(minPlus1));
+        Assert.assertEquals(nextMay01, Micros.floorMM(nextMay15));
+        Assert.assertEquals(posMay01, Micros.floorMM(pos2024));
+        Assert.assertEquals(Long.MIN_VALUE, Micros.floorMM(minPlus1, 3));
+        Assert.assertEquals(nextYearStart, Micros.floorMM(nextFeb15, 3));
+        Assert.assertEquals(nextApr01, Micros.floorMM(nextMay15, 3));
+        Assert.assertEquals(posApr01, Micros.floorMM(pos2024, 3));
+        Assert.assertEquals(Long.MIN_VALUE, Micros.floorQuarter(minPlus1));
+        Assert.assertEquals(nextApr01, Micros.floorQuarter(nextMay15));
+        Assert.assertEquals(posApr01, Micros.floorQuarter(pos2024));
+        Assert.assertEquals(dec22, Micros.floorMM(nextJan22 - 1, 1, dec22));
+        Assert.assertEquals(nextJan22, Micros.floorMM(nextJan22, 1, dec22));
+        Assert.assertEquals(dec22, Micros.floorYYYY(nextDec22 - 1, 1, dec22));
+        Assert.assertEquals(nextDec22, Micros.floorYYYY(nextDec22 + Micros.DAY_MICROS, 1, dec22));
+        Assert.assertEquals(Long.MIN_VALUE, Micros.floorYYYY(minPlus1));
+        Assert.assertEquals(Long.MIN_VALUE, Micros.yearMicros(-290_308, true));
+        // Multi-wrap years (e.g. -600_000 wraps modulo 2^64 back to negative) must also clamp to Long.MIN_VALUE.
+        Assert.assertEquals(Long.MIN_VALUE, Micros.yearMicros(-600_000, true));
+        Assert.assertEquals(Long.MIN_VALUE, Micros.floorYYYY(-1L, 600_000));
+        Assert.assertEquals(Long.MIN_VALUE, Micros.floorYYYY(-1L, Integer.MAX_VALUE));
+        Assert.assertEquals(Long.MIN_VALUE, Micros.floorMM(-1L, 7_200_000));
+        Assert.assertEquals(Long.MIN_VALUE, Micros.floorMM(-1L, Integer.MAX_VALUE));
+
+        // toMicrosClamped() saturates out-of-range dates and offsets while preserving representable boundary instants.
+        Assert.assertEquals(Long.MIN_VALUE, Micros.toMicrosClamped(Long.MIN_VALUE, 1, 1, 0));
+        Assert.assertEquals(Long.MIN_VALUE, Micros.toMicrosClamped(-290_309, 12, 31, Micros.HOUR_MICROS));
+        Assert.assertEquals(Long.MIN_VALUE, Micros.toMicrosClamped(-290_308, 1, 1, 0));
+        Assert.assertEquals(Long.MIN_VALUE, Micros.toMicrosClamped(-290_308, 12, 21, 19 * Micros.HOUR_MICROS));
+        Assert.assertEquals(
+                LocalDate.of(-290_308, 12, 21).toEpochDay() * Micros.DAY_MICROS + 20 * Micros.HOUR_MICROS,
+                Micros.toMicrosClamped(-290_308, 12, 21, 20 * Micros.HOUR_MICROS)
+        );
+        Assert.assertEquals(dec22 - Micros.HOUR_MICROS, Micros.toMicrosClamped(-290_308, 12, 22, -Micros.HOUR_MICROS));
+        Assert.assertEquals(Long.MIN_VALUE, Micros.toMicrosClamped(-290_308, 12, 22, -Micros.DAY_MICROS));
+        Assert.assertEquals(
+                MicrosFormatUtils.parseTimestamp("2023-02-28T01:00:00.000000Z"),
+                Micros.toMicrosClamped(2023, 2, 29, Micros.HOUR_MICROS)
+        );
+        Assert.assertEquals(
+                MicrosFormatUtils.parseTimestamp("2024-02-29T01:00:00.000000Z"),
+                Micros.toMicrosClamped(2024, 2, 29, Micros.HOUR_MICROS)
+        );
+        final long maxJan10 = LocalDate.of(294_247, 1, 10).toEpochDay() * Micros.DAY_MICROS;
+        Assert.assertEquals(maxJan10 + 4 * Micros.HOUR_MICROS, Micros.toMicrosClamped(294_247, 1, 10, 4 * Micros.HOUR_MICROS));
+        Assert.assertEquals(maxJan10 + 3 * Micros.HOUR_MICROS, Micros.toMicrosClamped(294_247, 1, 11, -21 * Micros.HOUR_MICROS));
+        Assert.assertEquals(Long.MAX_VALUE, Micros.toMicrosClamped(294_247, 1, 10, 5 * Micros.HOUR_MICROS));
+        Assert.assertEquals(Long.MAX_VALUE, Micros.toMicrosClamped(294_247, 1, 11, 0));
+        Assert.assertEquals(Long.MAX_VALUE, Micros.toMicrosClamped(294_248, 1, 1, -Micros.HOUR_MICROS));
+        Assert.assertEquals(Long.MAX_VALUE, Micros.toMicrosClamped(Long.MAX_VALUE, 1, 1, 0));
     }
 
     @Test
@@ -375,6 +539,63 @@ public class MicrosTest {
                     Assert.assertEquals(0, months % stride);
                     Assert.assertEquals(Micros.addMonths(offset, months), floor);
                     Assert.assertTrue(value < Micros.addMonths(offset, months + stride));
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testFloorFixedUnitsNegativeOffsetOverflow() {
+        final long x2026 = 1_775_951_236_854_775L; // 2026-04-11T23:47:16.854775Z
+        final long[] offsets = {x2026 - Long.MAX_VALUE, Long.MIN_VALUE + 1};
+        final char[] units = {'d', 'h', 'm', 's', 'T', 'U'};
+        final long[] unitMicros = {
+                Micros.DAY_MICROS,
+                Micros.HOUR_MICROS,
+                Micros.MINUTE_MICROS,
+                Micros.SECOND_MICROS,
+                Micros.MILLI_MICROS,
+                1L
+        };
+        final int[] strides = {1, 3, 10};
+
+        for (long offset : offsets) {
+            final long crossover = Long.MAX_VALUE + offset;
+            final BigInteger bigOffset = BigInteger.valueOf(offset);
+            for (int u = 0; u < units.length; u++) {
+                final char unit = units[u];
+                for (int stride : strides) {
+                    final long width = stride * unitMicros[u];
+                    final BigInteger bigWidth = BigInteger.valueOf(width);
+                    final long[] probes = {
+                            offset == Long.MIN_VALUE + 1 ? Long.MIN_VALUE + 1 : offset - 1,
+                            offset,
+                            offset + 1,
+                            crossover - 1,
+                            crossover,
+                            crossover + 1,
+                            crossover <= Long.MAX_VALUE - width ? crossover + width : Long.MAX_VALUE,
+                            Long.MAX_VALUE
+                    };
+                    for (long ts : probes) {
+                        final long expected = ts < offset
+                                ? offset
+                                : ts - BigInteger.valueOf(ts).subtract(bigOffset).mod(bigWidth).longValueExact();
+                        final long actual = switch (unit) {
+                            case 'd' -> Micros.floorDD(ts, stride, offset);
+                            case 'h' -> Micros.floorHH(ts, stride, offset);
+                            case 'm' -> Micros.floorMI(ts, stride, offset);
+                            case 's' -> Micros.floorSS(ts, stride, offset);
+                            case 'T' -> Micros.floorMS(ts, stride, offset);
+                            case 'U' -> Micros.floorMC(ts, stride, offset);
+                            default -> throw new AssertionError("unexpected unit: " + unit);
+                        };
+                        Assert.assertEquals(
+                                "unit=" + stride + unit + ", offset=" + offset + ", ts=" + ts,
+                                expected,
+                                actual
+                        );
+                    }
                 }
             }
         }

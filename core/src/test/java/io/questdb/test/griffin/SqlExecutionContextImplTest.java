@@ -30,11 +30,31 @@ import io.questdb.cairo.security.DenyAllSecurityContext;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cutlass.text.SqlExecutionContextStub;
 import org.junit.Assert;
 import org.junit.Test;
 
 public class SqlExecutionContextImplTest extends AbstractCairoTest {
+
+    @Test
+    public void testCompileProbeDefaultIsNoOp() {
+        // a context that implements the interface on its own never raises the flag, so a tick
+        // expression in a cursor that a compile opens through it keeps every check
+        final SqlExecutionContextStub context = new SqlExecutionContextStub(engine);
+        Assert.assertFalse(context.isCompileProbe());
+        context.setCompileProbe(true);
+        Assert.assertFalse(context.isCompileProbe());
+    }
+
+    @Test
+    public void testCompilingWorkerCloneDefaultIsNoOp() {
+        final SqlExecutionContextStub context = new SqlExecutionContextStub(engine);
+        Assert.assertFalse(context.isCompilingWorkerClone());
+        context.setCompilingWorkerClone(true);
+        Assert.assertFalse(context.isCompilingWorkerClone());
+    }
 
     @Test
     public void testRejectedWithDoesNotPartiallyMutateMountedContext() throws Exception {
@@ -77,6 +97,64 @@ public class SqlExecutionContextImplTest extends AbstractCairoTest {
                 context.setQueryRegistryOwnerId(-1);
             }
             context.reset();
+        });
+    }
+
+    @Test
+    public void testResetClearsCompileProbe() throws Exception {
+        // a reused per-connection context never inherits the flag from a compile that left it up
+        assertMemoryLeak(() -> {
+            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1)) {
+                context.with(securityContext, bindVariableService, null);
+                Assert.assertFalse(context.isCompileProbe());
+                context.setCompileProbe(true);
+                Assert.assertTrue(context.isCompileProbe());
+                context.reset();
+                Assert.assertFalse(context.isCompileProbe());
+
+                context.setCompileProbe(true);
+                Assert.assertTrue(context.isCompileProbe());
+                context.with(securityContext, bindVariableService, null);
+                Assert.assertFalse(context.isCompileProbe());
+            }
+        });
+    }
+
+    @Test
+    public void testResetClearsCompilingWorkerClone() throws Exception {
+        assertMemoryLeak(() -> {
+            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1)) {
+                context.with(securityContext, bindVariableService, null);
+                Assert.assertFalse(context.isCompilingWorkerClone());
+                context.setCompilingWorkerClone(true);
+                Assert.assertTrue(context.isCompilingWorkerClone());
+                context.reset();
+                Assert.assertFalse(context.isCompilingWorkerClone());
+
+                context.setCompilingWorkerClone(true);
+                Assert.assertTrue(context.isCompilingWorkerClone());
+                context.with(securityContext, bindVariableService, null);
+                Assert.assertFalse(context.isCompilingWorkerClone());
+            }
+        });
+    }
+
+    @Test
+    public void testResetClearsTickEvaluationMode() throws Exception {
+        assertMemoryLeak(() -> {
+            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1)) {
+                context.with(securityContext, bindVariableService, null);
+                Assert.assertEquals(IntervalUtils.TICK_EVAL_DEFAULT, context.getTickEvaluationMode());
+                context.setTickEvaluationMode(IntervalUtils.TICK_EVAL_STRICT);
+                Assert.assertEquals(IntervalUtils.TICK_EVAL_STRICT, context.getTickEvaluationMode());
+                context.reset();
+                Assert.assertEquals(IntervalUtils.TICK_EVAL_DEFAULT, context.getTickEvaluationMode());
+
+                context.setTickEvaluationMode(IntervalUtils.TICK_EVAL_DEFER_RANGE_ORDER);
+                Assert.assertEquals(IntervalUtils.TICK_EVAL_DEFER_RANGE_ORDER, context.getTickEvaluationMode());
+                context.with(securityContext, bindVariableService, null);
+                Assert.assertEquals(IntervalUtils.TICK_EVAL_DEFAULT, context.getTickEvaluationMode());
+            }
         });
     }
 
@@ -143,5 +221,13 @@ public class SqlExecutionContextImplTest extends AbstractCairoTest {
             }
             context.reset();
         });
+    }
+
+    @Test
+    public void testTickEvaluationModeDefaultIsNoOp() {
+        final SqlExecutionContextStub context = new SqlExecutionContextStub(engine);
+        Assert.assertEquals(IntervalUtils.TICK_EVAL_DEFAULT, context.getTickEvaluationMode());
+        context.setTickEvaluationMode(IntervalUtils.TICK_EVAL_STRICT);
+        Assert.assertEquals(IntervalUtils.TICK_EVAL_DEFAULT, context.getTickEvaluationMode());
     }
 }

@@ -329,6 +329,7 @@ public enum PropertyKey implements ConfigPropertyKey {
     CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED("cairo.sql.window.cached.light.enabled"),
     CAIRO_SQL_WINDOW_MAP_FUSION_ENABLED("cairo.sql.window.map.fusion.enabled"),
     CAIRO_SQL_INTERVAL_MAX_BRACKET_DEPTH("cairo.sql.interval.max.bracket.depth"),
+    CAIRO_SQL_INTERVAL_MAX_EXPANDED_LEAVES("cairo.sql.interval.max.expanded.leaves"),
     CAIRO_SQL_INTERVAL_MAX_INTERVALS_AFTER_MERGE("cairo.sql.interval.max.intervals.after.merge"),
     CAIRO_SQL_INTERVAL_INCREMENTAL_MERGE_THRESHOLD("cairo.sql.interval.incremental.merge.threshold"),
     CAIRO_SQL_LEGACY_OPERATOR_PRECEDENCE("cairo.sql.legacy.operator.precedence"),

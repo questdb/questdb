@@ -32,18 +32,21 @@ import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
 import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.Interval;
+import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
-import io.questdb.std.datetime.CommonUtils;
 
 public final class TimestampFloorOffsetFunction extends TimestampFunction implements UnaryFunction, MonotonicTimestampFunction {
     private final char addUnit;
     private final Function arg;
+    private final long bucketWidth;
+    private final long firstValidBucket;
     private final TimestampDriver.TimestampFloorWithOffsetMethod floor;
-    private final boolean isExactlyInvertible;
+    private final boolean isUnderflowing;
     private final String name;
     private final long offset;
     private final int stride;
     private final char unit;
+    private final long wrapped;
 
     public TimestampFloorOffsetFunction(String name, Function arg, char unit, int stride, long offset, int timestampType) {
         super(timestampType);
@@ -55,7 +58,18 @@ public final class TimestampFloorOffsetFunction extends TimestampFunction implem
         // add()/dateadd use the lowercase microsecond unit while ceil/floor use the uppercase one
         this.addUnit = unit == 'U' ? 'u' : unit;
         floor = this.timestampDriver.getTimestampFloorWithOffsetMethod(unit);
-        this.isExactlyInvertible = isExactlyInvertible();
+        this.bucketWidth = AbstractTimestampFloorFromOffsetFunctionFactory.computeFloorBucketWidth(
+                this.timestampDriver, floor, unit, stride, offset
+        );
+        if (offset == 0 && this.bucketWidth > 1) {
+            this.firstValidBucket = TimestampFloorFunctions.floorFirstValidBucket(this.bucketWidth);
+            this.wrapped = TimestampFloorFunctions.floorUnderflowWrapped(this.bucketWidth);
+            this.isUnderflowing = shiftInputFloor() < this.firstValidBucket;
+        } else {
+            this.firstValidBucket = Long.MIN_VALUE;
+            this.wrapped = Numbers.LONG_NULL;
+            this.isUnderflowing = false;
+        }
     }
 
     @Override
@@ -83,7 +97,7 @@ public final class TimestampFloorOffsetFunction extends TimestampFunction implem
 
     @Override
     public int invertTimestampInterval(Interval io) {
-        if (!isExactlyInvertible) {
+        if (bucketWidth == 0) {
             return NONE;
         }
         long lo = io.getLo();
@@ -96,6 +110,23 @@ public final class TimestampFloorOffsetFunction extends TimestampFunction implem
             }
             if (lo != Numbers.LONG_NULL && lo <= offset) {
                 lo = Numbers.LONG_NULL;
+            }
+        }
+        if (lo == Numbers.LONG_NULL && hi == Long.MAX_VALUE) {
+            io.of(lo, hi);
+            return EXACT;
+        }
+        int soundness = EXACT;
+        if (isUnderflowing) {
+            if (wrapped != Numbers.LONG_NULL && lo <= wrapped && wrapped <= hi) {
+                return NONE;
+            }
+            if (lo == Numbers.LONG_NULL) {
+                if (hasOpenLowerCastUnderflow()) {
+                    soundness = SUPERSET;
+                } else {
+                    lo = firstValidBucket;
+                }
             }
         }
         if (lo != Numbers.LONG_NULL) {
@@ -116,7 +147,54 @@ public final class TimestampFloorOffsetFunction extends TimestampFunction implem
             hi = c - 1;
         }
         io.of(lo, hi);
-        return EXACT;
+        return soundness;
+    }
+
+    @Override
+    public boolean isExactForFiniteIntervals(Interval scratch) {
+        return bucketWidth > 0 && !(isUnderflowing && TimestampFloorFunctions.isWrappedWithinWallClockRange(wrapped, getType()));
+    }
+
+    @Override
+    public long minOutputTimestamp() {
+        if (bucketWidth == 0) {
+            return Long.MIN_VALUE + 1;
+        }
+        if (offset > 0) {
+            return 0L;
+        }
+        if (offset == 0) {
+            final long inFloor = shiftInputFloor();
+            if (inFloor >= 0) {
+                return 0L;
+            }
+            return isUnderflowing ? Long.MIN_VALUE + 1 : floor.floor(inFloor, stride, 0);
+        }
+        return Long.MIN_VALUE + 1;
+    }
+
+    @Override
+    public boolean probeTickInversionExact(LongList intervals, Interval scratch) {
+        assert intervals.size() == 2;
+        final long lo = intervals.getQuick(0);
+        final long hi = intervals.getQuick(1);
+        final long flooredLo = bucketWidth > 1 && lo != Numbers.LONG_NULL && (offset == 0 || lo > offset)
+                ? floor.floor(lo, stride, offset)
+                : lo;
+        final long flooredHi = bucketWidth > 1 && (offset == 0 || hi >= offset)
+                ? floor.floor(hi, stride, offset)
+                : hi;
+        return TimestampFloorFunctions.probeStrideFloorTickInversion(
+                this,
+                intervals,
+                scratch,
+                timestampDriver,
+                bucketWidth,
+                offset,
+                flooredLo,
+                flooredHi,
+                0L
+        );
     }
 
     @Override
@@ -131,14 +209,8 @@ public final class TimestampFloorOffsetFunction extends TimestampFunction implem
         sink.val(')');
     }
 
-    // EXACT only when add() reproduces the floor's bucket boundaries; a sub-resolution
-    // stride (e.g. nanoseconds on a micro column) does not, and must stay a row filter.
-    private boolean isExactlyInvertible() {
-        if (!CommonUtils.isFixedAlignedUnit(unit)) {
-            return false;
-        }
-        final long b0 = floor.floor(offset, stride, offset);
-        final long next = timestampDriver.add(b0, addUnit, stride);
-        return next > b0 && floor.floor(next, stride, offset) == next && floor.floor(next - 1, stride, offset) == b0;
+    @Override
+    public boolean widensLowerBoundToOpen() {
+        return offset != 0;
     }
 }

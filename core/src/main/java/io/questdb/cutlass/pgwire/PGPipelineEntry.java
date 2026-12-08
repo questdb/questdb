@@ -521,6 +521,9 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                 // service. This is because re-compilation is typically triggered from "sync" message.
                 // Types and values would already be richly defined.
                 if (!recompile) {
+                    // Parse and named-portal Bind compile before msgExecute() runs, so freeze "now" here.
+                    // Recompiles triggered from msgExecute() keep the "now" snapshot msgExecute() already froze.
+                    sqlExecutionContext.initNow();
                     // Define the provided PostgresSQL types on the BindVariableService. The compilation
                     // below will use these types to build the plan, and it will also define any missing bind
                     // variables.

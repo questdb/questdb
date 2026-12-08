@@ -32,23 +32,23 @@ import io.questdb.std.str.StringSink;
 public class GriffinParserTestUtils {
     private static final StringSink sink = new StringSink();
 
-    public static CharSequence intervalToString(TimestampDriver driver, LongList intervals) {
-        sink.clear();
-        sink.put('[');
+    public static String intervalToString(TimestampDriver driver, LongList intervals) {
+        final StringSink out = new StringSink();
+        out.put('[');
         for (int i = 0, n = intervals.size(); i < n; i += 2) {
             if (i > 0) {
-                sink.put(',');
+                out.put(',');
             }
-            sink.put('{');
-            sink.put("lo=");
-            driver.append(sink, intervals.getQuick(i));
-            sink.put(", ");
-            sink.put("hi=");
-            driver.append(sink, intervals.getQuick(i + 1));
-            sink.put('}');
+            out.put('{');
+            out.put("lo=");
+            driver.append(out, intervals.getQuick(i));
+            out.put(", ");
+            out.put("hi=");
+            driver.append(out, intervals.getQuick(i + 1));
+            out.put('}');
         }
-        sink.put(']');
-        return sink;
+        out.put(']');
+        return out.toString();
     }
 
     public static CharSequence toRpn(ExpressionNode node) {

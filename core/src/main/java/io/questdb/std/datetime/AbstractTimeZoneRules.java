@@ -31,14 +31,21 @@ import io.questdb.std.Vect;
 
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.time.zone.ZoneOffsetTransition;
 import java.time.zone.ZoneOffsetTransitionRule;
 import java.time.zone.ZoneRules;
+import java.util.Arrays;
 import java.util.function.IntFunction;
 
 public abstract class AbstractTimeZoneRules implements TimeZoneRules {
+    private static final long DAY_SECONDS = 86_400L;
+    private static final Transition[] EMPTY_TRANSITIONS = new Transition[0];
     private static final int L1_CACHE_YEAR_HI = 2051; // exclusive
     private static final int L1_CACHE_YEAR_LO = 2000; // inclusive
     private static final long LAST_RULES_OFFSET = Unsafe.getFieldOffset(ZoneRules.class, "lastRules");
+    // A week-day rule moves a clock change by up to six days from one year to the next, so the gaps
+    // between the repeats of its years differ by up to two weeks from one pair of years to another.
+    private static final int RULE_GAP_SLACK_DAYS = 14;
     private static final long SAVING_INSTANT_TRANSITIONS_OFFSET = Unsafe.getFieldOffset(ZoneRules.class, "savingsInstantTransitions");
     private static final long SAVING_LOCAL_TRANSITIONS_OFFSET = Unsafe.getFieldOffset(ZoneRules.class, "savingsLocalTransitions");
     private static final long STANDARD_OFFSETS_OFFSET = Unsafe.getFieldOffset(ZoneRules.class, "standardOffsets");
@@ -46,11 +53,16 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
     private final long baseStandardOffset;
     private final IntFunction<Transition[]> computeTransitionsRef;
     private final long cutoffTransition;
+    private final long firstRuleOffsetBefore;
     private final long firstWall;
     private final LongList historicTransitions = new LongList();
+    private final ZoneOffsetTransitionRule[] lastRules;
     private final long lastWall;
     private final long localCutoffTransition;
     private final LongList localHistoricTransitions = new LongList();
+    private final long maxTailOffset;
+    private final int maxYear;
+    private final long minTailOffset;
     private final long multiplier;
     private final int ruleCount;
     private final TransitionRule[] rules;
@@ -60,6 +72,9 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
     // year to array of transitions level 2 cache (all other years)
     private final ConcurrentIntHashMap<Transition[]> transitionsL2Cache;
     private final int[] wallOffsets;
+    // the local times that the clock changes of the zone repeat, see computeRepeats(); null until
+    // first asked for
+    private volatile Repeats repeats;
 
     public AbstractTimeZoneRules(ZoneRules rules, long multiplier) {
         this.multiplier = multiplier;
@@ -79,6 +94,7 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
         cutoffTransition = historicTransitions.getLast();
 
         final ZoneOffsetTransitionRule[] lastRules = (ZoneOffsetTransitionRule[]) Unsafe.getObject(rules, LAST_RULES_OFFSET);
+        this.lastRules = lastRules;
         this.rules = new TransitionRule[lastRules.length];
         for (int i = 0, n = lastRules.length; i < n; i++) {
             final ZoneOffsetTransitionRule zr = lastRules[i];
@@ -103,6 +119,8 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
             this.rules[i] = tr;
         }
         this.ruleCount = lastRules.length;
+        this.firstRuleOffsetBefore = ruleCount > 0 ? this.rules[0].offsetBefore * multiplier : 0;
+        this.maxYear = getYear(Long.MAX_VALUE);
 
         final ZoneOffset[] wallOffsets = (ZoneOffset[]) Unsafe.getObject(rules, WALL_OFFSETS_OFFSET);
         this.wallOffsets = new int[wallOffsets.length];
@@ -118,6 +136,35 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
         }
         localCutoffTransition = localHistoricTransitions.getLast();
 
+        final long tailGuard = 2 * DAY_SECONDS * multiplier;
+        if (standardOffset != Long.MIN_VALUE) {
+            minTailOffset = standardOffset;
+            maxTailOffset = standardOffset;
+        } else {
+            long minOff = Long.MAX_VALUE;
+            long maxOff = Long.MIN_VALUE;
+            if (ruleCount > 0) {
+                for (int i = 0; i < ruleCount; i++) {
+                    final long before = this.rules[i].offsetBefore * multiplier;
+                    final long after = this.rules[i].offsetAfter * multiplier;
+                    minOff = Math.min(minOff, Math.min(before, after));
+                    maxOff = Math.max(maxOff, Math.max(before, after));
+                }
+            } else {
+                minOff = lastWall;
+                maxOff = lastWall;
+            }
+            if (cutoffTransition >= Long.MAX_VALUE - tailGuard || localCutoffTransition >= Long.MAX_VALUE - tailGuard) {
+                for (int i = 0, n = this.wallOffsets.length; i < n; i++) {
+                    final long off = this.wallOffsets[i] * multiplier;
+                    minOff = Math.min(minOff, off);
+                    maxOff = Math.max(maxOff, off);
+                }
+            }
+            minTailOffset = minOff;
+            maxTailOffset = maxOff;
+        }
+
         // warm-up L1 transitions cache
         final int cutoffYear = getYear(cutoffTransition);
         if (ruleCount > 0 && cutoffYear < L1_CACHE_YEAR_HI) {
@@ -130,6 +177,68 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
         }
 
         transitionsL2Cache = ruleCount > 0 ? new ConcurrentIntHashMap<>() : null;
+    }
+
+    // Shifts a rule transition instant to local time, clamping positive-offset overflow at Long.MAX_VALUE.
+    private static long addOffsetSaturatingMax(long transition, long offset) {
+        assert offset >= 0 || transition >= Long.MIN_VALUE - offset;
+        if (offset > 0 && transition > Long.MAX_VALUE - offset) {
+            return Long.MAX_VALUE;
+        }
+        return transition + offset;
+    }
+
+    // Adds the range unless the ranges hold it already. A zone repeats the same local times year
+    // after year, so the ranges stay few.
+    private static void addRange(LongList ranges, long lo, long hi) {
+        for (int i = 0, n = ranges.size(); i < n; i += 2) {
+            if (ranges.getQuick(i) == lo && ranges.getQuick(i + 1) == hi) {
+                return;
+            }
+        }
+        ranges.add(lo, hi);
+    }
+
+    // Adds the clock change at the given transition, which repeats the local times [repeatLo,
+    // repeatHi) when the clocks go back from repeatHi to repeatLo, to the repeats, as a triple of the
+    // transition, repeatLo and repeatHi, and the times of day that lie strictly inside them to the
+    // ranges.
+    private static void addRepeat(LongList ranges, LongList repeats, long transition, long repeatLo, long repeatHi, long day) {
+        final long first = repeatLo + 1;
+        final long last = repeatHi - 1;
+        if (first > last) {
+            // the clocks went forward or stayed, or went back by a single unit, which leaves
+            // nothing strictly inside
+            return;
+        }
+        repeats.add(transition);
+        repeats.add(repeatLo);
+        repeats.add(repeatHi);
+        final long lo = Math.floorMod(first, day);
+        final long hi = lo + (last - first);
+        if (hi < day) {
+            addRange(ranges, lo, hi);
+        } else {
+            // the times run past midnight, and a repeat of a day holds every other time of day
+            addRange(ranges, lo, day - 1);
+            addRange(ranges, 0, hi - day);
+        }
+    }
+
+    // Clamps [rawLo, rawHi) to local timestamps that safely subtract offset without hitting Long
+    // sentinels or overflowing, and writes [safeLo, safeHi, offset] into out when localEpoch fits.
+    private static boolean writeSafeRange(long localEpoch, long rawLo, long rawHi, long offset, long[] out) {
+        final long minSafe = offset >= 0 ? Long.MIN_VALUE + 1 + offset : Long.MIN_VALUE + 1;
+        final long maxSafe = offset < 0 ? Long.MAX_VALUE + offset : Long.MAX_VALUE;
+        final long safeLo = Math.max(rawLo, minSafe);
+        final long safeHi = Math.min(rawHi, maxSafe);
+        if (localEpoch >= safeLo && localEpoch < safeHi) {
+            out[0] = safeLo;
+            out[1] = safeHi;
+            out[2] = offset;
+            return true;
+        }
+        return false;
     }
 
     @Override
@@ -168,6 +277,37 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
     public long getLocalOffset(long localEpoch) {
         final int y = getYear(localEpoch);
         return getLocalOffset(localEpoch, y);
+    }
+
+    @Override
+    public boolean getLocalTransitionFreeRange(long localEpoch, long[] out) {
+        if (standardOffset != Long.MIN_VALUE) {
+            return writeSafeRange(localEpoch, Long.MIN_VALUE, Long.MAX_VALUE, standardOffset, out);
+        }
+        if (localEpoch > localCutoffTransition) {
+            // Every x >= afterCutoff strictly satisfies x > localCutoffTransition, matching getLocalOffset().
+            final long afterCutoff = localCutoffTransition + 1;
+            if (ruleCount > 0) {
+                return localTransitionFreeRangeFromRules(localEpoch, getYear(localEpoch), afterCutoff, out);
+            }
+            return writeSafeRange(localEpoch, afterCutoff, Long.MAX_VALUE, lastWall, out);
+        }
+        return localTransitionFreeRangeFromHistory(localEpoch, out);
+    }
+
+    @Override
+    public long getMaxTailOffset() {
+        return maxTailOffset;
+    }
+
+    @Override
+    public long getMinRepeatGap() {
+        return getRepeats().minGap;
+    }
+
+    @Override
+    public long getMinTailOffset() {
+        return minTailOffset;
     }
 
     @Override
@@ -228,7 +368,108 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
         return standardOffset != Long.MIN_VALUE;
     }
 
+    @Override
+    public boolean hasRepeatedTimesOfDay() {
+        return getRepeats().timesOfDay.length > 0;
+    }
+
+    @Override
+    public boolean isRepeatedTimeOfDay(long timeOfDay) {
+        assert timeOfDay >= 0 && timeOfDay < DAY_SECONDS * multiplier : "time of day out of range: " + timeOfDay;
+        final long[] ranges = getRepeats().timesOfDay;
+        for (int i = 0, n = ranges.length; i < n; i += 2) {
+            if (timeOfDay >= ranges[i] && timeOfDay <= ranges[i + 1]) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Computes representable transitions in maxYear via java.time in epoch seconds, omitting
+    // transitions past Long.MAX_VALUE instead of overflowing into negative timestamps.
+    private Transition[] computeBoundaryTransitions(int year) {
+        assert year == maxYear;
+        final long maxEpochSecond = Long.MAX_VALUE / multiplier;
+        final Transition[] transitions = new Transition[ruleCount];
+        int count = 0;
+        for (int i = 0; i < ruleCount; i++) {
+            final ZoneOffsetTransition tr = lastRules[i].createTransition(year);
+            final long epochSecond = tr.toEpochSecond();
+            if (epochSecond <= maxEpochSecond) {
+                transitions[count++] = new Transition(
+                        tr.getOffsetBefore().getTotalSeconds() * multiplier,
+                        tr.getOffsetAfter().getTotalSeconds() * multiplier,
+                        epochSecond * multiplier
+                );
+            }
+        }
+        if (count == 0) {
+            return EMPTY_TRANSITIONS;
+        }
+        return count == ruleCount ? transitions : Arrays.copyOf(transitions, count);
+    }
+
+    // Walks every clock change of the zone: the historic ones, which the wall offsets either side
+    // of each historic transition describe, as offsetFromHistory() reads them, and those of the
+    // rules, which change the clocks at the same local times every year. The rules of three years
+    // give the gaps: those after the last historic transition in its year follow the last historic
+    // repeat, and two more years show the gaps from one year to the next.
+    private Repeats computeRepeats() {
+        final LongList ranges = new LongList();
+        // triples of the transition, repeatLo and repeatHi, see addRepeat()
+        final LongList repeats = new LongList();
+        long minGap = Long.MAX_VALUE;
+        if (standardOffset == Long.MIN_VALUE) {
+            final long day = DAY_SECONDS * multiplier;
+            for (int i = 0, n = historicTransitions.size(); i < n; i++) {
+                final long transition = historicTransitions.getQuick(i);
+                addRepeat(
+                        ranges,
+                        repeats,
+                        transition,
+                        transition + wallOffsets[i + 1] * multiplier,
+                        transition + wallOffsets[i] * multiplier,
+                        day
+                );
+            }
+            if (ruleCount > 0) {
+                final int cutoffYear = getYear(cutoffTransition);
+                for (int year = cutoffYear; year <= cutoffYear + 2; year++) {
+                    final Transition[] transitions = getTransitions(year);
+                    for (int i = 0, n = transitions.length; i < n; i++) {
+                        final Transition tr = transitions[i];
+                        if (tr.transition > cutoffTransition) {
+                            addRepeat(ranges, repeats, tr.transition, tr.transition + tr.offsetAfter, tr.transition + tr.offsetBefore, day);
+                        }
+                    }
+                }
+            }
+            // from the end of each repeat to the start of every later one
+            for (int i = 0, n = repeats.size(); i < n; i += 3) {
+                for (int j = 0; j < n; j += 3) {
+                    if (repeats.getQuick(j) > repeats.getQuick(i)) {
+                        minGap = Math.min(minGap, repeats.getQuick(j + 1) - repeats.getQuick(i + 2));
+                    }
+                }
+            }
+            if (ruleCount > 0) {
+                // the rules set the clocks back every year, so the three years above hold two repeats
+                assert minGap != Long.MAX_VALUE : "rules that never set the clocks back";
+                minGap -= RULE_GAP_SLACK_DAYS * day;
+            }
+        }
+        final long[] timesOfDay = new long[ranges.size()];
+        for (int i = 0, n = timesOfDay.length; i < n; i++) {
+            timesOfDay[i] = ranges.getQuick(i);
+        }
+        return new Repeats(minGap, timesOfDay);
+    }
+
     private Transition[] computeTransitions(int year) {
+        if (year == maxYear) {
+            return computeBoundaryTransitions(year);
+        }
+        assert year < maxYear;
         final Transition[] transitions = new Transition[ruleCount];
         final boolean leap = isLeapYear(year);
 
@@ -299,15 +540,22 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
     }
 
     private long dstFromRules(long utcEpoch, int year) {
-        for (int i = 0; i < ruleCount; i++) {
-            long date = getDSTFromRule(year, i);
+        final Transition[] transitions = getTransitions(year);
+        for (int i = 0, n = transitions.length; i < n; i++) {
+            final long date = transitions[i].transition;
             if (utcEpoch < date) {
                 return date;
             }
         }
 
-        if (ruleCount > 0) {
-            return getDSTFromRule(year + 1, 0);
+        if (year < maxYear) {
+            final Transition[] nextTransitions = getTransitions(year + 1);
+            for (int i = 0, n = nextTransitions.length; i < n; i++) {
+                final long date = nextTransitions[i].transition;
+                if (utcEpoch < date) {
+                    return date;
+                }
+            }
         }
 
         return Long.MAX_VALUE;
@@ -340,25 +588,45 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
         final Transition[] transitions = getTransitions(year);
         for (int i = 0, n = transitions.length; i < n; i++) {
             final Transition tr = transitions[i];
-            // check for gap transitions
+            if (tr.offsetAfter <= tr.offsetBefore) {
+                continue;
+            }
+            if (tr.offsetBefore > 0 && tr.transition > Long.MAX_VALUE - tr.offsetBefore) {
+                continue;
+            }
             final long localBefore = tr.transition + tr.offsetBefore;
+            if (localEpoch < localBefore) {
+                continue;
+            }
+            if (tr.offsetAfter > 0 && tr.transition > Long.MAX_VALUE - tr.offsetAfter) {
+                return localEpoch - localBefore;
+            }
             final long localAfter = tr.transition + tr.offsetAfter;
-            // check if the timestamp is within transition boundaries
-            if (localEpoch >= localBefore && localEpoch < localAfter) {
+            if (localEpoch < localAfter) {
                 return localEpoch - localBefore;
             }
         }
         return 0;
     }
 
-    private long getDSTFromRule(int year, int i) {
-        final Transition[] transitions = getTransitions(year);
-        return transitions[i].transition;
+    private Repeats getRepeats() {
+        Repeats repeats = this.repeats;
+        if (repeats == null) {
+            // threads that race here compute the same repeats, and the volatile write publishes them whole
+            this.repeats = repeats = computeRepeats();
+        }
+        return repeats;
     }
 
     private Transition[] getTransitions(int year) {
-        if (year >= L1_CACHE_YEAR_LO && year < L1_CACHE_YEAR_HI) {
-            return transitionsL1Cache[year - L1_CACHE_YEAR_LO];
+        if (transitionsL1Cache != null && year >= L1_CACHE_YEAR_LO && year < L1_CACHE_YEAR_HI) {
+            final Transition[] transitions = transitionsL1Cache[year - L1_CACHE_YEAR_LO];
+            if (transitions != null) {
+                return transitions;
+            }
+        }
+        if (year > maxYear) {
+            return EMPTY_TRANSITIONS;
         }
 
         final Transition[] transitions = transitionsL2Cache.get(year);
@@ -385,19 +653,85 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
 
     private long localOffsetFromRules(long localEpoch, int year) {
         final Transition[] transitions = getTransitions(year);
-        long offsetAfterUs = 0;
+        long offsetAfter = firstRuleOffsetBefore;
         for (int i = 0, n = transitions.length; i < n; i++) {
             final Transition tr = transitions[i];
-            final long localTransition = tr.transition + tr.offsetBefore;
             // in case of gap transition, e.g. +01:00 to +02:00, use the "before" offset
             // for non-existing local timestamps
-            final long gapDuration = Math.max(tr.offsetAfter - tr.offsetBefore, 0);
-            if (localEpoch < localTransition || localEpoch < localTransition + gapDuration) {
+            final long maxOffset = Math.max(tr.offsetBefore, tr.offsetAfter);
+            if (maxOffset > 0 && tr.transition > Long.MAX_VALUE - maxOffset) {
                 return tr.offsetBefore;
             }
-            offsetAfterUs = tr.offsetAfter;
+            if (localEpoch < tr.transition + maxOffset) {
+                return tr.offsetBefore;
+            }
+            offsetAfter = tr.offsetAfter;
         }
-        return offsetAfterUs;
+        return offsetAfter;
+    }
+
+    private boolean localTransitionFreeRangeFromHistory(long localEpoch, long[] out) {
+        final int index = localHistoricTransitions.binarySearch(localEpoch, Vect.BIN_SEARCH_SCAN_UP);
+        if (index == -1) {
+            return writeSafeRange(localEpoch, Long.MIN_VALUE, localHistoricTransitions.getQuick(0), firstWall, out);
+        }
+        final int slot = index < 0 ? -index - 2 : index;
+        if ((slot & 1) == 0) {
+            // Even slot: localEpoch falls inside a historic gap, fall-back repeat, or transition boundary.
+            return false;
+        }
+        final int nextSlot = slot + 1;
+        if (nextSlot >= localHistoricTransitions.size()) {
+            // localEpoch equals localCutoffTransition; the slow path handles this exact cutoff tick.
+            return false;
+        }
+        final long rawLo = localHistoricTransitions.getQuick(slot);
+        final long rawHi = localHistoricTransitions.getQuick(nextSlot);
+        final long offset = wallOffsets[nextSlot >>> 1] * multiplier;
+        return writeSafeRange(localEpoch, rawLo, rawHi, offset, out);
+    }
+
+    private boolean localTransitionFreeRangeFromRules(long localEpoch, int year, long afterCutoff, long[] out) {
+        final Transition[] transitions = getTransitions(year);
+        final int n = transitions.length;
+        long offset = firstRuleOffsetBefore;
+        long rawLo = afterCutoff;
+        long rawHi = Long.MAX_VALUE;
+        int idx = 0;
+        for (; idx < n; idx++) {
+            final Transition tr = transitions[idx];
+            final long trLo = addOffsetSaturatingMax(tr.transition, Math.min(tr.offsetBefore, tr.offsetAfter));
+            if (localEpoch < trLo) {
+                offset = tr.offsetBefore;
+                rawHi = trLo;
+                break;
+            }
+            final long trHi = addOffsetSaturatingMax(tr.transition, Math.max(tr.offsetBefore, tr.offsetAfter));
+            if (localEpoch < trHi) {
+                // localEpoch falls inside this rule transition's gap or fall-back repeat.
+                return false;
+            }
+            offset = tr.offsetAfter;
+            rawLo = Math.max(afterCutoff, trHi);
+        }
+        if (idx == 0) {
+            final Transition[] prevTransitions = getTransitions(year - 1);
+            for (int i = prevTransitions.length - 1; i >= 0; i--) {
+                final Transition tr = prevTransitions[i];
+                if (tr.transition > cutoffTransition) {
+                    rawLo = Math.max(rawLo, addOffsetSaturatingMax(tr.transition, Math.max(tr.offsetBefore, tr.offsetAfter)));
+                    break;
+                }
+            }
+        }
+        if (idx == n && year < maxYear) {
+            final Transition[] nextTransitions = getTransitions(year + 1);
+            if (nextTransitions.length > 0) {
+                final Transition tr = nextTransitions[0];
+                rawHi = addOffsetSaturatingMax(tr.transition, Math.min(tr.offsetBefore, tr.offsetAfter));
+            }
+        }
+        return writeSafeRange(localEpoch, rawLo, rawHi, offset, out);
     }
 
     private long offsetFromHistory(long utcEpoch) {
@@ -414,15 +748,15 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
 
     private long offsetFromRules(long utcEpoch, int year) {
         final Transition[] transitions = getTransitions(year);
-        long offsetAfterUs = 0;
+        long offsetAfter = firstRuleOffsetBefore;
         for (int i = 0, n = transitions.length; i < n; i++) {
             final Transition tr = transitions[i];
             if (utcEpoch < tr.transition) {
                 return tr.offsetBefore;
             }
-            offsetAfterUs = tr.offsetAfter;
+            offsetAfter = tr.offsetAfter;
         }
-        return offsetAfterUs;
+        return offsetAfter;
     }
 
     protected abstract long addDays(long epoch, int days);
@@ -438,4 +772,17 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
     protected abstract long previousOrSameDayOfWeek(long epoch, int dow);
 
     protected abstract long toEpoch(int year, boolean leapYear, int month, int day, int hour, int min);
+
+    private static final class Repeats {
+        // see getMinRepeatGap()
+        private final long minGap;
+        // the times of day that lie strictly inside the local times that a clock change repeats, as
+        // closed ranges [lo, hi], see isRepeatedTimeOfDay()
+        private final long[] timesOfDay;
+
+        private Repeats(long minGap, long[] timesOfDay) {
+            this.minGap = minGap;
+            this.timesOfDay = timesOfDay;
+        }
+    }
 }

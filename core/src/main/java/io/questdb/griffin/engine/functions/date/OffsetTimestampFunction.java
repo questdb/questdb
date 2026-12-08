@@ -65,7 +65,19 @@ class OffsetTimestampFunction extends TimestampFunction implements UnaryFunction
 
     @Override
     public int invertTimestampInterval(Interval io) {
-        return MonotonicTimestampFunction.invertConstantShift(io, offset, shiftInputCeiling(getType()));
+        return MonotonicTimestampFunction.invertConstantShift(
+                io,
+                offset,
+                shiftInputFloor(),
+                shiftInputCeiling(getType()),
+                hasOpenLowerCastUnderflow(),
+                hasOpenUpperCastOverflow()
+        );
+    }
+
+    @Override
+    public long minOutputTimestamp() {
+        return MonotonicTimestampFunction.shiftedFloor(shiftInputFloor(), offset, shiftInputCeiling(getType()));
     }
 
     @Override

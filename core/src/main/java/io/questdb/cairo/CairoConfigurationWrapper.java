@@ -1400,6 +1400,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public int getSqlIntervalMaxExpandedLeaves() {
+        return getDelegate().getSqlIntervalMaxExpandedLeaves();
+    }
+
+    @Override
     public int getSqlIntervalMaxIntervalsAfterMerge() {
         return getDelegate().getSqlIntervalMaxIntervalsAfterMerge();
     }

@@ -27,6 +27,7 @@ package io.questdb.test.griffin.fuzz;
 import io.questdb.Metrics;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
@@ -43,6 +44,7 @@ import io.questdb.mp.continuation.LaunchResult;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
+import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.TestListener;
@@ -206,6 +208,12 @@ public class QueryFuzzTest extends AbstractCairoTest {
     // Per-constant chance, in percent, of substituting a bindable literal
     // with a bind variable inside the bind variant.
     private static final int CONSTANT_BIND_PROBABILITY_PCT = 50;
+    // Pins query "now" inside every generated table's timestamp range (tables start at
+    // 2024-01-01 and span at least 30h) so date-variable TICK filters ($today, $now,
+    // $yesterday, $tomorrow) match stored rows without touching the engine's global clock
+    // or collapsing PageFrameReduceJob's work-stealing Rnd seeds. 04:30Z also sits on
+    // 2024-01-01 in America/New_York, separating UTC and local dates.
+    private static final long FUZZ_NOW_MICROS = Micros.toMicros(2024, 1, 2, 4, 30);
     // Differential queries a shape needs before runFuzz holds it to MIN_ACCEPTED_PCT_PER_SHAPE.
     // Below this count the accepted rate is too noisy to assert on. FuzzConfig's default budget is
     // sized so every shape the run can draw clears this - at the old 100-query default only
@@ -905,7 +913,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
                     SqlExecutionContext parallelCtx = new SqlExecutionContextImpl(engine, workerCount)
                             .with(securityContext, bindVariableService, null, -1, circuitBreaker)
             ) {
-                parallelCtx.initNow();
+                parallelCtx.setNowAndFixClock(FUZZ_NOW_MICROS, ColumnType.TIMESTAMP_MICRO);
                 runFuzz(parallelCtx, writerPool, QUERY_POOL_NAME + '_');
             } finally {
                 // Suppress halt-time failures so they don't mask the original
@@ -914,6 +922,148 @@ public class QueryFuzzTest extends AbstractCairoTest {
                 // runFuzz has already halted it after the build phase.
                 haltQuietly(writerPool);
                 haltQuietly(queryPool);
+            }
+        });
+    }
+
+    @Test
+    public void testTickLiteralsValidAndDifferentialAcrossClocks() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE tick_primary (
+                        id INT,
+                        sym SYMBOL INDEX TYPE POSTING,
+                        dt DATE,
+                        tm TIMESTAMP,
+                        ts TIMESTAMP
+                    ) TIMESTAMP(ts) PARTITION BY DAY WAL
+                    """);
+            execute("""
+                    CREATE TABLE tick_shadow (
+                        id INT,
+                        sym SYMBOL,
+                        dt DATE,
+                        tm TIMESTAMP,
+                        ts TIMESTAMP
+                    ) TIMESTAMP(ts) PARTITION BY DAY WAL
+                    """);
+            execute("""
+                    INSERT INTO tick_primary VALUES
+                        (1, 's0', '2024-01-01T06:30:00.000Z', '2024-01-01T06:30:00.000000Z', '2024-01-01T00:30:00.000000Z'),
+                        (2, 's1', '2024-01-02T01:00:00.001Z', '2024-01-02T01:00:00.000600Z', '2024-01-01T06:30:00.000000Z'),
+                        (3, 's2', '2024-01-02T04:00:00.000Z', '2024-01-02T01:00:00.000100Z', '2024-01-02T01:00:00.000000Z'),
+                        (4, 's0', '2024-01-03T09:00:00.000Z', '2024-03-10T06:45:00.000000Z', '2024-01-02T04:00:00.000000Z'),
+                        (5, 's1', '2024-01-06T12:00:00.000Z', '2024-03-31T01:45:00.000000Z', '2024-01-03T06:30:00.000000Z'),
+                        (6, 's2', null, null, '2024-01-03T12:00:00.000000Z')
+                    """);
+            drainWalQueue();
+            execute("INSERT INTO tick_shadow SELECT * FROM tick_primary");
+            execute("ALTER TABLE tick_shadow CONVERT PARTITION TO PARQUET LIST '2024-01-01', '2024-01-02'");
+            drainWalQueue();
+
+            ObjList<FuzzTable> tables = new ObjList<>();
+            FuzzTable shadow = new FuzzTable("tick_shadow", new ObjList<>(), "ts",
+                    FuzzTableFactory.ParquetMode.PARTIAL, "2024-01-01,2024-01-02", null, null);
+            tables.add(new FuzzTable("tick_primary", new ObjList<>(), "ts",
+                    FuzzTableFactory.ParquetMode.NONE, null, null, shadow));
+
+            long[] clocks = {
+                    FUZZ_NOW_MICROS,
+                    Micros.toMicros(2024, 1, 2, 0, 0),
+                    Micros.toMicros(2024, 3, 10, 7, 30),
+                    Micros.toMicros(2024, 10, 27, 1, 30),
+                    Micros.toMicros(2026, 12, 6, 0, 5),
+                    Micros.toMicros(2099, 12, 31, 23, 59),
+            };
+            String[] monotonicLhs = {
+                    "timestamp_floor('1h', ts)",
+                    "timestamp_floor('h', ts, null, '00:00', 'Europe/London')",
+                    "timestamp_ceil('h', ts)",
+                    "dateadd('h', 1, ts)",
+                    "dateadd('h', 1, ts, 'America/New_York')",
+                    "to_timezone(ts, 'America/New_York')",
+                    "to_utc(ts, 'Europe/London')",
+                    "(ts + 1_800_000_000L)",
+                    "(ts - 1_800_000_000L)",
+                    "ts::TIMESTAMP_NS",
+            };
+            ObjList<String> bindNames = new ObjList<>();
+            bindNames.add("b0");
+            ObjList<String> bindValues = new ObjList<>();
+            bindValues.add("");
+
+            try (SqlExecutionContextImpl fixedCtx = newFuzzContext(1)) {
+                Assert.assertEquals("setNowAndFixClock must not mutate global currentMicros", -1L, currentMicros);
+                // Verify the fixed clock resolves $today to 2024-01-02 rather than wall clock (0 rows).
+                assertQuery("SELECT id FROM tick_primary WHERE ts IN '$today' ORDER BY id")
+                        .withContext(fixedCtx).noLeakCheck().returns("id\n3\n4\n");
+                assertQuery("SELECT id FROM tick_primary WHERE dt IN '2024-01-02T01:00:00.000500;1T' ORDER BY id")
+                        .withContext(fixedCtx).noLeakCheck().returns("id\n2\n");
+                assertQuery("SELECT id FROM tick_primary WHERE dt IN '2024-01-02T01:00:00.000100' ORDER BY id")
+                        .withContext(fixedCtx).noLeakCheck().returns("id\n");
+                QueryRunner runner = new QueryRunner(engine, fixedCtx,
+                        true, true, false, false, null, true, tables, QUERY_POOL_NAME + '_');
+
+                for (long clock : clocks) {
+                    fixedCtx.setNowAndFixClock(clock, ColumnType.TIMESTAMP_MICRO);
+                    for (int i = 0, n = PredicateGenerator.tickLiteralCount(); i < n; i++) {
+                        String lit = PredicateGenerator.tickLiteral(i);
+                        String castDdl = (i & 1) == 0 ? "STRING" : "VARCHAR";
+                        String op = (i & 1) == 0 ? " IN " : " NOT IN ";
+                        bindValues.setQuick(0, lit);
+                        for (String col : new String[]{"ts", "tm", "dt"}) {
+                            boolean isParen = (i % 4) == 0;
+                            String rhs = isParen ? "('" + lit + "')" : "'" + lit + "'";
+                            String bindRhs = isParen ? "(:b0::" + castDdl + ")" : ":b0::" + castDdl;
+                            String sql = "SELECT id FROM tick_primary WHERE " + col + op + rhs + " ORDER BY id";
+                            String bindSql = "SELECT id FROM tick_primary WHERE " + col + op + bindRhs + " ORDER BY id";
+                            QueryRunner.Result r = runner.run(new GeneratedQuery(sql, true).withBind(bindSql, bindNames, bindValues));
+                            Assert.assertFalse("failed at clock=" + clock + " sql=" + sql + ": "
+                                    + (r.getFailure() != null ? r.getFailure().getMessage() : ""), r.isFailed());
+                            Assert.assertFalse("skipped at clock=" + clock + " sql=" + sql + ": "
+                                    + r.getSkipReason(), r.isSkipped());
+                        }
+                        String postingSql = "SELECT DISTINCT sym FROM tick_primary WHERE ts in '" + lit + "'";
+                        QueryRunner.Result pr = runner.run(new GeneratedQuery(postingSql, true));
+                        Assert.assertFalse("posting failed at clock=" + clock + " sql=" + postingSql + ": "
+                                + (pr.getFailure() != null ? pr.getFailure().getMessage() : ""), pr.isFailed());
+                        Assert.assertFalse("posting skipped at clock=" + clock + " sql=" + postingSql + ": "
+                                + pr.getSkipReason(), pr.isSkipped());
+                    }
+                }
+
+                fixedCtx.setNowAndFixClock(FUZZ_NOW_MICROS, ColumnType.TIMESTAMP_MICRO);
+                String[] sampleLiterals = {
+                        "2024-01-[01..02]T[02:00,06:00,12:00];1h",
+                        "2024-01-06#workday",
+                        "[$yesterday..$tomorrow]T[03..05]:00@America/New_York#workday",
+                        "[2024-01-01,$yesterday..$today,2024-01-03T06:00]",
+                };
+                for (String lhs : monotonicLhs) {
+                    for (String lit : sampleLiterals) {
+                        bindValues.setQuick(0, lit);
+                        for (String op : new String[]{" IN ", " NOT IN "}) {
+                            String sql = "SELECT id FROM tick_primary WHERE " + lhs + op + "'" + lit + "' ORDER BY id";
+                            String bindSql = "SELECT id FROM tick_primary WHERE " + lhs + op + ":b0::STRING ORDER BY id";
+                            QueryRunner.Result r = runner.run(new GeneratedQuery(sql, true).withBind(bindSql, bindNames, bindValues));
+                            Assert.assertFalse("monotonic failed sql=" + sql + ": "
+                                    + (r.getFailure() != null ? r.getFailure().getMessage() : ""), r.isFailed());
+                            Assert.assertFalse("monotonic skipped sql=" + sql + ": "
+                                    + r.getSkipReason(), r.isSkipped());
+                        }
+                    }
+                }
+                for (String col : new String[]{"ts", "tm", "dt"}) {
+                    for (String op : new String[]{" IN ", " NOT IN "}) {
+                        String sql = "SELECT id FROM tick_primary WHERE " + col + op
+                                + "CASE WHEN " + col + " IS NULL THEN '2024-01-01T06:00;4h' ELSE '$today' END ORDER BY id";
+                        QueryRunner.Result r = runner.run(new GeneratedQuery(sql, true));
+                        Assert.assertFalse("dynamic RHS failed sql=" + sql + ": "
+                                + (r.getFailure() != null ? r.getFailure().getMessage() : ""), r.isFailed());
+                        Assert.assertFalse("dynamic RHS skipped sql=" + sql + ": "
+                                + r.getSkipReason(), r.isSkipped());
+                    }
+                }
             }
         });
     }
@@ -1032,7 +1182,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
     private static SqlExecutionContextImpl newFuzzContext(int workerCount) {
         final SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, workerCount)
                 .with(securityContext, new BindVariableServiceImpl(configuration), null, -1, null);
-        context.initNow();
+        context.setNowAndFixClock(FUZZ_NOW_MICROS, ColumnType.TIMESTAMP_MICRO);
         return context;
     }
 

@@ -35,6 +35,7 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.functions.bind.CompiledFilterLeanSelector;
 import io.questdb.griffin.engine.functions.bind.CompiledFilterTickBoundBindVariable;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.jit.CompiledFilterIRSerializer;
@@ -89,7 +90,7 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
     @BeforeClass
     public static void setUpStatic2() {
         bindVarFunctions = new ObjList<>();
-        irMemory = Vm.getCARWInstance(2048, 1, MemoryTag.NATIVE_JIT);
+        irMemory = Vm.getCARWInstance(8192, 1, MemoryTag.NATIVE_JIT);
         // Materialise the single page maxPages=1 allows: MemoryCARWImpl allocates lazily and only
         // @AfterClass frees, so a first page taken inside a method reads as a NATIVE_JIT leak.
         irMemory.extend(1);
@@ -346,6 +347,43 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
                 serialize(col + " = " + col);
                 assertIR("different results for " + type, "(" + type + " " + col + ")(" + type + " " + col + ")(=)(ret)");
             }
+        }
+    }
+
+    @Test
+    public void testCompactToLeanFilterAcrossMultiplePages() throws Exception {
+        // Multi-cut filter whose IR spans several 256-byte pages and whose kept middle and tail
+        // slices overlap their destinations when shifted down in place.
+        final String filter = "atimestamp IN '$todayT01:30@Europe/London'"
+                + " AND atimestamp IN '[$today]T[01:10,01:20,01:30,01:40]@Europe/London'"
+                + " AND atimestamp IN '[$today]T[09:00,14:00]'";
+
+        serialize(filter);
+        final String expectedLeanIr = leanIR();
+
+        try (MemoryCARW multiPageIr = Vm.getCARWInstance(256, 64, MemoryTag.NATIVE_JIT)) {
+            serialize(multiPageIr, filter, false, false, true);
+            final long fullAppendOffset = multiPageIr.getAppendOffset();
+            Assert.assertTrue("expected multi-page IR, got size=" + multiPageIr.size(), multiPageIr.size() > 256);
+            Assert.assertTrue("expected multi-page append offset, got " + fullAppendOffset, fullAppendOffset > 256);
+            Assert.assertTrue(serializer.hasLeanFilter());
+
+            serializer.compactToLeanFilter();
+            final long leanAppendOffset = multiPageIr.getAppendOffset();
+            Assert.assertTrue(leanAppendOffset > 0 && leanAppendOffset < fullAppendOffset);
+            Assert.assertEquals(expectedLeanIr, new TestIRSerializer(multiPageIr, metadata).serialize());
+            assertIRStackBalanced(multiPageIr);
+
+            // Repeating compactToLeanFilter() on the already-compacted buffer is a no-op.
+            Assert.assertTrue(serializer.hasLeanFilter());
+            serializer.compactToLeanFilter();
+            Assert.assertEquals(leanAppendOffset, multiPageIr.getAppendOffset());
+            Assert.assertEquals(expectedLeanIr, new TestIRSerializer(multiPageIr, metadata).serialize());
+
+            // clearJitScratch() truncates jitIRMem afterwards, reclaiming any multi-page growth.
+            multiPageIr.truncate();
+            Assert.assertEquals(0L, multiPageIr.getAppendOffset());
+            Assert.assertEquals(256L, multiPageIr.size());
         }
     }
 
@@ -1642,6 +1680,130 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
     }
 
     @Test
+    public void testInTimestampDateVariableLeanFilter() throws Exception {
+        // The lean filter keeps each IN's normal-day range checks (k < maxIntervalCount) and leaves
+        // out the trailing padded checks and their inline ORs, while the rest of the filter stays
+        // intact. The last bind variable slot, which the IR does not read, selects it. An 84-day
+        // span from 02:30 in Europe/London exceeds its repeat gap and takes three checks, while a
+        // 1-minute slot at 01:30 takes two.
+        final String check = "(i64 :%2$d)(i64 %1$s)(>=)(i64 :%3$d)(i64 %1$s)(<=)(&&)";
+        final String londonThree = "'$todayT02:30@Europe/London;84d'";
+        final String londonTwo = "'$todayT01:30@Europe/London'";
+        for (String c : new String[]{"adate", "atimestamp", "atimestampns"}) {
+            final String c0 = String.format(check, c, 0, 1);
+            final String c1 = String.format(check, c, 2, 3);
+            final String c2 = String.format(check, c, 4, 5);
+
+            serialize(c + " IN " + londonTwo);
+            assertIR(c0 + c1 + "(||)(ret)");
+            assertTickBoundBindVariables(4);
+            Assert.assertEquals(c0 + "(ret)", leanIR());
+            assertIRStackBalanced(irMemory);
+
+            serialize(c + " IN " + londonThree);
+            assertIR(c0 + c1 + "(||)" + c2 + "(||)(ret)");
+            assertTickBoundBindVariables(6);
+            Assert.assertEquals(c0 + "(ret)", leanIR());
+            assertIRStackBalanced(irMemory);
+            // compactToLeanFilter() is idempotent when called again on the same buffer
+            Assert.assertEquals(c0 + "(ret)", leanIR());
+
+            serialize(c + " NOT IN " + londonThree);
+            assertIR(c0 + c1 + "(||)" + c2 + "(||)(!)(ret)");
+            Assert.assertEquals(c0 + "(!)(ret)", leanIR());
+
+            serialize(c + " IN " + londonThree + " OR along = 1");
+            assertIR("(i64 1L)(i64 along)(=)" + c0 + c1 + "(||)" + c2 + "(||)(||)(ret)");
+            Assert.assertEquals("(i64 1L)(i64 along)(=)" + c0 + "(||)(ret)", leanIR());
+
+            // Two of them, and one that takes a single check, which the lean filter keeps whole.
+            serialize(c + " IN '[$yesterday, $today]' AND along IN (1, 2) AND " + c + " IN " + londonThree + " AND " + c + " IN '$today'");
+            final String ir = new TestIRSerializer(irMemory, metadata).serialize();
+            Assert.assertEquals(ir, 6, ir.split("\\(>=\\)", -1).length - 1);
+            assertTickBoundBindVariables(12);
+            final String leanIr = leanIR();
+            Assert.assertEquals(leanIr, 3, leanIr.split("\\(>=\\)", -1).length - 1);
+            Assert.assertEquals(leanIr, 1, leanIr.split("\\(\\|\\|\\)", -1).length - 1); // along IN (1, 2)
+            assertIRStackBalanced(irMemory);
+
+            // Multi-slot DST-doubled IN (4 -> 8 checks): lean filter keeps the first 4 checks and
+            // their 3 inline ORs, leaving out checks 4..7.
+            serialize(c + " IN '[$today]T[01:10,01:20,01:30,01:40]@Europe/London'");
+            assertTickBoundBindVariables(16);
+            final String fourSlotLean = leanIR();
+            Assert.assertEquals(fourSlotLean, 4, fourSlotLean.split("\\(>=\\)", -1).length - 1);
+            Assert.assertEquals(fourSlotLean, 3, fourSlotLean.split("\\(\\|\\|\\)", -1).length - 1);
+            assertIRStackBalanced(irMemory);
+
+            // 6-slot repeated-hour IN (normal 6 <= threshold 10, max 12): compiles with 6-check lean.
+            serialize(c + " IN '[$today]T[01:05,01:10,01:15,01:20,01:25,01:30]@Europe/London'");
+            assertTickBoundBindVariables(24);
+            final String sixSlotLean = leanIR();
+            Assert.assertEquals(sixSlotLean, 6, sixSlotLean.split("\\(>=\\)", -1).length - 1);
+            Assert.assertEquals(sixSlotLean, 5, sixSlotLean.split("\\(\\|\\|\\)", -1).length - 1);
+            assertIRStackBalanced(irMemory);
+        }
+
+        // In a short-circuit AND chain, the chain emits the exit of the IN after its checks.
+        serialize("anint = 1 and atimestamp IN " + londonThree, true, false, true);
+        final String a0 = String.format(check, "atimestamp", 0, 1);
+        final String a1 = String.format(check, "atimestamp", 2, 3);
+        final String a2 = String.format(check, "atimestamp", 4, 5);
+        assertIR("(i32 1L)(i32 anint)(=)(&&_sc)" + a0 + a1 + "(||)" + a2 + "(||)(ret)");
+        Assert.assertEquals("(i32 1L)(i32 anint)(=)(&&_sc)" + a0 + "(ret)", leanIR());
+
+        // A CHAR ordering comparison rewinds the IR to its operands to expand itself, on either
+        // side of the IN, and the lean filter leaves out the same checks.
+        for (String filter : new String[]{
+                "achar >= 'a' and atimestamp IN " + londonThree,
+                "atimestamp IN " + londonThree + " and achar >= 'a'",
+                "atimestamp IN " + londonThree + " or achar >= 'a'"
+        }) {
+            for (boolean isScalar : new boolean[]{false, true}) {
+                serialize(filter, isScalar, false, true);
+                final String fullIr = new TestIRSerializer(irMemory, metadata).serialize();
+                Assert.assertTrue(fullIr, fullIr.contains("(i16 97L)(i16 achar)(>=)"));
+                final String checks = a0 + a1 + "(||)" + a2 + "(||)";
+                Assert.assertTrue(fullIr, fullIr.contains(checks));
+                Assert.assertEquals(filter, fullIr.replace(checks, a0), leanIR());
+            }
+        }
+
+        // An IN that takes one check has no lean filter, nor does a filter without such an IN,
+        // nor do multi-interval expressions whose maxIntervalCount already equals their normal count.
+        serialize("atimestamp IN '$todayT09:00@Europe/London'");
+        Assert.assertFalse(serializer.hasLeanFilter());
+        assertTickBoundBindVariables(2);
+        serialize("along = 1");
+        Assert.assertFalse(serializer.hasLeanFilter());
+        Assert.assertEquals(0, bindVarFunctions.size());
+        for (String multiExpr : new String[]{
+                "[$today]T[09:00,10:00,11:00,12:00]@Europe/London",
+                "[$today - 2d, $today]",
+                "[$today]T[09:00,14:00]",
+                "[$yesterday + 9h, $today + 9h]@America/New_York;1h"
+        }) {
+            serialize("atimestamp IN '" + multiExpr + "'");
+            Assert.assertFalse(multiExpr, serializer.hasLeanFilter());
+            final int expectedChecks = multiExpr.contains("12:00") ? 4 : 2;
+            assertTickBoundBindVariables(2 * expectedChecks);
+        }
+
+        // Mixed multi-IN with distinct lean limits (1 and 4) plus a non-lean IN (2):
+        // full has 2 + 8 + 2 = 12 checks; lean has 1 + 4 + 2 = 7 checks.
+        serialize("atimestamp IN " + londonTwo
+                + " AND atimestamp IN '[$today]T[01:10,01:20,01:30,01:40]@Europe/London'"
+                + " AND atimestamp IN '[$today]T[09:00,14:00]'");
+        final String mixedFullIr = new TestIRSerializer(irMemory, metadata).serialize();
+        Assert.assertEquals(mixedFullIr, 12, mixedFullIr.split("\\(>=\\)", -1).length - 1);
+        assertTickBoundBindVariables(24);
+        final String mixedLeanIr = leanIR();
+        Assert.assertEquals(mixedLeanIr, 7, mixedLeanIr.split("\\(>=\\)", -1).length - 1);
+        Assert.assertEquals(mixedLeanIr, 4, mixedLeanIr.split("\\(\\|\\|\\)", -1).length - 1);
+        assertIRStackBalanced(irMemory);
+    }
+
+    @Test
     public void testInTimestampDateVariableReadsBoundsFromBindVariables() throws Exception {
         // Immediates would freeze the bounds a date variable has when the filter compiles, so a
         // cached plan would go stale. The range checks read their bounds from bind variable slots,
@@ -1677,27 +1839,75 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
 
         // Each date variable element, time override and contiguous range below takes one check,
         // and the static days one per run of adjacent days.
-        assertDateVariableCheckCount("atimestamp IN '$today@Europe/London'", 1);
-        assertDateVariableCheckCount("atimestamp IN '$today#workday'", 1);
-        assertDateVariableCheckCount("atimestamp IN '$now - 2h'", 1);
-        assertDateVariableCheckCount("atimestamp IN '[$today - 1bd]'", 1);
-        assertDateVariableCheckCount("atimestamp IN '$todayT09:30;1h'", 1);
-        assertDateVariableCheckCount("atimestamp IN '[$today]T[09:30,14:30];1h'", 2);
+        assertDateVariableCheckCount("atimestamp IN '$today@Europe/London'", 1, 1);
+        assertDateVariableCheckCount("atimestamp IN '$today#workday'", 1, 1);
+        assertDateVariableCheckCount("atimestamp IN '$now - 2h'", 1, 1);
+        assertDateVariableCheckCount("atimestamp IN '[$today - 1bd]'", 1, 1);
+        assertDateVariableCheckCount("atimestamp IN '$todayT09:30;1h'", 1, 1);
+        assertDateVariableCheckCount("atimestamp IN '[$today]T[09:30,14:30];1h'", 2, 2);
         // The list stores a repeated date variable once.
-        assertDateVariableCheckCount("atimestamp IN '[$today, $today, $yesterday]T[09:30,14:30];1h'", 4);
-        assertDateVariableCheckCount("atimestamp IN '[$yesterday, 2020-01-01]'", 2);
-        assertDateVariableCheckCount("atimestamp IN '[$yesterday, 2020-01-[01..03]]'", 2);
-        assertDateVariableCheckCount("atimestamp IN '[$today, 2020-01-[01..10]]'", 2);
-        assertDateVariableCheckCount("atimestampns IN '[2020-01-[01..05], $today, 2020-01-[06..10]]'", 2);
+        assertDateVariableCheckCount("atimestamp IN '[$today, $today, $yesterday]T[09:30,14:30];1h'", 4, 4);
+        assertDateVariableCheckCount("atimestamp IN '[$yesterday, 2020-01-01]'", 2, 1);
+        assertDateVariableCheckCount("atimestamp IN '[$yesterday, 2020-01-[01..03]]'", 2, 1);
+        assertDateVariableCheckCount("atimestamp IN '[$today, 2020-01-[01..10]]'", 2, 1);
+        assertDateVariableCheckCount("atimestampns IN '[2020-01-[01..05], $today, 2020-01-[06..10]]'", 2, 1);
         // 2020-01-01 is a Wednesday. The workdays of 2020-01-01 to 01-10 form two runs, and those
         // of January 2020 five.
-        assertDateVariableCheckCount("atimestamp IN '[$today, 2020-01-[01..10]]#workday'", 3);
-        assertDateVariableCheckCount("adate IN ('[$today, 2020-01]#workday')", 6);
-        assertDateVariableCheckCount("atimestampns IN '$now - 1h..$now'", 1);
-        assertDateVariableCheckCount("atimestamp IN '$now - 1h..$now@+02:00'", 1);
-        assertDateVariableCheckCount("atimestamp IN '$today..$today+5d'", 1);
-        assertDateVariableCheckCount("adate IN ('[$today..$today+5d, $tomorrow + 1M]')", 2);
-        assertDateVariableCheckCount("atimestamp IN '[$today]T[01:00,02:00,03:00,04:00,05:00,06:00,07:00,08:00,09:00,10:00]'", 10);
+        assertDateVariableCheckCount("atimestamp IN '[$today, 2020-01-[01..10]]#workday'", 3, 3);
+        assertDateVariableCheckCount("adate IN ('[$today, 2020-01]#workday')", 6, 6);
+        assertDateVariableCheckCount("atimestampns IN '$now - 1h..$now'", 1, 1);
+        assertDateVariableCheckCount("atimestamp IN '$now - 1h..$now@+02:00'", 1, 1);
+        assertDateVariableCheckCount("atimestamp IN '$today..$today+5d'", 1, 1);
+        assertDateVariableCheckCount("adate IN ('[$today..$today+5d, $tomorrow + 1M]')", 2, 1);
+        assertDateVariableCheckCount("atimestamp IN '[$today]T[01:00,02:00,03:00,04:00,05:00,06:00,07:00,08:00,09:00,10:00]'", 10, 10);
+        // A time slot in a named zone takes one check, and one more for each of its ends, its start
+        // or the instant after it, whose time of day lies strictly inside the local times that a
+        // clock change of the zone repeats, capped at two when its fixed-length span stays within
+        // the shortest gap between two clock changes of the zone. London repeats 01:00 to 02:00
+        // every autumn, and New York repeated 12:00 to 12:03:58 in 1883. $now can land at any time
+        // of day, and uses the same gap bound.
+        assertDateVariableCheckCount("atimestamp IN '$todayT09:00@Europe/London'", 1, 1);
+        assertDateVariableCheckCount("atimestampns IN '[$today]T[09:00,14:30]@Europe/London'", 2, 2);
+        assertDateVariableCheckCount("adate IN ('$todayT09:30@America/New_York;6h30m')", 1, 1);
+        assertDateVariableCheckCount("atimestamp IN '$todayT01:00@Europe/London'", 2, 1);
+        assertDateVariableCheckCount("atimestamp IN '$todayT01:30@Europe/London'", 2, 1);
+        assertDateVariableCheckCount("atimestamp IN '$todayT12:01@America/New_York'", 2, 1);
+        assertDateVariableCheckCount("atimestamp IN '[$yesterday, $today]T01:30@Europe/London'", 4, 2);
+        assertDateVariableCheckCount("atimestamp IN '[$today]T[01:10,01:20,01:30,01:40]@Europe/London'", 8, 4);
+        assertDateVariableCheckCount("atimestamp IN '[$today, $yesterday, $today - 2d, $today - 3d]T01:30@Europe/London'", 8, 4);
+        assertDateVariableCheckCount("atimestamp IN '[$today]T[09:00,10:00,11:00,12:00]@America/Juneau'", 8, 4);
+        assertDateVariableCheckCount("atimestamp IN '[$today]T[01:05,01:15,01:25,01:35,01:45]@Europe/London'", 10, 5);
+        assertDateVariableCheckCount("atimestamp IN '[$today]T[01:05,01:10,01:15,01:20,01:25,01:30]@Europe/London'", 12, 6);
+        assertDateVariableCheckCount("atimestamp IN '[$today]T[01:05@Europe/London,01:10@Europe/London,01:15@Europe/London,01:20@Europe/London,01:25@Europe/London,01:30@Europe/London]'", 12, 6);
+        assertDateVariableCheckCount("atimestamp IN '[$today]T[00:30,00:40,00:50,01:00]@Asia/Tokyo'", 7, 4);
+        assertDateVariableCheckCount("atimestamp IN '[$yesterday, $today]T12:00@America/New_York'", 4, 2);
+        assertDateVariableCheckCount("atimestamp IN '[$yesterday + 9h, $today + 9h]@America/New_York;1h'", 2, 2);
+        assertDateVariableCheckCount("atimestamp IN '[$now - 2h, $now - 1h]@Europe/London;30m'", 4, 2);
+        assertDateVariableCheckCount("atimestamp IN '$todayT02:30@Europe/London;84d'", 3, 1);
+        assertDateVariableCheckCount("atimestamp IN '$todayT02:30@Europe/London;-84d'", 3, 1);
+        assertDateVariableCheckCount("atimestamp IN '$now@Europe/London'", 2, 1);
+        assertDateVariableCheckCount("atimestampns IN '$now - 1h@Europe/London;1h'", 2, 1);
+        assertDateVariableCheckCount("atimestamp IN '$now@Europe/London;100d'", 3, 1);
+        assertDateVariableCheckCount("atimestamp IN '[$today]T[09:00,10:00,11:00,12:00]@Europe/London'", 4, 4);
+        // Whole days in zones with midnight-crossing fall-backs take two checks per element (with a
+        // lean filter for normal days), while 00:00 -> 23:00 zones stay at one check with no lean filter.
+        assertDateVariableCheckCount("atimestamp IN '$today@America/St_Johns'", 2, 1);
+        assertDateVariableCheckCount("atimestampns IN '$today@America/Juneau'", 2, 1);
+        assertDateVariableCheckCount("adate IN ('$today@America/Phoenix')", 2, 1);
+        assertDateVariableCheckCount("atimestamp IN '$today@America/Santiago'", 1, 1);
+        assertDateVariableCheckCount("atimestamp IN '$today@Asia/Beirut'", 1, 1);
+        assertDateVariableCheckCount("atimestamp IN '[$today - 21d, $today - 14d, $today - 7d, $today]@America/Phoenix'", 8, 4);
+        // Time lists whose slots carry their own timezone keep a per-slot bound for the JIT filter.
+        assertDateVariableCheckCount("atimestamp IN '[$today]T[09:00@Europe/London,10:00@America/New_York]'", 2, 1);
+        assertDateVariableCheckCount("atimestampns IN '$todayT[09:00@Europe/London,10:00@America/New_York]'", 2, 1);
+        assertDateVariableCheckCount("adate IN ('[$today]T[09:00@+00:00,10:00@-05:00]')", 2, 2);
+        assertDateVariableCheckCount("atimestamp IN '[$today]T[01:30@Europe/London]'", 2, 1);
+        assertDateVariableCheckCount("atimestamp IN '[$today]T[01:30@Europe/London,10:00@America/New_York]'", 3, 2);
+        assertDateVariableCheckCount("atimestamp IN '[$today]T[01:10@Europe/London,01:20@Europe/London,01:30@Europe/London,01:40@Europe/London]'", 8, 4);
+        assertDateVariableCheckCount("atimestamp IN '[$today]T[01:30@+00:00,10:00]@Europe/London'", 2, 1);
+        // Mixed date lists with nested static per-slot timezones stay compiled in IR and keep JIT bounds.
+        assertDateVariableCheckCount("atimestamp IN '[$today, 2024-01-01T[09:00@America/New_York]]@Asia/Tokyo'", 2, 1);
+        assertDateVariableCheckCount("atimestampns IN '[$today, 2024-01-01T[09:00@America/New_York, 10:00]]@Asia/Tokyo'", 3, 1);
 
         bindVariableService.clear();
         bindVariableService.setTimestamp("ts", 0);
@@ -1730,9 +1940,10 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         assertTickBounds(sat, empty, emptyHi);
         assertTickBounds(fri, friStart, friEnd);
 
-        // DATE compares in milliseconds, and the padding stays as is.
+        // DATE compares in milliseconds, and the padding stays as is. The last slot selects the lean
+        // filter, as the expression yields one interval.
         serialize("adate IN '[$today, $yesterday]#workday'");
-        assertTickBounds(sat, friStart / 1000, friEnd / 1000, empty, emptyHi);
+        assertTickBounds(sat, friStart / 1000, friEnd / 1000, empty, emptyHi, 1);
 
         // TIMESTAMP_NS compares in nanoseconds, against the nanosecond "now".
         serialize("atimestampns IN '$now - 2h'");
@@ -1740,13 +1951,68 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
 
         // The two days merge into one interval.
         serialize("atimestamp IN '[$yesterday, $today]'");
-        assertTickBounds(sat, friStart, friEnd + Micros.DAY_MICROS, empty, emptyHi);
+        assertTickBounds(sat, friStart, friEnd + Micros.DAY_MICROS, empty, emptyHi, 1);
+
+        // Two days apart take both checks, so the last slot selects the full filter, and the days
+        // that touch merge again.
+        final long jan1Start = Micros.toMicros(2020, 1, 1, 0, 0);
+        final long jan1End = Micros.toMicros(2020, 1, 2, 0, 0) - 1;
+        serialize("atimestamp IN '[$today, 2020-01-01]'");
+        assertTickBounds(fri, jan1Start, jan1End, friStart, friEnd, 0);
+        assertTickBounds(Micros.toMicros(2020, 1, 2, 10, 0), jan1Start, jan1End + Micros.DAY_MICROS, empty, emptyHi, 1);
+
+        // Per-slot zoned time lists resolve bounds per execution and select the lean filter when
+        // at most one interval is live (non-DST day for a repeated-hour slot).
+        final long oct26 = Micros.toMicros(2024, 10, 26, 12, 0);
+        final long oct27 = Micros.toMicros(2024, 10, 27, 12, 0);
+        serialize("atimestamp IN '[$today]T[01:30@Europe/London]'");
+        assertTickBounds(
+                oct26,
+                Micros.toMicros(2024, 10, 26, 0, 30), Micros.toMicros(2024, 10, 26, 0, 31) - 1,
+                empty, emptyHi,
+                1
+        );
+        assertTickBounds(
+                oct27,
+                Micros.toMicros(2024, 10, 27, 0, 30), Micros.toMicros(2024, 10, 27, 0, 31) - 1,
+                Micros.toMicros(2024, 10, 27, 1, 30), Micros.toMicros(2024, 10, 27, 1, 31) - 1,
+                0
+        );
+
+        serialize("atimestamp IN '[$today]T[09:00@Europe/London,10:00@America/New_York]'");
+        assertTickBounds(
+                Micros.toMicros(2024, 2, 5, 12, 0),
+                Micros.toMicros(2024, 2, 5, 9, 0), Micros.toMicros(2024, 2, 5, 9, 1) - 1,
+                Micros.toMicros(2024, 2, 5, 15, 0), Micros.toMicros(2024, 2, 5, 15, 1) - 1,
+                0
+        );
+
+        // Multi-slot repeated-hour list (2 -> 4): lean limit 2 selects lean (1) on Oct 26 and full
+        // (0) on Oct 27 when the repeated hour splits $today into 2 intervals (total 3 > 2).
+        serialize("atimestamp IN '[$yesterday, $today]T01:30@Europe/London'");
+        assertTickBounds(
+                oct26,
+                Micros.toMicros(2024, 10, 25, 0, 30), Micros.toMicros(2024, 10, 25, 0, 31) - 1,
+                Micros.toMicros(2024, 10, 26, 0, 30), Micros.toMicros(2024, 10, 26, 0, 31) - 1,
+                empty, emptyHi,
+                empty, emptyHi,
+                1
+        );
+        assertTickBounds(
+                oct27,
+                Micros.toMicros(2024, 10, 26, 0, 30), Micros.toMicros(2024, 10, 26, 0, 31) - 1,
+                Micros.toMicros(2024, 10, 27, 0, 30), Micros.toMicros(2024, 10, 27, 0, 31) - 1,
+                Micros.toMicros(2024, 10, 27, 1, 30), Micros.toMicros(2024, 10, 27, 1, 31) - 1,
+                empty, emptyHi,
+                0
+        );
     }
 
     @Test
     public void testInTimestampDateVariableWithoutBoundDeclinesJit() throws Exception {
-        // These expressions have no interval bound that holds for every "now", or one above the IN
-        // list threshold (10 by default), in both IN forms. The Java filter runs them.
+        // These expressions have no interval bound that holds for every "now", or a normal-day
+        // interval count above the IN list threshold (10 by default), in both IN forms. The Java
+        // filter runs them.
         for (String expression : new String[]{
                 // A business-day range splits at weekends.
                 "$today..$today+3bd",
@@ -1756,13 +2022,24 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
                 "$today..$today+1M#workday",
                 "[$today..$today+1y]T09:00",
                 "$today..$today+2d;1h",
-                // Eleven intervals a day.
+                // Eleven intervals a day (non-repeated and repeated).
                 "[$today]T[01:00,02:00,03:00,04:00,05:00,06:00,07:00,08:00,09:00,10:00,11:00]",
+                "[$today]T[01:05,01:10,01:15,01:20,01:25,01:30,01:35,01:40,01:45,01:50,01:55]@Europe/London",
+                "[$today]T[01:05@Europe/London,01:10@Europe/London,01:15@Europe/London,01:20@Europe/London,01:25@Europe/London,01:30@Europe/London,01:35@Europe/London,01:40@Europe/London,01:45@Europe/London,01:50@Europe/London,01:55@Europe/London]",
+                // A date range with per-slot zones has no fixed bound.
+                "[$today..$tomorrow]T[09:00@Europe/London,10:00@America/New_York]",
                 // Ten minutes on ten days and $today.
                 "[$today, 2020-01-[01..10]T10:00]",
                 // An unknown offset unit.
                 "$today + 1x",
-                "$today..$today + 1x"
+                "$today..$today + 1x",
+                // The IR cannot hold these, so they parse on each evaluation: an element with a day
+                // filter or a timezone of its own, numeric brackets in the time, and a duration unit
+                // that the timestamp driver does not add.
+                "[$today#Mon]",
+                "[$today@+05:00]",
+                "$todayT[09..10]",
+                "$today;1x"
         }) {
             for (String filter : new String[]{
                     "atimestamp IN '" + expression + "'",
@@ -4693,8 +4970,9 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
     }
 
     // Serializes the filter and checks that it holds expectedCheckCount range checks on bind
-    // variable slots.
-    private void assertDateVariableCheckCount(String filter, int expectedCheckCount) throws SqlException {
+    // variable slots and builds a lean filter with expectedLeanCheckCount checks iff
+    // expectedLeanCheckCount < expectedCheckCount.
+    private void assertDateVariableCheckCount(String filter, int expectedCheckCount, int expectedLeanCheckCount) throws SqlException {
         serialize(filter);
         assertIRStackBalanced();
         assertTickBoundBindVariables(2 * expectedCheckCount);
@@ -4702,6 +4980,15 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         Assert.assertEquals(filter, expectedCheckCount, ir.split("\\(>=\\)", -1).length - 1);
         Assert.assertEquals(filter, expectedCheckCount - 1, ir.split("\\(\\|\\|\\)", -1).length - 1);
         Assert.assertFalse(filter, ir.contains("L)"));
+        final boolean isLeanExpected = expectedLeanCheckCount < expectedCheckCount;
+        Assert.assertEquals(filter, isLeanExpected, serializer.hasLeanFilter());
+        if (isLeanExpected) {
+            final String leanIr = leanIR();
+            assertIRStackBalanced(irMemory);
+            Assert.assertEquals(filter, expectedLeanCheckCount, leanIr.split("\\(>=\\)", -1).length - 1);
+            Assert.assertEquals(filter, expectedLeanCheckCount - 1, leanIr.split("\\(\\|\\|\\)", -1).length - 1);
+            Assert.assertTrue(filter, ir.startsWith(leanIr.substring(0, leanIr.length() - "(ret)".length())));
+        }
     }
 
     private void assertIR(String message, String expectedIR) {
@@ -4778,6 +5065,10 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
      * {@link #assertIR}.
      */
     private void assertIRStackBalanced() {
+        assertIRStackBalanced(irMemory);
+    }
+
+    private void assertIRStackBalanced(MemoryCARW irMemory) {
         long offset = 0;
         int depth = 0;
         boolean hasReturn = false;
@@ -4838,12 +5129,20 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         }
     }
 
+    // Checks that the bind variables of the last serialized filter are expectedCount tick bounds,
+    // followed by the lean filter selector where the filter has a lean filter.
     private void assertTickBoundBindVariables(int expectedCount) {
-        Assert.assertEquals(expectedCount, bindVarFunctions.size());
+        final boolean hasLeanFilter = serializer.hasLeanFilter();
+        Assert.assertEquals(expectedCount + (hasLeanFilter ? 1 : 0), bindVarFunctions.size());
         for (int i = 0; i < expectedCount; i++) {
             final Function function = bindVarFunctions.getQuick(i);
             Assert.assertTrue(function instanceof CompiledFilterTickBoundBindVariable);
             Assert.assertEquals(ColumnType.LONG, function.getType());
+        }
+        if (hasLeanFilter) {
+            final Function selector = bindVarFunctions.getLast();
+            Assert.assertTrue(selector instanceof CompiledFilterLeanSelector);
+            Assert.assertEquals(ColumnType.LONG, selector.getType());
         }
     }
 
@@ -4871,6 +5170,13 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         final String ir = new TestIRSerializer(irMemory, metadata).serialize();
         Assert.assertTrue("IR does not end with (ret): " + ir, ir.endsWith("(ret)"));
         return ir.substring(0, ir.length() - "(ret)".length());
+    }
+
+    // Compacts the last serialized filter to its lean filter in place and returns its IR
+    private String leanIR() {
+        Assert.assertTrue(serializer.hasLeanFilter());
+        serializer.compactToLeanFilter();
+        return new TestIRSerializer(irMemory, metadata).serialize();
     }
 
     private int serialize(CharSequence seq, boolean isScalar, boolean isDebug, boolean hasNullChecks) throws SqlException {
