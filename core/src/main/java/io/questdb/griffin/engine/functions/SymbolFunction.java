@@ -270,6 +270,16 @@ public abstract class SymbolFunction implements Function, SymbolTable {
      */
     public abstract boolean isSymbolTableStatic();
 
+    // The type conversion getters of this class write to per-instance sinks, so several
+    // threads cannot share one instance. A subclass may report true only when it replaces
+    // those getters with stateless ones and its arguments are thread-safe. For an aggregate
+    // function the flag means that workers can aggregate through one instance; see
+    // Function.isThreadSafe().
+    @Override
+    public boolean isThreadSafe() {
+        return false;
+    }
+
     /**
      * A symbol table to enable concurrent SQL execution. During such execution the returned
      * tables are assigned to individual executing threads.

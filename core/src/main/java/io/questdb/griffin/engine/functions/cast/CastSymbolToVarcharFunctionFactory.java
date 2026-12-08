@@ -76,10 +76,5 @@ public class CastSymbolToVarcharFunctionFactory implements FunctionFactory {
         public Utf8Sequence getVarcharB(Record rec) {
             return arg.getVarcharB(rec);
         }
-
-        @Override
-        public boolean isThreadSafe() {
-            return arg.isThreadSafe();
-        }
     }
 }
