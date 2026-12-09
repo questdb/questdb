@@ -134,10 +134,10 @@ public class FuzzTransactionGenerator {
     /**
      * {@code isNoSentinelTypeChangeEnabled} makes the first column type change after the first CONVERT TO
      * PARQUET change a STRING, SYMBOL or VARCHAR column to BOOLEAN, BYTE or SHORT, lazily on the parquet
-     * partition, and lets BOOLEAN, BYTE and SHORT columns change to text. Until that change, no type change or
-     * DROP COLUMN removes the last text column. Those types read their column top as 0 or false; the change back
-     * to text shows whether CONVERT TO NATIVE and the ALTER COLUMN TYPE pre-pass kept the top, as the non-WAL twin
-     * does.
+     * partition, and lets BOOLEAN, BYTE and SHORT columns change to text. Those types read their column
+     * top as 0 or false; the change back to text shows whether CONVERT TO NATIVE and the ALTER COLUMN TYPE
+     * pre-pass kept the top, as the non-WAL twin does. Until the text to BOOLEAN, BYTE or SHORT change, no
+     * type change or DROP COLUMN removes the last text column.
      * <p>
      * That change back also shows every other place where the WAL tables and the twin hold the top rows
      * differently, so the generator keeps those out. A native O3 merge and an in-place parquet update

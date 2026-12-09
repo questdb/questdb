@@ -100,12 +100,6 @@ public class LogRecordSinkAdapter implements Utf16Sink {
     }
 
     @Override
-    public Utf16Sink putQuoted(@NotNull CharSequence cs) {
-        line.$('"').$safe(cs).$('"');
-        return this;
-    }
-
-    @Override
     public int[] ryuScratch() {
         if (ryuE10 == null) {
             ryuE10 = new int[1];

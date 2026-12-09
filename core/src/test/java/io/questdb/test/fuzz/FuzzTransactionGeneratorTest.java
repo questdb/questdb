@@ -27,15 +27,20 @@ package io.questdb.test.fuzz;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.TableMetadata;
+import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
+import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
 import org.junit.Test;
 
-public class FuzzTransactionGeneratorTest {
+public class FuzzTransactionGeneratorTest extends AbstractCairoTest {
     private static final int DRAWS = 200;
+    private static final int RUNS = 20;
     private static final int[] TEXT_TYPES = {ColumnType.STRING, ColumnType.SYMBOL, ColumnType.VARCHAR};
 
     @Test
@@ -104,6 +109,52 @@ public class FuzzTransactionGeneratorTest {
         }
     }
 
+    @Test
+    public void testGenerateSetKeepsLastTextColumnUntilNoSentinelChange() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, s STRING) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            drainWalQueue();
+            final TableToken tableToken = engine.verifyTableName("t");
+            try (
+                    TableRecordMetadata sequencerMetadata = engine.getLegacyMetadata(tableToken);
+                    TableMetadata tableMetadata = engine.getTableMetadata(tableToken)
+            ) {
+                final Rnd rnd = new Rnd(42, 4242);
+                for (int run = 0; run < RUNS; run++) {
+                    final ObjList<FuzzTransaction> transactions = generateSet(sequencerMetadata, tableMetadata, rnd);
+                    try {
+                        int columnType = ColumnType.STRING;
+                        int noSentinelChanges = 0;
+                        for (int i = 0, n = transactions.size(); i < n; i++) {
+                            final ObjList<FuzzTransactionOperation> operations = transactions.getQuick(i).operationList;
+                            for (int j = 0, m = operations.size(); j < m; j++) {
+                                final FuzzTransactionOperation operation = operations.getQuick(j);
+                                if (operation instanceof FuzzDropColumnOperation) {
+                                    Assert.assertEquals("run " + run + " dropped s before the change", 1, noSentinelChanges);
+                                    columnType = ColumnType.UNDEFINED;
+                                } else if (operation instanceof FuzzChangeColumnTypeOperation change) {
+                                    final int newColumnType = change.getNewColumnType();
+                                    if (ColumnType.isSymbolOrStringOrVarchar(columnType) && ColumnType.isNoNullSentinelFixedType(newColumnType)) {
+                                        noSentinelChanges++;
+                                    } else if (noSentinelChanges == 0) {
+                                        Assert.assertTrue(
+                                                "run " + run + " changed s to " + ColumnType.nameOf(newColumnType) + " before the change",
+                                                ColumnType.isSymbolOrStringOrVarchar(newColumnType)
+                                        );
+                                    }
+                                    columnType = newColumnType;
+                                }
+                            }
+                        }
+                        Assert.assertEquals("run " + run, 1, noSentinelChanges);
+                    } finally {
+                        Misc.freeObjListAndClear(transactions);
+                    }
+                }
+            }
+        });
+    }
+
     private static RecordMetadata generateColumnTypeChange(
             ObjList<FuzzTransaction> transactions,
             Rnd rnd,
@@ -113,9 +164,56 @@ public class FuzzTransactionGeneratorTest {
         return FuzzChangeColumnTypeOperation.generateColumnTypeChange(transactions, 1_000, 1, 1, rnd, metadata, false, true, isLastTextKept);
     }
 
+    private static ObjList<FuzzTransaction> generateSet(
+            TableRecordMetadata sequencerMetadata,
+            TableMetadata tableMetadata,
+            Rnd rnd
+    ) {
+        final long minTimestamp = 1_704_067_200_000_000L;
+        return FuzzTransactionGenerator.generateSet(
+                0,
+                sequencerMetadata,
+                tableMetadata,
+                rnd,
+                minTimestamp,
+                minTimestamp + 5 * 86_400_000_000L,
+                100,
+                100,
+                false,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0.2,
+                0,
+                0.2,
+                1,
+                0,
+                0,
+                0.1,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                5,
+                new String[]{"a", "b", "c"},
+                (int) sequencerMetadata.getMetadataVersion(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                true
+        );
+    }
+
     private static boolean isTextAt(RecordMetadata metadata, int columnIndex) {
-        final int columnType = metadata.getColumnType(columnIndex);
-        return columnType == ColumnType.STRING || columnType == ColumnType.SYMBOL || columnType == ColumnType.VARCHAR;
+        return ColumnType.isSymbolOrStringOrVarchar(metadata.getColumnType(columnIndex));
     }
 
     private static RecordMetadata metadata(int... columnTypes) {
