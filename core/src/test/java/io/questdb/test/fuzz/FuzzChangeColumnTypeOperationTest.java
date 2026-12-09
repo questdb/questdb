@@ -122,12 +122,13 @@ public class FuzzChangeColumnTypeOperationTest extends AbstractCairoTest {
 
     // Generates 10 runs for each text type, each from a table with one column of the type, see generateSet(), and
     // replays them, see replayLastTextColumnLosses(). Where the generator does not keep a text column, some drops and
-    // type changes of the runs must take the last one away: with isNoSentinelTypeChangeEnabled after the change of a
-    // text column to BOOLEAN, BYTE or SHORT, without it anywhere.
+    // some type changes of the runs must each take the last one away: with isNoSentinelTypeChangeEnabled after the
+    // change of a text column to BOOLEAN, BYTE or SHORT, without it anywhere.
     private static void assertLastTextColumnLosses(boolean isNoSentinelTypeChangeEnabled) throws Exception {
         assertMemoryLeak(() -> {
             final Rnd rnd = new Rnd(42, 4242);
-            int lossCount = 0;
+            // the losses by drops, then by type changes
+            final int[] lossCounts = new int[2];
             for (int columnType : TEXT_COLUMN_TYPES) {
                 final String typeName = ColumnType.nameOf(columnType);
                 final String tableName = "t_" + typeName;
@@ -142,14 +143,15 @@ public class FuzzChangeColumnTypeOperationTest extends AbstractCairoTest {
                         final ObjList<FuzzTransaction> transactions = generateSet(sequencerMetadata, tableMetadata, rnd, isNoSentinelTypeChangeEnabled);
                         try {
                             final String context = "type: " + typeName + ", run: " + run;
-                            lossCount += replayLastTextColumnLosses(tableMetadata, transactions, isNoSentinelTypeChangeEnabled, context);
+                            replayLastTextColumnLosses(tableMetadata, transactions, isNoSentinelTypeChangeEnabled, context, lossCounts);
                         } finally {
                             Misc.freeObjListAndClear(transactions);
                         }
                     }
                 }
             }
-            Assert.assertTrue("no drop or type change took the last text column away", lossCount > 0);
+            Assert.assertTrue("no drop took the last text column away", lossCounts[0] > 0);
+            Assert.assertTrue("no type change took the last text column away", lossCounts[1] > 0);
         });
     }
 
@@ -287,15 +289,17 @@ public class FuzzChangeColumnTypeOperationTest extends AbstractCairoTest {
         return metadata;
     }
 
-    // Replays the column type changes and drops of the transactions on the columns of the table, and returns how many of
+    // Replays the column type changes and drops of the transactions on the columns of the table, and adds how many of
     // them take the last STRING, SYMBOL or VARCHAR column of the table away, other than a change of a text column to
-    // BOOLEAN, BYTE or SHORT. With isNoSentinelTypeChangeEnabled the run makes one such change, and none of the others
-    // takes the last text column away before it; without it the run makes no such change.
-    private static int replayLastTextColumnLosses(
+    // BOOLEAN, BYTE or SHORT, to lossCounts: the drops to the first, the type changes to the second. With
+    // isNoSentinelTypeChangeEnabled the run makes one such change, and none of the others takes the last text column
+    // away before it; without it the run makes no such change.
+    private static void replayLastTextColumnLosses(
             RecordMetadata tableMetadata,
             ObjList<FuzzTransaction> transactions,
             boolean isNoSentinelTypeChangeEnabled,
-            String context
+            String context,
+            int[] lossCounts
     ) {
         final LowerCaseCharSequenceIntHashMap columnTypes = new LowerCaseCharSequenceIntHashMap();
         int textColumnCount = 0;
@@ -303,8 +307,7 @@ public class FuzzChangeColumnTypeOperationTest extends AbstractCairoTest {
             columnTypes.put(tableMetadata.getColumnName(i), tableMetadata.getColumnType(i));
             textColumnCount += isText(tableMetadata.getColumnType(i)) ? 1 : 0;
         }
-        int changeCount = 0;
-        int lossCount = 0;
+        int textToNoSentinelChangeCount = 0;
         for (int i = 0, n = transactions.size(); i < n; i++) {
             final ObjList<FuzzTransactionOperation> operations = transactions.getQuick(i).operationList;
             for (int j = 0, m = operations.size(); j < m; j++) {
@@ -320,7 +323,7 @@ public class FuzzChangeColumnTypeOperationTest extends AbstractCairoTest {
                     final int newColumnType = change.getNewColumnType();
                     Assert.assertTrue(context + ": no column " + change.getColumnName(), columnType > 0);
                     isTextToNoSentinelChange = isText(columnType) && isNoSentinel(newColumnType);
-                    changeCount += isTextToNoSentinelChange ? 1 : 0;
+                    textToNoSentinelChangeCount += isTextToNoSentinelChange ? 1 : 0;
                     textColumnCount += (isText(newColumnType) ? 1 : 0) - (isText(columnType) ? 1 : 0);
                     columnTypes.put(change.getColumnName(), newColumnType);
                 } else if (operation instanceof FuzzDropColumnOperation drop) {
@@ -332,13 +335,12 @@ public class FuzzChangeColumnTypeOperationTest extends AbstractCairoTest {
                 if (textColumnCountBefore > 0 && textColumnCount == 0 && !isTextToNoSentinelChange) {
                     Assert.assertFalse(
                             context + ", transaction " + i + ": no text column left before the change to BOOLEAN, BYTE or SHORT",
-                            isNoSentinelTypeChangeEnabled && changeCount == 0
+                            isNoSentinelTypeChangeEnabled && textToNoSentinelChangeCount == 0
                     );
-                    lossCount++;
+                    lossCounts[operation instanceof FuzzDropColumnOperation ? 0 : 1]++;
                 }
             }
         }
-        Assert.assertEquals(context, isNoSentinelTypeChangeEnabled ? 1 : 0, changeCount);
-        return lossCount;
+        Assert.assertEquals(context, isNoSentinelTypeChangeEnabled ? 1 : 0, textToNoSentinelChangeCount);
     }
 }

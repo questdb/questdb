@@ -1555,7 +1555,7 @@ public class FuzzTransactionGenerator {
             }
         }
 
-        // nothing to drop: no column left but the timestamp and the kept text column
+        // nothing to drop: only the timestamp is left, or with isLastTextColumnKept the timestamp and the last text column
         return null;
     }
 
