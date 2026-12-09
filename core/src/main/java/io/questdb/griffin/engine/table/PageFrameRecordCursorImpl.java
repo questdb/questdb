@@ -64,7 +64,8 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
             @Transient RecordMetadata metadata,
             RowCursorFactory rowCursorFactory,
             boolean entityCursor,
-            // this cursor owns "toTop()" lifecycle of filter
+            // this cursor owns the toTop() and cursorClosed() lifecycle of filter; the factory
+            // initializes the filter after of()
             @Nullable Function filter
     ) {
         super(configuration, metadata);
@@ -137,6 +138,9 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
     public void close() {
         rowCursor = Misc.free(rowCursor);
         super.close();
+        if (filter != null) {
+            filter.cursorClosed();
+        }
     }
 
     public RowCursorFactory getRowCursorFactory() {

@@ -184,17 +184,17 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             sink.meta(rightFunc != null ? "left" : "value");
             sink.val(leftFunc);
             if (leftFunc.isRuntimeConstant() && isCursorOpen) {
-                sink.val('[').val(leftFunc.getLong(null)).val(']');
+                sink.val('[').val(cursor.leftArg).val(']');
             }
         }
         if (rightFunc != null) {
             sink.meta("right").val(rightFunc);
             if (rightFunc.isRuntimeConstant() && isCursorOpen) {
-                sink.val('[').val(rightFunc.getLong(null)).val(']');
+                sink.val('[').val(cursor.rightArg).val(']');
             }
         }
 
-        if (isCursorOpen && leftFunc != null && leftFunc.getLong(null) != Numbers.LONG_NULL) {
+        if (isCursorOpen && leftFunc != null && cursor.leftArg != Numbers.LONG_NULL) {
             if (cursor.isBaseSizeKnown()) {
                 sink.meta("skip-rows").val(cursor.baseRowsToSkip);
                 sink.meta("take-rows").val(cursor.baseRowsToTake);
@@ -239,6 +239,8 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
         this.reverseCursor = null;
         Throwable failure = Misc.freeBestEffort(null, reverse);
         failure = Misc.freeBestEffort(failure, base);
+        failure = Misc.freeBestEffort(failure, cursor.leftFunction);
+        failure = Misc.freeBestEffort(failure, cursor.rightFunction);
         CairoException.rethrowCleanupFailure(failure);
     }
 
@@ -253,8 +255,11 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
         private long baseSize;
         private SqlExecutionCircuitBreaker circuitBreaker;
         private long hi;
+        // leftArg and rightArg hold the values of the limit functions in the current execution
+        private long leftArg;
         private long lo;
         private long remaining;
+        private long rightArg;
         private long size;
 
         public LimitRecordCursor(Function leftFunction, Function rightFunction, int argPos) {
@@ -494,11 +499,21 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             this.base = base;
             this.circuitBreaker = executionContext.getCircuitBreaker();
 
-            leftFunction.init(base, executionContext);
-            if (rightFunction != null) {
-                rightFunction.init(base, executionContext);
+            // of() reads the limit functions once per execution and keeps their values, so it
+            // releases their cursor state as soon as it has the values
+            try {
+                leftFunction.init(base, executionContext);
+                if (rightFunction != null) {
+                    rightFunction.init(base, executionContext);
+                }
+                leftArg = leftFunction.getLong(null);
+                rightArg = rightFunction != null ? rightFunction.getLong(null) : 0;
+            } finally {
+                leftFunction.cursorClosed();
+                if (rightFunction != null) {
+                    rightFunction.cursorClosed();
+                }
             }
-            long leftArg = leftFunction.getLong(null);
             if (rightFunction == null) {
                 if (leftArg >= 0) {
                     lo = 0;
@@ -508,7 +523,7 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
                     hi = 0;
                 }
             } else {
-                hi = rightFunction.getLong(null);
+                hi = rightArg;
                 lo = resolveLo(leftArg, hi, argPos);
                 if (lo > hi && Numbers.sameSign(lo, hi)) {
                     final long l = hi;

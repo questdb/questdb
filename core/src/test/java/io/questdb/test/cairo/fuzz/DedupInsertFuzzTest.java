@@ -27,7 +27,6 @@ package io.questdb.test.cairo.fuzz;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
-import io.questdb.cairo.LogRecordSinkAdapter;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
@@ -44,7 +43,6 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.griffin.SqlException;
 import io.questdb.log.Log;
-import io.questdb.log.LogRecord;
 import io.questdb.std.Chars;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
@@ -969,22 +967,13 @@ public class DedupInsertFuzzTest extends AbstractFuzzTest {
                         try {
                             assertEquals(dedupWrapper, factory.getMetadata(), actualCursor, factory2.getMetadata(), false);
                         } catch (AssertionError e) {
-                            dedupWrapper.toTop();
-                            actualCursor.toTop();
-                            log.xDebugW().$();
-
-                            LogRecordSinkAdapter recordSinkAdapter = new LogRecordSinkAdapter();
-                            LogRecord record = log.xDebugW().$("java.lang.AssertionError: expected:<");
-                            CursorPrinter.printHeader(factory.getMetadata(), recordSinkAdapter.of(record));
-                            record.$();
-                            CursorPrinter.println(dedupWrapper, factory.getMetadata(), false, log);
-
-                            record = log.xDebugW().$("> but was:<");
-                            CursorPrinter.printHeader(factory2.getMetadata(), recordSinkAdapter.of(record));
-                            record.$();
-
-                            CursorPrinter.println(actualCursor, factory2.getMetadata(), false, log);
-                            log.xDebugW().$(">").$();
+                            try {
+                                dedupWrapper.toTop();
+                                actualCursor.toTop();
+                                TestUtils.logCursors(log, dedupWrapper, factory.getMetadata(), actualCursor, factory2.getMetadata());
+                            } catch (Throwable th) {
+                                e.addSuppressed(th);
+                            }
                             throw e;
                         }
                     }

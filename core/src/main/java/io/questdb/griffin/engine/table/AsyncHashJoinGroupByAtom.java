@@ -176,7 +176,6 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
     private boolean isCountedByMatch;
     // True when the open cursor's build counted its key rows on the workers, in a round of tasks.
     private boolean isCountedInRounds;
-    private boolean isFiltersInitialized;
     private boolean isFunctionsInitialized;
     private boolean isPayloadCopied;
     // The rows of the open cursor's build that come from Parquet frames, among the rows the build
@@ -333,27 +332,9 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
                 failure = th;
             }
         }
-        if (isFiltersInitialized) {
-            isFiltersInitialized = false;
-            Function ownerFilter = filterContext.getFilter(-1);
-            failure = cursorClosed(failure, ownerFilter);
-            for (int i = 0; i < slots.size() - 1; i++) {
-                Function workerFilter = filterContext.getFilter(i);
-                if (workerFilter != ownerFilter) {
-                    failure = cursorClosed(failure, workerFilter);
-                }
-            }
-        }
+        // filterContext.clear() and buildFilterContext.clear() below release their own filters
         if (isBuildFiltersInitialized) {
             isBuildFiltersInitialized = false;
-            Function ownerBuildFilter = buildFilterContext.getFilter(-1);
-            failure = cursorClosed(failure, ownerBuildFilter);
-            for (int i = 0, n = buildFilterContext.getPerWorkerMemoryPools().size(); i < n; i++) {
-                Function workerBuildFilter = buildFilterContext.getFilter(i);
-                if (workerBuildFilter != ownerBuildFilter) {
-                    failure = cursorClosed(failure, workerBuildFilter);
-                }
-            }
             failure = cursorClosed(failure, buildOnFilter);
             if (workerBuildOnFilters != null) {
                 for (int i = 0, n = workerBuildOnFilters.size(); i < n; i++) {
@@ -600,7 +581,6 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
                 }
                 slot.bindSymbols(symbolTableSource, buildSymbols);
             }
-            isFiltersInitialized = true;
             filterContext.initFilters(symbolTableSource, executionContext);
             isFunctionsInitialized = true;
             // A slot resolves a function's symbol tables through the two open scans, so the

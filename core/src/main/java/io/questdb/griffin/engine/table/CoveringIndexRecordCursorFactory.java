@@ -295,6 +295,10 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
 
     @Override
     public void close() {
+        // The cursors release the LATEST ON filter's cursor state on close, so they close before
+        // the filter.
+        Misc.free(singleKeyCursor);
+        Misc.free(multiKeyCursor);
         // The backup runs the same scan over the same table with the same key, so the two
         // share the partition-frame factory, the LATEST ON filter and the key functions rather
         // than duplicating them. The BACKUP owns that shared set -- there is no non-owning
@@ -312,8 +316,6 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
             Misc.free(symbolFunction);
             Misc.freeObjList(keyValueFuncs);
         }
-        Misc.free(singleKeyCursor);
-        Misc.free(multiKeyCursor);
         Misc.free(singleKeyPageFrameCursor);
         Misc.free(multiKeyPageFrameCursor);
     }
@@ -830,6 +832,7 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
             // before freeing frameCursor).
             freeCurrentCursors();
             frameCursor = Misc.free(frameCursor);
+            CairoException.rethrowCleanupFailure(Function.cursorClosedBestEffort(null, latestByFilter));
         }
 
         @Override
