@@ -32,6 +32,10 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+
 /**
  * The ring entry of a parallel hash join's tuples: a tuple of a probe row and an entry per stage, in
  * slots of 4 bytes, which sign-extend as they are read and report each value that does not fit, or
@@ -66,6 +70,60 @@ public class HashJoinTupleListTest extends AbstractCairoTest {
                 // Closing a closed list does nothing.
                 list.close();
                 Assert.assertEquals(0, tracker.getUsed());
+            }
+        });
+    }
+
+    @Test
+    public void testConcurrentReaderSeesOnlyCapacitiesTheListHeld() throws Exception {
+        // The ring's owner sums its entries' capacities, see HashJoinTupleRing.getAllocatedBytes(),
+        // while workers open and close them. The owner must see a size that the list held: a read
+        // that pairs the list's limit with an address of 0, or the reverse, returns the address of
+        // its memory, or that address negated, instead.
+        assertMemoryLeak(() -> {
+            final long smallBytes = NARROW_TUPLE_BYTES;
+            final long largeBytes = 1_024L * NARROW_TUPLE_BYTES;
+            final int reads = 1_000_000;
+            try (HashJoinTupleList list = new HashJoinTupleList()) {
+                list.of(true, NARROW_TUPLE_BYTES, NARROW_SHIFT, null);
+                final CyclicBarrier start = new CyclicBarrier(2);
+                final AtomicBoolean isReaderDone = new AtomicBoolean();
+                final AtomicReference<Throwable> writerError = new AtomicReference<>();
+                // The writer replaces the memory until the reader is done, so that every read races it.
+                final Thread writer = new Thread(() -> {
+                    try {
+                        start.await();
+                        while (!isReaderDone.get()) {
+                            list.open(1);
+                            // Gives the small memory back and takes the large.
+                            list.open(1_024);
+                            list.close();
+                        }
+                    } catch (Throwable th) {
+                        writerError.set(th);
+                    }
+                });
+                writer.start();
+                long unexpectedBytes = 0;
+                int read = 0;
+                try {
+                    start.await();
+                    // The volatile read of the writer's error keeps the JIT from hoisting the
+                    // list's fields out of the loop.
+                    for (; read < reads && writerError.get() == null; read++) {
+                        final long bytes = list.getCapacityBytes();
+                        if (bytes != 0 && bytes != smallBytes && bytes != largeBytes) {
+                            unexpectedBytes = bytes;
+                            break;
+                        }
+                    }
+                } finally {
+                    isReaderDone.set(true);
+                    writer.join();
+                }
+                Assert.assertNull(writerError.get());
+                Assert.assertEquals("capacity bytes at read " + read, 0, unexpectedBytes);
+                Assert.assertEquals(0, list.getCapacityBytes());
             }
         });
     }

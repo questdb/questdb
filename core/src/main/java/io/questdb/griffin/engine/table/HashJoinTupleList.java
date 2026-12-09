@@ -58,6 +58,8 @@ import org.jetbrains.annotations.TestOnly;
 public final class HashJoinTupleList implements Mutable, QuietCloseable {
     private long address;
     private long appendAddress;
+    // limit - address, in a field of its own, see getCapacityBytes().
+    private long capacityBytes;
     private boolean isNarrow;
     private long limit;
     @Nullable
@@ -125,6 +127,7 @@ public final class HashJoinTupleList implements Mutable, QuietCloseable {
             address = 0;
             appendAddress = 0;
             limit = 0;
+            capacityBytes = 0;
         }
     }
 
@@ -143,10 +146,13 @@ public final class HashJoinTupleList implements Mutable, QuietCloseable {
     }
 
     /**
-     * The native memory the list holds, in bytes.
+     * The native memory the list holds, in bytes. The list keeps it in a field of its own, so that a
+     * thread other than the writer, such as the test that sums the ring's memory while workers open
+     * its entries, reads a size that the list held: {@code limit - address}, read while the writer
+     * replaces the memory, may pair the new limit with an address of 0 and return an address.
      */
     public long getCapacityBytes() {
-        return limit - address;
+        return capacityBytes;
     }
 
     /**
@@ -201,6 +207,7 @@ public final class HashJoinTupleList implements Mutable, QuietCloseable {
         final long size = appendAddress - address;
         address = Unsafe.realloc(address, oldCapacity, newCapacity, MemoryTag.NATIVE_JOIN_MAP, memoryTracker);
         limit = address + newCapacity;
+        capacityBytes = newCapacity;
         this.appendAddress = address + size;
         return this.appendAddress;
     }
@@ -266,6 +273,7 @@ public final class HashJoinTupleList implements Mutable, QuietCloseable {
             address = Unsafe.malloc(capacityBytes, MemoryTag.NATIVE_JOIN_MAP, memoryTracker);
             appendAddress = address;
             limit = address + capacityBytes;
+            this.capacityBytes = capacityBytes;
         }
     }
 }

@@ -272,7 +272,8 @@ public class HashJoinTupleRing implements Mutable, QuietCloseable {
     }
 
     /**
-     * The native memory the entries hold, in bytes.
+     * The native memory the entries hold, in bytes. A thread may call it while workers open the
+     * entries: each entry adds a size that it held, see {@link HashJoinTupleList#getCapacityBytes()}.
      */
     public long getAllocatedBytes() {
         long bytes = 0;
