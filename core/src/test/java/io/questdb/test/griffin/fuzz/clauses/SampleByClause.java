@@ -25,9 +25,7 @@
 package io.questdb.test.griffin.fuzz.clauses;
 
 import io.questdb.std.Rnd;
-import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.StringSink;
-import io.questdb.test.griffin.fuzz.FuzzConfig;
 import io.questdb.test.griffin.fuzz.FuzzNames;
 import io.questdb.test.griffin.fuzz.FuzzSource;
 import io.questdb.test.griffin.fuzz.FuzzTable;
@@ -70,12 +68,11 @@ public final class SampleByClause {
     // on otherwise legal SAMPLE BY queries. Below the 5m interval floor, the
     // LimitOverflow rate becomes noise dominating real bugs.
     private static final String[] INTERVALS = {"5m", "15m", "1h", "1d"};
-    private static final long[] INTERVAL_MICROS = {5 * Micros.MINUTE_MICROS, 15 * Micros.MINUTE_MICROS, Micros.HOUR_MICROS, Micros.DAY_MICROS};
 
     private SampleByClause() {
     }
 
-    public static GeneratedQuery generate(Rnd rnd, FuzzSource source, BindContext ctx, boolean injectFaultFn, FuzzConfig config) {
+    public static GeneratedQuery generate(Rnd rnd, FuzzSource source, BindContext ctx, boolean injectFaultFn) {
         FuzzTable table = source.getTable();
         boolean useColAliases = rnd.nextBoolean();
         ExpressionGenerator exprGen = new ExpressionGenerator(rnd, table.getColumns(), null, 2);
@@ -88,8 +85,7 @@ public final class SampleByClause {
         StringSink sql = new StringSink();
         sql.put(source.getPrefixSql());
         sql.put("SELECT ");
-        final boolean hasKey = rnd.nextBoolean();
-        if (hasKey) {
+        if (rnd.nextBoolean()) {
             FuzzExpr key = exprGen.generateOfKind(pickGroupableKind(rnd, exprGen));
             key.appendSql(sql, ctx);
             if (useColAliases) {
@@ -122,17 +118,10 @@ public final class SampleByClause {
 
         PredicateGenerator.appendWhere(sql, rnd, table.getColumns(), null, 1, ctx, injectFaultFn);
 
-        int intervalIndex = rnd.nextInt(INTERVALS.length);
+        sql.put(" SAMPLE BY ").put(INTERVALS[rnd.nextInt(INTERVALS.length)]);
+
         // FILL only applies to a few modes and breaks FROM-TO. Keep simple.
-        final int fillMode = rnd.nextInt(5);
-        // A keyed fill emits a row per key and bucket. Widen the interval until the result fits;
-        // the draws above stay the same.
-        if (hasKey && fillMode < 4) {
-            while (intervalIndex < INTERVALS.length - 1 && config.isKeyedFillTooLarge(INTERVAL_MICROS[intervalIndex])) {
-                intervalIndex++;
-            }
-        }
-        sql.put(" SAMPLE BY ").put(INTERVALS[intervalIndex]);
+        int fillMode = rnd.nextInt(5);
         switch (fillMode) {
             case 0 -> sql.put(" FILL(NULL)");
             case 1 -> sql.put(" FILL(PREV)");
