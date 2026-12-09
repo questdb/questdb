@@ -576,13 +576,18 @@ public class HashJoinTupleRingTest extends AbstractCairoTest {
                                 assertFails(() -> ring.getResumePosition(staleFrame), msg);
                             }
 
-                            // Pass 2: reopen entries, write hand-computed tuples, and verify exact reads.
+                            // Pass 2: reopen entries, verify cleared resume metadata before writing,
+                            // write hand-computed tuples, and verify exact reads.
                             final HashJoinTupleList pass2Frame0 = ring.openTuples(0, 2);
+                            Assert.assertEquals(-1, ring.getKeptRowCount(0));
+                            Assert.assertEquals(-1, ring.getResumePosition(0));
                             pass2Frame0.put(2, new long[]{501L, 502L});
                             pass2Frame0.put(6, new long[]{601L, 602L});
                             ring.setResumePosition(0, 8, 3);
 
                             final HashJoinTupleList pass2Frame2 = ring.openTuples(2, 1);
+                            Assert.assertEquals(-1, ring.getKeptRowCount(2));
+                            Assert.assertEquals(-1, ring.getResumePosition(2));
                             pass2Frame2.put(9, new long[]{901L, 902L});
                             ring.setResumePosition(2, -1, -1);
 

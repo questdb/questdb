@@ -814,16 +814,17 @@ public class AsyncHashJoinToTopTest extends AbstractCairoTest {
     }
 
     private void assertMidScanRewindMemoryLimit(@Nullable WorkerPoolMode mode) throws Exception {
-        // 32 frames of 1_024 rows (narrow tuple = 2 * 4 = 8 bytes -> 8_192 bytes per frame).
-        // dispatchLimit = 16, queueCapacity = 32 -> entryCount = 16.
-        // d has 12_000 rows so the hash build uses ~500 KiB of tracked memory, and queryMemoryLimit
-        // is chosen tight enough that Pass 1 (build + 1x ringBudget) fits, while Pass 2 would breach
-        // the limit (~1.8x ringBudget) if Pass 1's uncollected ring entries remained allocated.
-        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 16);
-        setProperty(PropertyKey.CAIRO_PAGE_FRAME_REDUCE_QUEUE_CAPACITY, 32);
+        // 20 frames of 8_192 rows (narrow tuple = 2 * 4 = 8 bytes -> 65_536 bytes per frame).
+        // dispatchLimit = 32, queueCapacity = 64 -> entryCount = 32.
+        // d has 12_000 rows so the hash build uses ~450-820 KiB of tracked memory, giving
+        // ringBudget = tightLimit / 4 < entryCount * frameBytes (dispatchLimit ~ 3..4 < 32).
+        // LIMIT 42_000 > dispatchLimit * 8_192 leaves firstWindowEnd == -1 so Pass 1 dispatches
+        // ahead into disjoint ring entries; without releaseAll(), Pass 2 exceeds tightLimit.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 32);
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_REDUCE_QUEUE_CAPACITY, 64);
         assertMemoryLeak(() -> runInMode(mode, (db, context) -> {
             context.setParallelHashJoinEnabled(true);
-            context.changePageFrameSizes(1_024, 1_024);
+            context.changePageFrameSizes(8_192, 8_192);
             final String suffix = mode == null ? "owner" : mode.name().toLowerCase();
             final String o1 = "outer1_" + suffix;
             final String o2 = "outer2_" + suffix;
@@ -831,26 +832,28 @@ public class AsyncHashJoinToTopTest extends AbstractCairoTest {
             final String d = "d_mem_" + suffix;
             db.execute("CREATE TABLE " + o1 + " AS (SELECT x id FROM long_sequence(1))", context);
             db.execute("CREATE TABLE " + o2 + " AS (SELECT x id FROM long_sequence(2))", context);
-            db.execute("CREATE TABLE " + t + " AS (SELECT (x % 12_000)::INT k, x v, timestamp_sequence('2024-01-01', 1_000_000) ts"
-                    + " FROM long_sequence(32_768)) TIMESTAMP(ts) PARTITION BY DAY", context);
+            db.execute("CREATE TABLE " + t + " AS (SELECT (x % 12_000)::INT k, x v, timestamp_sequence('2024-01-01', 100_000) ts"
+                    + " FROM long_sequence(163_840)) TIMESTAMP(ts) PARTITION BY DAY", context);
             db.execute("CREATE TABLE " + d + " AS (SELECT x::INT k, x * 2 w1, x * 3 w2, x * 4 w3 FROM long_sequence(12_000))", context);
 
-            // LIMIT 8_500 ends in frame 8 (after 8 full frames of 1_024 = 8_192 rows).
-            // With entryCount = 16 and dispatchLimit = 6 (ringBudget ~ 50 KiB), uncollected frames 9..13
-            // hold entries 9..13, disjoint from Pass 2's frames 0..5 -> peak ~ 1.8x ringBudget without releaseAll().
-            final String leftInner = "SELECT t.v, d.w1, d.w2, d.w3 FROM " + t + " t LEFT JOIN " + d + " d ON t.k = d.k LIMIT 8_500";
-            final String innerSelective = "SELECT * FROM (SELECT t.v, d.w1 FROM " + t + " t JOIN " + d + " d ON t.k = d.k WHERE t.v % 2 = 0) LIMIT 4_300";
-            final String innerNoFilter = "SELECT t.v, d.w1 FROM " + t + " t JOIN " + d + " d ON t.k = d.k LIMIT 8_500";
+            // LIMIT 42_000 exceeds dispatchLimit * 8_192 (so firstWindowEnd == -1) and ends in frame 5
+            // (frame 10 for the 50%-selective INNER JOIN), dispatching ahead into entries disjoint from
+            // Pass 2's frames 0..dispatchLimit-1.
+            final String leftInner = "SELECT t.v, d.w1, d.w2, d.w3 FROM " + t + " t LEFT JOIN " + d + " d ON t.k = d.k LIMIT 42_000";
+            final String innerSelective = "SELECT * FROM (SELECT t.v, d.w1, d.w2, d.w3 FROM " + t + " t JOIN " + d + " d ON t.k = d.k WHERE t.v % 2 = 0) LIMIT 42_000";
+            final String innerNoFilter = "SELECT t.v, d.w1, d.w2, d.w3 FROM " + t + " t JOIN " + d + " d ON t.k = d.k LIMIT 42_000";
 
             final String cross1Sql = "SELECT o.id, s.v, s.w1, s.w2, s.w3 FROM " + o1 + " o CROSS JOIN (" + leftInner + ") s";
+            final String crossSelective1Sql = "SELECT o.id, s.v, s.w1, s.w2, s.w3 FROM " + o1 + " o CROSS JOIN (" + innerSelective + ") s";
             final String cross2Sql = "SELECT o.id, s.v, s.w1, s.w2, s.w3 FROM " + o2 + " o CROSS JOIN (" + leftInner + ") s";
             final String countCross2Sql = "SELECT count(*) FROM " + o2 + " o CROSS JOIN (" + leftInner + ") s";
             final String nestedLoopSql = "SELECT o.id, s.v, s.w1, s.w2, s.w3 FROM " + o2 + " o LEFT JOIN (" + leftInner + ") s ON o.id = s.v % 3";
-            final String crossSelectiveSql = "SELECT o.id, s.v, s.w1 FROM " + o2 + " o CROSS JOIN (" + innerSelective + ") s";
-            final String crossInnerNoFilterSql = "SELECT o.id, s.v, s.w1 FROM " + o2 + " o CROSS JOIN (" + innerNoFilter + ") s";
+            final String crossSelectiveSql = "SELECT o.id, s.v, s.w1, s.w2, s.w3 FROM " + o2 + " o CROSS JOIN (" + innerSelective + ") s";
+            final String crossInnerNoFilterSql = "SELECT o.id, s.v, s.w1, s.w2, s.w3 FROM " + o2 + " o CROSS JOIN (" + innerNoFilter + ") s";
 
             // Compute serial oracles before imposing tight limits.
             final String expectedCross1 = ordinary(cross1Sql, context);
+            final String expectedCrossSelective1 = ordinary(crossSelective1Sql, context);
             final String expectedCross2 = ordinary(cross2Sql, context);
             final String expectedCountCross2 = ordinary(countCross2Sql, context);
             final String expectedNestedLoop = ordinary(nestedLoopSql, context);
@@ -858,8 +861,8 @@ public class AsyncHashJoinToTopTest extends AbstractCairoTest {
             final String expectedCrossInnerNoFilter = ordinary(crossInnerNoFilterSql, context);
 
             // 1. Direct inspection of ring bytes after toTop() and peak ring bytes across Pass 1 + Pass 2
-            //    with ringBudget = 6 * 8_192 = 49_152 bytes (< entryCount * frameBytes = 16 * 8_192).
-            final long frameBytes = 1_024L * 2 * Integer.BYTES;
+            //    with ringBudget = 6 * 65_536 = 393_216 bytes (< entryCount * frameBytes = 32 * 65_536).
+            final long frameBytes = 8_192L * 2 * Integer.BYTES;
             final long ringBudget = 6 * frameBytes;
             setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_TUPLE_RING_MAX_SIZE, ringBudget);
             try {
@@ -875,8 +878,8 @@ public class AsyncHashJoinToTopTest extends AbstractCairoTest {
                             rowsPass1++;
                             maxRingPass1 = Math.max(maxRingPass1, ring.getAllocatedBytes());
                         }
-                        Assert.assertEquals(8_500, rowsPass1);
-                        Assert.assertEquals(16, ring.getEntryCount());
+                        Assert.assertEquals(42_000, rowsPass1);
+                        Assert.assertEquals(32, ring.getEntryCount());
                         Assert.assertEquals(6, ring.getDispatchLimit());
 
                         cursor.toTop();
@@ -887,38 +890,34 @@ public class AsyncHashJoinToTopTest extends AbstractCairoTest {
                             rowsPass2++;
                             maxRingPass2 = Math.max(maxRingPass2, ring.getAllocatedBytes());
                         }
-                        Assert.assertEquals(8_500, rowsPass2);
+                        Assert.assertEquals(42_000, rowsPass2);
                     }
                     Assert.assertTrue("Pass 1 peak ring bytes " + maxRingPass1 + " exceeded budget " + ringBudget, maxRingPass1 <= ringBudget);
                     Assert.assertTrue("Pass 2 peak ring bytes " + maxRingPass2 + " exceeded budget " + ringBudget, maxRingPass2 <= ringBudget);
                     assertJoinReleased(join, db);
                 }
 
-                // 2. Find the tightest memory limit (in 32 KiB steps) that admits outer1 (Pass 1) and
-                //    verify outer2 CROSS JOIN, NestedLoopLeftJoin, count(*), and selective INNER JOIN
-                //    all succeed at the exact same limit with exact serial-oracle rows.
+                // 2. Find the tightest memory limit (in 16 KiB steps) that admits outer1 (Pass 1) and
+                //    verify outer2 CROSS JOIN, count(*), NestedLoopLeftJoin, selective INNER JOIN, and
+                //    unfiltered INNER JOIN all succeed at the exact same limit with exact serial-oracle
+                //    rows and narrowed dispatchLimit < entryCount.
+                //    The probe-filtered INNER JOIN skips the build payload copy, so outer1 calibrates
+                //    its tight limit separately so Pass 2 is equally tight.
                 setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_TUPLE_RING_MAX_SIZE, 64L * 1024 * 1024);
-                long tightLimit = 0;
-                for (long limit = 128L * 1024; limit <= 8L * 1024 * 1024; limit += 32L * 1024) {
-                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
-                    try {
-                        Assert.assertEquals(expectedCross1, selectResult(db, cross1Sql, context));
-                        tightLimit = limit;
-                        break;
-                    } catch (CairoException e) {
-                        Assert.assertTrue(e.getMessage(), e.isOutOfMemory());
-                    }
-                }
-                Assert.assertTrue("failed to find admitting limit for outer1", tightLimit > 0);
+                final long tightLimit = findTightLimit(db, cross1Sql, expectedCross1, context);
+                final long tightLimitSelective = findTightLimit(db, crossSelective1Sql, expectedCrossSelective1, context);
 
-                // outer2 CROSS JOIN and NestedLoopLeftJoin must succeed at tightLimit (Pass 1 + Pass 2).
-                // On unfixed code, Pass 2 holds ~1.8x ringBudget and throws query memory limit exceeded.
+                // outer2 rewinding queries must succeed at tightLimit (Pass 1 + Pass 2) with
+                // dispatchLimit < entryCount. Without releaseAll(), Pass 2 retains uncollected Pass 1
+                // ring entries and throws query memory limit exceeded.
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, tightLimit);
                 assertPlanAndResult(db, cross2Sql, "Cross Join", expectedCross2, context);
                 assertPlanAndResult(db, countCross2Sql, "Cross Join", expectedCountCross2, context);
                 assertPlanAndResult(db, nestedLoopSql, "Nested Loop", expectedNestedLoop, context);
-                assertPlanAndResult(db, crossSelectiveSql, "Cross Join", expectedCrossSelective, context);
                 assertPlanAndResult(db, crossInnerNoFilterSql, "Cross Join", expectedCrossInnerNoFilter, context);
+
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, tightLimitSelective);
+                assertPlanAndResult(db, crossSelectiveSql, "Cross Join", expectedCrossSelective, context);
             } finally {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
                 setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_TUPLE_RING_MAX_SIZE, 64L * 1024 * 1024);
@@ -937,9 +936,21 @@ public class AsyncHashJoinToTopTest extends AbstractCairoTest {
             final String planText = plan(factory, context);
             TestUtils.assertContains(planText, expectedOuterPlan);
             TestUtils.assertContains(planText, "Hash Join workers:");
-            Assert.assertEquals(sql, expected, result(factory, context));
             final ObjList<AsyncHashJoinRecordCursorFactory> joins = findAll(factory, context);
             Assert.assertTrue(sql, joins.size() > 0);
+            try (RecordCursor cursor = factory.getCursor(context)) {
+                Assert.assertEquals(sql, expected, readAllRows(cursor, factory));
+                for (int i = 0, n = joins.size(); i < n; i++) {
+                    final HashJoinTupleRing ring = joins.getQuick(i).getAtom().getRing();
+                    final int dispatchLimit = ring.getDispatchLimit();
+                    final int entryCount = ring.getEntryCount();
+                    Assert.assertTrue(
+                            sql + ": expected 1 < dispatchLimit < entryCount, got dispatchLimit="
+                                    + dispatchLimit + ", entryCount=" + entryCount,
+                            dispatchLimit > 1 && dispatchLimit < entryCount
+                    );
+                }
+            }
             for (int i = 0, n = joins.size(); i < n; i++) {
                 assertJoinReleased(joins.getQuick(i), db);
             }
@@ -950,6 +961,20 @@ public class AsyncHashJoinToTopTest extends AbstractCairoTest {
         try (RecordCursorFactory factory = db.select(sql, context)) {
             return ParallelHashJoinTestUtils.result(factory, context);
         }
+    }
+
+    private long findTightLimit(CairoEngine db, String sql, String expected, SqlExecutionContext context) throws Exception {
+        for (long limit = 128L * 1024; limit <= 8L * 1024 * 1024; limit += 16L * 1024) {
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
+            try {
+                Assert.assertEquals(expected, selectResult(db, sql, context));
+                return limit;
+            } catch (CairoException e) {
+                Assert.assertTrue(e.getMessage(), e.isOutOfMemory());
+            }
+        }
+        Assert.fail("failed to find admitting limit for " + sql);
+        return 0;
     }
 
     private void runInMode(@Nullable WorkerPoolMode mode, ModeCode code) throws Exception {
