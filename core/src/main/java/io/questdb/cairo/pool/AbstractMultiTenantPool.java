@@ -385,6 +385,17 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
         }
     }
 
+    private void disposeOnReturn(Entry<T> e, int index, T tenant, TableToken tableToken) {
+        LOG.debug()
+                .$("disposing on return [table=").$(tableToken)
+                .$(", dropped=").$(tenant.getRootEntry().dropped)
+                .$(", at=").$(e.index).$(':').$(index)
+                .I$();
+        tenant.goodbye();
+        e.assignTenant(index, null);
+        Unsafe.arrayPutOrdered(e.allocations, index, UNALLOCATED);
+    }
+
     private T get0(TableToken tableToken, @Nullable T copyOfTenant, @Nullable ResourcePoolSupervisor<T> poolSupervisor) {
         Entry<T> rootEntry = getEntry(tableToken);
         Entry<T> e = rootEntry;
@@ -736,18 +747,17 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
                     .I$();
             notifyListener(thread, tableToken, PoolListener.EV_RETURN, e.index, index);
 
-            // Fast path: if already dropped or declined by pool policy, close while we still hold
-            // exclusive ownership of the slot so neither get0() nor lock() can proceed before close finishes.
-            final boolean dropped = tenant.getRootEntry().dropped;
-            if (dropped || !shouldReturnToPool(tenant)) {
+            // Fast path: if already dropped or declined by pool policy, dispose/close while we still
+            // hold exclusive ownership of the slot so no concurrent get0() can borrow it first.
+            if (tenant.getRootEntry().dropped) {
                 try {
                     if (e.getTenant(index) == tenant) {
                         closeTenant(
                                 thread,
                                 e,
                                 index,
-                                dropped ? PoolListener.EV_DROPPED : PoolListener.EV_OUT_OF_POOL_CLOSE,
-                                dropped ? PoolConstants.CR_DROPPED : PoolConstants.CR_IDLE
+                                PoolListener.EV_DROPPED,
+                                PoolConstants.CR_DROPPED
                         );
                     }
                 } finally {
@@ -755,24 +765,43 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
                 }
                 return true;
             }
+            if (!shouldReturnToPool(tenant)) {
+                disposeOnReturn(e, index, tenant, tableToken);
+                return false;
+            }
 
             // release the entry for anyone to pick up
             e.releaseOrAcquireTimes[index] = clock.getTicks();
             Unsafe.arrayPutOrdered(e.allocations, index, UNALLOCATED);
             VarHandle.fullFence();
-            final boolean droppedAfterRelease = tenant.getRootEntry().dropped;
-            if (droppedAfterRelease || !shouldReturnToPool(tenant)) {
-                // Table was dropped or pool policy flipped concurrently (e.g. node demoted to replica)
-                // - take back and close while holding the slot so lock() cannot succeed before resources are released.
+            if (tenant.getRootEntry().dropped) {
+                // Table was dropped concurrently - take back and close while holding the slot
+                // so lock() cannot succeed before resources are released.
                 takeBackAndClose(
                         tenant,
                         e,
                         index,
                         thread,
-                        droppedAfterRelease ? PoolListener.EV_DROPPED : PoolListener.EV_OUT_OF_POOL_CLOSE,
-                        droppedAfterRelease ? PoolConstants.CR_DROPPED : PoolConstants.CR_IDLE
+                        PoolListener.EV_DROPPED,
+                        PoolConstants.CR_DROPPED
                 );
                 return true;
+            }
+            if (!shouldReturnToPool(tenant)) {
+                // Pool policy flipped concurrently (e.g. node demoted to replica) - dispose instead
+                // of returning. Make sure no one else has taken it in the meantime.
+                if (Unsafe.cas(e.allocations, index, UNALLOCATED, owner)) {
+                    // Check if our tenant is still in the entry slot.
+                    // If notifyDropped() or releaseIdleUnpoolable() already closed it, the slot will be null.
+                    // This prevents double-close when notifyDropped()/releaseIdleUnpoolable() races with returnToPool().
+                    if (e.getTenant(index) != tenant) {
+                        // Tenant was already closed concurrently, just release the slot
+                        Unsafe.arrayPutOrdered(e.allocations, index, UNALLOCATED);
+                        return true; // Tell caller not to close (already closed)
+                    }
+                    disposeOnReturn(e, index, tenant, tableToken);
+                    return false;
+                }
             }
             final boolean closed = isClosed();
 
