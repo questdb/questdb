@@ -1522,11 +1522,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             }
         }
 
+        final long attachPartitionNameTxn = getTxn();
         Path detachedPath = Path.PATH.get().of(configuration.getDbRoot()).concat(tableToken);
         setPathForNativePartition(detachedPath, timestampType, partitionBy, timestamp, -1L);
         detachedPath.put(configuration.getAttachPartitionSuffix()).$();
         // final name of partition folder after attachment
-        setPathForNativePartition(path.trimTo(pathSize), timestampType, partitionBy, timestamp, getTxn());
+        setPathForNativePartition(path.trimTo(pathSize), timestampType, partitionBy, timestamp, attachPartitionNameTxn);
         if (ff.exists(path.$())) {
             // No committed partition bears the current txn, so an earlier failed attempt of this attach left the
             // directory. Skipping the attach would lose it, and a later partition could reuse the name. The source
@@ -1555,7 +1556,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         int detachedRootLen = detachedPath.size();
         boolean forceRenamePartitionDir = partitionSize < 0;
         boolean checkPassed = false;
-        boolean isSoftLink;
+        boolean isSoftLink = false;
+        boolean isRenamed = false;
+        boolean isParquetMetaGenerated = false;
         boolean keepsAttachable = false;
         long parquetFileSize = -1L;
         try {
@@ -1613,7 +1616,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 final boolean isCopied = forceRenamePartitionDir && configuration.attachPartitionCopy() && !isSoftLink; // soft links are read-only, no copy involved
                 // A rename moves the source whole or not at all. A copy or a link builds the destination file by file,
                 // so its failure has a partial destination to remove.
-                final boolean isRenamed = !isCopied && !defersPartitionMoves();
+                isRenamed = !isCopied && !defersPartitionMoves();
                 if (isRenamed) {
                     if (ff.rename(detachedPath.trimTo(detachedRootLen).$(), path.$()) == FILES_RENAME_OK) {
                         LOG.info().$("renamed partition dir [from=").$(detachedPath).$(", to=").$(path).I$();
@@ -1624,7 +1627,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 }
 
                 final int partitionPathLen = path.size();
-                boolean isParquetMetaGenerated = false;
                 try {
                     if (isCopied) {
                         // Copy partition if configured to do so, and it's not CSV import
@@ -1758,6 +1760,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             }
         }
 
+        final long committedTxnBefore = txWriter.getCommittedTxn();
         try {
             // find out lo, hi ranges of partition attached as well as size
             assert timestamp <= attachMinTimestamp && attachMinTimestamp <= attachMaxTimestamp;
@@ -1766,7 +1769,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             boolean appendPartitionAttached = size() == 0 || txWriter.getNextPartitionTimestamp(nextMaxTimestamp) > txWriter.getNextPartitionTimestamp(txWriter.getMaxTimestamp());
 
             txWriter.beginPartitionSizeUpdate();
-            txWriter.updatePartitionSizeByTimestamp(timestamp, partitionSize, getTxn());
+            txWriter.updatePartitionSizeByTimestamp(timestamp, partitionSize, attachPartitionNameTxn);
             txWriter.finishPartitionSizeUpdate(nextMinTimestamp, nextMaxTimestamp);
             if (isSoftLink) {
                 txWriter.setPartitionReadOnlyByTimestamp(timestamp, true);
@@ -1790,7 +1793,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
             columnVersionWriter.commit();
             txWriter.setColumnVersion(columnVersionWriter.getVersion());
-            final long committedTxnBefore = txWriter.getCommittedTxn();
             try {
                 commitTxWriter();
             } finally {
@@ -1818,15 +1820,46 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 configureAppendPosition();
             }
         } catch (Throwable e) {
+            boolean isPartitionDirReverted = true;
+            if (txWriter.getCommittedTxn() == committedTxnBefore) {
+                // _txn never published this attach; revert the partition directory before
+                // rollback() runs purgeUnusedPartitions() so a renamed .attachable moves back
+                // instead of purgeUnusedPartitions() deleting it, and remove any copied or
+                // linked destination directory.
+                setPathForNativePartition(
+                        path.trimTo(pathSize),
+                        timestampType,
+                        partitionBy,
+                        timestamp,
+                        attachPartitionNameTxn
+                );
+                final int partitionPathLen = path.size();
+                detachedPath.of(configuration.getDbRoot()).concat(tableToken);
+                setPathForNativePartition(detachedPath, timestampType, partitionBy, timestamp, -1L);
+                detachedPath.put(configuration.getAttachPartitionSuffix()).$();
+                try {
+                    if (isParquetMetaGenerated) {
+                        removeFileOrLog(ff, path.concat(PARQUET_METADATA_FILE_NAME).$());
+                        path.trimTo(partitionPathLen);
+                    }
+                    isPartitionDirReverted = attachPartitionRevertDir(isRenamed, isSoftLink, detachedPath);
+                } finally {
+                    path.trimTo(pathSize);
+                }
+            }
             if (engine.isDataSyncFailureFatal(e)) {
                 distressed = true;
                 engine.handleDataSyncFailure(e);
             }
-            // This is pretty serious; after partition copied, there are no OS operations to fail.
-            // Do full rollback to clean up the state
             LOG.critical().$("failed on attaching partition to the table and rolling back [tableName=").$(tableToken)
                     .$(", error=").$(e).I$();
-            rollback();
+            if (isRenamed && !isPartitionDirReverted) {
+                // Rename back failed while the destination holds the only copy of the partition;
+                // skip rollback() so purgeUnusedPartitions() does not delete it.
+                distressed = true;
+            } else {
+                rollback();
+            }
             throw e;
         }
         return AttachDetachStatus.OK;
@@ -7636,23 +7669,27 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
     }
 
-    private void attachPartitionRevertDir(boolean isRenamed, boolean isSoftLink, Path detachedPath) {
+    private boolean attachPartitionRevertDir(boolean isRenamed, boolean isSoftLink, Path detachedPath) {
         if (isRenamed) {
             if (ff.rename(path.$(), detachedPath.$()) != FILES_RENAME_OK) {
                 final String nextStep = tableToken.isWal() ? "RESUME WAL" : "attach again";
                 LOG.critical().$("could not restore detached partition dir, rename it by hand, then ").$(nextStep)
                         .$(" [errno=").$(ff.errno()).$(", from=").$(path).$(", to=").$(detachedPath).I$();
+                return false;
             }
         } else if (isSoftLink) {
             // This attempt's soft link to the source: unlink it, never touch its target
             if (ff.unlink(path.$()) != 0 && ff.isSoftLink(path.$())) {
                 LOG.error().$("could not remove partition dir soft link [errno=").$(ff.errno()).$(", path=").$(path).I$();
+                return false;
             }
         } else if (!ff.unlinkOrRemove(path, LOG) && ff.exists(path.$())) {
             // A copied or hard-linked destination is this attempt's own directory: it did not exist before it, and
             // the source is untouched. unlinkOrRemove never removes through a link.
             LOG.error().$("could not remove partition dir copy [errno=").$(ff.errno()).$(", path=").$(path).I$();
+            return false;
         }
+        return true;
     }
 
     private boolean attachPartitionStampParquetSeqTxn(int partitionPathLen, long parquetFileSize, long seqTxn) {

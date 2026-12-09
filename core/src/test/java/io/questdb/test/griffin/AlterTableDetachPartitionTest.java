@@ -98,6 +98,7 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -370,6 +371,26 @@ public class AlterTableDetachPartitionTest extends AbstractAlterTableAttachParti
     @Test
     public void testAttachRestoresDetachedDirWhenScanOfRenamedSymbolFailsAfterWriterRecreation() throws Exception {
         assertAttachRestoresDetachedDirWhenSymbolScanFails(false, true, true);
+    }
+
+    @Test
+    public void testAttachPreCommitFailureCleansUpAdaptiveLink() throws Exception {
+        assertAttachPreCommitTxnExtendFailure("adaptive", false, false);
+    }
+
+    @Test
+    public void testAttachPreCommitFailureKeepsRenamedPartitionWhenRenameBackFails() throws Exception {
+        assertAttachPreCommitTxnExtendFailure("nosync", true, false);
+    }
+
+    @Test
+    public void testAttachPreCommitFailureRemovesGeneratedParquetMeta() throws Exception {
+        assertAttachPreCommitTxnExtendFailure("nosync", false, true);
+    }
+
+    @Test
+    public void testAttachPreCommitFailureRestoresRenamedPartition() throws Exception {
+        assertAttachPreCommitTxnExtendFailure("nosync", false, false);
     }
 
     @Test
@@ -5633,6 +5654,140 @@ public class AlterTableDetachPartitionTest extends AbstractAlterTableAttachParti
             execute("ALTER TABLE tab ATTACH PARTITION LIST '2024-01-01'");
             assertQuery("SELECT x, sym FROM tab")
                     .noLeakCheck().expectSize().inferRandomAccess().returns("x\tsym\n1\tA\n2\tB\n3\tC\n");
+        });
+    }
+
+    private void assertAttachPreCommitTxnExtendFailure(
+            String commitMode,
+            boolean isRenameBackFailing,
+            boolean isParquetWithoutMeta
+    ) throws Exception {
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, commitMode);
+        final AtomicLong tabTxnFd = new AtomicLong(-1L);
+        final AtomicBoolean isTxnExtendFailing = new AtomicBoolean();
+        final AtomicBoolean hasTxnExtendFailed = new AtomicBoolean();
+        final AtomicBoolean isEntryTypeUnknown = new AtomicBoolean();
+        final AtomicBoolean isRenameBackBlocked = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean allocate(long fd, long size) {
+                if (isTxnExtendFailing.get() && fd == tabTxnFd.get()) {
+                    hasTxnExtendFailed.set(true);
+                    return false;
+                }
+                return super.allocate(fd, size);
+            }
+
+            @Override
+            public int findType(long findPtr) {
+                return isEntryTypeUnknown.get() ? Files.DT_UNKNOWN : super.findType(findPtr);
+            }
+
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                final long fd = super.openRW(name, opts);
+                if (fd > -1 && Utf8s.containsAscii(name, "tab~") && Utf8s.endsWithAscii(name, "_txn")) {
+                    tabTxnFd.set(fd);
+                }
+                return fd;
+            }
+
+            @Override
+            public int rename(LPSZ from, LPSZ to) {
+                if (isRenameBackBlocked.get()
+                        && isAttachDestination(from)
+                        && Utf8s.endsWithAscii(to, configuration.getAttachPartitionSuffix())) {
+                    isRenameBackBlocked.set(false);
+                    return Files.FILES_RENAME_ERR_OTHER;
+                }
+                return super.rename(from, to);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE tab (ts " + timestampType.getTypeName() + ", x INT, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO tab VALUES
+                        ('2024-01-01T00:10:00Z', 1, 'A'),
+                        ('2024-01-02T00:10:00Z', 2, 'B')
+                    """);
+            drainWalQueue();
+            if (isParquetWithoutMeta) {
+                execute("ALTER TABLE tab CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+                drainWalQueue();
+            }
+            execute("ALTER TABLE tab DETACH PARTITION LIST '2024-01-01'");
+            drainWalQueue();
+            renameDetachedToAttachable("tab", "2024-01-01");
+            final TableToken tableToken = engine.verifyTableName("tab");
+            final java.nio.file.Path tableDir = java.nio.file.Path.of(
+                    configuration.getDbRoot().toString(),
+                    tableToken.getDirName()
+            );
+            final String attachableName = "2024-01-01" + configuration.getAttachPartitionSuffix();
+            final java.nio.file.Path attachableDir = tableDir.resolve(attachableName);
+            if (isParquetWithoutMeta) {
+                java.nio.file.Files.delete(attachableDir.resolve(PARQUET_METADATA_FILE_NAME));
+            }
+
+            // Fill _txn to the maximum partition count that still fits in one PAGE_SIZE so attaching
+            // 2024-01-01 forces TxWriter.mapWriteArea() to extend _txn before baseVersion advances.
+            final int recordOverhead = TX_RECORD_HEADER_SIZE + Long.BYTES;
+            final int partitionEntryBytes = LONGS_PER_TX_ATTACHED_PARTITION * Long.BYTES;
+            final int maxPartitionsInOnePage = (int) ((Files.PAGE_SIZE - TX_BASE_HEADER_SIZE - 2L * recordOverhead)
+                    / (2L * partitionEntryBytes));
+            execute("INSERT INTO tab SELECT timestamp_sequence('2024-01-03T00:10:00.000000Z', 86_400_000_000L), 3, 'C'::symbol FROM long_sequence("
+                    + (maxPartitionsInOnePage - 1) + ")");
+            drainWalQueue();
+
+            isEntryTypeUnknown.set(isRenameBackFailing);
+            try {
+                isTxnExtendFailing.set(true);
+                isRenameBackBlocked.set(isRenameBackFailing);
+                execute("ALTER TABLE tab ATTACH PARTITION LIST '2024-01-01'");
+                drainWalQueue();
+
+                Assert.assertTrue("expected _txn extend failure inside commitTxWriter()", hasTxnExtendFailed.get());
+                Assert.assertTrue(engine.getTableSequencerAPI().isSuspended(tableToken));
+
+                final String leftover = findAttachDestination(tableToken);
+                if (isRenameBackFailing) {
+                    Assert.assertNotNull("failed rename back must keep the renamed partition dir", leftover);
+                    Assert.assertFalse(java.nio.file.Files.exists(attachableDir));
+
+                    isTxnExtendFailing.set(false);
+                    execute("ALTER TABLE tab RESUME WAL");
+                    drainWalQueue();
+                    Assert.assertTrue(engine.getTableSequencerAPI().isSuspended(tableToken));
+                    final String error = engine.getTableSequencerAPI().getTxnTracker(tableToken).getErrorMessage();
+                    TestUtils.assertContains(error, ATTACH_ERR_DIR_EXISTS.name());
+                    TestUtils.assertContains(error, "rename it to ");
+                    java.nio.file.Files.move(tableDir.resolve(leftover), attachableDir);
+                } else {
+                    Assert.assertNull("pre-commit failure must clean up or restore destination dir", leftover);
+                    Assert.assertTrue(
+                            "pre-commit failure must keep .attachable",
+                            java.nio.file.Files.exists(attachableDir)
+                    );
+                    if (isParquetWithoutMeta) {
+                        Assert.assertFalse(
+                                "pre-commit failure must remove generated _pm",
+                                java.nio.file.Files.exists(attachableDir.resolve(PARQUET_METADATA_FILE_NAME))
+                        );
+                    }
+                    isTxnExtendFailing.set(false);
+                }
+
+                execute("ALTER TABLE tab RESUME WAL");
+                drainWalQueue();
+                Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(tableToken));
+
+                assertQuery("SELECT x, sym FROM tab WHERE ts IN '2024-01-01'")
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .returns("x\tsym\n1\tA\n");
+            } finally {
+                isEntryTypeUnknown.set(false);
+            }
         });
     }
 
