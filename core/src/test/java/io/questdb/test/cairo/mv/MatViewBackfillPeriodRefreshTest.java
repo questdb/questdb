@@ -488,8 +488,8 @@ public class MatViewBackfillPeriodRefreshTest extends AbstractCairoTest {
 
     @Test
     public void testMaterializedViewsBackfillMaxTsPeriodViews() throws Exception {
-        // backfill_max_ts at D 10:00 (base max D 09:59) for views on one base table, in creation order, so that the
-        // catalogue builds its period sampler again between the LENGTHs:
+        // backfill_max_ts at D 10:00 (base max D 09:59) across views on one base table with mixed PERIOD settings,
+        // where lastPeriodHi and ownFloor bound the cutoff:
         // - v1 IMMEDIATE PERIOD 1d, LIMIT 24h: own floor D-1 09:00, under the cap D 00:00;
         // - v2 MANUAL PERIOD 6h, LIMIT 1h: own floor D 08:00, capped at lastPeriodHi D 06:00;
         // - v3 MANUAL PERIOD 1d, LIMIT 1h: capped at lastPeriodHi D 00:00;

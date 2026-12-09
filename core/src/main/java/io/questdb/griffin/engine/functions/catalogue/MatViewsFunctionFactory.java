@@ -79,6 +79,8 @@ public class MatViewsFunctionFactory implements FunctionFactory {
     private static final Log LOG = LogFactory.getLog(MatViewsFunctionFactory.class);
     @TestOnly
     private static volatile Runnable onBucketSamplerCreatedForTesting;
+    @TestOnly
+    private static volatile Runnable onPeriodSamplerCreatedForTesting;
 
     public static String getIntervalUnit(char unit) {
         return switch (unit) {
@@ -100,6 +102,16 @@ public class MatViewsFunctionFactory implements FunctionFactory {
     @TestOnly
     public static void setOnBucketSamplerCreatedForTesting(@Nullable Runnable listener) {
         onBucketSamplerCreatedForTesting = listener;
+    }
+
+    /**
+     * Test seam: runs whenever {@code ViewsListCursor} invokes
+     * {@link MatViewBackfillValidator#createPeriodSampler(MatViewDefinition)}.
+     * Persistent: fires on every period sampler allocation until reset to {@code null}.
+     */
+    @TestOnly
+    public static void setOnPeriodSamplerCreatedForTesting(@Nullable Runnable listener) {
+        onPeriodSamplerCreatedForTesting = listener;
     }
 
     @Override
@@ -434,6 +446,10 @@ public class MatViewsFunctionFactory implements FunctionFactory {
                         if (isFrozenZonePossible && periodLength > 0) {
                             if (cachedPeriodSampler == null || cachedPeriodLength != periodLength || cachedPeriodLengthUnit != periodLengthUnit) {
                                 cachedPeriodSampler = MatViewBackfillValidator.createPeriodSampler(viewDefinition);
+                                final Runnable listener = onPeriodSamplerCreatedForTesting;
+                                if (listener != null) {
+                                    listener.run();
+                                }
                                 cachedPeriodLength = periodLength;
                                 cachedPeriodLengthUnit = periodLengthUnit;
                             }

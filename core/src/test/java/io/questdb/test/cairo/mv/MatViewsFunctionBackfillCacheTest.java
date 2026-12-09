@@ -27,7 +27,9 @@ package io.questdb.test.cairo.mv;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.mv.MatViewBackfillValidator;
 import io.questdb.cairo.mv.MatViewDefinition;
+import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.pool.PoolListener;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -57,6 +59,101 @@ public class MatViewsFunctionBackfillCacheTest extends AbstractCairoTest {
         setProperty(PropertyKey.CAIRO_READER_POOL_MAX_SEGMENTS, 1);
         setProperty(PropertyKey.DEBUG_CAIRO_POOL_SEGMENT_SIZE, 2);
         AbstractCairoTest.setUpStatic();
+    }
+
+    @Test
+    public void testCompiledQueryInvalidatesCachedPeriodSamplerAcrossAlter() throws Exception {
+        // Reuses one compiled materialized_views() factory across toTop() and ALTER MATERIALIZED VIEW
+        // PERIOD changes so both length invalidation (3h -> 6h) and unit invalidation (1h -> 1d)
+        // rebuild cachedPeriodSampler and produce exact backfill_max_ts cutoffs.
+        assertMemoryLeak(() -> {
+            setCurrentMicros(parseFloorPartialTimestamp("2024-09-10T08:00:00.000000Z"));
+            try {
+                execute("CREATE TABLE base_us (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO base_us VALUES ('a', 1.0, '2024-09-10T11:30:00.000000Z')");
+                drainWalQueue();
+
+                // Created at 08:00 -> timerStartUs = 06:00 for 3h grid.
+                execute("CREATE MATERIALIZED VIEW view_alter REFRESH MANUAL DEFERRED PERIOD (LENGTH 3h) AS (SELECT sym, last(price) AS price, ts FROM base_us SAMPLE BY 1h) PARTITION BY DAY");
+                execute("ALTER MATERIALIZED VIEW view_alter SET REFRESH LIMIT 1 HOUR");
+                drainWalAndMatViewQueues();
+
+                // At now = 11:30, anchor = min(11:30, 11:30) = 11:30, ownFloor = 10:00.
+                setCurrentMicros(parseFloorPartialTimestamp("2024-09-10T11:30:00.000000Z"));
+
+                final long expected09 = parseFloorPartialTimestamp("2024-09-10T09:00:00.000000Z");
+                final long expected06 = parseFloorPartialTimestamp("2024-09-10T06:00:00.000000Z");
+                final long expected10 = parseFloorPartialTimestamp("2024-09-10T10:00:00.000000Z");
+                final long expected00 = parseFloorPartialTimestamp("2024-09-10T00:00:00.000000Z");
+
+                final AtomicInteger periodSamplerCreations = new AtomicInteger();
+                MatViewsFunctionFactory.setOnPeriodSamplerCreatedForTesting(periodSamplerCreations::incrementAndGet);
+                try (RecordCursorFactory factory = select("SELECT view_name, backfill_max_ts FROM materialized_views()")) {
+                    // 1. Initial scan caches (3, 'h') -> incompletePeriodStart = 09:00.
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        final Record record = cursor.getRecord();
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals("view_alter", Chars.toString(record.getStrA(0)));
+                        Assert.assertEquals(expected09, record.getTimestamp(1));
+                        Assert.assertFalse(cursor.hasNext());
+                        Assert.assertEquals(1, periodSamplerCreations.get());
+                        assertUncachedValidatorOracle("view_alter", expected09);
+
+                        // 2. Re-executing via toTop() hits cachedPeriodSampler for (3, 'h').
+                        cursor.toTop();
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(expected09, record.getTimestamp(1));
+                        Assert.assertFalse(cursor.hasNext());
+                        Assert.assertEquals(1, periodSamplerCreations.get());
+                    }
+
+                    // 3. ALTER 3h -> 6h isolates cachedPeriodLength != periodLength:
+                    // ALTER at 11:30 sets timerStartUs = 06:00; a stale 3h sampler rounds 11:30 to 09:00
+                    // whereas a rebuilt 6h sampler rounds 11:30 to 06:00.
+                    execute("ALTER MATERIALIZED VIEW view_alter SET REFRESH MANUAL PERIOD (LENGTH 6h)");
+                    drainWalAndMatViewQueues();
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        final Record record = cursor.getRecord();
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(expected06, record.getTimestamp(1));
+                        Assert.assertFalse(cursor.hasNext());
+                        Assert.assertEquals(2, periodSamplerCreations.get());
+                        assertUncachedValidatorOracle("view_alter", expected06);
+                    }
+
+                    // 4. Intermediate scan on 1h primes cache with (1, 'h') so the next step isolates unit only.
+                    // ALTER at 11:30 sets timerStartUs = 11:00; min(ownFloor=10:00, incomplete=11:00) = 10:00.
+                    execute("ALTER MATERIALIZED VIEW view_alter SET REFRESH MANUAL PERIOD (LENGTH 1h)");
+                    drainWalAndMatViewQueues();
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        final Record record = cursor.getRecord();
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(expected10, record.getTimestamp(1));
+                        Assert.assertFalse(cursor.hasNext());
+                        Assert.assertEquals(3, periodSamplerCreations.get());
+                        assertUncachedValidatorOracle("view_alter", expected10);
+                    }
+
+                    // 5. ALTER 1h -> 1d isolates cachedPeriodLengthUnit != periodLengthUnit:
+                    // ALTER at 11:30 sets timerStartUs = 00:00; a stale 1h sampler rounds 11:30 to 11:00
+                    // (min with ownFloor = 10:00) whereas a rebuilt 1d sampler returns 00:00.
+                    execute("ALTER MATERIALIZED VIEW view_alter SET REFRESH MANUAL PERIOD (LENGTH 1d)");
+                    drainWalAndMatViewQueues();
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        final Record record = cursor.getRecord();
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(expected00, record.getTimestamp(1));
+                        Assert.assertFalse(cursor.hasNext());
+                        Assert.assertEquals(4, periodSamplerCreations.get());
+                        assertUncachedValidatorOracle("view_alter", expected00);
+                    }
+                } finally {
+                    MatViewsFunctionFactory.setOnPeriodSamplerCreatedForTesting(null);
+                }
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
     }
 
     @Test
@@ -141,6 +238,175 @@ public class MatViewsFunctionBackfillCacheTest extends AbstractCairoTest {
                 } finally {
                     engine.setPoolListener(previousListener);
                 }
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testInterleavedNonLimitAndNonPeriodViewsDoNotEvictOrLeakPeriodSampler() throws Exception {
+        assertMemoryLeak(() -> {
+            setCurrentMicros(parseFloorPartialTimestamp("2024-09-10T08:00:00.000000Z"));
+            try {
+                execute("CREATE TABLE base_us (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO base_us VALUES ('a', 1.0, '2024-09-10T11:30:00.000000Z')");
+                drainWalQueue();
+
+                final long expected06 = parseFloorPartialTimestamp("2024-09-10T06:00:00.000000Z");
+                final long expected10 = parseFloorPartialTimestamp("2024-09-10T10:00:00.000000Z");
+
+                // Part A: a non-limit PERIOD (LENGTH 1d) view sits between two limit PERIOD (LENGTH 6h)
+                // views in DependentViewGraph iteration order. ViewsListCursor must not allocate or evict
+                // cachedPeriodSampler on the intervening non-limit view.
+                final ObjList<TableToken> order = new ObjList<>();
+                int pairsA = 0;
+                String first6h = null;
+                String last6h = null;
+                String intervening1d = null;
+                while (pairsA < 4 || intervening1d == null) {
+                    execute("CREATE MATERIALIZED VIEW vp_6h_" + pairsA + " REFRESH MANUAL DEFERRED PERIOD (LENGTH 6h) AS (SELECT sym, last(price) AS price, ts FROM base_us SAMPLE BY 1h) PARTITION BY DAY");
+                    execute("CREATE MATERIALIZED VIEW vp_1d_" + pairsA + " REFRESH MANUAL DEFERRED PERIOD (LENGTH 1d) AS (SELECT sym, last(price) AS price, ts FROM base_us SAMPLE BY 1h) PARTITION BY DAY");
+                    pairsA++;
+
+                    order.clear();
+                    engine.getDependentViewGraph().getViews(order);
+                    first6h = null;
+                    last6h = null;
+                    int first6hIdx = -1;
+                    int last6hIdx = -1;
+                    for (int i = 0, n = order.size(); i < n; i++) {
+                        final String name = order.getQuick(i).getTableName();
+                        if (name.startsWith("vp_6h_")) {
+                            if (first6h == null) {
+                                first6h = name;
+                                first6hIdx = i;
+                            }
+                            last6h = name;
+                            last6hIdx = i;
+                        }
+                    }
+                    intervening1d = null;
+                    if (first6hIdx >= 0 && last6hIdx > first6hIdx) {
+                        for (int i = first6hIdx + 1; i < last6hIdx; i++) {
+                            final String name = order.getQuick(i).getTableName();
+                            if (name.startsWith("vp_1d_")) {
+                                intervening1d = name;
+                                break;
+                            }
+                        }
+                    }
+                }
+                Assert.assertNotNull(first6h);
+                Assert.assertNotNull(last6h);
+                Assert.assertNotEquals(first6h, last6h);
+                Assert.assertNotNull("expected a non-limit 1d view between the two 6h limit views", intervening1d);
+
+                execute("ALTER MATERIALIZED VIEW " + first6h + " SET REFRESH LIMIT 1 HOUR");
+                execute("ALTER MATERIALIZED VIEW " + last6h + " SET REFRESH LIMIT 1 HOUR");
+                drainWalAndMatViewQueues();
+
+                setCurrentMicros(parseFloorPartialTimestamp("2024-09-10T11:30:00.000000Z"));
+
+                final ReaderBorrowCounter borrows = new ReaderBorrowCounter();
+                final AtomicInteger periodSamplerCreations = new AtomicInteger();
+                final PoolListener previousListener = engine.getPoolListener();
+                engine.setPoolListener(borrows);
+                MatViewsFunctionFactory.setOnPeriodSamplerCreatedForTesting(periodSamplerCreations::incrementAndGet);
+                try {
+                    final Map<String, Long> rows = scanBackfillMaxTs("SELECT view_name, backfill_max_ts FROM materialized_views()");
+                    Assert.assertEquals(pairsA * 2, rows.size());
+                    for (Map.Entry<String, Long> entry : rows.entrySet()) {
+                        if (entry.getKey().equals(first6h) || entry.getKey().equals(last6h)) {
+                            Assert.assertEquals(expected06, entry.getValue().longValue());
+                        } else {
+                            Assert.assertEquals(Numbers.LONG_NULL, entry.getValue().longValue());
+                        }
+                    }
+                    Assert.assertEquals(1, periodSamplerCreations.get());
+                    Assert.assertEquals(1, borrows.borrowsFor("base_us"));
+                    Assert.assertEquals(1, borrows.totalBorrows());
+                } finally {
+                    MatViewsFunctionFactory.setOnPeriodSamplerCreatedForTesting(null);
+                    engine.setPoolListener(previousListener);
+                }
+
+                // Cross-check without the test listener installed (covers listener == null path) and
+                // against the uncached validator oracle.
+                final Map<String, Long> rowsNoListener = scanBackfillMaxTs("SELECT view_name, backfill_max_ts FROM materialized_views()");
+                Assert.assertEquals(expected06, rowsNoListener.get(first6h).longValue());
+                Assert.assertEquals(expected06, rowsNoListener.get(last6h).longValue());
+                Assert.assertEquals(Numbers.LONG_NULL, rowsNoListener.get(intervening1d).longValue());
+                assertUncachedValidatorOracle(first6h, expected06);
+                assertUncachedValidatorOracle(last6h, expected06);
+                assertUncachedValidatorOracle(intervening1d, Numbers.LONG_NULL);
+
+                for (int i = 0; i < pairsA; i++) {
+                    execute("DROP MATERIALIZED VIEW vp_6h_" + i);
+                    execute("DROP MATERIALIZED VIEW vp_1d_" + i);
+                }
+                drainWalQueue();
+
+                // Part B: a non-PERIOD limit view sits between two limit PERIOD (LENGTH 6h) views in
+                // DependentViewGraph iteration order. ViewsListCursor must reset periodSampler to null
+                // on the non-PERIOD view (returning ownFloor 10:00, not 06:00) without evicting cachedPeriodSampler.
+                setCurrentMicros(parseFloorPartialTimestamp("2024-09-10T08:00:00.000000Z"));
+                int pairsB = 0;
+                String interveningNoPeriod = null;
+                while (pairsB < 4 || interveningNoPeriod == null) {
+                    execute("CREATE MATERIALIZED VIEW vp2_6h_" + pairsB + " REFRESH MANUAL DEFERRED PERIOD (LENGTH 6h) AS (SELECT sym, last(price) AS price, ts FROM base_us SAMPLE BY 1h) PARTITION BY DAY");
+                    execute("CREATE MATERIALIZED VIEW v_noper_" + pairsB + " REFRESH MANUAL DEFERRED AS (SELECT sym, last(price) AS price, ts FROM base_us SAMPLE BY 1h) PARTITION BY DAY");
+                    execute("ALTER MATERIALIZED VIEW vp2_6h_" + pairsB + " SET REFRESH LIMIT 1 HOUR");
+                    execute("ALTER MATERIALIZED VIEW v_noper_" + pairsB + " SET REFRESH LIMIT 1 HOUR");
+                    pairsB++;
+
+                    order.clear();
+                    engine.getDependentViewGraph().getViews(order);
+                    int firstIdx = -1;
+                    int lastIdx = -1;
+                    for (int i = 0, n = order.size(); i < n; i++) {
+                        if (order.getQuick(i).getTableName().startsWith("vp2_6h_")) {
+                            if (firstIdx < 0) {
+                                firstIdx = i;
+                            }
+                            lastIdx = i;
+                        }
+                    }
+                    interveningNoPeriod = null;
+                    if (firstIdx >= 0 && lastIdx > firstIdx) {
+                        for (int i = firstIdx + 1; i < lastIdx; i++) {
+                            final String name = order.getQuick(i).getTableName();
+                            if (name.startsWith("v_noper_")) {
+                                interveningNoPeriod = name;
+                                break;
+                            }
+                        }
+                    }
+                }
+                drainWalAndMatViewQueues();
+                Assert.assertNotNull("expected a non-PERIOD limit view between two 6h PERIOD limit views", interveningNoPeriod);
+
+                setCurrentMicros(parseFloorPartialTimestamp("2024-09-10T11:30:00.000000Z"));
+
+                periodSamplerCreations.set(0);
+                MatViewsFunctionFactory.setOnPeriodSamplerCreatedForTesting(periodSamplerCreations::incrementAndGet);
+                try {
+                    final Map<String, Long> rows = scanBackfillMaxTs("SELECT view_name, backfill_max_ts FROM materialized_views()");
+                    Assert.assertEquals(pairsB * 2, rows.size());
+                    for (Map.Entry<String, Long> entry : rows.entrySet()) {
+                        if (entry.getKey().startsWith("vp2_6h_")) {
+                            Assert.assertEquals("PERIOD 6h view " + entry.getKey(), expected06, entry.getValue().longValue());
+                        } else {
+                            Assert.assertEquals("non-PERIOD view " + entry.getKey(), expected10, entry.getValue().longValue());
+                        }
+                    }
+                    Assert.assertEquals(1, periodSamplerCreations.get());
+                } finally {
+                    MatViewsFunctionFactory.setOnPeriodSamplerCreatedForTesting(null);
+                }
+
+                assertUncachedValidatorOracle("vp2_6h_0", expected06);
+                assertUncachedValidatorOracle(interveningNoPeriod, expected10);
             } finally {
                 setCurrentMicros(-1);
             }
@@ -620,6 +886,155 @@ public class MatViewsFunctionBackfillCacheTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPeriodSamplerKeyFieldsEachInvalidateIndividually() throws Exception {
+        // Isolates every key field of cachedPeriodSampler (periodLength, periodLengthUnit) in 2-view
+        // pairs guaranteed to visit both views adjacently in either DependentViewGraph hash order,
+        // and verifies cache hits when the key matches across differing non-key view attributes.
+        assertMemoryLeak(() -> {
+            setCurrentMicros(parseFloorPartialTimestamp("2024-09-10T08:00:00.000000Z"));
+            try {
+                execute("CREATE TABLE base_us (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("CREATE TABLE base_ns (sym SYMBOL, price DOUBLE, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO base_us VALUES ('a', 1.0, '2024-09-10T11:30:00.000000Z')");
+                execute("INSERT INTO base_ns VALUES ('a', 1.0, '2024-09-10T11:30:00.000000Z')");
+                drainWalQueue();
+
+                // 1a. Length differs (3h vs 6h), unit matches ('h'): both hash orders produce wrong
+                // backfill_max_ts if cachedPeriodLength != periodLength is dropped.
+                assertTwoViewPeriodSamplerCount(
+                        "base_us", "PERIOD (LENGTH 3h)", "2024-09-10T09:00:00.000000Z",
+                        "base_us", "PERIOD (LENGTH 6h)", "2024-09-10T06:00:00.000000Z",
+                        2,
+                        1
+                );
+                // 1b. Length differs (1h vs 6h), unit matches ('h').
+                assertTwoViewPeriodSamplerCount(
+                        "base_us", "PERIOD (LENGTH 1h)", "2024-09-10T10:00:00.000000Z",
+                        "base_us", "PERIOD (LENGTH 6h)", "2024-09-10T06:00:00.000000Z",
+                        2,
+                        1
+                );
+                // 2. Unit differs (1h vs 1d), length matches (1): both hash orders produce wrong
+                // backfill_max_ts if cachedPeriodLengthUnit != periodLengthUnit is dropped.
+                assertTwoViewPeriodSamplerCount(
+                        "base_us", "PERIOD (LENGTH 1h)", "2024-09-10T10:00:00.000000Z",
+                        "base_us", "PERIOD (LENGTH 1d)", "2024-09-10T00:00:00.000000Z",
+                        2,
+                        1
+                );
+                // 3. Both key fields match (6h vs 6h) -> period sampler cache hit (1 allocation).
+                // Detects deleting cachedPeriodLength = periodLength or cachedPeriodLengthUnit = periodLengthUnit.
+                assertTwoViewPeriodSamplerCount(
+                        "base_us", "PERIOD (LENGTH 6h)", "2024-09-10T06:00:00.000000Z",
+                        "base_us", "PERIOD (LENGTH 6h)", "2024-09-10T06:00:00.000000Z",
+                        1,
+                        1
+                );
+                // 4. Period key matches (6h vs 6h) across TIMESTAMP vs TIMESTAMP_NS base tables ->
+                // period sampler cache hit (micros grid is driver-independent), bucket sampler invalidates (2).
+                assertTwoViewPeriodSamplerCount(
+                        "base_us", "PERIOD (LENGTH 6h)", "2024-09-10T06:00:00.000000Z",
+                        "base_ns", "PERIOD (LENGTH 6h)", "2024-09-10T06:00:00.000000Z",
+                        1,
+                        2
+                );
+                // 5. Period key matches (6h vs 6h) across differing TIME ZONE and DELAY ->
+                // period sampler cache hit with distinct exact cutoffs (UTC 06:00 vs Berlin+4h delay 04:00).
+                assertTwoViewPeriodSamplerCount(
+                        "base_us", "PERIOD (LENGTH 6h)", "2024-09-10T06:00:00.000000Z",
+                        "base_us", "PERIOD (LENGTH 6h TIME ZONE 'Europe/Berlin' DELAY 4h)", "2024-09-10T04:00:00.000000Z",
+                        1,
+                        1
+                );
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testPeriodSamplerNotAllocatedForNonLimitOrWallClockViews() throws Exception {
+        assertMemoryLeak(() -> {
+            setCurrentMicros(parseFloorPartialTimestamp("2024-09-10T08:00:00.000000Z"));
+            try {
+                execute("CREATE TABLE base_us (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO base_us VALUES ('a', 1.0, '2024-09-10T11:30:00.000000Z')");
+                drainWalQueue();
+                execute("CREATE MATERIALIZED VIEW view_p6h REFRESH MANUAL DEFERRED PERIOD (LENGTH 6h) AS (SELECT sym, last(price) AS price, ts FROM base_us SAMPLE BY 1h) PARTITION BY DAY");
+                execute("CREATE MATERIALIZED VIEW view_p1d REFRESH MANUAL DEFERRED PERIOD (LENGTH 1d) AS (SELECT sym, last(price) AS price, ts FROM base_us SAMPLE BY 1h) PARTITION BY DAY");
+                drainWalAndMatViewQueues();
+
+                setCurrentMicros(parseFloorPartialTimestamp("2024-09-10T11:30:00.000000Z"));
+
+                final ReaderBorrowCounter borrows = new ReaderBorrowCounter();
+                final AtomicInteger periodSamplerCreations = new AtomicInteger();
+                final AtomicInteger bucketSamplerCreations = new AtomicInteger();
+                final PoolListener previousListener = engine.getPoolListener();
+
+                // Part A: PERIOD views without REFRESH LIMIT must skip period sampler, bucket sampler, and reader borrows.
+                engine.setPoolListener(borrows);
+                MatViewsFunctionFactory.setOnPeriodSamplerCreatedForTesting(periodSamplerCreations::incrementAndGet);
+                MatViewsFunctionFactory.setOnBucketSamplerCreatedForTesting(bucketSamplerCreations::incrementAndGet);
+                try {
+                    assertQuery("SELECT view_name, backfill_max_ts FROM materialized_views() ORDER BY view_name")
+                            .noLeakCheck()
+                            .returns("""
+                                    view_name\tbackfill_max_ts
+                                    view_p1d\t
+                                    view_p6h\t
+                                    """);
+                    Assert.assertEquals(0, periodSamplerCreations.get());
+                    Assert.assertEquals(0, bucketSamplerCreations.get());
+                    Assert.assertEquals(0, borrows.totalBorrows());
+                } finally {
+                    MatViewsFunctionFactory.setOnPeriodSamplerCreatedForTesting(null);
+                    MatViewsFunctionFactory.setOnBucketSamplerCreatedForTesting(null);
+                    engine.setPoolListener(previousListener);
+                }
+                assertUncachedValidatorOracle("view_p6h", Numbers.LONG_NULL);
+                assertUncachedValidatorOracle("view_p1d", Numbers.LONG_NULL);
+
+                // Part B: PERIOD views with REFRESH LIMIT and wall-clock escape hatch enabled must also skip all allocations.
+                execute("ALTER MATERIALIZED VIEW view_p6h SET REFRESH LIMIT 1 HOUR");
+                execute("ALTER MATERIALIZED VIEW view_p1d SET REFRESH LIMIT 1 HOUR");
+                drainWalAndMatViewQueues();
+
+                setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_LIMIT_WALL_CLOCK_ENABLED, "true");
+                try {
+                    borrows.reset();
+                    periodSamplerCreations.set(0);
+                    bucketSamplerCreations.set(0);
+                    engine.setPoolListener(borrows);
+                    MatViewsFunctionFactory.setOnPeriodSamplerCreatedForTesting(periodSamplerCreations::incrementAndGet);
+                    MatViewsFunctionFactory.setOnBucketSamplerCreatedForTesting(bucketSamplerCreations::incrementAndGet);
+                    try {
+                        assertQuery("SELECT view_name, backfill_max_ts FROM materialized_views() ORDER BY view_name")
+                                .noLeakCheck()
+                                .returns("""
+                                        view_name\tbackfill_max_ts
+                                        view_p1d\t
+                                        view_p6h\t
+                                        """);
+                        Assert.assertEquals(0, periodSamplerCreations.get());
+                        Assert.assertEquals(0, bucketSamplerCreations.get());
+                        Assert.assertEquals(0, borrows.totalBorrows());
+                    } finally {
+                        MatViewsFunctionFactory.setOnPeriodSamplerCreatedForTesting(null);
+                        MatViewsFunctionFactory.setOnBucketSamplerCreatedForTesting(null);
+                        engine.setPoolListener(previousListener);
+                    }
+                    assertUncachedValidatorOracle("view_p6h", Numbers.LONG_NULL);
+                    assertUncachedValidatorOracle("view_p1d", Numbers.LONG_NULL);
+                } finally {
+                    setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_LIMIT_WALL_CLOCK_ENABLED, "false");
+                }
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testReaderPoolExhaustionFallsBackOncePerPassAndRecovers() throws Exception {
         assertMemoryLeak(() -> {
             setCurrentMicros(parseFloorPartialTimestamp("2024-09-10T14:30:00.000000Z"));
@@ -800,6 +1215,12 @@ public class MatViewsFunctionBackfillCacheTest extends AbstractCairoTest {
                         "base_us", "SAMPLE BY 1d ALIGN TO CALENDAR TIME ZONE 'America/New_York'", "2024-09-10T04:00:00.000000Z",
                         2
                 );
+                // 4b. Two distinct non-null named timezones (America/New_York vs Europe/Berlin).
+                assertTwoViewSamplerCount(
+                        "base_us", "SAMPLE BY 1d ALIGN TO CALENDAR TIME ZONE 'America/New_York'", "2024-09-10T04:00:00.000000Z",
+                        "base_us", "SAMPLE BY 1d ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'", "2024-09-09T22:00:00.000000Z",
+                        2
+                );
                 // 5. Fixed offset differs (00:15 vs 00:30), driver/interval/unit/tzRules match.
                 assertTwoViewSamplerCount(
                         "base_us", "SAMPLE BY 1h ALIGN TO CALENDAR WITH OFFSET '00:15'", "2024-09-10T13:15:00.000000Z",
@@ -949,6 +1370,50 @@ public class MatViewsFunctionBackfillCacheTest extends AbstractCairoTest {
         Assert.assertEquals("oracle mismatch for " + viewName, expectedBackfillMaxTs, rows.get(viewName).longValue());
     }
 
+    private void assertTwoViewPeriodSamplerCount(
+            String base1,
+            String period1,
+            String expected1,
+            String base2,
+            String period2,
+            String expected2,
+            int expectedPeriodSamplerCreations,
+            int expectedBucketSamplerCreations
+    ) throws Exception {
+        setCurrentMicros(parseFloorPartialTimestamp("2024-09-10T08:00:00.000000Z"));
+        execute("CREATE MATERIALIZED VIEW pair_p1 REFRESH MANUAL DEFERRED " + period1 + " AS (SELECT sym, last(price) AS price, ts FROM " + base1 + " SAMPLE BY 1h) PARTITION BY DAY");
+        execute("CREATE MATERIALIZED VIEW pair_p2 REFRESH MANUAL DEFERRED " + period2 + " AS (SELECT sym, last(price) AS price, ts FROM " + base2 + " SAMPLE BY 1h) PARTITION BY DAY");
+        execute("ALTER MATERIALIZED VIEW pair_p1 SET REFRESH LIMIT 1 HOUR");
+        execute("ALTER MATERIALIZED VIEW pair_p2 SET REFRESH LIMIT 1 HOUR");
+        drainWalAndMatViewQueues();
+
+        setCurrentMicros(parseFloorPartialTimestamp("2024-09-10T11:30:00.000000Z"));
+
+        final long expectedTs1 = parseFloorPartialTimestamp(expected1);
+        final long expectedTs2 = parseFloorPartialTimestamp(expected2);
+        final AtomicInteger periodSamplerCreations = new AtomicInteger();
+        final AtomicInteger bucketSamplerCreations = new AtomicInteger();
+        MatViewsFunctionFactory.setOnPeriodSamplerCreatedForTesting(periodSamplerCreations::incrementAndGet);
+        MatViewsFunctionFactory.setOnBucketSamplerCreatedForTesting(bucketSamplerCreations::incrementAndGet);
+        try {
+            final Map<String, Long> rows = scanBackfillMaxTs("SELECT view_name, backfill_max_ts FROM materialized_views()");
+            Assert.assertEquals(2, rows.size());
+            Assert.assertEquals(expectedTs1, rows.get("pair_p1").longValue());
+            Assert.assertEquals(expectedTs2, rows.get("pair_p2").longValue());
+            Assert.assertEquals(expectedPeriodSamplerCreations, periodSamplerCreations.get());
+            Assert.assertEquals(expectedBucketSamplerCreations, bucketSamplerCreations.get());
+
+            assertUncachedValidatorOracle("pair_p1", expectedTs1);
+            assertUncachedValidatorOracle("pair_p2", expectedTs2);
+        } finally {
+            MatViewsFunctionFactory.setOnPeriodSamplerCreatedForTesting(null);
+            MatViewsFunctionFactory.setOnBucketSamplerCreatedForTesting(null);
+            execute("DROP MATERIALIZED VIEW pair_p1");
+            execute("DROP MATERIALIZED VIEW pair_p2");
+            drainWalQueue();
+        }
+    }
+
     private void assertTwoViewSamplerCount(
             String base1,
             String sample1,
@@ -978,6 +1443,18 @@ public class MatViewsFunctionBackfillCacheTest extends AbstractCairoTest {
             execute("DROP MATERIALIZED VIEW pair_v2");
             drainWalQueue();
         }
+    }
+
+    private void assertUncachedValidatorOracle(String viewName, long expectedBackfillMaxTs) {
+        final TableToken viewToken = engine.verifyTableName(viewName);
+        final MatViewDefinition def = engine.getDependentViewGraph().getViewDefinition(viewToken);
+        Assert.assertNotNull("missing definition for " + viewName, def);
+        final MatViewState state = engine.getMatViewStateStore().getViewState(viewToken);
+        final long floor = MatViewBackfillValidator.computeFrozenBoundaryBucketFloor(engine, def, state);
+        final long actual = floor == Numbers.LONG_NULL
+                ? Numbers.LONG_NULL
+                : def.getBaseTableTimestampDriver().toMicros(floor);
+        Assert.assertEquals("uncached validator oracle mismatch for " + viewName, expectedBackfillMaxTs, actual);
     }
 
     private int countBaseSwitches() {
