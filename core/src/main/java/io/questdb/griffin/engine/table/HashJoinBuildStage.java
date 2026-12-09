@@ -597,16 +597,9 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
     @Override
     public void clear() {
         Throwable failure = null;
+        // buildFilterContext.clear() below releases the build WHERE filters.
         if (isBuildFiltersInitialized) {
             isBuildFiltersInitialized = false;
-            Function ownerBuildFilter = buildFilterContext.getFilter(-1);
-            failure = cursorClosed(failure, ownerBuildFilter);
-            for (int i = 0, n = buildFilterContext.getPerWorkerMemoryPools().size(); i < n; i++) {
-                Function workerBuildFilter = buildFilterContext.getFilter(i);
-                if (workerBuildFilter != ownerBuildFilter) {
-                    failure = cursorClosed(failure, workerBuildFilter);
-                }
-            }
             // An execution that does not run the build ON filter left it and its copies alone.
             if (isBuildOnFilterActive) {
                 failure = cursorClosed(failure, buildOnFilter);

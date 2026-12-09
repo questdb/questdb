@@ -74,6 +74,8 @@ public class AsyncFilterContext implements Closeable, Mutable {
     private final ObjList<Function> perWorkerFilters;
     private final ObjList<PageFrameMemoryPool> perWorkerMemoryPools;
     private final ObjList<SelectivityStats> perWorkerSelectivityStats;
+    // True from initFilters() until clear() releases what the filters' init() built
+    private boolean isFiltersInitialized;
 
     AsyncFilterContext(
             CairoConfiguration configuration,
@@ -178,6 +180,14 @@ public class AsyncFilterContext implements Closeable, Mutable {
         resetCapacity(perWorkerFilteredRows);
         resetCapacity(perWorkerDataAddresses);
         resetCapacity(perWorkerAuxAddresses);
+        if (isFiltersInitialized) {
+            isFiltersInitialized = false;
+            // The owning atom clears this context only once no task runs, so no worker still
+            // reads a filter copy here.
+            Throwable cleanupFailure = Function.cursorClosedBestEffort(null, ownerFilter);
+            cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, perWorkerFilters);
+            CairoException.rethrowCleanupFailure(cleanupFailure);
+        }
     }
 
     @Override
@@ -302,6 +312,9 @@ public class AsyncFilterContext implements Closeable, Mutable {
     }
 
     public void initFilters(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+        // set before the calls, so the next clear() also releases the filters that a failed init()
+        // left initialized
+        isFiltersInitialized = true;
         if (ownerFilter != null) {
             ownerFilter.init(symbolTableSource, executionContext);
         }

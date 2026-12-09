@@ -110,7 +110,6 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
     private boolean isCountedByKey;
     // True when the open cursor's reducers count one pair per probe row that finds its key.
     private boolean isCountedByMatch;
-    private boolean isFiltersInitialized;
     private boolean isFunctionsInitialized;
     private long pairsPerCheck;
     private GroupByShardingContext shardingContext;
@@ -195,17 +194,7 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
                 failure = th;
             }
         }
-        if (isFiltersInitialized) {
-            isFiltersInitialized = false;
-            Function ownerFilter = filterContext.getFilter(-1);
-            failure = cursorClosed(failure, ownerFilter);
-            for (int i = 0; i < slots.size() - 1; i++) {
-                Function workerFilter = filterContext.getFilter(i);
-                if (workerFilter != ownerFilter) {
-                    failure = cursorClosed(failure, workerFilter);
-                }
-            }
-        }
+        // filterContext.clear() below releases its own filters, and the stage releases the build ones
         for (int i = 0; i < slots.size(); i++) {
             try {
                 slots.getQuick(i).clear(functions.getUpdater(i - 1));
@@ -411,7 +400,6 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
                 }
                 slot.bindSymbols(symbolTableSource, buildSymbols);
             }
-            isFiltersInitialized = true;
             filterContext.initFilters(symbolTableSource, executionContext);
             isFunctionsInitialized = true;
             // A slot resolves a function's symbol tables through the two open scans, so the
@@ -445,17 +433,6 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
         }
         if (failure != th) {
             failure.addSuppressed(th);
-        }
-        return failure;
-    }
-
-    private static Throwable cursorClosed(Throwable failure, Function function) {
-        if (function != null) {
-            try {
-                function.cursorClosed();
-            } catch (Throwable th) {
-                return addFailure(failure, th);
-            }
         }
         return failure;
     }

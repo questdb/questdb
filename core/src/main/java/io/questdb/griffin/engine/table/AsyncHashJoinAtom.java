@@ -228,8 +228,6 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
     private boolean isJoinFilterInitialized;
     // True when the execution's probe scan runs backward.
     private boolean isProbeDescending;
-    // True from the moment init() initializes the probe filter until clear() releases it.
-    private boolean isProbeFilterInitialized;
     // True when the execution's probe input has a filter, whose kept rows the tasks join.
     private boolean isProbeFiltered;
     // True when the execution hashes the left input and streams the right one.
@@ -434,18 +432,8 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
                 failure = cursorClosed(failure, stageSpec.getPostFilter(-1), stageSpec.getWorkerPostFilters());
             }
         }
-        if (isProbeFilterInitialized) {
-            isProbeFilterInitialized = false;
-            final Function ownerFilter = probeFilterContext.getFilter(-1);
-            failure = HashJoinBuildStage.cursorClosed(failure, ownerFilter);
-            for (int i = 0; i < workerCount; i++) {
-                final Function workerFilter = probeFilterContext.getFilter(i);
-                if (workerFilter != ownerFilter) {
-                    failure = HashJoinBuildStage.cursorClosed(failure, workerFilter);
-                }
-            }
-        }
-        // The filter context's lists shrink back to their initial capacity for the next execution.
+        // The filter context releases its filters, and its lists shrink back to their initial
+        // capacity for the next execution.
         failure = Misc.clearBestEffort(failure, probeFilterContext);
         failure = Misc.clearBestEffort(failure, ring);
         rowCappedFrame = -1;
@@ -679,7 +667,6 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
         }
         // The workers' copies of the probe filter take symbol tables of their own, and the bind
         // variables of a compiled filter go to its bind variable memory, for this execution's values.
-        isProbeFilterInitialized = true;
         probeFilterContext.initFilters(symbolTableSource, executionContext);
         // The stages' filters read the joined row, whose columns resolve their symbol tables through
         // the open probe scan and the stages' open build scans; each worker's copies take tables of
