@@ -49,6 +49,7 @@ import io.questdb.cairo.vm.api.MemoryR;
 import io.questdb.griffin.PriorityMetadata;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.NullIncludingSymbolTable;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.columns.ColumnFunction;
 import io.questdb.griffin.engine.functions.columns.SymbolColumn;
@@ -167,6 +168,11 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
                 return symbolMapReader.getSymbolValuesColumn() != null && symbolMapReader.getSymbolOffsetsColumn() != null
                         ? symbolMapReader
                         : null;
+            }
+            if (symbolTable instanceof NullIncludingSymbolTable nullIncluding) {
+                // follow valueTable, not delegate, so computed SymbolFunctions stay STRING
+                symbolTable = nullIncluding.getValueTable();
+                continue;
             }
             final SymbolMapReaderImpl viewedReader = SymbolMapReaderImpl.getViewedReader(symbolTable);
             if (viewedReader != null) {

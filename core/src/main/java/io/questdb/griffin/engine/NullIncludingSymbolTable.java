@@ -138,6 +138,10 @@ public final class NullIncludingSymbolTable implements StaticSymbolTable, QuietC
         return delegate.getSymbolTableGeneration();
     }
 
+    public @Nullable SymbolTable getValueTable() {
+        return valueTable;
+    }
+
     @Override
     public int keyOf(CharSequence value) {
         return delegate.keyOf(value);

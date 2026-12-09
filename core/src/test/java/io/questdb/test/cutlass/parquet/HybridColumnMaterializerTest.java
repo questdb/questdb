@@ -33,10 +33,12 @@ import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.vm.MemoryCARWImpl;
 import io.questdb.cairo.vm.api.MemoryR;
 import io.questdb.cutlass.parquet.HybridColumnMaterializer;
+import io.questdb.griffin.engine.NullIncludingSymbolTable;
 import io.questdb.griffin.engine.functions.columns.SymbolColumn;
 import io.questdb.griffin.engine.groupby.MapSymbolColumn;
 import io.questdb.std.DirectLongList;
@@ -93,6 +95,36 @@ public class HybridColumnMaterializerTest extends AbstractCairoTest {
         // A cursor that serves no symbol tables gives the export no symbol map to resolve keys through, so the export
         // writes its static SYMBOL column as STRING, from the text of each row.
         assertMemoryLeak(() -> assertSymbolWrittenAsText(null));
+    }
+
+    @Test
+    public void testNullIncludingSymbolTableUnwrapsValueTable() throws Exception {
+        // The export unwraps NullIncludingSymbolTable through its valueTable, not its delegate, so
+        // pass-through columns stay SYMBOL while non-static references and maps without memory write STRING.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (sym SYMBOL)");
+            execute("INSERT INTO t VALUES ('a'), ('b')");
+            try (
+                    RecordCursorFactory factory = select("SELECT sym FROM t");
+                    RecordCursor tableCursor = factory.getCursor(sqlExecutionContext)
+            ) {
+                final StaticSymbolTable tableSymbolMap = (StaticSymbolTable) tableCursor.getSymbolTable(0);
+                assertSymbolKept(new NullIncludingSymbolTable(tableSymbolMap, false), tableSymbolMap);
+
+                final StaticSymbolTable tableSymbolView = (StaticSymbolTable) tableCursor.newSymbolTable(0);
+                assertSymbolKept(new NullIncludingSymbolTable(tableSymbolView, false), tableSymbolMap);
+
+                final SymbolColumn staticColumn = new SymbolColumn(0, true);
+                staticColumn.init(tableCursor, sqlExecutionContext);
+                assertSymbolKept(new NullIncludingSymbolTable(tableSymbolMap, staticColumn, false), tableSymbolMap);
+
+                final SymbolColumn dynamicColumn = new SymbolColumn(0, false);
+                dynamicColumn.init(tableCursor, sqlExecutionContext);
+                assertSymbolWrittenAsText(new NullIncludingSymbolTable(tableSymbolMap, dynamicColumn, false));
+
+                assertSymbolWrittenAsText(new NullIncludingSymbolTable(EmptySymbolMapReader.INSTANCE, false));
+            }
+        });
     }
 
     @Test

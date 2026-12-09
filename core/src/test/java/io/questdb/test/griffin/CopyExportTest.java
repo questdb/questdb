@@ -1328,6 +1328,7 @@ public class CopyExportTest extends AbstractCairoTest {
                     new SymbolExportShape("SELECT t.sym, t.k, x.x FROM sym_src t CROSS JOIN long_sequence(2) x", 0, 1),
                     new SymbolExportShape("SELECT t.sym, d.sym dsym, t.v, d.w FROM sym_src t JOIN sym_dim d ON t.sym = d.sym", 0, 1),
                     new SymbolExportShape("SELECT t.sym, d.sym dsym, t.v, d.w FROM sym_src t LEFT JOIN sym_dim d ON t.sym = d.sym", 0, 1),
+                    new SymbolExportShape("SELECT t.sym, d.sym dsym, t.v, d.w1 FROM sym_src t LEFT JOIN (SELECT sym, w + 1 w1 FROM sym_dim) d ON t.sym = d.sym", 0, 1),
                     new SymbolExportShape("SELECT t.sym, d.sym dsym, t.v, d.w FROM sym_src t RIGHT JOIN sym_dim d ON t.sym = d.sym", 0, 1),
                     new SymbolExportShape("SELECT t.sym, d.sym dsym, t.v, d.w FROM sym_src t FULL JOIN sym_dim d ON t.sym = d.sym", 0, 1),
                     new SymbolExportShape("SELECT t.ts, t.sym, d.sym dsym FROM sym_src t ASOF JOIN sym_dim d", 1, 2),
@@ -1354,6 +1355,7 @@ public class CopyExportTest extends AbstractCairoTest {
                     new SymbolExportShape("SELECT sym, count() c FROM sym_src", 0),
                     new SymbolExportShape("SELECT sym AS s, count() c FROM sym_src", 0),
                     new SymbolExportShape("SELECT d.sym dsym, count() c FROM sym_src t ASOF JOIN sym_dim d ON (sym)", 0),
+                    new SymbolExportShape("SELECT d.sym dsym, count() c FROM sym_src t LEFT JOIN sym_dim d ON t.sym = d.sym GROUP BY d.sym", 0),
                     new SymbolExportShape("SELECT DISTINCT sym FROM sym_src", 0),
                     new SymbolExportShape("SELECT DISTINCT sym, k FROM sym_src", 0, 1),
                     new SymbolExportShape("SELECT DISTINCT p FROM pidx", 0),
@@ -1390,6 +1392,8 @@ public class CopyExportTest extends AbstractCairoTest {
                     SymbolExportShape.string("SELECT lag(sym, 0) OVER (ORDER BY ts) l, ts FROM sym_src", 0),
                     new SymbolExportShape("SELECT t.ts, t.sym, first(p.sym) fp FROM sym_src t WINDOW JOIN sym_dim p RANGE BETWEEN 1 hour PRECEDING AND 1 hour FOLLOWING", new int[]{1}, new int[]{2}),
                     SymbolExportShape.string("SELECT fs, count() c FROM (SELECT ts, first(sym) fs FROM sym_src SAMPLE BY 12h FILL(NULL))", 0),
+                    new SymbolExportShape("SELECT t.sym, d.l FROM sym_src t LEFT JOIN (SELECT w, lag(sym, 0) OVER (ORDER BY ts) l FROM sym_dim) d ON t.v = d.w", new int[]{0}, new int[]{1}),
+                    new SymbolExportShape("SELECT t.sym, d.f FROM sym_src t LEFT JOIN (SELECT w, first(sym) f FROM sym_dim GROUP BY w) d ON t.v = d.w", new int[]{0}, new int[]{1}),
                     // STRING: a join side that the optimizer made an empty table, whose symbol map has no memory
                     new SymbolExportShape("SELECT t.sym, e.sym esym FROM sym_src t LEFT JOIN (SELECT * FROM sym_dim WHERE 1 = 2) e ON t.v = e.w", new int[]{0}, new int[]{1})
             };
