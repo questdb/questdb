@@ -48,49 +48,49 @@ public class QwpSchemaSenderRecoveryE2ETest extends AbstractQwpWebSocketTest {
         File sfRoot = temp.newFolder("qwp-schema-sender-recovery");
 
         runInContext(port -> {
-                long fsn;
-                byte[] publishedFrame;
-                try (DataGate gate = new DataGate(port, true)) {
-                    try (ChildProcess child = new ChildProcess(startProducer(gate.getPort(), sfRoot, TABLE, "single"))) {
-                        String published = child.awaitLine("PUBLISHED ", 15_000);
-                        fsn = Long.parseLong(published.substring("PUBLISHED ".length()));
-                        Assert.assertTrue("child did not publish an SF frame", fsn >= 0);
-                        Assert.assertTrue("gate did not capture the schema data frame",
-                                gate.awaitData(15, TimeUnit.SECONDS));
-                        publishedFrame = gate.getDataFrame();
-                        assertQuery("select count() from " + TABLE)
-                                .noLeakCheck()
-                                .expectSize().noRandomAccess().returns("count\n0\n");
+            long fsn;
+            byte[] publishedFrame;
+            try (DataGate gate = new DataGate(port, true)) {
+                try (ChildProcess child = new ChildProcess(startProducer(gate.getPort(), sfRoot, TABLE, "single"))) {
+                    String published = child.awaitLine("PUBLISHED ", 15_000);
+                    fsn = Long.parseLong(published.substring("PUBLISHED ".length()));
+                    Assert.assertTrue("child did not publish an SF frame", fsn >= 0);
+                    Assert.assertTrue("gate did not capture the schema data frame",
+                            gate.awaitData(15, TimeUnit.SECONDS));
+                    publishedFrame = gate.getDataFrame();
+                    assertQuery("select count() from " + TABLE)
+                            .noLeakCheck()
+                            .expectSize().noRandomAccess().returns("count\n0\n");
 
-                        gate.beginClose();
-                        child.process.destroyForcibly();
-                        Assert.assertTrue("producer JVM did not terminate",
-                                child.process.waitFor(15, TimeUnit.SECONDS));
-                        Assert.assertNotEquals("producer must be killed, not exit cleanly", 0, child.process.exitValue());
-                    }
+                    gate.beginClose();
+                    child.process.destroyForcibly();
+                    Assert.assertTrue("producer JVM did not terminate",
+                            child.process.waitFor(15, TimeUnit.SECONDS));
+                    Assert.assertNotEquals("producer must be killed, not exit cleanly", 0, child.process.exitValue());
                 }
+            }
 
-                try (DataGate recoveryGate = new DataGate(port, false);
-                     Sender recovery = recoverySender(recoveryGate.getPort(), sfRoot)) {
-                    Assert.assertTrue("recovered frame was not ACKed",
-                            recovery.awaitAckedFsn(fsn, 30_000));
-                    Assert.assertTrue("recovery gate did not capture a table-bearing frame",
-                            recoveryGate.awaitData(15, TimeUnit.SECONDS));
-                    Assert.assertArrayEquals("persisted QWP bytes changed across process restart",
-                            publishedFrame, recoveryGate.getDataFrame());
-                }
+            try (DataGate recoveryGate = new DataGate(port, false);
+                 Sender recovery = recoverySender(recoveryGate.getPort(), sfRoot)) {
+                Assert.assertTrue("recovered frame was not ACKed",
+                        recovery.awaitAckedFsn(fsn, 30_000));
+                Assert.assertTrue("recovery gate did not capture a table-bearing frame",
+                        recoveryGate.awaitData(15, TimeUnit.SECONDS));
+                Assert.assertArrayEquals("persisted QWP bytes changed across process restart",
+                        publishedFrame, recoveryGate.getDataFrame());
+            }
 
-                drainWalQueue();
-                assertQuery("select marker, sym, id from " + TABLE + " order by marker")
-                        .noLeakCheck()
-                        .expectSize().returns("marker\tsym\tid\n"
-                                + "A\talpha\t123e4567-e89b-12d3-a456-426614174000\n"
-                                + "C\tgamma\t223e4567-e89b-12d3-a456-426614174001\n");
+            drainWalQueue();
+            assertQuery("select marker, sym, id from " + TABLE + " order by marker")
+                    .noLeakCheck()
+                    .expectSize().returns("marker\tsym\tid\n"
+                            + "A\talpha\t123e4567-e89b-12d3-a456-426614174000\n"
+                            + "C\tgamma\t223e4567-e89b-12d3-a456-426614174001\n");
 
-                try (Sender reopened = recoverySender(port, sfRoot)) {
-                    Assert.assertTrue("ACKed store-and-forward state did not drain", reopened.drain(15_000));
-                }
-                drainWalQueue();
+            try (Sender reopened = recoverySender(port, sfRoot)) {
+                Assert.assertTrue("ACKed store-and-forward state did not drain", reopened.drain(15_000));
+            }
+            drainWalQueue();
             assertQuery("select count() from " + TABLE)
                     .noLeakCheck()
                     .expectSize().noRandomAccess().returns("count\n2\n");
@@ -106,41 +106,41 @@ public class QwpSchemaSenderRecoveryE2ETest extends AbstractQwpWebSocketTest {
         File sfRoot = temp.newFolder("qwp-schema-sender-recovery-evolution");
 
         runInContext(port -> {
-                long fsn;
-                List<byte[]> publishedFrames;
-                try (DataGate gate = new DataGate(port, true, 2);
-                     ChildProcess child = new ChildProcess(startProducer(gate.getPort(), sfRoot, table, "evolution"))) {
-                    child.awaitLine("A_READY", 15_000);
-                    // Retype id from UUID to VARCHAR while row A is buffered; row B's rejection
-                    // triggers SCHEMA_CHANGED, so row C flushes row A as a UUID-typed frame and
-                    // publishes row C in a second VARCHAR-typed frame.
-                    execute("alter table " + table + " drop column id");
-                    execute("alter table " + table + " add column id varchar");
-                    child.send("CONTINUE");
-                    String published = child.awaitLine("PUBLISHED ", 15_000);
-                    fsn = Long.parseLong(published.substring("PUBLISHED ".length()));
-                    Assert.assertTrue(gate.awaitData(15, TimeUnit.SECONDS));
-                    publishedFrames = gate.getDataFrames();
-                    assertUuidTypedBlock(publishedFrames.get(0), 1);
-                    assertQuery("select count() from " + table).noLeakCheck().expectSize().noRandomAccess().returns("count\n0\n");
-                    gate.beginClose();
-                    child.process.destroyForcibly();
-                    Assert.assertTrue(child.process.waitFor(15, TimeUnit.SECONDS));
-                    Assert.assertNotEquals(0, child.process.exitValue());
-                }
+            long fsn;
+            List<byte[]> publishedFrames;
+            try (DataGate gate = new DataGate(port, true, 2);
+                 ChildProcess child = new ChildProcess(startProducer(gate.getPort(), sfRoot, table, "evolution"))) {
+                child.awaitLine("A_READY", 15_000);
+                // Retype id from UUID to VARCHAR while row A is buffered; row B's rejection
+                // triggers SCHEMA_CHANGED, so row C flushes row A as a UUID-typed frame and
+                // publishes row C in a second VARCHAR-typed frame.
+                execute("alter table " + table + " drop column id");
+                execute("alter table " + table + " add column id varchar");
+                child.send("CONTINUE");
+                String published = child.awaitLine("PUBLISHED ", 15_000);
+                fsn = Long.parseLong(published.substring("PUBLISHED ".length()));
+                Assert.assertTrue(gate.awaitData(15, TimeUnit.SECONDS));
+                publishedFrames = gate.getDataFrames();
+                assertUuidTypedBlock(publishedFrames.get(0), 1);
+                assertQuery("select count() from " + table).noLeakCheck().expectSize().noRandomAccess().returns("count\n0\n");
+                gate.beginClose();
+                child.process.destroyForcibly();
+                Assert.assertTrue(child.process.waitFor(15, TimeUnit.SECONDS));
+                Assert.assertNotEquals(0, child.process.exitValue());
+            }
 
-                try (DataGate recoveryGate = new DataGate(port, false, 2);
-                     Sender recovery = recoverySender(recoveryGate.getPort(), sfRoot)) {
-                    Assert.assertTrue(recovery.awaitAckedFsn(fsn, 30_000));
-                    Assert.assertTrue(recoveryGate.awaitData(15, TimeUnit.SECONDS));
-                    List<byte[]> recoveredFrames = recoveryGate.getDataFrames();
-                    Assert.assertEquals(publishedFrames.size(), recoveredFrames.size());
-                    for (int i = 0; i < publishedFrames.size(); i++) {
-                        Assert.assertArrayEquals(publishedFrames.get(i), recoveredFrames.get(i));
-                    }
+            try (DataGate recoveryGate = new DataGate(port, false, 2);
+                 Sender recovery = recoverySender(recoveryGate.getPort(), sfRoot)) {
+                Assert.assertTrue(recovery.awaitAckedFsn(fsn, 30_000));
+                Assert.assertTrue(recoveryGate.awaitData(15, TimeUnit.SECONDS));
+                List<byte[]> recoveredFrames = recoveryGate.getDataFrames();
+                Assert.assertEquals(publishedFrames.size(), recoveredFrames.size());
+                for (int i = 0; i < publishedFrames.size(); i++) {
+                    Assert.assertArrayEquals(publishedFrames.get(i), recoveredFrames.get(i));
                 }
-                drainWalQueue();
-                // The server converts the recovered UUID wire values into the retyped column.
+            }
+            drainWalQueue();
+            // The server converts the recovered UUID wire values into the retyped column.
             assertQuery("select marker, sym, id from " + table + " order by marker")
                     .noLeakCheck()
                     .expectSize().returns("marker\tsym\tid\n"

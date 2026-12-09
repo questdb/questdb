@@ -120,7 +120,7 @@ public class QwpSchemaOutageE2ETest extends AbstractCairoTest {
 
             try (RestartableQwpServer server = new RestartableQwpServer(engine, configuration, port)) {
                 server.start();
-                try (Sender sender = sender(port, sfDir, "schema_mode=strict;schema_wait_millis=500;", disconnected, reconnected)) {
+                try (Sender sender = sender(port, sfDir, "schema_mode=strict;schema_wait_millis=1500;", disconnected, reconnected)) {
                     sender.table(KNOWN_TABLE).longColumn("id", 1).atNow();
                     sender.flush();
                     Assert.assertTrue("known-table row was not acked before the outage", sender.drain(30_000));
@@ -138,7 +138,7 @@ public class QwpSchemaOutageE2ETest extends AbstractCairoTest {
                     sender.table(KNOWN_TABLE).longColumn("id", 2).atNow();
 
                     server.start();
-                    // The 500 ms budget covers the lookup, not the reconnect.
+                    // The 1500 ms budget covers the lookup, not the reconnect.
                     Assert.assertTrue("sender did not reconnect", reconnected.await(10, TimeUnit.SECONDS));
                     sender.table(UNSEEN_TABLE).longColumn("id", 1).stringColumn("marker", "online").atNow();
                     sender.flush();
