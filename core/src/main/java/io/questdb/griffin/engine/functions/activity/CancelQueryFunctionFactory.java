@@ -133,10 +133,45 @@ public class CancelQueryFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean isNonDeterministic() {
+            return queryIdFunc.isNonDeterministic();
+        }
+
+        @Override
+        public boolean isRandom() {
+            return queryIdFunc.isRandom();
+        }
+
+        @Override
+        public boolean isStableWithinExecution() {
+            return queryIdFunc.isStableWithinExecution();
+        }
+
+        @Override
+        public boolean isThreadSafe() {
+            return queryIdFunc.isThreadSafe();
+        }
+
+        @Override
         public void offerStateTo(Function that) {
             if (that instanceof Func other) {
                 queryIdFunc.offerStateTo(other.queryIdFunc);
             }
+        }
+
+        @Override
+        public boolean shouldMemoize() {
+            return queryIdFunc.shouldMemoize();
+        }
+
+        @Override
+        public boolean supportsParallelism() {
+            return queryIdFunc.supportsParallelism();
+        }
+
+        @Override
+        public boolean supportsRandomAccess() {
+            return queryIdFunc.supportsRandomAccess();
         }
 
         @Override

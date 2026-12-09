@@ -25,6 +25,7 @@
 package io.questdb.test.griffin;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
@@ -171,6 +172,11 @@ public class MemoizationTest extends AbstractCairoTest {
                 @Override
                 public Constness getConstness() {
                     return Constness.ROW;
+                }
+
+                @Override
+                public int getResultType(IntList argTypes) {
+                    return ColumnType.DOUBLE;
                 }
 
                 @Override

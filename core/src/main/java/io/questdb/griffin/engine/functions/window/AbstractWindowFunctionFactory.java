@@ -147,7 +147,7 @@ public abstract class AbstractWindowFunctionFactory implements FunctionFactory {
             case ColumnType.BYTE -> constant.getByteValue();
             case ColumnType.SHORT -> constant.getShortValue();
             case ColumnType.INT -> Numbers.intToDouble(constant.getIntValue());
-            case ColumnType.LONG -> {
+            case ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP -> {
                 final long val = constant.getLongValue();
                 yield val != Numbers.LONG_NULL ? val : Double.NaN;
             }

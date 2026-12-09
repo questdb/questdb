@@ -72,7 +72,8 @@ public abstract class AbstractDoubleCursorFunctionFactory implements FunctionFac
                  ColumnType.BYTE, ColumnType.NULL -> {
                 return null;
             }
-            default -> throw SqlException.$(argPositions.getQuick(1), "cannot compare DOUBLE and ").put(ColumnType.nameOf(cursorType));
+            default ->
+                    throw SqlException.$(argPositions.getQuick(1), "cannot compare DOUBLE and ").put(ColumnType.nameOf(cursorType));
         }
     }
 

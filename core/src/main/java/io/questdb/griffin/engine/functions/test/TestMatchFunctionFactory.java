@@ -57,6 +57,10 @@ public class TestMatchFunctionFactory implements FunctionFactory {
         closeCount.set(0);
     }
 
+    public static int getCloseCount() {
+        return closeCount.get();
+    }
+
     public static int getOpenCounter() {
         return openCounter.get();
     }

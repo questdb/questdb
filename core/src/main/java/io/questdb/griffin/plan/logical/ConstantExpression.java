@@ -26,6 +26,7 @@ package io.questdb.griffin.plan.logical;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GeoHashes;
+import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.model.IntervalSearch;
 import io.questdb.std.Chars;
 import io.questdb.std.Decimal128;
@@ -107,6 +108,20 @@ public final class ConstantExpression extends BoundExpression {
 
     public byte getByteValue() {
         return (byte) longValue;
+    }
+
+    public char getChar() {
+        return switch (ColumnType.tagOf(getDataType())) {
+            case ColumnType.CHAR -> (char) longValue;
+            case ColumnType.STRING -> SqlUtil.implicitCastStrAsChar(getStrValue());
+            case ColumnType.VARCHAR -> SqlUtil.implicitCastVarcharAsChar(getVarcharValue());
+            case ColumnType.SYMBOL -> {
+                final CharSequence s = getStrValue();
+                yield s == null || s.isEmpty() ? 0 : s.charAt(0);
+            }
+            case ColumnType.NULL -> 0;
+            default -> (char) longValue;
+        };
     }
 
     public char getCharValue() {
@@ -546,7 +561,8 @@ public final class ConstantExpression extends BoundExpression {
             case ColumnType.DECIMAL16 -> ofDecimal(type, 0, 0, 0, Decimals.DECIMAL16_NULL, position);
             case ColumnType.DECIMAL32 -> ofDecimal(type, 0, 0, 0, Decimals.DECIMAL32_NULL, position);
             case ColumnType.DECIMAL64 -> ofDecimal(type, 0, 0, 0, Decimals.DECIMAL64_NULL, position);
-            case ColumnType.DECIMAL128 -> ofDecimal(type, 0, 0, Decimals.DECIMAL128_HI_NULL, Decimals.DECIMAL128_LO_NULL, position);
+            case ColumnType.DECIMAL128 ->
+                    ofDecimal(type, 0, 0, Decimals.DECIMAL128_HI_NULL, Decimals.DECIMAL128_LO_NULL, position);
             case ColumnType.DECIMAL256 -> ofDecimal(
                     type,
                     Decimals.DECIMAL256_HH_NULL,

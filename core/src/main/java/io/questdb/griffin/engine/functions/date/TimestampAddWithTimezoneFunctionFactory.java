@@ -75,7 +75,7 @@ public class TimestampAddWithTimezoneFunctionFactory implements FunctionFactory,
             } catch (CairoException e) {
                 throw SqlException.position(argPositions.getQuick(3)).put(e.getFlyweightMessage());
             }
-            final char period = periodConst.getCharValue();
+            final char period = periodConst.getChar();
             if (ColumnType.getTimestampDriver(timestampType).getAddMethod(period) == null) {
                 throw SqlException.$(argPositions.getQuick(0), "invalid time period [unit=").put(period).put(']');
             }

@@ -217,6 +217,36 @@ public class SwitchFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public Constness getConstness(@Transient ObjList<BoundExpression> args) {
+        if (args != null && args.size() >= 6 && args.size() % 2 == 0
+                && ColumnType.tagOf(args.getQuick(0).getDataType()) == ColumnType.BOOLEAN) {
+            boolean hasTrue = false;
+            boolean hasFalse = false;
+            for (int i = 1, n = args.size() - 1; i < n; i += 2) {
+                final BoundExpression key = args.getQuick(i);
+                if (key instanceof ConstantExpression c && ColumnType.tagOf(c.getDataType()) == ColumnType.BOOLEAN) {
+                    if (c.getBooleanValue()) {
+                        hasTrue = true;
+                    } else {
+                        hasFalse = true;
+                    }
+                }
+            }
+            if (hasTrue && hasFalse) {
+                boolean isAllConstant = true;
+                boolean isAllFixed = true;
+                for (int i = 0, n = args.size() - 1; i < n; i++) {
+                    final int argFlags = args.getQuick(i).getFunctionFlags();
+                    isAllConstant &= (argFlags & BoundExpression.CONSTANT) != 0;
+                    isAllFixed &= (argFlags & (BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT)) != 0;
+                }
+                return isAllConstant ? Constness.CONSTANT : isAllFixed ? Constness.RUNTIME_CONSTANT : Constness.ROW;
+            }
+        }
+        return Constness.ARGUMENTS;
+    }
+
+    @Override
     public String getSignature() {
         return "switch(V)";
     }
@@ -637,7 +667,8 @@ public class SwitchFunctionFactory implements FunctionFactory {
                     case ColumnType.NULL -> 0;
                     case ColumnType.CHAR -> constant.getCharValue();
                     case ColumnType.BYTE -> (char) constant.getByteValue();
-                    case ColumnType.VARCHAR, ColumnType.VARCHAR_SLICE -> SqlUtil.implicitCastVarcharAsChar(constant.getVarcharValue());
+                    case ColumnType.VARCHAR, ColumnType.VARCHAR_SLICE ->
+                            SqlUtil.implicitCastVarcharAsChar(constant.getVarcharValue());
                     case ColumnType.SYMBOL -> {
                         final CharSequence s = constant.getText();
                         yield s == null || s.isEmpty() ? 0 : s.charAt(0);
@@ -670,7 +701,8 @@ public class SwitchFunctionFactory implements FunctionFactory {
                         }
                         throw ImplicitCastException.inconvertibleValue(c, ColumnType.CHAR, ColumnType.DOUBLE);
                     }
-                    case ColumnType.VARCHAR, ColumnType.VARCHAR_SLICE -> SqlUtil.implicitCastVarcharAsDouble(constant.getVarcharValue());
+                    case ColumnType.VARCHAR, ColumnType.VARCHAR_SLICE ->
+                            SqlUtil.implicitCastVarcharAsDouble(constant.getVarcharValue());
                     default -> SqlUtil.implicitCastStrAsDouble(constant.getText());
                 };
                 longKeys.add(Double.doubleToRawLongBits(d));
@@ -2153,6 +2185,11 @@ public class SwitchFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean isRuntimeConstant() {
+            return memo.isRuntimeConstant();
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val(memo.getArg());
         }
@@ -2191,6 +2228,11 @@ public class SwitchFunctionFactory implements FunctionFactory {
         @Override
         public boolean isConstant() {
             return memo.isConstant();
+        }
+
+        @Override
+        public boolean isRuntimeConstant() {
+            return memo.isRuntimeConstant();
         }
 
         @Override

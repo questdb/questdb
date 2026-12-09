@@ -289,8 +289,23 @@ public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean isNonDeterministic() {
+            return lat2Func.isNonDeterministic() || lon2Func.isNonDeterministic();
+        }
+
+        @Override
+        public boolean isRandom() {
+            return lat2Func.isRandom() || lon2Func.isRandom();
+        }
+
+        @Override
         public boolean isRuntimeConstant() {
             return !isConstant() && isFixed(lat2Func) && isFixed(lon2Func);
+        }
+
+        @Override
+        public boolean isStableWithinExecution() {
+            return lat2Func.isStableWithinExecution() && lon2Func.isStableWithinExecution();
         }
 
         @Override
@@ -304,6 +319,21 @@ public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
                 lat2Func.offerStateTo(other.lat2Func);
                 lon2Func.offerStateTo(other.lon2Func);
             }
+        }
+
+        @Override
+        public boolean shouldMemoize() {
+            return lat2Func.shouldMemoize() || lon2Func.shouldMemoize();
+        }
+
+        @Override
+        public boolean supportsParallelism() {
+            return lat2Func.supportsParallelism() && lon2Func.supportsParallelism();
+        }
+
+        @Override
+        public boolean supportsRandomAccess() {
+            return lat2Func.supportsRandomAccess() && lon2Func.supportsRandomAccess();
         }
 
         @Override
@@ -437,10 +467,34 @@ public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
                     && lon2Func.isConstant();
         }
 
+        @Override
+        public boolean isNonDeterministic() {
+            return lat1Func.isNonDeterministic()
+                    || lon1Func.isNonDeterministic()
+                    || lat2Func.isNonDeterministic()
+                    || lon2Func.isNonDeterministic();
+        }
+
+        @Override
+        public boolean isRandom() {
+            return lat1Func.isRandom()
+                    || lon1Func.isRandom()
+                    || lat2Func.isRandom()
+                    || lon2Func.isRandom();
+        }
+
         // the factory builds this function only over a first point that is not constant, so it is never constant
         @Override
         public boolean isRuntimeConstant() {
             return isFixed(lat1Func) && isFixed(lon1Func) && isFixed(lat2Func) && isFixed(lon2Func);
+        }
+
+        @Override
+        public boolean isStableWithinExecution() {
+            return lat1Func.isStableWithinExecution()
+                    && lon1Func.isStableWithinExecution()
+                    && lat2Func.isStableWithinExecution()
+                    && lon2Func.isStableWithinExecution();
         }
 
         @Override
@@ -459,6 +513,30 @@ public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
                 lon1Func.offerStateTo(other.lon1Func);
                 lon2Func.offerStateTo(other.lon2Func);
             }
+        }
+
+        @Override
+        public boolean shouldMemoize() {
+            return lat1Func.shouldMemoize()
+                    || lon1Func.shouldMemoize()
+                    || lat2Func.shouldMemoize()
+                    || lon2Func.shouldMemoize();
+        }
+
+        @Override
+        public boolean supportsParallelism() {
+            return lat1Func.supportsParallelism()
+                    && lon1Func.supportsParallelism()
+                    && lat2Func.supportsParallelism()
+                    && lon2Func.supportsParallelism();
+        }
+
+        @Override
+        public boolean supportsRandomAccess() {
+            return lat1Func.supportsRandomAccess()
+                    && lon1Func.supportsRandomAccess()
+                    && lat2Func.supportsRandomAccess()
+                    && lon2Func.supportsRandomAccess();
         }
 
         @Override

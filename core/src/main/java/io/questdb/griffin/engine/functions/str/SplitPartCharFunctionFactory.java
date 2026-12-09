@@ -62,7 +62,7 @@ public class SplitPartCharFunctionFactory implements FunctionFactory {
         final int indexPosition = argPositions.getQuick(2);
 
         if (delimiterArg instanceof ConstantExpression delimConst) {
-            if (delimConst.getCharValue() == 0) {
+            if (delimConst.getChar() == 0) {
                 return bindContext.nullConstant(ColumnType.STRING, position);
             }
             if (indexArg instanceof ConstantExpression indexConst) {

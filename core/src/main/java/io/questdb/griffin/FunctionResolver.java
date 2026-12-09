@@ -1898,10 +1898,14 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     private static ConstantExpression decimalConstantExpression(ConstantFunction decimalConst, int position, PlanNodePools planNodes) {
         final int decimalType = decimalConst.getType();
         return switch (ColumnType.tagOf(decimalType)) {
-            case ColumnType.DECIMAL8 -> planNodes.constants.next().ofDecimal(decimalType, 0, 0, 0, decimalConst.getDecimal8(null), position);
-            case ColumnType.DECIMAL16 -> planNodes.constants.next().ofDecimal(decimalType, 0, 0, 0, decimalConst.getDecimal16(null), position);
-            case ColumnType.DECIMAL32 -> planNodes.constants.next().ofDecimal(decimalType, 0, 0, 0, decimalConst.getDecimal32(null), position);
-            case ColumnType.DECIMAL64 -> planNodes.constants.next().ofDecimal(decimalType, 0, 0, 0, decimalConst.getDecimal64(null), position);
+            case ColumnType.DECIMAL8 ->
+                    planNodes.constants.next().ofDecimal(decimalType, 0, 0, 0, decimalConst.getDecimal8(null), position);
+            case ColumnType.DECIMAL16 ->
+                    planNodes.constants.next().ofDecimal(decimalType, 0, 0, 0, decimalConst.getDecimal16(null), position);
+            case ColumnType.DECIMAL32 ->
+                    planNodes.constants.next().ofDecimal(decimalType, 0, 0, 0, decimalConst.getDecimal32(null), position);
+            case ColumnType.DECIMAL64 ->
+                    planNodes.constants.next().ofDecimal(decimalType, 0, 0, 0, decimalConst.getDecimal64(null), position);
             case ColumnType.DECIMAL128 -> {
                 final Decimal128 d128 = Misc.getThreadLocalDecimal128();
                 decimalConst.getDecimal128(null, d128);
@@ -1912,7 +1916,8 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
                 decimalConst.getDecimal256(null, d256);
                 yield planNodes.constants.next().ofDecimal(decimalType, d256.getHh(), d256.getHl(), d256.getLh(), d256.getLl(), position);
             }
-            default -> throw new IllegalStateException("unexpected decimal constant type: " + ColumnType.nameOf(decimalType));
+            default ->
+                    throw new IllegalStateException("unexpected decimal constant type: " + ColumnType.nameOf(decimalType));
         };
     }
 

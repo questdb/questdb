@@ -27,6 +27,7 @@ package io.questdb.griffin.engine.functions.array;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.arr.DerivedArrayView;
 import io.questdb.cairo.sql.ArrayFunction;
@@ -45,6 +46,7 @@ import io.questdb.griffin.engine.functions.columns.ColumnFunction;
 import io.questdb.griffin.engine.functions.constants.DoubleConstant;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Interval;
 import io.questdb.std.Misc;
@@ -223,6 +225,14 @@ public class DoubleArrayAccessFunctionFactory implements FunctionFactory {
             case ColumnType.NULL -> Numbers.LONG_NULL;
             case ColumnType.BYTE -> expr.getByteValue();
             case ColumnType.SHORT -> expr.getShortValue();
+            case ColumnType.CHAR -> {
+                final char c = expr.getCharValue();
+                final int v = c - '0';
+                if (v > -1 && v < 10) {
+                    yield v;
+                }
+                throw ImplicitCastException.inconvertibleValue(c, ColumnType.CHAR, ColumnType.LONG);
+            }
             case ColumnType.INT -> Numbers.intToLong(expr.getIntValue());
             default -> expr.getLongValue();
         };
@@ -271,14 +281,24 @@ public class DoubleArrayAccessFunctionFactory implements FunctionFactory {
             BindCallContext bindContext
     ) throws SqlException {
         validateBoundIndexArgs(args, argPositions);
-        final int nDims = ColumnType.decodeWeakArrayDimensionality(args.getQuick(0).getDataType());
+        BoundExpression arrayExpr = args.getQuick(0);
+        int extraArgs = 0;
+        if (arrayExpr instanceof FunctionExpression inner
+                && inner.getOverload() != null
+                && inner.getOverload().getFactory() instanceof DoubleArrayAccessFunctionFactory
+                && canInlineSlice(inner)) {
+            extraArgs = inner.getArgumentCount() - 1;
+            arrayExpr = inner.argumentAt(0);
+        }
+        final int nDims = ColumnType.decodeWeakArrayDimensionality(arrayExpr.getDataType());
         if (nDims == -1) {
             throw SqlException.position(argPositions.get(0)).put("array bind variable access is not supported");
         }
-        final int nArgs = args.size() - 1;
+        final int nArgs = extraArgs + args.size() - 1;
         if (nArgs > nDims) {
+            final int offendingArg = Math.min(nDims, argPositions.size() - 1);
             throw SqlException
-                    .position(argPositions.get(nDims))
+                    .position(argPositions.get(offendingArg))
                     .put("too many array access arguments [nDims=").put(nDims)
                     .put(", nArgs=").put(nArgs)
                     .put(']');
@@ -289,6 +309,15 @@ public class DoubleArrayAccessFunctionFactory implements FunctionFactory {
             argTypes.add(args.getQuick(i).getDataType());
         }
         return getResultType(argTypes);
+    }
+
+    private static boolean canInlineSlice(FunctionExpression inner) {
+        for (int i = 1, n = inner.getArgumentCount(); i < n; i++) {
+            if (ColumnType.isInterval(inner.argumentAt(i).getDataType())) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean allPositive(IntList indices) {

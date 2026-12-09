@@ -56,6 +56,9 @@ public class TimestampShuffleFunctionFactory implements FunctionFactory {
         final ConstantExpression arg0 = (ConstantExpression) args.getQuick(0);
         final ConstantExpression arg1 = (ConstantExpression) args.getQuick(1);
         final int timestampType = ColumnType.getImplicitTimestampType(arg0.getDataType(), arg1.getDataType());
+        if (arg0.isNull() || arg1.isNull()) {
+            return bindContext.nullConstant(timestampType, position);
+        }
         final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
         final long start = driver.from(arg0.getLongValue(), ColumnType.getTimestampType(arg0.getDataType()));
         final long end = driver.from(arg1.getLongValue(), ColumnType.getTimestampType(arg1.getDataType()));

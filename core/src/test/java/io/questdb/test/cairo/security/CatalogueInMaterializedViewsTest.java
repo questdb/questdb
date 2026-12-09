@@ -25,6 +25,7 @@
 package io.questdb.test.cairo.security;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableToken;
@@ -252,7 +253,7 @@ public class CatalogueInMaterializedViewsTest extends AbstractCairoTest {
                         sqlExecutionContext
                 );
                 Assert.assertNull(engine.getTableTokenIfExists("mv"));
-                Assert.assertTrue(constructions.get() > 0);
+                Assert.assertEquals(0, constructions.get());
                 Assert.assertEquals(constructions.get(), closes.get());
             } finally {
                 TableFunctionTestUtils.unregister(engine, "admin_flag");
@@ -544,6 +545,11 @@ public class CatalogueInMaterializedViewsTest extends AbstractCairoTest {
             @Override
             public Constness getConstness() {
                 return Constness.ROW;
+            }
+
+            @Override
+            public int getResultType(IntList argTypes) {
+                return ColumnType.BOOLEAN;
             }
 
             @Override

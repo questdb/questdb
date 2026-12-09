@@ -26,6 +26,7 @@ package io.questdb.test.griffin;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.AbstractRecordCursorFactory;
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -835,6 +836,11 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
                 }
 
                 @Override
+                public int getResultType(IntList argTypes) {
+                    return ColumnType.INT;
+                }
+
+                @Override
                 public String getSignature() {
                     return name + "()";
                 }
@@ -893,6 +899,11 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
             final int[] counts = new int[5];
             final String name = "subsample_counted_input";
             registerFactory(name, new FunctionFactory() {
+                @Override
+                public int getResultType(IntList argTypes) {
+                    return ColumnType.CURSOR;
+                }
+
                 @Override
                 public String getSignature() {
                     return name + "(v)";

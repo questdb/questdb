@@ -243,6 +243,11 @@ public class WithinBoxFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean isStableWithinExecution() {
+            return xFunc.isStableWithinExecution() && yFunc.isStableWithinExecution();
+        }
+
+        @Override
         public boolean isThreadSafe() {
             return xFunc.isThreadSafe() && yFunc.isThreadSafe();
         }
@@ -391,6 +396,16 @@ public class WithinBoxFunctionFactory implements FunctionFactory {
                     && (minYFunc.isConstant() || minYFunc.isRuntimeConstant())
                     && (maxXFunc.isConstant() || maxXFunc.isRuntimeConstant())
                     && (maxYFunc.isConstant() || maxYFunc.isRuntimeConstant());
+        }
+
+        @Override
+        public boolean isStableWithinExecution() {
+            return xFunc.isStableWithinExecution()
+                    && yFunc.isStableWithinExecution()
+                    && minXFunc.isStableWithinExecution()
+                    && minYFunc.isStableWithinExecution()
+                    && maxXFunc.isStableWithinExecution()
+                    && maxYFunc.isStableWithinExecution();
         }
 
         @Override

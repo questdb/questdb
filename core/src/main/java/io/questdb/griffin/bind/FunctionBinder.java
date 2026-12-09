@@ -673,7 +673,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             isAllConstant &= (argFlags & BoundExpression.CONSTANT) != 0;
             isAllFixed &= (argFlags & (BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT)) != 0;
         }
-        return factory.getConstness().flagsOf(isAllConstant, isAllFixed);
+        return factory.getConstness(arguments).flagsOf(isAllConstant, isAllFixed);
     }
 
     private static int computeScalarFlags(FunctionFactory factory, int resultType, int constnessFlags, ObjList<BoundExpression> arguments) {
@@ -682,13 +682,15 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         boolean isStable = factory.isStableWithinExecution();
         boolean supportsRandomAccess = factory.supportsRandomAccess();
         boolean supportsParallelism = factory.supportsParallelism() && !ColumnType.isSymbol(resultType);
-        for (int i = 0, n = arguments.size(); i < n; i++) {
-            final int argFlags = arguments.getQuick(i).getFunctionFlags();
-            isNonDeterministic |= (argFlags & BoundExpression.NON_DETERMINISTIC) != 0;
-            isRandom |= (argFlags & BoundExpression.RANDOM) != 0;
-            isStable &= (argFlags & BoundExpression.STABLE_WITHIN_EXECUTION) != 0;
-            supportsRandomAccess &= (argFlags & BoundExpression.NO_RANDOM_ACCESS) == 0;
-            supportsParallelism &= (argFlags & BoundExpression.NO_PARALLELISM) == 0;
+        if (!factory.isArgumentIgnoring()) {
+            for (int i = 0, n = arguments.size(); i < n; i++) {
+                final int argFlags = arguments.getQuick(i).getFunctionFlags();
+                isNonDeterministic |= (argFlags & BoundExpression.NON_DETERMINISTIC) != 0;
+                isRandom |= (argFlags & BoundExpression.RANDOM) != 0;
+                isStable &= (argFlags & BoundExpression.STABLE_WITHIN_EXECUTION) != 0;
+                supportsRandomAccess &= (argFlags & BoundExpression.NO_RANDOM_ACCESS) == 0;
+                supportsParallelism &= (argFlags & BoundExpression.NO_PARALLELISM) == 0;
+            }
         }
         return constnessFlags
                 | (isNonDeterministic ? BoundExpression.NON_DETERMINISTIC : 0)
@@ -1084,8 +1086,10 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             case ColumnType.INT -> ctx.planNodes.constants.next().ofInt(src.getIntValue(), position);
             case ColumnType.LONG -> ctx.planNodes.constants.next().ofLong(src.getLongValue(), position);
             case ColumnType.LONG256 -> ctx.planNodes.constants.next().ofLong256(src.getLong256Value(), position);
-            case ColumnType.UUID -> ctx.planNodes.constants.next().ofUuid(src.getLong128Lo(), src.getLong128Hi(), position);
-            case ColumnType.LONG128 -> ctx.planNodes.constants.next().ofLong128(src.getLong128Lo(), src.getLong128Hi(), position);
+            case ColumnType.UUID ->
+                    ctx.planNodes.constants.next().ofUuid(src.getLong128Lo(), src.getLong128Hi(), position);
+            case ColumnType.LONG128 ->
+                    ctx.planNodes.constants.next().ofLong128(src.getLong128Lo(), src.getLong128Hi(), position);
             case ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT, ColumnType.GEOLONG ->
                     ctx.planNodes.constants.next().ofGeoHash(src.getLongValue(), type, position);
             case ColumnType.FLOAT -> ctx.planNodes.constants.next().ofFloat(src.getFloatValue(), position);
@@ -1094,7 +1098,8 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64,
                  ColumnType.DECIMAL128, ColumnType.DECIMAL256 ->
                     ctx.planNodes.constants.next().ofDecimal(type, src.getDecimalHh(), src.getDecimalHl(), src.getDecimalLh(), src.getLongValue(), position);
-            case ColumnType.INTERVAL -> ctx.planNodes.constants.next().ofInterval(src.getLongValue(), src.getIntervalHi(), type, position);
+            case ColumnType.INTERVAL ->
+                    ctx.planNodes.constants.next().ofInterval(src.getLongValue(), src.getIntervalHi(), type, position);
             case ColumnType.BINARY -> ctx.planNodes.constants.next().ofBinaryNull(position);
             default -> throw new IllegalStateException("unexpected constant type");
         };

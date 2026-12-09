@@ -888,7 +888,7 @@ public final class FunctionInstantiator implements Mutable {
             isConstant &= arg.isConstant();
             isFixed &= arg.isConstant() || arg.isRuntimeConstant();
         }
-        return overload.getFactory().getConstness().flagsOf(isConstant, isFixed);
+        return overload.getFactory().getConstness(call.getArguments()).flagsOf(isConstant, isFixed);
     }
 
     /**

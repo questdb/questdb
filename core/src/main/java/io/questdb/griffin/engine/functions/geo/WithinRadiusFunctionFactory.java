@@ -222,6 +222,11 @@ public class WithinRadiusFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean isStableWithinExecution() {
+            return xFunc.isStableWithinExecution() && yFunc.isStableWithinExecution();
+        }
+
+        @Override
         public boolean isThreadSafe() {
             return xFunc.isThreadSafe() && yFunc.isThreadSafe();
         }
@@ -363,6 +368,15 @@ public class WithinRadiusFunctionFactory implements FunctionFactory {
                     && (centerXFunc.isConstant() || centerXFunc.isRuntimeConstant())
                     && (centerYFunc.isConstant() || centerYFunc.isRuntimeConstant())
                     && (radiusFunc.isConstant() || radiusFunc.isRuntimeConstant());
+        }
+
+        @Override
+        public boolean isStableWithinExecution() {
+            return xFunc.isStableWithinExecution()
+                    && yFunc.isStableWithinExecution()
+                    && centerXFunc.isStableWithinExecution()
+                    && centerYFunc.isStableWithinExecution()
+                    && radiusFunc.isStableWithinExecution();
         }
 
         @Override

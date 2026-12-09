@@ -25,6 +25,7 @@
 package io.questdb.test.griffin;
 
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
@@ -41,6 +42,24 @@ public class GenerationStepContext extends SqlExecutionContextImpl {
     public GenerationStepContext(CairoEngine engine) {
         super(engine, 1);
         with(AllowAllSecurityContext.INSTANCE, new BindVariableServiceImpl(engine.getConfiguration()));
+    }
+
+    @Override
+    public int getJitMode() {
+        runStep();
+        return super.getJitMode();
+    }
+
+    @Override
+    public int getSharedQueryWorkerCount() {
+        runStep();
+        return super.getSharedQueryWorkerCount();
+    }
+
+    @Override
+    public boolean isOverriddenIntrinsics(TableToken tableToken) {
+        runStep();
+        return super.isOverriddenIntrinsics(tableToken);
     }
 
     @Override

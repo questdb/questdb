@@ -78,6 +78,7 @@ public class SharedRandom {
             case ColumnType.NULL -> Double.NaN;
             case ColumnType.BYTE -> expr.getByteValue();
             case ColumnType.SHORT -> expr.getShortValue();
+            case ColumnType.CHAR -> castCharToDouble(expr.getCharValue());
             case ColumnType.INT -> Numbers.intToDouble(expr.getIntValue());
             case ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP -> {
                 final long v = expr.getLongValue();
@@ -93,6 +94,7 @@ public class SharedRandom {
             case ColumnType.NULL -> Numbers.INT_NULL;
             case ColumnType.BYTE -> expr.getByteValue();
             case ColumnType.SHORT -> expr.getShortValue();
+            case ColumnType.CHAR -> castCharToInt(expr.getCharValue(), ColumnType.INT);
             default -> expr.getIntValue();
         };
     }
@@ -102,6 +104,7 @@ public class SharedRandom {
             case ColumnType.NULL -> Numbers.LONG_NULL;
             case ColumnType.BYTE -> expr.getByteValue();
             case ColumnType.SHORT -> expr.getShortValue();
+            case ColumnType.CHAR -> castCharToInt(expr.getCharValue(), ColumnType.LONG);
             case ColumnType.INT -> Numbers.intToLong(expr.getIntValue());
             default -> expr.getLongValue();
         };
@@ -126,11 +129,15 @@ public class SharedRandom {
     }
 
     static double castCharToDouble(char c) {
+        return castCharToInt(c, ColumnType.DOUBLE);
+    }
+
+    private static int castCharToInt(char c, int toType) {
         final int v = c - '0';
         if (v > -1 && v < 10) {
             return v;
         }
-        throw ImplicitCastException.inconvertibleValue(c, ColumnType.CHAR, ColumnType.DOUBLE);
+        throw ImplicitCastException.inconvertibleValue(c, ColumnType.CHAR, toType);
     }
 
     static void validateConvertibleToLong(ConstantExpression expr, int position) throws SqlException {

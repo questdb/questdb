@@ -51,12 +51,14 @@ public class CastNullTypeFunctionFactory implements FunctionFactory {
             throw SqlException.$(position, "cast accepts 2 arguments");
         }
         final int targetType = args.getQuick(1).getDataType();
-        if (ColumnType.isArray(targetType)
-                || targetType == ColumnType.REGCLASS
+        if (ColumnType.isArray(targetType)) {
+            return null;
+        }
+        if (targetType == ColumnType.REGCLASS
                 || targetType == ColumnType.REGPROCEDURE
                 || targetType == ColumnType.ARRAY_STRING
                 || targetType == ColumnType.UNDEFINED) {
-            return null;
+            return bindContext.nullConstant(ColumnType.NULL, position);
         }
         return bindContext.nullConstant(targetType, position);
     }
@@ -68,7 +70,17 @@ public class CastNullTypeFunctionFactory implements FunctionFactory {
 
     @Override
     public int getResultType(IntList argTypes) {
-        return argTypes.size() == 2 ? argTypes.getQuick(1) : ColumnType.UNDEFINED;
+        if (argTypes.size() != 2) {
+            return ColumnType.UNDEFINED;
+        }
+        final int targetType = argTypes.getQuick(1);
+        if (targetType == ColumnType.REGCLASS
+                || targetType == ColumnType.REGPROCEDURE
+                || targetType == ColumnType.ARRAY_STRING
+                || targetType == ColumnType.UNDEFINED) {
+            return ColumnType.NULL;
+        }
+        return targetType;
     }
 
     @Override

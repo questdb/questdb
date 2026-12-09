@@ -58,7 +58,7 @@ public class TimestampDiffFunctionFactory implements FunctionFactory {
         if (args.getQuick(0) instanceof ConstantExpression periodConst) {
             final int timestampType = ColumnType.getImplicitTimestampType(args.getQuick(1).getDataType(), args.getQuick(2).getDataType());
             final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
-            if (driver.getTimestampDiffMethod(periodConst.getCharValue()) == null) {
+            if (driver.getTimestampDiffMethod(periodConst.getChar()) == null) {
                 return bindContext.nullConstant(timestampType, position);
             }
         }
@@ -80,7 +80,7 @@ public class TimestampDiffFunctionFactory implements FunctionFactory {
     ) {
         if (args.getQuick(0) instanceof ConstantExpression periodConst) {
             final int timestampType = ColumnType.getImplicitTimestampType(args.getQuick(1).getDataType(), args.getQuick(2).getDataType());
-            if (ColumnType.getTimestampDriver(timestampType).getTimestampDiffMethod(periodConst.getCharValue()) == null) {
+            if (ColumnType.getTimestampDriver(timestampType).getTimestampDiffMethod(periodConst.getChar()) == null) {
                 return timestampType;
             }
         }

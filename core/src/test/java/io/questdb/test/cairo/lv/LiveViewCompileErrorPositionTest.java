@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
@@ -1071,6 +1072,16 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
     // failing_constant(): a LONG constant, 0 unless a test arms constantFailure. A compile folds a
     // constant by evaluating it, so the armed exception leaves the compile as it is thrown.
     private static class FailingConstantFunctionFactory implements FunctionFactory {
+
+        @Override
+        public Constness getConstness() {
+            return Constness.CONSTANT;
+        }
+
+        @Override
+        public int getResultType(IntList argTypes) {
+            return ColumnType.LONG;
+        }
 
         @Override
         public String getSignature() {

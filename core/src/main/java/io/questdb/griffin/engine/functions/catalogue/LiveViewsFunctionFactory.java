@@ -134,6 +134,7 @@ public class LiveViewsFunctionFactory implements FunctionFactory {
     public boolean isRuntimeConstant() {
         return true;
     }
+
     @Override
     public Function newInstance(
             int position,

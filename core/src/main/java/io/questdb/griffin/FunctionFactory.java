@@ -165,6 +165,7 @@ public interface FunctionFactory {
     default boolean supportsRandomAccess() {
         return true;
     }
+
     /**
      * The value the group by function the factory builds reports over a group of no rows. The planner reads it where
      * a rewrite loses the empty group: an outer row a decorrelated LATERAL matches no row of, an absent PIVOT cell,
@@ -203,6 +204,15 @@ public interface FunctionFactory {
      */
     default Constness getConstness() {
         return isRuntimeConstant() ? Constness.RUNTIME_CONSTANT : Constness.ARGUMENTS;
+    }
+
+    /**
+     * Argument-sensitive constness override for factories whose result constness depends on the bound argument
+     * values or shape, such as timestamp {@code IN} with date-variable tick expressions or boolean {@code CASE}
+     * expressions whose unreachable {@code ELSE} branch is discarded.
+     */
+    default Constness getConstness(@Transient ObjList<BoundExpression> args) {
+        return getConstness();
     }
 
     /**

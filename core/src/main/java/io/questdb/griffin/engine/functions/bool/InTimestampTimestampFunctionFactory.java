@@ -168,6 +168,23 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public Constness getConstness(@Transient ObjList<BoundExpression> args) {
+        if (args != null && args.size() == 2 && args.getQuick(1) instanceof ConstantExpression c) {
+            final IntervalSearch search = c.getIntervalSearch();
+            if (search != null && search.getCompiledExpr() != null) {
+                return args.getQuick(0).isConstantOrRuntimeConstant() ? Constness.RUNTIME_CONSTANT : Constness.ROW;
+            }
+            if (IntervalSearch.isSingleIntervalText(args.size(), c.getDataType())) {
+                final CharSequence right = c.getText();
+                if (right != null && containsDateVariable(right)) {
+                    return args.getQuick(0).isConstantOrRuntimeConstant() ? Constness.RUNTIME_CONSTANT : Constness.ROW;
+                }
+            }
+        }
+        return Constness.ARGUMENTS;
+    }
+
+    @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.BOOLEAN;
     }

@@ -1470,7 +1470,8 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                 case ColumnType.SYMBOL -> constantPool.next().ofSymbol(Chars.toString(arg.getSymbol(null)), 0);
                 case ColumnType.VARCHAR -> constantPool.next().ofVarchar(arg.getVarcharA(null), 0);
                 case ColumnType.UUID -> constantPool.next().ofUuid(arg.getLong128Lo(null), arg.getLong128Hi(null), 0);
-                case ColumnType.LONG128 -> constantPool.next().ofLong128(arg.getLong128Lo(null), arg.getLong128Hi(null), 0);
+                case ColumnType.LONG128 ->
+                        constantPool.next().ofLong128(arg.getLong128Lo(null), arg.getLong128Hi(null), 0);
                 case ColumnType.LONG256 -> constantPool.next().ofLong256(arg.getLong256A(null), 0);
                 case ColumnType.GEOBYTE -> constantPool.next().ofGeoHash(arg.getGeoByte(null), type, 0);
                 case ColumnType.GEOSHORT -> constantPool.next().ofGeoHash(arg.getGeoShort(null), type, 0);

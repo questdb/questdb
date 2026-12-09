@@ -299,6 +299,11 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean isStableWithinExecution() {
+            return latFunc.isStableWithinExecution() && lonFunc.isStableWithinExecution();
+        }
+
+        @Override
         public boolean isThreadSafe() {
             return latFunc.isThreadSafe() && lonFunc.isThreadSafe();
         }
@@ -484,6 +489,15 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
                     && (centerLatFunc.isConstant() || centerLatFunc.isRuntimeConstant())
                     && (centerLonFunc.isConstant() || centerLonFunc.isRuntimeConstant())
                     && (radiusFunc.isConstant() || radiusFunc.isRuntimeConstant());
+        }
+
+        @Override
+        public boolean isStableWithinExecution() {
+            return latFunc.isStableWithinExecution()
+                    && lonFunc.isStableWithinExecution()
+                    && centerLatFunc.isStableWithinExecution()
+                    && centerLonFunc.isStableWithinExecution()
+                    && radiusFunc.isStableWithinExecution();
         }
 
         @Override

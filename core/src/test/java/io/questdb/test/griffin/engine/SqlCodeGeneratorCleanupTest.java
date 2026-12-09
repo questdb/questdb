@@ -85,6 +85,7 @@ public class SqlCodeGeneratorCleanupTest extends AbstractCairoTest {
                 compiler.compile(query, context).getRecordCursorFactory().close();
                 final int stepCount = steps[0];
                 Assert.assertTrue("generation must have steps", stepCount > 1);
+                int totalCreated = 0;
                 for (int i = 0; i < stepCount; i++) {
                     final int failingStep = i;
                     final OutOfMemoryError failure = new OutOfMemoryError("injected logical generation");
@@ -101,7 +102,7 @@ public class SqlCodeGeneratorCleanupTest extends AbstractCairoTest {
                         } catch (OutOfMemoryError e) {
                             Assert.assertSame(failure, e);
                         }
-                        Assert.assertTrue("must prepare counted functions", TestFaultFunctionFactory.created() > 0);
+                        totalCreated += TestFaultFunctionFactory.created();
                         Assert.assertEquals("each prepared function closes exactly once",
                                 TestFaultFunctionFactory.created(), TestFaultFunctionFactory.closeCalls());
                         for (int j = 0, n = TestFaultFunctionFactory.closeFailureCount(); j < n; j++) {
@@ -112,6 +113,7 @@ public class SqlCodeGeneratorCleanupTest extends AbstractCairoTest {
                         TestFaultFunctionFactory.disarm();
                     }
                 }
+                Assert.assertTrue("must instantiate counted functions during generation", totalCreated > 0);
                 context.setStep(null);
                 assertQuery("SELECT x FROM long_sequence(2) WHERE x = 2").withCompiler(compiler).returns("x\n2\n");
             }

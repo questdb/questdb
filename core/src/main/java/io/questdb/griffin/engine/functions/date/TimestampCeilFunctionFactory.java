@@ -62,7 +62,7 @@ public class TimestampCeilFunctionFactory implements FunctionFactory, MonotonicT
     ) throws SqlException {
         final ConstantExpression kindConst = (ConstantExpression) args.getQuick(0);
         final char c = ColumnType.isChar(kindConst.getDataType())
-                ? kindConst.getCharValue()
+                ? kindConst.getChar()
                 : SqlUtil.implicitCastStrAsChar(kindConst.getStr());
         return switch (c) {
             case 'd', 'M', 'y', 'w', 'h', 'm', 's', 'T', 'U', 'n' -> null;

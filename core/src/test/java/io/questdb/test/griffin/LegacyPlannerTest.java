@@ -124,6 +124,8 @@ public class LegacyPlannerTest extends AbstractCairoTest {
     // - ScalarSubQueryTimestampFunction reports its factory's determinism from the constructor the legacy planner calls.
     // - list(), rnd_bin(lo, hi, nullRate) and rnd_interval() report themselves non-deterministic, where master reported
     //   them deterministic, so the legacy planner neither streams over them nor accepts them in a materialized view.
+    // - cancel_query, IN on SYMBOL, geo_distance_meters, geo_within_radius_latlon, within_box, within_radius and
+    //   json_extract propagate their arguments' determinism and within-execution stability.
     private static final String SHARED_FUNCTION_STABILITY = """
             cairo.sql.Function.isNonDeterministic: return false;
             cairo.sql.Function.isStableWithinExecution: return !isNonDeterministic();
@@ -140,6 +142,8 @@ public class LegacyPlannerTest extends AbstractCairoTest {
             griffin.engine.functions.TernaryFunction.isStableWithinExecution: return getLeft().isStableWithinExecution() && getCenter().isStableWithinExecution() && getRight().isStableWithinExecution();
             griffin.engine.functions.UnaryFunction.isNonDeterministic: return getArg().isNonDeterministic();
             griffin.engine.functions.UnaryFunction.isStableWithinExecution: return getArg().isStableWithinExecution();
+            griffin.engine.functions.activity.CancelQueryFunctionFactory$Func.isNonDeterministic: return queryIdFunc.isNonDeterministic();
+            griffin.engine.functions.activity.CancelQueryFunctionFactory$Func.isStableWithinExecution: return queryIdFunc.isStableWithinExecution();
             griffin.engine.functions.bind.BinBindVariable.isNonDeterministic: return true;
             griffin.engine.functions.bind.BinBindVariable.isStableWithinExecution: return true;
             griffin.engine.functions.bind.BooleanBindVariable.isNonDeterministic: return true;
@@ -184,6 +188,8 @@ public class LegacyPlannerTest extends AbstractCairoTest {
             griffin.engine.functions.bind.UuidBindVariable.isStableWithinExecution: return true;
             griffin.engine.functions.bind.VarcharBindVariable.isNonDeterministic: return true;
             griffin.engine.functions.bind.VarcharBindVariable.isStableWithinExecution: return true;
+            griffin.engine.functions.bool.InSymbolFunctionFactory$Func.isNonDeterministic: if (arg.isNonDeterministic()) { return true; } if (deferredValues != null) { for (int i = 0, n = deferredValues.size(); i < n; i++) { if (deferredValues.getQuick(i).isNonDeterministic()) { return true; } } } return false;
+            griffin.engine.functions.bool.InSymbolFunctionFactory$Func.isStableWithinExecution: if (!arg.isStableWithinExecution()) { return false; } if (deferredValues != null) { for (int i = 0, n = deferredValues.size(); i < n; i++) { if (!deferredValues.getQuick(i).isStableWithinExecution()) { return false; } } } return true;
             griffin.engine.functions.date.AbstractDayIntervalFunction.isNonDeterministic: return true;
             griffin.engine.functions.date.NowFunctionFactory$Func.isNonDeterministic: return true;
             griffin.engine.functions.date.NowFunctionFactory$Func.isStableWithinExecution: return true;
@@ -193,12 +199,24 @@ public class LegacyPlannerTest extends AbstractCairoTest {
             griffin.engine.functions.date.SystimestampFunctionFactory$Func.isNonDeterministic: return true;
             griffin.engine.functions.date.TimestampSequenceFunctionFactory$TimestampSequenceFunction.isNonDeterministic: return true;
             griffin.engine.functions.date.TimestampSequenceFunctionFactory$TimestampSequenceVariableFunction.isNonDeterministic: return true;
+            griffin.engine.functions.geo.GeoDistanceMetersFunctionFactory$ConstPoint1GeoDistanceFunction.isNonDeterministic: return lat2Func.isNonDeterministic() || lon2Func.isNonDeterministic();
+            griffin.engine.functions.geo.GeoDistanceMetersFunctionFactory$ConstPoint1GeoDistanceFunction.isStableWithinExecution: return lat2Func.isStableWithinExecution() && lon2Func.isStableWithinExecution();
+            griffin.engine.functions.geo.GeoDistanceMetersFunctionFactory$GeoDistanceFunction.isNonDeterministic: return lat1Func.isNonDeterministic() || lon1Func.isNonDeterministic() || lat2Func.isNonDeterministic() || lon2Func.isNonDeterministic();
+            griffin.engine.functions.geo.GeoDistanceMetersFunctionFactory$GeoDistanceFunction.isStableWithinExecution: return lat1Func.isStableWithinExecution() && lon1Func.isStableWithinExecution() && lat2Func.isStableWithinExecution() && lon2Func.isStableWithinExecution();
             griffin.engine.functions.geo.GeoWithinRadiusLatLonFunctionFactory$ConstCenterGeoWithinRadiusLatLonFunction.isNonDeterministic: return latFunc.isNonDeterministic() || lonFunc.isNonDeterministic();
+            griffin.engine.functions.geo.GeoWithinRadiusLatLonFunctionFactory$ConstCenterGeoWithinRadiusLatLonFunction.isStableWithinExecution: return latFunc.isStableWithinExecution() && lonFunc.isStableWithinExecution();
             griffin.engine.functions.geo.GeoWithinRadiusLatLonFunctionFactory$GeoWithinRadiusLatLonFunction.isNonDeterministic: return latFunc.isNonDeterministic() || lonFunc.isNonDeterministic() || centerLatFunc.isNonDeterministic() || centerLonFunc.isNonDeterministic() || radiusFunc.isNonDeterministic();
+            griffin.engine.functions.geo.GeoWithinRadiusLatLonFunctionFactory$GeoWithinRadiusLatLonFunction.isStableWithinExecution: return latFunc.isStableWithinExecution() && lonFunc.isStableWithinExecution() && centerLatFunc.isStableWithinExecution() && centerLonFunc.isStableWithinExecution() && radiusFunc.isStableWithinExecution();
             griffin.engine.functions.geo.WithinBoxFunctionFactory$ConstBoxGeoWithinBoxFunction.isNonDeterministic: return xFunc.isNonDeterministic() || yFunc.isNonDeterministic();
+            griffin.engine.functions.geo.WithinBoxFunctionFactory$ConstBoxGeoWithinBoxFunction.isStableWithinExecution: return xFunc.isStableWithinExecution() && yFunc.isStableWithinExecution();
             griffin.engine.functions.geo.WithinBoxFunctionFactory$GeoWithinBoxFunction.isNonDeterministic: return xFunc.isNonDeterministic() || yFunc.isNonDeterministic() || minXFunc.isNonDeterministic() || minYFunc.isNonDeterministic() || maxXFunc.isNonDeterministic() || maxYFunc.isNonDeterministic();
+            griffin.engine.functions.geo.WithinBoxFunctionFactory$GeoWithinBoxFunction.isStableWithinExecution: return xFunc.isStableWithinExecution() && yFunc.isStableWithinExecution() && minXFunc.isStableWithinExecution() && minYFunc.isStableWithinExecution() && maxXFunc.isStableWithinExecution() && maxYFunc.isStableWithinExecution();
             griffin.engine.functions.geo.WithinRadiusFunctionFactory$ConstRadiusGeoWithinRadiusFunction.isNonDeterministic: return xFunc.isNonDeterministic() || yFunc.isNonDeterministic();
+            griffin.engine.functions.geo.WithinRadiusFunctionFactory$ConstRadiusGeoWithinRadiusFunction.isStableWithinExecution: return xFunc.isStableWithinExecution() && yFunc.isStableWithinExecution();
             griffin.engine.functions.geo.WithinRadiusFunctionFactory$GeoWithinRadiusFunction.isNonDeterministic: return xFunc.isNonDeterministic() || yFunc.isNonDeterministic() || centerXFunc.isNonDeterministic() || centerYFunc.isNonDeterministic() || radiusFunc.isNonDeterministic();
+            griffin.engine.functions.geo.WithinRadiusFunctionFactory$GeoWithinRadiusFunction.isStableWithinExecution: return xFunc.isStableWithinExecution() && yFunc.isStableWithinExecution() && centerXFunc.isStableWithinExecution() && centerYFunc.isStableWithinExecution() && radiusFunc.isStableWithinExecution();
+            griffin.engine.functions.json.JsonExtractFunction.isNonDeterministic: return json.isNonDeterministic() || path.isNonDeterministic();
+            griffin.engine.functions.json.JsonExtractFunction.isStableWithinExecution: return json.isStableWithinExecution() && path.isStableWithinExecution();
             griffin.engine.functions.rnd.ListFunctionFactory$Func.isNonDeterministic: return true;
             griffin.engine.functions.rnd.RndBinCCCFunctionFactory$FixLenFunction.isNonDeterministic: return true;
             griffin.engine.functions.rnd.RndBinCCCFunctionFactory$VarLenFunction.isNonDeterministic: return true;

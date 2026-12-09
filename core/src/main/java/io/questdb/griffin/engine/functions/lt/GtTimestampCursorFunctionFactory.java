@@ -76,7 +76,8 @@ public class GtTimestampCursorFunctionFactory implements FunctionFactory {
             case ColumnType.TIMESTAMP, ColumnType.NULL, ColumnType.STRING, ColumnType.VARCHAR -> {
                 return null;
             }
-            default -> throw SqlException.$(argPositions.getQuick(1), "cannot compare TIMESTAMP and ").put(ColumnType.nameOf(metadataType));
+            default ->
+                    throw SqlException.$(argPositions.getQuick(1), "cannot compare TIMESTAMP and ").put(ColumnType.nameOf(metadataType));
         }
     }
 

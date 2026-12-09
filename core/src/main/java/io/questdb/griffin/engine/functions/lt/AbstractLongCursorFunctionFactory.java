@@ -73,7 +73,8 @@ public abstract class AbstractLongCursorFunctionFactory implements FunctionFacto
                  ColumnType.FLOAT, ColumnType.DOUBLE -> {
                 return null;
             }
-            default -> throw SqlException.$(argPositions.getQuick(1), "cannot compare LONG and ").put(ColumnType.nameOf(cursorType));
+            default ->
+                    throw SqlException.$(argPositions.getQuick(1), "cannot compare LONG and ").put(ColumnType.nameOf(cursorType));
         }
     }
 

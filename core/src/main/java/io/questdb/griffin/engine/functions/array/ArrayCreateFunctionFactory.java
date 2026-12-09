@@ -226,6 +226,7 @@ public class ArrayCreateFunctionFactory implements FunctionFactory {
 
     private static int functionArrayFlatLen(BoundExpression expr) {
         if (expr instanceof FunctionExpression call
+                && !call.isConstant()
                 && call.getOverload() != null
                 && call.getOverload().getFactory() instanceof ArrayCreateFunctionFactory) {
             final int n = call.getArgumentCount();

@@ -26,6 +26,7 @@ package io.questdb.test.griffin;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
@@ -539,8 +540,9 @@ public class CountColumnPruningTest extends AbstractCairoTest {
 
     @Test
     public void testUnreadColumnIsNeitherConstructedNorEvaluated() throws Exception {
-        // Binding constructs counted(y) once to type the call. Code generation constructs, and the cursor initialises,
-        // only the calls the generated plan keeps, and a kept call is evaluated once per row a consumer reads.
+        // Declarative binding types counted(y) without constructing it. Code generation constructs, and the cursor
+        // initialises, only the calls the generated plan keeps, and a kept call is evaluated once per row a consumer
+        // reads.
         assertMemoryLeak(() -> {
             createTables();
             registerTestFunctions();
@@ -555,12 +557,12 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                         {"SELECT count() FROM (SELECT x, counted(y) z FROM e)", "0"}
                 };
                 for (String[] c : unread) {
-                    assertEvaluations(c[0], c[1], 1, 0, 0);
+                    assertEvaluations(c[0], c[1], 0, 0, 0);
                 }
                 // a filter reads the column on every row, NULL ones included
-                assertEvaluations("SELECT count() FROM (SELECT x, counted(y) z FROM t) WHERE z > 1", "8", 2, 1, 10);
-                assertEvaluations("SELECT count() FROM (SELECT x, counted(y) z FROM t ORDER BY z LIMIT 3)", "3", 2, 1, 10);
-                assertEvaluations("SELECT count() FROM (SELECT x, counted(y) z FROM e) WHERE z > 1", "0", 2, 1, 0);
+                assertEvaluations("SELECT count() FROM (SELECT x, counted(y) z FROM t) WHERE z > 1", "8", 1, 1, 10);
+                assertEvaluations("SELECT count() FROM (SELECT x, counted(y) z FROM t ORDER BY z LIMIT 3)", "3", 1, 1, 10);
+                assertEvaluations("SELECT count() FROM (SELECT x, counted(y) z FROM e) WHERE z > 1", "0", 1, 1, 0);
 
                 // a column that would fail when evaluated: unread, the count succeeds, as it does on master, which
                 // evaluates no column of a count's input either; read, the error surfaces
@@ -672,6 +674,11 @@ public class CountColumnPruningTest extends AbstractCairoTest {
         }
 
         @Override
+        public int getResultType(IntList argTypes) {
+            return ColumnType.LONG;
+        }
+
+        @Override
         public String getSignature() {
             return "counted(L)";
         }
@@ -716,6 +723,11 @@ public class CountColumnPruningTest extends AbstractCairoTest {
         @Override
         public Constness getConstness() {
             return Constness.ARGUMENTS;
+        }
+
+        @Override
+        public int getResultType(IntList argTypes) {
+            return ColumnType.LONG;
         }
 
         @Override

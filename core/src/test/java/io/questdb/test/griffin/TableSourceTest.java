@@ -256,6 +256,11 @@ public class TableSourceTest extends AbstractCairoTest {
             }
 
             @Override
+            public int getResultType(IntList argTypes) {
+                return isCursor ? ColumnType.CURSOR : function.getType();
+            }
+
+            @Override
             public String getSignature() {
                 return name + "()";
             }

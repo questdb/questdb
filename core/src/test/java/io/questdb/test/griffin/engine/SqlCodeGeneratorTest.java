@@ -1945,9 +1945,9 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .returns(expected);
-            // these value are also ok because ddl2 is present, there is another round of check for that
-            // this ensures that "init" on filter is invoked
-            Assert.assertTrue(TestMatchFunctionFactory.isClosed());
+            // 1 = 2 folds the conjunction at bind time without instantiating test_match()
+            Assert.assertEquals(0, TestMatchFunctionFactory.getOpenCounter());
+            Assert.assertEquals(0, TestMatchFunctionFactory.getCloseCount());
         });
     }
 
@@ -4739,8 +4739,9 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .returns("a\tb\tk\n");
-            // this is good
-            Assert.assertTrue(TestMatchFunctionFactory.isClosed());
+            // 1 = 2 folds the conjunction at bind time without instantiating test_match()
+            Assert.assertEquals(0, TestMatchFunctionFactory.getOpenCounter());
+            Assert.assertEquals(0, TestMatchFunctionFactory.getCloseCount());
         });
     }
 

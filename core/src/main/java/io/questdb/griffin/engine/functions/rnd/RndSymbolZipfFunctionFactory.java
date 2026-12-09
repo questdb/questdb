@@ -82,7 +82,8 @@ public class RndSymbolZipfFunctionFactory implements FunctionFactory {
             throw SqlException.$(argPositions.getQuick(symbolCount), "constant alpha expected");
         }
         switch (alphaConst.getDataType()) {
-            case ColumnType.DOUBLE, ColumnType.FLOAT, ColumnType.INT, ColumnType.LONG, ColumnType.SHORT, ColumnType.BYTE -> {
+            case ColumnType.DOUBLE, ColumnType.FLOAT, ColumnType.INT, ColumnType.LONG, ColumnType.SHORT,
+                 ColumnType.BYTE -> {
                 final double alpha = SharedRandom.asDouble(alphaConst);
                 if (alpha <= 0 || Double.isNaN(alpha)) {
                     throw SqlException.$(argPositions.getQuick(symbolCount), "alpha must be positive");

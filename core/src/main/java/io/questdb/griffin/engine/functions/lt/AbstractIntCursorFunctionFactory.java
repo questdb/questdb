@@ -74,7 +74,8 @@ public abstract class AbstractIntCursorFunctionFactory implements FunctionFactor
                  ColumnType.LONG, ColumnType.FLOAT, ColumnType.DOUBLE -> {
                 return null;
             }
-            default -> throw SqlException.$(argPositions.getQuick(1), "cannot compare INT and ").put(ColumnType.nameOf(cursorType));
+            default ->
+                    throw SqlException.$(argPositions.getQuick(1), "cannot compare INT and ").put(ColumnType.nameOf(cursorType));
         }
     }
 

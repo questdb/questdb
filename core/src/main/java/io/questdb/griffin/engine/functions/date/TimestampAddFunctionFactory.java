@@ -76,7 +76,7 @@ public class TimestampAddFunctionFactory implements FunctionFactory, MonotonicTi
     ) throws SqlException {
         if (args.getQuick(0) instanceof ConstantExpression periodConst) {
             final int timestampType = ColumnType.getImplicitTimestampType(args.getQuick(2).getDataType());
-            addMethod(periodConst.getCharValue(), timestampType, argPositions.getQuick(0));
+            addMethod(periodConst.getChar(), timestampType, argPositions.getQuick(0));
             if (args.getQuick(1) instanceof ConstantExpression strideConst && strideConst.getIntValue() == Numbers.INT_NULL) {
                 throw SqlException.$(argPositions.getQuick(1), "`null` is not a valid stride");
             }

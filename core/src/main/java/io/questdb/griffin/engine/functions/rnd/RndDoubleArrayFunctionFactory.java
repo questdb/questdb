@@ -117,7 +117,10 @@ public class RndDoubleArrayFunctionFactory implements FunctionFactory {
         if (!ColumnType.isSameOrBuiltInWideningCast(arg.getDataType(), ColumnType.LONG)) {
             throw SqlException.$(argPosition, argName).put(" must be an integer");
         }
-        final long valueLong = SharedRandom.asLong((ConstantExpression) arg);
+        if (!(arg instanceof ConstantExpression constant)) {
+            return -1;
+        }
+        final long valueLong = SharedRandom.asLong(constant);
         if (valueLong < 0 || valueLong > Integer.MAX_VALUE) {
             throw SqlException.$(argPosition, "invalid ").put(argName).put(" [").put(argName)
                     .put('=').put(valueLong).put(']');
@@ -140,7 +143,7 @@ public class RndDoubleArrayFunctionFactory implements FunctionFactory {
         }
         final int maxDimLen = validateAndGetBoundArg(args, argPositions, 2, "maxDimLength");
         if (args.size() == 3) {
-            if (maxDimLen <= 0) {
+            if (maxDimLen == 0) {
                 throw SqlException.$(argPositions.getQuick(2), "maxDimLength must be a positive integer [maxDimLength=").put(maxDimLen).put(']');
             }
             return nDims;
