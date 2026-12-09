@@ -206,9 +206,7 @@ public class FuzzChangeColumnTypeOperationTest extends AbstractCairoTest {
         final TreeSet<String> typeNames = new TreeSet<>();
         try {
             for (int i = 0; i < 100; i++) {
-                final RecordMetadata changedMetadata = isLastTextColumnKept
-                        ? FuzzChangeColumnTypeOperation.generateColumnTypeChange(transactions, estimatedTotalRowCount, 0, 0, rnd, metadata, false, true, true)
-                        : FuzzChangeColumnTypeOperation.generateColumnTypeChange(transactions, estimatedTotalRowCount, 0, 0, rnd, metadata, false, true);
+                final RecordMetadata changedMetadata = FuzzChangeColumnTypeOperation.generateColumnTypeChange(transactions, estimatedTotalRowCount, 0, 0, rnd, metadata, false, true, isLastTextColumnKept);
                 Assert.assertNotNull(changedMetadata);
                 final FuzzChangeColumnTypeOperation change = (FuzzChangeColumnTypeOperation) transactions.getLast().operationList.getQuick(0);
                 typeNames.add(ColumnType.nameOf(change.getNewColumnType()));
