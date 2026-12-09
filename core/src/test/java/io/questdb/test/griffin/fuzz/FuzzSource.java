@@ -65,7 +65,7 @@ import io.questdb.test.griffin.fuzz.types.SymbolType;
  * JOIN of two tables ordered by the master's designated timestamp, whose rows
  * already arrive in that order, so ORDER BY skips its sort unless a SPLICE JOIN
  * or a single-threaded HORIZON JOIN reads them by row id; and a covering-index
- * scan of one key with a filter that is unstable within an execution, which
+ * scan of one key with a filter that is unstable within a cursor, which
  * runs serially, so the filter has to copy the rows it passes for those joins.
  */
 public final class FuzzSource {
@@ -356,7 +356,7 @@ public final class FuzzSource {
     /**
      * Inline subquery that reads the rows of one sym through the covering index
      * of sym and filters them with {@code rnd_double() < 2.0}, a filter that is
-     * unstable within an execution and keeps every row, so the storages stay
+     * unstable within a cursor and keeps every row, so the storages stay
      * comparable. Half the time the filter joins a stable predicate on a covered
      * column in the residual of the scan:
      * {@code (SELECT sym, <covered>, ts FROM t WHERE sym = 'v' AND c IS [NOT] NULL

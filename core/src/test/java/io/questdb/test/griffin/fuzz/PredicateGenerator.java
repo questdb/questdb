@@ -33,7 +33,13 @@ import io.questdb.test.griffin.fuzz.expr.ColumnRefExpr;
 import io.questdb.test.griffin.fuzz.expr.ExpressionGenerator;
 import io.questdb.test.griffin.fuzz.types.CharType;
 import io.questdb.test.griffin.fuzz.types.ColumnKind;
+import io.questdb.test.griffin.fuzz.types.DoubleType;
+import io.questdb.test.griffin.fuzz.types.FloatType;
+import io.questdb.test.griffin.fuzz.types.FuzzColumnType;
+import io.questdb.test.griffin.fuzz.types.IntType;
+import io.questdb.test.griffin.fuzz.types.LongType;
 import io.questdb.test.griffin.fuzz.types.SymbolType;
+import io.questdb.test.griffin.fuzz.types.TimestampType;
 
 /**
  * Produces WHERE-clause predicates over a given column list. The
@@ -61,10 +67,21 @@ import io.questdb.test.griffin.fuzz.types.SymbolType;
  * so a BOOLEAN operand it builds is only ever a column, a constant or a cast.
  * {@link #appendNestedComparisonPredicate} names the defect the shape stands
  * for.
+ * <p>
+ * A WHERE clause that {@link #appendWhere} emits can also compare a column with
+ * an uncorrelated sub-query, {@link #appendSubQueryPredicate}. Only that entry
+ * point emits the leaf: the ON-clause predicates of
+ * {@code HashJoinGroupByClause} come from {@link #generate}, and an ON clause
+ * takes no sub-query.
  */
 public final class PredicateGenerator {
     private static final String[] COMPARISON_OPS = {"=", "!=", "<", "<=", ">", ">="};
     private static final String[] EQUALITY_OPS = {"=", "!="};
+    // The operators a scalar sub-query comparison takes: =(DC), <(NC) and the rest.
+    private static final String[] SUB_QUERY_COMPARISON_OPS = {"=", "<", ">"};
+    // Out of 10: how often a WHERE leaf whose anchor takes a sub-query compares
+    // with one.
+    private static final int SUB_QUERY_LEAF_TENTHS = 1;
     // Numbers spelled without quotes, for comparison against a SYMBOL or CHAR
     // column. The parser splits a negative one into a unary minus over a bare
     // token, so the constant reaches the filter compiler without its sign
@@ -74,12 +91,18 @@ public final class PredicateGenerator {
     // (deferred) code path.
     private static final String[] UNQUOTED_NUMBER_LITERALS = {"5", "-5", "42", "-42"};
 
+    private final boolean isSubQueryLeafAllowed;
     private final int maxDepth;
     private final Rnd rnd;
 
     public PredicateGenerator(Rnd rnd, int maxDepth) {
+        this(rnd, maxDepth, false);
+    }
+
+    private PredicateGenerator(Rnd rnd, int maxDepth, boolean isSubQueryLeafAllowed) {
         this.rnd = rnd;
         this.maxDepth = maxDepth;
+        this.isSubQueryLeafAllowed = isSubQueryLeafAllowed;
     }
 
     /**
@@ -109,10 +132,10 @@ public final class PredicateGenerator {
         if (injectFaultFn) {
             sql.put(TestFaultFunctionFactory.CALL);
             if (hasWhere) {
-                sql.put(" AND ").put(new PredicateGenerator(rnd, maxDepth).generate(columns, qualifier, ctx));
+                sql.put(" AND ").put(new PredicateGenerator(rnd, maxDepth, true).generate(columns, qualifier, ctx));
             }
         } else {
-            sql.put(new PredicateGenerator(rnd, maxDepth).generate(columns, qualifier, ctx));
+            sql.put(new PredicateGenerator(rnd, maxDepth, true).generate(columns, qualifier, ctx));
         }
     }
 
@@ -197,6 +220,14 @@ public final class PredicateGenerator {
         // ExpressionGenerator can always find a compatible leaf.
         FuzzColumn anchor = columns.getQuick(rnd.nextInt(columns.size()));
         ColumnKind kind = anchor.getType().getKind();
+
+        // Drawn only for a WHERE clause, so the leaves generate() makes for an
+        // ON clause keep their draws.
+        if (isSubQueryLeafAllowed
+                && rnd.nextInt(10) < SUB_QUERY_LEAF_TENTHS
+                && appendSubQueryPredicate(sink, anchor, qualifier, ctx)) {
+            return;
+        }
 
         int choice = rnd.nextInt(10);
         // 0-1: IS NULL / IS NOT NULL; 2: IN / NOT IN, unless the anchor is an
@@ -344,6 +375,63 @@ public final class PredicateGenerator {
         sink.put(op);
         appendPredicate(sink, columns, exprGen, qualifier, ctx, depth + 1);
         sink.put(')');
+    }
+
+    /**
+     * Emits a comparison of the anchor column with an uncorrelated sub-query and
+     * returns true, or emits nothing and returns false when the anchor's type
+     * takes no sub-query. The sub-queries read {@code long_sequence()}, so every
+     * storage and table returns the same rows for them, and none of their
+     * factories proves itself stable within an execution: the predicate is
+     * stable within a cursor but not within an execution, which takes it to the
+     * parallel filter through the sub-query functions alone.
+     * <ul>
+     *     <li>a SYMBOL column: {@code [NOT] IN} two symbols of
+     *     {@link SymbolType#DOMAIN} through {@code ORDER BY 1 LIMIT 2};</li>
+     *     <li>an INT, LONG, FLOAT or DOUBLE column: {@code =}, {@code <} or
+     *     {@code >} against the highest of three multiples of a step, through
+     *     {@code ORDER BY 1 DESC LIMIT 1};</li>
+     *     <li>a TIMESTAMP column: the same comparison with a day of early 2024,
+     *     or {@code BETWEEN} the lowest and the highest of those days.</li>
+     * </ul>
+     * The steps put the bounds inside the range the column's random values
+     * take, so a comparison keeps some rows and drops others.
+     */
+    boolean appendSubQueryPredicate(StringSink sink, FuzzColumn anchor, String qualifier, BindContext ctx) {
+        final FuzzColumnType type = anchor.getType();
+        final String scalar;
+        if (type == SymbolType.INSTANCE) {
+            scalar = null;
+        } else if (type == IntType.INSTANCE) {
+            scalar = "(x * 100_000)::INT";
+        } else if (type == LongType.INSTANCE) {
+            scalar = "x * 100_000";
+        } else if (type == DoubleType.INSTANCE || type == FloatType.INSTANCE) {
+            scalar = "x * 0.25";
+        } else if (type == TimestampType.INSTANCE) {
+            scalar = "dateadd('d', (x * 15)::INT, '2024-01-01'::TIMESTAMP)";
+        } else {
+            return false;
+        }
+        new ColumnRefExpr(rnd, anchor, qualifier).appendSql(sink, ctx);
+        if (scalar == null) {
+            final String[] domain = SymbolType.DOMAIN;
+            sink.put(rnd.nextInt(3) == 0 ? " NOT IN " : " IN ")
+                    .put("(SELECT CASE WHEN x % 2 = 0 THEN '")
+                    .put(domain[rnd.nextInt(domain.length)])
+                    .put("' ELSE '")
+                    .put(domain[rnd.nextInt(domain.length)])
+                    .put("' END FROM long_sequence(2) ORDER BY 1 LIMIT 2)");
+            return true;
+        }
+        if (type == TimestampType.INSTANCE && rnd.nextInt(3) == 0) {
+            sink.put(" BETWEEN (SELECT ").put(scalar).put(" FROM long_sequence(3) ORDER BY 1 LIMIT 1)")
+                    .put(" AND (SELECT ").put(scalar).put(" FROM long_sequence(3) ORDER BY 1 DESC LIMIT 1)");
+            return true;
+        }
+        sink.put(' ').put(SUB_QUERY_COMPARISON_OPS[rnd.nextInt(SUB_QUERY_COMPARISON_OPS.length)])
+                .put(" (SELECT ").put(scalar).put(" FROM long_sequence(3) ORDER BY 1 DESC LIMIT 1)");
+        return true;
     }
 
     /**

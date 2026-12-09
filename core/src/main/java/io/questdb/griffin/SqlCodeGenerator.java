@@ -6003,7 +6003,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
             final boolean enableParallelFilter = executionContext.isParallelFilterEnabled();
             final boolean enablePreTouch = SqlHints.hasEnablePreTouchHint(model, model.getName());
-            if (enableParallelFilter && factory.supportsPageFrameCursor() && filter.isStableWithinExecution()) {
+            if (enableParallelFilter && factory.supportsPageFrameCursor() && filter.isStableWithinCursor()) {
                 IntHashSet filterUsedColumnIndexes = new IntHashSet();
                 collectColumnIndexes(sqlNodeStack, factory.getMetadata(), filterExpr, filterUsedColumnIndexes);
 
@@ -8816,7 +8816,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                             // branch that builds EmptyTableRecordCursorFactory over the freed
                             // master's JoinRecordMetadata - no incrementRefCount is needed here.
                             master = new RuntimeConstGateRecordCursorFactory(master, filter, deepClone(expressionNodePool, filterExpr));
-                        } else if (executionContext.isParallelFilterEnabled() && master.supportsPageFrameCursor() && filter.isStableWithinExecution()) {
+                        } else if (executionContext.isParallelFilterEnabled() && master.supportsPageFrameCursor() && filter.isStableWithinCursor()) {
                             IntHashSet filterUsedColumnIndexes = new IntHashSet();
                             collectColumnIndexes(sqlNodeStack, postJoinFilterMetadata, filterExpr, filterUsedColumnIndexes);
 
@@ -16140,7 +16140,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             // bind variable, and exactly one owner (the async factory) closes it. The workers share that
             // instance too, which the return above for an unshareable residual makes safe.
             boolean isSelfFiltering = false;
-            if (coveringDelegate == null && executionContext.isParallelFilterEnabled() && preparedFilter.isStableWithinExecution()) {
+            if (coveringDelegate == null && executionContext.isParallelFilterEnabled() && preparedFilter.isStableWithinCursor()) {
                 assert preparedFilter.isThreadSafe();
                 final IntHashSet filterUsedColumnIndexes = new IntHashSet();
                 collectColumnIndexes(sqlNodeStack, queryMeta, intrinsicModel.filter, filterUsedColumnIndexes);
@@ -16238,8 +16238,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 && Chars.equalsIgnoreCase(model.getOrderByAdvice().getQuick(0).token, model.getTimestamp().token);
     }
 
-    // With parallel filters enabled, a WHERE over page frames runs serially only when its filter is unstable within an
-    // execution. In an operand that SPLICE JOIN or the single-threaded HORIZON JOIN reads by row id, the parallel filter
+    // With parallel filters enabled, a WHERE over page frames runs serially only when its filter is unstable within a
+    // cursor. In an operand that SPLICE JOIN or the single-threaded HORIZON JOIN reads by row id, the parallel filter
     // such a WHERE ran as supplied the random access its scan lacks, so its serial filter copies the rows it passes.
     // The copy also replays them on a rewind, so no row is filtered twice.
     private boolean isRowIdScanCopyRequired(RecordCursorFactory base, Function filter, IQueryModel model) {
@@ -16247,7 +16247,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 && rowIdScanFilterModels.contains(model) // identity: QueryModel does not override equals()
                 && base.supportsPageFrameCursor()
                 && !base.recordCursorSupportsRandomAccess()) {
-            assert !filter.isStableWithinExecution();
+            assert !filter.isStableWithinCursor();
             return true;
         }
         return false;
@@ -16914,7 +16914,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         final boolean isRowIdScanCopyRequired;
         final RecordCursorFactory serialFilter;
         try {
-            if (executionContext.isParallelFilterEnabled() && adaptiveFactory.supportsPageFrameCursor() && filter.isStableWithinExecution()) {
+            if (executionContext.isParallelFilterEnabled() && adaptiveFactory.supportsPageFrameCursor() && filter.isStableWithinCursor()) {
                 final IntHashSet filterUsedColumnIndexes = new IntHashSet();
                 collectColumnIndexes(sqlNodeStack, queryMeta, filterExpr, filterUsedColumnIndexes);
                 final ExpressionNode filterExprCopy = deepClone(expressionNodePool, filterExpr);
@@ -16969,7 +16969,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         final boolean isRowIdScanCopyRequired;
         final RecordCursorFactory serialFilter;
         try {
-            if (executionContext.isParallelFilterEnabled() && coveringFactory.supportsPageFrameCursor() && filter.isStableWithinExecution()) {
+            if (executionContext.isParallelFilterEnabled() && coveringFactory.supportsPageFrameCursor() && filter.isStableWithinCursor()) {
                 limitLoFunction = getLimitLoFunctionOnly(model, executionContext);
                 // A pushed-down LIMIT lets the async filter stop early (positive limit)
                 // or scan the tail backward (negative limit). Both are correct only
@@ -17052,8 +17052,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 }
                 // Serial fallback owns no limit function; drop the one we created so
                 // it does not leak (generateLimit wraps the result in its own
-                // LimitRecordCursorFactory). Its filter is stable, so no row-id join
-                // copy applies to it.
+                // LimitRecordCursorFactory). Its filter is stable within a cursor, so no
+                // row-id join copy applies to it.
                 limitLoFunction = Misc.free(limitLoFunction);
                 return new FilteredRecordCursorFactory(coveringFactory, filter);
             }

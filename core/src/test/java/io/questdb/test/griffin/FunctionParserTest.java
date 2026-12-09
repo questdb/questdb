@@ -35,6 +35,7 @@ import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.view.ViewDefinition;
@@ -1989,6 +1990,128 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
         metadata.add(new TableColumnMetadata("a", ColumnType.BOOLEAN));
         metadata.add(new TableColumnMetadata("c", ColumnType.SYMBOL, IndexType.NONE, 0, true, null));
         assertFail(4, "invalid constant: 1c", "a + 1c", metadata);
+    }
+
+    @Test
+    public void testIsStableWithinCursor() throws Exception {
+        // A sub-query predicate runs its sub-query once per cursor and hands the result to the clones of the workers,
+        // so it is stable within a cursor when its other arguments are, whatever its sub-query computes, and stable
+        // within an execution only when the factory of the sub-query proves it. A DISTINCT, an ORDER BY ... LIMIT
+        // over a non-timestamp key and a filtered count prove nothing, a plain scan does. An expression without a
+        // sub-query is as stable within a cursor as within an execution, and NOT, AND, OR, the flattened ANDs and
+        // CASE are stable when every argument is.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE fact (ts TIMESTAMP, sym SYMBOL, price DOUBLE, qty LONG, q INT, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE dim (ts TIMESTAMP, sym SYMBOL, grp INT, price DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            final String in = "(SELECT DISTINCT sym FROM dim WHERE grp > 0)";
+            final String scalar = "(SELECT price FROM dim ORDER BY price DESC LIMIT 1)";
+            final String tsScalar = "(SELECT ts FROM dim ORDER BY price DESC LIMIT 1)";
+            final String rndTs = "rnd_timestamp('2024-01-01', '2024-01-02', 0)";
+            // the filter, the end of the name of the class at its root or null, then whether it is stable within a
+            // cursor and within an execution
+            final ObjList<Object[]> cases = new ObjList<>();
+            // sub-queries whose factory proves nothing, or proves stability
+            cases.add(new Object[]{"sym IN " + in, "$SymbolInCursorFunc", true, false});
+            cases.add(new Object[]{"sym IN (SELECT sym FROM dim)", "$SymbolInCursorFunc", true, true});
+            cases.add(new Object[]{"sym IN (SELECT sym FROM dim WHERE rnd_double() < 2)", "$SymbolInCursorFunc", true, false});
+            cases.add(new Object[]{"substring(sym, 1, 1)::SYMBOL IN " + in, "$StrInCursorFunc", true, false});
+            cases.add(new Object[]{"rnd_symbol('A', 'B') IN " + in, "$StrInCursorFunc", false, false});
+            cases.add(new Object[]{"rnd_str('A', 'B')::SYMBOL IN " + in, "$StrInCursorFunc", false, false});
+            // a left operand that is a column, a bind variable, a constant, or unstable, at each comparison width
+            for (String[] op : new String[][]{{"=", "Eq"}, {"<", "Lt"}, {">", "Gt"}}) {
+                cases.add(new Object[]{"price " + op[0] + ' ' + scalar, op[1] + "DoubleCursorFunction", true, false});
+                cases.add(new Object[]{"rnd_double() " + op[0] + ' ' + scalar, op[1] + "DoubleCursorFunction", false, false});
+                cases.add(new Object[]{"q " + op[0] + " (SELECT grp FROM dim ORDER BY price DESC LIMIT 1)", op[1] + "IntCursorFunction", true, false});
+                cases.add(new Object[]{"rnd_int() " + op[0] + " (SELECT grp FROM dim ORDER BY price DESC LIMIT 1)", op[1] + "IntCursorFunction", false, false});
+                cases.add(new Object[]{"qty " + op[0] + " (SELECT count() FROM dim WHERE grp > 0)", op[1] + "LongCursorFunction", true, false});
+                cases.add(new Object[]{"rnd_long() " + op[0] + " (SELECT count() FROM dim WHERE grp > 0)", op[1] + "LongCursorFunction", false, false});
+            }
+            cases.add(new Object[]{"$1 > " + scalar, "GtDoubleCursorFunction", true, false});
+            cases.add(new Object[]{"0.0 < " + scalar, "LtDoubleCursorFunction", true, false});
+            // TIMESTAMP comparisons with a TIMESTAMP, TIMESTAMP_NS, STRING and VARCHAR sub-query column
+            for (String[] op : new String[][]{{"=", "EqTimestampCursorFunctionFactory"}, {"<", "LtTimestampCursorFunctionFactory"}, {">", "GtTimestampCursorFunctionFactory"}}) {
+                for (String[] column : new String[][]{
+                        {"ts", "$TimestampCursorFunc"},
+                        {"ts::TIMESTAMP_NS", "$LeftConvertTimestampCursorFunc"},
+                        {"ts::STRING", "$StrCursorFunc"},
+                        {"ts::VARCHAR", "$VarcharCursorFunc"}
+                }) {
+                    final String subQuery = " (SELECT " + column[0] + " FROM dim ORDER BY price DESC LIMIT 1)";
+                    cases.add(new Object[]{"ts2 " + op[0] + subQuery, op[1] + column[1], true, false});
+                    cases.add(new Object[]{rndTs + ' ' + op[0] + subQuery, op[1] + column[1], false, false});
+                }
+            }
+            // BETWEEN two sub-queries, a sub-query and a constant, a sub-query and a column on either side
+            cases.add(new Object[]{"ts2 BETWEEN " + tsScalar + " AND " + tsScalar, "$DualCursorFunc", true, false});
+            cases.add(new Object[]{rndTs + " BETWEEN " + tsScalar + " AND " + tsScalar, "$DualCursorFunc", false, false});
+            cases.add(new Object[]{"ts2 BETWEEN " + tsScalar + " AND '2024-01-02'", "$CursorScalarFunc", true, false});
+            cases.add(new Object[]{rndTs + " BETWEEN " + tsScalar + " AND '2024-01-02'", "$CursorScalarFunc", false, false});
+            cases.add(new Object[]{"ts2 BETWEEN '2024-01-01' AND " + tsScalar, "$CursorScalarFunc", true, false});
+            cases.add(new Object[]{"ts2 BETWEEN " + tsScalar + " AND ts", "$CursorLoFunc", true, false});
+            cases.add(new Object[]{rndTs + " BETWEEN " + tsScalar + " AND ts", "$CursorLoFunc", false, false});
+            cases.add(new Object[]{"ts2 BETWEEN " + tsScalar + " AND " + rndTs, "$CursorLoFunc", false, false});
+            cases.add(new Object[]{"ts2 BETWEEN ts AND " + tsScalar, "$CursorHiFunc", true, false});
+            cases.add(new Object[]{rndTs + " BETWEEN ts AND " + tsScalar, "$CursorHiFunc", false, false});
+            cases.add(new Object[]{"ts2 BETWEEN " + rndTs + " AND " + tsScalar, "$CursorHiFunc", false, false});
+            // a boolean sub-query, alone and beside a comparison
+            cases.add(new Object[]{"(SELECT grp > 0 FROM dim ORDER BY price DESC LIMIT 1)", "BooleanSubQueryFunction", true, false});
+            cases.add(new Object[]{"price > 0 AND (SELECT grp > 0 FROM dim ORDER BY price DESC LIMIT 1)", "$AndBooleanFunction", true, false});
+            // NOT, AND and OR with an unstable argument on either side
+            cases.add(new Object[]{"NOT (sym IN " + in + ")", "NotFunctionFactory$Func", true, false});
+            cases.add(new Object[]{"NOT (rnd_boolean())", "NotFunctionFactory$Func", false, false});
+            cases.add(new Object[]{"sym IN " + in + " AND ts2 < now()", "$AndBooleanFunction", true, false});
+            cases.add(new Object[]{"sym IN " + in + " AND rnd_double() < 2", "$AndBooleanFunction", false, false});
+            cases.add(new Object[]{"rnd_double() < 2 AND sym IN " + in, "$AndBooleanFunction", false, false});
+            cases.add(new Object[]{"sym IN " + in + " OR price > 5", "OrFunctionFactory$MyBooleanFunction", true, false});
+            cases.add(new Object[]{"sym IN " + in + " OR rnd_double() < 0.5", "OrFunctionFactory$MyBooleanFunction", false, false});
+            cases.add(new Object[]{"rnd_double() < 0.5 OR sym IN " + in, "OrFunctionFactory$MyBooleanFunction", false, false});
+            // three and four conjuncts, an unstable one in each position
+            final String[] three = {"sym IN " + in, "price > 0", "qty > 0"};
+            final String[] four = {"sym IN " + in, "price > 0", "qty > 0", "q > 0"};
+            cases.add(new Object[]{String.join(" AND ", three), "$TernaryAndBooleanFunction", true, false});
+            cases.add(new Object[]{String.join(" AND ", four), "$QuaternaryAndBooleanFunction", true, false});
+            for (int i = 0; i < 4; i++) {
+                if (i < 3) {
+                    final String[] conjuncts = three.clone();
+                    conjuncts[i] = "rnd_double() < 2";
+                    conjuncts[i == 0 ? 1 : 0] = "sym IN " + in;
+                    cases.add(new Object[]{String.join(" AND ", conjuncts), "$TernaryAndBooleanFunction", false, false});
+                }
+                final String[] conjuncts = four.clone();
+                conjuncts[i] = "rnd_double() < 2";
+                conjuncts[i == 0 ? 1 : 0] = "sym IN " + in;
+                cases.add(new Object[]{String.join(" AND ", conjuncts), "$QuaternaryAndBooleanFunction", false, false});
+            }
+            // CASE, whose condition or value may be unstable
+            cases.add(new Object[]{"CASE WHEN price > 5 THEN sym IN " + in + " WHEN price > 1 THEN true ELSE false END", "BooleanCaseFunction", true, false});
+            cases.add(new Object[]{"CASE WHEN rnd_double() < 2 THEN sym IN " + in + " WHEN price > 1 THEN true ELSE false END", "BooleanCaseFunction", false, false});
+            cases.add(new Object[]{"CASE WHEN price > 5 THEN sym IN " + in + " WHEN price > 1 THEN rnd_boolean() ELSE false END", "BooleanCaseFunction", false, false});
+            // no sub-query: as stable within a cursor as within an execution
+            cases.add(new Object[]{"ts2 < now()", null, true, true});
+            cases.add(new Object[]{"rnd_double() < 2", null, false, false});
+            cases.add(new Object[]{"ts2 < systimestamp()", null, false, false});
+            cases.add(new Object[]{"ts2 > timestamp_shuffle('2024-01-01', '2024-01-02')", null, false, false});
+
+            bindVariableService.clear();
+            bindVariableService.setDouble(0, 1.0);
+            for (int i = 0, n = cases.size(); i < n; i++) {
+                final Object[] c = cases.getQuick(i);
+                final String sql = "SELECT * FROM fact WHERE " + c[0];
+                try (RecordCursorFactory factory = select(sql)) {
+                    RecordCursorFactory filtered = factory;
+                    while (filtered.getFilter() == null) {
+                        filtered = filtered.getBaseFactory();
+                    }
+                    final Function filter = filtered.getFilter();
+                    if (c[1] != null) {
+                        assertTrue(sql + ": " + filter.getClass().getName(), filter.getClass().getName().endsWith((String) c[1]));
+                    }
+                    assertEquals("stable within a cursor: " + sql, c[2], filter.isStableWithinCursor());
+                    assertEquals("stable within an execution: " + sql, c[3], filter.isStableWithinExecution());
+                }
+            }
+            bindVariableService.clear();
+        });
     }
 
     @Test

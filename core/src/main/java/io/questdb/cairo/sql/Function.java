@@ -389,6 +389,26 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
     }
 
     /**
+     * Returns true if, for a given record, every evaluation within one cursor returns the same
+     * value: in the instance the factory inits for that cursor, and in each per-worker clone that
+     * received that instance's state through {@link #offerStateTo(Function)} before its own
+     * {@link #init(SymbolTableSource, SqlExecutionContext)}. The parallel filter needs no more: it
+     * inits its filters once per cursor on the query thread before it dispatches a page frame, and
+     * {@link #toTop()} does not init them again.
+     * <p>
+     * This is weaker than {@link #isStableWithinExecution()}, which also covers separate
+     * compilations of the same expression that each init their own instance. A function that runs
+     * a sub-query once in init() and donates the result is stable within a cursor whatever the
+     * sub-query computes, but stable within an execution only when the sub-query is. The default
+     * returns {@link #isStableWithinExecution()}, so this is fail-safe in the same way.
+     *
+     * @return true if every evaluation within one cursor returns the same value for a record
+     */
+    default boolean isStableWithinCursor() {
+        return isStableWithinExecution();
+    }
+
+    /**
      * Returns true if this function is guaranteed to evaluate to the same value for the whole
      * duration of a single query execution, including across repeated
      * {@link #init(SymbolTableSource, SqlExecutionContext)} calls against the same

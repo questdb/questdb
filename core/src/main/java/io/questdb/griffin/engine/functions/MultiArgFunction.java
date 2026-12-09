@@ -100,6 +100,17 @@ public interface MultiArgFunction extends Function {
         return false;
     }
 
+    @Override
+    default boolean isStableWithinCursor() {
+        final ObjList<Function> args = args();
+        for (int i = 0, n = args.size(); i < n; i++) {
+            if (!args.getQuick(i).isStableWithinCursor()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // Within-execution stability composes independently of determinism: an arg may be
     // non-deterministic yet stable (bind variable, now()), or appear deterministic through
     // isNonDeterministic() yet be unstable (a cursor arg wrapping an rnd_* projection).

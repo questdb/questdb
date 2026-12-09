@@ -917,8 +917,8 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
 
     @Test
     public void testProjectionCoveringIndexUnstableResidual() throws Exception {
-        // A covering-index scan offers page frames but no random access, and a residual that is unstable within an
-        // execution runs as a serial filter, which offers neither. The filter copies the rows it passes, and the
+        // A covering-index scan offers page frames but no random access, and a residual that is unstable within a
+        // cursor runs as a serial filter, which offers neither. The filter copies the rows it passes, and the
         // projection reads the copy, with parallel HORIZON JOIN on or off. The trades of A at 0s, twice, see the
         // quote 10 at both offsets; the one at 2s sees 10 at offset 0 and 14 at 1s.
         assertMemoryLeak(() -> {

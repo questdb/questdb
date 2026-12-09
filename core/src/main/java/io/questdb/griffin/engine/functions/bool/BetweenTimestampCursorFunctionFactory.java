@@ -315,6 +315,13 @@ public class BetweenTimestampCursorFunctionFactory implements FunctionFactory {
             hiEpoch = readCursorBound(hiFactory, hiColumnType, driver, executionContext, hiPos);
         }
 
+        // init() runs the sub-query once per cursor and offerStateTo() hands its bound to the per-worker clones,
+        // which never run it, so only the left operand and the lower bound decide
+        @Override
+        public boolean isStableWithinCursor() {
+            return arg.isStableWithinCursor() && loFunc.isStableWithinCursor();
+        }
+
         @Override
         public boolean isThreadSafe() {
             return arg.isThreadSafe() && loFunc.isThreadSafe();
@@ -410,6 +417,13 @@ public class BetweenTimestampCursorFunctionFactory implements FunctionFactory {
             }
             this.stateShared = false;
             loEpoch = readCursorBound(loFactory, loColumnType, driver, executionContext, loPos);
+        }
+
+        // init() runs the sub-query once per cursor and offerStateTo() hands its bound to the per-worker clones,
+        // which never run it, so only the left operand and the upper bound decide
+        @Override
+        public boolean isStableWithinCursor() {
+            return arg.isStableWithinCursor() && hiFunc.isStableWithinCursor();
         }
 
         @Override
@@ -536,6 +550,13 @@ public class BetweenTimestampCursorFunctionFactory implements FunctionFactory {
             }
         }
 
+        // init() runs the sub-query once per cursor and offerStateTo() hands both bounds to the per-worker clones,
+        // which never run it, so only the left operand and the non-cursor bound decide
+        @Override
+        public boolean isStableWithinCursor() {
+            return arg.isStableWithinCursor() && scalarFunc.isStableWithinCursor();
+        }
+
         @Override
         public boolean isThreadSafe() {
             // the non-cursor bound is folded to a cached epoch, so per-row work only touches arg
@@ -643,6 +664,13 @@ public class BetweenTimestampCursorFunctionFactory implements FunctionFactory {
                 loEpoch = hiEpoch;
                 hiEpoch = tmp;
             }
+        }
+
+        // init() runs both sub-queries once per cursor and offerStateTo() hands their bounds to the per-worker
+        // clones, which never run them, so only the left operand decides
+        @Override
+        public boolean isStableWithinCursor() {
+            return arg.isStableWithinCursor();
         }
 
         @Override

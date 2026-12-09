@@ -33,6 +33,7 @@ import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -67,6 +68,7 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.datetime.millitime.MillisecondClock;
+import io.questdb.test.griffin.engine.functions.test.SubQueryWorkerCloneAssert;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
@@ -1568,6 +1570,97 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
                 // Unblock only this run on compile, cursor, assertion, or worker-pool failure.
                 TestWorkerCloneFunctionFactory.disarm();
             }
+        });
+    }
+
+    @Test
+    public void testWorkerCloneEvaluatesFrameWithDonatedUnprovenSubQueryState() throws Exception {
+        // The DISTINCT of the sub-query does not prove itself stable within an execution, yet the comparison runs in
+        // the parallel filter, alone in the WHERE, under count(), and taken over by a keyed parallel GROUP BY. The
+        // query thread runs the sub-query once and every worker clone reads the threshold it hands over.
+        runWithPool((compiler, ctx) -> {
+            execute(compiler, "CREATE TABLE src (ts TIMESTAMP)", ctx);
+            execute(compiler, "INSERT INTO src VALUES (5000)", ctx);
+            execute(
+                    compiler,
+                    "CREATE TABLE t AS (" +
+                            "  SELECT x::double price, (x % 3)::int k, timestamp_sequence(0, 1000000) ts" +
+                            "  FROM long_sequence(10000)" +
+                            ") TIMESTAMP(ts) PARTITION BY DAY",
+                    ctx
+            );
+            final String filter = "test_worker_clone(price::string::double > (SELECT DISTINCT test_timestamp_counter(ts)::long FROM src), price)";
+            // the prices 5_001 to 10_000 pass
+            final StringBuilder prices = new StringBuilder("price\n");
+            for (int price = 5001; price <= 10_000; price++) {
+                prices.append(price).append(".0\n");
+            }
+            SubQueryWorkerCloneAssert.assertClonesShareSubQueryResult(
+                    compiler, ctx, "SELECT price FROM t WHERE " + filter, 5, 5000, 10_000,
+                    TestTimestampCounterFactory.COUNTER, 1, prices.toString()
+            );
+            SubQueryWorkerCloneAssert.assertClonesShareSubQueryResult(
+                    compiler, ctx, "SELECT count() c FROM t WHERE " + filter, 5, 5000, 10_000,
+                    TestTimestampCounterFactory.COUNTER, 1, "c\n5000\n"
+            );
+            // x % 3 over 5_001..10_000: 1_667 multiples of 3, 1_667 that leave 1 and 1_666 that leave 2
+            SubQueryWorkerCloneAssert.assertClonesShareSubQueryResult(
+                    compiler, ctx, "SELECT k, count() c FROM t WHERE " + filter + " GROUP BY k ORDER BY k", 9, 5000, 10_000,
+                    TestTimestampCounterFactory.COUNTER, 1, "k\tc\n0\t1667\n1\t1667\n2\t1666\n"
+            );
+        });
+    }
+
+    @Test
+    public void testUnprovenSubQueryNullAndEmptyResultsOnParallelFilter() throws Exception {
+        // An empty sub-query, whose ORDER BY ... LIMIT does not prove itself stable within an execution, reaches the
+        // parallel filter as a NULL threshold that the worker clones of the cast left operand share. The strict
+        // comparisons match no row, while = and the negated inclusive forms follow NULL = NULL and match the row
+        // whose price is NULL, as AbstractScalarCursorFunction documents. A constant and a bind variable on the left
+        // compare with the highest price of dim, 3.0.
+        runWithPool((compiler, ctx) -> {
+            execute(compiler, "CREATE TABLE t (id INT, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", ctx);
+            execute(compiler, "INSERT INTO t VALUES (1, NULL, 0), (2, 5.0, 1000000), (3, 8.0, 2000000)", ctx);
+            execute(compiler, "CREATE TABLE dim (grp INT, price DOUBLE)", ctx);
+            execute(compiler, "INSERT INTO dim VALUES (1, 3.0), (0, 0.5)", ctx);
+            final String empty = "(SELECT price FROM dim WHERE grp > 9 ORDER BY price DESC LIMIT 1)";
+            final String highest = "(SELECT price FROM dim ORDER BY price DESC LIMIT 1)";
+            final String[][] cases = {
+                    {"price::string::double > " + empty, "id\n"},
+                    {"price::string::double < " + empty, "id\n"},
+                    {"price::string::double = " + empty, "id\n1\n"},
+                    {"NOT (price::string::double > " + empty + ")", "id\n1\n"},
+                    {"NOT (price::string::double < " + empty + ")", "id\n1\n"},
+                    {"NOT (price::string::double = " + empty + ")", "id\n2\n3\n"},
+                    {"price::string::double > " + highest, "id\n2\n3\n"},
+                    {"4.0 > " + highest, "id\n1\n2\n3\n"},
+                    {"2.0 > " + highest, "id\n"},
+            };
+            for (String[] c : cases) {
+                assertQuery("SELECT id FROM t WHERE " + c[0])
+                        .withContext(ctx)
+                        .noLeakCheck()
+                        .withPlanContaining("Async Filter workers: 4")
+                        .withPlanNotContaining("Filter filter: ")
+                        .returns(c[1]);
+            }
+            final BindVariableService bindVariableService = ctx.getBindVariableService();
+            bindVariableService.clear();
+            bindVariableService.setDouble(0, 4.0);
+            assertQuery("SELECT id FROM t WHERE $1 > " + highest)
+                    .withContext(ctx)
+                    .noLeakCheck()
+                    .withPlanContaining("Async Filter workers: 4")
+                    .withPlanNotContaining("Filter filter: ")
+                    .returns("id\n1\n2\n3\n");
+            bindVariableService.setDouble(0, 2.0);
+            assertQuery("SELECT id FROM t WHERE $1 > " + highest)
+                    .withContext(ctx)
+                    .noLeakCheck()
+                    .withPlanContaining("Async Filter workers: 4")
+                    .withPlanNotContaining("Filter filter: ")
+                    .returns("id\n");
+            bindVariableService.clear();
         });
     }
 

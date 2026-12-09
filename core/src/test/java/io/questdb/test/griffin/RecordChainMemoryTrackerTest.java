@@ -483,7 +483,7 @@ public class RecordChainMemoryTrackerTest extends AbstractCairoTest {
 
     @Test
     public void testSpliceJoinCoveringUnstableCopyFailsOnLargeInput() throws Exception {
-        // A SPLICE JOIN side that a covering index serves, with a residual that is unstable within an execution, runs
+        // A SPLICE JOIN side that a covering index serves, with a residual that is unstable within a cursor, runs
         // a serial filter, which offers no random access, so the filter copies the rows it passes. The copy is bound to
         // the per-query tracker, so a side of 50_000 rows with a covered 100-byte VARCHAR breaches the limit at its
         // allocation instead of escaping it.

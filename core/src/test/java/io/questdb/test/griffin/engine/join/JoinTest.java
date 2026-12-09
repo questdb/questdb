@@ -9739,16 +9739,25 @@ public class JoinTest extends AbstractCairoTest {
     @Test
     public void testSpliceJoinCoveringIndexSerialStableResidualLacksRandomAccess() throws Exception {
         // A covering-index scan offers no random access, and a SPLICE JOIN side without ORDER BY got it from the parallel
-        // filter over the scan. A residual that is unstable within an execution now runs serially in its place, so its
+        // filter over the scan. A residual that is unstable within a cursor now runs serially in its place, so its
         // serial filter copies the rows it passes. A stable residual that runs serially for another reason - over
         // several keys under a negative LIMIT, keyed by a bind variable, which leaves the scan without page frames, or
         // with parallel filters disabled - copies nothing, and its side lacks random access, as it did before unstable
-        // filters ran serially.
+        // filters ran serially. A sub-query residual is stable within a cursor, so over several keys under a negative
+        // LIMIT it lacks random access too.
         assertMemoryLeak(() -> {
             createRowIdJoinTables();
             final String splice = "SELECT * FROM (SELECT * FROM ci WHERE %s) w SPLICE JOIN quotes q ON (w.sym = q.sym)";
             final String limited = splice.formatted("sym IN ('A', 'B') AND price > 0 LIMIT -2");
             assertExceptionNoLeakCheck(limited, limited.indexOf("SPLICE"), "left side of splice join doesn't support random access");
+            final String subQueryLimited = splice.formatted(
+                    "sym IN ('A', 'B') AND price > (SELECT price FROM prices ORDER BY price DESC LIMIT 1) LIMIT -2"
+            );
+            assertExceptionNoLeakCheck(
+                    subQueryLimited,
+                    subQueryLimited.indexOf("SPLICE"),
+                    "left side of splice join doesn't support random access"
+            );
 
             final String bound = splice.formatted("sym = $1 AND price > 0");
             bindVariableService.clear();
@@ -10314,7 +10323,7 @@ public class JoinTest extends AbstractCairoTest {
     @Test
     public void testSpliceJoinCoveringIndexUnstableResidualOperandShapes() throws Exception {
         // A covering-index scan offers page frames but no random access, which a SPLICE JOIN side needs. A filter that
-        // is unstable within an execution runs serially, and a serial filter offers neither, so the first WHERE that
+        // is unstable within a cursor runs serially, and a serial filter offers neither, so the first WHERE that
         // filters the scan's page frames copies the rows it passes: Materialize sits directly above that Filter, once
         // per side. Constant-true and runtime-constant WHEREs and projections that choose columns pass the page frames
         // up, so the WHERE that filters them may sit above them; a VIRTUAL projection, a LIMIT or a set operation above
@@ -10752,10 +10761,16 @@ public class JoinTest extends AbstractCairoTest {
                         .returns(queryResult(splice.formatted(side[0].formatted("trades"))));
             }
 
-            // a sub-query residual counts as unstable here, so it copies, but it may count as stable elsewhere
+            // a sub-query residual is stable within a cursor, so it runs as a parallel filter, which supplies the random
+            // access, and nothing copies its rows
             final String subQueryResidual = "SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT ts, sym, price FROM %s WHERE sym = 'A') "
                     + "WHERE now() > '1970-01-01') WHERE (SELECT count() FROM prices) > 0) w SPLICE JOIN quotes q ON (w.sym = q.sym)";
-            assertSqlCursors(subQueryResidual.formatted("trades"), subQueryResidual.formatted("ci"));
+            assertQuery(subQueryResidual.formatted("ci"))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("Async Filter", "CoveringIndex on: sym")
+                    .withPlanNotContaining("Materialize")
+                    .returns(queryResult(subQueryResidual.formatted("trades")));
             final String timestampShuffle = "SELECT * FROM (SELECT * FROM %s WHERE sym = 'A' AND timestamp_shuffle('2020-01-01', '2020-01-02') < ts) w "
                     + "SPLICE JOIN quotes q ON (w.sym = q.sym)";
             assertPlanCopiesAboveFilter(timestampShuffle.formatted("ci"), "timestamp_shuffle(", "CoveringIndex on: sym", 1);

@@ -11691,6 +11691,49 @@ create table tab as (
     }
 
     @Test
+    public void testSubQueryFilterPreparedTwice() throws Exception {
+        // A prepared statement whose WHERE holds an IN sub-query over a DISTINCT, which does not prove itself stable
+        // within an execution, with a bind variable inside the sub-query and one beside it. The parallel GROUP BY takes
+        // the filter over, and every execution returns the rows of the same query with the sub-query's result written
+        // as a literal: twice with different bind values, then after an INSERT into the sub-query's table.
+        sharedQueryWorkerCount = 2;
+        try {
+            assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
+                execute("""
+                        CREATE TABLE fact AS (
+                            SELECT timestamp_sequence('2024-01-01', 60_000_000L) ts,
+                                   (CASE x % 4 WHEN 0 THEN 'A' WHEN 1 THEN 'B' WHEN 2 THEN 'C' ELSE 'D' END)::SYMBOL sym,
+                                   (x % 7)::DOUBLE price
+                            FROM long_sequence(1_000)
+                        ) TIMESTAMP(ts) PARTITION BY DAY""");
+                execute("CREATE TABLE dim (sym SYMBOL, grp INT)");
+                execute("INSERT INTO dim VALUES ('A', 1), ('B', 2), ('C', 0)");
+                mayDrainWalQueue();
+                final String query = "SELECT sym, count() c, sum(price) s FROM fact "
+                        + "WHERE sym IN (SELECT DISTINCT sym FROM dim WHERE grp > ?) AND price > ? GROUP BY sym ORDER BY sym";
+                final String reference = "SELECT sym, count() c, sum(price) s FROM fact WHERE sym IN (%s) AND price > %s GROUP BY sym ORDER BY sym";
+                try (PreparedStatement explain = connection.prepareStatement("EXPLAIN " + query)) {
+                    explain.setInt(1, 0);
+                    explain.setDouble(2, 1.0);
+                    try (ResultSet rs = explain.executeQuery()) {
+                        final StringSink plan = new StringSink();
+                        printToSink(plan, rs, null);
+                        TestUtils.assertContains(plan, "Async Group By workers: 2");
+                    }
+                }
+                try (PreparedStatement ps = connection.prepareStatement(query)) {
+                    assertSubQueryFilterRows(connection, ps, 0, 1.0, reference.formatted("'A', 'B'", "1.0"));
+                    assertSubQueryFilterRows(connection, ps, 1, 4.0, reference.formatted("'B'", "4.0"));
+                    execute("INSERT INTO dim VALUES ('D', 3)");
+                    assertSubQueryFilterRows(connection, ps, 1, 4.0, reference.formatted("'B', 'D'", "4.0"));
+                }
+            });
+        } finally {
+            sharedQueryWorkerCount = 0;
+        }
+    }
+
+    @Test
     public void testSymbolBindVariableInFilter() throws Exception {
         assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             // create and initialize table outside of PG wire
@@ -13348,6 +13391,25 @@ create table tab as (
     }
 
     // cancels the registered query of the statement from another session
+    // Binds grp and price, then asserts that the prepared statement returns the rows of the reference query.
+    private static void assertSubQueryFilterRows(
+            Connection connection,
+            PreparedStatement ps,
+            int grp,
+            double price,
+            String reference
+    ) throws SQLException {
+        final StringSink expected = new StringSink();
+        try (Statement stmt = connection.createStatement(); ResultSet rs = stmt.executeQuery(reference)) {
+            printToSink(expected, rs, null);
+        }
+        ps.setInt(1, grp);
+        ps.setDouble(2, price);
+        try (ResultSet rs = ps.executeQuery()) {
+            assertResultSet(expected, sink, rs);
+        }
+    }
+
     private static void cancelQuery(String sql) throws SqlException {
         try (
                 SqlExecutionContext executionContext = TestUtils.createSqlExecutionCtx(engine);

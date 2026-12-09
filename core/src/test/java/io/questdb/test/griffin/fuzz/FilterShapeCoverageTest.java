@@ -24,11 +24,14 @@
 
 package io.questdb.test.griffin.fuzz;
 
+import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.CharSequenceHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
+import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.griffin.fuzz.clauses.GroupByClause;
 import io.questdb.test.griffin.fuzz.clauses.SampleByClause;
 import io.questdb.test.griffin.fuzz.expr.ColumnRefExpr;
@@ -37,11 +40,14 @@ import io.questdb.test.griffin.fuzz.expr.FuzzExpr;
 import io.questdb.test.griffin.fuzz.types.BooleanType;
 import io.questdb.test.griffin.fuzz.types.CharType;
 import io.questdb.test.griffin.fuzz.types.ColumnKind;
+import io.questdb.test.griffin.fuzz.types.DoubleType;
+import io.questdb.test.griffin.fuzz.types.FloatType;
 import io.questdb.test.griffin.fuzz.types.FuzzColumnType;
 import io.questdb.test.griffin.fuzz.types.FuzzColumnTypes;
 import io.questdb.test.griffin.fuzz.types.IPv4Type;
 import io.questdb.test.griffin.fuzz.types.IntType;
 import io.questdb.test.griffin.fuzz.types.Long256Type;
+import io.questdb.test.griffin.fuzz.types.LongType;
 import io.questdb.test.griffin.fuzz.types.SymbolType;
 import io.questdb.test.griffin.fuzz.types.TimestampType;
 import io.questdb.test.griffin.fuzz.types.UuidType;
@@ -87,10 +93,15 @@ import java.util.regex.Pattern;
  * JIT defect: an all-NULL CASE as an operand, which threw from every read
  * until the compiler folded it to the NULL literal.
  * <p>
+ * {@link #testSubQueryLeafShapes} pins the sub-query leaves of a WHERE clause
+ * and compiles them, which takes the engine {@link AbstractCairoTest} starts.
+ * They stand for the parallel filters of sub-query predicates, which ran
+ * serially while the filter gates required stability within an execution.
+ * <p>
  * The generator is random, so each assertion runs over a large corpus rather
  * than a single draw; the seed is fixed so a failure is reproducible.
  */
-public class FilterShapeCoverageTest {
+public class FilterShapeCoverageTest extends AbstractCairoTest {
     private static final int CORPUS_SIZE = 20_000;
     // Simulated fuzz runs testFactoryDealsSameTypeColumnPairs drives through
     // FuzzTableFactory. One sweep counts every pinned type at once, so 2_000
@@ -122,6 +133,9 @@ public class FilterShapeCoverageTest {
     // Floor testFactoryDealsSameTypeColumnPairs holds each same-type pair count
     // to. That test states the seed sweep the margin comes from.
     private static final int MIN_SAME_TYPE_PAIR_TABLES = 40;
+    // Leaves testSubQueryLeafShapes draws and compiles per column type; enough
+    // for each type to deal every shape it has.
+    private static final int SUB_QUERY_LEAF_DRAWS = 20;
     // One comparison in parentheses -- the operand shape PredicateGenerator's
     // nested production emits. Both operands must carry no parentheses of their
     // own, which leaves out an operand that is itself a cast or a function call;
@@ -497,6 +511,61 @@ public class FilterShapeCoverageTest {
     }
 
     @Test
+    public void testSubQueryLeafShapes() throws Exception {
+        // A WHERE clause from appendWhere() can compare a column with an
+        // uncorrelated sub-query: IN and NOT IN over an ORDER BY ... LIMIT for a
+        // SYMBOL, a comparison with the top row of an ORDER BY ... LIMIT 1 for a
+        // number or a TIMESTAMP, and BETWEEN two of them for a TIMESTAMP. generate(), which
+        // the ON clauses of HashJoinGroupByClause use, emits none of them, as an
+        // ON clause takes no sub-query.
+        final String whereCorpus = generateWhereCorpus();
+        assertMatches(whereCorpus, "IN over an ORDER BY ... LIMIT", Pattern.compile("sym IN \\(SELECT CASE .* ORDER BY 1 LIMIT 2\\)"));
+        assertMatches(whereCorpus, "NOT IN over an ORDER BY ... LIMIT", Pattern.compile("sym NOT IN \\(SELECT CASE .* ORDER BY 1 LIMIT 2\\)"));
+        assertMatches(whereCorpus, "a comparison with ORDER BY ... LIMIT 1", Pattern.compile("c_int (=|<|>) \\(SELECT .* ORDER BY 1 DESC LIMIT 1\\)"));
+        assertMatches(whereCorpus, "BETWEEN two sub-queries", Pattern.compile("ts BETWEEN \\(SELECT .* ORDER BY 1 LIMIT 1\\) AND \\(SELECT"));
+        Assert.assertFalse("generate() emits no sub-query", generateCorpus().contains("(SELECT"));
+
+        // Every leaf of every type that takes one is stable within a cursor and
+        // not within an execution, which takes it to the parallel filter through
+        // the sub-query functions alone; the other types take no leaf.
+        final ObjList<FuzzColumn> columns = new ObjList<>();
+        columns.add(new FuzzColumn("sym", SymbolType.INSTANCE));
+        columns.add(new FuzzColumn("c_int", IntType.INSTANCE));
+        columns.add(new FuzzColumn("c_long", LongType.INSTANCE));
+        columns.add(new FuzzColumn("c_float", FloatType.INSTANCE));
+        columns.add(new FuzzColumn("c_double", DoubleType.INSTANCE));
+        columns.add(new FuzzColumn("c_ts", TimestampType.INSTANCE));
+        final PredicateGenerator generator = new PredicateGenerator(new Rnd(0x5eed, 0x5ab0), 2);
+        Assert.assertFalse(generator.appendSubQueryPredicate(new StringSink(), new FuzzColumn("c_char", CharType.INSTANCE), null, null));
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (sym SYMBOL, c_int INT, c_long LONG, c_float FLOAT, c_double DOUBLE, c_ts TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            final StringSink leaf = new StringSink();
+            int compiled = 0;
+            for (int i = 0; i < SUB_QUERY_LEAF_DRAWS; i++) {
+                for (int j = 0, n = columns.size(); j < n; j++) {
+                    leaf.clear();
+                    Assert.assertTrue(generator.appendSubQueryPredicate(leaf, columns.getQuick(j), null, null));
+                    // a garbled column name fails to compile by design
+                    if (leaf.toString().contains("bork_col")) {
+                        continue;
+                    }
+                    try (RecordCursorFactory factory = select("SELECT * FROM t WHERE " + leaf)) {
+                        RecordCursorFactory filtered = factory;
+                        while (filtered.getFilter() == null) {
+                            filtered = filtered.getBaseFactory();
+                        }
+                        final Function filter = filtered.getFilter();
+                        Assert.assertTrue("stable within a cursor: " + leaf, filter.isStableWithinCursor());
+                        Assert.assertFalse("stable within an execution: " + leaf, filter.isStableWithinExecution());
+                    }
+                    compiled++;
+                }
+            }
+            Assert.assertTrue(compiled > SUB_QUERY_LEAF_DRAWS * columns.size() / 2);
+        });
+    }
+
+    @Test
     public void testSymbolComparesAgainstNegativeUnquotedNumber() {
         assertCorpusMatches(
                 "SYMBOL against a negative unquoted number",
@@ -512,7 +581,10 @@ public class FilterShapeCoverageTest {
     }
 
     private static void assertCorpusMatches(String what, Pattern pattern) {
-        String corpus = generateCorpus();
+        assertMatches(generateCorpus(), what, pattern);
+    }
+
+    private static void assertMatches(String corpus, String what, Pattern pattern) {
         Assert.assertTrue(
                 "the generator produced no " + what + " in " + CORPUS_SIZE + " predicates",
                 pattern.matcher(corpus).find()
@@ -632,6 +704,18 @@ public class FilterShapeCoverageTest {
         StringSink corpus = new StringSink();
         for (int i = 0; i < CORPUS_SIZE; i++) {
             corpus.put(new PredicateGenerator(rnd, 2).generate(columns, null, null)).put('\n');
+        }
+        return corpus.toString();
+    }
+
+    // The WHERE clauses appendWhere() emits over columns(), one per line.
+    private static String generateWhereCorpus() {
+        ObjList<FuzzColumn> columns = columns();
+        Rnd rnd = new Rnd(0x5eed, 0xf117e5);
+        StringSink corpus = new StringSink();
+        for (int i = 0; i < CORPUS_SIZE; i++) {
+            PredicateGenerator.appendWhere(corpus, rnd, columns, null, 2, null, false);
+            corpus.put('\n');
         }
         return corpus.toString();
     }

@@ -1122,6 +1122,11 @@ public class AdaptiveSymbolPatternRecordCursorFactory extends AbstractRecordCurs
         }
 
         @Override
+        public boolean isStableWithinCursor() {
+            return providerFunction.isStableWithinCursor() && (residualFilter == null || residualFilter.isStableWithinCursor());
+        }
+
+        @Override
         public boolean isStableWithinExecution() {
             return providerFunction.isStableWithinExecution() && (residualFilter == null || residualFilter.isStableWithinExecution());
         }

@@ -536,10 +536,10 @@ public class HorizonJoinTest extends AbstractCairoTest {
     @Test
     public void testHorizonJoinCoveringIndexSubQueryResidualMatView() throws Exception {
         // A materialized view over a HORIZON JOIN whose covering-index left-hand side has a sub-query residual. The
-        // residual may count as unstable, and then its serial filter copies the rows it passes for the single-threaded
-        // HORIZON JOIN. The view is created, stays valid and holds the rows of its query over the unindexed table,
-        // after the first refresh, after an incremental one, and after a full and an incremental one that read the
-        // covering index themselves.
+        // residual is stable within a cursor, so it runs as a parallel filter, which gives the HORIZON JOIN the random
+        // access or the page frames it reads. The view is created, stays valid and holds the rows of its query over
+        // the unindexed table, after the first refresh, after an incremental one, and after a full and an incremental
+        // one that read the covering index themselves.
         assertMemoryLeak(() -> {
             final String leftType = leftTableTimestampType.getTypeName();
             final String rightType = rightTableTimestampType.getTypeName();
@@ -600,8 +600,8 @@ public class HorizonJoinTest extends AbstractCairoTest {
 
     @Test
     public void testHorizonJoinCoveringIndexUnstableResidual() throws Exception {
-        // A covering-index scan offers page frames but no random access. A residual that is unstable within an
-        // execution runs as a serial filter, which offers neither page frames to the parallel HORIZON JOIN nor random
+        // A covering-index scan offers page frames but no random access. A residual that is unstable within a cursor
+        // runs as a serial filter, which offers neither page frames to the parallel HORIZON JOIN nor random
         // access to the single-threaded one, so the filter copies the rows it passes and the single-threaded HORIZON
         // JOIN reads the copy, whether the parallel one is enabled or not. A stable residual, a bare covering-index
         // scan and a runtime-constant WHERE keep the parallel HORIZON JOIN, which reads the scan's page frames.
@@ -706,7 +706,9 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     assertPlanCopiesAboveFilter(query, master[2], 1);
                 }
 
-                // a sub-query residual may count as unstable; its rows are those of the unindexed table
+                // a sub-query residual is stable within a cursor, so it runs as a parallel filter: the parallel HORIZON
+                // JOIN takes it over, and the single-threaded one reads its rows by row id, so nothing copies them;
+                // its rows are those of the unindexed table
                 final String subQueryResidual = horizon.formatted(
                         "ci",
                         "WHERE w.sym = 'A' AND w.price > (SELECT price - 10 FROM prices LATEST ON ts PARTITION BY sym LIMIT 1)"
@@ -714,6 +716,8 @@ public class HorizonJoinTest extends AbstractCairoTest {
                 assertQuery(subQueryResidual)
                         .noLeakCheck()
                         .sizeMayVary()
+                        .withPlanContaining(isParallel ? "Async Horizon Join" : "Async Filter", "CoveringIndex")
+                        .withPlanNotContaining("Materialize")
                         .returns(expectedA);
             }
 

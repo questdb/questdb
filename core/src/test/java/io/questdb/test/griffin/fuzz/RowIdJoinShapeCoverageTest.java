@@ -47,7 +47,7 @@ import java.util.regex.Pattern;
  * timestamp order without random access, and those two joins read their sides by row id, so ORDER BY keeps its sort
  * for them. QueryFuzzTest skips a query that fails to compile on both storages, so it stays green if that sort goes
  * missing; {@link #testWindowJoinSideKeepsRandomAccess} compiles the WINDOW JOIN sides of the corpus to catch that.
- * The same joins read a covering-index scan with a residual that is unstable within an execution, which runs as a
+ * The same joins read a covering-index scan with a residual that is unstable within a cursor, which runs as a
  * serial filter, so the filter copies the rows it passes for them; {@link #testUnstableResidualSideKeepsRandomAccess}
  * compiles those sides of the corpus.
  * The generator is random, so each assertion runs over a corpus drawn from a fixed seed.

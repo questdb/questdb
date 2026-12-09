@@ -178,6 +178,51 @@ public class MatViewSubQuerySupportTest extends AbstractCairoTest {
         );
     }
 
+    @Test
+    public void testSubQueryFilterRefreshMatchesQuery() throws Exception {
+        // A view whose WHERE holds an IN sub-query over a DISTINCT, which does not prove itself stable within an
+        // execution. With parallel filters on, its query filters in parallel, under the parallel SAMPLE BY when that
+        // is on too, and after the first, an incremental and a full refresh the view holds the rows of the same query
+        // with the sub-query's result, A and B, written as a literal.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE fact (ts TIMESTAMP, sym SYMBOL, price DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE dim (ts TIMESTAMP, sym SYMBOL, grp INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO dim VALUES
+                        ('2024-01-01T00:00:00.000000Z', 'A', 1),
+                        ('2024-01-01T00:00:01.000000Z', 'B', 1),
+                        ('2024-01-01T00:00:02.000000Z', 'C', 0)
+                    """);
+            final String rows = """
+                    INSERT INTO fact
+                    SELECT timestamp_sequence('%s', 600_000_000L), (CASE x %% 4 WHEN 0 THEN 'A' WHEN 1 THEN 'B' WHEN 2 THEN 'C' ELSE 'D' END)::SYMBOL, x::DOUBLE
+                    FROM long_sequence(100)
+                    """;
+            execute(rows.formatted("2024-01-01"));
+            drainWalQueue();
+            final String query = "SELECT ts, sym, count() c, sum(price) s FROM fact WHERE sym IN (SELECT DISTINCT sym FROM dim WHERE grp > 0) SAMPLE BY 1h";
+            final String reference = "SELECT ts, sym, count() c, sum(price) s FROM fact WHERE sym IN ('A', 'B') SAMPLE BY 1h ORDER BY ts, sym";
+            // a serial filter prints as "Filter filter: ...", a parallel one as a "filter: ..." line of its operator
+            if (parallelFilter) {
+                assertQuery(query).noLeakCheck().assertsPlanContaining("filter: sym in cursor");
+                assertQuery(query).noLeakCheck().assertsPlanNotContaining("Filter filter: sym in cursor");
+            } else {
+                assertQuery(query).noLeakCheck().assertsPlanContaining("Filter filter: sym in cursor");
+            }
+            execute("CREATE MATERIALIZED VIEW mv AS (" + query + ") PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            assertSqlCursors(reference, "SELECT * FROM mv ORDER BY ts, sym");
+
+            execute(rows.formatted("2024-01-02"));
+            drainWalAndMatViewQueues();
+            assertSqlCursors(reference, "SELECT * FROM mv ORDER BY ts, sym");
+
+            execute("REFRESH MATERIALIZED VIEW mv FULL");
+            drainWalAndMatViewQueues();
+            assertSqlCursors(reference, "SELECT * FROM mv ORDER BY ts, sym");
+        });
+    }
+
     private void assertAccepted(String... predicates) throws Exception {
         assertAccepted(false, predicates);
     }
