@@ -1106,29 +1106,27 @@ public class QueryRunner {
     }
 
     /**
-     * Iterates {@code cursor} to exhaustion into {@code rows}, one cell at a time as
-     * {@link CursorPrinter#printColumn} prints it, and returns the row count. Shared by the first
-     * pass and the {@link #checkToTop} re-iteration so both materialize identically.
+     * Iterates {@code cursor} to exhaustion into {@code rows}, each FLOAT/DOUBLE cell as its value
+     * and each other cell as {@link CursorPrinter#printColumn} prints it, and returns the row count.
+     * Shared by the first pass and the {@link #checkToTop} re-iteration so both materialize
+     * identically.
      */
     private static int materialize(RecordCursor cursor, RecordMetadata metadata, int columnCount, RowSetDigest rows) {
-        final boolean[] fpColumnMask = buildFpColumnMask(metadata, columnCount);
-        rows.of(fpColumnMask);
+        rows.of(buildFpColumnMask(metadata, columnCount));
         Record record = cursor.getRecord();
         final StringSink cell = new StringSink();
         int rowsRead = 0;
         while (cursor.hasNext()) {
             for (int i = 0; i < columnCount; i++) {
-                cell.clear();
-                CursorPrinter.printColumn(record, metadata, i, cell, false);
-                final double value;
-                if (!fpColumnMask[i]) {
-                    value = Double.NaN;
-                } else if (metadata.getColumnType(i) == ColumnType.FLOAT) {
-                    value = record.getFloat(i);
-                } else {
-                    value = record.getDouble(i);
+                switch (metadata.getColumnType(i)) {
+                    case ColumnType.DOUBLE -> rows.addDouble(record.getDouble(i));
+                    case ColumnType.FLOAT -> rows.addFloat(record.getFloat(i));
+                    default -> {
+                        cell.clear();
+                        CursorPrinter.printColumn(record, metadata, i, cell, false);
+                        rows.addCell(cell);
+                    }
                 }
-                rows.addCell(cell, value);
             }
             rows.endRow();
             rowsRead++;
