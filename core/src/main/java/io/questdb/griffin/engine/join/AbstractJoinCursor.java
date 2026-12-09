@@ -52,9 +52,6 @@ public abstract class AbstractJoinCursor implements NoRandomAccessRecordCursor {
 
     @Override
     public void close() {
-        if (nullSymbolTables != null) {
-            NullIncludingSymbolTable.clear(nullSymbolTables);
-        }
         masterCursor = Misc.free(masterCursor);
         slaveCursor = Misc.free(slaveCursor);
     }

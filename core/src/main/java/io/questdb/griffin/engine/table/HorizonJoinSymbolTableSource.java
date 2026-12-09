@@ -75,7 +75,6 @@ class HorizonJoinSymbolTableSource implements SymbolTableSource {
     }
 
     void clear() {
-        NullIncludingSymbolTable.clear(slaveNullSymbolTables);
         masterSource = null;
         slaveSource = null;
     }

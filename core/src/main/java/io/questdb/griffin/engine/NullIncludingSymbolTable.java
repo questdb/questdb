@@ -58,23 +58,11 @@ public final class NullIncludingSymbolTable implements StaticSymbolTable, QuietC
     }
 
     /**
-     * Releases delegate references in cached borrowed wrappers so GC can collect closed readers
-     * while reusing the wrapper instances across executions.
-     */
-    public static void clear(@NotNull ObjList<NullIncludingSymbolTable> cache) {
-        for (int i = 0, n = cache.size(); i < n; i++) {
-            final NullIncludingSymbolTable wrapper = cache.getQuick(i);
-            if (wrapper != null) {
-                wrapper.clear();
-            }
-        }
-    }
-
-    /**
      * Returns a borrowed {@link SymbolTable} that reports {@code containsNullValue() == true}
      * whenever {@code table} carries a static symbol table whose own flag is {@code false}.
-     * Reuses the wrapper stored at {@code cacheIndex} so repeated {@code getSymbolTable()} calls
-     * return the same instance without allocating.
+     * Keeps the wrapper at {@code cacheIndex} stable while both its static delegate and value
+     * table remain the same instances, and replaces it when either changes so identity-keyed
+     * dictionary caches notice reader replacements (such as after {@code TRUNCATE}).
      */
     public static @Nullable SymbolTable wrap(
             @NotNull ObjList<NullIncludingSymbolTable> cache,
@@ -83,14 +71,15 @@ public final class NullIncludingSymbolTable implements StaticSymbolTable, QuietC
     ) {
         final StaticSymbolTable staticTable = extractStaticSymbolTable(table);
         if (staticTable == null || staticTable.containsNullValue()) {
+            if (cacheIndex < cache.size()) {
+                cache.setQuick(cacheIndex, null);
+            }
             return table;
         }
         NullIncludingSymbolTable wrapper = cache.getQuiet(cacheIndex);
-        if (wrapper == null) {
+        if (wrapper == null || wrapper.delegate != staticTable || wrapper.valueTable != table) {
             wrapper = new NullIncludingSymbolTable(staticTable, table, false);
             cache.extendAndSet(cacheIndex, wrapper);
-        } else {
-            wrapper.of(staticTable, table);
         }
         return wrapper;
     }
@@ -104,11 +93,6 @@ public final class NullIncludingSymbolTable implements StaticSymbolTable, QuietC
             return table;
         }
         return new NullIncludingSymbolTable(staticTable, table, true);
-    }
-
-    public void clear() {
-        delegate = null;
-        valueTable = null;
     }
 
     @Override
@@ -150,11 +134,6 @@ public final class NullIncludingSymbolTable implements StaticSymbolTable, QuietC
     @Override
     public int keyOf(CharSequence value, int cachedKey) {
         return delegate.keyOf(value, cachedKey);
-    }
-
-    public void of(@NotNull StaticSymbolTable delegate, @NotNull SymbolTable valueTable) {
-        this.delegate = delegate;
-        this.valueTable = valueTable;
     }
 
     @Override

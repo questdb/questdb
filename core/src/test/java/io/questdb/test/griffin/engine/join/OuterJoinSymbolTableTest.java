@@ -31,6 +31,8 @@ import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.engine.NullIncludingSymbolTable;
+import io.questdb.griffin.engine.functions.bool.StaticSymbolKeys;
+import io.questdb.griffin.engine.functions.columns.SymbolColumn;
 import io.questdb.griffin.engine.join.SymbolJoinKeyMapping;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -865,6 +867,100 @@ public class OuterJoinSymbolTableTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testCachedFiltersOverOuterJoinAfterTruncate() throws Exception {
+        assertMemoryLeak(() -> {
+            StaticSymbolKeys.isResolutionCounterEnabled = true;
+            try {
+                for (boolean isWal : new boolean[]{false, true}) {
+                    execute("DROP TABLE IF EXISTS a");
+                    execute("DROP TABLE IF EXISTS b");
+                    if (isWal) {
+                        execute("CREATE TABLE a (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                        execute("CREATE TABLE b (id INT, sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                    } else {
+                        execute("CREATE TABLE a (id INT, ts TIMESTAMP)");
+                        execute("CREATE TABLE b (id INT, sym SYMBOL, ts TIMESTAMP)");
+                    }
+                    execute("INSERT INTO a VALUES (1, '2026-12-01T00:00:01.000000Z'), (2, '2026-12-01T00:00:02.000000Z')");
+                    if (isWal) {
+                        drainWalQueue();
+                    }
+
+                    assertCachedFilterAfterTruncate("b", "SELECT a.id, b.sym FROM a LEFT JOIN b ON a.id = b.id WHERE b.sym IN ('x')", "id\tsym\n1\tx\n", "id\tsym\n2\tx\n", null, isWal, true);
+                    assertCachedFilterAfterTruncate("b", "SELECT a.id, b.sym FROM a LEFT JOIN b ON a.id = b.id WHERE b.sym IN ('x') OR a.id > 100", "id\tsym\n1\tx\n", "id\tsym\n2\tx\n", null, isWal, true);
+                    assertCachedFilterAfterTruncate("b", "SELECT a.id, b.sym FROM a LEFT JOIN b ON a.id = b.id WHERE b.sym NOT IN ('x')", "id\tsym\n2\ty\n", "id\tsym\n1\ty\n", null, isWal, true);
+                    assertCachedFilterAfterTruncate("b", "SELECT a.id, b.sym FROM a LEFT JOIN b ON a.id = b.id WHERE b.sym ~ '^x$'", "id\tsym\n1\tx\n", "id\tsym\n2\tx\n", null, isWal, false);
+                    assertCachedFilterAfterTruncate("b", "SELECT a.id, b.sym FROM a LEFT JOIN b ON a.id = b.id WHERE b.sym ~ $1", "id\tsym\n1\tx\n", "id\tsym\n2\tx\n", "^x$", isWal, false);
+                    assertCachedFilterAfterTruncate("b", "SELECT a.id, b.sym FROM a LEFT JOIN b ON a.id = b.id WHERE b.sym LIKE $1", "id\tsym\n1\tx\n", "id\tsym\n2\tx\n", "x", isWal, false);
+                    assertCachedFilterAfterTruncate("b", "SELECT a.id, b.sym FROM a LEFT JOIN b ON a.id = b.id WHERE b.sym ILIKE $1", "id\tsym\n1\tx\n", "id\tsym\n2\tx\n", "X", isWal, false);
+                    assertCachedFilterAfterTruncate("b", "SELECT a.id, d.sym FROM a LEFT JOIN (SELECT id, sym, id + 1 x FROM b) d ON a.id = d.id WHERE d.sym IN ('x')", "id\tsym\n1\tx\n", "id\tsym\n2\tx\n", null, isWal, true);
+
+                    execute("DROP TABLE IF EXISTS ta");
+                    execute("DROP TABLE IF EXISTS tb");
+                    final String walClause = isWal ? "WAL" : "BYPASS WAL";
+                    execute("CREATE TABLE ta (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY " + walClause);
+                    execute("CREATE TABLE tb (id INT, sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY " + walClause);
+                    execute("INSERT INTO ta VALUES (1, '2026-12-01T00:00:01.000000Z'), (2, '2026-12-01T00:00:02.000000Z')");
+                    if (isWal) {
+                        drainWalQueue();
+                    }
+
+                    assertCachedFilterAfterTruncate("tb", "SELECT ta.id, tb.sym FROM ta ASOF JOIN tb WHERE tb.sym IN ('x')", "id\tsym\n1\tx\n", "id\tsym\n2\tx\n", null, isWal, true);
+                    assertCachedFilterAfterTruncate("tb", "SELECT * FROM (SELECT ta.id, b.sym FROM ta HORIZON JOIN tb b LIST (0s) AS h) WHERE sym IN ('x')", "id\tsym\n1\tx\n", "id\tsym\n2\tx\n", null, isWal, true);
+                }
+            } finally {
+                StaticSymbolKeys.isResolutionCounterEnabled = false;
+            }
+        });
+    }
+
+    @Test
+    public void testNullIncludingSymbolTableWrapReplacesOnIdentityChange() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t1 (s SYMBOL)");
+            execute("INSERT INTO t1 VALUES ('a'), ('b')");
+            execute("CREATE TABLE t2 (s SYMBOL)");
+            execute("INSERT INTO t2 VALUES ('b'), ('a')");
+            execute("CREATE TABLE t_null (s SYMBOL)");
+            execute("INSERT INTO t_null VALUES (NULL), ('a')");
+
+            try (
+                    RecordCursorFactory f1 = select("SELECT s FROM t1");
+                    RecordCursorFactory f2 = select("SELECT s FROM t2");
+                    RecordCursorFactory fNull = select("SELECT s FROM t_null");
+                    RecordCursor c1 = f1.getCursor(sqlExecutionContext);
+                    RecordCursor c2 = f2.getCursor(sqlExecutionContext);
+                    RecordCursor cNull = fNull.getCursor(sqlExecutionContext)
+            ) {
+                final ObjList<NullIncludingSymbolTable> cache = new ObjList<>();
+                final SymbolTable st1 = c1.getSymbolTable(0);
+                final SymbolTable st2 = c2.getSymbolTable(0);
+                final SymbolTable stNull = cNull.getSymbolTable(0);
+
+                final SymbolTable w1 = NullIncludingSymbolTable.wrap(cache, 0, st1);
+                Assert.assertTrue(w1 instanceof NullIncludingSymbolTable);
+                Assert.assertSame(w1, NullIncludingSymbolTable.wrap(cache, 0, st1));
+
+                final SymbolTable w2 = NullIncludingSymbolTable.wrap(cache, 0, st2);
+                Assert.assertTrue(w2 instanceof NullIncludingSymbolTable);
+                Assert.assertNotSame(w1, w2);
+                Assert.assertSame(w2, NullIncludingSymbolTable.wrap(cache, 0, st2));
+
+                final SymbolColumn col = new SymbolColumn(0, true);
+                col.init(c2, sqlExecutionContext);
+                final SymbolTable w3 = NullIncludingSymbolTable.wrap(cache, 0, col);
+                Assert.assertTrue(w3 instanceof NullIncludingSymbolTable);
+                Assert.assertNotSame(w2, w3);
+                Assert.assertSame(w3, NullIncludingSymbolTable.wrap(cache, 0, col));
+
+                Assert.assertSame(stNull, NullIncludingSymbolTable.wrap(cache, 0, stNull));
+                final SymbolTable w4 = NullIncludingSymbolTable.wrap(cache, 0, col);
+                Assert.assertNotSame(w3, w4);
+            }
+        });
+    }
+
     private static void assertJoinNullFlags(
             String sql,
             int leftCol,
@@ -922,5 +1018,52 @@ public class OuterJoinSymbolTableTest extends AbstractCairoTest {
                 ('X', 40, '2026-12-01T00:00:00.000000Z'),
                 (NULL, 5, '2026-12-01T00:00:01.000000Z')
                 """);
+    }
+
+    private void assertCachedFilterAfterTruncate(
+            String rightTable,
+            String sql,
+            String expectedBefore,
+            String expectedAfter,
+            String bindParam,
+            boolean isWal,
+            boolean isStaticKeySet
+    ) throws Exception {
+        execute("TRUNCATE TABLE " + rightTable);
+        execute("INSERT INTO " + rightTable + " VALUES (1, 'x', '2026-12-01T00:00:01.000000Z'), (2, 'y', '2026-12-01T00:00:02.000000Z')");
+        if (isWal) {
+            drainWalQueue();
+        }
+
+        bindVariableService.clear();
+        if (bindParam != null) {
+            bindVariableService.setStr(0, bindParam);
+        }
+        try (RecordCursorFactory factory = select(sql)) {
+            StaticSymbolKeys.testResolutions.set(0);
+            assertFactoryCursor(expectedBefore, factory);
+            assertFactoryCursor(expectedBefore, factory);
+            if (isStaticKeySet) {
+                Assert.assertEquals("isWal=" + isWal + ": " + sql, 1, StaticSymbolKeys.testResolutions.get());
+            }
+
+            execute("TRUNCATE TABLE " + rightTable);
+            execute("INSERT INTO " + rightTable + " VALUES (1, 'y', '2026-12-01T00:00:01.000000Z'), (2, 'x', '2026-12-01T00:00:02.000000Z')");
+            if (isWal) {
+                drainWalQueue();
+            }
+
+            assertFactoryCursor(expectedAfter, factory);
+            assertFactoryCursor(expectedAfter, factory);
+            if (isStaticKeySet) {
+                Assert.assertEquals("isWal=" + isWal + ": " + sql, 2, StaticSymbolKeys.testResolutions.get());
+            }
+        }
+    }
+
+    private void assertFactoryCursor(String expected, RecordCursorFactory factory) throws Exception {
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            assertCursor(expected, cursor, factory.getMetadata(), true);
+        }
     }
 }

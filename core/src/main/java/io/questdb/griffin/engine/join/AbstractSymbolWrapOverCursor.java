@@ -66,7 +66,6 @@ public abstract class AbstractSymbolWrapOverCursor implements NoRandomAccessReco
 
     @Override
     public void close() {
-        NullIncludingSymbolTable.clear(slaveNullSymbolTables);
         masterCursor = Misc.free(masterCursor);
         slaveCursor = Misc.free(slaveCursor);
     }

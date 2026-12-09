@@ -86,7 +86,6 @@ public class MultiHorizonJoinSymbolTableSource implements SymbolTableSource {
     }
 
     void clear() {
-        NullIncludingSymbolTable.clear(slaveNullSymbolTables);
         masterSource = null;
         for (int i = 0, n = slaveSources.size(); i < n; i++) {
             slaveSources.setQuick(i, null);
