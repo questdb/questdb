@@ -30,11 +30,14 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.ListColumnFilter;
+import io.questdb.cairo.ReaderScanProfile;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.arr.ArrayTypeDriver;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.arr.NoopArrayWriteState;
+import io.questdb.cairo.sql.ColumnMapping;
+import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
@@ -1585,6 +1588,52 @@ public class HashJoinBuildFramesTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testProbeReaderReopenSkipsUnreferencedSymbolTables() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE proj_sym AS (" +
+                    "SELECT x::INT k, (x % 10)::INT x, " +
+                    "('sr' || (x % 5))::SYMBOL s_ref, ('su' || (x % 7))::SYMBOL s_unused, " +
+                    "rpad('v' || x, 1000, 'x')::VARCHAR v, " +
+                    "timestamp_sequence('2024-01-01', 432_000_000) ts FROM long_sequence(20)) TIMESTAMP(ts) PARTITION BY DAY");
+
+            final IntList requestedSymbolCols = new IntList();
+            try (RecordCursorFactory factory = select("proj_sym")) {
+                final RecordMetadata metadata = factory.getMetadata();
+                // payloadCols: x(1), s_ref(2), s_unused(3), v(4); probeColumnSet: x(1), s_ref(2).
+                final IntList payloadCols = ints(1, 2, 3, 4);
+                final IntHashSet probeCols = new IntHashSet();
+                probeCols.add(1);
+                probeCols.add(2);
+                try (HashJoinBuildFrames frames = new HashJoinBuildFrames(configuration, payloadCols, metadata, 4, probeCols)) {
+                    final PageFrameCursor baseCursor = factory.getPageFrameCursor(sqlExecutionContext, ORDER_ASC);
+                    frames.open(new RecordingSymbolTablePageFrameCursor(baseCursor, requestedSymbolCols), metadata, sqlExecutionContext);
+                    frames.loadFrames();
+
+                    // Probe reader reopen() pre-loads only referenced SYMBOL column 2 (s_ref), never column 3 (s_unused).
+                    requestedSymbolCols.clear();
+                    try (HashJoinPayloadSource.Reader probeReader = frames.newReader()) {
+                        probeReader.reopen();
+                        Assert.assertEquals(1, requestedSymbolCols.size());
+                        Assert.assertEquals(2, requestedSymbolCols.getQuick(0));
+                    }
+
+                    // Output reader reopen() pre-loads both SYMBOL columns 2 (s_ref) and 3 (s_unused).
+                    requestedSymbolCols.clear();
+                    frames.setOutputReaders(true);
+                    try (HashJoinPayloadSource.Reader outputReader = frames.newReader()) {
+                        outputReader.reopen();
+                        Assert.assertEquals(2, requestedSymbolCols.size());
+                        Assert.assertEquals(2, requestedSymbolCols.getQuick(0));
+                        Assert.assertEquals(3, requestedSymbolCols.getQuick(1));
+                    } finally {
+                        frames.setOutputReaders(false);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testNewStageProbeColumnsNullFallbackOnUnrecordedFilter() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t_left AS (SELECT x::INT k, x v FROM long_sequence(10))");
@@ -2074,6 +2123,112 @@ public class HashJoinBuildFramesTest extends AbstractCairoTest {
                 CASE WHEN #K % 5 = 0 THEN NULL WHEN #K % 5 = 1 THEN from_base64('') WHEN #K % 5 = 2 THEN from_base64('8J+YgA==')
                      WHEN #K % 5 = 3 THEN rnd_bin(50, 100, 0) ELSE from_base64('AAEC') END,
                 """ + array).replace("#K", key);
+    }
+
+    private static final class RecordingSymbolTablePageFrameCursor implements PageFrameCursor {
+        private final PageFrameCursor delegate;
+        private final IntList requestedSymbolCols;
+
+        private RecordingSymbolTablePageFrameCursor(PageFrameCursor delegate, IntList requestedSymbolCols) {
+            this.delegate = delegate;
+            this.requestedSymbolCols = requestedSymbolCols;
+        }
+
+        @Override
+        public void calculateSize(RecordCursor.Counter counter) {
+            delegate.calculateSize(counter);
+        }
+
+        @Override
+        public void close() {
+            delegate.close();
+        }
+
+        @Override
+        public ColumnMapping getColumnMapping() {
+            return delegate.getColumnMapping();
+        }
+
+        @Override
+        public long getRemainingRowsInInterval() {
+            return delegate.getRemainingRowsInInterval();
+        }
+
+        @Override
+        public StaticSymbolTable getSymbolTable(int columnIndex) {
+            return delegate.getSymbolTable(columnIndex);
+        }
+
+        @Override
+        public boolean hasActivePushdownFilter() {
+            return delegate.hasActivePushdownFilter();
+        }
+
+        @Override
+        public boolean hasCustomFrames() {
+            return delegate.hasCustomFrames();
+        }
+
+        @Override
+        public boolean isExternal() {
+            return delegate.isExternal();
+        }
+
+        @Override
+        public SymbolTable newSymbolTable(int columnIndex) {
+            requestedSymbolCols.add(columnIndex);
+            return delegate.newSymbolTable(columnIndex);
+        }
+
+        @Override
+        public @Nullable PageFrame next(long skipTarget) {
+            return delegate.next(skipTarget);
+        }
+
+        @Override
+        public void releaseConsumedFrames() {
+            delegate.releaseConsumedFrames();
+        }
+
+        @Override
+        public void releaseOpenPartitions() {
+            delegate.releaseOpenPartitions();
+        }
+
+        @Override
+        public void resumeTimer() {
+            delegate.resumeTimer();
+        }
+
+        @Override
+        public void setPageFrameMaxRows(long maxRows) {
+            delegate.setPageFrameMaxRows(maxRows);
+        }
+
+        @Override
+        public void setScanProfile(ReaderScanProfile profile) {
+            delegate.setScanProfile(profile);
+        }
+
+        @Override
+        public long size() {
+            return delegate.size();
+        }
+
+        @Override
+        public boolean supportsSizeCalculation() {
+            return delegate.supportsSizeCalculation();
+        }
+
+        @Override
+        public void suspendTimer() {
+            delegate.suspendTimer();
+        }
+
+        @Override
+        public void toTop() {
+            delegate.toTop();
+        }
     }
 
     /**

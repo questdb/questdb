@@ -308,6 +308,44 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLaterStageParquetBuildProbeProjection() throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 50);
+        setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 512 * 1024);
+        assertMemoryLeak(() -> {
+            createWideParquetTables();
+            // Normal 3-table join: stage 1 Parquet build b has unreferenced 1000-byte VARCHAR b.v
+            // and ON residual referencing fixed-size b.x.
+            assertProbeDecodeBounds(
+                    "SELECT a.id, c.ew, b.v FROM a LEFT JOIN c ON a.lk = c.lk LEFT JOIN b ON a.k = b.k AND a.y > b.x",
+                    1, false, 8, 32 * 1024, 350 * 1024, false, "x"
+            );
+
+            // Swapped 3-table join: stage 0 swaps (d 400 rows < a 800 rows) and stage 1 hashes
+            // Parquet build b with unreferenced 1000-byte VARCHAR b.v and ON residual reading b.x.
+            execute("CREATE TABLE d AS (SELECT x::INT k, (x % 5)::INT ew FROM long_sequence(400))");
+            assertProbeDecodeBounds(
+                    "SELECT a.id, d.ew, b.v FROM d JOIN a ON d.k = a.k LEFT JOIN b ON d.k = b.k AND a.y > b.x",
+                    1, true, 8, 32 * 1024, 350 * 1024, false, "x"
+            );
+        });
+    }
+
+    @Test
+    public void testSwappedCompositeLaterKeyProbeProjection() throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 50);
+        setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 512 * 1024);
+        assertMemoryLeak(() -> {
+            createWideParquetTables();
+            // Swapped 3-table Parquet join whose stage 1 join key is composite (b.lk = c.lk AND b.x = c.ew):
+            // swapStage probe readers must project both {b.lk, b.x} while excluding 1000-byte VARCHAR b.v.
+            assertProbeDecodeBounds(
+                    "SELECT b.v, a.id, c.ew FROM b JOIN a ON b.k = a.k JOIN c ON b.lk = c.lk AND b.x = c.ew",
+                    0, true, 8, 32 * 1024, 350 * 1024, false, "lk", "x"
+            );
+        });
+    }
+
+    @Test
     public void testAllVarSizeTypesAndFixedSizePredicates() throws Exception {
         // 8 row groups of 50 rows each across 2 non-active daily partitions (plus 1 row in day 3);
         // 4 unreferenced ~1000-byte var-size columns (VARCHAR, STRING, BINARY, DOUBLE[]) plus a
@@ -384,11 +422,11 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
                     {"a_t.yd > b_t.d", "d"},
                     {"a_t.ts < b_t.bts", "bts"},
                     {"a_t.ys <> b_t.s_ref", "s_ref"},
-                    {"b_t.u IS NOT NULL AND a_t.y > 0", "u"},
+                    {"a_t.y > 0 AND b_t.u IS NOT NULL", "u"},
                     {"a_t.yip <> b_t.ip", "ip"},
                     {"a_t.ydec > b_t.dec", "dec"},
-                    {"b_t.l256 IS NOT NULL AND a_t.y > 0", "l256"},
-                    {"b_t.geo IS NOT NULL AND a_t.y > 0", "geo"},
+                    {"a_t.y > 0 AND b_t.l256 IS NOT NULL", "l256"},
+                    {"a_t.y > 0 AND b_t.geo IS NOT NULL", "geo"},
             };
             for (String[] entry : predicates) {
                 // Only the referenced fixed-size column decodes on probe slots (< 32 KiB, <= 8 decodes/slot),
@@ -724,19 +762,33 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
             boolean isCountOnly,
             String... expectedProbeColumns
     ) throws SqlException {
+        assertProbeDecodeBounds(sql, 0, isSwapped, maxDecodesPerSlot, maxProbeCachedBytes, minOutputCachedBytes, isCountOnly, expectedProbeColumns);
+    }
+
+    private static void assertProbeDecodeBounds(
+            String sql,
+            int stageIndex,
+            boolean isSwapped,
+            long maxDecodesPerSlot,
+            long maxProbeCachedBytes,
+            long minOutputCachedBytes,
+            boolean isCountOnly,
+            String... expectedProbeColumns
+    ) throws SqlException {
         final String expected = ordinary(sql, sqlExecutionContext);
         try (RecordCursorFactory factory = select(sql)) {
             final AsyncHashJoinRecordCursorFactory join = find(factory);
             Assert.assertNotNull(sql, join);
+            Assert.assertTrue(sql + " expected stageCount > " + stageIndex, join.getSpec().getStageCount() > stageIndex);
             final int workerCount = sqlExecutionContext.getSharedQueryWorkerCount();
             // First execution + toTop() reuse + second execution must match ordinary() in order.
             assertCursorResultAndCheck(factory, sqlExecutionContext, expected, sql, true, () -> {
                 Assert.assertEquals(sql, isSwapped, join.getAtom().isSwapped());
-                assertStageDecodeBounds(sql, join, workerCount, maxDecodesPerSlot, maxProbeCachedBytes, minOutputCachedBytes, isCountOnly, expectedProbeColumns);
+                assertStageDecodeBounds(sql, join, stageIndex, workerCount, maxDecodesPerSlot, maxProbeCachedBytes, minOutputCachedBytes, isCountOnly, expectedProbeColumns);
             });
             assertCursorResultAndCheck(factory, sqlExecutionContext, expected, sql + " (re-exec)", false, () -> {
                 Assert.assertEquals(sql + " (re-exec)", isSwapped, join.getAtom().isSwapped());
-                assertStageDecodeBounds(sql + " (re-exec)", join, workerCount, maxDecodesPerSlot, maxProbeCachedBytes, minOutputCachedBytes, isCountOnly, expectedProbeColumns);
+                assertStageDecodeBounds(sql + " (re-exec)", join, stageIndex, workerCount, maxDecodesPerSlot, maxProbeCachedBytes, minOutputCachedBytes, isCountOnly, expectedProbeColumns);
             });
         }
     }
@@ -751,10 +803,24 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
             boolean isCountOnly,
             String... expectedProbeColumns
     ) {
-        final HashJoinBuildStage stage = join.getAtom().getStage(0);
-        final HashJoinInput buildInput = join.getAtom().isSwapped()
+        assertStageDecodeBounds(label, join, 0, workerCount, maxDecodesPerSlot, maxProbeCachedBytes, minOutputCachedBytes, isCountOnly, expectedProbeColumns);
+    }
+
+    private static void assertStageDecodeBounds(
+            String label,
+            AsyncHashJoinRecordCursorFactory join,
+            int stageIndex,
+            int workerCount,
+            long maxDecodesPerSlot,
+            long maxProbeCachedBytes,
+            long minOutputCachedBytes,
+            boolean isCountOnly,
+            String... expectedProbeColumns
+    ) {
+        final HashJoinBuildStage stage = join.getAtom().getStage(stageIndex);
+        final HashJoinInput buildInput = stageIndex == 0 && join.getAtom().isSwapped()
                 ? join.getSpec().getLeftInput()
-                : join.getSpec().getStage(0).getBuildInput();
+                : join.getSpec().getStage(stageIndex).getBuildInput();
         final RecordMetadata buildMeta = buildInput.getFactory().getMetadata();
         final int[] expectedProbeProjection = new int[expectedProbeColumns.length];
         for (int i = 0; i < expectedProbeColumns.length; i++) {
@@ -769,14 +835,18 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
         for (int i = 0, n = expectedOutputSet.size(); i < n; i++) {
             expectedOutputProjection[i] = expectedOutputSet.get(i);
         }
+        int probeReaderCount = 0;
+        long totalProbeDecodes = 0;
         for (int slot = -1; slot < workerCount; slot++) {
             final HashJoinPayloadSource.Reader reader = stage.getPayloadReader(slot);
             if (reader == null) {
                 continue;
             }
+            probeReaderCount++;
             assertIntSetEquals(label + " slot=" + slot + " projection", expectedProbeProjection, HashJoinBuildFrames.getReaderProjection(reader));
             final long cached = HashJoinBuildFrames.getReaderCachedBytes(reader);
             final long decodes = HashJoinBuildFrames.getReaderFrameDecodeCount(reader);
+            totalProbeDecodes += decodes;
             Assert.assertTrue(
                     label + " slot=" + slot + " cachedBytes=" + cached + " limit=" + maxProbeCachedBytes,
                     cached < maxProbeCachedBytes
@@ -786,20 +856,25 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
                     decodes <= maxDecodesPerSlot
             );
         }
+        Assert.assertTrue(label + " expected non-null probe readers", probeReaderCount > 0);
+        if (isCountOnly) {
+            Assert.assertTrue(label + " expected payload copy for fixed-size count-only build", stage.getPayloadCopySize() > 0);
+        } else if (expectedProbeColumns.length > 0) {
+            Assert.assertTrue(label + " expected total probe decodes > 0", totalProbeDecodes > 0);
+        }
         final HashJoinPayloadSource.Reader output = stage.getPayloadReader(workerCount);
-        if (output != null) {
-            assertIntSetEquals(label + " output projection", expectedOutputProjection, HashJoinBuildFrames.getReaderProjection(output));
-            final long outputCached = HashJoinBuildFrames.getReaderCachedBytes(output);
-            final long outputDecodes = HashJoinBuildFrames.getReaderFrameDecodeCount(output);
-            if (isCountOnly) {
-                Assert.assertEquals(label + " count-only output cachedBytes", 0, outputCached);
-                Assert.assertEquals(label + " count-only output decodes", 0, outputDecodes);
-            } else if (minOutputCachedBytes > 0) {
-                Assert.assertTrue(
-                        label + " output cachedBytes=" + outputCached + " expected>=" + minOutputCachedBytes,
-                        outputCached >= minOutputCachedBytes
-                );
-            }
+        Assert.assertNotNull(label + " expected non-null output reader", output);
+        assertIntSetEquals(label + " output projection", expectedOutputProjection, HashJoinBuildFrames.getReaderProjection(output));
+        final long outputCached = HashJoinBuildFrames.getReaderCachedBytes(output);
+        final long outputDecodes = HashJoinBuildFrames.getReaderFrameDecodeCount(output);
+        if (isCountOnly) {
+            Assert.assertEquals(label + " count-only output cachedBytes", 0, outputCached);
+            Assert.assertEquals(label + " count-only output decodes", 0, outputDecodes);
+        } else if (minOutputCachedBytes > 0) {
+            Assert.assertTrue(
+                    label + " output cachedBytes=" + outputCached + " expected>=" + minOutputCachedBytes,
+                    outputCached >= minOutputCachedBytes
+            );
         }
     }
 
