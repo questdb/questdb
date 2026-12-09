@@ -280,6 +280,8 @@ public final class PlanVerifier {
 
     public void clear() {
         clearWalkState();
+        joinScope.clearAndTrim();
+        occurrences.clear();
         decorrelation.clear();
     }
 
@@ -451,10 +453,18 @@ public final class PlanVerifier {
     }
 
     private void clearWalkState() {
-        columnIds.clear();
+        checkedExpressions.clear();
+        checkedReadIds.clear();
+        if (columnIds.size() > 0) {
+            columnIds.clear();
+        }
         domainReads.clear();
+        if (expressionIdentities.size() > 0) {
+            expressionIdentities.clear();
+        }
         joinScope.clear();
         outerInputs.clear();
+        readIds.clear();
         releasedBranches.clear();
         visited.clear();
         walkedJoinSteps.clear();
@@ -1516,12 +1526,20 @@ public final class PlanVerifier {
             return TreeWalk.CONTINUE;
         }
 
+        private void clear() {
+            matchCount = 0;
+            target = null;
+        }
+
         private int count(BoundExpression tree, BoundExpression target) {
             this.target = target;
             matchCount = 0;
-            tree.walk(this);
-            this.target = null;
-            return matchCount;
+            try {
+                tree.walk(this);
+                return matchCount;
+            } finally {
+                this.target = null;
+            }
         }
     }
 

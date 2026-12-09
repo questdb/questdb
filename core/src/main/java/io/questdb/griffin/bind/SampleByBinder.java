@@ -334,37 +334,12 @@ final class SampleByBinder {
         if (!ColumnType.isConvertibleFrom(fillType, targetType)) {
             throw fillTypeMismatch(fillPosition, fillType, targetType);
         }
-        Function fill = ctx.functionInstantiator.instantiate(value, ctx.emptySchema, executionContext);
-        try {
-            if (GroupByUtils.isFillConversionRequired(fillType, targetType)) {
-                try {
-                    if (ColumnType.tagOf(targetType) == ColumnType.UUID) {
-                        validateUuidFill(fill);
-                    }
-                    final Function source = fill;
-                    // createImplicitCast frees the source when it fails
-                    fill = null;
-                    final Function cast = functionResolver.createImplicitCast(fillPosition, source, targetType, executionContext);
-                    fill = cast == null ? source : cast;
-                    if (cast == null && !ColumnType.isVarcharOrString(targetType) && !ColumnType.isSymbol(targetType)) {
-                        final Function folded = GroupByUtils.foldFillConstant(source, fillType, targetType);
-                        if (folded == null) {
-                            throw fillTypeMismatch(fillPosition, fillType, targetType);
-                        }
-                        fill = folded;
-                        Misc.free(source);
-                    }
-                } catch (ImplicitCastException e) {
-                    throw SqlException.$(fillPosition, e.getFlyweightMessage());
-                }
-            }
+        try (Function fill = resolveFillConstant(value, fillType, targetType, fillPosition, executionContext)) {
             if (ColumnType.isArray(targetType)) {
                 return fillType == targetType ? value : ctx.functionBinder.bindCall("cast", value.getPosition(), value,
                         ctx.planNodes.types.next().of(targetType, value.getPosition()), ctx.emptySchema, executionContext);
             }
             return ctx.functionBinder.constant(fill, value.getPosition());
-        } finally {
-            Misc.free(fill);
         }
     }
 
@@ -479,6 +454,46 @@ final class SampleByBinder {
         sampleBy.timestampFromSubquery = from != null && from.type == ExpressionNode.QUERY ? from.queryModel : null;
         final ExpressionNode to = source.getSampleByTo();
         sampleBy.timestampToSubquery = to != null && to.type == ExpressionNode.QUERY ? to.queryModel : null;
+    }
+
+    private Function resolveFillConstant(
+            BoundExpression value,
+            int fillType,
+            int targetType,
+            int fillPosition,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        final Function source = ctx.functionInstantiator.instantiate(value, ctx.emptySchema, executionContext);
+        if (!GroupByUtils.isFillConversionRequired(fillType, targetType)) {
+            return source;
+        }
+        try {
+            if (ColumnType.tagOf(targetType) == ColumnType.UUID) {
+                try {
+                    validateUuidFill(source);
+                } catch (Throwable th) {
+                    Misc.free(source, th);
+                    throw th;
+                }
+            }
+            // createImplicitCast frees source when it fails and takes ownership when it returns a cast
+            final Function cast = functionResolver.createImplicitCast(fillPosition, source, targetType, executionContext);
+            if (cast != null) {
+                return cast;
+            }
+            if (ColumnType.isVarcharOrString(targetType) || ColumnType.isSymbol(targetType)) {
+                return source;
+            }
+            try (Function owned = source) {
+                final Function folded = GroupByUtils.foldFillConstant(owned, fillType, targetType);
+                if (folded == null) {
+                    throw fillTypeMismatch(fillPosition, fillType, targetType);
+                }
+                return folded;
+            }
+        } catch (ImplicitCastException e) {
+            throw SqlException.$(fillPosition, e.getFlyweightMessage());
+        }
     }
 
     private ExpressionNode sampleByComparison(OutputSchema input, CharSequence operator, ExpressionNode bound) {

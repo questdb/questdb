@@ -93,6 +93,9 @@ final class SourceReadInlining implements OptimiserPass {
         copier.clear();
         inlinedReads.clear();
         queryReadColumnIds.clear();
+        if (readColumnIds.size() > 0) {
+            readColumnIds.clear();
+        }
         lastInlined = null;
         readIndex = 0;
     }

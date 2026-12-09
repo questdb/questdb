@@ -33,9 +33,9 @@ import io.questdb.cairo.pool.ex.EntryLockedException;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
+import io.questdb.std.RetainedCapacity;
 
 /**
  * The tables a statement's plan reads: one {@link PlanTable} per bound table and metadata version, copied when the
@@ -43,6 +43,8 @@ import io.questdb.std.ObjList;
  * table. A reader serves a table only while this container copies its facts, so it holds no reader between copies.
  */
 public final class PlanTables implements Mutable {
+    private static final int MIN_RETAINED_TABLES = 8;
+    private final RetainedCapacity retainedCapacity = new RetainedCapacity(MIN_RETAINED_TABLES);
     private final ObjList<PlanTable> tables = new ObjList<>();
     private int tableCount;
 
@@ -69,6 +71,9 @@ public final class PlanTables implements Mutable {
         final PlanTable table = tables.getQuick(tableCount);
         try (TableReader reader = getReader(token, metadataVersion, position, executionContext)) {
             table.of(token, position, reader);
+        } catch (Throwable th) {
+            table.clear();
+            throw th;
         }
         tableCount++;
         return table;
@@ -76,7 +81,13 @@ public final class PlanTables implements Mutable {
 
     @Override
     public void clear() {
-        Misc.clearObjList(tables);
+        for (int i = 0; i < tableCount; i++) {
+            tables.getQuick(i).clear();
+        }
+        final int retained = retainedCapacity.endUse(tableCount);
+        if (tables.size() > retained) {
+            tables.remove(retained, tables.size() - 1);
+        }
         tableCount = 0;
     }
 

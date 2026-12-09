@@ -81,10 +81,10 @@ import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Interval;
 import io.questdb.std.LongList;
-import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.RetainedCapacity;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
@@ -99,8 +99,8 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             | BoundExpression.NON_DETERMINISTIC
             | BoundExpression.STABLE_WITHIN_EXECUTION;
     private static final Log LOG = LogFactory.getLog(FunctionBinder.class);
-    private final IntList argumentPositions = new IntList();
-    private final IntList argumentTypes = new IntList();
+    private final IntList argumentPositions;
+    private final IntList argumentTypes;
     private final ObjList<BoundExpression> arguments = new ObjList<>();
     private final ObjList<BoundExpression> callArguments = new ObjList<>();
     private final IntList callPositions;
@@ -115,17 +115,12 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
      * The column references of the expressions folds drop, each as {@code columnId << 32 | position}: the query
      * references the columns although its plan no longer reads them, see {@link #getFoldedReferences}.
      */
-    private final LongList foldedReferences = new LongList();
-    private final ExpressionVisitor foldedReferenceRecorder = expression -> {
-        final int columnId = ReferencedColumns.referencedColumnId(expression);
-        if (columnId > -1) {
-            foldedReferences.add(foldedReference(columnId, expression.getPosition()));
-        }
-        return TreeWalk.CONTINUE;
-    };
+    private final LongList foldedReferences;
+    private final ExpressionVisitor foldedReferenceRecorder;
     // the frame of each root binding now, innermost last, and frames the binder reuses beyond them
     private final ObjList<ExpressionFrame> frames = new ObjList<>();
-    private final IntList positionStack = new IntList();
+    private final RetainedCapacity framesRetainedCapacity = new RetainedCapacity(4);
+    private final IntList positionStack;
     private final FunctionResolver.Resolution resolution = new FunctionResolver.Resolution();
     private final FunctionResolver resolver;
     private final SubqueryCompiler subqueryCompiler;
@@ -136,6 +131,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     private int frameCount;
     private boolean isCallResolving;
     private boolean isPolicyBinding;
+    private int peakFrameCount;
 
     /**
      * Allocates descriptions from the context's pools.
@@ -151,7 +147,18 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         this.resolver = resolver;
         this.subqueryCompiler = subqueryCompiler;
         this.traverseAlgo = traverseAlgo;
+        this.argumentPositions = temporaries.newIntList();
+        this.argumentTypes = temporaries.newIntList();
         this.callPositions = temporaries.newIntList();
+        this.foldedReferences = temporaries.newLongList();
+        this.foldedReferenceRecorder = expression -> {
+            final int columnId = ReferencedColumns.referencedColumnId(expression);
+            if (columnId > -1) {
+                foldedReferences.add(foldedReference(columnId, expression.getPosition()));
+            }
+            return TreeWalk.CONTINUE;
+        };
+        this.positionStack = temporaries.newIntList();
         this.temporalLiteralBinder = new TemporalLiteralBinder(this, ctx, resolver, arguments);
     }
 
@@ -457,6 +464,11 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         foldedReferences.clear();
         resolution.clear();
         temporalLiteralBinder.clear();
+        final int retainedFrames = framesRetainedCapacity.endUse(peakFrameCount);
+        if (frames.size() > retainedFrames) {
+            frames.remove(retainedFrames, frames.size() - 1);
+        }
+        peakFrameCount = 0;
         isPolicyBinding = false;
     }
 
@@ -1225,10 +1237,9 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                 final int flags = computeScalarFlags(factory, type, constnessFlags, arguments);
                 if ((flags & BoundExpression.CONSTANT) != 0 && isFoldableConstantType(type)) {
                     assert !isPreChecked;
-                    final Function folded = ctx.functionInstantiator.evaluateConstantCall(
+                    try (Function folded = ctx.functionInstantiator.evaluateConstantCall(
                             overload, position, name, callArgs, callPos, frame.input, executionContext
-                    );
-                    try {
+                    )) {
                         if (folded instanceof ConstantFunction && canMaterializeConstant(folded)) {
                             for (int i = 0, n = arguments.size(); i < n; i++) {
                                 arguments.getQuick(i).walk(foldedReferenceRecorder);
@@ -1249,8 +1260,6 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                             );
                             expression = describeCall(overload, name, folded.getType(), foldedFlags, position);
                         }
-                    } finally {
-                        Misc.free(folded);
                     }
                 } else {
                     if (!isPreChecked) {
@@ -1309,14 +1318,11 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     }
 
     private BoundExpression createConstant(int position, CharSequence token, SqlExecutionContext executionContext) throws SqlException {
-        final Function function = resolver.createConstant(position, token, executionContext);
-        try {
+        try (Function function = resolver.createConstant(position, token, executionContext)) {
             if (function instanceof TypeConstant) {
                 return type(function, position);
             }
             return literal(function, position, token);
-        } finally {
-            Misc.free(function);
         }
     }
 
@@ -1428,6 +1434,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             frames.add(new ExpressionFrame());
         }
         frame = frames.getQuick(frameCount++).of(role, input, inputAlias, executionContext);
+        peakFrameCount = Math.max(peakFrameCount, frameCount);
     }
 
     private void exitFrame() {
@@ -1942,11 +1949,8 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
 
     static void validateSubsampleCadenceSeed(BoundExpression expression, int position) throws SqlException {
         if (expression instanceof ConstantExpression constant) {
-            final Function fn = FunctionInstantiator.constantFunction(constant);
-            try {
+            try (Function fn = FunctionInstantiator.constantFunction(constant)) {
                 SubsampleValidator.validateCadenceSeedOrThrow(fn, position);
-            } finally {
-                Misc.free(fn);
             }
             return;
         }
@@ -1963,11 +1967,8 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
 
     static void validateSubsamplePositionTarget(BoundExpression expression, int position, boolean isCadence) throws SqlException {
         if (expression instanceof ConstantExpression constant) {
-            final Function fn = FunctionInstantiator.constantFunction(constant);
-            try {
+            try (Function fn = FunctionInstantiator.constantFunction(constant)) {
                 SubsampleValidator.validatePositionTargetOrThrow(fn, position, isCadence);
-            } finally {
-                Misc.free(fn);
             }
             return;
         }
@@ -1982,11 +1983,8 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
 
     static void validateSubsampleSdtCompdev(BoundExpression expression, int position) throws SqlException {
         if (expression instanceof ConstantExpression constant) {
-            final Function fn = FunctionInstantiator.constantFunction(constant);
-            try {
+            try (Function fn = FunctionInstantiator.constantFunction(constant)) {
                 SubsampleValidator.validateSdtCompdev(fn, position);
-            } finally {
-                Misc.free(fn);
             }
             return;
         }
@@ -2041,13 +2039,13 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             conversionPositions.clear();
             conversionPositions.add(position);
             conversionPositions.add(position);
-            final Function folded = ctx.functionInstantiator.evaluateConstantCall(
-                    overload, position, overload.getName(), conversionArguments, conversionPositions, frame.input, frame.executionContext
-            );
             try {
-                arguments.setQuick(index, constant(folded, position).withAdministrativeFact(administrativeFact));
+                try (Function folded = ctx.functionInstantiator.evaluateConstantCall(
+                        overload, position, overload.getName(), conversionArguments, conversionPositions, frame.input, frame.executionContext
+                )) {
+                    arguments.setQuick(index, constant(folded, position).withAdministrativeFact(administrativeFact));
+                }
             } finally {
-                Misc.free(folded);
                 conversionArguments.clear();
                 conversionPositions.clear();
             }
@@ -2235,7 +2233,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         CharSequence inputAlias;
         IntHashSet nativeTimestampIds;
         // the position of the first window call among the arguments of the window root, -1 for none
-        int nestedWindowPosition;
+        int nestedWindowPosition = -1;
         ObjList<? extends BoundExpression> replacementColumns;
         ObjList<ExpressionNode> replacementNodes;
         // null for a call over bound arguments
@@ -2253,6 +2251,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             input = null;
             inputAlias = null;
             nativeTimestampIds = null;
+            nestedWindowPosition = -1;
             replacementColumns = null;
             replacementNodes = null;
             role = null;

@@ -213,6 +213,11 @@ public final class OutputSchema implements Mutable {
         truncate(columnQualifiers, 0);
         columnTypes.clear();
         columnFlags.clear();
+        if (idIndexes.size() > 0) {
+            idIndexes.clear();
+        }
+        nameSlots.clear();
+        sameNamePrevious.clear();
         idIndexedCount = 0;
         idScanCount = 0;
         nameIndexedCount = 0;
@@ -344,8 +349,18 @@ public final class OutputSchema implements Mutable {
         return columnTypes.getQuick(index);
     }
 
+    @TestOnly
+    public int getIdIndexSize() {
+        return idIndexes.size();
+    }
+
     public OutputSchema getMetadata(int index) {
         return columnMetadata.getQuick(index);
+    }
+
+    @TestOnly
+    public int getNameSlotCount() {
+        return nameSlots.size();
     }
 
     public int getTimestampColumnId() {
@@ -568,7 +583,7 @@ public final class OutputSchema implements Mutable {
         final int capacity = Numbers.ceilPow2(count * 2);
         if (nameIndexedCount == 0 || nameSlots.size() < capacity) {
             nameIndexedCount = 0;
-            nameSlots.setAll(Math.max(capacity, nameSlots.size()), 0);
+            nameSlots.setAll(capacity, 0);
         }
         sameNamePrevious.setPos(count);
         final int mask = nameSlots.size() - 1;

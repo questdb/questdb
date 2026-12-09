@@ -64,7 +64,6 @@ final class WindowCallMerge implements OptimiserPass, PlanExpressionVisitor, Exp
     private final ObjList<LogicalPlan> lowerWindows;
     private final IntIntHashMap tmpColumnMap;
     private long callComparisonCount;
-    private LogicalPlan redirectConsumer;
 
     WindowCallMerge(OptimiserContext context, ObjList<LogicalPlan> ancestors, ObjList<LogicalPlan> lowerWindows, IntList keptIndexes,
                     IntIntHashMap callHeads, IntList callNext, IntList lowerCallIndexes, IntIntHashMap tmpColumnMap) {
@@ -87,7 +86,6 @@ final class WindowCallMerge implements OptimiserPass, PlanExpressionVisitor, Exp
     @Override
     public void clear() {
         callComparisonCount = 0;
-        redirectConsumer = null;
     }
 
     @TestOnly
@@ -360,7 +358,7 @@ final class WindowCallMerge implements OptimiserPass, PlanExpressionVisitor, Exp
         if (tmpColumnMap.size() > 0) {
             final int lo = ancestors.size() - consumerCount;
             for (int k = lo, n = ancestors.size(); k < n; k++) {
-                redirectReads(ancestors.getQuick(k));
+                ancestors.getQuick(k).visitReads(this);
             }
             removeMergedCalls(window);
             removeMergedColumns(window.getOutput());
@@ -394,15 +392,6 @@ final class WindowCallMerge implements OptimiserPass, PlanExpressionVisitor, Exp
         ancestors.setPos(ancestors.size() - 1);
         if (plan instanceof WindowPlan window) {
             mergeEqualCalls(window);
-        }
-    }
-
-    private void redirectReads(LogicalPlan consumer) {
-        redirectConsumer = consumer;
-        try {
-            consumer.visitReads(this);
-        } finally {
-            redirectConsumer = null;
         }
     }
 

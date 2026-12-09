@@ -84,12 +84,13 @@ final class OrderPlanning implements OptimiserPass {
     private final IntHashSet columnIds;
     private final CairoConfiguration configuration;
     private final FunctionFactoryCache functionFactoryCache;
-    private final ObjectPool<OrderRequirement> requirements = new ObjectPool<>(OrderRequirement.FACTORY, 16);
+    private final ObjectPool<OrderRequirement> requirements;
 
     OrderPlanning(CairoConfiguration configuration, FunctionFactoryCache functionFactoryCache, IntHashSet columnIds) {
         this.configuration = configuration;
         this.functionFactoryCache = functionFactoryCache;
         this.columnIds = columnIds;
+        this.requirements = new ObjectPool<>(OrderRequirement.FACTORY, 16, configuration.getSqlModelPoolCapacity());
     }
 
     @Override

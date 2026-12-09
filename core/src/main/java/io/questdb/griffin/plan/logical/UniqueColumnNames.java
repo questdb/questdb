@@ -45,8 +45,12 @@ public final class UniqueColumnNames implements Mutable {
 
     @Override
     public void clear() {
-        nextSuffixes.clear();
-        takenNames.clear();
+        if (nextSuffixes.size() > 0) {
+            nextSuffixes.clear();
+        }
+        if (takenNames.size() > 0) {
+            takenNames.clear();
+        }
     }
 
     /**

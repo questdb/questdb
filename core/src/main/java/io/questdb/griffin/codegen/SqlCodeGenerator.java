@@ -193,8 +193,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
     @Override
     public void clear() {
+        Throwable failure = null;
         for (int i = 0, n = usedFrameCount; i < n; i++) {
-            generationFrames.getQuick(i).clear();
+            failure = Misc.clearBestEffort(failure, generationFrames.getQuick(i));
         }
         final int retainedFrameCount = retainedFrameCapacity.endUse(usedFrameCount);
         if (generationFrames.size() > retainedFrameCount) {
@@ -202,6 +203,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
         generationDepth = 0;
         usedFrameCount = 0;
+        failure = Misc.clearBestEffort(failure, joinGenerator);
+        failure = Misc.clearBestEffort(failure, filterGenerator);
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
@@ -223,11 +227,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
         final GenerationFrame frame = generationFrames.getQuick(generationDepth++);
         usedFrameCount = Math.max(usedFrameCount, generationDepth);
-        final boolean isAlreadyFrozen = root.isPhysicalFrozen();
-        if (!isAlreadyFrozen) {
-            root.freezePhysicalProperties();
-        }
+        boolean isFrozen = false;
         try {
+            if (!root.isPhysicalFrozen()) {
+                root.freezePhysicalProperties();
+                isFrozen = true;
+            }
             frame.clear();
             projectionGenerator.setReferenceCounts(frame, root.getOutput(), 1);
             projectionGenerator.collectColumnReferenceCounts(frame, root);
@@ -236,10 +241,13 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             Misc.free(frame, th);
             throw th;
         } finally {
-            if (!isAlreadyFrozen) {
-                root.unfreezePhysicalProperties();
+            try {
+                if (isFrozen) {
+                    root.unfreezePhysicalProperties();
+                }
+            } finally {
+                generationDepth--;
             }
-            generationDepth--;
         }
     }
 

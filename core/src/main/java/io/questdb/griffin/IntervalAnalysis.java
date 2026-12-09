@@ -45,6 +45,7 @@ import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.std.Interval;
 import io.questdb.std.LongList;
+import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
@@ -53,7 +54,7 @@ import io.questdb.std.ObjList;
  * Access path planning records static intervals on the scan, from which codegen builds the {@link RuntimeIntervalModel};
  * codegen extracts intervals that runtime values bound from the same predicate again, with the functions of those values.
  */
-public final class IntervalAnalysis {
+public final class IntervalAnalysis implements Mutable {
     private final PlaceholderBounds bounds = new PlaceholderBounds();
     private final IntervalExtractor extractor;
     private BoundExpression residual;
@@ -79,6 +80,13 @@ public final class IntervalAnalysis {
     public void analyse(BoundExpression predicate, int timestampColumnId, int timestampType, int depth, BoundExpressionRewriter rewriter) throws SqlException {
         bounds.clear();
         residual = extractor.analyse(predicate, timestampColumnId, timestampType, depth, bounds, rewriter);
+    }
+
+    @Override
+    public void clear() {
+        bounds.clear();
+        residual = null;
+        extractor.clear();
     }
 
     /**
@@ -221,6 +229,9 @@ public final class IntervalAnalysis {
         }
 
         private void clear() {
+            if (placeholders.size() > OutputSchema.MAX_RETAINED_CAPACITY) {
+                placeholders.restoreInitialCapacity();
+            }
             placeholderCount = 0;
         }
 

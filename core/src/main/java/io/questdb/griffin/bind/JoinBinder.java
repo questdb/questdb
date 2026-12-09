@@ -66,14 +66,14 @@ final class JoinBinder implements Mutable {
     private final BindContext ctx;
     private final IntList deferredJoinInputs;
     private final IntList forwardLeftJoinInputs;
-    private final IntList inputModels = new IntList();
+    private final IntList inputModels;
     private final JoinGraphBuilder joinGraphBuilder;
     private final LateralBinder lateralBinder;
     // the conjuncts the caller adds to the WHERE of each join being bound that run before the LATEST ON of its first
     // input, by index, stacked, see bindLatestInput()
-    private final IntList latestConjuncts = new IntList();
-    private final IntList lateralDependencyInputs = new IntList();
-    private final IntList lateralDependencyParents = new IntList();
+    private final IntList latestConjuncts;
+    private final IntList lateralDependencyInputs;
+    private final IntList lateralDependencyParents;
     private final IntList nonEquiNullingJoinInputs;
     private final IntList nullingJoinBoundaries;
     /**
@@ -81,9 +81,9 @@ final class JoinBinder implements Mutable {
      * input, and in {@link #onKeyEqualityInputs} that input, from the base each {@link #bindJoinConditions} records.
      */
     private final ObjList<BoundExpression> onKeyEqualities = new ObjList<>();
-    private final IntList onKeyEqualityInputs = new IntList();
-    private int equalityLeftIndex;
-    private int equalityRightIndex;
+    private final IntList onKeyEqualityInputs;
+    private int equalityLeftIndex = -1;
+    private int equalityRightIndex = -1;
     private ExpressionNode firstForwardJoinReference;
     /**
      * Whether an inner ON conjunct that waits for a later source filters the joined rows once the source is joined:
@@ -113,8 +113,13 @@ final class JoinBinder implements Mutable {
         this.joinGraphBuilder = joinGraphBuilder;
         this.deferredJoinInputs = temporaries.newIntList();
         this.forwardLeftJoinInputs = temporaries.newIntList();
+        this.inputModels = temporaries.newIntList();
+        this.latestConjuncts = temporaries.newIntList();
+        this.lateralDependencyInputs = temporaries.newIntList();
+        this.lateralDependencyParents = temporaries.newIntList();
         this.nonEquiNullingJoinInputs = temporaries.newIntList();
         this.nullingJoinBoundaries = temporaries.newIntList();
+        this.onKeyEqualityInputs = temporaries.newIntList();
     }
 
     @Override
@@ -126,6 +131,8 @@ final class JoinBinder implements Mutable {
         lateralDependencyParents.clear();
         onKeyEqualities.clear();
         onKeyEqualityInputs.clear();
+        equalityLeftIndex = -1;
+        equalityRightIndex = -1;
         firstForwardJoinReference = null;
         isForwardInnerFiltered = false;
         isForwardLeftKeyFiltered = false;

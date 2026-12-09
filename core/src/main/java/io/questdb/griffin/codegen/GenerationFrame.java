@@ -192,13 +192,16 @@ final class GenerationFrame implements Closeable, Mutable {
         masterSuffixRows = null;
         masterSuffixScan = null;
         expressions.clear();
-        schema.clear();
+        schema.clearAndTrim();
         columnNames.clear();
-        columnReferenceCounts.clear();
+        columnReferenceCounts.clearAndTrim(OutputSchema.MAX_RETAINED_CAPACITY);
         failure = freePendingProducers(failure);
         placements.clear();
         placedScans.clear();
         placedTables.clear();
+        if (projectionSlotColumns.size() > OutputSchema.MAX_RETAINED_CAPACITY) {
+            projectionSlotColumns.restoreInitialCapacity();
+        }
         sharedConsumerCounts.clear();
         sharedConsumerEntries.clear();
         sharedConsumers.clear();

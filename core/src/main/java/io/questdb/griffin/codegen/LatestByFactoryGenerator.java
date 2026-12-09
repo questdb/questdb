@@ -26,6 +26,7 @@ package io.questdb.griffin.codegen;
 
 import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ListColumnFilter;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.RecordSinkFactory;
@@ -339,13 +340,12 @@ final class LatestByFactoryGenerator {
             case LATEST_BY_VALUE -> {
                 assert keys != null && keys.size() == 1 && (excludedKeys == null || excludedKeys.size() == 0);
                 if (excludedKeys != null && excludedKeys.size() > 0) {
-                    try {
-                        Misc.freeObjList(excludedKeys);
-                    } catch (Throwable th) {
-                        Misc.free(frames, th);
-                        Misc.free(filter, th);
-                        Misc.freeObjList(keys, th);
-                        throw th;
+                    final Throwable failure = Misc.freeObjListBestEffort(null, excludedKeys);
+                    if (failure != null) {
+                        Misc.free(frames, failure);
+                        Misc.free(filter, failure);
+                        Misc.freeObjList(keys, failure);
+                        CairoException.rethrowCleanupFailure(failure);
                     }
                 }
                 yield generateLatestBySingleKey(table, queryMetadata, frames, keyIndex, keys.getQuick(0), filter,
@@ -356,14 +356,12 @@ final class LatestByFactoryGenerator {
             case LATEST_BY_ALL_INDEXED, LATEST_BY_STATIC_SYMBOL, LATEST_BY_SYMBOLS, LATEST_BY_ALL -> {
                 assert (keys == null || keys.size() == 0) && (excludedKeys == null || excludedKeys.size() == 0);
                 if (keys != null && keys.size() > 0 || excludedKeys != null && excludedKeys.size() > 0) {
-                    try {
-                        Misc.freeObjList(keys);
-                        Misc.freeObjList(excludedKeys);
-                    } catch (Throwable th) {
-                        Misc.free(frames, th);
-                        Misc.free(filter, th);
-                        Misc.freeObjList(excludedKeys, th);
-                        throw th;
+                    Throwable failure = Misc.freeObjListBestEffort(null, keys);
+                    failure = Misc.freeObjListBestEffort(failure, excludedKeys);
+                    if (failure != null) {
+                        Misc.free(frames, failure);
+                        Misc.free(filter, failure);
+                        CairoException.rethrowCleanupFailure(failure);
                     }
                 }
                 yield switch (accessPath) {

@@ -367,6 +367,7 @@ public final class PlanNodePools implements Mutable {
                     && graph.getOrderingConstraints().size() == 0
                     && graph.getResiduals().size() == 0, "JoinGraph");
         }
+        clearedFacts.clear();
     }
 
     private void verifyClearedExpressions() {
@@ -378,11 +379,7 @@ public final class PlanNodePools implements Mutable {
         for (int j = 0, m = Math.min(constantPoolPeak, constants.getCapacity()); j < m; j++) {
             final ConstantExpression expr = constants.peekQuick(j);
             assertClearedBoundExpression(expr, "ConstantExpression");
-            assertCleared(expr.getAdministrativeFact() == null
-                    && expr.getIntervalSearch() == null
-                    && !expr.isLiteral()
-                    && expr.getSource() == null
-                    && expr.getLongValue() == 0, "ConstantExpression");
+            assertCleared(expr.isCleared(), "ConstantExpression");
         }
         for (int j = 0, m = Math.min(cursorPoolPeak, cursors.getCapacity()); j < m; j++) {
             final CursorExpression expr = cursors.peekQuick(j);
@@ -407,7 +404,7 @@ public final class PlanNodePools implements Mutable {
         for (int j = 0, m = Math.min(outerColumnPoolPeak, outerColumns.getCapacity()); j < m; j++) {
             final OuterColumnExpression expr = outerColumns.peekQuick(j);
             assertClearedBoundExpression(expr, "OuterColumnExpression");
-            assertCleared(expr.getColumnId() == -1, "OuterColumnExpression");
+            assertCleared(expr.getColumnId() == -1 && !expr.isSymbolTableStatic(), "OuterColumnExpression");
         }
         for (int j = 0, m = Math.min(parameterPoolPeak, parameters.getCapacity()); j < m; j++) {
             final BindVariableExpression expr = parameters.peekQuick(j);
@@ -419,7 +416,8 @@ public final class PlanNodePools implements Mutable {
             assertCleared(sq.getDepth() == 0
                     && !sq.isStable()
                     && sq.getRoot() == null
-                    && sq.getOutputMetadata().getMetadata().getColumnCount() == 0, "Subquery");
+                    && sq.getOutputMetadata().getMetadata().getColumnCount() == 0
+                    && sq.getOutputMetadata().getMetadata().getTimestampIndex() == -1, "Subquery");
         }
         for (int j = 0, m = Math.min(typePoolPeak, types.getCapacity()); j < m; j++) {
             assertClearedBoundExpression(types.peekQuick(j), "TypeExpression");

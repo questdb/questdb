@@ -107,6 +107,7 @@ import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
+import io.questdb.std.RetainedCapacity;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
@@ -258,11 +259,24 @@ public final class FunctionInstantiator implements Mutable {
 
     @Override
     public void clear() {
-        Misc.freeObjListAndClear(parkedSubqueries);
+        Throwable failure = Misc.freeObjListBestEffort(null, parkedSubqueries);
+        parkedSubqueries.clear();
         parkedCursors.clear();
         instantiations.clear();
         sharedBoundCursors.clear();
         sharedBoundHolders.clear();
+        nullProbeMetadata.clear();
+        failure = Misc.freeObjListBestEffort(failure, nullProbeConstants);
+        nullProbeConstants.clear();
+        nullProbeSchema.clearAndTrim();
+        if (nullProbeColumnMetadata.size() > OutputSchema.MAX_RETAINED_CAPACITY) {
+            nullProbeColumnMetadata.clear();
+        }
+        if (nullProbeNames.size() > OutputSchema.MAX_RETAINED_CAPACITY) {
+            nullProbeNames.restoreInitialCapacity();
+        }
+        workerCloneDepth = 0;
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     public void endWorkerClones() {
@@ -286,8 +300,7 @@ public final class FunctionInstantiator implements Mutable {
         try {
             final InstantiationArguments frame = instantiations.next();
             final int count = arguments == null ? 0 : arguments.size();
-            frame.functions.setPos(count);
-            frame.positions.setPos(count);
+            frame.prepare(count);
             try {
                 for (int i = 0; i < count; i++) {
                     frame.functions.setQuick(i, instantiateNew(arguments.getQuick(i), input, null, executionContext));
@@ -499,21 +512,31 @@ public final class FunctionInstantiator implements Mutable {
         nullProbeSchema.clear();
         nullProbeMetadata.clear();
         nullProbeConstants.clear();
-        if (!predicate.walk(nullProbeColumns) || nullProbeSchema.getColumnCount() == 0) {
-            return false;
-        }
         Function function = null;
         final int mark = instantiations.getPos();
+        Throwable primary = null;
         try {
+            if (!predicate.walk(nullProbeColumns) || nullProbeSchema.getColumnCount() == 0) {
+                return false;
+            }
             function = instantiateNew(predicate, nullProbeSchema, nullProbeMetadata, executionContext);
             function.init(NULL_PROBE_SYMBOL_TABLES, executionContext);
             return !function.getBool(nullProbeRecord);
         } catch (CairoException | ImplicitCastException | SqlException | UnsupportedOperationException e) {
             return false;
+        } catch (Throwable th) {
+            primary = th;
+            throw th;
         } finally {
             instantiations.rewind(mark);
-            Misc.free(function);
-            Misc.freeObjList(nullProbeConstants);
+            Throwable failure = Misc.freeBestEffort(primary, function);
+            failure = Misc.freeObjListBestEffort(failure, nullProbeConstants);
+            nullProbeConstants.clear();
+            nullProbeMetadata.clear();
+            nullProbeSchema.clear();
+            if (primary == null) {
+                CairoException.rethrowCleanupFailure(failure);
+            }
         }
     }
 
@@ -746,8 +769,7 @@ public final class FunctionInstantiator implements Mutable {
         }
         final InstantiationArguments frame = instantiations.next();
         final int count = call.getArgumentCount();
-        frame.functions.setPos(count);
-        frame.positions.setPos(count);
+        frame.prepare(count);
         try {
             final boolean isSubqueryExecuted = workerCloneDepth > 0 && call.getOverload().getFactory().isCursorArgumentExecutedPerWorker();
             for (int i = 0; i < count; i++) {
@@ -974,8 +996,9 @@ public final class FunctionInstantiator implements Mutable {
             parkedCursors.add(cursor);
             parkedSubqueries.add(subquery);
         } else {
-            Misc.free(parkedSubqueries.getQuick(index));
+            final Function previous = parkedSubqueries.getQuick(index);
             parkedSubqueries.setQuick(index, subquery);
+            Misc.free(previous);
         }
     }
 
@@ -995,11 +1018,25 @@ public final class FunctionInstantiator implements Mutable {
     private static final class InstantiationArguments implements Mutable {
         private final ObjList<Function> functions = new ObjList<>();
         private final IntList positions = new IntList();
+        private final RetainedCapacity retainedCapacity = new RetainedCapacity(64);
+        private int peakCount;
 
         @Override
         public void clear() {
-            functions.clear();
-            positions.clear();
+            final int keep = retainedCapacity.endUse(peakCount);
+            peakCount = 0;
+            if (functions.capacity() > keep) {
+                functions.restoreInitialCapacity();
+            } else {
+                functions.clear();
+            }
+            positions.clearAndTrim(keep);
+        }
+
+        void prepare(int count) {
+            peakCount = Math.max(peakCount, count);
+            functions.setPos(count);
+            positions.setPos(count);
         }
     }
 

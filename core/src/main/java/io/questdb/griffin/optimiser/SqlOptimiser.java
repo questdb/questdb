@@ -179,6 +179,7 @@ public final class SqlOptimiser implements Mutable {
         accessPathPlanning.clear();
         operatorPlanning.clear();
         context.clear();
+        reachedStage = null;
         if (verifier != null) {
             verifier.clear();
         }

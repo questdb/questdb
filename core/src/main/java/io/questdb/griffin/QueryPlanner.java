@@ -276,10 +276,20 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
             throws SqlException {
         clearExpressions();
         scopes.clearCurrent();
+        Throwable failure = null;
         try {
             binder.getExpiryPolicyBinder().bindKeepFilter(viewMetadata, viewName, position, parserCallback, executionContext);
+        } catch (Throwable th) {
+            failure = th;
+            throw th;
         } finally {
-            CairoException.rethrowCleanupFailure(closePrepared(null));
+            final Throwable primary = failure;
+            failure = closePrepared(failure);
+            failure = clearExpressionsBestEffort(failure);
+            scopes.clearCurrent();
+            if (primary == null) {
+                CairoException.rethrowCleanupFailure(failure);
+            }
         }
     }
 
@@ -288,14 +298,12 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
      */
     void bindQuery(QueryModel model, SqlExecutionContext executionContext) throws SqlException {
         assert model.getColumns().size() > 0 || model.getNestedModel() == null;
-        bareNoArgCallNames.clear();
-        bareNoArgCallPositions.clear();
-        optimiser.clear();
-        planNodePools.clear();
         CairoException.rethrowCleanupFailure(clearPlan(null));
         scopes.clear();
         clearExpressionStages();
         binder.clear();
+        optimiser.clear();
+        planNodePools.clear();
         try {
             root = binder.bind(model, parserCallback, executionContext);
             binder.validateKeys(0);
@@ -576,11 +584,12 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
             clearExpressions();
             return result;
         } catch (Throwable th) {
-            final Throwable failure = closePrepared(th);
+            Throwable failure = closePrepared(th);
+            failure = clearExpressionsBestEffort(failure);
             assert failure == th;
             throw th;
         } finally {
-            expressionScope.clear();
+            expressionScope.clearAndTrim();
         }
     }
 
@@ -604,11 +613,12 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
             return result;
         } catch (Throwable th) {
             Misc.free(result, th);
-            final Throwable failure = closePrepared(th);
+            Throwable failure = closePrepared(th);
+            failure = clearExpressionsBestEffort(failure);
             assert failure == th;
             throw th;
         } finally {
-            expressionScope.clear();
+            expressionScope.clearAndTrim();
         }
     }
 
@@ -629,11 +639,12 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
             clearExpressions();
             return result;
         } catch (Throwable th) {
-            final Throwable failure = closePrepared(th);
+            Throwable failure = closePrepared(th);
+            failure = clearExpressionsBestEffort(failure);
             assert failure == th;
             throw th;
         } finally {
-            expressionScope.clear();
+            expressionScope.clearAndTrim();
         }
     }
 
@@ -683,7 +694,23 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
         planNodePools.clearExpressions();
     }
 
+    private Throwable clearExpressionsBestEffort(Throwable failure) {
+        planTables.clear();
+        subqueries.clear();
+        failure = Misc.clearBestEffort(failure, functionInstantiator);
+        binder.clearExpressions();
+        expressionRewriter.clear();
+        try {
+            planNodePools.clearExpressions();
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailure(failure, th);
+        }
+        return failure;
+    }
+
     private Throwable clearPlan(Throwable failure) {
+        bareNoArgCallNames.clear();
+        bareNoArgCallPositions.clear();
         root = null;
         subqueries.clear();
         compiledSubqueryModels.clear();

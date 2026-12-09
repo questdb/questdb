@@ -29,13 +29,21 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableRowCountProbe;
+import io.questdb.griffin.FunctionFactoryDescriptor;
+import io.questdb.griffin.NonDeterministicCalls;
 import io.questdb.griffin.SqlCompilerImpl;
+import io.questdb.griffin.engine.functions.rnd.RndLongFunctionFactory;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BuildSide;
 import io.questdb.griffin.plan.logical.BuildSideRule;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FilterPlan;
+import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.JoinEquality;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinKind;
 import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.OuterColumnExpression;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.PlanFacts;
 import io.questdb.griffin.plan.logical.PlanNodePools;
@@ -45,8 +53,14 @@ import io.questdb.griffin.plan.logical.PlanTables;
 import io.questdb.griffin.plan.logical.RowCopy;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
+import io.questdb.griffin.plan.logical.Subquery;
 import io.questdb.griffin.plan.logical.TreeWalk;
+import io.questdb.griffin.plan.logical.WindowJoinStep;
 import io.questdb.griffin.plan.logical.WindowSpec;
+import io.questdb.std.IntList;
+import io.questdb.std.Long256Impl;
+import io.questdb.std.ObjList;
+import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -114,6 +128,84 @@ public class PlanFactsTest extends AbstractCairoTest {
         final AssertionError graphErr = Assert.assertThrows(AssertionError.class, pools::clear);
         TestUtils.assertContains(graphErr.getMessage(), PlanFacts.CLEARED_FACT + ": JoinGraph");
         pools.joinGraphs.peekQuick(0).clear();
+        pools.clear();
+    }
+
+    @Test
+    public void testClearedConstantOuterColumnSubqueryAndWindowJoinStepVerified() {
+        final JoinEquality freshEq = JoinEquality.FACTORY.newInstance();
+        Assert.assertEquals(-1, freshEq.getLeftColumnId());
+        Assert.assertEquals(-1, freshEq.getRightColumnId());
+        Assert.assertEquals(-1, freshEq.getLeftPosition());
+        Assert.assertEquals(-1, freshEq.getRightPosition());
+        Assert.assertEquals(-1, freshEq.getLeftSource());
+        Assert.assertEquals(-1, freshEq.getRightSource());
+
+        final PlanNodePools pools = new PlanNodePools(configuration);
+
+        // Populate every ConstantExpression scratch buffer and multi-word value, then verify clear() resets all of them.
+        final ConstantExpression constant = pools.constants.next();
+        constant.ofVarchar(new Utf8String("é中"), 0);
+        Assert.assertEquals("é中", constant.getText().toString());
+        constant.ofString("hello", 0);
+        Assert.assertEquals("hello", constant.getUtf8().toString());
+        final Long256Impl l256 = new Long256Impl();
+        l256.setAll(1, 2, 3, 4);
+        constant.ofLong256(l256, 0);
+        constant.ofDecimal(ColumnType.getDecimalType(76, 2), 1, 2, 3, 4, 0);
+
+        final OuterColumnExpression outer = pools.outerColumns.next().of(1, ColumnType.SYMBOL, 0, true);
+        Assert.assertTrue(outer.isSymbolTableStatic());
+
+        final ScanPlan sqScan = pools.scans.next().of(tableToken(), 1, 0);
+        sqScan.getOutput().add(0, "ts", ColumnType.TIMESTAMP, true);
+        sqScan.getOutput().setTimestampIndex(0);
+        final Subquery sq = pools.subqueries.next().of(sqScan, 1, true);
+        Assert.assertEquals(0, sq.getOutputMetadata().getMetadata().getTimestampIndex());
+
+        final WindowJoinStep step = pools.windowJoinSteps.next();
+        step.setSymbolKey(1, 2, null);
+
+        // Full pool clear must reset every field and pass paranoia verification.
+        pools.clear();
+
+        // Paranoia catches a leaked decimal high word on ConstantExpression.
+        pools.constants.peekQuick(0).ofDecimal(ColumnType.getDecimalType(76, 2), 1, 0, 0, 0, 0);
+        final AssertionError constErr = Assert.assertThrows(AssertionError.class, pools::clearExpressions);
+        TestUtils.assertContains(constErr.getMessage(), PlanFacts.CLEARED_FACT + ": ConstantExpression");
+        pools.constants.peekQuick(0).clear();
+        pools.clearExpressions();
+
+        // Paranoia catches a leaked isSymbolKeyPlanned on WindowJoinStep.
+        pools.windowJoinSteps.peekQuick(0).setSymbolKey(-1, -1, null);
+        final AssertionError stepErr = Assert.assertThrows(AssertionError.class, pools::clear);
+        TestUtils.assertContains(stepErr.getMessage(), PlanFacts.CLEARED_FACT + ": WindowJoinStep.isSymbolKeyPlanned");
+        pools.windowJoinSteps.peekQuick(0).clear();
+        pools.clear();
+    }
+
+    @Test
+    public void testNonDeterministicCallsRejectResetsAfterFindOffender() throws Exception {
+        final PlanNodePools pools = new PlanNodePools(configuration);
+        final NonDeterministicCalls calls = new NonDeterministicCalls();
+        final FunctionFactoryDescriptor overload = new FunctionFactoryDescriptor(new RndLongFunctionFactory());
+        final FunctionExpression nonDet = pools.functions.next().of(
+                overload, new ObjList<>(), new IntList(), ColumnType.LONG, BoundExpression.NON_DETERMINISTIC, 7
+        );
+        final ScanPlan scan = pools.scans.next().of(tableToken(), 1, 0);
+        final FilterPlan detPlan = pools.filters.next().of(scan, pools.constants.next().ofBoolean(true, 0), 0);
+
+        Assert.assertNotNull(calls.findOffender(nonDet, BoundExpression.NON_DETERMINISTIC));
+        Assert.assertEquals(7, calls.getOffenderPosition());
+        // Calling reject() after findOffender() must not trip on the prior offenderName.
+        sqlExecutionContext.setAllowNonDeterministicFunction(false);
+        try {
+            calls.reject(detPlan, sqlExecutionContext);
+        } finally {
+            sqlExecutionContext.setAllowNonDeterministicFunction(true);
+        }
+        calls.clear();
+        Assert.assertEquals(-1, calls.getOffenderPosition());
         pools.clear();
     }
 

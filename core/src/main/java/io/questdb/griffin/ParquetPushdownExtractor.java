@@ -85,13 +85,14 @@ public final class ParquetPushdownExtractor {
                     isConstant = addValue(condition, conditionValues.getQuick(v + k), input, metadata, instantiator, executionContext);
                 }
                 v += count;
-                conditions.setQuick(i, null);
                 if (isConstant) {
                     if (result == null) {
                         result = new ObjList<>();
                     }
                     result.add(condition);
+                    conditions.setQuick(i, null);
                 } else {
+                    conditions.setQuick(i, null);
                     Misc.free(condition);
                 }
             }
@@ -128,8 +129,19 @@ public final class ParquetPushdownExtractor {
             final int type = function.getType();
             final boolean isSameStorage = ColumnType.tagOf(columnType) == ColumnType.tagOf(type)
                     && ColumnType.getDecimalScale(columnType) == ColumnType.getDecimalScale(type);
-            final Function rescaled = isSameStorage ? function : function.isConstant()
-                                                                 ? PushdownFilterExtractor.rescaleDecimalForPushdown(function, columnType, executionContext) : null;
+            final Function rescaled;
+            if (isSameStorage) {
+                rescaled = function;
+            } else if (function.isConstant()) {
+                try {
+                    rescaled = PushdownFilterExtractor.rescaleDecimalForPushdown(function, columnType, executionContext);
+                } catch (Throwable th) {
+                    Misc.free(function, th);
+                    throw th;
+                }
+            } else {
+                rescaled = null;
+            }
             if (rescaled == null) {
                 condition.addValueFunction(function);
                 return false;

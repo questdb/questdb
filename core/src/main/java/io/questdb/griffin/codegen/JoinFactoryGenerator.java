@@ -130,6 +130,7 @@ import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
+import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import io.questdb.std.str.StringSink;
@@ -138,7 +139,7 @@ import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.cairo.ColumnType.*;
 
-final class JoinFactoryGenerator {
+final class JoinFactoryGenerator implements Mutable {
     private static final FullFatJoinGenerator CREATE_FULL_FAT_AS_OF_JOIN = AsOfJoinRecordCursorFactory::new;
     private static final FullFatJoinGenerator CREATE_FULL_FAT_LT_JOIN = LtJoinRecordCursorFactory::new;
     private final CharSequenceIntHashMap argumentColumns = new CharSequenceIntHashMap();
@@ -176,6 +177,14 @@ final class JoinFactoryGenerator {
         this.conditionSink = conditionSink;
         this.intHashSet = intHashSet;
         this.slaveValueIndexes = slaveValueIndexes;
+    }
+
+    @Override
+    public void clear() {
+        if (argumentColumns.size() > 0) {
+            argumentColumns.clear();
+        }
+        slaveTypes.clear();
     }
 
     private static FunctionExpression findWindowJoinSymbolEquality(BoundExpression predicate, OutputSchema scope, RecordMetadata metadata, int splitIndex) {
@@ -633,30 +642,38 @@ final class JoinFactoryGenerator {
      */
     private IntList windowJoinArgumentColumns(ObjList<FunctionExpression> aggregates, ObjList<GroupByFunction> groupByFunctions, OutputSchema scope) {
         final IntList columnIndex = new IntList(groupByFunctions.size());
-        argumentColumns.clear();
-        int columnCount = 0;
-        for (int i = 0, n = groupByFunctions.size(); i < n; i++) {
-            final GroupByFunction function = groupByFunctions.getQuick(i);
-            final Function argument = function.getComputeBatchArg();
-            conditionSink.clear();
-            if (argument == null) {
-                conditionSink.putAscii('_');
-            } else {
-                conditionSink.put(ColumnType.tagOf(function.getComputeBatchArgType())).putAscii(':');
-                if (!WindowKeyExpressionIdentity.render(aggregates.getQuick(i).argumentAt(0), argument, scope, conditionSink)) {
+        if (argumentColumns.size() > 0) {
+            argumentColumns.clear();
+        }
+        try {
+            int columnCount = 0;
+            for (int i = 0, n = groupByFunctions.size(); i < n; i++) {
+                final GroupByFunction function = groupByFunctions.getQuick(i);
+                final Function argument = function.getComputeBatchArg();
+                conditionSink.clear();
+                if (argument == null) {
+                    conditionSink.putAscii('_');
+                } else {
+                    conditionSink.put(ColumnType.tagOf(function.getComputeBatchArgType())).putAscii(':');
+                    if (!WindowKeyExpressionIdentity.render(aggregates.getQuick(i).argumentAt(0), argument, scope, conditionSink)) {
+                        columnIndex.add(columnCount++);
+                        continue;
+                    }
+                }
+                final int keyIndex = argumentColumns.keyIndex(conditionSink);
+                if (keyIndex < 0) {
+                    columnIndex.add(argumentColumns.valueAt(keyIndex));
+                } else {
+                    argumentColumns.putAt(keyIndex, conditionSink, columnCount);
                     columnIndex.add(columnCount++);
-                    continue;
                 }
             }
-            final int keyIndex = argumentColumns.keyIndex(conditionSink);
-            if (keyIndex < 0) {
-                columnIndex.add(argumentColumns.valueAt(keyIndex));
-            } else {
-                argumentColumns.putAt(keyIndex, conditionSink, columnCount);
-                columnIndex.add(columnCount++);
+            return columnIndex;
+        } finally {
+            if (argumentColumns.size() > 0) {
+                argumentColumns.clear();
             }
         }
-        return columnIndex;
     }
 
     /**

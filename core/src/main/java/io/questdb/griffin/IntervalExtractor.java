@@ -36,7 +36,6 @@ import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
 import io.questdb.griffin.engine.functions.TemporalTextFunctionFactory;
 import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
 import io.questdb.griffin.model.CompiledTickExpression;
-import io.questdb.griffin.model.IntervalOperation;
 import io.questdb.griffin.model.IntervalSearch;
 import io.questdb.griffin.model.RuntimeIntervalModelBuilder;
 import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
@@ -95,8 +94,14 @@ public final class IntervalExtractor implements Mutable {
     @Override
     public void clear() {
         isIntrinsicFalse = false;
-        final Throwable failure = Misc.clearBestEffort(null, offsetIntervals);
-        intervals.clear();
+        bounds = null;
+        isBoundSpeculationAllowed = false;
+        timestampType = 0;
+        identityColumn.clear();
+        points.clearAndTrim(OutputSchema.MAX_RETAINED_CAPACITY);
+        Throwable failure = Misc.clearBestEffort(null, offsetIntervals);
+        failure = Misc.clearBestEffort(failure, intervals);
+        failure = Misc.clearBestEffort(failure, analysis);
         CairoException.rethrowCleanupFailure(failure);
     }
 

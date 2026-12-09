@@ -713,6 +713,41 @@ public class PlanTablesTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testWideTableClearAndReuse() throws Exception {
+        assertMemoryLeak(() -> {
+            final StringSink ddl = new StringSink();
+            ddl.put("CREATE TABLE wide_t (ts TIMESTAMP");
+            for (int i = 0; i < 600; i++) {
+                ddl.put(", c").put(i).put(" INT");
+            }
+            ddl.put(") TIMESTAMP(ts) PARTITION BY DAY");
+            execute(ddl);
+            execute("INSERT INTO wide_t (ts, c0, c599) VALUES ('2024-01-01T00:00:00.000000Z', 10, 20)");
+            execute("CREATE TABLE narrow_t (ts TIMESTAMP, a INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO narrow_t VALUES ('2024-01-01T00:00:00.000000Z', 42)");
+
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                assertQuery("SELECT c0, c599 FROM wide_t")
+                        .withCompiler(compiler)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                c0\tc599
+                                10\t20
+                                """);
+                assertQuery("SELECT a FROM narrow_t")
+                        .withCompiler(compiler)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                a
+                                42
+                                """);
+            }
+        });
+    }
+
     private static void assertAgreement(FunctionFactory factory, boolean isStatic, BoundExpression boundPattern, Function pattern) throws Exception {
         final ObjList<BoundExpression> boundArgs = new ObjList<>();
         boundArgs.add(new ColumnExpression().of(0, ColumnType.SYMBOL, 0));

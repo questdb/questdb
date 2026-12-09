@@ -114,7 +114,7 @@ final class BindScope implements Mutable {
             pivot.clear();
         }
         if (referenceScope != null) {
-            referenceScope.clear();
+            referenceScope.clearAndTrim();
         }
         if (sampleBy != null) {
             sampleBy.clear();
@@ -474,7 +474,7 @@ final class BindScope implements Mutable {
 
         @Override
         public void clear() {
-            callInput.clear();
+            callInput.clearAndTrim();
             columns.clear();
             names.clear();
             nodes.clear();
@@ -655,9 +655,9 @@ final class BindScope implements Mutable {
             aliasReferenceColumns.clear();
             aliasReferences.clear();
             aliasResolutions.clear();
-            bindingSchema.clear();
+            bindingSchema.clearAndTrim();
             columnIds.clear();
-            inputScope.clear();
+            inputScope.clearAndTrim();
             keyTypes.clear();
             levelSpecs.clear();
             levels.clear();

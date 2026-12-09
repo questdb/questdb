@@ -47,7 +47,6 @@ import io.questdb.std.FlyweightMessageContainer;
 import io.questdb.std.GenericLexer;
 import io.questdb.std.IntList;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
-import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
@@ -172,14 +171,15 @@ public final class ExpiryPolicyBinder implements Mutable {
             throw invalidPredicate(position, e);
         } finally {
             predicate = null;
-            keepFilterInput.clear();
+            keepFilterInput.clearAndTrim();
         }
     }
 
     @Override
     public void clear() {
+        failure.clear();
         predicate = null;
-        keepFilterInput.clear();
+        keepFilterInput.clearAndTrim();
     }
 
     /**
@@ -229,9 +229,7 @@ public final class ExpiryPolicyBinder implements Mutable {
         if (thresholdNode == null) {
             return Numbers.LONG_NULL;
         }
-        Function f = null;
-        try {
-            f = statementExpressionBinder.bindStatementExpression(thresholdNode, metadata, ColumnType.UNDEFINED, executionContext);
+        try (Function f = statementExpressionBinder.bindStatementExpression(thresholdNode, metadata, ColumnType.UNDEFINED, executionContext)) {
             if (f == null || !ColumnType.isTimestamp(f.getType()) || !(f.isConstant() || f.isRuntimeConstant())) {
                 return Numbers.LONG_NULL;
             }
@@ -242,8 +240,6 @@ public final class ExpiryPolicyBinder implements Mutable {
             }
             // Math.multiplyExact throws on overflow, and the caller turns that into "no fast path".
             return toTimestampUnit(threshold, f.getType(), tsType);
-        } finally {
-            Misc.free(f);
         }
     }
 
@@ -672,10 +668,12 @@ public final class ExpiryPolicyBinder implements Mutable {
             SqlParserCallback parserCallback,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        Function f = null;
         try {
-            f = statementExpressionBinder.bindStatementExpression(policyParser.parseKeepCase(predicate, parserCallback), metadata, ColumnType.UNDEFINED, executionContext);
-            f = Misc.free(f);
+            try (Function ignored = statementExpressionBinder.bindStatementExpression(
+                    policyParser.parseKeepCase(predicate, parserCallback), metadata, ColumnType.UNDEFINED, executionContext
+            )) {
+                // binding and closing validate the strict form
+            }
             // A bare <column> = <constant> has to compare values of one kind. A number compared with a text column
             // reads each value as a number, and every value that spells no number as NULL. Text
             // compared with a numeric, CHAR or UUID column has to be a value of the column: otherwise it matches no
@@ -688,9 +686,10 @@ public final class ExpiryPolicyBinder implements Mutable {
                 final int columnIndex = resolveColumnIndex(metadata, column.token);
                 if (columnIndex > -1) {
                     final int columnType = metadata.getColumnType(columnIndex);
-                    f = statementExpressionBinder.bindStatementExpression(constant, metadata, ColumnType.UNDEFINED, executionContext);
-                    final int constantType = f.getType();
-                    f = Misc.free(f);
+                    final int constantType;
+                    try (Function f = statementExpressionBinder.bindStatementExpression(constant, metadata, ColumnType.UNDEFINED, executionContext)) {
+                        constantType = f.getType();
+                    }
                     final boolean isTextConstant = ColumnType.isStringyType(constantType) || ColumnType.isSymbol(constantType) || constantType == ColumnType.CHAR;
                     if (ColumnType.isSymbol(columnType) || ColumnType.isVarcharOrString(columnType)) {
                         if (!isTextConstant && constantType != ColumnType.NULL) {
@@ -706,8 +705,6 @@ public final class ExpiryPolicyBinder implements Mutable {
             }
         } catch (SqlException | CairoException | ImplicitCastException e) {
             throw invalidPredicate(position, e);
-        } finally {
-            Misc.free(f);
         }
     }
 

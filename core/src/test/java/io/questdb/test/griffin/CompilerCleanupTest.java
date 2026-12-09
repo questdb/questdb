@@ -26,6 +26,9 @@ package io.questdb.test.griffin;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
@@ -54,6 +57,42 @@ import org.junit.Assert;
 import org.junit.Test;
 
 public class CompilerCleanupTest extends AbstractCairoTest {
+    @Test
+    public void testExpiryPolicyValidationFailureClearsExpressionPools() throws Exception {
+        assertMemoryLeak(() -> {
+            final GenericRecordMetadata metadata = new GenericRecordMetadata();
+            metadata.add(new TableColumnMetadata("id", ColumnType.INT));
+            metadata.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+            metadata.setTimestampIndex(1);
+
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                // Scalar statement-expression binding failure (unknown column).
+                try {
+                    compiler.validateExpiryPolicy(sqlExecutionContext, "v", metadata, "missing > 1", 0);
+                    Assert.fail("expected invalid column failure");
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "Invalid column");
+                }
+
+                // Keep-filter binding failure (NOT NULL cancels negation to NULL constant).
+                try {
+                    compiler.validateExpiryPolicy(sqlExecutionContext, "v", metadata, "NOT NULL", 0);
+                    Assert.fail("expected invalid keep-filter failure");
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "invalid EXPIRE ROWS predicate");
+                }
+
+                // Subsequent valid validation and query compile cleanly under plan paranoia.
+                compiler.validateExpiryPolicy(sqlExecutionContext, "v", metadata, "ts < dateadd('d', -1, now())", 0);
+                assertQuery("SELECT 1")
+                        .withCompiler(compiler)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("1\n1\n");
+            }
+        });
+    }
+
     @Test
     public void testPooledCompilerReleasesPreparedSourcesOnReturn() throws Exception {
         assertMemoryLeak(() -> {

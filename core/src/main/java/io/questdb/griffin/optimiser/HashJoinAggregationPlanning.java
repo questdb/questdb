@@ -117,7 +117,7 @@ final class HashJoinAggregationPlanning implements Mutable {
         projectedIds.clear();
         projections.clear();
         rowFilters.clear();
-        joined.clear();
+        joined.clearAndTrim();
         gate = null;
         masterOutput = null;
         onFilter = null;

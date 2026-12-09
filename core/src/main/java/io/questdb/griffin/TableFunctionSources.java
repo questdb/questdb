@@ -162,8 +162,13 @@ public final class TableFunctionSources implements Closeable, Mutable {
         // the slot owns the function from here on, and closePrepared() or clear() frees it on any failure
         resources.own(slot, new CursorFunction(createShowFactory(model, executionContext, callback, path())));
         resolver.markCursorFunctionInstantiated();
-        describe(plan, resources.function(slot).getRecordCursorFactory());
-        return plan;
+        try {
+            describe(plan, resources.function(slot).getRecordCursorFactory());
+            return plan;
+        } catch (Throwable th) {
+            closeSlot(slot, th);
+            throw th;
+        }
     }
 
     @Override
@@ -215,7 +220,7 @@ public final class TableFunctionSources implements Closeable, Mutable {
         if (show != null) {
             showModels.extendAndSet(prepared.size() - 1, show);
         }
-        slots.add(show != null ? resources.reserve() : -1);
+        slots.add(-1);
         return copy;
     }
 

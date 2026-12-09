@@ -577,7 +577,14 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         firstNonDeterministicCall = null;
         nonDeterministicCallIndex = -1;
         isCursorFunctionInstantiated = false;
+        equalityArgs.clear();
+        equalityPositions.clear();
         equalityResolution.clear();
+        argTypes.clearAndTrim(OutputSchema.MAX_RETAINED_CAPACITY);
+        argTraits.clearAndTrim(OutputSchema.MAX_RETAINED_CAPACITY);
+        argDistancesA.clearAndTrim(OutputSchema.MAX_RETAINED_CAPACITY);
+        argDistancesB.clearAndTrim(OutputSchema.MAX_RETAINED_CAPACITY);
+        functionArguments.clear();
         if (equalityResolver != null) {
             equalityResolver.clear();
         }

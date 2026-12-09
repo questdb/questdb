@@ -53,6 +53,9 @@ final class LateralBinder implements Mutable {
 
     @Override
     public void clear() {
+        for (int i = 0, n = Math.min(scopes.getPeakPos(), scopes.getCapacity()); i < n; i++) {
+            scopes.peekQuick(i).clearAndTrim();
+        }
         scopes.clear();
     }
 

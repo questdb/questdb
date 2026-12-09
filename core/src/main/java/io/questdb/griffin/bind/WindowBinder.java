@@ -60,7 +60,6 @@ import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.LowerCaseCharSequenceIntHashMap;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
-import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
@@ -105,6 +104,7 @@ final class WindowBinder implements Mutable {
 
     @Override
     public void clear() {
+        nonDeterministicCalls.clear();
         signatureExpressionSink.clear();
         signatureSink.clear();
         unreadWindowSpecs.clear();
@@ -787,30 +787,33 @@ final class WindowBinder implements Mutable {
             if (!windowInheritancePositions.add(position)) {
                 throw SqlException.$(position, "circular window reference");
             }
-            final QueryModel definer = lookupWindowDefiner(model, syntax.getBaseWindowName());
-            if (definer == null) {
-                throw SqlException.$(position, "window '").put(syntax.getBaseWindowName()).put("' is not defined");
+            try {
+                final QueryModel definer = lookupWindowDefiner(model, syntax.getBaseWindowName());
+                if (definer == null) {
+                    throw SqlException.$(position, "window '").put(syntax.getBaseWindowName()).put("' is not defined");
+                }
+                final WindowExpression base = resolveWindow(definer.getNamedWindows().get(syntax.getBaseWindowName()), model);
+                if (result.getPartitionBy().size() == 0) {
+                    result.getPartitionBy().addAll(base.getPartitionBy());
+                }
+                if (result.getOrderBy().size() == 0) {
+                    result.getOrderBy().addAll(base.getOrderBy());
+                    result.getOrderByDirection().addAll(base.getOrderByDirection());
+                }
+                if (!result.isNonDefaultFrame()) {
+                    result.setFramingMode(base.getFramingMode());
+                    result.setRowsLoExpr(base.getRowsLoExpr(), base.getRowsLoExprPos());
+                    result.setRowsLoExprTimeUnit(base.getRowsLoExprTimeUnit());
+                    result.setRowsLoKind(base.getRowsLoKind(), base.getRowsLoKindPos());
+                    result.setRowsHiExpr(base.getRowsHiExpr(), base.getRowsHiExprPos());
+                    result.setRowsHiExprTimeUnit(base.getRowsHiExprTimeUnit());
+                    result.setRowsHiKind(base.getRowsHiKind(), base.getRowsHiKindPos());
+                    result.setExclusionKind(base.getExclusionKind(), base.getExclusionKindPos());
+                }
+                result.setBaseWindowName(null, 0);
+            } finally {
+                windowInheritancePositions.remove(position);
             }
-            final WindowExpression base = resolveWindow(definer.getNamedWindows().get(syntax.getBaseWindowName()), model);
-            if (result.getPartitionBy().size() == 0) {
-                result.getPartitionBy().addAll(base.getPartitionBy());
-            }
-            if (result.getOrderBy().size() == 0) {
-                result.getOrderBy().addAll(base.getOrderBy());
-                result.getOrderByDirection().addAll(base.getOrderByDirection());
-            }
-            if (!result.isNonDefaultFrame()) {
-                result.setFramingMode(base.getFramingMode());
-                result.setRowsLoExpr(base.getRowsLoExpr(), base.getRowsLoExprPos());
-                result.setRowsLoExprTimeUnit(base.getRowsLoExprTimeUnit());
-                result.setRowsLoKind(base.getRowsLoKind(), base.getRowsLoKindPos());
-                result.setRowsHiExpr(base.getRowsHiExpr(), base.getRowsHiExprPos());
-                result.setRowsHiExprTimeUnit(base.getRowsHiExprTimeUnit());
-                result.setRowsHiKind(base.getRowsHiKind(), base.getRowsHiKindPos());
-                result.setExclusionKind(base.getExclusionKind(), base.getExclusionKindPos());
-            }
-            result.setBaseWindowName(null, 0);
-            windowInheritancePositions.remove(position);
         }
         return result;
     }
@@ -895,10 +898,14 @@ final class WindowBinder implements Mutable {
                     return expression;
                 }
                 if (id < 0) {
+                    final ExpressionNode aliased;
                     window.aliasIds.setQuick(i, -2);
-                    final ExpressionNode aliased = rewriteWindowAliases(copyWindowSyntax(column.getAst(), column.getAst()),
-                            model, source, i, AliasContext.WINDOW_ARGUMENT, executionContext);
-                    window.aliasIds.setQuick(i, -1);
+                    try {
+                        aliased = rewriteWindowAliases(copyWindowSyntax(column.getAst(), column.getAst()),
+                                model, source, i, AliasContext.WINDOW_ARGUMENT, executionContext);
+                    } finally {
+                        window.aliasIds.setQuick(i, -1);
+                    }
                     if (ctx.hasAggregate(aliased)) {
                         return aliased;
                     }
@@ -1285,11 +1292,8 @@ final class WindowBinder implements Mutable {
                 final long digit = constant.getCharValue() - '0';
                 value = digit > -1 && digit < 10 ? digit : Numbers.LONG_NULL;
             } else {
-                final Function function = FunctionInstantiator.constantFunction(constant);
-                try {
+                try (Function function = FunctionInstantiator.constantFunction(constant)) {
                     value = function.getLong(null);
-                } finally {
-                    Misc.free(function);
                 }
             }
         } catch (UnsupportedOperationException | ImplicitCastException e) {
@@ -1337,12 +1341,15 @@ final class WindowBinder implements Mutable {
     boolean hasProjectionReferences(QueryModel model, OutputSchema source) {
         final ObjList<QueryColumn> columns = model.getColumns();
         clearSelectAliasIndexes();
-        boolean hasReferences = false;
-        for (int i = 1, n = columns.size(); i < n && !hasReferences; i++) {
-            hasReferences = referencesEarlierAlias(columns.getQuick(i).getAst(), columns, i, source, false);
+        try {
+            boolean hasReferences = false;
+            for (int i = 1, n = columns.size(); i < n && !hasReferences; i++) {
+                hasReferences = referencesEarlierAlias(columns.getQuick(i).getAst(), columns, i, source, false);
+            }
+            return hasReferences;
+        } finally {
+            clearSelectAliasIndexes();
         }
-        clearSelectAliasIndexes();
-        return hasReferences;
     }
 
     /**
@@ -1352,15 +1359,18 @@ final class WindowBinder implements Mutable {
     boolean hasWindowProjectionReferences(QueryModel model, OutputSchema source) {
         final ObjList<QueryColumn> columns = model.getColumns();
         clearSelectAliasIndexes();
-        boolean hasReferences = false;
-        final BindScope.WindowScope window = ctx.scope().window();
-        for (int i = 1, n = columns.size(); i < n && !hasReferences; i++) {
-            if (window.aliasIds.getQuick(i) < 0) {
-                hasReferences = referencesEarlierAlias(window.selectExpressions.getQuick(i), columns, i, source, false);
+        try {
+            boolean hasReferences = false;
+            final BindScope.WindowScope window = ctx.scope().window();
+            for (int i = 1, n = columns.size(); i < n && !hasReferences; i++) {
+                if (window.aliasIds.getQuick(i) < 0) {
+                    hasReferences = referencesEarlierAlias(window.selectExpressions.getQuick(i), columns, i, source, false);
+                }
             }
+            return hasReferences;
+        } finally {
+            clearSelectAliasIndexes();
         }
-        clearSelectAliasIndexes();
-        return hasReferences;
     }
 
     boolean hasWindows(QueryModel model, QueryModel source) {
@@ -1520,21 +1530,26 @@ final class WindowBinder implements Mutable {
             unreadWindowSyntaxes.add(syntax);
         }
         final OutputSchema scope = ctx.windowBindingScope(input);
-        for (int i = 0, n = names.size(); i < n; i++) {
-            final WindowSpec spec = unreadWindowSpecs.getQuick(i);
-            if (spec == null) {
-                continue;
+        clearSelectAliasIndexes();
+        try {
+            for (int i = 0, n = names.size(); i < n; i++) {
+                final WindowSpec spec = unreadWindowSpecs.getQuick(i);
+                if (spec == null) {
+                    continue;
+                }
+                final WindowExpression syntax = unreadWindowSyntaxes.getQuick(i);
+                for (int k = 0, m = syntax.getOrderBy().size(); k < m; k++) {
+                    final ExpressionNode order = syntax.getOrderBy().getQuick(k);
+                    final int id = order.type == ExpressionNode.LITERAL
+                            ? unreadWindowOrderColumnId(order, model, source, scope, executionContext)
+                            : -1;
+                    spec.addOrderBy(id, SqlBinder.sortDirection(syntax.getOrderByDirection().getQuick(k)),
+                            id < 0 ? order.token : input.getColumnName(input.getColumnIndexById(id)), order.position);
+                }
+                LiveViewWindowRules.validateUnreadWindow(names.getQuick(i), syntax, spec, model.getModelPosition(), input);
             }
-            final WindowExpression syntax = unreadWindowSyntaxes.getQuick(i);
-            for (int k = 0, m = syntax.getOrderBy().size(); k < m; k++) {
-                final ExpressionNode order = syntax.getOrderBy().getQuick(k);
-                final int id = order.type == ExpressionNode.LITERAL
-                        ? unreadWindowOrderColumnId(order, model, source, scope, executionContext)
-                        : -1;
-                spec.addOrderBy(id, SqlBinder.sortDirection(syntax.getOrderByDirection().getQuick(k)),
-                        id < 0 ? order.token : input.getColumnName(input.getColumnIndexById(id)), order.position);
-            }
-            LiveViewWindowRules.validateUnreadWindow(names.getQuick(i), syntax, spec, model.getModelPosition(), input);
+        } finally {
+            clearSelectAliasIndexes();
         }
     }
 

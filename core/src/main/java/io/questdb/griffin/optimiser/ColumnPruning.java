@@ -156,6 +156,7 @@ final class ColumnPruning implements OptimiserPass {
         walkedOutput = null;
         columnReads.clear();
         childInputIds.clear();
+        retainedColumns.clear();
         retainedProjectOutputIds.clear();
         sortRequiredColumnIds.clear();
     }

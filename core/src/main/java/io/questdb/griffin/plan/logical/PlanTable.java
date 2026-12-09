@@ -45,10 +45,10 @@ import io.questdb.std.ObjList;
  * copies of the columns they read: {@link #newColumnMetadata(int, String)} and {@link #getTableDescriptor()}.
  */
 public final class PlanTable implements Mutable, TableAccessInfo {
-    private final LowerCaseCharSequenceIntHashMap columnIndexes = new LowerCaseCharSequenceIntHashMap();
     private final ObjList<Column> columns = new ObjList<>();
     private final IntList symbolColumnIndexes = new IntList();
     private int columnCount;
+    private LowerCaseCharSequenceIntHashMap columnIndexes = new LowerCaseCharSequenceIntHashMap();
     private TableDescriptor descriptor;
     private boolean hasConvertedColumns;
     private boolean hasParquetConvertedColumns;
@@ -65,12 +65,18 @@ public final class PlanTable implements Mutable, TableAccessInfo {
 
     @Override
     public void clear() {
-        for (int i = 0; i < columnCount; i++) {
-            columns.getQuick(i).clear();
+        if (columns.size() > OutputSchema.MAX_RETAINED_CAPACITY) {
+            columns.restoreInitialCapacity();
+            columnIndexes = new LowerCaseCharSequenceIntHashMap();
+            symbolColumnIndexes.restoreInitialCapacity();
+        } else {
+            for (int i = 0; i < columnCount; i++) {
+                columns.getQuick(i).clear();
+            }
+            columnIndexes.clear();
+            symbolColumnIndexes.clear();
         }
         columnCount = 0;
-        columnIndexes.clear();
-        symbolColumnIndexes.clear();
         descriptor = null;
         hasConvertedColumns = false;
         hasParquetConvertedColumns = false;
@@ -291,7 +297,7 @@ public final class PlanTable implements Mutable, TableAccessInfo {
         private int writerIndex;
 
         private void clear() {
-            coveredWriterIndexes.clear();
+            coveredWriterIndexes.clearAndTrim(OutputSchema.MAX_RETAINED_CAPACITY);
             declaredSymbolCapacity = 0;
             indexType = 0;
             indexValueBlockCapacity = 0;

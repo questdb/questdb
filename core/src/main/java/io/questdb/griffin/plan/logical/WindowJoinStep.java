@@ -68,8 +68,8 @@ public final class WindowJoinStep implements PlanFactSource {
     public void clear() {
         aggregateColumnIds.clear();
         aggregates.clear();
-        masterScope.clear();
-        scope.clear();
+        masterScope.clearAndTrim();
+        scope.clearAndTrim();
         algorithm = null;
         filter = null;
         hi = 0;
@@ -334,6 +334,7 @@ public final class WindowJoinStep implements PlanFactSource {
         visitor.fact("hiSign", hiSign);
         visitor.fact("hiTimeUnit", hiTimeUnit);
         visitor.fact("isIncludePrevailing", isIncludePrevailing);
+        visitor.fact("isSymbolKeyPlanned", isSymbolKeyPlanned);
         visitor.fact("isTableSource", isTableSource);
         visitor.fact("isVectorized", isVectorized);
         visitor.fact("lo", lo);

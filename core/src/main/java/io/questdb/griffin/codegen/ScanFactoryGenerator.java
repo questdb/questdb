@@ -660,11 +660,19 @@ final class ScanFactoryGenerator {
 
     static PartitionFrameCursorFactory newFrames(ScanPlan scan, RuntimeIntrinsicIntervalModel intervalModel,
                                                  TableDescriptor descriptor, int order) {
-        final PartitionFrameCursorFactory frames = intervalModel == null
-                ? new FullPartitionFrameCursorFactory(scan.getTableToken(), scan.getMetadataVersion(), descriptor, order,
-                scan.getViewRead(), scan.isUpdate())
-                : new IntervalPartitionFrameCursorFactory(scan.getTableToken(), scan.getMetadataVersion(), intervalModel,
-                descriptor, order, scan.getViewRead(), scan.isUpdate());
+        final PartitionFrameCursorFactory frames;
+        if (intervalModel == null) {
+            frames = new FullPartitionFrameCursorFactory(scan.getTableToken(), scan.getMetadataVersion(), descriptor, order,
+                    scan.getViewRead(), scan.isUpdate());
+        } else {
+            try {
+                frames = new IntervalPartitionFrameCursorFactory(scan.getTableToken(), scan.getMetadataVersion(), intervalModel,
+                        descriptor, order, scan.getViewRead(), scan.isUpdate());
+            } catch (Throwable th) {
+                Misc.free(intervalModel, th);
+                throw th;
+            }
+        }
         try {
             frames.setAuthorizedColumnIndexes(scan.getAuthorizedColumnIndexes());
             frames.setRowCountProbe(scan.getRowCountProbe());

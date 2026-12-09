@@ -571,7 +571,12 @@ final class WindowFactoryGenerator {
                 );
                 cachedWindowMapGroups = null;
                 if (isRowSelecting) {
-                    lightFactory.enableRowSelecting(lightFactory.getAllWindowFunctions().getQuick(0));
+                    try {
+                        lightFactory.enableRowSelecting(lightFactory.getAllWindowFunctions().getQuick(0));
+                    } catch (Throwable th) {
+                        Misc.free(lightFactory, th);
+                        throw th;
+                    }
                 }
                 return lightFactory;
             }

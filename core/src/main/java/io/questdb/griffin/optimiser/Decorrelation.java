@@ -196,6 +196,7 @@ final class Decorrelation implements OptimiserPass {
     public void clear() {
         chainOuterIds.clear();
         liftedSelections.clear();
+        mapping.clear();
         branchTop = null;
         pendingJoin = null;
         readBody = null;
@@ -763,11 +764,15 @@ final class Decorrelation implements OptimiserPass {
             if (ctx.readsAnyColumn(input.getOnResidual(), body) || ctx.readsAnyColumn(input.getKeyFilter(), body)) {
                 return true;
             }
-            readBody = body;
-            final boolean isRead = input.isDependent() && input.getInput() != null && !input.getInput().walkTopDown(bodyOuterReads);
-            readBody = null;
-            if (isRead) {
-                return true;
+            if (input.isDependent() && input.getInput() != null) {
+                readBody = body;
+                try {
+                    if (!input.getInput().walkTopDown(bodyOuterReads)) {
+                        return true;
+                    }
+                } finally {
+                    readBody = null;
+                }
             }
         }
         return false;

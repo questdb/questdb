@@ -309,8 +309,11 @@ final class JoinOrdering implements OptimiserPass {
                         hasDependentStep = true;
                         this.dependentDepth++;
                     }
-                    orderInputJoins(join, i, input, isTimestampRequired);
-                    this.dependentDepth = dependentDepth;
+                    try {
+                        orderInputJoins(join, i, input, isTimestampRequired);
+                    } finally {
+                        this.dependentDepth = dependentDepth;
+                    }
                 }
             }
             if (join.getGraph() != null) {

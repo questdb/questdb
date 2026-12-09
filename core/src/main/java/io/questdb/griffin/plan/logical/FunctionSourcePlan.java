@@ -49,7 +49,7 @@ public final class FunctionSourcePlan extends LeafPlan {
     @Override
     public void clear() {
         super.clear();
-        recordSchema.clear();
+        recordSchema.clearAndTrim();
         sourceColumnIndexes.clear();
         administrativeFact = null;
         hasExternalDataSource = false;

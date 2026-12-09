@@ -36,15 +36,15 @@ import io.questdb.std.ObjectFactory;
 public final class JoinEquality implements Mutable {
     public static final ObjectFactory<JoinEquality> FACTORY = JoinEquality::new;
     private final IntList owners = new IntList();
-    private int leftColumnId;
+    private int leftColumnId = -1;
     private CharSequence leftName;
-    private int leftPosition;
-    private int leftSource;
+    private int leftPosition = -1;
+    private int leftSource = -1;
     private JoinEquality replacedKey;
-    private int rightColumnId;
+    private int rightColumnId = -1;
     private CharSequence rightName;
-    private int rightPosition;
-    private int rightSource;
+    private int rightPosition = -1;
+    private int rightSource = -1;
 
     public void addOwners(IntList owners) {
         for (int i = 0, n = owners.size(); i < n; i++) {

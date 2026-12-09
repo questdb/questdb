@@ -38,6 +38,7 @@ import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.LongList;
+import io.questdb.std.Mutable;
 
 /**
  * Records on the scans of a bound query level the columns its text references, with the text position of the first
@@ -48,7 +49,7 @@ import io.questdb.std.LongList;
  * that reads a table through a view records none: the view's own text references its columns, and the view's
  * permission covers them.
  */
-final class ReferencedColumns implements ExpressionVisitor, PlanExpressionVisitor {
+final class ReferencedColumns implements ExpressionVisitor, PlanExpressionVisitor, Mutable {
     // references what an output column reads at the position of the reference of the output column
     private final PlanExpressionVisitor passedColumnReads = new PlanExpressionVisitor() {
         @Override
@@ -83,6 +84,16 @@ final class ReferencedColumns implements ExpressionVisitor, PlanExpressionVisito
             case OuterColumnExpression outer -> outer.getColumnId();
             default -> -1;
         };
+    }
+
+    @Override
+    public void clear() {
+        if (positions.capacity() > OutputSchema.MAX_RETAINED_CAPACITY) {
+            positions.restoreInitialCapacity();
+        } else if (positions.size() > 0) {
+            positions.clear();
+        }
+        passedPosition = 0;
     }
 
     @Override

@@ -68,13 +68,14 @@ import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
+import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ANY;
 
-final class FilterFactoryGenerator {
+final class FilterFactoryGenerator implements Mutable {
     private static final Log LOG = LogFactory.getLog(FilterFactoryGenerator.class);
     private final CairoConfiguration configuration;
     private final boolean isJitDebugEnabled;
@@ -102,6 +103,13 @@ final class FilterFactoryGenerator {
         this.functionInstantiator = functionInstantiator;
         this.jitIRSerializer = new CompiledFilterIRSerializer(characterStore, tmpSink, tmpIndexes, tmpValues, tmpLongs);
         this.isJitDebugEnabled = configuration.isSqlJitDebugEnabled();
+    }
+
+    @Override
+    public void clear() {
+        if (latestByColumns.size() > 0) {
+            latestByColumns.clear();
+        }
     }
 
     /**

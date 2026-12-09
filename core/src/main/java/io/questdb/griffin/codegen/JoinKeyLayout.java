@@ -119,10 +119,13 @@ final class JoinKeyLayout implements Mutable {
         clearKeys();
         masterStringAsVarchar.clear();
         masterSymbolAsString.clear();
+        masterSymbolColumns.clear();
         masterTimestampAsNanos.clear();
         slaveStringAsVarchar.clear();
         slaveSymbolAsString.clear();
+        slaveSymbolColumns.clear();
         slaveTimestampAsNanos.clear();
+        symbolKeyFlags.clear();
         clearSinks();
     }
 

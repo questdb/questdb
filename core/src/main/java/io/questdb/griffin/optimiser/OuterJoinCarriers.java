@@ -64,8 +64,8 @@ final class OuterJoinCarriers implements Mutable {
     private final DecorrelationDomains domains;
     private final CorrelationKeys keys;
     private final IntList slaveIds;
-    private int markerId;
-    private int slaveMarkerId;
+    private int markerId = -1;
+    private int slaveMarkerId = -1;
 
     OuterJoinCarriers(
             DecorrelationContext ctx,

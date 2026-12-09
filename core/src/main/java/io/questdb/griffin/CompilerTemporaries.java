@@ -97,18 +97,37 @@ public final class CompilerTemporaries implements Mutable {
     }
 
     /**
-     * Empties the functions, the join children with their pool and the names, which the compiler releases between
-     * statements, and the int and long lists, the shared ones and those of {@link #newIntList()} and
-     * {@link #newLongList()}, which keep the room their recent statements needed, see {@link RetainedCapacity}.
-     * A statement that grew a list needed about its new room; one that did not needed no more than the room the list
-     * had, and at least the values the list holds at the end.
+     * Empties the shared scratch collections that the compiler releases between statements, and trims the int and long
+     * lists, the shared ones and those of {@link #newIntList()} and {@link #newLongList()}, so they keep the room
+     * their recent statements needed, see {@link RetainedCapacity}. A statement that grew a list needed about its new
+     * room; one that did not needed no more than the room the list had, and at least the values the list holds at the
+     * end.
      */
     @Override
     public void clear() {
+        arguments.clear();
+        expressions.clear();
         functions.clear();
+        if (idMap.size() > 0) {
+            idMap.clear();
+        }
+        if (ids.size() > 0) {
+            ids.clear();
+        }
         joinChildren.clear();
         joinChildrenPool.clear();
+        joinDependencies.clear();
+        joinTypes.clear();
         names.clear();
+        nodes.clear();
+        readyInputs.clear();
+        scope.clearAndTrim();
+        sink.clear();
+        stack.clear();
+        if (tokens.size() > 0) {
+            tokens.clear();
+        }
+        uniqueNames.clear();
         for (int i = 0, n = intLists.size(); i < n; i++) {
             final IntList list = intLists.getQuick(i);
             list.clearAndTrim(intListRetainedCapacities.getQuick(i).endUse(used(list.capacity(), intListCapacities.getQuick(i), list.size())));

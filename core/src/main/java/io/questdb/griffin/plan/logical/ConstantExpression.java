@@ -81,11 +81,14 @@ public final class ConstantExpression extends BoundExpression {
     public void clear() {
         super.clear();
         administrativeFact = null;
+        decodedText.clear();
+        decodedUtf8.clear();
         hh = 0;
         hl = 0;
         lh = 0;
         intervalSearch = null;
         isLiteral = false;
+        long256.setAll(0, 0, 0, 0);
         source = null;
         longValue = 0;
         value = null;
@@ -789,6 +792,21 @@ public final class ConstantExpression extends BoundExpression {
         assert ColumnType.isTimestamp(getDataType());
         value = text;
         return this;
+    }
+
+    boolean isCleared() {
+        return administrativeFact == null
+                && decodedText.length() == 0
+                && decodedUtf8.size() == 0
+                && hh == 0
+                && hl == 0
+                && intervalSearch == null
+                && !isLiteral
+                && lh == 0
+                && long256.equals(Long256Impl.ZERO_LONG256)
+                && longValue == 0
+                && source == null
+                && value == null;
     }
 
     private static byte castCharToNumber(char c, int toType) {

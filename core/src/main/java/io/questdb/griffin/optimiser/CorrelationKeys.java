@@ -79,6 +79,7 @@ final class CorrelationKeys implements Mutable {
         deferredColumnIds.clear();
         deferredInputs.clear();
         deferredOuterIds.clear();
+        readOuterIds.clear();
         keyedInput = null;
         keyedJoin = null;
     }
@@ -513,12 +514,17 @@ final class CorrelationKeys implements Mutable {
     void keyOuterConditions(JoinPlan join, JoinInput input) throws SqlException {
         keyedJoin = join;
         keyedInput = input;
-        final boolean isCross = input.getJoinType() == JoinKind.CROSS;
-        if (!input.getJoinType().isBarrier()) {
-            input.setPostJoinFilter(context.getRewriter().retainConjuncts(input.getPostJoinFilter(), unkeyedConjuncts));
-        }
-        if (!isCross) {
-            input.setOnResidual(context.getRewriter().retainConjuncts(input.getOnResidual(), unkeyedConjuncts));
+        try {
+            final boolean isCross = input.getJoinType() == JoinKind.CROSS;
+            if (!input.getJoinType().isBarrier()) {
+                input.setPostJoinFilter(context.getRewriter().retainConjuncts(input.getPostJoinFilter(), unkeyedConjuncts));
+            }
+            if (!isCross) {
+                input.setOnResidual(context.getRewriter().retainConjuncts(input.getOnResidual(), unkeyedConjuncts));
+            }
+        } finally {
+            keyedJoin = null;
+            keyedInput = null;
         }
     }
 

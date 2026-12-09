@@ -3434,6 +3434,37 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testPreferredTimestampResetsAcrossHorizonJoinBlocks() throws Exception {
+        assertMemoryLeak(() -> {
+            createTradesAndQuotes();
+            // The CTE binds a HORIZON JOIN at scope depth 0 and sets BindScope.preferredTimestampColumnId.
+            // The outer HORIZON JOIN reuses depth 0 and projects t.TS (uppercase, so exact-case check is false)
+            // under alias first_ts before projecting it again as ts; first_ts must remain the designated timestamp.
+            final String sql = """
+                    WITH first_block AS (
+                        SELECT t.ts, q.bid FROM TaqTrade t HORIZON JOIN TaqQuote q ON (sym) LIST (0s) AS h
+                    )
+                    SELECT t.TS AS first_ts, t.TS AS ts, q.bid
+                    FROM TaqTrade t HORIZON JOIN TaqQuote q ON (sym) LIST (0s) AS h
+                    WHERE t.sym = 'A'
+                    """;
+            for (boolean isParallel : MODES) {
+                sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("first_ts")
+                        .returns("""
+                                first_ts\tts\tbid
+                                2026-01-01T00:00:00.000000Z\t2026-01-01T00:00:00.000000Z\t10.0
+                                2026-01-01T00:00:00.000000Z\t2026-01-01T00:00:00.000000Z\t10.0
+                                2026-01-01T00:00:02.000000Z\t2026-01-01T00:00:02.000000Z\t10.0
+                                """);
+            }
+        });
+    }
+
     private static void assertManyOffsetsParallelMatchesSerial(CairoEngine engine, SqlExecutionContext context) throws Exception {
         final String[] queries = {
                 // Keyed, unfiltered.

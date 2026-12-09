@@ -149,6 +149,7 @@ final class WildcardReads implements PlanVisitor {
         everyColumnReadScans.clear();
         keptColumnIds.clear();
         wildcardReadIds.clear();
+        isPassedWildcardRead = false;
     }
 
     /**

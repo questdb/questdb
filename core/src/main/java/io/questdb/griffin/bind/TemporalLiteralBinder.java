@@ -49,6 +49,7 @@ import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
+import io.questdb.std.RetainedCapacity;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 
@@ -60,6 +61,7 @@ final class TemporalLiteralBinder implements Mutable {
     static final int FOLD_FALSE = 0;
     static final int FOLD_NONE = -1;
     static final int FOLD_TRUE = 1;
+    private static final int MAX_RETAINED_INSTANTS = 64;
     /**
      * The instant each constant a canonicalization compares with a TIMESTAMP or DATE operand reads as, by the index of
      * its argument, see {@link #readTemporalConstant}: the canonicalization replaces the constant by a value it reads
@@ -74,10 +76,12 @@ final class TemporalLiteralBinder implements Mutable {
     private final BindContext ctx;
     // the indexes of the members a canonicalization drops, see canonicalizeTemporalMembers()
     private final IntList droppedMembers = new IntList();
+    private final RetainedCapacity instantsRetainedCapacity = new RetainedCapacity(MAX_RETAINED_INSTANTS);
     // the intervals of a text member a canonicalization reads, see canonicalizeTemporalMembers()
     private final LongList memberIntervals = new LongList();
     private final StringSink memberSink = new StringSink();
     private final FunctionResolver resolver;
+    private int peakInstants;
 
     TemporalLiteralBinder(
             FunctionBinder binder,
@@ -93,8 +97,16 @@ final class TemporalLiteralBinder implements Mutable {
 
     @Override
     public void clear() {
-        droppedMembers.clear();
-        memberIntervals.clear();
+        final int keep = instantsRetainedCapacity.endUse(peakInstants);
+        peakInstants = 0;
+        if (argumentInstants.size() > keep) {
+            argumentInstants.setPos(keep);
+            if (keep == MAX_RETAINED_INSTANTS && argumentInstants.capacity() > MAX_RETAINED_INSTANTS) {
+                argumentInstants.restoreInitialCapacity();
+            }
+        }
+        droppedMembers.clearAndTrim(keep);
+        memberIntervals.clearAndTrim(keep * 2);
         memberSink.clear();
     }
 
@@ -182,6 +194,9 @@ final class TemporalLiteralBinder implements Mutable {
      * The instant the comparison constant at {@code index} reads as, see {@link #argumentInstants}.
      */
     private ComparedInstant argumentInstant(int index) {
+        if (index >= peakInstants) {
+            peakInstants = index + 1;
+        }
         while (argumentInstants.size() <= index) {
             argumentInstants.add(new ComparedInstant());
         }

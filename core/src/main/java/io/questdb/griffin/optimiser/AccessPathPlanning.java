@@ -122,7 +122,7 @@ final class AccessPathPlanning implements Mutable {
     private final ObjList<AggregatePlan> walkedProducers = new ObjList<>();
     private int captureLevel = -1;
     private int depth;
-    private int falseComparisonPosition;
+    private int falseComparisonPosition = -1;
     private ScanPlan horizonSlaveScan;
     private boolean isCapturing;
     private WindowJoinStep pendingStep;

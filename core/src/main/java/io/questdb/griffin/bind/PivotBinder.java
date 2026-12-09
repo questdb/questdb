@@ -77,7 +77,7 @@ final class PivotBinder implements Mutable {
     private final CairoConfiguration configuration;
     private final BindContext ctx;
     // the FOR columns of each PIVOT this compile binds, with their IN values; a PIVOT nested in another takes its own
-    private final ObjectPool<ForColumns> forColumnsPool = new ObjectPool<>(ForColumns::new, 4);
+    private final ObjectPool<ForColumns> forColumnsPool = new ObjectPool<>(ForColumns::new, 4, 4);
     // the stack of the arguments of the calls the PIVOT builds over bound expressions, see bindStackedCall()
     private final ObjList<BoundExpression> callArguments;
     // the floating-point values of an IN sub-query that = tells apart, see addPivotSubqueryValues()
@@ -876,12 +876,17 @@ final class PivotBinder implements Mutable {
     private BoundExpression snapToInValue(BoundExpression key, ForColumns columns, int column, OutputSchema scope, SqlExecutionContext executionContext)
             throws SqlException {
         final int base = callArguments.size();
-        callArguments.add(key);
-        for (int k = 0, n = columns.getValueCount(column); k < n; k++) {
-            final BoundExpression value = columns.copyValue(column, k);
-            final int valueTag = ColumnType.tagOf(value.getDataType());
-            callArguments.add(valueTag == ColumnType.DOUBLE || valueTag == ColumnType.FLOAT
-                    ? value : castTo(value, ColumnType.DOUBLE, value.getPosition(), scope, executionContext));
+        try {
+            callArguments.add(key);
+            for (int k = 0, n = columns.getValueCount(column); k < n; k++) {
+                final BoundExpression value = columns.copyValue(column, k);
+                final int valueTag = ColumnType.tagOf(value.getDataType());
+                callArguments.add(valueTag == ColumnType.DOUBLE || valueTag == ColumnType.FLOAT
+                        ? value : castTo(value, ColumnType.DOUBLE, value.getPosition(), scope, executionContext));
+            }
+        } catch (Throwable th) {
+            callArguments.setPos(base);
+            throw th;
         }
         return bindStackedCall("__pivot_snap", key.getPosition(), base, scope, executionContext);
     }
@@ -952,12 +957,17 @@ final class PivotBinder implements Mutable {
     private BoundExpression windowJoinPivotNullFlag(WindowJoinPivotAggregate aggregate, int position, OutputSchema input,
                                                     SqlExecutionContext executionContext) throws SqlException {
         final int base = callArguments.size();
-        callArguments.add(windowJoinPivotIsEmpty(aggregate, position, input, executionContext));
-        callArguments.add(ctx.planNodes.constants.next().ofNull(position));
-        callArguments.add(ctx.functionBinder.bindCall("=", position, copyColumn(aggregate.value, position),
-                ctx.planNodes.constants.next().ofNull(position), input, executionContext));
-        callArguments.add(ctx.planNodes.constants.next().ofInt(1, position));
-        callArguments.add(ctx.planNodes.constants.next().ofInt(0, position));
+        try {
+            callArguments.add(windowJoinPivotIsEmpty(aggregate, position, input, executionContext));
+            callArguments.add(ctx.planNodes.constants.next().ofNull(position));
+            callArguments.add(ctx.functionBinder.bindCall("=", position, copyColumn(aggregate.value, position),
+                    ctx.planNodes.constants.next().ofNull(position), input, executionContext));
+            callArguments.add(ctx.planNodes.constants.next().ofInt(1, position));
+            callArguments.add(ctx.planNodes.constants.next().ofInt(0, position));
+        } catch (Throwable th) {
+            callArguments.setPos(base);
+            throw th;
+        }
         return bindStackedCall("case", position, base, input, executionContext);
     }
 
@@ -1208,16 +1218,29 @@ final class PivotBinder implements Mutable {
 
         @Override
         public void clear() {
-            aliases.clear();
+            if (values.capacity() > OutputSchema.MAX_RETAINED_CAPACITY) {
+                aliases.restoreInitialCapacity();
+                values.restoreInitialCapacity();
+            } else {
+                aliases.clear();
+                values.clear();
+            }
             bases.clear();
-            cellFillers.clear();
-            cellPresences.clear();
+            if (cellFillers.capacity() > OutputSchema.MAX_RETAINED_CAPACITY) {
+                cellFillers.restoreInitialCapacity();
+            } else {
+                cellFillers.clear();
+            }
+            if (cellPresences.capacity() > OutputSchema.MAX_RETAINED_CAPACITY) {
+                cellPresences.restoreInitialCapacity();
+            } else {
+                cellPresences.clear();
+            }
             fillerNodes.clear();
             fillerValues.clear();
             keyTypes.clear();
             matchable.clear();
             measureFillers.clear();
-            values.clear();
             windowColumns.clear();
             windowNodes.clear();
             forColumns = null;
@@ -1354,9 +1377,11 @@ final class PivotBinder implements Mutable {
 
         @Override
         public void clear() {
+            carriedType = 0;
             count = null;
             merge = null;
             merged = null;
+            position = 0;
             value = null;
         }
 

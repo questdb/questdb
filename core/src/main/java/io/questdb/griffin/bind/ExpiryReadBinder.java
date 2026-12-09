@@ -198,6 +198,7 @@ final class ExpiryReadBinder implements Mutable {
 
     @Override
     public void clear() {
+        failure.clear();
         policyParser.clear();
         tablesBound.clear();
     }

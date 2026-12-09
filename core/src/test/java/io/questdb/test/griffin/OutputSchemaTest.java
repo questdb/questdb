@@ -162,6 +162,38 @@ public class OutputSchemaTest {
     }
 
     @Test
+    public void testClearResetsNameAndIdIndexes() {
+        final OutputSchema schema = new OutputSchema();
+        addColumns(schema, 0, 400);
+        assertMatchesScan(schema);
+        assertIdsMatchScan(schema);
+        Assert.assertEquals(1024, schema.getNameSlotCount());
+        Assert.assertEquals(400, schema.getIdIndexSize());
+
+        schema.clear();
+        Assert.assertEquals(0, schema.getNameSlotCount());
+        Assert.assertEquals(0, schema.getIdIndexSize());
+
+        addColumns(schema, 0, 20);
+        assertMatchesScan(schema);
+        Assert.assertEquals(64, schema.getNameSlotCount());
+        Assert.assertEquals(0, schema.getIdIndexSize());
+
+        // Shrinking an indexed schema via retain() also rebuilds the name index to fit the smaller column count.
+        schema.clear();
+        addColumns(schema, 0, 400);
+        assertMatchesScan(schema);
+        Assert.assertEquals(1024, schema.getNameSlotCount());
+        final IntList keep = new IntList();
+        for (int i = 0; i < 20; i++) {
+            keep.add(i);
+        }
+        schema.retain(keep);
+        assertMatchesScan(schema);
+        Assert.assertEquals(64, schema.getNameSlotCount());
+    }
+
+    @Test
     public void testLookupAfterMutationsNarrow() {
         assertLookupAfterMutations(4);
     }

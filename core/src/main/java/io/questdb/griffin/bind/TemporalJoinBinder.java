@@ -66,7 +66,7 @@ import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.griffin.bind.BindContext.*;
 
-final class TemporalJoinBinder {
+final class TemporalJoinBinder implements Mutable {
     private final AggregateBinder aggregateBinder;
     private final SqlBinder binder;
     private final BindContext ctx;
@@ -74,7 +74,7 @@ final class TemporalJoinBinder {
     private final JoinBinder joinBinder;
     private final OrderBinder orderBinder;
     private final WindowBinder windowBinder;
-    private final ObjectPool<WindowJoinConjuncts> windowJoinConjuncts = new ObjectPool<>(WindowJoinConjuncts::new, 2);
+    private final ObjectPool<WindowJoinConjuncts> windowJoinConjuncts = new ObjectPool<>(WindowJoinConjuncts::new, 2, 2);
 
     TemporalJoinBinder(
             BindContext ctx,
@@ -90,6 +90,12 @@ final class TemporalJoinBinder {
         this.aggregateBinder = aggregateBinder;
         this.joinBinder = joinBinder;
         this.windowBinder = windowBinder;
+    }
+
+    @Override
+    public void clear() {
+        horizonSlavePredicates.clear();
+        windowJoinConjuncts.clear();
     }
 
     private static void bindHorizonOffsets(HorizonJoinPlan plan, HorizonJoinContext horizon, int timestampType, int maxOffsets) throws SqlException {
@@ -1086,11 +1092,6 @@ final class TemporalJoinBinder {
         }
         return orderBinder.finishProjection(model, plan, project, source, masterAlias, null,
                 isOrderBound, source.getOrderBy().size() > 0, false, executionContext);
-    }
-
-    void clear() {
-        horizonSlavePredicates.clear();
-        windowJoinConjuncts.clear();
     }
 
     void collectWindowJoinAggregateOccurrences(ExpressionNode node, WindowJoinPlan plan, ObjList<ExpressionNode> sources,

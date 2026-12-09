@@ -474,6 +474,27 @@ public class LiveViewWindowCallRulesTest extends AbstractLiveViewTest {
         });
     }
 
+    @Test
+    public void testUnreadNamedWindowAliasDoesNotLeakAcrossBlocks() throws Exception {
+        assertMemoryLeak(() -> {
+            createBase();
+            // Block 1 aggregates with 4 columns and an unread named window referencing a SELECT alias,
+            // populating BindScope.selectAliasIndexes without running hasProjectionReferences().
+            // Block 2 has fewer columns and its own unread named window alias at the same scope depth.
+            assertCreated("""
+                    WITH a AS (
+                        SELECT sym, px, ts2, ts AS t_alias, count() c
+                        FROM base
+                        GROUP BY sym, px, ts2, ts
+                        WINDOW w1 AS (ORDER BY t_alias ROWS 1 PRECEDING)
+                    )
+                    SELECT ts, ts AS t_alias2, sum(px) OVER (PARTITION BY sym ORDER BY ts ROWS 1 PRECEDING) s
+                    FROM base
+                    WINDOW w2 AS (ORDER BY t_alias2 ROWS 1 PRECEDING)
+                    """);
+        });
+    }
+
     private static void assertCreated(String select) throws SqlException {
         execute(PREFIX + select);
         Assert.assertNotNull(engine.getTableTokenIfExists("lv"));

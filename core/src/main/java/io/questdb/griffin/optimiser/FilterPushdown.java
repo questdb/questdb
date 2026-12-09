@@ -701,7 +701,11 @@ final class FilterPushdown implements OptimiserPass {
     private BoundExpression hoistEarlierJoinConjuncts(JoinPlan join, BoundExpression predicate, int position) throws SqlException {
         hoistJoin = join;
         hoistPosition = position;
-        return context.getRewriter().retainConjuncts(predicate, unhoistedJoinConjuncts);
+        try {
+            return context.getRewriter().retainConjuncts(predicate, unhoistedJoinConjuncts);
+        } finally {
+            hoistJoin = null;
+        }
     }
 
     /**
@@ -976,7 +980,11 @@ final class FilterPushdown implements OptimiserPass {
      */
     private LogicalPlan pushDownFilterBelowComputedProjection(LogicalPlan result, UnaryPlan parent, FilterPlan filter, ProjectPlan project) throws SqlException {
         conjunctScope = project;
-        context.getRewriter().splitConjuncts(filter.getPredicate(), computedProjectionConjuncts, conjunctSplit);
+        try {
+            context.getRewriter().splitConjuncts(filter.getPredicate(), computedProjectionConjuncts, conjunctSplit);
+        } finally {
+            conjunctScope = null;
+        }
         final BoundExpression movable = conjunctSplit.getMatched();
         if (movable == null) {
             return result;
@@ -1046,7 +1054,11 @@ final class FilterPushdown implements OptimiserPass {
             return result;
         }
         conjunctScope = project;
-        context.getRewriter().splitConjuncts(filter.getPredicate(), projectionConjuncts, conjunctSplit);
+        try {
+            context.getRewriter().splitConjuncts(filter.getPredicate(), projectionConjuncts, conjunctSplit);
+        } finally {
+            conjunctScope = null;
+        }
         final BoundExpression movable = conjunctSplit.getMatched();
         if (movable == null) {
             return result;

@@ -156,6 +156,8 @@ final class DecorrelationContext implements Mutable {
         master = null;
         masterLimit = 0;
         outerRefSequence = -1;
+        readIds = null;
+        readOutput = null;
     }
 
     private static int parseOuterRefSequence(CharSequence name) {
@@ -562,16 +564,26 @@ final class DecorrelationContext implements Mutable {
      * True when the expression reads one of the columns.
      */
     boolean readsAnyColumn(BoundExpression expression, IntList columnIds) {
+        final IntList saved = readIds;
         readIds = columnIds;
-        return reads(expression, columnIdReads);
+        try {
+            return reads(expression, columnIdReads);
+        } finally {
+            readIds = saved;
+        }
     }
 
     /**
      * True when the expression reads a column of the output.
      */
     boolean readsAnyColumn(BoundExpression expression, OutputSchema output) {
+        final OutputSchema saved = readOutput;
         readOutput = output;
-        return reads(expression, outputColumnReads);
+        try {
+            return reads(expression, outputColumnReads);
+        } finally {
+            readOutput = saved;
+        }
     }
 
     /**
@@ -586,16 +598,26 @@ final class DecorrelationContext implements Mutable {
                 return true;
             }
         }
+        final OutputSchema saved = readOutput;
         readOutput = output;
-        return readsAtJoin(step, outputColumnReads);
+        try {
+            return readsAtJoin(step, outputColumnReads);
+        } finally {
+            readOutput = saved;
+        }
     }
 
     /**
      * True when the expression reads one of the outer columns.
      */
     boolean readsAnyOuter(BoundExpression expression, IntList outerIds) {
+        final IntList saved = readIds;
         readIds = outerIds;
-        return reads(expression, outerIdReads);
+        try {
+            return reads(expression, outerIdReads);
+        } finally {
+            readIds = saved;
+        }
     }
 
     /**
@@ -603,8 +625,13 @@ final class DecorrelationContext implements Mutable {
      * arguments.
      */
     boolean readsAnyOuter(JoinInput step, IntList outerIds) {
+        final IntList saved = readIds;
         readIds = outerIds;
-        return readsAtJoin(step, outerIdReads);
+        try {
+            return readsAtJoin(step, outerIdReads);
+        } finally {
+            readIds = saved;
+        }
     }
 
     /**

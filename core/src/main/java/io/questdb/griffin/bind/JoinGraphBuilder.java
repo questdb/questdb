@@ -90,6 +90,10 @@ public final class JoinGraphBuilder implements Mutable {
         constrainedInputs.clear();
         impliedKeys.clear();
         joinTypes.clear();
+        if (markedIndexes.size() > 0) {
+            markedIndexes.clear();
+        }
+        ready.clear();
         sourceFilters.clear();
         stagedDependencies.clear();
         dependencies = null;

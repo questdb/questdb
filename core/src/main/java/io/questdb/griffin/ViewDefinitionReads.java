@@ -244,6 +244,7 @@ final class ViewDefinitionReads {
             scans.clear();
             lentColumns.clear();
             otherReadLentColumns.clear();
+            markedColumn.clear();
         }
     }
 

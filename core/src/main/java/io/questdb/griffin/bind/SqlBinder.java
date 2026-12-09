@@ -274,7 +274,14 @@ public final class SqlBinder implements Mutable {
         lateralBinder.clear();
         hintScopes.clear();
         updateBinder.clear();
+        referencedColumns.clear();
         wildcardReads.clear();
+        if (parsedAliasSequences.size() > 0) {
+            parsedAliasSequences.clear();
+        }
+        if (tmpIds.size() > 0) {
+            tmpIds.clear();
+        }
         consumedSubqueryDepth = 0;
         modelDepth = 0;
         predicateSource = null;
@@ -744,6 +751,7 @@ public final class SqlBinder implements Mutable {
         if (model.isArtificialStar()) {
             project.markImplied();
         }
+        bindScope.preferredTimestampColumnId = -1;
         bindScope.sourceProjectionIndexes.setAll(sourcePlan.getOutput().getColumnCount(), -1);
         final OutputSchema referenceScope = hasWindows ? windowReferenceScope(model, sourcePlan.getOutput(), sourceAlias(source))
                 : windowBinder.hasProjectionReferences(model, sourcePlan.getOutput()) ? projectionReferenceScope(sourcePlan.getOutput(), sourceAlias(source)) : null;

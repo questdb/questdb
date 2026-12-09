@@ -54,6 +54,7 @@ import io.questdb.std.ObjList;
  * decorrelation rewrote, whose columns a domain then reads from the master prefix.
  */
 final class DecorrelationDomains implements Mutable {
+    private static final int MAX_RETAINED_PRODUCERS = 64;
     private final OptimiserContext context;
     private final DecorrelationContext ctx;
     private final ObjList<JoinInput> decorrelatedSteps;
@@ -460,7 +461,11 @@ final class DecorrelationDomains implements Mutable {
      */
     BoundExpression moveDomainConjuncts(BoundExpression predicate, JoinInput domainStep) throws SqlException {
         this.domainStep = domainStep;
-        return context.getRewriter().retainConjuncts(predicate, nonDomainConjuncts);
+        try {
+            return context.getRewriter().retainConjuncts(predicate, nonDomainConjuncts);
+        } finally {
+            this.domainStep = null;
+        }
     }
 
     /**
@@ -490,6 +495,9 @@ final class DecorrelationDomains implements Mutable {
             producers.getQuick(i).clear();
         }
         producerCount = mark;
+        if (mark == 0 && producers.size() > MAX_RETAINED_PRODUCERS) {
+            producers.restoreInitialCapacity();
+        }
     }
 
     /**
@@ -518,6 +526,7 @@ final class DecorrelationDomains implements Mutable {
 
         void clear() {
             this.domain = null;
+            this.source = 0;
             this.outerIds.clear();
         }
 

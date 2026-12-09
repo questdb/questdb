@@ -33,6 +33,7 @@ import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.PlanExpressionVisitor;
 import io.questdb.griffin.plan.logical.RequirementFact;
+import io.questdb.std.Mutable;
 
 /**
  * Rejects, for a context that refuses non-deterministic functions, the non-deterministic calls an optimised plan keeps
@@ -40,10 +41,17 @@ import io.questdb.griffin.plan.logical.RequirementFact;
  * table-function sources, its expressions and the sub-queries those hold in the order generation creates their
  * functions, a call's arguments last to first before the call, so it reports the call generation would create first.
  */
-public final class NonDeterministicCalls implements BottomUpPlanVisitor, PlanExpressionVisitor {
+public final class NonDeterministicCalls implements BottomUpPlanVisitor, PlanExpressionVisitor, Mutable {
     private int offenderFlags = BoundExpression.NON_DETERMINISTIC;
     private CharSequence offenderName;
     private int offenderPosition = -1;
+
+    @Override
+    public void clear() {
+        offenderName = null;
+        offenderPosition = -1;
+        offenderFlags = BoundExpression.NON_DETERMINISTIC;
+    }
 
     /**
      * Finds the first call the expression holds that has any of the {@link BoundExpression} function flags
@@ -70,6 +78,9 @@ public final class NonDeterministicCalls implements BottomUpPlanVisitor, PlanExp
         if (executionContext.allowNonDeterministicFunctions()) {
             return;
         }
+        offenderName = null;
+        offenderPosition = -1;
+        offenderFlags = BoundExpression.NON_DETERMINISTIC;
         try {
             plan.walkBottomUp(this);
             if (offenderName != null) {

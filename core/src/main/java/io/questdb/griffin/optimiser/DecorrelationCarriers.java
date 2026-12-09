@@ -36,7 +36,7 @@ import io.questdb.std.ObjectPool;
  * Carrier columns remain valid only until the next optimiser pass renames columns.
  */
 public final class DecorrelationCarriers implements Mutable {
-    private final ObjectPool<IntList> columnIds = new ObjectPool<>(IntList::new, 8);
+    private final ObjectPool<IntList> columnIds = new ObjectPool<>(IntList::new, 8, 8);
     private final IntList none = new IntList();
     private final ObjObjHashMap<JoinInput, IntList> steps = new ObjObjHashMap<>();
 
