@@ -227,6 +227,14 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
         return true;
     }
 
+    // The cursors call this from close() to release what filter.init() built. _close() nulls the
+    // filter before it closes the cursor.
+    private void filterCursorClosed() {
+        if (filter != null) {
+            filter.cursorClosed();
+        }
+    }
+
     private class HashFullOuterJoinFilteredRecordCursor extends AbstractHashOuterJoinRecordCursor {
         private final Map matchIdsMap;
         private final FullOuterJoinRecord record;
@@ -252,6 +260,7 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
             }
             super.close();
             mapCursor = Misc.free(mapCursor);
+            filterCursorClosed();
         }
 
         @Override
@@ -384,6 +393,12 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
         }
 
         @Override
+        public void close() {
+            super.close();
+            filterCursorClosed();
+        }
+
+        @Override
         public Record getRecord() {
             return record;
         }
@@ -472,6 +487,7 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
             }
             super.close();
             mapCursor = Misc.free(mapCursor);
+            filterCursorClosed();
         }
 
         @Override

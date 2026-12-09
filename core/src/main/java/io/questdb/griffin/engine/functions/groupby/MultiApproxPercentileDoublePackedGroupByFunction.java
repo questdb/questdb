@@ -83,6 +83,12 @@ public class MultiApproxPercentileDoublePackedGroupByFunction extends ArrayFunct
     }
 
     @Override
+    public void cursorClosed() {
+        UnaryFunction.super.cursorClosed();
+        percentileFunc.cursorClosed();
+    }
+
+    @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
         final PackedDoubleHistogram histogram;
         if (histograms.size() <= histogramIndex) {
