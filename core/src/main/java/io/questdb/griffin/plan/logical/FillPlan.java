@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.plan.logical;
 
+import io.questdb.cairo.ColumnType;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectFactory;
@@ -46,6 +47,22 @@ public final class FillPlan extends ForwardingPlan {
     private int timestampColumnId = -1;
     private BoundExpression timezone;
     private BoundExpression to;
+
+    static boolean isNonNullFillConstant(BoundExpression value) {
+        return value != null && !(value instanceof ConstantExpression constant && constant.isNull());
+    }
+
+    @Override
+    public void adjustDerivedOutput(OutputSchema output) {
+        for (int i = 0, n = targetColumnIds.size(); i < n; i++) {
+            if (modes.getQuick(i) == FillMode.VALUE && isNonNullFillConstant(values.getQuick(i))) {
+                final int outIndex = output.getColumnIndexById(targetColumnIds.getQuick(i));
+                if (outIndex >= 0 && ColumnType.isSymbol(output.getColumnType(outIndex))) {
+                    output.setSymbolTableStatic(outIndex, false);
+                }
+            }
+        }
+    }
 
     @Override
     public void clear() {
@@ -172,6 +189,17 @@ public final class FillPlan extends ForwardingPlan {
 
     public ObjList<BoundExpression> getValues() {
         return values;
+    }
+
+    public boolean hasNonNullSymbolConstantFill(int targetColumnId) {
+        final int index = targetColumnIds.indexOf(targetColumnId, 0, targetColumnIds.size());
+        if (index < 0 || modes.getQuick(index) != FillMode.VALUE) {
+            return false;
+        }
+        final int outIndex = getOutput().getColumnIndexById(targetColumnId);
+        return outIndex >= 0
+                && ColumnType.isSymbol(getOutput().getColumnType(outIndex))
+                && isNonNullFillConstant(values.getQuick(index));
     }
 
     public FillPlan of(LogicalPlan input, int position) {

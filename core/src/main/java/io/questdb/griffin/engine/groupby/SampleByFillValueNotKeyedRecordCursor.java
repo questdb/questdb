@@ -25,8 +25,10 @@
 package io.questdb.griffin.engine.groupby;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.GroupByFunction;
@@ -34,13 +36,16 @@ import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
 public class SampleByFillValueNotKeyedRecordCursor extends AbstractSampleByFillRecordCursor {
+    private final ObjList<FillValueSymbolTable> fillSymbolTables = new ObjList<>(0);
     private final SimpleMapValuePeeker peeker;
+    private final ObjList<Function> placeholderFunctions;
     private final SimpleMapValue value;
     // the group-by functions of the FILL(PREV) and FILL(LINEAR) columns, which read the value in the gaps
     private final ObjList<GroupByFunction> valueFunctions = new ObjList<>();
     private boolean endFill = false;
     private boolean firstRun = true;
     private boolean gapFill = false;
+    private int gapRowCount;
     private int nextBucketPoolSlot = 0;
     private long upperBound = Long.MAX_VALUE;
 
@@ -85,6 +90,7 @@ public class SampleByFillValueNotKeyedRecordCursor extends AbstractSampleByFillR
                 samplingIntervalUnit
         );
         this.peeker = peeker;
+        this.placeholderFunctions = placeholderFunctions;
         this.value = value;
         record.of(value);
         for (int i = 0, n = placeholderFunctions.size(); i < n; i++) {
@@ -92,6 +98,13 @@ public class SampleByFillValueNotKeyedRecordCursor extends AbstractSampleByFillR
                 valueFunctions.add(function);
             }
         }
+    }
+
+    @Override
+    public SymbolTable getSymbolTable(int columnIndex) {
+        final SymbolTable st = super.getSymbolTable(columnIndex);
+        final CharSequence fillValue = nonNullSymbolFillValue(columnIndex);
+        return fillValue != null ? FillValueSymbolTable.wrapBorrowed(st, fillValue, columnIndex, fillSymbolTables) : st;
     }
 
     @Override
@@ -114,6 +127,9 @@ public class SampleByFillValueNotKeyedRecordCursor extends AbstractSampleByFillR
         }
         // is data timestamp ahead of next expected timestamp?
         if (expectedLocalEpoch < localEpoch) {
+            if ((++gapRowCount & 0x3FF) == 0) {
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+            }
             setActiveB(expectedLocalEpoch);
             firstRun = false;
             sampleLocalEpoch = expectedLocalEpoch;
@@ -123,6 +139,9 @@ public class SampleByFillValueNotKeyedRecordCursor extends AbstractSampleByFillR
         firstRun = false;
 
         if (endFill) {
+            if ((++gapRowCount & 0x3FF) == 0) {
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+            }
             // the bucket that TO ends can follow the last bucket with rows without a gap
             setActiveB(expectedLocalEpoch);
             sampleLocalEpoch = expectedLocalEpoch;
@@ -152,10 +171,18 @@ public class SampleByFillValueNotKeyedRecordCursor extends AbstractSampleByFillR
     }
 
     @Override
+    public SymbolTable newSymbolTable(int columnIndex) {
+        final SymbolTable st = super.newSymbolTable(columnIndex);
+        final CharSequence fillValue = nonNullSymbolFillValue(columnIndex);
+        return fillValue != null ? FillValueSymbolTable.wrapOwned(st, fillValue) : st;
+    }
+
+    @Override
     public void of(RecordCursor baseCursor, SqlExecutionContext executionContext) throws SqlException {
         super.of(baseCursor, executionContext);
         endFill = false;
         gapFill = false;
+        gapRowCount = 0;
         nextBucketPoolSlot = 0;
         upperBound = Long.MAX_VALUE;
         firstRun = true;
@@ -169,6 +196,7 @@ public class SampleByFillValueNotKeyedRecordCursor extends AbstractSampleByFillR
         super.toTop();
         endFill = false;
         gapFill = false;
+        gapRowCount = 0;
         nextBucketPoolSlot = 0;
         upperBound = Long.MAX_VALUE;
         firstRun = true;
@@ -186,6 +214,17 @@ public class SampleByFillValueNotKeyedRecordCursor extends AbstractSampleByFillR
         for (int i = 0, n = groupByFunctions.size(); i < n; i++) {
             groupByFunctions.getQuick(i).toTopAtPoolSlot(nextBucketPoolSlot);
         }
+    }
+
+    private CharSequence nonNullSymbolFillValue(int columnIndex) {
+        final Function placeholder = placeholderFunctions.getQuick(columnIndex);
+        if (placeholder != recordFunctions.getQuick(columnIndex)
+                && placeholder != null
+                && !placeholder.isNullConstant()
+                && ColumnType.isSymbol(recordFunctions.getQuick(columnIndex).getType())) {
+            return placeholder.getSymbol(null);
+        }
+        return null;
     }
 
     // peeker.reset() restores the bucket start that the loop left

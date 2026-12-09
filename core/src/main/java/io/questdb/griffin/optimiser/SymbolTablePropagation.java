@@ -41,6 +41,7 @@ import io.questdb.griffin.plan.logical.OuterColumnExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.ProjectPlan;
+import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.griffin.plan.logical.UnnestSpec;
@@ -117,6 +118,7 @@ final class SymbolTablePropagation {
                 for (int i = 0, n = output.getColumnCount(); i < n; i++) {
                     output.setSymbolTableStatic(i, input.isSymbolTableStatic(i));
                 }
+                forwarding.adjustDerivedOutput(output);
             }
             case ProjectPlan project -> {
                 if (project.hasUpdateConversions()) {
@@ -155,7 +157,9 @@ final class SymbolTablePropagation {
                         call = withStaticSymbolTable(call, isStatic, planNodes);
                         values.setQuick(i, call);
                     }
-                    output.setSymbolTableStatic(keyCount + i, isStatic);
+                    final boolean isOutputStatic = isStatic
+                            && !(grouping instanceof SampleByPlan sampleBy && sampleBy.isNonNullSymbolFillValue(i));
+                    output.setSymbolTableStatic(keyCount + i, isOutputStatic);
                 }
             }
             case WindowPlan window -> {

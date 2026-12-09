@@ -87,8 +87,9 @@ public final class FunctionSourcePlan extends LeafPlan {
     }
 
     /**
-     * The fact of the first non-deterministic function binding created for the source, the call or its arguments,
-     * for a context that refuses them, or null, see {@link io.questdb.griffin.NonDeterministicCalls}.
+     * The fact of the first non-deterministic function binding or external data source created for the source, the
+     * call or its arguments, for a context that refuses them, or null, see
+     * {@link io.questdb.griffin.NonDeterministicCalls}.
      */
     public RequirementFact getNonDeterministicFact() {
         return nonDeterministicFact;

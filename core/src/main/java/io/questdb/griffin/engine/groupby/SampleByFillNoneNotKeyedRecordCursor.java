@@ -35,6 +35,7 @@ import io.questdb.std.ObjList;
 
 class SampleByFillNoneNotKeyedRecordCursor extends AbstractVirtualRecordSampleByCursor implements SampleByFillSource {
     private final SimpleMapValue value;
+    private int gapRowCount;
 
     public SampleByFillNoneNotKeyedRecordCursor(
             CairoConfiguration configuration,
@@ -94,6 +95,7 @@ class SampleByFillNoneNotKeyedRecordCursor extends AbstractVirtualRecordSampleBy
     @Override
     public void of(RecordCursor base, SqlExecutionContext executionContext) throws SqlException {
         super.of(base, executionContext);
+        gapRowCount = 0;
         setNullValue();
     }
 
@@ -108,6 +110,7 @@ class SampleByFillNoneNotKeyedRecordCursor extends AbstractVirtualRecordSampleBy
     @Override
     public void toTop() {
         super.toTop();
+        gapRowCount = 0;
         setNullValue();
     }
 
@@ -117,6 +120,9 @@ class SampleByFillNoneNotKeyedRecordCursor extends AbstractVirtualRecordSampleBy
         }
         final long next = timestampSampler.nextTimestamp(nextSampleLocalEpoch);
         if (next < localEpoch) {
+            if ((++gapRowCount & 0x3FF) == 0) {
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+            }
             sampleLocalEpoch = nextSampleLocalEpoch = next;
             return true;
         }

@@ -119,6 +119,50 @@ public class LateralNonNullEmptyAggregateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNoNullSentinelColumnsInLateralCompensation() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE la (id INT, v INT)");
+            execute("INSERT INTO la VALUES (1, 100), (2, 200)");
+            execute("CREATE TABLE lc (id INT, s SHORT, b BYTE)");
+            execute("INSERT INTO lc VALUES (1, 5::short, 3::byte)");
+
+            assertQuery("""
+                    SELECT la.id, l.rs, l.rb
+                    FROM la
+                    LEFT JOIN LATERAL (
+                        SELECT la.v + lc.s AS rs, la.v + lc.b AS rb
+                        FROM lc
+                        WHERE lc.id = la.id
+                    ) l ON true
+                    ORDER BY la.id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\trs\trb
+                            1\t105\t103
+                            2\tnull\tnull
+                            """);
+
+            assertQuery("""
+                    SELECT la.id, l.rs, l.rb
+                    FROM la
+                    CROSS JOIN LATERAL (
+                        SELECT la.v + first(lc.s) AS rs, la.v + first(lc.b) AS rb
+                        FROM lc
+                        WHERE lc.id = la.id
+                    ) l
+                    ORDER BY la.id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\trs\trb
+                            1\t105\t103
+                            2\t200\t200
+                            """);
+        });
+    }
+
+    @Test
     public void testDirectAggregatesAgreeWithLateral() throws Exception {
         assertMemoryLeak(() -> {
             createTables();

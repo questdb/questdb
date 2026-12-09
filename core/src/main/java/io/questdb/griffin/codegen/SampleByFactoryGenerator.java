@@ -50,6 +50,7 @@ import io.questdb.griffin.engine.functions.constants.NullConstant;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.griffin.engine.functions.groupby.InterpolationGroupByFunction;
+import io.questdb.griffin.engine.groupby.FillValueSymbolTable;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.griffin.engine.groupby.MapSymbolColumn;
 import io.questdb.griffin.engine.groupby.SampleByFillNoneNotKeyedRecordCursorFactory;
@@ -190,6 +191,17 @@ final class SampleByFactoryGenerator {
             }
         }
         return placeholderFunctions;
+    }
+
+    private static Function wrapSymbolFillConstant(Function fill) {
+        if (fill.isNullConstant()) {
+            return fill;
+        }
+        try {
+            return FillValueSymbolTable.newFillConstant(fill.getSymbol(null));
+        } finally {
+            Misc.free(fill);
+        }
     }
 
     /**
@@ -370,7 +382,23 @@ final class SampleByFactoryGenerator {
                     && !groupByFactory.recordCursorSupportsRandomAccess()) {
                 throw new AssertionError("fill re-reads rows of a base without random access");
             }
-            final GenericRecordMetadata fillMetadata = GenericRecordMetadata.copyOfNew(groupByFactory.getMetadata());
+            final RecordMetadata sourceMetadata = groupByFactory.getMetadata();
+            final GenericRecordMetadata fillMetadata = new GenericRecordMetadata();
+            for (int col = 0; col < columnCount; col++) {
+                final TableColumnMetadata colMeta = sourceMetadata.getColumnMetadata(col);
+                if (fillModes.getQuick(col) == SampleByFillRecordCursorFactory.FILL_CONSTANT
+                        && ColumnType.isSymbol(colMeta.getColumnType())
+                        && colMeta.isSymbolTableStatic()) {
+                    final Function f = constantFills.getQuick(col);
+                    if (f != null && !f.isNullConstant()) {
+                        fillMetadata.add(TableColumnMetadata.passThroughOf(
+                                colMeta, colMeta.getColumnName(), colMeta.getColumnType(), false
+                        ));
+                        continue;
+                    }
+                }
+                fillMetadata.add(colMeta);
+            }
             fillMetadata.setTimestampIndex(timestampIndex);
 
             // Transferred slots were nulled in the per-column branch; this frees
@@ -648,7 +676,14 @@ final class SampleByFactoryGenerator {
             values.setPos(entryCount);
             for (int i = 0; i < entryCount; i++) {
                 if (plan.getModes().getQuick(i) == FillMode.VALUE) {
-                    values.setQuick(i, functionInstantiator.instantiate(plan.getValues().getQuick(i), input, metadata, executionContext));
+                    Function fillValue = functionInstantiator.instantiate(
+                            plan.getValues().getQuick(i), input, metadata, executionContext
+                    );
+                    final int targetIndex = input.getColumnIndexById(plan.getTargetColumnIds().getQuick(i));
+                    if (ColumnType.isSymbol(metadata.getColumnType(targetIndex))) {
+                        fillValue = wrapSymbolFillConstant(fillValue);
+                    }
+                    values.setQuick(i, fillValue);
                 }
             }
             final int timestampIndex = input.getColumnIndexById(plan.getTimestampColumnId());
@@ -859,7 +894,13 @@ final class SampleByFactoryGenerator {
                 for (int k = 0, n = Math.min(fillCount, aggregates.size()); k < n; k++) {
                     final BoundExpression value = plan.getFillValues().getQuick(k);
                     if (value != null) {
-                        fillConstants.setQuick(k, functionInstantiator.instantiate(value, input, baseMetadata, executionContext));
+                        Function fillValue = functionInstantiator.instantiate(
+                                value, input, baseMetadata, executionContext
+                        );
+                        if (ColumnType.isSymbol(aggregates.getQuick(k).getType())) {
+                            fillValue = wrapSymbolFillConstant(fillValue);
+                        }
+                        fillConstants.setQuick(k, fillValue);
                     }
                 }
             }
@@ -871,7 +912,14 @@ final class SampleByFactoryGenerator {
                 final FunctionExpression call = calls.getQuick(i);
                 final Function function = aggregates.getQuick(i);
                 groupByFunctionPositions.add(call.getPosition());
-                metadata.add(TableColumnMetadata.ofFunction(Chars.toString(output.getColumnName(keys.size() + i)), function));
+                final String name = Chars.toString(output.getColumnName(keys.size() + i));
+                if (plan.getAlgorithm() == SampleByPlan.Algorithm.FILL_VALUE && plan.isNonNullSymbolFillValue(i)) {
+                    metadata.add(new TableColumnMetadata(
+                            name, function.getType(), IndexType.NONE, 0, false, function.getMetadata()
+                    ));
+                } else {
+                    metadata.add(TableColumnMetadata.ofFunction(name, function));
+                }
             }
             if (plan.getPreAggregation() != null) {
                 final IntList outputIndexes = new IntList(keys.size() + calls.size());

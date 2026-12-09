@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.plan.logical;
 
+import io.questdb.cairo.ColumnType;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectFactory;
 
@@ -129,6 +130,21 @@ public final class SampleByPlan extends GroupingPlan {
 
     public boolean isJoinInput() {
         return isJoinInput;
+    }
+
+    public boolean isNonNullSymbolFillValue(int aggregateIndex) {
+        final int fillCount = fillModes.size();
+        if (fillCount == 0 || aggregateIndex < 0 || aggregateIndex >= getAggregates().size()) {
+            return false;
+        }
+        if (!ColumnType.isSymbol(getAggregates().getQuick(aggregateIndex).getDataType())) {
+            return false;
+        }
+        final int fillIndex = fillCount == 1 ? 0 : aggregateIndex;
+        if (fillIndex >= fillCount || fillModes.getQuick(fillIndex) != FillMode.VALUE) {
+            return false;
+        }
+        return FillPlan.isNonNullFillConstant(fillValues.getQuick(fillIndex));
     }
 
     public boolean isTimestampRequired() {

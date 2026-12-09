@@ -332,7 +332,7 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
                 }
                 Function.init(constantFills, baseCursor, executionContext, null);
                 grid.of(baseCursor, executionContext);
-                sampleByCursor.ofValueFill(grid, valueFillRecord);
+                sampleByCursor.ofValueFill(grid, valueFillRecord, fillModes, constantFills);
                 return baseCursor;
             } catch (Throwable th) {
                 Misc.free(baseCursor, th);
@@ -472,6 +472,7 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
         private final ObjList<Function> dispatchConstant = new ObjList<>();
         private final IntList fillModes;
         private final FillRecord fillRecord = new FillRecord();
+        private final ObjList<FillValueSymbolTable> fillSymbolTables = new ObjList<>(0);
         private final FillTimestampHolder fillTimestampFunc;
         private final IntList fixedPrevSrcCols;
         private final IntList fixedPrevTypeTags;
@@ -485,6 +486,7 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
         private final boolean isSampleBySource;
         private final RecordSink keySink;
         private final Map keysMap;
+        private final RecordMetadata metadata;
         // Non-keyed FILL_PREV slot cache. Null for keyed runs and for non-keyed
         // runs with no fixed-size PREV source.
         private final SimpleMapValue nonKeyedPrevCache;
@@ -574,6 +576,7 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
                 @Nullable RecordChain recordChain
         ) {
             this.grid = grid;
+            this.metadata = metadata;
             this.recordChain = recordChain;
             this.fillModes = fillModes;
             this.constantFills = constantFills;
@@ -617,6 +620,7 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
             baseCursor = null;
             baseRecord = null;
             prevRecord = null;
+            fillSymbolTables.clear();
             Throwable failure = Misc.freeBestEffort(null, recordChain);
             if (recordChain != null) {
                 recordChain.setMemoryTracker(null);
@@ -637,6 +641,10 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
         @Override
         public SymbolTable getSymbolTable(int columnIndex) {
             final SymbolTable st = sourceCursor.getSymbolTable(columnIndex);
+            final CharSequence fillValue = nonNullSymbolFillValue(columnIndex);
+            if (fillValue != null) {
+                return FillValueSymbolTable.wrapBorrowed(st, fillValue, columnIndex, fillSymbolTables);
+            }
             return canSynthesizeNull(columnIndex) ? NullIncludingSymbolTable.wrapBorrowed(st, columnIndex, nullSymbolTables) : st;
         }
 
@@ -764,19 +772,11 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
         @Override
         public SymbolTable newSymbolTable(int columnIndex) {
             final SymbolTable st = sourceCursor.newSymbolTable(columnIndex);
+            final CharSequence fillValue = nonNullSymbolFillValue(columnIndex);
+            if (fillValue != null) {
+                return FillValueSymbolTable.wrapOwned(st, fillValue);
+            }
             return canSynthesizeNull(columnIndex) ? NullIncludingSymbolTable.wrapOwned(st) : st;
-        }
-
-        private boolean canSynthesizeNull(int columnIndex) {
-            final int code = fillDispatchCode[columnIndex];
-            if (code == DISPATCH_KEY_SLOT || code == DISPATCH_TIMESTAMP_FILL) {
-                return false;
-            }
-            if (code == DISPATCH_CONSTANT) {
-                final Function f = dispatchConstant.getQuick(columnIndex);
-                return f == null || f.isNullConstant();
-            }
-            return true;
         }
 
         @Override
@@ -798,6 +798,7 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
                 keysMap.clear();
             }
             isInitialized = false;
+            gapRowCount = 0;
             hasSimplePrev = false;
             simplePrevRowId = -1L;
             hasPendingRow = false;
@@ -810,6 +811,18 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
             // can't survive cursor reuse. initialize() reassigns it on the
             // next run when the new base has rows.
             prevRecord = null;
+        }
+
+        private boolean canSynthesizeNull(int columnIndex) {
+            final int code = fillDispatchCode[columnIndex];
+            if (code == DISPATCH_KEY_SLOT || code == DISPATCH_TIMESTAMP_FILL) {
+                return false;
+            }
+            if (code == DISPATCH_CONSTANT) {
+                final Function f = dispatchConstant.getQuick(columnIndex);
+                return f == null || f.isNullConstant();
+            }
+            return true;
         }
 
         private void compileDispatchPlan(int columnCount) {
@@ -960,6 +973,17 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
                     }
                 }
             }
+        }
+
+        private CharSequence nonNullSymbolFillValue(int columnIndex) {
+            if (fillDispatchCode[columnIndex] == DISPATCH_CONSTANT
+                    && ColumnType.isSymbol(metadata.getColumnType(columnIndex))) {
+                final Function f = dispatchConstant.getQuick(columnIndex);
+                if (f != null && !f.isNullConstant()) {
+                    return f.getSymbol(null);
+                }
+            }
+            return null;
         }
 
         private void of(RecordCursor baseCursor, SqlExecutionContext executionContext) throws SqlException {
@@ -1348,7 +1372,11 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
 
             @Override
             public int getInt(int col) {
-                return isGapRow ? getGapInt(col) : baseRecord.getInt(col);
+                if (isGapRow) {
+                    return getGapInt(col);
+                }
+                final int key = baseRecord.getInt(col);
+                return key != SymbolTable.VALUE_IS_NULL && nonNullSymbolFillValue(col) != null ? key + 1 : key;
             }
 
             @Override
@@ -2232,6 +2260,7 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
             }
             final long bucketTimestamp = currentBucketTimestamp;
             if (bucketTimestamp < gapLimit) {
+                pollBreakerOnGapRow();
                 setGapRow(bucketTimestamp);
                 return true;
             }

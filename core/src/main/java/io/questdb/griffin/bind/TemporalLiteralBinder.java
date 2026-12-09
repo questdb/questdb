@@ -425,7 +425,7 @@ final class TemporalLiteralBinder implements Mutable {
         }
         for (int k = droppedCount - 1; k > -1; k--) {
             final int i = droppedMembers.getQuick(k);
-            if (k == kept) {
+            if (k == kept || RequirementFact.firstAdministrative(arguments.getQuick(i)) != null) {
                 final ComparedInstant instant = argumentInstants.getQuick(i);
                 replaceTemporalConstant(i, instant.getValue(), instant.getType());
                 continue;

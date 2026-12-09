@@ -33,11 +33,15 @@ package io.questdb.griffin.plan.logical;
 public abstract sealed class ForwardingPlan extends UnaryPlan
         permits DistinctPlan, FillPlan, FilterPlan, LatestByPlan, LimitPlan, SortPlan {
 
+    public void adjustDerivedOutput(OutputSchema output) {
+    }
+
     public final void deriveOutput() {
         checkRewritable("ForwardingPlan.deriveOutput");
         final OutputSchema output = getOutput();
         output.copyFrom(getChild().getOutput());
         output.setTimestampIndex(derivedTimestampIndex());
+        adjustDerivedOutput(output);
     }
 
     /**

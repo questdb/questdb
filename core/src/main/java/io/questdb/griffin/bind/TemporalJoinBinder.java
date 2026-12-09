@@ -49,6 +49,7 @@ import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.ProjectPlan;
+import io.questdb.griffin.plan.logical.RequirementFact;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowJoinStep;
 import io.questdb.griffin.plan.logical.WindowPlan;
@@ -454,7 +455,7 @@ final class TemporalJoinBinder implements Mutable {
                     ctx.planNodes.columns.next().of(masterId, scope.getColumnType(scope.getColumnIndexById(masterId)), column.position),
                     ctx.planNodes.columns.next().of(slaveId, scope.getColumnType(scope.getColumnIndexById(slaveId)), column.position),
                     scope, executionContext);
-            filter = filter == null ? equality : ctx.expressionRewriter.combineConjunction(filter, equality, column.position);
+            filter = ctx.combineConjunction(filter, equality, column.position);
         }
         return filter;
     }
@@ -807,8 +808,11 @@ final class TemporalJoinBinder implements Mutable {
             if (binder.isLatestOverLeadingInput(source)) {
                 master = binder.bindLatestBy(master, where, masterConjuncts, source, executionContext);
             } else if (where != null || masterConjuncts != null) {
-                final BoundExpression predicate = ctx.expressionRewriter.combineConjunction(masterConjuncts,
-                        where == null ? null : binder.bindPredicate(where, master, masterModel, executionContext), where == null ? 0 : where.position);
+                final BoundExpression predicate = ctx.combineConjunction(
+                        masterConjuncts,
+                        where == null ? null : binder.bindPredicate(where, master, masterModel, executionContext),
+                        where == null ? 0 : where.position
+                );
                 master = ctx.planNodes.filters.next().of(master, predicate, predicate.getPosition());
             }
         }
@@ -863,11 +867,17 @@ final class TemporalJoinBinder implements Mutable {
             }
             BoundExpression predicate = keyFilter;
             if (slaveFilter != null) {
-                predicate = keyFilter == null ? binder.bindPredicate(slaveFilter, slave, occurrence, executionContext)
-                        : ctx.expressionRewriter.combineConjunction(binder.bindPredicateConjuncts(slaveFilter, slave, occurrence, executionContext),
-                        keyFilter, keyFilter.getPosition());
+                predicate = keyFilter == null
+                        ? binder.bindPredicate(slaveFilter, slave, occurrence, executionContext)
+                        : ctx.combineConjunction(
+                        binder.bindPredicateConjuncts(slaveFilter, slave, occurrence, executionContext),
+                        keyFilter,
+                        keyFilter.getPosition()
+                );
             }
-            if (predicate != null && LogicalPlans.constantTruth(predicate) != 1) {
+            if (predicate != null
+                    && (LogicalPlans.constantTruth(predicate) != 1
+                    || RequirementFact.firstAdministrative(predicate) != null)) {
                 plan.replaceInput(plan.getSlaves().size(), ctx.planNodes.filters.next().of(slave, predicate, predicate.getPosition()));
             }
             final ObjList<ExpressionNode> shorthand = occurrence.getJoinColumns();
@@ -954,11 +964,16 @@ final class TemporalJoinBinder implements Mutable {
                 validateWindowJoinWhere(where, sources, first, master.getOutput());
                 predicate = binder.bindPredicate(where, master, masterModel, executionContext);
             }
-            if (predicate instanceof ConstantExpression constant && constant.getLongValue() == 0) {
+            if (predicate instanceof ConstantExpression constant
+                    && constant.getLongValue() == 0
+                    && constant.getAdministrativeFact() == null) {
                 isEmpty = true;
             } else {
-                predicate = ctx.expressionRewriter.combineConjunction(binder.bindWhereConjuncts(conjuncts, master.getOutput(), masterAlias, executionContext),
-                        predicate, where == null ? 0 : where.position);
+                predicate = ctx.combineConjunction(
+                        binder.bindWhereConjuncts(conjuncts, master.getOutput(), masterAlias, executionContext),
+                        predicate,
+                        where == null ? 0 : where.position
+                );
                 master = ctx.planNodes.filters.next().of(master, predicate, predicate.getPosition());
                 plan.replaceInput(0, master);
             }

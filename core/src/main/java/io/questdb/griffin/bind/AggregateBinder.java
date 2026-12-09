@@ -1590,7 +1590,7 @@ final class AggregateBinder implements Mutable {
                 ctx.expressionRewriter.copy(key), input.getOutput(), executionContext);
         LogicalPlan filtered = input;
         if (filtered instanceof FilterPlan previous) {
-            predicate = ctx.expressionRewriter.combineConjunction(previous.getPredicate(), predicate, 0);
+            predicate = ctx.combineConjunction(previous.getPredicate(), predicate, 0);
             filtered = previous.getChild();
         }
         final FilterPlan filter = ctx.planNodes.filters.next().of(filtered, predicate, 0);

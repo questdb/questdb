@@ -2974,6 +2974,36 @@ public class PivotTest extends AbstractSqlParserTest {
     }
 
     @Test
+    public void testPivotSubqueryRejectsAdministrativeScalarThroughSimplifications() throws Exception {
+        final String[] queries = {
+                """
+                SELECT * FROM data PIVOT (SUM(val) FOR cat IN (
+                    SELECT cat FROM data WHERE val > (SELECT coalesce(max(val), 0) FROM data WHERE false AND admin_scalar() = 'a')
+                ))""",
+                """
+                SELECT * FROM data PIVOT (SUM(val) FOR cat IN (
+                    SELECT cat FROM data WHERE val > (SELECT coalesce(max(val), 0) - 100 FROM data WHERE COALESCE(val > 0, admin_scalar() = 'a'))
+                ))""",
+                """
+                SELECT * FROM data PIVOT (SUM(val) FOR cat IN (
+                    SELECT cat FROM data WHERE val > (SELECT coalesce(max(val), 0) - 100 FROM data WHERE replace(cat, '', admin_scalar()) = 'a')
+                ))""",
+                """
+                SELECT * FROM data PIVOT (SUM(val) FOR cat IN (
+                    SELECT cat FROM data WHERE val > (SELECT coalesce(max(val), 0) - 100 FROM data WHERE admin_scalar() = 'a')
+                ))""",
+                """
+                SELECT * FROM data PIVOT (SUM(val) FOR cat IN (
+                    SELECT cat FROM data WHERE val > (SELECT count(CASE WHEN admin_scalar() = 'a' THEN 1 ELSE NULL END) - 100 FROM data)
+                ))"""
+        };
+        for (String query : queries) {
+            assertViewPivotRejectsKeptAdministrativeScalar(query);
+            execute("DROP TABLE data");
+        }
+    }
+
+    @Test
     public void testPivotSubqueryRejectsOnlyKeptAdministrativeTableFunctionInTableFunctionArgument() throws Exception {
         // Binding compiles the sub-query argument of pass_cursor(), and with it admin_cursor(), while it binds the
         // nested sub-query, where it admits the function. The source of pass_cursor() records what binding its call

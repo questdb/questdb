@@ -25,17 +25,21 @@
 package io.questdb.griffin.engine.groupby;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapKey;
 import io.questdb.cairo.map.MapRecord;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.GroupByFunction;
+import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
@@ -52,16 +56,20 @@ class SampleByFillNoneRecordCursor extends AbstractVirtualRecordSampleByCursor i
     // reserves: the bucket sequence number of the key's latest row, kept once
     // scanKeys() makes the map hold every key across buckets.
     private static final int BUCKET_SLOT = 0;
+    private final ObjList<FillValueSymbolTable> fillSymbolTables = new ObjList<>(0);
     private final RecordSink keyMapSink;
     private final Map map;
     private final RecordCursor mapCursor;
     private final MapRecord mapRecord;
+    private final ObjList<NullIncludingSymbolTable> nullSymbolTables = new ObjList<>(0);
     private long bucketRowsLeft;
     private long bucketSeq;
     private long fillBucket;
+    private ObjList<Function> fillConstants;
     // Non-null after ofValueFill(): the cursor fills its own rows over this grid.
     private SampleByFillGrid fillGrid;
     private long fillMaxTimestamp;
+    private IntList fillModes;
     private SampleByFillRecord fillRecord;
     // Gap rows the value fill emits on its own; it polls the breaker on a stride of
     // them, while data rows poll it for every input row.
@@ -137,6 +145,20 @@ class SampleByFillNoneRecordCursor extends AbstractVirtualRecordSampleByCursor i
     }
 
     @Override
+    public SymbolTable getSymbolTable(int columnIndex) {
+        final SymbolTable st = super.getSymbolTable(columnIndex);
+        if (fillGrid == null) {
+            return st;
+        }
+        final CharSequence fillValue = nonNullSymbolFillValue(columnIndex);
+        if (fillValue != null) {
+            return FillValueSymbolTable.wrapBorrowed(st, fillValue, columnIndex, fillSymbolTables);
+        }
+        return canSynthesizeNull(columnIndex)
+                ? NullIncludingSymbolTable.wrapBorrowed(st, columnIndex, nullSymbolTables) : st;
+    }
+
+    @Override
     public boolean hasNext() {
         if (fillGrid != null) {
             return nextValueFillRow();
@@ -179,6 +201,19 @@ class SampleByFillNoneRecordCursor extends AbstractVirtualRecordSampleByCursor i
         return mapCursor.hasNext();
     }
 
+    @Override
+    public SymbolTable newSymbolTable(int columnIndex) {
+        final SymbolTable st = super.newSymbolTable(columnIndex);
+        if (fillGrid == null) {
+            return st;
+        }
+        final CharSequence fillValue = nonNullSymbolFillValue(columnIndex);
+        if (fillValue != null) {
+            return FillValueSymbolTable.wrapOwned(st, fillValue);
+        }
+        return canSynthesizeNull(columnIndex) ? NullIncludingSymbolTable.wrapOwned(st) : st;
+    }
+
     /**
      * Positions the record on the next key after {@link #rewindKeys()}, without
      * computing a bucket.
@@ -201,17 +236,28 @@ class SampleByFillNoneRecordCursor extends AbstractVirtualRecordSampleByCursor i
         isMapBuildPending = true;
         isRetainingKeys = false;
         bucketRowsLeft = 0;
+        gapRowCount = 0;
         fillGrid = null;
+        fillModes = null;
+        fillConstants = null;
     }
 
     /**
      * Makes the cursor fill its own rows over the given grid for this run: a gap row
      * reads the key's latest row through the gap functions of fillRecord (active B).
      */
-    public void ofValueFill(SampleByFillGrid fillGrid, SampleByFillRecord fillRecord) {
+    public void ofValueFill(
+            SampleByFillGrid fillGrid,
+            SampleByFillRecord fillRecord,
+            IntList fillModes,
+            ObjList<Function> fillConstants
+    ) {
         this.fillGrid = fillGrid;
         this.fillRecord = fillRecord;
+        this.fillModes = fillModes;
+        this.fillConstants = fillConstants;
         fillRecord.setActiveA();
+        gapRowCount = 0;
         isFillStarted = false;
         hasFillData = false;
         isEmittingGapKeys = false;
@@ -254,6 +300,7 @@ class SampleByFillNoneRecordCursor extends AbstractVirtualRecordSampleByCursor i
         rowId = 0;
         isMapBuildPending = true;
         bucketRowsLeft = 0;
+        gapRowCount = 0;
         if (fillGrid != null) {
             fillRecord.setActiveA();
             isFillStarted = false;
@@ -404,6 +451,18 @@ class SampleByFillNoneRecordCursor extends AbstractVirtualRecordSampleByCursor i
         isMapBuildPending = true;
     }
 
+    private boolean canSynthesizeNull(int columnIndex) {
+        final int mode = fillModes.getQuick(columnIndex);
+        if (mode == SampleByFillRecordCursorFactory.FILL_KEY) {
+            return false;
+        }
+        if (mode == SampleByFillRecordCursorFactory.FILL_CONSTANT) {
+            final Function f = fillConstants.getQuick(columnIndex);
+            return f == null || f.isNullConstant();
+        }
+        return true;
+    }
+
     // A volatile input can yield a key the scan did not see.
     private MapValue createRetainedValue(MapKey key) {
         final MapValue value = key.createValue();
@@ -468,6 +527,17 @@ class SampleByFillNoneRecordCursor extends AbstractVirtualRecordSampleByCursor i
             fillBucket = fillGrid.nextBucket(fillBucket);
         }
         return nextValueFillBucket();
+    }
+
+    private CharSequence nonNullSymbolFillValue(int columnIndex) {
+        if (fillModes.getQuick(columnIndex) == SampleByFillRecordCursorFactory.FILL_CONSTANT
+                && ColumnType.isSymbol(recordFunctions.getQuick(columnIndex).getType())) {
+            final Function f = fillConstants.getQuick(columnIndex);
+            if (f != null && !f.isNullConstant()) {
+                return f.getSymbol(null);
+            }
+        }
+        return null;
     }
 
     private void pollBreakerOnGapRow() {

@@ -37,6 +37,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Rewrites bound expression trees into new descriptions over already-selected overloads: column remapping and
@@ -193,7 +194,19 @@ public final class BoundExpressionRewriter implements Mutable {
      */
     public BoundExpression combineConstantFilter(BoundExpression filter, BoundExpression constantFilter, int position) throws SqlException {
         if (constantFilter instanceof ConstantExpression constant) {
-            return constant.getLongValue() == 0 ? constant.markLiteral() : filter;
+            if (constant.getLongValue() == 0) {
+                final RequirementFact fact = firstAdministrative(filter, constant);
+                if (fact == null || fact == constant.getAdministrativeFact()) {
+                    return constant.markLiteral();
+                }
+                return constants.next()
+                        .ofBoolean(false, constant.getPosition())
+                        .markLiteral()
+                        .withAdministrativeFact(fact);
+            }
+            if (constant.getAdministrativeFact() == null) {
+                return filter;
+            }
         }
         return combineConjunction(filter, constantFilter, position);
     }
@@ -412,6 +425,11 @@ public final class BoundExpressionRewriter implements Mutable {
         return map(expression, projectedOffsetUnwrap, true);
     }
 
+    private static @Nullable RequirementFact firstAdministrative(BoundExpression left, BoundExpression right) {
+        final RequirementFact fact = RequirementFact.firstAdministrative(right);
+        return fact != null ? fact : RequirementFact.firstAdministrative(left);
+    }
+
     /**
      * Whether the constness of a call whose arguments a substitution rewrote is the one its factory declares over them,
      * see {@link #substitutedFlags}: a scalar call one of whose arguments the substitution made constant or runtime
@@ -536,15 +554,17 @@ public final class BoundExpressionRewriter implements Mutable {
         }
         // Match the selected factory's constant branches without constructing a
         // disposable function or taking ownership of a prepared child instance.
-        if (left instanceof ConstantExpression constant) {
-            // TRUE returns the unchanged right function, even raw NULL. A false
-            // argument instead makes the factory return BOOLEAN FALSE.
-            return constant.getLongValue() != 0 ? right
-                    : left.getDataType() == ColumnType.BOOLEAN ? left : constants.next().ofBoolean(false, position);
+        if (left instanceof ConstantExpression constant && constant.getLongValue() == 0) {
+            return falseConjunction(constant, firstAdministrative(left, right), position);
         }
-        if (right instanceof ConstantExpression constant) {
-            return constant.getLongValue() != 0 ? left
-                    : right.getDataType() == ColumnType.BOOLEAN ? right : constants.next().ofBoolean(false, position);
+        if (right instanceof ConstantExpression constant && constant.getLongValue() == 0) {
+            return falseConjunction(constant, firstAdministrative(left, right), position);
+        }
+        if (left instanceof ConstantExpression constant && constant.getAdministrativeFact() == null) {
+            return right;
+        }
+        if (right instanceof ConstantExpression constant && constant.getAdministrativeFact() == null) {
+            return left;
         }
         final int flags = conjunctionFlags(left, right);
         tmpArguments.clear();
@@ -584,6 +604,17 @@ public final class BoundExpressionRewriter implements Mutable {
             case CursorExpression cursor -> cursor;
             case FunctionExpression _ -> throw new AssertionError("a call is no leaf");
         };
+    }
+
+    private ConstantExpression falseConjunction(
+            ConstantExpression constant,
+            @Nullable RequirementFact fact,
+            int position
+    ) {
+        if (constant.getDataType() == ColumnType.BOOLEAN && (fact == null || fact == constant.getAdministrativeFact())) {
+            return constant;
+        }
+        return constants.next().ofBoolean(false, position).withAdministrativeFact(fact);
     }
 
     /**

@@ -765,10 +765,6 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         };
     }
 
-    private static boolean isConnective(CharSequence name) {
-        return SqlKeywords.isAndKeyword(name) || SqlKeywords.isOrKeyword(name);
-    }
-
     private static boolean isLiteral(BoundExpression expression) {
         if (expression instanceof FunctionExpression call) {
             return isNegatedLiteral(call.getName(), call.getArguments());
@@ -1221,7 +1217,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             }
             final int type = resolveResultType(factory, position, callArgs, callPos, config);
             final BoundExpression simplified = bindScalarOrAggregateCall(factory, position, callArgs, callPos, config);
-            if (simplified != null && !mustKeepConnectiveForAdminFact(name, simplified)) {
+            if (simplified != null && !mustKeepCallForAdminFact(factory, simplified)) {
                 if (!isPreChecked) {
                     resolver.checkRequirementsBound(overload, position, name, executionContext);
                 }
@@ -1485,15 +1481,16 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                 }
             }
             if (simplified instanceof ConstantExpression constant) {
-                RequirementFact fact = null;
-                if ((overload.getFactory().getExecutionRequirements() & SqlExecutionRequirements.REQUIRES_ENTERPRISE_SECURITY_CONTEXT) != 0) {
+                RequirementFact fact = firstAdministrativeArgument();
+                final int requirements = overload.getFactory().getExecutionRequirements();
+                if (fact == null
+                        && (requirements & SqlExecutionRequirements.REQUIRES_ENTERPRISE_SECURITY_CONTEXT) != 0) {
                     fact = RequirementFact.administrative(name, resolver.getRequirementPosition(position), false);
                 }
-                if (fact == null) {
-                    fact = firstAdministrativeArgument();
-                }
-                if (fact != null && constant.getAdministrativeFact() == null) {
-                    return ctx.planNodes.constants.next().of(constant, constant.getSource()).withAdministrativeFact(fact);
+                if (fact != null && constant.getAdministrativeFact() != fact) {
+                    return ctx.planNodes.constants.next()
+                            .of(constant, constant.getSource())
+                            .withAdministrativeFact(fact);
                 }
             }
             return simplified;
@@ -1570,15 +1567,18 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         return token != null && (tag == ColumnType.DOUBLE || tag == ColumnType.FLOAT) ? constant.withLiteralText(Chars.toString(token)) : constant;
     }
 
-    private boolean mustKeepConnectiveForAdminFact(CharSequence name, BoundExpression simplified) {
-        if (!isConnective(name) || arguments.size() != 2) {
+    private boolean mustKeepCallForAdminFact(FunctionFactory factory, BoundExpression simplified) {
+        if (simplified instanceof ConstantExpression) {
             return false;
         }
-        if (simplified == arguments.getQuick(0)) {
-            return RequirementFact.firstAdministrative(arguments.getQuick(1)) != null;
+        if ((factory.getExecutionRequirements() & SqlExecutionRequirements.REQUIRES_ENTERPRISE_SECURITY_CONTEXT) != 0) {
+            return true;
         }
-        if (simplified == arguments.getQuick(1)) {
-            return RequirementFact.firstAdministrative(arguments.getQuick(0)) != null;
+        for (int i = 0, n = arguments.size(); i < n; i++) {
+            final BoundExpression arg = arguments.getQuick(i);
+            if (arg != simplified && RequirementFact.firstAdministrative(arg) != null) {
+                return true;
+            }
         }
         return false;
     }
@@ -2135,6 +2135,10 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         pushExpression(ctx.planNodes.constants.next().ofInt(stride, position).markLiteral(null), position);
         pushExpression(createConstant(position, unit, frame.executionContext), position);
         pushExpression(resolveCall("dateadd", position, CallRole.PROJECTED_OFFSET, false, 3), position);
+    }
+
+    void recordFoldedReference(int columnId, int position) {
+        foldedReferences.add(foldedReference(columnId, position));
     }
 
     void recordFoldedReferences(BoundExpression expression) {

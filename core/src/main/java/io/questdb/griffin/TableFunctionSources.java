@@ -328,12 +328,19 @@ public final class TableFunctionSources implements Closeable, Mutable {
             function = instantiator.instantiate(cursorCall, emptySchema, executionContext);
             resources.own(slot, function);
             requirements.markSources(deferredCount);
-            plan.setNonDeterministicFact(resolver.getCapturedNonDeterministicFact(capture));
+            final RecordCursorFactory factory = function.getRecordCursorFactory();
+            RequirementFact nonDeterministicFact = resolver.getCapturedNonDeterministicFact(capture);
+            if (nonDeterministicFact == null
+                    && !executionContext.allowNonDeterministicFunctions()
+                    && factory.usesExternalDataSource()) {
+                nonDeterministicFact = RequirementFact.nonDeterministic(cursorCall.getName(), cursorCall.getPosition());
+            }
+            plan.setNonDeterministicFact(nonDeterministicFact);
             plan.setAdministrativeFact(resolver.getCapturedAdministrativeFact(capture));
+            return factory;
         } finally {
             resolver.endRequirementCapture(capture);
         }
-        return function.getRecordCursorFactory();
     }
 
     private void closeSlot(int slot, Throwable primary) {

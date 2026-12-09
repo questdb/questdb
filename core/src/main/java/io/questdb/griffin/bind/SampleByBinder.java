@@ -822,7 +822,6 @@ final class SampleByBinder {
         final OutputSchema output = aggregate.getOutput();
         final int timestampIndex = aggregate.getBucketKeyIndex();
         plan.setTimestampColumnId(output.getColumnId(timestampIndex));
-        plan.deriveOutput();
         final int timestampType = output.getColumnType(timestampIndex);
         plan.setPeriod(aggregate.getStride(), aggregate.getPeriodUnit(), aggregate.getPeriodUnitPosition());
         final BoundExpression timezone = sampleByZone(source, aggregate);
@@ -932,6 +931,7 @@ final class SampleByBinder {
                 }
             }
         }
+        plan.deriveOutput();
         return plan;
     }
 
@@ -1131,6 +1131,13 @@ final class SampleByBinder {
                 for (int i = fillCount == 1 ? 0 : k, m = fillCount == 1 ? aggregates.size() : k + 1; i < m; i++) {
                     validateFillNull(aggregates.getQuick(i).getDataType(), value.position);
                 }
+            }
+        }
+        final OutputSchema output = plan.getOutput();
+        final int keyCount = plan.getGroupingExpressions().size();
+        for (int i = 0, n = aggregates.size(); i < n; i++) {
+            if (plan.isNonNullSymbolFillValue(i)) {
+                output.setSymbolTableStatic(keyCount + i, false);
             }
         }
         if (fillCount < 2) {

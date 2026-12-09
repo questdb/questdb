@@ -161,10 +161,14 @@ final class OrderPlanning implements OptimiserPass {
                 || inner.hasUpdateConversions() || n >= inner.getExpressions().size()) {
             return false;
         }
+        final OutputSchema innerOutput = inner.getOutput();
+        final ObjList<BoundExpression> innerExpressions = inner.getExpressions();
         for (int i = 0; i < n; i++) {
             final ColumnExpression column = (ColumnExpression) project.getExpressions().getQuick(i);
-            if (!column.isDirectReference() || column.isCast() || column.getColumnId() != inner.getOutput().getColumnId(i)
-                    || !Chars.equals(project.getOutput().getColumnName(i), inner.getOutput().getColumnName(i))) {
+            if (!column.isDirectReference() || column.isCast() || column.getColumnId() != innerOutput.getColumnId(i)
+                    || !Chars.equals(project.getOutput().getColumnName(i), innerOutput.getColumnName(i))
+                    || (LogicalPlans.columnReads(innerExpressions.getQuick(i), innerOutput)
+                    & LogicalPlans.READS_OUTPUT_COLUMN) != 0) {
                 return false;
             }
         }

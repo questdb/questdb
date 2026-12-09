@@ -95,9 +95,11 @@ final class NegativeLimitReversal implements OptimiserPass {
         if (lo instanceof FunctionExpression negation) {
             return negation.argumentAt(0);
         }
-        return lo.getDataType() == ColumnType.INT
-                ? constants.next().ofInt((int) -((ConstantExpression) lo).getLongValue(), lo.getPosition())
-                : constants.next().ofLong(-((ConstantExpression) lo).getLongValue(), lo.getPosition());
+        final ConstantExpression constant = (ConstantExpression) lo;
+        final ConstantExpression reversed = lo.getDataType() == ColumnType.INT
+                ? constants.next().ofInt((int) -constant.getLongValue(), lo.getPosition())
+                : constants.next().ofLong(-constant.getLongValue(), lo.getPosition());
+        return reversed.withAdministrativeFact(constant.getAdministrativeFact());
     }
 
     private LogicalPlan reverseNegativeLimit(LogicalPlan plan) {

@@ -118,11 +118,18 @@ public final class NonDeterministicCalls implements BottomUpPlanVisitor, PlanExp
         // a plan is reached from reject() or through a sub-query, and SqlParser refuses a sub-query in the ANCHOR, the
         // one expression findOffender() searches for other flags
         assert (offenderFlags & BoundExpression.NON_DETERMINISTIC) != 0 : "a plan searched for other flags than NON_DETERMINISTIC";
-        final RequirementFact sourceCall = plan instanceof FunctionSourcePlan source ? source.getNonDeterministicFact() : null;
-        if (sourceCall != null) {
-            offenderName = sourceCall.getName();
-            offenderPosition = sourceCall.getPosition();
-            return false;
+        if (plan instanceof FunctionSourcePlan source) {
+            final RequirementFact sourceCall = source.getNonDeterministicFact();
+            if (sourceCall != null) {
+                offenderName = sourceCall.getName();
+                offenderPosition = sourceCall.getPosition();
+                return false;
+            }
+            if (source.hasExternalDataSource()) {
+                offenderName = "external data source";
+                offenderPosition = source.getPosition();
+                return false;
+            }
         }
         plan.visitReads(this);
         return offenderName == null;

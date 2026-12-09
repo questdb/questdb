@@ -1079,6 +1079,29 @@ public class OrderPlanningTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testOuterSortPreservesIntraProjectionAliasOverHiddenSort() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_alias (a INT)");
+            execute("INSERT INTO t_alias VALUES (2), (1)");
+            assertQuery("""
+                    SELECT * FROM (
+                        SELECT a + 1 AS x, x + 2 AS y
+                        FROM t_alias
+                        ORDER BY a + 3
+                    )
+                    ORDER BY y
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x\ty
+                            2\t4
+                            3\t5
+                            """);
+        });
+    }
+
     private static void createSequenceTable() throws Exception {
         execute("CREATE TABLE t AS (SELECT x, x % 3 k, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(8)) TIMESTAMP(ts) PARTITION BY DAY");
     }

@@ -27,6 +27,7 @@ package io.questdb.griffin.engine.groupby;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.engine.functions.groupby.InterpolationGroupByFunction;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.Decimal128;
@@ -163,7 +164,9 @@ public class SampleByFillRecord implements Record {
 
     @Override
     public int getInt(int col) {
-        return getFunction(col).getInt(base);
+        final int value = getFunction(col).getInt(base);
+        return current == functionsA && value != SymbolTable.VALUE_IS_NULL
+                && FillValueSymbolTable.isFillConstant(functionsB.getQuick(col)) ? value + 1 : value;
     }
 
     @Override

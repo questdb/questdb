@@ -669,12 +669,14 @@ public final class PlanVerifier {
             fail(OUTPUT_FORWARDING);
         }
         for (int i = 0; i < n; i++) {
+            final boolean isExpectedStatic = input.isSymbolTableStatic(i)
+                    && !(plan instanceof FillPlan fill && fill.hasNonNullSymbolConstantFill(output.getColumnId(i)));
             if (output.getColumnId(i) != input.getColumnId(i) || output.getColumnType(i) != input.getColumnType(i)
                     || !Chars.equals(output.getColumnName(i), input.getColumnName(i))
                     || !sameText(output.getColumnQualifier(i), input.getColumnQualifier(i))
                     || output.getMetadata(i) != input.getMetadata(i)
                     || output.isVisible(i) != input.isVisible(i)
-                    || output.isSymbolTableStatic(i) != input.isSymbolTableStatic(i)
+                    || output.isSymbolTableStatic(i) != isExpectedStatic
                     || output.isNameProtected(i) != input.isNameProtected(i)) {
                 fail(OUTPUT_FORWARDING, output.getColumnId(i));
             }
@@ -719,7 +721,9 @@ public final class PlanVerifier {
             if (value.getDataType() != output.getColumnType(keyCount + i)) {
                 fail(AGGREGATE_TYPE, output.getColumnId(keyCount + i));
             }
-            if (value.isSymbolTableStatic() != output.isSymbolTableStatic(keyCount + i)) {
+            final boolean isExpectedStatic = value.isSymbolTableStatic()
+                    && !(aggregate instanceof SampleByPlan sample && sample.isNonNullSymbolFillValue(i));
+            if (isExpectedStatic != output.isSymbolTableStatic(keyCount + i)) {
                 fail(FUNCTION_SYMBOL_TABLE, output.getColumnId(keyCount + i));
             }
         }

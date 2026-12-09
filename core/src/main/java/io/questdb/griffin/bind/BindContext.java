@@ -61,6 +61,7 @@ import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.PlanReadIds;
 import io.questdb.griffin.plan.logical.PlanTables;
 import io.questdb.griffin.plan.logical.ProjectPlan;
+import io.questdb.griffin.plan.logical.RequirementFact;
 import io.questdb.std.BoolList;
 import io.questdb.std.Chars;
 import io.questdb.std.GenericLexer;
@@ -471,6 +472,18 @@ final class BindContext implements Mutable {
         return FunctionBinder.resolveColumn(expression, metadata, scopeAlias);
     }
 
+    BoundExpression combineConjunction(@Nullable BoundExpression left, @Nullable BoundExpression right, int position)
+            throws SqlException {
+        final BoundExpression combined = expressionRewriter.combineConjunction(left, right, position);
+        if (left != null && combined != left && !(combined instanceof FunctionExpression)) {
+            functionBinder.recordFoldedReferences(left);
+        }
+        if (right != null && combined != right && !(combined instanceof FunctionExpression)) {
+            functionBinder.recordFoldedReferences(right);
+        }
+        return combined;
+    }
+
     /**
      * The conjunction of the predicates, either of which may be absent, at the position of the right one.
      */
@@ -839,7 +852,9 @@ final class BindContext implements Mutable {
         boolean isRowCount = false;
         if (hasNonNullRowCountOverload(call.token) && isInputFree(call.rhs)) {
             final BoundExpression argument = call.paramCount == 0 ? null : functionBinder.bind(call.rhs, emptySchema, null, executionContext);
-            if (argument != null && ColumnType.isBoolean(argument.getDataType())) {
+            if (argument != null && RequirementFact.firstAdministrative(argument) != null) {
+                isRowCount = false;
+            } else if (argument != null && ColumnType.isBoolean(argument.getDataType())) {
                 isRowCount = argument instanceof ConstantExpression;
             } else {
                 final FunctionExpression count = call.windowExpression == null

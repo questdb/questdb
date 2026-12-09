@@ -97,6 +97,49 @@ public class ViewAuthorizationTest extends AbstractViewTest {
     }
 
     @Test
+    public void testColumnAclEnforcedOnFoldedConjunctionsAndLateralLatestBy() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, k SYMBOL, a INT, secret VARCHAR, outer_secret SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES ('2024-01-01T00:00:00.000000Z', 'k1', 1, 's1', 'os1')");
+            execute("CREATE TABLE s (ts TIMESTAMP, k SYMBOL, b INT, secret VARCHAR) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO s VALUES ('2024-01-01T00:00:00.000000Z', 'k1', 2, 's2')");
+
+            final AllowAllSecurityContext denySecret = new AllowAllSecurityContext() {
+                @Override
+                public void authorizeSelect(TableToken tableToken, @NotNull ObjList<CharSequence> columnNames) {
+                    for (int i = 0, n = columnNames.size(); i < n; i++) {
+                        final CharSequence name = columnNames.getQuick(i);
+                        if (Chars.equalsIgnoreCase(name, "secret") || Chars.equalsIgnoreCase(name, "outer_secret")) {
+                            throw CairoException.authorization()
+                                    .put("permission denied [table=").put(tableToken.getTableName()).put(", column=").put(name).put(']');
+                        }
+                    }
+                }
+            };
+            final String[] queries = {
+                    "SELECT count_distinct(a + NULL) FROM t WHERE secret = 's1'",
+                    "SELECT t.ts, h.offset, s.k FROM t HORIZON JOIN s ON (t.k = s.k AND t.k = s.secret AND s.b != NULL) LIST (0s) AS h",
+                    "SELECT * FROM t WINDOW JOIN s ON (t.k = s.k) RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW WHERE t.secret = 's1' PIVOT (count(s.b) FOR t.ts IN ('2024-01-01T00:00:00.0000001Z'))",
+                    "SELECT * FROM t HORIZON JOIN s s2 LIST (0s) AS h WHERE t.secret = 's1' PIVOT (count(s2.b) FOR t.ts IN ('2024-01-01T00:00:00.0000001Z'))",
+                    "SELECT t.a, l.b FROM t CROSS JOIN LATERAL (SELECT s.b FROM s LATEST ON ts PARTITION BY outer_secret) l"
+            };
+            try (SqlExecutionContext ctx = new SqlExecutionContextImpl(engine, 1).with(denySecret)) {
+                for (String sql : queries) {
+                    try (
+                            RecordCursorFactory factory = engine.select(sql, ctx);
+                            RecordCursor ignored = factory.getCursor(ctx)
+                    ) {
+                        fail("expected authorization error for: " + sql);
+                    } catch (CairoException e) {
+                        assertTrue(sql, e.isAuthorizationError());
+                        TestUtils.assertContains(e.getFlyweightMessage(), "secret");
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testLegacyPlannerReadsTableOnTheAuthorityOfTheView() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
         assertMemoryLeak(() -> {

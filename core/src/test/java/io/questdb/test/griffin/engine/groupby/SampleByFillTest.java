@@ -8,6 +8,7 @@ package io.questdb.test.griffin.engine.groupby;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -4472,6 +4473,107 @@ public class SampleByFillTest extends AbstractCairoTest {
             } catch (CairoException ex) {
                 TestUtils.assertContains(ex.getFlyweightMessage(), "breached in VirtualMemory");
                 TestUtils.assertContains(ex.getFlyweightMessage(), "(raise cairo.sql.sort.value.max.bytes)");
+            }
+        });
+    }
+
+    @Test
+    public void testNonKeyedFillGapRowsPollCircuitBreaker() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, x DOUBLE) TIMESTAMP(ts) PARTITION BY YEAR");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('2000-01-01T00:00:00.000000Z', 1.0),
+                    ('2100-01-01T00:00:00.000000Z', 2.0)
+                    """);
+            final AtomicLong clockTime = new AtomicLong(0);
+            final DefaultSqlExecutionCircuitBreakerConfiguration cbConfig = new DefaultSqlExecutionCircuitBreakerConfiguration() {
+                @Override
+                public @NotNull MillisecondClock getClock() {
+                    return clockTime::get;
+                }
+
+                @Override
+                public long getQueryTimeout() {
+                    return 1;
+                }
+            };
+            final String[] queries = {
+                    "SELECT * FROM (SELECT ts, avg(x) a FROM t SAMPLE BY 1s FILL(PREV)) WHERE a = 999.0",
+                    "SELECT * FROM (SELECT ts, avg(x) a FROM t SAMPLE BY 1s FILL(0)) WHERE a = 999.0",
+                    "SELECT * FROM (SELECT ts, avg(x) a FROM t SAMPLE BY 1s FILL(PREV) ALIGN TO FIRST OBSERVATION) WHERE a = 999.0",
+                    "SELECT * FROM (SELECT ts, avg(x) a FROM t SAMPLE BY 1s FILL(0) ALIGN TO FIRST OBSERVATION) WHERE a = 999.0",
+                    "SELECT * FROM (SELECT ts, avg(x) a FROM t SAMPLE BY 1s FILL(LINEAR)) WHERE a = 999.0"
+            };
+            try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1)) {
+                final NetworkSqlExecutionCircuitBreaker cb = new NetworkSqlExecutionCircuitBreaker(engine, cbConfig);
+                ctx.with(AllowAllSecurityContext.INSTANCE, null, null, -1, cb);
+                for (String sql : queries) {
+                    clockTime.set(0);
+                    cb.resetTimer();
+                    try (RecordCursorFactory factory = select(sql, ctx)) {
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            clockTime.set(100);
+                            cursor.hasNext();
+                            fail("expected timeout for: " + sql);
+                        } catch (CairoException e) {
+                            Assert.assertTrue(e.isInterruption());
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSymbolConstantFillNotStaticAndConsistentAcrossConsumers() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, k SYMBOL, s SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('2025-01-01T00:00:00.000000Z', 'k1', 'alpha'),
+                    ('2025-01-01T02:00:00.000000Z', 'k1', 'beta')
+                    """);
+            final String[] shapes = {
+                    "SELECT ts, k, first(s) AS f FROM t SAMPLE BY 1h FILL('missing')",
+                    "SELECT ts, first(s) AS f FROM t SAMPLE BY 1h FILL('missing')",
+                    "SELECT ts, first(s) AS f FROM t SAMPLE BY 1h FILL('missing') ALIGN TO FIRST OBSERVATION"
+            };
+            for (String shape : shapes) {
+                try (
+                        RecordCursorFactory factory = select(shape);
+                        RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+                ) {
+                    final int col = factory.getMetadata().getColumnIndex("f");
+                    Assert.assertFalse(shape, factory.getMetadata().isSymbolTableStatic(col));
+                    Assert.assertNull(shape, cursor.getSymbolTable(col).getStaticSymbolTable());
+                    Assert.assertFalse(shape, cursor.getSymbolTable(col).supportsKeyValueAccess());
+                }
+                assertQuery("SELECT ts, f FROM (" + shape + ") WHERE f = 'missing'")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .noRandomAccess()
+                        .returns("""
+                                ts\tf
+                                2025-01-01T01:00:00.000000Z\tmissing
+                                """);
+                assertQuery("SELECT ts, f FROM (" + shape + ") WHERE f = 'alpha'")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .noRandomAccess()
+                        .returns("""
+                                ts\tf
+                                2025-01-01T00:00:00.000000Z\talpha
+                                """);
+                assertQuery("SELECT f, count() c FROM (" + shape + ") GROUP BY f ORDER BY f")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                f\tc
+                                alpha\t1
+                                beta\t1
+                                missing\t1
+                                """);
             }
         });
     }
