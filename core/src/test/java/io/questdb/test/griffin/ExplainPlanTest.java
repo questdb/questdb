@@ -4582,8 +4582,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             SelectedRecord
                                 Hash Join Light
                                   condition: b.order_id=a.order_id
-                                    Async Filter workers: 1
-                                      filter: order_id=rnd_uuid4()
+                                    Filter filter: order_id=rnd_uuid4()
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: uuid_a
@@ -10219,8 +10218,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery("select * from tab where ts > sysdate()")
                 .ddl("create table tab ( l long, ts timestamp) timestamp(ts);")
                 .assertsPlan("""
-                        Async Filter workers: 1
-                          filter: sysdate()<ts
+                        Filter filter: sysdate()<ts
                             PageFrame
                                 Row forward scan
                                 Frame forward scan on: tab
@@ -10232,8 +10230,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery("select * from tab where ts > systimestamp()")
                 .ddl("create table tab ( l long, ts timestamp) timestamp(ts);")
                 .assertsPlan("""
-                        Async Filter workers: 1
-                          filter: systimestamp()<ts
+                        Filter filter: systimestamp()<ts
                             PageFrame
                                 Row forward scan
                                 Frame forward scan on: tab
@@ -12241,14 +12238,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         """);
     }
 
-    @Test // jit is not because rnd_long() value is not stable
+    @Test // unstable rnd_long() stays on serial filter (neither JIT nor parallel)
     public void testSelectWithNonJittedFilter4() throws Exception {
-        // Async filter function doesn't support memoization.
         assertQuery("select * from tab where l = rnd_long() ")
                 .ddl("create table tab ( l long, ts timestamp);")
                 .assertsPlan("""
-                        Async Filter workers: 1
-                          filter: l=rnd_long()
+                        Filter filter: l=rnd_long()
                             PageFrame
                                 Row forward scan
                                 Frame forward scan on: tab

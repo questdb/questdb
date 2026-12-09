@@ -47,6 +47,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.engine.functions.BinFunction;
+import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.ByteFunction;
 import io.questdb.griffin.engine.functions.DateFunction;
@@ -135,6 +136,166 @@ import static io.questdb.cairo.ColumnType.OVERLOAD_NONE;
 import static org.junit.Assert.*;
 
 public class FunctionParserTest extends BaseFunctionFactoryTest {
+
+    @Test
+    public void testBinaryFunctionIsRuntimeConstantLinearOnDeepChains() {
+        final int depth = 50;
+        final int maxAllowedCalls = depth * 2;
+
+        // Left-associative non-constant chain with constant RHS: ((((x + 1) + 1) ...) + 1)
+        final CountingIntFunction nonConstLeaf = new CountingIntFunction(false, false, maxAllowedCalls);
+        Function leftNonConst = nonConstLeaf;
+        for (int i = 0; i < depth; i++) {
+            leftNonConst = new SimpleBinaryIntFunction(leftNonConst, IntConstant.newInstance(1));
+        }
+        assertFalse(leftNonConst.isRuntimeConstant());
+        assertEquals(1, nonConstLeaf.runtimeConstCalls);
+
+        // Left-associative runtime-constant chain with constant RHS: (((($1 + 1) + 1) ...) + 1)
+        final CountingIntFunction runtimeConstLeaf = new CountingIntFunction(false, true, maxAllowedCalls);
+        Function leftRuntimeConst = runtimeConstLeaf;
+        for (int i = 0; i < depth; i++) {
+            leftRuntimeConst = new SimpleBinaryIntFunction(leftRuntimeConst, IntConstant.newInstance(1));
+        }
+        assertTrue(leftRuntimeConst.isRuntimeConstant());
+        assertEquals(1, runtimeConstLeaf.runtimeConstCalls);
+
+        // Right-associative non-constant chain with constant LHS: (1 + (1 + ... + x))
+        final CountingIntFunction rightNonConstLeaf = new CountingIntFunction(false, false, maxAllowedCalls);
+        Function rightNonConst = rightNonConstLeaf;
+        for (int i = 0; i < depth; i++) {
+            rightNonConst = new SimpleBinaryIntFunction(IntConstant.newInstance(1), rightNonConst);
+        }
+        assertFalse(rightNonConst.isRuntimeConstant());
+        assertEquals(1, rightNonConstLeaf.runtimeConstCalls);
+
+        // Right-associative runtime-constant chain with constant LHS: (1 + (1 + ... + $1))
+        final CountingIntFunction rightRuntimeConstLeaf = new CountingIntFunction(false, true, maxAllowedCalls);
+        Function rightRuntimeConst = rightRuntimeConstLeaf;
+        for (int i = 0; i < depth; i++) {
+            rightRuntimeConst = new SimpleBinaryIntFunction(IntConstant.newInstance(1), rightRuntimeConst);
+        }
+        assertTrue(rightRuntimeConst.isRuntimeConstant());
+        assertEquals(1, rightRuntimeConstLeaf.runtimeConstCalls);
+
+        // Left-associative all-runtime-constant chain: (((($1 + $1) + $1) ...) + $1)
+        final CountingIntFunction allRcLeaf = new CountingIntFunction(false, true, maxAllowedCalls);
+        Function allRcChain = allRcLeaf;
+        for (int i = 0; i < depth; i++) {
+            allRcChain = new SimpleBinaryIntFunction(allRcChain, new CountingIntFunction(false, true, maxAllowedCalls));
+        }
+        assertTrue(allRcChain.isRuntimeConstant());
+        assertEquals(1, allRcLeaf.runtimeConstCalls);
+    }
+
+    @Test
+    public void testBinaryFunctionIsRuntimeConstantTruthTable() {
+        final Function c = new CountingIntFunction(true, false, 10);
+        final Function rc = new CountingIntFunction(false, true, 10);
+        final Function nc = new CountingIntFunction(false, false, 10);
+
+        assertFalse(new SimpleBinaryIntFunction(c, c).isRuntimeConstant());
+        assertTrue(new SimpleBinaryIntFunction(c, rc).isRuntimeConstant());
+        assertFalse(new SimpleBinaryIntFunction(c, nc).isRuntimeConstant());
+
+        assertTrue(new SimpleBinaryIntFunction(rc, c).isRuntimeConstant());
+        assertTrue(new SimpleBinaryIntFunction(rc, rc).isRuntimeConstant());
+        assertFalse(new SimpleBinaryIntFunction(rc, nc).isRuntimeConstant());
+
+        assertFalse(new SimpleBinaryIntFunction(nc, c).isRuntimeConstant());
+        assertFalse(new SimpleBinaryIntFunction(nc, rc).isRuntimeConstant());
+        assertFalse(new SimpleBinaryIntFunction(nc, nc).isRuntimeConstant());
+    }
+
+    @Test
+    public void testChainedBinaryOpsCompileFast() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE fact (id INT)");
+            execute("CREATE TABLE dim (id INT, x INT)");
+            execute("INSERT INTO fact VALUES (1), (2), (3), (4)");
+            execute("INSERT INTO dim VALUES (1, -50), (2, -49), (3, NULL), (4, 10)");
+
+            final int depth = 50;
+            final StringBuilder leftChain = new StringBuilder("d.x");
+            for (int i = 0; i < depth; i++) {
+                leftChain.append(" + 1");
+            }
+            assertQuery(
+                    "SELECT f.id, d.x FROM fact f LEFT JOIN dim d ON f.id = d.id AND (" + leftChain + ") > 0 ORDER BY f.id"
+            ).returns(
+                    """
+                            id\tx
+                            1\tnull
+                            2\t-49
+                            3\tnull
+                            4\t10
+                            """
+            );
+
+            final StringBuilder whereLeftChain = new StringBuilder("x");
+            for (int i = 0; i < depth; i++) {
+                whereLeftChain.append(" + 1");
+            }
+            assertQuery(
+                    "SELECT id, x FROM dim WHERE (" + whereLeftChain + ") > 0 ORDER BY id"
+            ).returns(
+                    """
+                            id\tx
+                            2\t-49
+                            4\t10
+                            """
+            );
+
+            final StringBuilder rightChain = new StringBuilder();
+            for (int i = 0; i < depth; i++) {
+                rightChain.append("1 + (");
+            }
+            rightChain.append("x");
+            for (int i = 0; i < depth; i++) {
+                rightChain.append(")");
+            }
+            assertQuery(
+                    "SELECT id, x FROM dim WHERE (" + rightChain + ") > 0 ORDER BY id"
+            ).returns(
+                    """
+                            id\tx
+                            2\t-49
+                            4\t10
+                            """
+            );
+
+            final StringBuilder bindChain = new StringBuilder("$1");
+            for (int i = 0; i < depth; i++) {
+                bindChain.append(" + 1");
+            }
+            bindVariableService.clear();
+            bindVariableService.setInt(0, -100);
+            assertQuery(
+                    "SELECT id, x FROM dim WHERE x > (" + bindChain + ") ORDER BY id"
+            ).returns(
+                    """
+                            id\tx
+                            2\t-49
+                            4\t10
+                            """
+            );
+
+            bindVariableService.setInt(0, -50);
+            assertQuery(
+                    "SELECT id, x FROM dim WHERE x > (" + bindChain + ") ORDER BY id"
+            ).returns(
+                    """
+                            id\tx
+                            4\t10
+                            """
+            );
+
+            bindVariableService.setInt(0, Numbers.INT_NULL);
+            assertQuery(
+                    "SELECT id, x FROM dim WHERE x > (" + bindChain + ") ORDER BY id"
+            ).returns("id\tx\n");
+        });
+    }
 
     @Test
     public void overloadFromCharToDoubleDoesNotExist() {
@@ -2812,6 +2973,63 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
         @Override
         public void toPlan(PlanSink sink) {
             sink.val("nondet_alloc()");
+        }
+    }
+
+    private static final class CountingIntFunction extends IntFunction {
+        private final boolean constant;
+        private final int maxCalls;
+        private final boolean runtimeConstant;
+        private int runtimeConstCalls;
+
+        private CountingIntFunction(boolean constant, boolean runtimeConstant, int maxCalls) {
+            this.constant = constant;
+            this.runtimeConstant = runtimeConstant;
+            this.maxCalls = maxCalls;
+        }
+
+        @Override
+        public int getInt(Record rec) {
+            return 0;
+        }
+
+        @Override
+        public boolean isConstant() {
+            return constant;
+        }
+
+        @Override
+        public boolean isRuntimeConstant() {
+            runtimeConstCalls++;
+            if (runtimeConstCalls > maxCalls) {
+                throw new AssertionError("exponential isRuntimeConstant() recursion: " + runtimeConstCalls + " calls");
+            }
+            return runtimeConstant;
+        }
+    }
+
+    private static final class SimpleBinaryIntFunction extends IntFunction implements BinaryFunction {
+        private final Function left;
+        private final Function right;
+
+        private SimpleBinaryIntFunction(Function left, Function right) {
+            this.left = left;
+            this.right = right;
+        }
+
+        @Override
+        public int getInt(Record rec) {
+            return left.getInt(rec) + right.getInt(rec);
+        }
+
+        @Override
+        public Function getLeft() {
+            return left;
+        }
+
+        @Override
+        public Function getRight() {
+            return right;
         }
     }
 }

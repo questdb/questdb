@@ -37,6 +37,7 @@ import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.BindVariableService;
+import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -52,11 +53,14 @@ import io.questdb.griffin.QueryFutureUpdateListener;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.engine.functions.regex.SymbolKeySetProvider;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestThrowingFilterFunctionFactory;
 import io.questdb.griffin.engine.join.AsyncWindowJoinFastRecordCursorFactory;
+import io.questdb.griffin.engine.table.AdaptiveSymbolPatternRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncJitFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.FilteredRecordCursorFactory;
@@ -75,6 +79,7 @@ import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimal64;
 import io.questdb.std.IntHashSet;
+import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
@@ -186,7 +191,7 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
             final TrackingBooleanFunction worker0 = new TrackingBooleanFunction(worker0Failure);
             final TrackingBooleanFunction worker1 = new TrackingBooleanFunction(worker1Failure);
             final TrackingBooleanFunction worker2 = new TrackingBooleanFunction(null);
-            final ObjList<io.questdb.cairo.sql.Function> workerFilters = new ObjList<>();
+            final ObjList<Function> workerFilters = new ObjList<>();
             workerFilters.add(worker0);
             workerFilters.add(worker1);
             workerFilters.add(worker2);
@@ -737,92 +742,97 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testNonThreadSafePostJoinFilterUsesAsyncFilter() throws Exception {
-        withPool((_, compiler, sqlExecutionContext) -> {
-            execute(
-                    compiler,
-                    "CREATE TABLE t1 (s STRING, x DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY",
-                    sqlExecutionContext
-            );
-            execute(
-                    compiler,
-                    "CREATE TABLE t2 (s STRING, y DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY",
-                    sqlExecutionContext
-            );
-            execute(
-                    compiler,
-                    """
-                            INSERT INTO t1 VALUES
-                                ('alpha', 1.0, '2024-01-01T00:00:00.000000Z'),
-                                ('beta', 2.0, '2024-01-01T00:01:00.000000Z')
-                            """,
-                    sqlExecutionContext
-            );
-            execute(
-                    compiler,
-                    "INSERT INTO t2 VALUES ('other', 10.0, '2024-01-01T00:00:30.000000Z')",
-                    sqlExecutionContext
-            );
+        TestLatchedCounterFunctionFactory.reset(null);
+        try {
+            withPool((_, compiler, sqlExecutionContext) -> {
+                execute(
+                        compiler,
+                        "CREATE TABLE t1 (s STRING, x DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY",
+                        sqlExecutionContext
+                );
+                execute(
+                        compiler,
+                        "CREATE TABLE t2 (s STRING, y DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY",
+                        sqlExecutionContext
+                );
+                execute(
+                        compiler,
+                        """
+                                INSERT INTO t1 VALUES
+                                    ('alpha', 1.0, '2024-01-01T00:00:00.000000Z'),
+                                    ('beta', 2.0, '2024-01-01T00:01:00.000000Z')
+                                """,
+                        sqlExecutionContext
+                );
+                execute(
+                        compiler,
+                        "INSERT INTO t2 VALUES ('other', 10.0, '2024-01-01T00:00:30.000000Z')",
+                        sqlExecutionContext
+                );
 
-            final String ordinaryFilterSql = """
-                    SELECT t1.s, t1.ts, sum(t2.y)
-                    FROM t1
-                    WINDOW JOIN t2 ON (0 = 1)
-                    RANGE BETWEEN 1 MINUTE PRECEDING AND 1 MINUTE FOLLOWING
-                    WHERE length(rnd_str('a', 'b')) > 0
-                    """;
-            final String runtimeConstantFilterSql = """
-                    SELECT t1.s, t1.ts, sum(t2.y)
-                    FROM t1
-                    WINDOW JOIN t2 ON (0 = 1)
-                    RANGE BETWEEN 1 MINUTE PRECEDING AND 1 MINUTE FOLLOWING
-                    WHERE now() = now()
-                    """;
-            final String nonThreadSafeFilterSql = """
-                    SELECT t1.s, t1.ts, sum(t2.y)
-                    FROM t1
-                    WINDOW JOIN t2 ON (0 = 1)
-                    RANGE BETWEEN 1 MINUTE PRECEDING AND 1 MINUTE FOLLOWING
-                    WHERE length((rnd_str('a', 'b'))::symbol) > 0
-                    """;
-            final String expected = """
-                    s\tts\tsum
-                    alpha\t2024-01-01T00:00:00.000000Z\tnull
-                    beta\t2024-01-01T00:01:00.000000Z\tnull
-                    """;
+                final String ordinaryFilterSql = """
+                        SELECT t1.s, t1.ts, sum(t2.y)
+                        FROM t1
+                        WINDOW JOIN t2 ON (0 = 1)
+                        RANGE BETWEEN 1 MINUTE PRECEDING AND 1 MINUTE FOLLOWING
+                        WHERE length(case when test_latched_counter() then 'a' else 'b' end) > 0
+                        """;
+                final String runtimeConstantFilterSql = """
+                        SELECT t1.s, t1.ts, sum(t2.y)
+                        FROM t1
+                        WINDOW JOIN t2 ON (0 = 1)
+                        RANGE BETWEEN 1 MINUTE PRECEDING AND 1 MINUTE FOLLOWING
+                        WHERE now() = now()
+                        """;
+                final String nonThreadSafeFilterSql = """
+                        SELECT t1.s, t1.ts, sum(t2.y)
+                        FROM t1
+                        WINDOW JOIN t2 ON (0 = 1)
+                        RANGE BETWEEN 1 MINUTE PRECEDING AND 1 MINUTE FOLLOWING
+                        WHERE length((case when test_latched_counter() then 'a' else 'b' end)::symbol) > 0
+                        """;
+                final String expected = """
+                        s\tts\tsum
+                        alpha\t2024-01-01T00:00:00.000000Z\tnull
+                        beta\t2024-01-01T00:01:00.000000Z\tnull
+                        """;
 
-            try (RecordCursorFactory factory = compiler.compile(ordinaryFilterSql, sqlExecutionContext).getRecordCursorFactory()) {
-                assertAsyncFilter(factory);
-            }
-            assertQuery(ordinaryFilterSql)
-                    .noLeakCheck()
-                    .withCompiler(compiler)
-                    .withContext(sqlExecutionContext)
-                    .timestamp("ts")
-                    .returns(expected);
+                try (RecordCursorFactory factory = compiler.compile(ordinaryFilterSql, sqlExecutionContext).getRecordCursorFactory()) {
+                    assertAsyncFilter(factory);
+                }
+                assertQuery(ordinaryFilterSql)
+                        .noLeakCheck()
+                        .withCompiler(compiler)
+                        .withContext(sqlExecutionContext)
+                        .timestamp("ts")
+                        .returns(expected);
 
-            try (RecordCursorFactory factory = compiler.compile(runtimeConstantFilterSql, sqlExecutionContext).getRecordCursorFactory()) {
-                Assert.assertTrue(containsFactory(factory, RuntimeConstGateRecordCursorFactory.class));
-                Assert.assertFalse(containsFactory(factory, AsyncFilteredRecordCursorFactory.class));
-                Assert.assertFalse(containsFactory(factory, AsyncJitFilteredRecordCursorFactory.class));
-            }
-            assertQuery(runtimeConstantFilterSql)
-                    .noLeakCheck()
-                    .withCompiler(compiler)
-                    .withContext(sqlExecutionContext)
-                    .timestamp("ts")
-                    .expectSize()
-                    .returns(expected);
+                try (RecordCursorFactory factory = compiler.compile(runtimeConstantFilterSql, sqlExecutionContext).getRecordCursorFactory()) {
+                    Assert.assertTrue(containsFactory(factory, RuntimeConstGateRecordCursorFactory.class));
+                    Assert.assertFalse(containsFactory(factory, AsyncFilteredRecordCursorFactory.class));
+                    Assert.assertFalse(containsFactory(factory, AsyncJitFilteredRecordCursorFactory.class));
+                }
+                assertQuery(runtimeConstantFilterSql)
+                        .noLeakCheck()
+                        .withCompiler(compiler)
+                        .withContext(sqlExecutionContext)
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns(expected);
 
-            try (RecordCursorFactory factory = compiler.compile(nonThreadSafeFilterSql, sqlExecutionContext).getRecordCursorFactory()) {
-                assertAsyncFilter(factory);
-            }
-            assertQuery(nonThreadSafeFilterSql)
-                    .noLeakCheck()
-                    .withCompiler(compiler)
-                    .withContext(sqlExecutionContext)
-                    .timestamp("ts")
-                    .returns(expected);
-        });
+                try (RecordCursorFactory factory = compiler.compile(nonThreadSafeFilterSql, sqlExecutionContext).getRecordCursorFactory()) {
+                    assertAsyncFilter(factory);
+                }
+                assertQuery(nonThreadSafeFilterSql)
+                        .noLeakCheck()
+                        .withCompiler(compiler)
+                        .withContext(sqlExecutionContext)
+                        .timestamp("ts")
+                        .returns(expected);
+            });
+        } finally {
+            TestLatchedCounterFunctionFactory.reset(null);
+        }
     }
 
     @Test
@@ -1188,6 +1198,320 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                     resetTaskCapacities();
                 }, new NetworkSqlExecutionCircuitBreaker(engine, engine.getConfiguration().getCircuitBreakerConfiguration())
         );
+    }
+
+    @Test
+    public void testPreparedSymbolPatternFilterDeterminismFlags() {
+        final StubSymbolKeySetProvider detProvider = new StubSymbolKeySetProvider(false, false, true);
+        final StubSymbolKeySetProvider nonDetStableProvider = new StubSymbolKeySetProvider(true, false, true);
+        final StubSymbolKeySetProvider rndProvider = new StubSymbolKeySetProvider(true, true, false);
+        final StubSymbolKeySetProvider detResidual = new StubSymbolKeySetProvider(false, false, true);
+        final StubSymbolKeySetProvider nonDetStableResidual = new StubSymbolKeySetProvider(true, false, true);
+        final StubSymbolKeySetProvider rndResidual = new StubSymbolKeySetProvider(true, true, false);
+
+        // No residual
+        final var detOnly = new AdaptiveSymbolPatternRecordCursorFactory.PreparedSymbolPatternFilter(detProvider, null, false, 0);
+        Assert.assertFalse(detOnly.isNonDeterministic());
+        Assert.assertFalse(detOnly.isRandom());
+        Assert.assertTrue(detOnly.isStableWithinExecution());
+
+        final var nonDetProviderOnly = new AdaptiveSymbolPatternRecordCursorFactory.PreparedSymbolPatternFilter(nonDetStableProvider, null, false, 0);
+        Assert.assertTrue(nonDetProviderOnly.isNonDeterministic());
+        Assert.assertFalse(nonDetProviderOnly.isRandom());
+        Assert.assertTrue(nonDetProviderOnly.isStableWithinExecution());
+
+        final var rndProviderOnly = new AdaptiveSymbolPatternRecordCursorFactory.PreparedSymbolPatternFilter(rndProvider, null, false, 0);
+        Assert.assertTrue(rndProviderOnly.isNonDeterministic());
+        Assert.assertTrue(rndProviderOnly.isRandom());
+        Assert.assertFalse(rndProviderOnly.isStableWithinExecution());
+
+        // With residual
+        final var bothDet = new AdaptiveSymbolPatternRecordCursorFactory.PreparedSymbolPatternFilter(detProvider, detResidual, false, 0);
+        Assert.assertFalse(bothDet.isNonDeterministic());
+        Assert.assertFalse(bothDet.isRandom());
+        Assert.assertTrue(bothDet.isStableWithinExecution());
+
+        final var nonDetRes = new AdaptiveSymbolPatternRecordCursorFactory.PreparedSymbolPatternFilter(detProvider, nonDetStableResidual, false, 0);
+        Assert.assertTrue(nonDetRes.isNonDeterministic());
+        Assert.assertFalse(nonDetRes.isRandom());
+        Assert.assertTrue(nonDetRes.isStableWithinExecution());
+
+        final var rndRes = new AdaptiveSymbolPatternRecordCursorFactory.PreparedSymbolPatternFilter(detProvider, rndResidual, false, 0);
+        Assert.assertTrue(rndRes.isNonDeterministic());
+        Assert.assertTrue(rndRes.isRandom());
+        Assert.assertFalse(rndRes.isStableWithinExecution());
+    }
+
+    @Test
+    public void testToTopDrainsFramesBeforeResettingOwnerAndWorkerFilters() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 50);
+        // Case 1: workers=0 (no worker pool; owner drains dispatched frames locally in frameSequence.toTop()).
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x AS (SELECT x AS id, timestamp_sequence(0, 1_000_000L) ts FROM long_sequence(1000)) TIMESTAMP(ts)");
+            final ToTopOrderTrackingFunction ownerFilter = new ToTopOrderTrackingFunction();
+            try (
+                    SqlCompiler compiler = engine.getSqlCompiler();
+                    RecordCursorFactory base = compiler.compile("x", sqlExecutionContext).getRecordCursorFactory();
+                    AsyncFilteredRecordCursorFactory factory = new AsyncFilteredRecordCursorFactory(
+                            engine,
+                            configuration,
+                            engine.getMessageBus(),
+                            base,
+                            ownerFilter,
+                            new IntHashSet(),
+                            () -> new PageFrameReduceTask(configuration, MemoryTag.NATIVE_OFFLOAD),
+                            null,
+                            ExpressionNode.FACTORY.newInstance(),
+                            null,
+                            0,
+                            0,
+                            false
+                    );
+                    RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+            ) {
+                Assert.assertTrue(cursor.hasNext());
+                cursor.toTop();
+                Assert.assertEquals(1, ownerFilter.toTopCount.get());
+                Assert.assertEquals(0, ownerFilter.evalCountSinceToTop.get());
+
+                int rowCount = 0;
+                while (cursor.hasNext()) {
+                    rowCount++;
+                }
+                Assert.assertEquals(1000, rowCount);
+            }
+            execute("DROP TABLE x");
+            resetTaskCapacities();
+        });
+
+        // Case 2: workers=4 with perWorkerFilters (workers + owner drain frames before owner and worker toTop()).
+        withPool((engine, compiler, sqlExecutionContext) -> {
+            execute(
+                    compiler,
+                    "CREATE TABLE x AS (SELECT x AS id, timestamp_sequence(0, 1_000_000L) ts FROM long_sequence(1000)) TIMESTAMP(ts)",
+                    sqlExecutionContext
+            );
+
+            final ToTopOrderTrackingFunction ownerFilter = new ToTopOrderTrackingFunction();
+            final ObjList<Function> workerFilters = new ObjList<>();
+            final ObjList<ToTopOrderTrackingFunction> trackedWorkerFilters = new ObjList<>();
+            for (int i = 0; i < 4; i++) {
+                final ToTopOrderTrackingFunction wf = new ToTopOrderTrackingFunction();
+                workerFilters.add(wf);
+                trackedWorkerFilters.add(wf);
+            }
+
+            try (
+                    RecordCursorFactory base = compiler.compile("x", sqlExecutionContext).getRecordCursorFactory();
+                    AsyncFilteredRecordCursorFactory factory = new AsyncFilteredRecordCursorFactory(
+                            engine,
+                            configuration,
+                            engine.getMessageBus(),
+                            base,
+                            ownerFilter,
+                            new IntHashSet(),
+                            () -> new PageFrameReduceTask(configuration, MemoryTag.NATIVE_OFFLOAD),
+                            workerFilters,
+                            ExpressionNode.FACTORY.newInstance(),
+                            null,
+                            0,
+                            4,
+                            false
+                    );
+                    RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+            ) {
+                // Consume a single row so additional frames remain dispatched/in-flight.
+                Assert.assertTrue(cursor.hasNext());
+                cursor.toTop();
+
+                // After toTop() returns, all pass-1 frames must already have drained BEFORE toTop() ran,
+                // so neither the owner filter nor any worker filter has evaluated any row since toTop().
+                Assert.assertEquals(1, ownerFilter.toTopCount.get());
+                Assert.assertEquals(0, ownerFilter.evalCountSinceToTop.get());
+                for (int i = 0; i < trackedWorkerFilters.size(); i++) {
+                    final ToTopOrderTrackingFunction wf = trackedWorkerFilters.getQuick(i);
+                    Assert.assertEquals("worker filter " + i + " must receive toTop()", 1, wf.toTopCount.get());
+                    Assert.assertEquals("worker filter " + i + " must not run pass-1 rows after toTop()", 0, wf.evalCountSinceToTop.get());
+                }
+
+                // Pass 2 must return all 1000 rows cleanly.
+                int rowCount = 0;
+                while (cursor.hasNext()) {
+                    rowCount++;
+                }
+                Assert.assertEquals(1000, rowCount);
+            }
+            execute("DROP TABLE x");
+            resetTaskCapacities();
+        });
+    }
+
+    @Test
+    public void testUnstableFiltersFallBackToSerialFilter() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 100);
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        withPool((_, compiler, sqlExecutionContext) -> {
+            execute(
+                    compiler,
+                    """
+                            CREATE TABLE a AS (
+                                SELECT
+                                    x AS id,
+                                    rnd_symbol('alpha', 'beta', 'gamma', 'delta') AS sym,
+                                    timestamp_sequence('2020-01-01T00:00:00.000000Z', 1_000_000L) AS t,
+                                    timestamp_sequence('2020-01-01T00:00:00.000000Z', 1_000_000L) AS t2,
+                                    cast(timestamp_sequence('2020-01-01T00:00:00.000000Z', 1_000_000L) AS DATE) AS d
+                                FROM long_sequence(500)
+                            ) TIMESTAMP(t) PARTITION BY DAY
+                            """,
+                    sqlExecutionContext
+            );
+            execute(compiler, "ALTER TABLE a ALTER COLUMN sym ADD INDEX", sqlExecutionContext);
+            execute(
+                    compiler,
+                    """
+                            CREATE TABLE b AS (
+                                SELECT
+                                    x AS id,
+                                    x * 2 AS v,
+                                    timestamp_sequence('2020-01-01T00:00:00.000000Z', 1_000_000L) AS t
+                                FROM long_sequence(500)
+                            ) TIMESTAMP(t) PARTITION BY DAY
+                            """,
+                    sqlExecutionContext
+            );
+            execute(
+                    compiler,
+                    """
+                            CREATE TABLE cov (
+                                ts TIMESTAMP,
+                                sym SYMBOL INDEX TYPE POSTING INCLUDE (s),
+                                s STRING
+                            ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                            """,
+                    sqlExecutionContext
+            );
+            execute(
+                    compiler,
+                    """
+                            INSERT INTO cov VALUES
+                                ('2020-01-01T00:00:00.000000Z', 'alpha', 'aa'),
+                                ('2020-01-01T00:01:00.000000Z', 'beta', 'bbb'),
+                                ('2020-01-01T00:02:00.000000Z', 'alpha', 'cccc')
+                            """,
+                    sqlExecutionContext
+            );
+
+            sqlExecutionContext.setParallelFilterEnabled(true);
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                sqlExecutionContext.setJitMode(jitMode);
+
+                // 1. Single-table WHERE with unstable functions must not use async filter.
+                final String[] unstableQueries = {
+                        "SELECT id FROM a WHERE t > rnd_timestamp('2020-01-01', '2020-01-02', 0)",
+                        "SELECT id FROM a WHERE t > timestamp_shuffle('2020-01-01', '2020-01-02')",
+                        "SELECT id FROM a WHERE t < systimestamp()",
+                        "SELECT id FROM a WHERE d < sysdate()",
+                        "SELECT id FROM a WHERE t > timestamp_sequence('2020-01-01', 1000)",
+                        "SELECT id FROM a WHERE t2 IN rnd_interval()",
+                        "SELECT id FROM a WHERE rnd_boolean()",
+                        // 2. Post-join WHERE with column reference + unstable filter.
+                        "SELECT a.id FROM a JOIN b ON a.id = b.id WHERE a.t > rnd_timestamp('2020-01-01', '2020-01-02', 0)",
+                        // 3. Post-join WHERE with no column reference (routed to postJoinWhereClause),
+                        //    including WINDOW JOIN ON false whose ExtraNullColumnCursorFactory supports page frames.
+                        "SELECT a.id FROM a JOIN b ON a.id = b.id WHERE rnd_boolean()",
+                        "SELECT a.id, avg(b.v) FROM a WINDOW JOIN b ON false RANGE BETWEEN 1 SECOND PRECEDING AND 1 SECOND FOLLOWING WHERE rnd_boolean()",
+                        // 4. Symbol pattern index (non-covering and covering) with unstable residuals.
+                        "SELECT id FROM a WHERE sym ~ 'a.*' AND t < systimestamp()",
+                        "SELECT id FROM a WHERE sym ~ 'a.*' AND t > timestamp_shuffle('2020-01-01', '2020-01-02')",
+                        "SELECT s FROM cov WHERE sym ~ 'a.*' AND rnd_boolean()",
+                        // 5. Covering index with unstable residual.
+                        "SELECT s FROM cov WHERE sym = 'alpha' AND rnd_boolean()",
+                        "SELECT s FROM cov WHERE sym = 'alpha' AND ts < systimestamp()",
+                        // 6. today() with an unstable timezone expression must stay serial.
+                        "SELECT id FROM a WHERE t2 IN today(rnd_str(3, 3, 0))",
+                };
+                for (String sql : unstableQueries) {
+                    try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                        Assert.assertFalse("must not use AsyncFilteredRecordCursorFactory for: " + sql,
+                                containsFactoryTree(factory, AsyncFilteredRecordCursorFactory.class));
+                        Assert.assertFalse("must not use AsyncJitFilteredRecordCursorFactory for: " + sql,
+                                containsFactoryTree(factory, AsyncJitFilteredRecordCursorFactory.class));
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            while (cursor.hasNext()) {
+                                // drain cleanly
+                            }
+                        }
+                    }
+                }
+
+                // 7. Stable filters (including stable non-deterministic ones) must still use async filter
+                //    across single-table, symbol-pattern (non-covering and covering), and covering-index paths.
+                sqlExecutionContext.getBindVariableService().clear();
+                sqlExecutionContext.getBindVariableService().setTimestamp(0, 0L);
+                final String[] stableQueries = {
+                        "SELECT id FROM a WHERE t2 > now()",
+                        "SELECT id FROM a WHERE t2 > $1",
+                        "SELECT id FROM a WHERE t2 IN today()",
+                        "SELECT id FROM a WHERE t2 IN today('UTC')",
+                        "SELECT id FROM a WHERE sym ~ 'a.*' AND id > 10",
+                        "SELECT s FROM cov WHERE sym ~ 'a.*' AND length(s) > 0",
+                        "SELECT s FROM cov WHERE sym = 'alpha' AND length(s) > 0",
+                };
+                for (String sql : stableQueries) {
+                    try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                        final boolean isAsync = containsFactoryTree(factory, AsyncFilteredRecordCursorFactory.class)
+                                || containsFactoryTree(factory, AsyncJitFilteredRecordCursorFactory.class);
+                        Assert.assertTrue("stable filter must still use async filter for: " + sql, isAsync);
+                    }
+                }
+            }
+
+            // 8. With parallel filter disabled, even stable queries stay serial.
+            sqlExecutionContext.setParallelFilterEnabled(false);
+            TestLatchedCounterFunctionFactory.reset(null);
+            try {
+                for (String sql : new String[]{
+                        "SELECT id FROM a WHERE t2 > now()",
+                        "SELECT a.id, avg(b.v) FROM a WINDOW JOIN b ON false RANGE BETWEEN 1 SECOND PRECEDING AND 1 SECOND FOLLOWING WHERE test_latched_counter()",
+                        "SELECT id FROM a WHERE sym ~ 'a.*' AND id > 10",
+                        "SELECT s FROM cov WHERE sym ~ 'a.*' AND length(s) > 0",
+                        "SELECT s FROM cov WHERE sym = 'alpha' AND length(s) > 0",
+                }) {
+                    try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                        Assert.assertFalse("must not use AsyncFilteredRecordCursorFactory when disabled: " + sql,
+                                containsFactoryTree(factory, AsyncFilteredRecordCursorFactory.class));
+                        Assert.assertFalse("must not use AsyncJitFilteredRecordCursorFactory when disabled: " + sql,
+                                containsFactoryTree(factory, AsyncJitFilteredRecordCursorFactory.class));
+                    }
+                }
+            } finally {
+                TestLatchedCounterFunctionFactory.reset(null);
+            }
+            resetTaskCapacities();
+        });
+    }
+
+    private static boolean containsFactoryTree(RecordCursorFactory factory, Class<?> factoryClass) {
+        while (factory != null) {
+            if (factoryClass.isInstance(factory)) {
+                return true;
+            }
+            if (factory instanceof AdaptiveSymbolPatternRecordCursorFactory adaptive) {
+                // Also inspect delegates via plan text when AdaptiveSymbolPatternRecordCursorFactory wraps scanDelegate.
+                final TextPlanSink sink = new TextPlanSink();
+                adaptive.toPlan(sink);
+                final String planText = sink.getSink().toString();
+                if (factoryClass == AsyncFilteredRecordCursorFactory.class && planText.contains("Async Filter")) {
+                    return true;
+                }
+                if (factoryClass == AsyncJitFilteredRecordCursorFactory.class && planText.contains("Async JIT Filter")) {
+                    return true;
+                }
+            }
+            factory = factory.getBaseFactory();
+        }
+        return false;
     }
 
     private static void assertAsyncFilter(RecordCursorFactory factory) {
@@ -2051,6 +2375,65 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
             if (failure != null) {
                 throw failure;
             }
+        }
+    }
+
+    private static final class ToTopOrderTrackingFunction extends BooleanFunction {
+        private final AtomicInteger evalCountSinceToTop = new AtomicInteger();
+        private final AtomicInteger toTopCount = new AtomicInteger();
+
+        @Override
+        public boolean getBool(Record rec) {
+            evalCountSinceToTop.incrementAndGet();
+            return true;
+        }
+
+        @Override
+        public boolean isThreadSafe() {
+            return false;
+        }
+
+        @Override
+        public void toTop() {
+            toTopCount.incrementAndGet();
+            evalCountSinceToTop.set(0);
+        }
+    }
+
+    private static final class StubSymbolKeySetProvider extends BooleanFunction implements SymbolKeySetProvider {
+        private final boolean isNonDeterministic;
+        private final boolean isRandom;
+        private final boolean isStable;
+
+        private StubSymbolKeySetProvider(boolean isNonDeterministic, boolean isRandom, boolean isStable) {
+            this.isNonDeterministic = isNonDeterministic;
+            this.isRandom = isRandom;
+            this.isStable = isStable;
+        }
+
+        @Override
+        public boolean getBool(Record rec) {
+            return true;
+        }
+
+        @Override
+        public IntList getMatchedSymbolKeys() {
+            return new IntList();
+        }
+
+        @Override
+        public boolean isNonDeterministic() {
+            return isNonDeterministic;
+        }
+
+        @Override
+        public boolean isRandom() {
+            return isRandom;
+        }
+
+        @Override
+        public boolean isStableWithinExecution() {
+            return isStable;
         }
     }
 }

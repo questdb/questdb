@@ -37,6 +37,8 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
+import io.questdb.jit.JitUtil;
 import io.questdb.std.Chars;
 import io.questdb.std.Files;
 import io.questdb.std.Numbers;
@@ -9730,30 +9732,96 @@ public class JoinTest extends AbstractCairoTest {
     public void testSpliceJoinCoveringIndexSideKeepsParallelFilter() throws Exception {
         // A covering-index scan offers page frames but no random access. The parallel filter above the ORDER BY
         // reads those page frames and supplies the random access, so ORDER BY keeps skipping its sort.
-        assertMemoryLeak(() -> {
-            createRowIdJoinTables();
-            final String splice = "SELECT * FROM (SELECT * FROM %s WHERE rnd_double() < 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)";
-            final String rows = queryResult(splice.formatted("(SELECT ts, sym, price FROM trades WHERE sym = 'A' ORDER BY ts)"));
-            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
-                sqlExecutionContext.setJitMode(jitMode);
-                assertQuery(splice.formatted("(SELECT ts, sym, price FROM ci WHERE sym = 'A' ORDER BY ts)"))
+        // An unstable filter above the ORDER BY falls back to serial Filter and materializes random access.
+        TestLatchedCounterFunctionFactory.reset(null);
+        try {
+            assertMemoryLeak(() -> {
+                createRowIdJoinTables();
+                final String splice = "SELECT * FROM (SELECT * FROM %s WHERE test_latched_counter()) w SPLICE JOIN quotes q ON (w.sym = q.sym)";
+                final String rows = queryResult(splice.formatted("(SELECT ts, sym, price FROM trades WHERE sym = 'A' ORDER BY ts)"));
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    sqlExecutionContext.setJitMode(jitMode);
+                    assertQuery(splice.formatted("(SELECT ts, sym, price FROM ci WHERE sym = 'A' ORDER BY ts)"))
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .withPlan("""
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Async Filter workers: 1
+                                              filter: test_latched_counter()
+                                                CoveringIndex on: sym with: ts, price
+                                                  filter: sym='A'
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: quotes
+                                    """)
+                            .returns(rows);
+                }
+
+                // Parallel filter above ORDER BY over multi-key CoveringIndex and plain table (JIT path).
+                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+                final String jitSplice = "SELECT * FROM (SELECT * FROM %s WHERE price > 0) w SPLICE JOIN quotes q ON (w.sym = q.sym)";
+                final String allRows = queryResult(jitSplice.formatted("(SELECT ts, sym, price FROM trades ORDER BY ts)"));
+                assertQuery(jitSplice.formatted("(SELECT ts, sym, price FROM ci WHERE sym IN ('A', 'B') ORDER BY ts)"))
                         .noLeakCheck()
                         .noRandomAccess()
-                        .withPlan("""
-                                SelectedRecord
-                                    Splice Join
-                                      condition: q.sym=w.sym
-                                        Async Filter workers: 1
-                                          filter: rnd_double()<2
-                                            CoveringIndex on: sym with: ts, price
-                                              filter: sym='A'
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: quotes
-                                """)
+                        .withPlanContaining("Splice Join", "Async Filter", "CoveringIndex")
+                        .returns(allRows);
+
+                // Plain table ORDER BY ts (followedOrderByAdvice() == true, random access already supported).
+                assertQuery(jitSplice.formatted("(SELECT ts, sym, price FROM trades ORDER BY ts)"))
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining("Splice Join", JitUtil.isJitSupported() ? "Async JIT Filter" : "Async Filter")
+                        .returns(allRows);
+
+                // Standalone ORDER BY ts DESC outside a row-id join (followedOrderByAdvice() == true, rowIdOrderByModel == null).
+                assertQuery("SELECT ts, sym, price FROM trades ORDER BY ts DESC")
+                        .noLeakCheck()
+                        .timestampDesc("ts")
+                        .expectSize()
+                        .returns("""
+                                ts\tsym\tprice
+                                2024-01-02T09:00:00.000000Z\tA\t5.0
+                                2024-01-01T09:00:10.000000Z\tA\t3.0
+                                2024-01-01T09:00:00.000000Z\tA\t1.0
+                                2024-01-01T08:00:05.000000Z\tB\t4.0
+                                2024-01-01T08:00:00.000000Z\tB\t2.0
+                                """);
+
+                // Stream GROUP BY (SAMPLE BY) wrapped in ORDER BY ts under WHERE (no random access and no page frames).
+                final String streamGroupBySplice = "SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT ts, count() c FROM trades SAMPLE BY 1s) ORDER BY ts) WHERE c > 0) w SPLICE JOIN quotes q";
+                assertQuery(streamGroupBySplice)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining("Splice Join", "Stream Group By")
+                        .returns(queryResult("SELECT * FROM (SELECT ts, count() c FROM trades SAMPLE BY 1s) w SPLICE JOIN quotes q"));
+
+                final String unstableSplice = "SELECT * FROM (SELECT * FROM %s WHERE rnd_double() < 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)";
+                assertQuery(unstableSplice.formatted("(SELECT ts, sym, price FROM ci WHERE sym = 'A' ORDER BY ts)"))
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining("Splice Join", "Filter filter: rnd_double()<2", "Materialize", "CoveringIndex")
                         .returns(rows);
-            }
-        });
+
+                final String runtimeConstSplice = "SELECT * FROM (SELECT * FROM %s WHERE now() > '1970-01-01') w SPLICE JOIN quotes q ON (w.sym = q.sym)";
+                assertQuery(runtimeConstSplice.formatted("(SELECT ts, sym, price FROM ci WHERE sym = 'A' ORDER BY ts)"))
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining("Splice Join", "Filter filter: 1970-01-01T00:00:00.000000Z<now()", "Materialize", "CoveringIndex")
+                        .returns(rows);
+
+                final String constTrueSplice = "SELECT * FROM (SELECT * FROM %s WHERE 1 = 1) w SPLICE JOIN quotes q ON (w.sym = q.sym)";
+                assertQuery(constTrueSplice.formatted("(SELECT ts, sym, price FROM ci WHERE sym = 'A' ORDER BY ts)"))
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining("Splice Join", "Materialize", "CoveringIndex")
+                        .returns(rows);
+            });
+        } finally {
+            TestLatchedCounterFunctionFactory.reset(null);
+        }
     }
 
     @Test

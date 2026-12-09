@@ -33,6 +33,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.QueryProgress;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestWorkerCloneFunctionFactory;
 import io.questdb.griffin.engine.table.AsyncHorizonJoinNotKeyedRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHorizonJoinProjectionRecordCursorFactory;
@@ -460,35 +461,40 @@ public class HorizonJoinTest extends AbstractCairoTest {
         // A covering-index scan offers page frames but no random access. A parallel filter above the ORDER BY reads
         // those page frames and supplies the random access, and the parallel HORIZON JOIN reads them itself, so
         // ORDER BY keeps skipping its sort under both.
-        assertMemoryLeak(() -> {
-            createRowIdJoinTables();
-            final String horizon = "SELECT h.offset, w.sym, count() c, sum(w.price) sp, avg(q.bid) ab FROM %s w " +
-                    "HORIZON JOIN quotes q ON (w.sym = q.sym) LIST (0s, 1s) AS h ORDER BY 1, 2";
-            // The trades of A cost 1.0, 3.0 and 5.0 and see the quotes 100, 102 and 104 at offset 0, one more at 1s.
-            final String expected = "offset\tsym\tc\tsp\tab\n" +
-                    "0\tA\t3\t9.0\t102.0\n" +
-                    oneSecondOffset() + "\tA\t3\t9.0\t103.0\n";
-            final String filtered = "(SELECT * FROM (SELECT ts, sym, price FROM %s WHERE sym = 'A' ORDER BY ts) WHERE rnd_double() < 2)";
-            for (boolean isParallel : new boolean[]{false, true}) {
-                sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
-                assertQuery(horizon.formatted(filtered.formatted("ci")))
+        TestLatchedCounterFunctionFactory.reset(null);
+        try {
+            assertMemoryLeak(() -> {
+                createRowIdJoinTables();
+                final String horizon = "SELECT h.offset, w.sym, count() c, sum(w.price) sp, avg(q.bid) ab FROM %s w " +
+                        "HORIZON JOIN quotes q ON (w.sym = q.sym) LIST (0s, 1s) AS h ORDER BY 1, 2";
+                // The trades of A cost 1.0, 3.0 and 5.0 and see the quotes 100, 102 and 104 at offset 0, one more at 1s.
+                final String expected = "offset\tsym\tc\tsp\tab\n" +
+                        "0\tA\t3\t9.0\t102.0\n" +
+                        oneSecondOffset() + "\tA\t3\t9.0\t103.0\n";
+                final String filtered = "(SELECT * FROM (SELECT ts, sym, price FROM %s WHERE sym = 'A' ORDER BY ts) WHERE test_latched_counter())";
+                for (boolean isParallel : new boolean[]{false, true}) {
+                    sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
+                    assertQuery(horizon.formatted(filtered.formatted("ci")))
+                            .noLeakCheck()
+                            .sizeMayVary()
+                            .withPlanContaining("Horizon Join", "SelectedRecord", "Async Filter", "CoveringIndex")
+                            .withPlanNotContaining("Async Horizon Join", "keys: [ts]")
+                            .returns(expected);
+                    assertSqlCursors(horizon.formatted(filtered.formatted("trades")), horizon.formatted(filtered.formatted("ci")));
+                }
+                sqlExecutionContext.setParallelHorizonJoinEnabled(true);
+                final String sorted = "(SELECT ts, sym, price FROM %s WHERE sym = 'A' ORDER BY ts)";
+                assertQuery(horizon.formatted(sorted.formatted("ci")))
                         .noLeakCheck()
                         .sizeMayVary()
-                        .withPlanContaining("Horizon Join", "SelectedRecord", "Async Filter", "CoveringIndex")
-                        .withPlanNotContaining("Async Horizon Join", "keys: [ts]")
+                        .withPlanContaining("Async Horizon Join", "CoveringIndex")
+                        .withPlanNotContaining("keys: [ts]")
                         .returns(expected);
-                assertSqlCursors(horizon.formatted(filtered.formatted("trades")), horizon.formatted(filtered.formatted("ci")));
-            }
-            sqlExecutionContext.setParallelHorizonJoinEnabled(true);
-            final String sorted = "(SELECT ts, sym, price FROM %s WHERE sym = 'A' ORDER BY ts)";
-            assertQuery(horizon.formatted(sorted.formatted("ci")))
-                    .noLeakCheck()
-                    .sizeMayVary()
-                    .withPlanContaining("Async Horizon Join", "CoveringIndex")
-                    .withPlanNotContaining("keys: [ts]")
-                    .returns(expected);
-            assertSqlCursors(horizon.formatted(sorted.formatted("trades")), horizon.formatted(sorted.formatted("ci")));
-        });
+                assertSqlCursors(horizon.formatted(sorted.formatted("trades")), horizon.formatted(sorted.formatted("ci")));
+            });
+        } finally {
+            TestLatchedCounterFunctionFactory.reset(null);
+        }
     }
 
     @Test
@@ -9760,76 +9766,81 @@ public class HorizonJoinTest extends AbstractCairoTest {
         // supplies the random access SPLICE JOIN needs, even with a LIMIT or a set operation above the WHERE. A
         // LIMIT or a VIRTUAL projection between the ORDER BY and its reader offers no page frames, so ORDER BY
         // keeps its sort there, and so it does without parallel filters.
-        assertMemoryLeak(() -> {
-            createRowIdJoinTables();
-            final String splice = "SELECT * FROM %s w SPLICE JOIN quotes q ON (w.sym = q.sym)";
-            final String limited = "(SELECT * FROM (SELECT ts, sym, price FROM %s WHERE sym = 'A' ORDER BY ts) WHERE rnd_double() < 2 LIMIT 2)";
-            final String excepted = "(SELECT * FROM (SELECT ts, sym, price FROM %s WHERE sym = 'A' ORDER BY ts) WHERE rnd_double() < 2 " +
-                    "EXCEPT SELECT ts, sym, price FROM trades WHERE price > 4.5)";
-            final String limitedRows = queryResult(splice.formatted(limited.formatted("trades")));
-            final String exceptedRows = queryResult(splice.formatted(excepted.formatted("trades")));
-            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
-                sqlExecutionContext.setJitMode(jitMode);
+        TestLatchedCounterFunctionFactory.reset(null);
+        try {
+            assertMemoryLeak(() -> {
+                createRowIdJoinTables();
+                final String splice = "SELECT * FROM %s w SPLICE JOIN quotes q ON (w.sym = q.sym)";
+                final String limited = "(SELECT * FROM (SELECT ts, sym, price FROM %s WHERE sym = 'A' ORDER BY ts) WHERE test_latched_counter() LIMIT 2)";
+                final String excepted = "(SELECT * FROM (SELECT ts, sym, price FROM %s WHERE sym = 'A' ORDER BY ts) WHERE test_latched_counter() " +
+                        "EXCEPT SELECT ts, sym, price FROM trades WHERE price > 4.5)";
+                final String limitedRows = queryResult(splice.formatted(limited.formatted("trades")));
+                final String exceptedRows = queryResult(splice.formatted(excepted.formatted("trades")));
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    sqlExecutionContext.setJitMode(jitMode);
+                    assertQuery(splice.formatted(limited.formatted("ci")))
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .withPlan("""
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Async Filter workers: 1
+                                              limit: 2
+                                              filter: test_latched_counter()
+                                                CoveringIndex on: sym with: ts, price
+                                                  filter: sym='A'
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: quotes
+                                    """)
+                            .returns(limitedRows);
+                    assertQuery(splice.formatted(excepted.formatted("ci")))
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .withPlanContaining("Except", "Async Filter workers: 1\n              filter: test_latched_counter()\n                CoveringIndex")
+                            .withPlanNotContaining("keys: [ts]")
+                            .returns(exceptedRows);
+                }
+                sqlExecutionContext.setParallelFilterEnabled(false);
                 assertQuery(splice.formatted(limited.formatted("ci")))
                         .noLeakCheck()
                         .noRandomAccess()
-                        .withPlan("""
-                                SelectedRecord
-                                    Splice Join
-                                      condition: q.sym=w.sym
-                                        Async Filter workers: 1
-                                          limit: 2
-                                          filter: rnd_double()<2
-                                            CoveringIndex on: sym with: ts, price
-                                              filter: sym='A'
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: quotes
-                                """)
+                        .withPlanContaining("Limit", "Filter filter: test_latched_counter()", "Encode sort\n", "keys: [ts]", "CoveringIndex")
                         .returns(limitedRows);
                 assertQuery(splice.formatted(excepted.formatted("ci")))
                         .noLeakCheck()
                         .noRandomAccess()
-                        .withPlanContaining("Except", "Async Filter workers: 1\n              filter: rnd_double()<2\n                CoveringIndex")
-                        .withPlanNotContaining("keys: [ts]")
+                        .withPlanContaining("Except", "Filter filter: test_latched_counter()", "Encode sort\n", "keys: [ts]", "CoveringIndex")
                         .returns(exceptedRows);
-            }
-            sqlExecutionContext.setParallelFilterEnabled(false);
-            assertQuery(splice.formatted(limited.formatted("ci")))
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .withPlanContaining("Limit", "Filter filter: rnd_double()<2", "Encode sort\n", "keys: [ts]", "CoveringIndex")
-                    .returns(limitedRows);
-            assertQuery(splice.formatted(excepted.formatted("ci")))
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .withPlanContaining("Except", "Filter filter: rnd_double()<2", "Encode sort\n", "keys: [ts]", "CoveringIndex")
-                    .returns(exceptedRows);
-            sqlExecutionContext.setParallelFilterEnabled(true);
+                sqlExecutionContext.setParallelFilterEnabled(true);
 
-            sqlExecutionContext.setParallelHorizonJoinEnabled(true);
-            final String horizon = "SELECT h.offset, w.sym, count() c, sum(w.%s) sp, avg(q.bid) ab FROM %s w " +
-                    "HORIZON JOIN quotes q ON (w.sym = q.sym) LIST (0s, 1s) AS h ORDER BY 1, 2";
-            final String sorted = "(SELECT ts, sym, price FROM %s WHERE sym = 'A' ORDER BY ts)";
-            final String oneSecond = oneSecondOffset();
-            final String[][] masters = {
-                    // the trades of A cost 1.0, 3.0 and 5.0
-                    {"price", "(SELECT * FROM %s LIMIT 100)", "Limit", "9.0"},
-                    {"p2", "(SELECT ts, sym, price * 2 p2 FROM %s)", "VirtualRecord", "18.0"}
-            };
-            for (String[] master : masters) {
-                final String query = horizon.formatted(master[0], master[1].formatted(sorted.formatted("ci")));
-                assertQuery(query)
-                        .noLeakCheck()
-                        .sizeMayVary()
-                        .withPlanContaining("Horizon Join", master[2], "Encode sort\n", "keys: [ts]", "CoveringIndex")
-                        .withPlanNotContaining("Async Horizon Join")
-                        .returns("offset\tsym\tc\tsp\tab\n" +
-                                "0\tA\t3\t" + master[3] + "\t102.0\n" +
-                                oneSecond + "\tA\t3\t" + master[3] + "\t103.0\n");
-                assertSqlCursors(horizon.formatted(master[0], master[1].formatted(sorted.formatted("trades"))), query);
-            }
-        });
+                sqlExecutionContext.setParallelHorizonJoinEnabled(true);
+                final String horizon = "SELECT h.offset, w.sym, count() c, sum(w.%s) sp, avg(q.bid) ab FROM %s w " +
+                        "HORIZON JOIN quotes q ON (w.sym = q.sym) LIST (0s, 1s) AS h ORDER BY 1, 2";
+                final String sorted = "(SELECT ts, sym, price FROM %s WHERE sym = 'A' ORDER BY ts)";
+                final String oneSecond = oneSecondOffset();
+                final String[][] masters = {
+                        // the trades of A cost 1.0, 3.0 and 5.0
+                        {"price", "(SELECT * FROM %s LIMIT 100)", "Limit", "9.0"},
+                        {"p2", "(SELECT ts, sym, price * 2 p2 FROM %s)", "VirtualRecord", "18.0"}
+                };
+                for (String[] master : masters) {
+                    final String query = horizon.formatted(master[0], master[1].formatted(sorted.formatted("ci")));
+                    assertQuery(query)
+                            .noLeakCheck()
+                            .sizeMayVary()
+                            .withPlanContaining("Horizon Join", master[2], "Encode sort\n", "keys: [ts]", "CoveringIndex")
+                            .withPlanNotContaining("Async Horizon Join")
+                            .returns("offset\tsym\tc\tsp\tab\n" +
+                                    "0\tA\t3\t" + master[3] + "\t102.0\n" +
+                                    oneSecond + "\tA\t3\t" + master[3] + "\t103.0\n");
+                    assertSqlCursors(horizon.formatted(master[0], master[1].formatted(sorted.formatted("trades"))), query);
+                }
+            });
+        } finally {
+            TestLatchedCounterFunctionFactory.reset(null);
+        }
     }
 
     /**

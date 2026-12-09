@@ -1112,6 +1112,21 @@ public class AdaptiveSymbolPatternRecordCursorFactory extends AbstractRecordCurs
         }
 
         @Override
+        public boolean isNonDeterministic() {
+            return providerFunction.isNonDeterministic() || (residualFilter != null && residualFilter.isNonDeterministic());
+        }
+
+        @Override
+        public boolean isRandom() {
+            return providerFunction.isRandom() || (residualFilter != null && residualFilter.isRandom());
+        }
+
+        @Override
+        public boolean isStableWithinExecution() {
+            return providerFunction.isStableWithinExecution() && (residualFilter == null || residualFilter.isStableWithinExecution());
+        }
+
+        @Override
         public boolean isThreadSafe() {
             // Deliberately ignores providerFunction.isThreadSafe(), which is false for every LIKE/ILIKE and
             // regex provider. The answer here is true on one precondition: prepare() has already run on the
