@@ -194,6 +194,12 @@ public final class FilteredAsOfJoinFastRecordCursorFactory extends AbstractJoinR
         CairoException.rethrowCleanupFailure(failure);
     }
 
+    // The cursor calls this from close() to release what slaveRecordFilter.init() built. _close()
+    // nulls the filter before it closes the cursor.
+    private void filterCursorClosed() {
+        CairoException.rethrowCleanupFailure(Function.cursorClosedBestEffort(null, slaveRecordFilter));
+    }
+
     private class FilteredAsOfJoinKeyedFastRecordCursor extends AbstractAsOfJoinFastRecordCursor {
         private final SingleRecordSink masterSinkTarget;
         private final SingleRecordSink slaveSinkTarget;
@@ -228,6 +234,7 @@ public final class FilteredAsOfJoinFastRecordCursorFactory extends AbstractJoinR
             masterSinkTarget.close();
             slaveSinkTarget.close();
             Misc.free(symbolTranslatingRecord);
+            filterCursorClosed();
         }
 
         @Override
