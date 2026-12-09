@@ -125,10 +125,9 @@ public class TableDiskSizeCache {
         final ObjList<PartitionEntry> walkedPartitions = scratch.walkedPartitions;
         try {
             final boolean isObservingRevisions = hasDirRevisions(tableToken, txReader);
-            final long savedSyncCount;
             lock(entry, tableToken, circuitBreaker);
             try {
-                savedSyncCount = entry.classify(
+                entry.classify(
                         tableToken,
                         txReader,
                         timestampType,
@@ -178,10 +177,7 @@ public class TableDiskSizeCache {
                     size += entry.measureSealed(
                             tableToken,
                             txReader,
-                            timestampType,
-                            partitionBy,
                             scratch,
-                            savedSyncCount,
                             hasDirRevisions,
                             now,
                             ttl,
@@ -253,6 +249,16 @@ public class TableDiskSizeCache {
      * and treats its extra revision as {@code 0}.
      */
     protected boolean hasPartitionDirRevision(@NotNull TxReader txReader, int partitionIndex) {
+        return true;
+    }
+
+    /**
+     * Reports whether the sealed partition at {@code partitionIndex} in {@code txReader} may be cached.
+     * {@link #getDiskSize} calls this method under the table entry's lock, so overrides must be fast and
+     * in-memory only (no I/O). Returning {@code false} routes the partition straight to a fresh directory
+     * walk, skipping modification-time stats, {@link #observeDirRevisions}, and the second lock acquisition.
+     */
+    protected boolean isPartitionCacheable(@NotNull TxReader txReader, int partitionIndex) {
         return true;
     }
 
@@ -356,6 +362,7 @@ public class TableDiskSizeCache {
         private final DirectUtf8StringList sealedDirNames = new DirectUtf8StringList(64, 8, true);
         private final ObjList<PartitionEntry> sealedPartitions = new ObjList<>();
         private final IntList sealedRevisionIndexes = new IntList();
+        private final IntList sealedTxnIndexes = new IntList();
         private final LongList walkedChangeCounts = new LongList();
         private final IntList walkedDirIndexes = new IntList();
         // null where the call does not keep the size it walks
@@ -370,17 +377,32 @@ public class TableDiskSizeCache {
     }
 
     private static class PartitionEntry {
+        private final long partitionNameTxn;
+        private final long partitionTimestamp;
         // a published size counts only while this count equals the one it was published with
         private long changeCount;
         private long dirMtime;
         private long dirRevision;
         private long epoch;
+        private boolean evicted;
+        private long lastTxn = UNSET;
         // written by a call after its walk, without the lock
         private volatile PublishedSize publishedSize;
         private long rowCount = -1;
+        // hint for this partition's index in the latest TxReader; always verified via resolveTxnIndex()
         private int txnIndex;
         private long unchangedSince = UNSET;
         private long versionWord;
+
+        private PartitionEntry(long partitionTimestamp, long partitionNameTxn) {
+            this.partitionTimestamp = partitionTimestamp;
+            this.partitionNameTxn = partitionNameTxn;
+        }
+
+        private void evict() {
+            evicted = true;
+            forget();
+        }
 
         private void forget() {
             changeCount++;
@@ -396,16 +418,35 @@ public class TableDiskSizeCache {
         private final Utf8SequenceObjHashMap<PartitionEntry> partitions = new Utf8SequenceObjHashMap<>();
         private long epoch;
         private long lastColumnVersion = UNSET;
+        private int lastPartitionCount = -1;
+        private long lastPartitionNameTxn = UNSET;
+        private long lastPartitionTableVersion = UNSET;
         private long lastPartitionTimestamp = Numbers.LONG_NULL;
+        private long lastSeqTxn = UNSET;
         private long lastTxn = UNSET;
         private int metadataVersion = -1;
         private long syncCount;
         private int tableId = -1;
         private long truncateVersion;
 
+        // Returns the exact index of `partition` in `txReader`, or -1 if `txReader` does not contain it.
+        // Verifies the cached hint in O(1) and falls back to binary search when indices shifted (e.g. a
+        // lagging concurrent reader or a primary rewind).
+        private static int resolveTxnIndex(TxReader txReader, int partitionCount, PartitionEntry partition) {
+            int idx = partition.txnIndex;
+            if (idx >= 0
+                    && idx < partitionCount
+                    && txReader.getPartitionTimestampByIndex(idx) == partition.partitionTimestamp
+                    && txReader.getPartitionNameTxn(idx) == partition.partitionNameTxn) {
+                return idx;
+            }
+            idx = txReader.findAttachedPartitionIndexByLoTimestamp(partition.partitionTimestamp);
+            return idx >= 0 && txReader.getPartitionNameTxn(idx) == partition.partitionNameTxn ? idx : -1;
+        }
+
         // Splits listed subdirectories into sealed partitions (to stat and check against cache) and uncached
         // directories (seq, wal*, dropped/detached dirs, newest partition) to walk directly without statting.
-        private long classify(
+        private void classify(
                 TableToken tableToken,
                 TxReader txReader,
                 int timestampType,
@@ -415,39 +456,71 @@ public class TableDiskSizeCache {
                 TableDiskSizeCache cache,
                 SqlExecutionCircuitBreaker circuitBreaker
         ) {
-            syncPartitions(tableToken, txReader, timestampType, partitionBy, scratch.nameSink);
-            final int lastTxnIndex = txReader.getPartitionCount() - 1;
             final DirectUtf8StringList dirNames = scratch.dirNames;
             final IntList sealedDirIndexes = scratch.sealedDirIndexes;
             final ObjList<PartitionEntry> sealedPartitions = scratch.sealedPartitions;
             final IntList sealedRevisionIndexes = scratch.sealedRevisionIndexes;
+            final IntList sealedTxnIndexes = scratch.sealedTxnIndexes;
             final IntList walkedDirIndexes = scratch.walkedDirIndexes;
             final ObjList<PartitionEntry> walkedPartitions = scratch.walkedPartitions;
             final LongList walkedChangeCounts = scratch.walkedChangeCounts;
             sealedDirIndexes.clear();
             sealedPartitions.clear();
             sealedRevisionIndexes.clear();
+            sealedTxnIndexes.clear();
             walkedDirIndexes.clear();
             walkedPartitions.clear();
             walkedChangeCounts.clear();
+
+            syncPartitions(tableToken, txReader, timestampType, partitionBy, scratch.nameSink);
+
+            if (txReader.getMetadataVersion() != metadataVersion) {
+                for (int i = 0, n = dirNames.size(); i < n; i++) {
+                    walkedDirIndexes.add(i);
+                    walkedPartitions.add(null);
+                    walkedChangeCounts.add(0);
+                    circuitBreaker.statefulThrowExceptionIfTripped();
+                }
+                return;
+            }
+
+            final int partitionCount = txReader.getPartitionCount();
+            final int lastTxnIndex = partitionCount - 1;
             for (int i = 0, n = dirNames.size(); i < n; i++) {
                 final DirectUtf8Sequence dirName = dirNames.getQuick(i);
                 final int keyIndex = partitions.keyIndex(dirName);
                 final PartitionEntry partition = keyIndex < 0 ? partitions.valueAtQuick(keyIndex) : null;
-                if (partition != null && partition.txnIndex != lastTxnIndex) {
-                    if (isObservingRevisions && cache.hasPartitionDirRevision(txReader, partition.txnIndex)) {
+                final int txnIndex = partition != null ? resolveTxnIndex(txReader, partitionCount, partition) : -1;
+                if (txnIndex >= 0
+                        && txnIndex != lastTxnIndex
+                        && cache.isPartitionCacheable(txReader, txnIndex)) {
+                    if (isObservingRevisions && cache.hasPartitionDirRevision(txReader, txnIndex)) {
                         sealedRevisionIndexes.add(sealedDirIndexes.size());
                     }
                     sealedDirIndexes.add(i);
                     sealedPartitions.add(partition);
+                    sealedTxnIndexes.add(txnIndex);
                 } else {
+                    if (txnIndex >= 0 && txnIndex == lastTxnIndex && partition.unchangedSince != UNSET) {
+                        partition.forget();
+                    }
                     walkedDirIndexes.add(i);
                     walkedPartitions.add(null);
                     walkedChangeCounts.add(0);
                 }
                 circuitBreaker.statefulThrowExceptionIfTripped();
             }
-            return syncCount;
+        }
+
+        private void clearPartitions() {
+            final ObjList<Utf8String> names = partitions.keys();
+            for (int i = 0, n = names.size(); i < n; i++) {
+                final int keyIndex = partitions.keyIndex(names.getQuick(i));
+                if (keyIndex < 0) {
+                    partitions.valueAtQuick(keyIndex).evict();
+                }
+            }
+            partitions.clear();
         }
 
         private void evictStalePartitions(long epoch) {
@@ -455,7 +528,9 @@ public class TableDiskSizeCache {
             // walk backwards: removeAtQuick() moves the last name into the vacated slot
             for (int i = names.size() - 1; i > -1; i--) {
                 final int keyIndex = partitions.keyIndex(names.getQuick(i));
-                if (partitions.valueAtQuick(keyIndex).epoch != epoch) {
+                final PartitionEntry partition = partitions.valueAtQuick(keyIndex);
+                if (partition.epoch != epoch) {
+                    partition.evict();
                     partitions.removeAtQuick(keyIndex, i);
                 }
             }
@@ -470,29 +545,36 @@ public class TableDiskSizeCache {
         private long measurePartition(
                 PartitionEntry partition,
                 TxReader txReader,
+                int index,
                 long dirMtime,
                 long dirRevision,
                 long now,
                 long ttl
         ) {
-            final int index = partition.txnIndex;
             final long rowCount = txReader.getPartitionSize(index);
             final long versionWord = txReader.getPartitionVersionWord(index);
+            final long txn = txReader.getTxn();
             if (partition.rowCount != rowCount
                     || partition.versionWord != versionWord
                     || partition.dirMtime != dirMtime
                     || partition.dirRevision != dirRevision) {
+                if (txn < partition.lastTxn) {
+                    return WALK;
+                }
+                partition.lastTxn = txn;
                 partition.rowCount = rowCount;
                 partition.versionWord = versionWord;
                 partition.dirMtime = dirMtime;
                 partition.dirRevision = dirRevision;
                 partition.forget();
+            } else if (txn > partition.lastTxn) {
+                partition.lastTxn = txn;
             }
 
             final PublishedSize publishedSize = partition.publishedSize;
             if (publishedSize != null
                     && publishedSize.changeCount == partition.changeCount
-                    && now - publishedSize.measuredAt < expiryAge(ttl, txReader.getPartitionTimestampByIndex(index))) {
+                    && now - publishedSize.measuredAt < expiryAge(ttl, partition.partitionTimestamp)) {
                 return publishedSize.size;
             }
             if (partition.unchangedSince == UNSET) {
@@ -505,22 +587,15 @@ public class TableDiskSizeCache {
         private long measureSealed(
                 TableToken tableToken,
                 TxReader txReader,
-                int timestampType,
-                int partitionBy,
                 DiskSizeScratch scratch,
-                long savedSyncCount,
                 boolean hasDirRevisions,
                 long now,
                 long ttl,
                 SqlExecutionCircuitBreaker circuitBreaker
         ) {
-            final boolean isSameSync = syncCount == savedSyncCount;
-            if (!isSameSync) {
-                syncPartitions(tableToken, txReader, timestampType, partitionBy, scratch.nameSink);
-            }
-            final DirectUtf8StringList dirNames = scratch.dirNames;
             final IntList sealedDirIndexes = scratch.sealedDirIndexes;
             final ObjList<PartitionEntry> sealedPartitions = scratch.sealedPartitions;
+            final IntList sealedTxnIndexes = scratch.sealedTxnIndexes;
             final LongList dirModifiedTimes = scratch.dirModifiedTimes;
             final IntList sealedRevisionIndexes = scratch.sealedRevisionIndexes;
             final DirectLongList dirRevisions = scratch.dirRevisions;
@@ -529,19 +604,12 @@ public class TableDiskSizeCache {
             final LongList walkedChangeCounts = scratch.walkedChangeCounts;
             final int revisionCount = hasDirRevisions ? sealedRevisionIndexes.size() : 0;
             assert !hasDirRevisions || (revisionCount > 0 && dirRevisions.size() == revisionCount);
+            final boolean isTableReplaced = tableId != tableToken.getTableId();
+            final boolean isOldSchema = txReader.getMetadataVersion() != metadataVersion;
             int revisionCursor = 0;
             int nextRevisionSealedIndex = hasDirRevisions ? sealedRevisionIndexes.getQuick(0) : -1;
             long total = 0;
             for (int i = 0, n = sealedDirIndexes.size(); i < n; i++) {
-                final PartitionEntry partition;
-                if (isSameSync) {
-                    partition = sealedPartitions.getQuick(i);
-                } else {
-                    final int keyIndex = partitions.keyIndex(dirNames.getQuick(sealedDirIndexes.getQuick(i)));
-                    assert keyIndex < 0;
-                    partition = partitions.valueAtQuick(keyIndex);
-                    assert partition.txnIndex != txReader.getPartitionCount() - 1;
-                }
                 final long dirRevision;
                 if (i == nextRevisionSealedIndex) {
                     dirRevision = dirRevisions.get(revisionCursor++);
@@ -551,9 +619,16 @@ public class TableDiskSizeCache {
                 } else {
                     dirRevision = 0;
                 }
-                final long size = measurePartition(
+                final PartitionEntry partition = sealedPartitions.getQuick(i);
+                final long size = isTableReplaced
+                        || isOldSchema
+                        || partition.evicted
+                        || partition.partitionTimestamp == lastPartitionTimestamp
+                        ? WALK
+                        : measurePartition(
                         partition,
                         txReader,
+                        sealedTxnIndexes.getQuick(i),
                         dirModifiedTimes.getQuick(i),
                         dirRevision,
                         now,
@@ -571,6 +646,9 @@ public class TableDiskSizeCache {
             return total;
         }
 
+        // Syncs the partition index with txReader. A lagging snapshot (txn < lastTxn) leaves the
+        // shared index untouched and relies on resolveTxnIndex() in classify() to match its own
+        // TxReader bounds safely without mutating newer table state.
         private void syncPartitions(
                 TableToken tableToken,
                 TxReader txReader,
@@ -581,27 +659,61 @@ public class TableDiskSizeCache {
             final int tokenTableId = tableToken.getTableId();
             final long txn = txReader.getTxn();
             final long columnVersion = txReader.getColumnVersion();
-            if (tableId == tokenTableId && lastTxn == txn && lastColumnVersion == columnVersion) {
-                return;
-            }
-            if (tableId != tokenTableId || lastTxn == txn) {
-                partitions.clear();
+            final long partitionTableVersion = txReader.getPartitionTableVersion();
+            final int partitionCount = txReader.getPartitionCount();
+            final long seqTxn = txReader.getSeqTxn();
+            final int txMetadataVersion = txReader.getMetadataVersion();
+            final long txTruncateVersion = txReader.getTruncateVersion();
+            final long currentLastPartitionTimestamp = partitionCount > 0
+                    ? txReader.getPartitionTimestampByIndex(partitionCount - 1)
+                    : Numbers.LONG_NULL;
+            final long currentLastPartitionNameTxn = partitionCount > 0
+                    ? txReader.getPartitionNameTxn(partitionCount - 1)
+                    : UNSET;
+
+            if (tableId == tokenTableId) {
+                if (txn < lastTxn) {
+                    return;
+                }
+                final boolean isSameLayout = lastPartitionTableVersion == partitionTableVersion
+                        && lastPartitionCount == partitionCount
+                        && metadataVersion == txMetadataVersion
+                        && truncateVersion == txTruncateVersion
+                        && lastPartitionTimestamp == currentLastPartitionTimestamp
+                        && lastPartitionNameTxn == currentLastPartitionNameTxn;
+                if (isSameLayout && (txn > lastTxn || (lastSeqTxn == seqTxn && lastColumnVersion == columnVersion))) {
+                    lastTxn = txn;
+                    lastColumnVersion = columnVersion;
+                    lastSeqTxn = seqTxn;
+                    return;
+                }
+                if (txn == lastTxn) {
+                    // Same txn with a different layout or seqTxn (e.g. primary rewind): reset cleanly.
+                    clearPartitions();
+                    metadataVersion = -1;
+                    truncateVersion = 0;
+                    lastPartitionTimestamp = Numbers.LONG_NULL;
+                    lastPartitionNameTxn = UNSET;
+                }
+            } else {
+                clearPartitions();
                 tableId = tokenTableId;
                 metadataVersion = -1;
                 truncateVersion = 0;
                 lastPartitionTimestamp = Numbers.LONG_NULL;
+                lastPartitionNameTxn = UNSET;
             }
-            final boolean isMetadataChanged = txReader.getMetadataVersion() != metadataVersion;
-            metadataVersion = txReader.getMetadataVersion();
-            final boolean isTruncated = txReader.getTruncateVersion() != truncateVersion;
-            truncateVersion = txReader.getTruncateVersion();
+            final boolean isMetadataChanged = txMetadataVersion != metadataVersion;
+            metadataVersion = txMetadataVersion;
+            final boolean isTruncated = txTruncateVersion != truncateVersion;
+            truncateVersion = txTruncateVersion;
 
             final long epoch = ++this.epoch;
-            final int partitionCount = txReader.getPartitionCount();
             boolean hasPrevLastPartition = false;
             PartitionEntry newestKnownPartition = null;
             for (int i = 0; i < partitionCount; i++) {
                 final long partitionTimestamp = txReader.getPartitionTimestampByIndex(i);
+                final long partitionNameTxn = txReader.getPartitionNameTxn(i);
                 hasPrevLastPartition |= partitionTimestamp == lastPartitionTimestamp;
                 nameSink.clear();
                 TableUtils.setSinkForNativePartition(
@@ -609,18 +721,19 @@ public class TableDiskSizeCache {
                         timestampType,
                         partitionBy,
                         partitionTimestamp,
-                        txReader.getPartitionNameTxn(i)
+                        partitionNameTxn
                 );
                 final int keyIndex = partitions.keyIndex(nameSink);
                 final PartitionEntry partition;
                 if (keyIndex < 0) {
                     partition = partitions.valueAtQuick(keyIndex);
+                    assert partition.partitionTimestamp == partitionTimestamp && partition.partitionNameTxn == partitionNameTxn;
                     if (isMetadataChanged) {
                         partition.forget();
                     }
                     newestKnownPartition = partition;
                 } else {
-                    partition = new PartitionEntry();
+                    partition = new PartitionEntry(partitionTimestamp, partitionNameTxn);
                     partitions.putAt(keyIndex, nameSink, partition);
                 }
                 partition.epoch = epoch;
@@ -629,14 +742,16 @@ public class TableDiskSizeCache {
             if (newestKnownPartition != null && (isTruncated || !hasPrevLastPartition)) {
                 newestKnownPartition.forget();
             }
-            lastPartitionTimestamp = partitionCount > 0
-                    ? txReader.getPartitionTimestampByIndex(partitionCount - 1)
-                    : Numbers.LONG_NULL;
+            lastPartitionTimestamp = currentLastPartitionTimestamp;
+            lastPartitionNameTxn = currentLastPartitionNameTxn;
             if (partitions.size() > partitionCount) {
                 evictStalePartitions(epoch);
             }
+            lastPartitionTableVersion = partitionTableVersion;
+            lastPartitionCount = partitionCount;
             lastTxn = txn;
             lastColumnVersion = columnVersion;
+            lastSeqTxn = seqTxn;
             syncCount++;
         }
     }
