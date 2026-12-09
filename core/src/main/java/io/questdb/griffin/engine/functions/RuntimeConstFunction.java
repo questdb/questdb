@@ -54,6 +54,9 @@ import io.questdb.std.ObjList;
  * <p>
  * Every subclass is read-only after init(), so it inherits the argument's thread-safety
  * ({@link UnaryFunction#isThreadSafe()}) and a single instance serves every parallel worker.
+ * The CHAR subclass is the exception: {@link CharFunction} converts a read as STRING or
+ * VARCHAR through per-instance sinks and reports itself not thread-safe, so the engine
+ * clones it per worker.
  * When a parallel operator clones a non-thread-safe subtree (for example, one containing
  * {@code json_extract()}), {@link #offerStateTo(Function)} donates the owner's cached primitive
  * and error flag to each worker clone so clones skip re-evaluating the subtree in {@code init()}.

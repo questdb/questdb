@@ -35,7 +35,6 @@ import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.griffin.engine.groupby.SharedCursorOwnership;
-import io.questdb.std.DirectLongLongSortedList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
@@ -87,12 +86,6 @@ public class AsyncGroupBySharedCursor implements RecordCursor {
     public boolean hasNext() {
         buildMapConditionally();
         return mapCursor.hasNext();
-    }
-
-    @Override
-    public void longTopK(DirectLongLongSortedList list, int columnIndex) {
-        buildMapConditionally();
-        primaryCursor.longTopK(list, recordFunctions.getQuick(columnIndex), mapCursor);
     }
 
     @Override

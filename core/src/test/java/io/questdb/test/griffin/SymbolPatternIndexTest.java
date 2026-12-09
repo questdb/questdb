@@ -25,6 +25,7 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.FullPartitionFrameCursorFactory;
 import io.questdb.cairo.GenericRecordMetadata;
@@ -3351,6 +3352,199 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
         });
     }
 
+    // A residual that workers cannot share keeps the ordinary parallel filter, which pushes a LIMIT
+    // into the scan and reads backward for ORDER BY ts DESC LIMIT. The adaptive route ran such a
+    // residual on one thread on its index route, and under ORDER BY ts DESC LIMIT handed its filter to
+    // a top-K that reads the whole table. Every residual below keeps the even v; 'c' holds the
+    // multiples of 100 (1% of the table, under the 5% policy), 'b' the non-multiples of 10.
+    @Test
+    public void testNonThreadSafeResidualKeepsLimitedParallelFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL INDEX, side SYMBOL, s STRING, vc VARCHAR, ch CHAR, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t SELECT
+                      timestamp_sequence('2024-01-01T00:00:00.000000Z', 400_000_000),
+                      CASE WHEN x % 100 = 0 THEN 'c' WHEN x % 10 = 0 THEN 'a' ELSE 'b' END,
+                      CASE WHEN x % 2 = 0 THEN 'buy' ELSE 'sell' END,
+                      CASE WHEN x % 2 = 0 THEN 'buy' ELSE 'sell' END,
+                      CASE WHEN x % 2 = 0 THEN 'buy' ELSE 'sell' END::VARCHAR,
+                      CASE WHEN x % 2 = 0 THEN 'b' ELSE 's' END::CHAR,
+                      x
+                    FROM long_sequence(1_000)""");
+
+            final String[] residuals = {
+                    "side = 'buy'",
+                    "s ~ 'uy'",
+                    "vc LIKE 'b%'",
+                    "ch = 'b'",
+                    // a CASE over a STRING column reads it through the column's sinks, so it stays unshareable
+                    "CASE WHEN v % 2 = 0 THEN s END = 'buy'",
+            };
+            final String[] patterns = {"c", "b"};
+            for (String residual : residuals) {
+                for (String pattern : patterns) {
+                    final String where = "SELECT v FROM t WHERE sym LIKE '" + pattern + "%' AND " + residual;
+                    assertQuery(where)
+                            .noLeakCheck()
+                            .withPlanContaining("Async Filter workers: 1", "Row forward scan")
+                            .withPlanNotContaining("AdaptiveSymbolPattern", "limit:")
+                            .returns(expectedEvenV(pattern, false, Integer.MAX_VALUE));
+                    assertQuery(where + " LIMIT 3")
+                            .noLeakCheck()
+                            .withPlanContaining("Async Filter workers: 1", "limit: 3", "Row forward scan")
+                            .withPlanNotContaining("AdaptiveSymbolPattern")
+                            .returns(expectedEvenV(pattern, false, 3));
+                    assertQuery(where + " ORDER BY ts DESC LIMIT 3")
+                            .noLeakCheck()
+                            .withPlanContaining("Async Filter workers: 1", "limit: 3", "Row backward scan")
+                            .withPlanNotContaining("AdaptiveSymbolPattern", "Top K")
+                            .returns(expectedEvenV(pattern, true, 3));
+                }
+            }
+
+            // control: residuals workers can share keep the adaptive route. CASE and the BOOLEAN casts
+            // take every value from an argument, so over constants they hold no state.
+            final String[] sharedResiduals = {
+                    "v % 2 = 0",
+                    "CASE WHEN v % 2 = 0 THEN 'buy' END = 'buy'",
+                    "CASE WHEN v % 2 = 0 THEN 'buy'::VARCHAR END = 'buy'",
+                    "CASE WHEN v % 2 = 0 THEN 'b' END = 'b'",
+                    "CASE v % 2 WHEN 0 THEN 'buy' END = 'buy'",
+                    "(v % 2 = 0)::STRING = 'true'",
+                    "(v % 2 = 0)::SYMBOL = 'true'",
+                    "(v % 2 = 0)::VARCHAR = 'true'",
+            };
+            for (String residual : sharedResiduals) {
+                assertQuery("SELECT v FROM t WHERE sym LIKE 'c%' AND " + residual + " LIMIT 3")
+                        .noLeakCheck()
+                        .withPlanContaining("AdaptiveSymbolPattern")
+                        .returns(expectedEvenV("c", false, 3));
+            }
+        });
+    }
+
+    // A string CASE holds no state, so the workers of the scan route share one instance, even when
+    // they read it as VARCHAR. A CASE that converted through a buffer of its own would miscount here.
+    @Test
+    public void testStringCaseResidualSharedByWorkers() throws Exception {
+        assertMemoryLeak(() -> {
+            final WorkerPool pool = new WorkerPool(() -> 4);
+            TestUtils.execute(
+                    pool,
+                    (testEngine, compiler, executionContext) -> {
+                        testEngine.execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL INDEX, v LONG) TIMESTAMP(ts) PARTITION BY DAY", executionContext);
+                        testEngine.execute("""
+                                INSERT INTO t SELECT
+                                  timestamp_sequence('2024-01-01T00:00:00.000000Z', 10_000_000),
+                                  CASE WHEN x % 10 = 0 THEN 'a' ELSE 'b' END,
+                                  x
+                                FROM long_sequence(600_000)""", executionContext);
+
+                        // 'b' is 90% of the table, so the estimate picks the scan route. length_bytes()
+                        // reads the STRING CASE as VARCHAR.
+                        final String query = "SELECT v FROM t WHERE sym LIKE 'b%' AND length_bytes(CASE WHEN v % 3 = 0 THEN 'PNP' ELSE 'QQQQ' END) = 3";
+                        AdaptiveSymbolPatternRecordCursorFactory.resetTestCounters();
+                        try (
+                                RecordCursorFactory factory = compiler.compile(query, executionContext).getRecordCursorFactory();
+                                RecordCursor cursor = factory.getCursor(executionContext)
+                        ) {
+                            planSink.of(factory, executionContext);
+                            TestUtils.assertContains(planSink.getSink(), "AdaptiveSymbolPattern");
+                            TestUtils.assertContains(planSink.getSink(), "Async Filter workers: 4");
+                            long count = 0;
+                            while (cursor.hasNext()) {
+                                count++;
+                            }
+                            // the multiples of 3 up to 600_000 without the multiples of 30
+                            Assert.assertEquals(200_000 - 20_000, count);
+                        }
+                        Assert.assertTrue(AdaptiveSymbolPatternRecordCursorFactory.testScanInvocations.get() > 0);
+                    },
+                    configuration,
+                    LOG
+            );
+        });
+    }
+
+    // Parallel parents over a string CASE residual. Rows: 'c' holds the multiples of 100, 'b' the
+    // non-multiples of 10; the residual keeps the multiples of 3. Workers that shared one string CASE
+    // would miscount.
+    @Test
+    public void testStringCaseResidualUnderParallelParents() throws Exception {
+        assertMemoryLeak(() -> {
+            final WorkerPool pool = new WorkerPool(() -> 4);
+            TestUtils.execute(
+                    pool,
+                    (testEngine, compiler, executionContext) -> {
+                        testEngine.execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL INDEX, k SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY", executionContext);
+                        testEngine.execute("""
+                                INSERT INTO t SELECT
+                                  timestamp_sequence('2024-01-01T00:00:00.000000Z', 10_000_000),
+                                  CASE WHEN x % 100 = 0 THEN 'c' WHEN x % 10 = 0 THEN 'a' ELSE 'b' END,
+                                  'k' || (x % 5),
+                                  x
+                                FROM long_sequence(600_000)""", executionContext);
+                        testEngine.execute("CREATE TABLE j AS (SELECT x v FROM long_sequence(600))", executionContext);
+
+                        final String residual = " AND length_bytes(CASE WHEN t.v % 3 = 0 THEN 'PNP' ELSE 'QQQQ' END) = 3";
+                        final String[][] cases = {
+                                // multiples of 300; multiples of 3 without the multiples of 30
+                                {"SELECT count() FROM t WHERE sym LIKE 'c%'" + residual, "count\n2000\n"},
+                                {"SELECT count() FROM t WHERE sym LIKE 'b%'" + residual, "count\n180000\n"},
+                                // every multiple of 100 is a multiple of 5
+                                {"SELECT k, count() FROM t WHERE sym LIKE 'c%'" + residual + " ORDER BY k", "k\tcount\nk0\t2000\n"},
+                                // of the 9 kept residues modulo 30, one is a multiple of 5 and two fall on each other key
+                                {
+                                        "SELECT k, count() FROM t WHERE sym LIKE 'b%'" + residual + " ORDER BY k",
+                                        "k\tcount\nk0\t20000\nk1\t40000\nk2\t40000\nk3\t40000\nk4\t40000\n"
+                                },
+                                // j holds 1..600
+                                {"SELECT count() FROM t JOIN j ON t.v = j.v WHERE sym LIKE 'c%'" + residual, "count\n2\n"},
+                                {"SELECT count() FROM t JOIN j ON t.v = j.v WHERE sym LIKE 'b%'" + residual, "count\n180\n"},
+                        };
+                        final StringSink sink = new StringSink();
+                        for (String[] c : cases) {
+                            // run twice: the second run reuses the worker clones
+                            try (RecordCursorFactory factory = compiler.compile(c[0], executionContext).getRecordCursorFactory()) {
+                                for (int i = 0; i < 2; i++) {
+                                    try (RecordCursor cursor = factory.getCursor(executionContext)) {
+                                        sink.clear();
+                                        CursorPrinter.println(factory.getMetadata(), sink);
+                                        final Record record = cursor.getRecord();
+                                        while (cursor.hasNext()) {
+                                            CursorPrinter.println(record, factory.getMetadata(), sink);
+                                        }
+                                        TestUtils.assertEquals(c[0], c[1], sink);
+                                    }
+                                }
+                            }
+                        }
+
+                        // a re-bound pattern reuses one compiled factory
+                        final String query = "SELECT v FROM t WHERE sym LIKE $1" + residual;
+                        executionContext.getBindVariableService().clear();
+                        executionContext.getBindVariableService().setStr(0, "b%");
+                        try (RecordCursorFactory factory = compiler.compile(query, executionContext).getRecordCursorFactory()) {
+                            final String[] patterns = {"b%", "c%", "b%"};
+                            final long[] counts = {180_000, 2_000, 180_000};
+                            for (int i = 0; i < patterns.length; i++) {
+                                executionContext.getBindVariableService().setStr(0, patterns[i]);
+                                try (RecordCursor cursor = factory.getCursor(executionContext)) {
+                                    long count = 0;
+                                    while (cursor.hasNext()) {
+                                        count++;
+                                    }
+                                    Assert.assertEquals(patterns[i], counts[i], count);
+                                }
+                            }
+                        }
+                    },
+                    configuration,
+                    LOG
+            );
+        });
+    }
+
     @Test
     public void testNonThreadSafeResidualPreservesCoveredParallelFilter() throws Exception {
         assertMemoryLeak(() -> {
@@ -4199,6 +4393,23 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             }
         }
         return count;
+    }
+
+    // The v of testNonThreadSafeResidualKeepsLimitedParallelFilter's table, x = 1..1_000, that are even
+    // and whose sym starts with the pattern: 'c' for the multiples of 100, 'b' for the non-multiples of 10.
+    private static String expectedEvenV(String pattern, boolean isDescending, int limit) {
+        final StringSink sink = new StringSink();
+        sink.put("v\n");
+        int count = 0;
+        for (int i = 0; i < 1_000 && count < limit; i++) {
+            final int x = isDescending ? 1_000 - i : i + 1;
+            final String sym = x % 100 == 0 ? "c" : x % 10 == 0 ? "a" : "b";
+            if (x % 2 == 0 && sym.equals(pattern)) {
+                sink.put(x).put('\n');
+                count++;
+            }
+        }
+        return sink.toString();
     }
 
     private static IntList getAdaptiveEffectiveKeys(RecordCursorFactory factory) {

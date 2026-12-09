@@ -157,6 +157,62 @@ public class BindVariableServiceImplTest {
     }
 
     @Test
+    public void testCharVarConversionsFollowValue() throws Exception {
+        assertMemoryLeak(() -> {
+            bindVariableService.setChar(0, 'X');
+            // the service keeps one function per variable, so every read below hits the same instance
+            final Function function = bindVariableService.getFunction(0);
+            assertCharConversions("X", 1, function);
+
+            // two bytes in UTF-8
+            bindVariableService.setChar(0, 'é');
+            assertCharConversions("é", 2, function);
+
+            // NULL
+            bindVariableService.setChar(0, (char) 0);
+            Assert.assertSame(function, bindVariableService.getFunction(0));
+            Assert.assertEquals(0, function.getChar(null));
+            Assert.assertNull(function.getStrA(null));
+            Assert.assertNull(function.getStrB(null));
+            Assert.assertNull(function.getVarcharA(null));
+            Assert.assertNull(function.getVarcharB(null));
+            Assert.assertEquals(-1, function.getStrLen(null));
+            Assert.assertEquals(-1, function.getVarcharSize(null));
+
+            // a value after NULL, set through the STRING setter
+            bindVariableService.setStr(0, "R");
+            assertCharConversions("R", 1, function);
+
+            // setters of other types: a number from 0 to 9 becomes its digit
+            bindVariableService.setByte(0, (byte) 1);
+            assertCharConversions("1", 1, function);
+            bindVariableService.setShort(0, (short) 2);
+            assertCharConversions("2", 1, function);
+            bindVariableService.setInt(0, 3);
+            assertCharConversions("3", 1, function);
+            bindVariableService.setLong(0, 4);
+            assertCharConversions("4", 1, function);
+            bindVariableService.setDate(0, 5);
+            assertCharConversions("5", 1, function);
+            bindVariableService.setVarchar(0, new Utf8String("é"));
+            assertCharConversions("é", 2, function);
+
+            // a NULL number is a NULL CHAR
+            bindVariableService.setInt(0, Numbers.INT_NULL);
+            Assert.assertNull(function.getStrA(null));
+            Assert.assertNull(function.getVarcharA(null));
+            bindVariableService.setLong(0, Numbers.LONG_NULL);
+            Assert.assertNull(function.getStrA(null));
+            Assert.assertEquals(-1, function.getVarcharSize(null));
+            bindVariableService.setInt(0, 6);
+            assertCharConversions("6", 1, function);
+            bindVariableService.setDate(0, Numbers.LONG_NULL);
+            Assert.assertNull(function.getStrB(null));
+            Assert.assertNull(function.getVarcharB(null));
+        });
+    }
+
+    @Test
     public void testCharVarSetToChar() throws Exception {
         assertMemoryLeak(() -> {
             bindVariableService.setChar(0);
@@ -2403,5 +2459,85 @@ public class BindVariableServiceImplTest {
             Assert.assertNull(bindVariableService.getFunction(0).getVarcharA(null));
             Assert.assertEquals(-1, bindVariableService.getFunction(0).getVarcharSize(null));
         });
+    }
+
+    @Test
+    public void testStrVarNullUuidReplacesValue() throws SqlException {
+        // no clear() between the binds: a caller that compiles once and binds again
+        bindVariableService.setStr(0, "abc");
+        final Function function = bindVariableService.getFunction(0);
+        TestUtils.assertEquals("abc", function.getStrA(null));
+        bindVariableService.setUuid(0, Numbers.LONG_NULL, Numbers.LONG_NULL);
+        Assert.assertNull(function.getStrA(null));
+        Assert.assertNull(function.getStrB(null));
+        Assert.assertEquals(-1, function.getStrLen(null));
+        Assert.assertNull(function.getVarcharA(null));
+        Assert.assertNull(function.getVarcharB(null));
+        Assert.assertEquals(-1, function.getVarcharSize(null));
+        // a later non-NULL UUID replaces the NULL
+        bindVariableService.setUuid(0, 2, 1);
+        TestUtils.assertEquals("00000000-0000-0001-0000-000000000002", function.getStrA(null));
+        TestUtils.assertEquals("00000000-0000-0001-0000-000000000002", function.getVarcharA(null).toString());
+    }
+
+    @Test
+    public void testVarcharVarConversionsFollowValue() throws Exception {
+        assertMemoryLeak(() -> {
+            bindVariableService.setVarchar(0, new Utf8String("abc"));
+            // the service keeps one function per variable, so every read below hits the same instance
+            final Function function = bindVariableService.getFunction(0);
+            assertVarcharConversions("abc", 3, function);
+
+            // 'é' takes two bytes in UTF-8, so the UTF-16 value is not a view over the bytes
+            bindVariableService.setVarchar(0, new Utf8String("né"));
+            assertVarcharConversions("né", 3, function);
+
+            // NULL
+            bindVariableService.setVarchar(0, null);
+            Assert.assertSame(function, bindVariableService.getFunction(0));
+            Assert.assertNull(function.getStrA(null));
+            Assert.assertNull(function.getStrB(null));
+            Assert.assertNull(function.getVarcharA(null));
+            Assert.assertNull(function.getVarcharB(null));
+            Assert.assertEquals(-1, function.getStrLen(null));
+            Assert.assertEquals(-1, function.getVarcharSize(null));
+
+            // malformed UTF-8 reads as a NULL STRING and keeps its bytes as VARCHAR
+            bindVariableService.setVarchar(0, new Utf8String(new byte[]{(byte) 0xC3}, false));
+            Assert.assertNull(function.getStrA(null));
+            Assert.assertNull(function.getStrB(null));
+            Assert.assertEquals(-1, function.getStrLen(null));
+            Assert.assertEquals(1, function.getVarcharSize(null));
+
+            // a value after a malformed one, set through setters of other types
+            bindVariableService.setInt(0, 42);
+            assertVarcharConversions("42", 2, function);
+            bindVariableService.setInt(0, Numbers.INT_NULL);
+            Assert.assertNull(function.getStrA(null));
+            Assert.assertNull(function.getVarcharA(null));
+            bindVariableService.setStr(0, "ñu");
+            assertVarcharConversions("ñu", 3, function);
+        });
+    }
+
+    private static void assertCharConversions(String expected, int expectedUtf8Size, Function function) {
+        Assert.assertSame(function, bindVariableService.getFunction(0));
+        Assert.assertEquals(expected.charAt(0), function.getChar(null));
+        TestUtils.assertEquals(expected, function.getStrA(null));
+        TestUtils.assertEquals(expected, function.getStrB(null));
+        Assert.assertEquals(1, function.getStrLen(null));
+        Assert.assertTrue(Utf8s.equals(new Utf8String(expected), function.getVarcharA(null)));
+        Assert.assertTrue(Utf8s.equals(new Utf8String(expected), function.getVarcharB(null)));
+        Assert.assertEquals(expectedUtf8Size, function.getVarcharSize(null));
+    }
+
+    private static void assertVarcharConversions(String expected, int expectedUtf8Size, Function function) {
+        Assert.assertSame(function, bindVariableService.getFunction(0));
+        TestUtils.assertEquals(expected, function.getStrA(null));
+        TestUtils.assertEquals(expected, function.getStrB(null));
+        Assert.assertEquals(expected.length(), function.getStrLen(null));
+        Assert.assertTrue(Utf8s.equals(new Utf8String(expected), function.getVarcharA(null)));
+        Assert.assertTrue(Utf8s.equals(new Utf8String(expected), function.getVarcharB(null)));
+        Assert.assertEquals(expectedUtf8Size, function.getVarcharSize(null));
     }
 }
