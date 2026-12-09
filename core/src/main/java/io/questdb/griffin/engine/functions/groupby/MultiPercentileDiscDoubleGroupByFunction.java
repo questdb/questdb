@@ -87,6 +87,12 @@ public class MultiPercentileDiscDoubleGroupByFunction extends ArrayFunction impl
     }
 
     @Override
+    public void cursorClosed() {
+        UnaryFunction.super.cursorClosed();
+        percentileFunc.cursorClosed();
+    }
+
+    @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
         double value = arg.getDouble(record);
         if (Numbers.isFinite(value)) {

@@ -197,8 +197,7 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
         int baseOrder = base.getScanDirection() == SCAN_DIRECTION_BACKWARD ? ORDER_DESC : ORDER_ASC;
         final int order;
         if (limitLoFunction != null) {
-            limitLoFunction.init(frameSequence.getSymbolTableSource(), executionContext);
-            rowsRemaining = limitLoFunction.getLong(null);
+            rowsRemaining = readLimitLo(executionContext);
             // A NULL limit means "no limit", matching the unfiltered path (an unset LIMIT :lim
             // bind variable reaches here as NULL). Numbers.LONG_NULL is Long.MIN_VALUE, so it has
             // to be recognised before the sign flip below: negating it overflows back to a
@@ -317,8 +316,7 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
         int order;
         if (limitLoFunction != null) {
             try {
-                limitLoFunction.init(frameSequence.getSymbolTableSource(), sink.getExecutionContext());
-                rowsRemaining = limitLoFunction.getLong(null);
+                rowsRemaining = readLimitLo(sink.getExecutionContext());
             } catch (Exception e) {
                 rowsRemaining = Long.MAX_VALUE;
             }
@@ -503,5 +501,16 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, filter);
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, limitLoFunction);
         CairoException.rethrowCleanupFailure(cleanupFailure);
+    }
+
+    // Each call reads the limit once, so it releases the function's cursor state as soon as it has
+    // the value.
+    private long readLimitLo(SqlExecutionContext executionContext) throws SqlException {
+        try {
+            limitLoFunction.init(frameSequence.getSymbolTableSource(), executionContext);
+            return limitLoFunction.getLong(null);
+        } finally {
+            limitLoFunction.cursorClosed();
+        }
     }
 }

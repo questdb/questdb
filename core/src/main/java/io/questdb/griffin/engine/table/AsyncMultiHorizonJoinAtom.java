@@ -264,6 +264,9 @@ public class AsyncMultiHorizonJoinAtom extends BaseAsyncMultiHorizonJoinAtom {
     @Override
     protected void clearAggregationState() {
         shardingCtx.clear();
+        Throwable cleanupFailure = Function.cursorClosedBestEffort(null, ownerKeyFunctions);
+        cleanupFailure = PerWorkerFunctionList.cursorClosedEachBestEffort(cleanupFailure, perWorkerKeyFunctions);
+        CairoException.rethrowCleanupFailure(cleanupFailure);
     }
 
     @Override
