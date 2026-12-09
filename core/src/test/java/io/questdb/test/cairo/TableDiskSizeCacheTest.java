@@ -678,6 +678,11 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
         assertMemoryLeak(ff, () -> {
             createPlainDailyTable();
             engine.releaseAllWriters();
+            // Pre-create 2024-01-02/sub/0 before settling so growing sub/0 later leaves
+            // 2024-01-02's own directory mtime unchanged and tests dirRevision alone.
+            try (Path path = new Path()) {
+                growFile(tableDir(path, "x").concat("2024-01-02").concat("sub").concat("0"), 4096);
+            }
             final CairoConfiguration customConfig = new DefaultTestCairoConfiguration(root) {
                 @Override
                 public FilesFacade getFilesFacade() {
@@ -723,25 +728,38 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
                 advanceClock(WINDOW_MICROS);
                 assertDiskSize(customEngine, ctx, "x");
                 ff.clearWalks();
-                assertDiskSize(customEngine, ctx, "x");
+                final long settledSize = assertDiskSize(customEngine, ctx, "x");
                 assertSealedWalks(ff);
 
+                final long partition2MtimeBefore;
+                final long partition2MtimeAfter;
                 try (Path path = new Path()) {
+                    partition2MtimeBefore = Files.getLastModified(tableDir(path, "x").concat("2024-01-02").$());
+                    awaitFileTimeTick();
                     growFile(tableDir(path, "x").concat("2024-01-02").concat("sub").concat("0"), 4096);
+                    partition2MtimeAfter = Files.getLastModified(tableDir(path, "x").concat("2024-01-02").$());
                 }
+                Assert.assertEquals(partition2MtimeBefore, partition2MtimeAfter);
+
+                // Without bumping dirRevision, the cached size stays valid (dirMtime did not trigger).
+                ff.clearWalks();
+                Assert.assertEquals(settledSize, measureDiskSize(customEngine, ctx, "x"));
+                assertSealedWalks(ff);
+
                 partition2Rev.incrementAndGet();
 
                 ff.clearWalks();
-                assertDiskSize(customEngine, ctx, "x");
+                final long updatedSize = assertDiskSize(customEngine, ctx, "x");
+                Assert.assertEquals(settledSize + 4096, updatedSize);
                 assertSealedWalks(ff, "2024-01-02");
 
                 advanceClock(WINDOW_MICROS);
                 ff.clearWalks();
-                assertDiskSize(customEngine, ctx, "x");
+                Assert.assertEquals(updatedSize, assertDiskSize(customEngine, ctx, "x"));
                 assertSealedWalks(ff, "2024-01-02");
 
                 ff.clearWalks();
-                assertDiskSize(customEngine, ctx, "x");
+                Assert.assertEquals(updatedSize, assertDiskSize(customEngine, ctx, "x"));
                 assertSealedWalks(ff);
             }
         });
@@ -817,19 +835,13 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
         awaitFileTimeTick();
     }
 
-    private static void assertDiskSize(CairoEngine cairoEngine, SqlExecutionContext context, String tableName) throws SqlException {
+    private static long assertDiskSize(CairoEngine cairoEngine, SqlExecutionContext context, String tableName) throws SqlException {
         final long expected;
         try (Path path = new Path()) {
             expected = Files.getDirSize(tableDir(path, tableName));
         }
-        try (
-                RecordCursorFactory factory = cairoEngine.select("SELECT diskSize FROM table_storage() WHERE tableName = '" + tableName + "'", context);
-                RecordCursor cursor = factory.getCursor(context)
-        ) {
-            Assert.assertTrue(cursor.hasNext());
-            Assert.assertEquals(expected, cursor.getRecord().getLong(0));
-            Assert.assertFalse(cursor.hasNext());
-        }
+        Assert.assertEquals(expected, measureDiskSize(cairoEngine, context, tableName));
+        return expected;
     }
 
     private static long assertDiskSize(String tableName) throws SqlException {
@@ -977,8 +989,12 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
     }
 
     private static long measureDiskSize(String tableName, SqlExecutionContext executionContext) throws SqlException {
+        return measureDiskSize(engine, executionContext, tableName);
+    }
+
+    private static long measureDiskSize(CairoEngine cairoEngine, SqlExecutionContext executionContext, String tableName) throws SqlException {
         try (
-                RecordCursorFactory factory = engine.select("SELECT diskSize FROM table_storage() WHERE tableName = '" + tableName + "'", executionContext);
+                RecordCursorFactory factory = cairoEngine.select("SELECT diskSize FROM table_storage() WHERE tableName = '" + tableName + "'", executionContext);
                 RecordCursor cursor = factory.getCursor(executionContext)
         ) {
             Assert.assertTrue(cursor.hasNext());
