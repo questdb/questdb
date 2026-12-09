@@ -30,7 +30,6 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.griffin.OrderByMnemonic;
 import io.questdb.griffin.SqlException;
-import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.table.ShowCreateDatabaseRecordCursorFactory;
 import io.questdb.std.Chars;
 import io.questdb.std.IntHashSet;
@@ -238,52 +237,6 @@ public class QueryModel implements IQueryModel {
 
     private QueryModel() {
         joinModels.add(this);
-    }
-
-    /**
-     * Returns the name a model reads its table through when the view name viewNameExpr reaches it: that name, or, when
-     * the model expands a view, see originatingViewNameExpr, whose read sets one of the variables of that view, the
-     * name with its read marked overridden, see {@link SqlExecutionContext.TableFunctionView#isReadOverridden()}.
-     * <p>
-     * A scan reads its table through the outermost view the parser expanded around it, see setViewNameExpr(), whose
-     * dependencies lend the columns of the views between it and the scan, and the columns any of them marks only to a
-     * read that sets none of the variables of those views, see {@link ViewDefinition#OTHER_READ_COLUMN_PREFIX}. So the
-     * name of a scan counts every view on the way from the outermost one to the scan, and none of the other views the
-     * outermost one reads: a value that sets a variable of a view changes what that view reads, not what a scan outside
-     * it reads. Of the outermost view, it counts the values that reach the view itself, not those its own body gives
-     * the views it reads: the body of the view is its definition, which the view's dependencies were recorded with.
-     * <p>
-     * A model keeps the overridden name of viewNameExpr when it reads through it already, currentViewNameExpr. The
-     * optimiser wraps a model in models of its own and moves to the wrapper what the model holds, such as the branches
-     * of its set operation after it when it rewrites a SELECT DISTINCT into a GROUP BY, or the SELECT of a SAMPLE BY.
-     * The wrapper expands no view, so viewNameExpr reaches such a branch through the wrapper as it is, while the branch
-     * still reads the view whose read sets one of its variables.
-     */
-    public static @Nullable ExpressionNode readViewNameExpr(
-            @Nullable ExpressionNode currentViewNameExpr,
-            @Nullable ExpressionNode originatingViewNameExpr,
-            @Nullable ExpressionNode viewNameExpr
-    ) {
-        if (viewNameExpr == null) {
-            return null;
-        }
-        final SqlExecutionContext.TableFunctionView view = viewNameExpr.tableFunctionView;
-        if (view == null || view.isReadOverridden()) {
-            return viewNameExpr;
-        }
-        final ExpressionNode overriddenViewNameExpr = view.overriddenViewNameExpr();
-        if (currentViewNameExpr != null && currentViewNameExpr == overriddenViewNameExpr) {
-            return currentViewNameExpr;
-        }
-        if (originatingViewNameExpr == null) {
-            return viewNameExpr;
-        }
-        final SqlExecutionContext.TableFunctionView originatingView = originatingViewNameExpr.tableFunctionView;
-        if (originatingView == null || !originatingView.isReadOverridden()) {
-            return viewNameExpr;
-        }
-        assert overriddenViewNameExpr != null : "the parser gives the name of every view it expands an overridden twin";
-        return overriddenViewNameExpr;
     }
 
     @Override
@@ -2245,17 +2198,16 @@ public class QueryModel implements IQueryModel {
 
     @Override
     public void setViewNameExpr(ExpressionNode viewNameExpr) {
-        // the read of a view this model expands, or one around it, may set one of its variables, see readViewNameExpr()
-        this.viewNameExpr = readViewNameExpr(this.viewNameExpr, originatingViewNameExpr, viewNameExpr);
-        if (this.viewNameExpr != null) {
+        this.viewNameExpr = viewNameExpr;
+        if (viewNameExpr != null) {
             if (nestedModel != null) {
-                nestedModel.setViewNameExpr(this.viewNameExpr);
+                nestedModel.setViewNameExpr(viewNameExpr);
             }
             if (unionModel != null) {
-                unionModel.setViewNameExpr(this.viewNameExpr);
+                unionModel.setViewNameExpr(viewNameExpr);
             }
             for (int i = 1, n = joinModels.size(); i < n; i++) {
-                joinModels.getQuick(i).setViewNameExpr(this.viewNameExpr);
+                joinModels.getQuick(i).setViewNameExpr(viewNameExpr);
             }
         }
     }

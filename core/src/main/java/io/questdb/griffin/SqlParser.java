@@ -263,10 +263,9 @@ public class SqlParser {
     // variable the view declares OVERRIDABLE, and one the body reads under a name the view does not declare is the
     // value it reads, see QueryModel.copyDeclsFrom().
     private final ObjList<LowerCaseCharSequenceObjHashMap<ExpressionNode>> viewReadDecls = new ObjList<>();
-    // At the same index as viewReadDecls: whether a value has reached a variable of the view from those declarations,
-    // or from the declarations in effect where a view around it is read, see flagInnermostViewRead() and
-    // SqlExecutionContext.TableFunctionView.isReadOverridden(). A view the view reads counts its own values, see
-    // QueryModel.readViewNameExpr().
+    // At the same index as viewReadDecls: whether a value has reached a variable of the view, or of a view it reads,
+    // from those declarations or from the declarations in effect where a view it reads is read, see flagViewReads()
+    // and SqlExecutionContext.TableFunctionView.isReadOverridden().
     private final BoolList viewReadOverrides = new BoolList();
     // The declarations whose values set a variable of a view they read, which flag the reads of the views around the
     // declaration only when a read takes the value, see parseDeclare() and flagDeclaredValueRead().
@@ -1640,22 +1639,15 @@ public class SqlParser {
             flagOverridableVariablesSet(branch.getOverridableDecls());
         }
         // The scans of a view the body reads in its FROM clause read through the outermost such view, see
-        // setViewNameExpr(), with a flag that counts the values that reach a view on the way from that view to the scan,
-        // see QueryModel.readViewNameExpr(). So do those of a view a sub-query of an expression of the body reads, other
-        // than the sub-query of a PIVOT IN list, see SqlOptimiser.optimiseExpressionModels(). A view a sub-query of an
-        // expression of the statement, or of such a PIVOT IN list, reads keeps its own name and flag.
+        // setViewNameExpr(), whose flag counts the values that reach any of them, see flagViewReads(). So do those of a
+        // view a sub-query of an expression of the body reads, other than the sub-query of a PIVOT IN list, see
+        // SqlOptimiser.optimiseExpressionModels(). A view a sub-query of an expression of the statement, or of such a
+        // PIVOT IN list, reads keeps its own name and flag, which count the values that reach it or a view it reads.
         final boolean isReadOverridden = viewReadOverrides.getLast();
-        final CharSequence viewName = viewDefinition.getViewToken().getTableName();
-        final ExpressionNode viewExpr = literal(viewName, viewPosition);
-        // the same name for the scans of a view this view reads whose read sets one of its variables
-        ExpressionNode overriddenViewExpr = null;
-        if (!isReadOverridden) {
-            overriddenViewExpr = literal(viewName, viewPosition);
-            overriddenViewExpr.tableFunctionView = new SqlExecutionContext.TableFunctionView(viewDefinition, true);
-        }
+        final ExpressionNode viewExpr = literal(viewDefinition.getViewToken().getTableName(), viewPosition);
         // the definition the model is expanded from, whose dependencies the view's authority covers,
         // see TableUtils.getTableFunctionView()
-        viewExpr.tableFunctionView = new SqlExecutionContext.TableFunctionView(viewDefinition, isReadOverridden, overriddenViewExpr);
+        viewExpr.tableFunctionView = new SqlExecutionContext.TableFunctionView(viewDefinition, isReadOverridden);
         viewModel.setOriginatingViewNameExpr(viewExpr);
         viewModel.setViewNameExpr(viewExpr);
         return viewModel;
@@ -2801,11 +2793,11 @@ public class SqlParser {
         return EXPIRE_BOUNDARY_NONE;
     }
 
-    // Flags the read of the innermost view the parser is expanding, see flagInnermostViewRead(), when the declarations in
-    // effect where one of the views is read give a value to one of the variables, which the innermost view declares
-    // OVERRIDABLE. A view declares few variables, while the declarations in effect where it is read hold those of the
-    // statement and of every view around the read, so this looks each variable up in the declarations, rather than each
-    // declaration up in the variables.
+    // Flags the reads of the views the parser is expanding, see flagViewReads(), when the declarations in effect where
+    // one of them is read give a value to one of the variables, which the innermost of them declares OVERRIDABLE. A
+    // view declares few variables, while the declarations in effect where it is read hold those of the statement and of
+    // every view around the read, so this looks each variable up in the declarations, rather than each declaration up
+    // in the variables.
     private void flagOverridableVariablesSet(LowerCaseCharSequenceHashSet variableNames) {
         if (variableNames.size() == 0) {
             return;
@@ -2813,18 +2805,17 @@ public class SqlParser {
         for (int i = 0, n = variableNames.getKeyCount(); i < n; i++) {
             final CharSequence variableName = variableNames.getKey(i);
             if (variableName != null && isDeclaredWhereViewIsRead(variableName)) {
-                flagInnermostViewRead();
+                flagViewReads();
                 return;
             }
         }
     }
 
-    // Flags reads of the views the parser is expanding when a read takes, under the name, the value decl. A value whose
-    // parse set a variable of a view the value reads, see parseDeclare(), flags the reads of all of them, see
-    // flagViewReads(). One that the declarations in effect where one of the views is read hold, which the body of the
-    // innermost of them reads under a variable the view declares OVERRIDABLE, or under a name the view does not declare,
-    // which its body takes from where it is read unchecked, see QueryModel.copyDeclsFrom(), flags the read of the
-    // innermost view, see flagInnermostViewRead(). The read takes the value in an expression, see
+    // Flags the reads of the views the parser is expanding, see flagViewReads(), when a read takes, under the name, the
+    // value decl: a value whose parse set a variable of a view the value reads, see parseDeclare(), or one that the
+    // declarations in effect where one of the views is read hold, which the body of the innermost of them reads under
+    // a variable the view declares OVERRIDABLE, or under a name the view does not declare, which its body takes from
+    // where it is read unchecked, see QueryModel.copyDeclsFrom(). The read takes the value in an expression, see
     // RewriteDeclaredVariablesInExpressionVisitor, or in place of a table, such as one named like the variable, see
     // parseFromClause() and parseSelectFrom().
     private void flagDeclaredValueRead(CharSequence name, @Nullable ExpressionNode decl) {
@@ -2837,36 +2828,23 @@ public class SqlParser {
         }
         for (int i = viewReadFrameLo, n = viewReadDecls.size(); i < n; i++) {
             if (viewReadDecls.getQuick(i).get(name) == decl) {
-                flagInnermostViewRead();
+                flagViewReads();
                 return;
             }
         }
     }
 
-    // Flags the read of the innermost view the parser is expanding as one that sets a variable of the view: a value from
-    // where the view is read, the statement or the body of a view around it, has reached the body of the view. The views
-    // around it do not count it. The scans of the views their FROM clauses read, and those of the sub-queries of their
-    // expressions but PIVOT IN lists, read through the outermost of them, see setViewNameExpr() and
-    // SqlOptimiser.optimiseExpressionModels(), with a flag that counts every view on the way to the scan, see
-    // QueryModel.readViewNameExpr(): a scan of the innermost view still reads as one that sets its variable, also when
-    // the dependencies of the outermost view predate the variable and lend, marked, columns of the innermost view that a
-    // read setting the variable has to read with the permission of the reader, see
-    // ViewDefinition.OTHER_READ_COLUMN_PREFIX. A scan of another view the outermost view reads does not: the value
-    // changes what the innermost view reads, not what such a scan reads. Like flagViewReads(), this flags the views
-    // around a CTE definition or a declared value only when a read takes the definition or the value.
-    private void flagInnermostViewRead() {
-        if (viewReadFrameLo < deferredViewReadFrameLo) {
-            isDeferredViewReadOverridden = true;
-        }
-        final int innermost = viewReadOverrides.size() - 1;
-        if (innermost >= Math.max(viewReadFrameLo, deferredViewReadFrameLo)) {
-            viewReadOverrides.setQuick(innermost, true);
-        }
-    }
-
-    // Flags the read of every view the parser is expanding, from viewReadFrameLo on, as one that sets a variable of the
-    // view: a CTE definition or a declared value whose parse set a variable of a view it reads takes its place in the
-    // innermost of them, which each of them reads, see flagInnermostViewRead().
+    // Flags the read of every view the parser is expanding, from viewReadFrameLo on, as one that sets a variable of
+    // the view or of a view it reads: a value has reached the body of the innermost of them, which each of them reads.
+    // An outer view counts it also when the body of a view it reads, rather than the statement, supplies the value.
+    // The scans of the views its FROM clause reads, and those of the sub-queries of its expressions other than PIVOT IN
+    // lists, read through the outer view, see setViewNameExpr() and SqlOptimiser.optimiseExpressionModels(), and a scan
+    // outside the innermost view counts the value too: the value can change which columns of another source the outer
+    // view returns, as a set operation matches its branches by position, so the columns the innermost view returns
+    // decide which columns of the other branches fill the outputs of the outer view. The dependencies of the outer view
+    // may also predate the variable: when a view it reads declares the variable OVERRIDABLE only after they were
+    // recorded, they lend, marked, columns that a read setting the variable has to read with the permission of the
+    // reader, see ViewDefinition.OTHER_READ_COLUMN_PREFIX.
     private void flagViewReads() {
         if (viewReadFrameLo < deferredViewReadFrameLo) {
             isDeferredViewReadOverridden = true;
