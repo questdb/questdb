@@ -2681,4 +2681,579 @@ public class LateralFullJoinTagTest extends AbstractCairoTest {
                             """);
         });
     }
+
+    @Test
+    public void testScalarAggregateFromSubQueryEdgeCasesAndSpliceNonRegression() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, n INT)");
+            execute("INSERT INTO o VALUES (1, 1), (2, 1), (3, 1), (NULL, 1)");
+            execute("CREATE TABLE t1 (id INT, v INT)");
+            execute("INSERT INTO t1 VALUES (1, 10)");
+            execute("CREATE TABLE t2 (id INT, v INT)");
+            execute("INSERT INTO t2 VALUES (1, 100), (2, 200), (3, 300)");
+            execute("CREATE TABLE r (k LONG, rv INT)");
+            execute("INSERT INTO r VALUES (0L, 1000), (1L, 2000), (9L, 9000)");
+
+            // Scalar-aggregate FROM sub-query RIGHT JOIN plain table: c1 = 0 matches r.k = 0, unmatched r keeps c1 = NULL
+            assertQuery("""
+                    SELECT o.id, l.c1, l.rv
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT s1.c1, r.rv
+                        FROM (SELECT count() AS c1 FROM t1 WHERE t1.id = o.id) s1
+                        RIGHT JOIN r ON r.k = s1.c1
+                    ) l
+                    ORDER BY o.id, l.c1, l.rv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            id\tc1\trv
+                            null\tnull\t2000
+                            null\tnull\t9000
+                            null\t0\t1000
+                            1\tnull\t1000
+                            1\tnull\t9000
+                            1\t1\t2000
+                            2\tnull\t2000
+                            2\tnull\t9000
+                            2\t0\t1000
+                            3\tnull\t2000
+                            3\tnull\t9000
+                            3\t0\t1000
+                            """);
+
+            // Unaliased scalar-aggregate FROM sub-query with SELECT * and FULL JOIN
+            assertQuery("""
+                    SELECT o.id, l.c1, l.c2
+                    FROM o
+                    LEFT JOIN LATERAL (
+                        SELECT *
+                        FROM (SELECT count() AS c1 FROM t1 WHERE t1.id = o.id)
+                        FULL JOIN (SELECT count() AS c2 FROM t2 WHERE t2.id = o.id) s2 ON true
+                    ) l ON true
+                    ORDER BY o.id, l.c1, l.c2
+                    """)
+                    .returns("""
+                            id\tc1\tc2
+                            null\t0\t0
+                            1\t1\t1
+                            2\t0\t1
+                            3\t0\t1
+                            """);
+
+            // Chained CROSS/INNER JOIN over scalar-aggregate FROM sub-query before RIGHT JOIN
+            assertQuery("""
+                    SELECT o.id, l.c1, l.c2, l.rv
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT s1.c1, s2.c2, r.rv
+                        FROM (SELECT count() AS c1 FROM t1 WHERE t1.id = o.id) s1
+                        CROSS JOIN (SELECT count() AS c2 FROM t2 WHERE t2.id = o.id) s2
+                        RIGHT JOIN r ON r.k = s1.c1
+                    ) l
+                    ORDER BY o.id, l.c1, l.c2, l.rv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            id\tc1\tc2\trv
+                            null\tnull\tnull\t2000
+                            null\tnull\tnull\t9000
+                            null\t0\t0\t1000
+                            1\tnull\tnull\t1000
+                            1\tnull\tnull\t9000
+                            1\t1\t1\t2000
+                            2\tnull\tnull\t2000
+                            2\tnull\tnull\t9000
+                            2\t0\t1\t1000
+                            3\tnull\tnull\t2000
+                            3\tnull\tnull\t9000
+                            3\t0\t1\t1000
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.c1, l.c2, l.rv
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT s1.c1, s2.c2, r.rv
+                        FROM (SELECT count() AS c1 FROM t1 WHERE t1.id = o.id) s1
+                        INNER JOIN (SELECT count() AS c2 FROM t2 WHERE t2.id = o.id) s2 ON s1.c1 = s2.c2
+                        RIGHT JOIN r ON r.k = s1.c1
+                    ) l
+                    ORDER BY o.id, l.c1, l.c2, l.rv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            id\tc1\tc2\trv
+                            null\tnull\tnull\t2000
+                            null\tnull\tnull\t9000
+                            null\t0\t0\t1000
+                            1\tnull\tnull\t1000
+                            1\tnull\tnull\t9000
+                            1\t1\t1\t2000
+                            2\tnull\tnull\t1000
+                            2\tnull\tnull\t2000
+                            2\tnull\tnull\t9000
+                            3\tnull\tnull\t1000
+                            3\tnull\tnull\t2000
+                            3\tnull\tnull\t9000
+                            """);
+
+            // Chained FULL JOINs over scalar-aggregate FROM sub-query
+            assertQuery("""
+                    SELECT o.id, l.c1, l.c2, l.rv
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT s1.c1, s2.c2, r.rv
+                        FROM (SELECT count() AS c1 FROM t1 WHERE t1.id = o.id) s1
+                        FULL JOIN (SELECT count() AS c2 FROM t2 WHERE t2.id = o.id) s2 ON s1.c1 = s2.c2
+                        FULL JOIN r ON r.k = s2.c2
+                    ) l
+                    ORDER BY o.id, l.c1, l.c2, l.rv
+                    """)
+                    .expectSize()
+                    .returns("""
+                            id\tc1\tc2\trv
+                            null\tnull\tnull\t2000
+                            null\tnull\tnull\t9000
+                            null\t0\t0\t1000
+                            1\tnull\tnull\t1000
+                            1\tnull\tnull\t9000
+                            1\t1\t1\t2000
+                            2\tnull\tnull\t1000
+                            2\tnull\tnull\t9000
+                            2\tnull\t1\t2000
+                            2\t0\tnull\tnull
+                            3\tnull\tnull\t1000
+                            3\tnull\tnull\t9000
+                            3\tnull\t1\t2000
+                            3\t0\tnull\tnull
+                            """);
+
+            // Scalar-aggregate FROM sub-query with LIMIT 0 drops its row while RIGHT JOIN preserves s2
+            assertQuery("""
+                    SELECT o.id, l.c1, l.c2
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT s1.c1, s2.c2
+                        FROM (SELECT count() AS c1 FROM t1 WHERE t1.id = o.id LIMIT 0) s1
+                        RIGHT JOIN (SELECT count() AS c2 FROM t2 WHERE t2.id = o.id) s2 ON true
+                    ) l
+                    ORDER BY o.id, l.c1, l.c2
+                    """)
+                    .expectSize()
+                    .returns("""
+                            id\tc1\tc2
+                            null\tnull\t0
+                            1\tnull\t1
+                            2\tnull\t1
+                            3\tnull\t1
+                            """);
+
+            // Two-level nested LATERAL with dual-depth correlated scalar-aggregate FROM sub-query and RIGHT JOIN
+            execute("CREATE TABLE o1 (id1 INT)");
+            execute("INSERT INTO o1 VALUES (1), (2)");
+            execute("CREATE TABLE o2 (id2 INT)");
+            execute("INSERT INTO o2 VALUES (10), (20)");
+            execute("CREATE TABLE tn1 (a INT, b INT)");
+            execute("INSERT INTO tn1 VALUES (1, 10), (1, 10)");
+            execute("CREATE TABLE tn2 (a INT, b INT)");
+            execute("INSERT INTO tn2 VALUES (1, 10), (1, 10), (1, 20)");
+            assertQuery("""
+                    SELECT o1.id1, l1.id2, l1.c1, l1.c2
+                    FROM o1
+                    CROSS JOIN LATERAL (
+                        SELECT o2.id2, l2.c1, l2.c2
+                        FROM o2
+                        CROSS JOIN LATERAL (
+                            SELECT s1.c1, s2.c2
+                            FROM (SELECT count() AS c1 FROM tn1 WHERE tn1.a = o1.id1 AND tn1.b = o2.id2) s1
+                            RIGHT JOIN (SELECT count() AS c2 FROM tn2 WHERE tn2.a = o1.id1 AND tn2.b = o2.id2) s2 ON s1.c1 = s2.c2
+                        ) l2
+                    ) l1
+                    ORDER BY o1.id1, l1.id2, l1.c1, l1.c2
+                    """)
+                    .expectSize()
+                    .returns("""
+                            id1\tid2\tc1\tc2
+                            1\t10\t2\t2
+                            1\t20\tnull\t1
+                            2\t10\t0\t0
+                            2\t20\t0\t0
+                            """);
+
+            // Correlated SPLICE JOIN ahead of RIGHT/FULL scalar-aggregate branch (non-tagged fallback preserves self-compensation)
+            execute("CREATE TABLE o_sp (k INT)");
+            execute("INSERT INTO o_sp VALUES (1), (2)");
+            execute("CREATE TABLE ts_a (ts TIMESTAMP, x LONG, k INT) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO ts_a VALUES
+                    ('2025-01-01T00:00:00.000000Z', 0, 1),
+                    ('2025-01-01T00:00:00.000000Z', 0, 2),
+                    ('2025-01-01T00:01:00.000000Z', 2, 1),
+                    ('2025-01-01T00:01:00.000000Z', 5, 2),
+                    ('2025-01-01T00:02:00.000000Z', 5, 1)
+                    """);
+            execute("CREATE TABLE ts_s (ts TIMESTAMP, y LONG) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO ts_s VALUES
+                    ('2025-01-01T00:00:00.000000Z', 100),
+                    ('2025-01-01T00:01:00.000000Z', 200)
+                    """);
+            execute("CREATE TABLE b_sp (k INT, v LONG)");
+            execute("INSERT INTO b_sp VALUES (1, 10), (1, 20), (99, 99)");
+
+            assertQuery("""
+                    SELECT o_sp.k, lat.x, lat.y, lat.cnt
+                    FROM o_sp
+                    LEFT JOIN LATERAL (
+                        SELECT a.x, s.y, s2.cnt
+                        FROM (SELECT ts, x FROM ts_a WHERE ts_a.k = o_sp.k) a
+                        SPLICE JOIN ts_s s
+                        FULL JOIN (SELECT count(*) AS cnt FROM b_sp WHERE b_sp.k = o_sp.k) s2 ON a.x = s2.cnt
+                    ) lat ON true
+                    ORDER BY o_sp.k, lat.x, lat.y, lat.cnt
+                    """)
+                    .returns("""
+                            k\tx\ty\tcnt
+                            1\t0\t100\tnull
+                            1\t2\t200\t2
+                            1\t5\t200\tnull
+                            2\t0\t100\t0
+                            2\t5\t200\tnull
+                            """);
+
+            assertQuery("""
+                    SELECT o_sp.k, lat.x, lat.y, lat.cnt
+                    FROM o_sp
+                    CROSS JOIN LATERAL (
+                        SELECT a.x, s.y, s2.cnt
+                        FROM (SELECT ts, x FROM ts_a WHERE ts_a.k = o_sp.k) a
+                        SPLICE JOIN ts_s s
+                        RIGHT JOIN (SELECT count(*) AS cnt FROM b_sp WHERE b_sp.k = o_sp.k) s2 ON s2.cnt = a.x
+                    ) lat
+                    ORDER BY o_sp.k, lat.x, lat.y, lat.cnt
+                    """)
+                    .expectSize()
+                    .returns("""
+                            k\tx\ty\tcnt
+                            1\t2\t200\t2
+                            2\t0\t100\t0
+                            """);
+
+            // Repeated failed compiles on scalar-aggregate FROM sub-query clean up rewriter state and subsequent queries stay exact
+            final String failingCorrelatedLimitSql = """
+                    SELECT o.id, l.c1, l.rv
+                    FROM o
+                    LEFT JOIN LATERAL (
+                        SELECT s1.c1, r.rv
+                        FROM (SELECT count() AS c1 FROM t1 WHERE t1.id = o.id LIMIT o.n) s1
+                        RIGHT JOIN r ON true
+                    ) l ON true
+                    """;
+            for (int i = 0; i < 5; i++) {
+                assertException(
+                        failingCorrelatedLimitSql,
+                        failingCorrelatedLimitSql.indexOf("o.n"),
+                        "LIMIT referencing an outer column is not supported over a scalar count in a correlated lateral sub-query; use a constant or bind variable"
+                );
+            }
+            assertQuery("""
+                    SELECT o.id, l.c1, l.c2
+                    FROM o
+                    LEFT JOIN LATERAL (
+                        SELECT s1.c1, s2.c2
+                        FROM (SELECT count() AS c1 FROM t1 WHERE t1.id = o.id) s1
+                        RIGHT JOIN (SELECT count() AS c2 FROM t2 WHERE t2.id = o.id) s2 ON true
+                    ) l ON true
+                    ORDER BY o.id, l.c1, l.c2
+                    """)
+                    .returns("""
+                            id\tc1\tc2
+                            null\t0\t0
+                            1\t1\t1
+                            2\t0\t1
+                            3\t0\t1
+                            """);
+        });
+    }
+
+    @Test
+    public void testScalarAggregateFromSubQueryRightAndFullJoinNullableAndNonNullableTypes() throws Exception {
+        assertMemoryLeak(() -> {
+            // INT: nullable outer keys with NULL + unmatched keys, inner tables matching only 1 and all 1..3
+            execute("CREATE TABLE o_int (id INT)");
+            execute("INSERT INTO o_int VALUES (1), (2), (3), (NULL)");
+            execute("CREATE TABLE t1_int (id INT, v INT)");
+            execute("INSERT INTO t1_int VALUES (1, 10)");
+            execute("CREATE TABLE t2_only1 (id INT, v INT)");
+            execute("INSERT INTO t2_only1 VALUES (1, 100)");
+            execute("CREATE TABLE t2_all (id INT, v INT)");
+            execute("INSERT INTO t2_all VALUES (1, 100), (2, 200), (3, 300)");
+
+            // LEFT JOIN LATERAL + RIGHT JOIN (ON true): 4 exact rows, Pass 3 eliminates inner and outer-ref joins
+            assertQuery("""
+                    SELECT o.id, l.c1, l.c2
+                    FROM o_int o
+                    LEFT JOIN LATERAL (
+                        SELECT s1.c1, s2.c2
+                        FROM (SELECT count() AS c1 FROM t1_int t1 WHERE t1.id = o.id) s1
+                        RIGHT JOIN (SELECT count() AS c2 FROM t2_only1 t2 WHERE t2.id = o.id) s2 ON true
+                    ) l ON true
+                    ORDER BY o.id, l.c1, l.c2
+                    """)
+                    .withPlanContaining("Hash Right Outer Join")
+                    .returns("""
+                            id\tc1\tc2
+                            null\t0\t0
+                            1\t1\t1
+                            2\t0\t0
+                            3\t0\t0
+                            """);
+
+            // LEFT JOIN LATERAL + FULL JOIN (ON true and non-trivial ON)
+            assertQuery("""
+                    SELECT o.id, l.c1, l.c2
+                    FROM o_int o
+                    LEFT JOIN LATERAL (
+                        SELECT s1.c1, s2.c2
+                        FROM (SELECT count() AS c1 FROM t1_int t1 WHERE t1.id = o.id) s1
+                        FULL JOIN (SELECT count() AS c2 FROM t2_only1 t2 WHERE t2.id = o.id) s2 ON true
+                    ) l ON true
+                    ORDER BY o.id, l.c1, l.c2
+                    """)
+                    .returns("""
+                            id\tc1\tc2
+                            null\t0\t0
+                            1\t1\t1
+                            2\t0\t0
+                            3\t0\t0
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.c1, l.c2
+                    FROM o_int o
+                    LEFT JOIN LATERAL (
+                        SELECT s1.c1, s2.c2
+                        FROM (SELECT count() AS c1 FROM t1_int t1 WHERE t1.id = o.id) s1
+                        FULL JOIN (SELECT count() AS c2 FROM t2_all t2 WHERE t2.id = o.id) s2 ON s1.c1 = s2.c2
+                    ) l ON true
+                    ORDER BY o.id, l.c1, l.c2
+                    """)
+                    .returns("""
+                            id\tc1\tc2
+                            null\t0\t0
+                            1\t1\t1
+                            2\tnull\t1
+                            2\t0\tnull
+                            3\tnull\t1
+                            3\t0\tnull
+                            """);
+
+            // CROSS JOIN LATERAL + RIGHT/FULL JOIN with sum(v) and count() + coalesce(o.id, -1): no leakage onto NULL
+            assertQuery("""
+                    SELECT o.id, l.s1v, l.s2v
+                    FROM o_int o
+                    CROSS JOIN LATERAL (
+                        SELECT s1.v AS s1v, s2.v AS s2v
+                        FROM (SELECT sum(v) AS v FROM t1_int t1 WHERE t1.id = o.id) s1
+                        RIGHT JOIN (SELECT sum(v) AS v FROM t2_all t2 WHERE t2.id = o.id) s2 ON true
+                    ) l
+                    ORDER BY o.id, l.s1v, l.s2v
+                    """)
+                    .expectSize()
+                    .returns("""
+                            id\ts1v\ts2v
+                            null\tnull\tnull
+                            1\t10\t100
+                            2\tnull\t200
+                            3\tnull\t300
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.c1, l.c2
+                    FROM o_int o
+                    CROSS JOIN LATERAL (
+                        SELECT s1.c1, s2.c2
+                        FROM (SELECT count() AS c1 FROM t1_int t1 WHERE t1.id = o.id) s1
+                        FULL JOIN (SELECT count() + coalesce(o.id, -1) AS c2 FROM t2_only1 t2 WHERE t2.id = o.id) s2 ON true
+                    ) l
+                    ORDER BY o.id, l.c1, l.c2
+                    """)
+                    .expectSize()
+                    .returns("""
+                            id\tc1\tc2
+                            null\t0\t-1
+                            1\t1\t2
+                            2\t0\t2
+                            3\t0\t3
+                            """);
+
+            // LONG, VARCHAR, SYMBOL nullable outer keys
+            execute("CREATE TABLE o_long (id LONG)");
+            execute("INSERT INTO o_long VALUES (1L), (2L), (3L), (NULL)");
+            execute("CREATE TABLE t1_long (id LONG, v INT)");
+            execute("INSERT INTO t1_long VALUES (1L, 10)");
+            execute("CREATE TABLE t2_long (id LONG, v INT)");
+            execute("INSERT INTO t2_long VALUES (1L, 100), (2L, 200), (3L, 300)");
+            assertQuery("""
+                    SELECT o.id, l.c1, l.s2v
+                    FROM o_long o
+                    LEFT JOIN LATERAL (
+                        SELECT s1.c1, s2.s2v
+                        FROM (SELECT count() AS c1 FROM t1_long t1 WHERE t1.id = o.id) s1
+                        RIGHT JOIN (SELECT sum(v) AS s2v FROM t2_long t2 WHERE t2.id = o.id) s2 ON true
+                    ) l ON true
+                    ORDER BY o.id, l.c1, l.s2v
+                    """)
+                    .returns("""
+                            id\tc1\ts2v
+                            null\t0\tnull
+                            1\t1\t100
+                            2\t0\t200
+                            3\t0\t300
+                            """);
+
+            execute("CREATE TABLE o_vc (id VARCHAR)");
+            execute("INSERT INTO o_vc VALUES ('1'), ('2'), ('3'), (NULL)");
+            execute("CREATE TABLE t1_vc (id VARCHAR, v INT)");
+            execute("INSERT INTO t1_vc VALUES ('1', 10)");
+            execute("CREATE TABLE t2_vc (id VARCHAR, v INT)");
+            execute("INSERT INTO t2_vc VALUES ('1', 100), ('2', 200), ('3', 300)");
+            assertQuery("""
+                    SELECT o.id, l.c1, l.s2v
+                    FROM o_vc o
+                    LEFT JOIN LATERAL (
+                        SELECT s1.c1, s2.s2v
+                        FROM (SELECT count() AS c1 FROM t1_vc t1 WHERE t1.id = o.id) s1
+                        FULL JOIN (SELECT sum(v) AS s2v FROM t2_vc t2 WHERE t2.id = o.id) s2 ON true
+                    ) l ON true
+                    ORDER BY o.id, l.c1, l.s2v
+                    """)
+                    .returns("""
+                            id\tc1\ts2v
+                            \t0\tnull
+                            1\t1\t100
+                            2\t0\t200
+                            3\t0\t300
+                            """);
+
+            execute("CREATE TABLE o_sym (id SYMBOL)");
+            execute("INSERT INTO o_sym VALUES ('1'), ('2'), ('3'), (NULL)");
+            execute("CREATE TABLE t1_sym (id SYMBOL, v INT)");
+            execute("INSERT INTO t1_sym VALUES ('1', 10)");
+            execute("CREATE TABLE t2_sym (id SYMBOL, v INT)");
+            execute("INSERT INTO t2_sym VALUES ('1', 100), ('2', 200), ('3', 300)");
+            assertQuery("""
+                    SELECT o.id, l.c1, l.s2v
+                    FROM o_sym o
+                    LEFT JOIN LATERAL (
+                        SELECT s1.c1, s2.s2v
+                        FROM (SELECT count() AS c1 FROM t1_sym t1 WHERE t1.id = o.id) s1
+                        RIGHT JOIN (SELECT sum(v) AS s2v FROM t2_sym t2 WHERE t2.id = o.id) s2 ON true
+                    ) l ON true
+                    ORDER BY o.id, l.c1, l.s2v
+                    """)
+                    .returns("""
+                            id\tc1\ts2v
+                            \t0\tnull
+                            1\t1\t100
+                            2\t0\t200
+                            3\t0\t300
+                            """);
+
+            // Non-nullable BYTE, SHORT, BOOLEAN, CHAR outer keys (0 / false / '\0') with no NULLs in outer table
+            execute("CREATE TABLE o_byte (id BYTE)");
+            execute("INSERT INTO o_byte VALUES (0::BYTE), (1::BYTE), (2::BYTE), (3::BYTE)");
+            execute("CREATE TABLE t1_byte (id BYTE, v INT)");
+            execute("INSERT INTO t1_byte VALUES (1::BYTE, 10)");
+            execute("CREATE TABLE t2_byte (id BYTE, v INT)");
+            execute("INSERT INTO t2_byte VALUES (0::BYTE, 50), (1::BYTE, 100), (2::BYTE, 200), (3::BYTE, 300)");
+            assertQuery("""
+                    SELECT o.id, l.c1, l.s2v
+                    FROM o_byte o
+                    LEFT JOIN LATERAL (
+                        SELECT s1.c1, s2.s2v
+                        FROM (SELECT count() AS c1 FROM t1_byte t1 WHERE t1.id = o.id) s1
+                        FULL JOIN (SELECT sum(v) AS s2v FROM t2_byte t2 WHERE t2.id = o.id) s2 ON true
+                    ) l ON true
+                    ORDER BY o.id, l.c1, l.s2v
+                    """)
+                    .returns("""
+                            id\tc1\ts2v
+                            0\t0\t50
+                            1\t1\t100
+                            2\t0\t200
+                            3\t0\t300
+                            """);
+
+            execute("CREATE TABLE o_short (id SHORT)");
+            execute("INSERT INTO o_short VALUES (0::SHORT), (1::SHORT), (2::SHORT), (3::SHORT)");
+            execute("CREATE TABLE t1_short (id SHORT, v INT)");
+            execute("INSERT INTO t1_short VALUES (1::SHORT, 10)");
+            execute("CREATE TABLE t2_short (id SHORT, v INT)");
+            execute("INSERT INTO t2_short VALUES (0::SHORT, 50), (1::SHORT, 100), (2::SHORT, 200), (3::SHORT, 300)");
+            assertQuery("""
+                    SELECT o.id, l.c1, l.s2v
+                    FROM o_short o
+                    LEFT JOIN LATERAL (
+                        SELECT s1.c1, s2.s2v
+                        FROM (SELECT count() AS c1 FROM t1_short t1 WHERE t1.id = o.id) s1
+                        RIGHT JOIN (SELECT sum(v) AS s2v FROM t2_short t2 WHERE t2.id = o.id) s2 ON true
+                    ) l ON true
+                    ORDER BY o.id, l.c1, l.s2v
+                    """)
+                    .returns("""
+                            id\tc1\ts2v
+                            0\t0\t50
+                            1\t1\t100
+                            2\t0\t200
+                            3\t0\t300
+                            """);
+
+            execute("CREATE TABLE o_bool (id BOOLEAN)");
+            execute("INSERT INTO o_bool VALUES (false), (true)");
+            execute("CREATE TABLE t1_bool (id BOOLEAN, v INT)");
+            execute("CREATE TABLE t2_bool (id BOOLEAN, v INT)");
+            execute("INSERT INTO t2_bool VALUES (false, 50), (true, 100)");
+            assertQuery("""
+                    SELECT o.id, l.c1, l.s2v
+                    FROM o_bool o
+                    LEFT JOIN LATERAL (
+                        SELECT s1.c1, s2.s2v
+                        FROM (SELECT count() AS c1 FROM t1_bool t1 WHERE t1.id = o.id) s1
+                        FULL JOIN (SELECT sum(v) AS s2v FROM t2_bool t2 WHERE t2.id = o.id) s2 ON true
+                    ) l ON true
+                    ORDER BY o.id, l.c1, l.s2v
+                    """)
+                    .returns("""
+                            id\tc1\ts2v
+                            false\t0\t50
+                            true\t0\t100
+                            """);
+
+            execute("CREATE TABLE o_char (id CHAR)");
+            execute("INSERT INTO o_char VALUES (0::CHAR), ('a'), ('b'), ('c')");
+            execute("CREATE TABLE t1_char (id CHAR, v INT)");
+            execute("INSERT INTO t1_char VALUES ('a', 10)");
+            execute("CREATE TABLE t2_char (id CHAR, v INT)");
+            execute("INSERT INTO t2_char VALUES (0::CHAR, 50), ('a', 100), ('b', 200), ('c', 300)");
+            assertQuery("""
+                    SELECT o.id, l.c1, l.s2v
+                    FROM o_char o
+                    LEFT JOIN LATERAL (
+                        SELECT s1.c1, s2.s2v
+                        FROM (SELECT count() AS c1 FROM t1_char t1 WHERE t1.id = o.id) s1
+                        RIGHT JOIN (SELECT sum(v) AS s2v FROM t2_char t2 WHERE t2.id = o.id) s2 ON true
+                    ) l ON true
+                    ORDER BY o.id, l.c1, l.s2v
+                    """)
+                    .returns("""
+                            id\tc1\ts2v
+                            \t0\t50
+                            a\t1\t100
+                            b\t0\t200
+                            c\t0\t300
+                            """);
+        });
+    }
 }

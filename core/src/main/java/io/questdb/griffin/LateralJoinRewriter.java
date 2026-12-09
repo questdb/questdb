@@ -313,6 +313,7 @@ class LateralJoinRewriter implements Mutable {
         liftCarrierSources.clear();
         liftedOuterRefAliases.clear();
         mainOuterRefJoins.clear();
+        outerAliasSaveStack.clear();
         if (outerColSuffix.size() > 0) {
             outerColSuffix.clear();
         }
@@ -349,6 +350,7 @@ class LateralJoinRewriter implements Mutable {
     public void rewrite(IQueryModel model, SqlExecutionContext sqlExecutionContext) throws SqlException {
         correlatedSetOpWrappers.clear();
         mainOuterRefJoins.clear();
+        outerAliasSaveStack.clear();
         if (outerColSuffix.size() > 0) {
             outerColSuffix.clear();
         }
@@ -4784,11 +4786,10 @@ class LateralJoinRewriter implements Mutable {
     // INNER, CROSS, LEFT, RIGHT, FULL, ASOF, LT or UNNEST join reads the outer row, and a SPLICE join
     // reads it neither on its sides nor in its ON clause.
     // isBaseCorrelated says that the layer's own FROM clause is a sub-query that reads the outer row,
-    // which then takes a copy as a correlated sub-query of a join does, unless it is a scalar
-    // aggregate, whose row for an outer row without rows the copy does not provide.
-    private boolean isTaggedPrefixApplicable(IQueryModel current, int lastNullingJoin, boolean isBaseCorrelated, int depth) throws SqlException {
-        if (lastNullingJoin < 1
-                || (isBaseCorrelated && scalarAggregateBodyKind(current.getNestedModel(), false) != SCALAR_BODY_NONE)) {
+    // which then takes a copy as a correlated sub-query of a join does (or self-compensates via
+    // buildSelfCompensatedScalarWrapper() when it is a scalar aggregate).
+    private boolean isTaggedPrefixApplicable(IQueryModel current, int lastNullingJoin, boolean isBaseCorrelated, int depth) {
+        if (lastNullingJoin < 1) {
             return false;
         }
         final ObjList<IQueryModel> joinModels = current.getJoinModels();
@@ -5477,9 +5478,9 @@ class LateralJoinRewriter implements Mutable {
                 clonedOuterRef, jm, depth
         );
         if (isSelfCompensated) {
-            // isTaggedPrefixApplicable() rejects a scalar-aggregate FROM sub-query (jm == current),
-            // and the non-tagged paths only invoke pushDownOuterRefsForJoinBranch() for ji > 0.
-            assert jm != current;
+            // jm == current occurs only when terminateWithTaggedPrefix() routes a correlated
+            // scalar-aggregate FROM sub-query here with alignTo != null.
+            assert jm != current || alignTo != null;
             final ExpressionNode branchGuard = scalarCountGuard;
             if (scalarBodyKind == SCALAR_BODY_ZERO_ON_EMPTY && templateBuffer.size() > templateBase) {
                 rejectCorrelatedScalarCountLimit();
@@ -5548,7 +5549,9 @@ class LateralJoinRewriter implements Mutable {
             );
             jm.setNestedModel(wrapper);
             jm.setNestedModelIsSubQuery(true);
-            outerRefCopyWrappers.add(jm);
+            if (jm != current) {
+                outerRefCopyWrappers.add(jm);
+            }
 
             ExpressionNode alignCriteria = isTrivialOnCondition
                     && (originalJoinType == IQueryModel.JOIN_CROSS
@@ -5585,11 +5588,13 @@ class LateralJoinRewriter implements Mutable {
                     alignCriteria = alignCriteria == null ? tagAlign : createBinaryOp("and", alignCriteria, tagAlign);
                 }
             }
-            jm.setJoinCriteria(alignCriteria);
-            if (jm.getJoinType() == IQueryModel.JOIN_CROSS && alignCriteria != null) {
-                jm.setJoinType(IQueryModel.JOIN_INNER);
-            } else if (jm.getJoinType() == IQueryModel.JOIN_INNER && alignCriteria == null) {
-                jm.setJoinType(IQueryModel.JOIN_CROSS);
+            if (jm != current) {
+                jm.setJoinCriteria(alignCriteria);
+                if (jm.getJoinType() == IQueryModel.JOIN_CROSS && alignCriteria != null) {
+                    jm.setJoinType(IQueryModel.JOIN_INNER);
+                } else if (jm.getJoinType() == IQueryModel.JOIN_INNER && alignCriteria == null) {
+                    jm.setJoinType(IQueryModel.JOIN_CROSS);
+                }
             }
 
             restoreOuterToInnerAlias(aliasSaveBase);
