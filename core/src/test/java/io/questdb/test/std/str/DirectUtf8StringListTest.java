@@ -32,10 +32,13 @@ import io.questdb.std.str.DirectUtf8Sequence;
 import io.questdb.std.str.DirectUtf8StringList;
 import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8StringSink;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.nio.charset.StandardCharsets;
 
 public class DirectUtf8StringListTest extends AbstractTest {
 
@@ -168,6 +171,61 @@ public class DirectUtf8StringListTest extends AbstractTest {
                 Misc.free(list);
             }
             Assert.assertEquals(memBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK));
+        });
+    }
+
+    @Test
+    public void testDataAndOffsetsPtrs() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (DirectUtf8StringList list = new DirectUtf8StringList(8, 2, true)) {
+                Assert.assertEquals(0, list.dataPtr());
+                Assert.assertEquals(0, list.offsetsPtr());
+                Assert.assertEquals(0, list.size());
+
+                list.reopen();
+                Assert.assertNotEquals(0, list.dataPtr());
+                Assert.assertNotEquals(0, list.offsetsPtr());
+
+                final String[] mixed = {"", "alpha", "Привет", "", "🌍", "beta"};
+                for (String s : mixed) {
+                    list.put(new Utf8String(s));
+                }
+                assertRawLayout(list, mixed);
+
+                final long dataPtrBeforeClear = list.dataPtr();
+                final long offsetsPtrBeforeClear = list.offsetsPtr();
+                list.clear();
+                Assert.assertEquals(0, list.size());
+                Assert.assertEquals(dataPtrBeforeClear, list.dataPtr());
+                Assert.assertEquals(offsetsPtrBeforeClear, list.offsetsPtr());
+
+                final String[] repopulated = {"reused", "你好", ""};
+                for (String s : repopulated) {
+                    list.put(new Utf8String(s));
+                }
+                assertRawLayout(list, repopulated);
+
+                // Grow well past both initial byte capacity and initial element count.
+                list.clear();
+                final int count = 40;
+                final String[] grown = new String[count];
+                for (int i = 0; i < count; i++) {
+                    if (i % 5 == 0) {
+                        grown[i] = "";
+                    } else if (i % 3 == 0) {
+                        grown[i] = "utf8-мир-🌍-" + i;
+                    } else {
+                        grown[i] = "partition-2024-01-" + i;
+                    }
+                    list.put(new Utf8String(grown[i]));
+                }
+                assertRawLayout(list, grown);
+
+                list.close();
+                Assert.assertEquals(0, list.dataPtr());
+                Assert.assertEquals(0, list.offsetsPtr());
+                Assert.assertEquals(0, list.size());
+            }
         });
     }
 
@@ -380,6 +438,28 @@ public class DirectUtf8StringListTest extends AbstractTest {
             Assert.assertEquals(2, list.getQuick(0).size());
             Assert.assertEquals(4, list.getQuick(1).size());
             Assert.assertEquals(1, list.getQuick(2).size());
+        }
+    }
+
+    private static void assertRawLayout(DirectUtf8StringList list, String... expected) {
+        Assert.assertEquals(expected.length, list.size());
+        final long dataPtr = list.dataPtr();
+        final long offsetsPtr = list.offsetsPtr();
+        Assert.assertNotEquals(0, dataPtr);
+        Assert.assertNotEquals(0, offsetsPtr);
+
+        long expectedEnd = 0;
+        for (int i = 0; i < expected.length; i++) {
+            final byte[] expectedBytes = expected[i].getBytes(StandardCharsets.UTF_8);
+            final long prevOffset = i == 0 ? 0 : Unsafe.getLong(offsetsPtr + ((long) (i - 1) << 3));
+            final long endOffset = Unsafe.getLong(offsetsPtr + ((long) i << 3));
+            expectedEnd += expectedBytes.length;
+            Assert.assertEquals(expectedEnd, endOffset);
+            Assert.assertEquals(expectedBytes.length, endOffset - prevOffset);
+            for (int b = 0; b < expectedBytes.length; b++) {
+                Assert.assertEquals(expectedBytes[b], Unsafe.getByte(dataPtr + prevOffset + b));
+            }
+            Assert.assertEquals(expected[i], Utf8s.stringFromUtf8Bytes(dataPtr + prevOffset, dataPtr + endOffset));
         }
     }
 }
