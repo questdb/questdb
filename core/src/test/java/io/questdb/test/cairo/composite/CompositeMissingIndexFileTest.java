@@ -26,6 +26,7 @@
 package io.questdb.test.cairo.composite;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
@@ -52,6 +53,16 @@ public class CompositeMissingIndexFileTest extends AbstractCairoTest {
         assertWriterOpens(true);
     }
 
+    @Test
+    public void testDeltaActivePartitionOpensWithoutIndexFiles() throws Exception {
+        assertDeltaActivePartitionOpensWithoutIndexFiles(true, true);
+    }
+
+    @Test
+    public void testNativeDeltaActivePartitionOpensWithoutIndexFiles() throws Exception {
+        assertDeltaActivePartitionOpensWithoutIndexFiles(false, false);
+    }
+
     /**
      * The same table with merge-append off: the active partition stays plain, {@code openPartition}
      * runs, and the writer has always opened. The control that says the arm above is the one under
@@ -60,6 +71,53 @@ public class CompositeMissingIndexFileTest extends AbstractCairoTest {
     @Test
     public void testPlainActivePartitionOpensWithoutRowLessColumnIndex() throws Exception {
         assertWriterOpens(false);
+    }
+
+    /**
+     * A delta-active partition takes no direct appends, and once its delta exists, the delta serves its indexes, so
+     * its directory need not hold BITMAP key files. Whether parquet or native, and with merge-append off or on, a
+     * delta-active last partition stays closed and releases its BITMAP indexers at cold open and after each
+     * out-of-order commit.
+     */
+    private void assertDeltaActivePartitionOpensWithoutIndexFiles(boolean isParquet, boolean isMergeAppend) throws Exception {
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, String.valueOf(isMergeAppend));
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (i INT, s SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t VALUES (1, 'a', '2024-01-02T00:00:00'), (2, 'b', '2024-01-02T01:00:00')");
+            drainWalQueue();
+            if (isParquet) {
+                execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-02'");
+                drainWalQueue();
+            }
+            final long deltaPartitionTimestamp = MicrosTimestampDriver.floor("2024-01-02");
+            try (TableWriter writer = getWriter("t")) {
+                writer.getTxWriter().setPartitionDeltaActiveByTimestamp(deltaPartitionTimestamp);
+                writer.getTxWriter().setPartitionHasDelta(writer.getPartitionIndexByTimestamp(deltaPartitionTimestamp), true);
+                writer.bumpPartitionTableVersion();
+                writer.commit();
+            }
+            engine.releaseAllWriters();
+            final TableToken tt = engine.verifyTableName("t");
+            Assert.assertTrue("fixture must remove an s index file", removeIndexFiles(tt, "2024-01-02", "s"));
+
+            try (TableWriter writer = engine.getWriter(tt, "testing")) {
+                Assert.assertNotNull(writer);
+            }
+            Assert.assertFalse("cold open must not recreate the key files", removeIndexFiles(tt, "2024-01-02", "s"));
+
+            // Into the day before, the last partition stays the delta-active one.
+            execute("INSERT INTO t VALUES (3, 'a', '2024-01-01T00:00:00')");
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(tt));
+            assertQuery("SELECT i FROM t WHERE s = 'a' AND ts IN '2024-01-01'").returns("i\n3\n");
+            Assert.assertFalse("the writer must not recreate the key files", removeIndexFiles(tt, "2024-01-02", "s"));
+
+            engine.releaseAllWriters();
+            try (TableWriter writer = engine.getWriter(tt, "testing")) {
+                Assert.assertNotNull(writer);
+            }
+            Assert.assertFalse("reopen must not recreate the key files", removeIndexFiles(tt, "2024-01-02", "s"));
+        });
     }
 
     private void assertWriterOpens(boolean mergeAppend) throws Exception {
@@ -86,7 +144,7 @@ public class CompositeMissingIndexFileTest extends AbstractCairoTest {
             // key file on the active partition, which is what the removal below takes away.
             execute("ALTER TABLE t ADD COLUMN sym_top SYMBOL INDEX");
             drainWalQueue();
-            Assert.assertTrue("fixture must remove a sym_top index file", removeSymTopIndexFiles(tt));
+            Assert.assertTrue("fixture must remove a sym_top index file", removeIndexFiles(tt, "", "sym_top"));
 
             // The cold open: the writer is constructed from _txn alone, with no partition open.
             engine.releaseAllWriters();
@@ -102,14 +160,18 @@ public class CompositeMissingIndexFileTest extends AbstractCairoTest {
         });
     }
 
-    private boolean removeSymTopIndexFiles(TableToken tableToken) {
+    /**
+     * Removes the BITMAP index files of {@code column} from the directories whose name starts with
+     * {@code partitionPrefix}, and says whether there were any.
+     */
+    private boolean removeIndexFiles(TableToken tableToken, String partitionPrefix, String column) {
         final File tableDir = new File(engine.getConfiguration().getDbRoot(), tableToken.getDirName());
-        final File[] partitionDirs = tableDir.listFiles(File::isDirectory);
+        final File[] partitionDirs = tableDir.listFiles(dir -> dir.isDirectory() && dir.getName().startsWith(partitionPrefix));
         Assert.assertNotNull(partitionDirs);
         boolean removed = false;
         for (File partitionDir : partitionDirs) {
             final File[] indexFiles = partitionDir.listFiles(
-                    (ignore, name) -> name.startsWith("sym_top.k") || name.startsWith("sym_top.v"));
+                    (ignore, name) -> name.startsWith(column + ".k") || name.startsWith(column + ".v"));
             if (indexFiles != null) {
                 for (File indexFile : indexFiles) {
                     Assert.assertTrue(indexFile.delete());
