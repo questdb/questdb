@@ -557,7 +557,6 @@ public final class TestUtilsTest extends AbstractCairoTest {
         Assert.fail("a non-ASCII value flagged ASCII must fail the comparison");
     }
 
-    // one row of the STRING "é"
     private static void assertLoggingFailureSuppressed(ThrowingRunnable assertion) {
         final ComparisonFailure failure = Assert.assertThrows(ComparisonFailure.class, assertion);
         Assert.assertEquals("Row 1 column v[INT] expected:<[1]> but was:<[2]>", failure.getMessage());
@@ -575,13 +574,7 @@ public final class TestUtilsTest extends AbstractCairoTest {
 
                 @Override
                 public boolean run(@NotNull WorkerContext workerContext) {
-                    final long cursor = sequence.next();
-                    if (cursor > -1) {
-                        logged.put(ring.get(cursor).toString());
-                        sequence.done(cursor);
-                        return true;
-                    }
-                    return false;
+                    return sequence.consumeAll(ring, record -> logged.put(record.toString()));
                 }
             }));
             factory.bind();
@@ -591,6 +584,7 @@ public final class TestUtilsTest extends AbstractCairoTest {
         return logged;
     }
 
+    // one row of the STRING "é"
     private static RecordCursor stringCursor() {
         return new SingleRowCursor(new Record() {
             @Override

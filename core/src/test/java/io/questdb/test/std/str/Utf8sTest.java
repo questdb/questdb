@@ -1229,37 +1229,39 @@ public class Utf8sTest {
     }
 
     @Test
-    public void testPutSafeFourByteSequence() {
-        final byte[][] sources = {
-                {b(0xF0), b(0x90), b(0x80), b(0x80)},
-                {b('a'), b(0xF0), b(0x9F), b(0x98), b(0x80), b('b')},
-                {b(0xF4), b(0x8F), b(0xBF), b(0xBF)},
-                {b(0xF0), b(0x8F), b(0xBF), b(0xBF)},
-                {b(0xF4), b(0x90), b(0x80), b(0x80)},
-        };
-        final String[] expected = {
-                "\uD800\uDC00",
-                "a\uD83D\uDE00b",
-                "\uDBFF\uDFFF",
-                "\\xF0\\x8F\\xBF\\xBF",
-                "\\xF4\\x90\\x80\\x80",
-        };
-        try (DirectUtf8Sink source = new DirectUtf8Sink(8)) {
-            final Utf8StringSink sink = new Utf8StringSink();
-            for (int i = 0; i < sources.length; i++) {
-                source.clear();
-                for (byte b : sources[i]) {
-                    source.putAny(b);
-                }
-                sink.clear();
-                Utf8s.putSafe(source, sink);
-                Assert.assertEquals(expected[i], sink.toString());
+    public void testPutSafeFourByteSequence() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final byte[][] sources = {
+                    {b(0xF0), b(0x90), b(0x80), b(0x80)},
+                    {b('a'), b(0xF0), b(0x9F), b(0x98), b(0x80), b('b')},
+                    {b(0xF4), b(0x8F), b(0xBF), b(0xBF)},
+                    {b(0xF0), b(0x8F), b(0xBF), b(0xBF)},
+                    {b(0xF4), b(0x90), b(0x80), b(0x80)},
+            };
+            final String[] expected = {
+                    "\uD800\uDC00",
+                    "a\uD83D\uDE00b",
+                    "\uDBFF\uDFFF",
+                    "\\xF0\\x8F\\xBF\\xBF",
+                    "\\xF4\\x90\\x80\\x80",
+            };
+            try (DirectUtf8Sink source = new DirectUtf8Sink(8)) {
+                final Utf8StringSink sink = new Utf8StringSink();
+                for (int i = 0; i < sources.length; i++) {
+                    source.clear();
+                    for (byte b : sources[i]) {
+                        source.putAny(b);
+                    }
+                    sink.clear();
+                    Utf8s.putSafe(source, sink);
+                    Assert.assertEquals(expected[i], sink.toString());
 
-                sink.clear();
-                Utf8s.putSafe(source.lo(), source.hi(), sink);
-                Assert.assertEquals(expected[i], sink.toString());
+                    sink.clear();
+                    Utf8s.putSafe(source.lo(), source.hi(), sink);
+                    Assert.assertEquals(expected[i], sink.toString());
+                }
             }
-        }
+        });
     }
 
     @Test
