@@ -38,11 +38,13 @@ import org.postgresql.util.PSQLException;
 
 import java.sql.CallableStatement;
 import java.sql.Connection;
+import java.sql.ParameterMetaData;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.sql.Types;
 import java.util.concurrent.BrokenBarrierException;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
@@ -760,6 +762,145 @@ public class PreparedStatementInvalidationTest extends BasePGTest {
                             sink, rs
                     );
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testSelectPreparedStatement_mixedTextJoinBindTypeChange() throws Exception {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, mode, _) -> {
+            try (Statement stmt = connection.createStatement()) {
+                stmt.execute("CREATE TABLE tf_l (sym SYMBOL, id INT)");
+                stmt.execute("CREATE TABLE tf_r (vk VARCHAR, id INT)");
+                stmt.execute("INSERT INTO tf_l VALUES ('5', 1), ('05', 2), ('s2', 3), ('', 4), (NULL, 5)");
+                stmt.execute("INSERT INTO tf_r VALUES ('5', 1), ('05', 2), ('s2', 3), ('', 4), (NULL, 5)");
+            }
+            drainWalQueue();
+
+            final String sql = "SELECT l.id lid, r.id rid FROM tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = ? ORDER BY lid";
+
+            // First prepare and execute with VARCHAR/STRING bind variable: transitive filter is pushed to r.vk
+            try (PreparedStatement explainPs = connection.prepareStatement("EXPLAIN " + sql)) {
+                explainPs.setString(1, "5");
+                final String plan = readExplainPlan(explainPs);
+                final String expectedFilter = mode == Mode.SIMPLE ? "filter: vk='5'" : "$0::string=vk";
+                Assert.assertTrue("expected transitive filter [" + expectedFilter + "] in plan:\n" + plan, plan.contains(expectedFilter));
+            }
+
+            try (PreparedStatement ps = connection.prepareStatement(sql)) {
+                ps.setString(1, "5");
+                try (ResultSet rs = ps.executeQuery()) {
+                    sink.clear();
+                    assertResultSet("lid[INTEGER],rid[INTEGER]\n1,1\n", sink, rs);
+                }
+
+                ps.setString(1, "s2");
+                try (ResultSet rs = ps.executeQuery()) {
+                    sink.clear();
+                    assertResultSet("lid[INTEGER],rid[INTEGER]\n3,3\n", sink, rs);
+                }
+
+                // Re-executing with an INT parameter on the same SQL must reconcile parameter OIDs
+                // and recompile without the transitive filter rather than failing on 's2' -> INT.
+                ps.setInt(1, 5);
+                try (ResultSet rs = ps.executeQuery()) {
+                    sink.clear();
+                    assertResultSet("lid[INTEGER],rid[INTEGER]\n1,1\n", sink, rs);
+                }
+            }
+
+            // Fresh prepared statement with INT bind variable must not copy filter to r.vk
+            try (PreparedStatement explainPs = connection.prepareStatement("EXPLAIN " + sql)) {
+                explainPs.setInt(1, 5);
+                final String plan = readExplainPlan(explainPs);
+                Assert.assertFalse("INT bind must not be copied to vk:\n" + plan, plan.contains("vk=$0::int"));
+                Assert.assertFalse("INT literal must not be copied to vk:\n" + plan, plan.contains("filter: vk=5"));
+            }
+        });
+    }
+
+    @Test
+    public void testSelectPreparedStatement_mixedTextJoinUnspecifiedBindType() throws Exception {
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, _, _, _) -> {
+            try (Statement stmt = connection.createStatement()) {
+                stmt.execute("CREATE TABLE ref_u (ticker VARCHAR, name VARCHAR)");
+                stmt.execute("INSERT INTO ref_u VALUES ('S1', 'n1'), ('S5', 'n5'), ('S9', 'n9')");
+                stmt.execute("CREATE TABLE trades_u (sym SYMBOL INDEX, px DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+                stmt.execute("INSERT INTO trades_u VALUES ('S1', 1.0, '2024-01-01T00:00:00Z'), ('S5', 5.0, '2024-01-01T00:00:01Z'), ('S5', 15.0, '2024-01-01T00:00:02Z')");
+                stmt.execute("CREATE TABLE tf_u_l (sym SYMBOL, id INT)");
+                stmt.execute("CREATE TABLE tf_u_r (vk VARCHAR, id INT)");
+                stmt.execute("INSERT INTO tf_u_l VALUES ('5', 1), ('s2', 3)");
+                stmt.execute("INSERT INTO tf_u_r VALUES ('5', 1), ('s2', 3)");
+            }
+            drainWalQueue();
+
+            final String idxSql = "SELECT r.name, t.px FROM ref_u r JOIN trades_u t ON r.ticker = t.sym WHERE r.ticker = ? ORDER BY t.px";
+
+            // Types.OTHER sends PG_UNSPECIFIED (OID 0) in Parse directly, leaving $1 undefined during SqlOptimiser.
+            try (PreparedStatement explainPs = connection.prepareStatement("EXPLAIN " + idxSql)) {
+                explainPs.setObject(1, "S5", Types.OTHER);
+                final String plan = readExplainPlan(explainPs);
+                Assert.assertTrue("expected indexed symbol scan in plan:\n" + plan, plan.contains("Index forward scan on: sym"));
+                Assert.assertTrue("expected transitive filter on sym in plan:\n" + plan, plan.contains("sym=$0::string"));
+            }
+
+            try (PreparedStatement ps = connection.prepareStatement(idxSql)) {
+                ps.setObject(1, "S5", Types.OTHER);
+                try (ResultSet rs = ps.executeQuery()) {
+                    sink.clear();
+                    assertResultSet("name[VARCHAR],px[DOUBLE]\nn5,5.0\nn5,15.0\n", sink, rs);
+                }
+                ps.setObject(1, "S1", Types.OTHER);
+                try (ResultSet rs = ps.executeQuery()) {
+                    sink.clear();
+                    assertResultSet("name[VARCHAR],px[DOUBLE]\nn1,1.0\n", sink, rs);
+                }
+            }
+
+            // getParameterMetaData() sends Parse(nParams=0) + Describe before binding.
+            try (PreparedStatement ps = connection.prepareStatement(idxSql)) {
+                final ParameterMetaData meta = ps.getParameterMetaData();
+                Assert.assertEquals(1, meta.getParameterCount());
+                Assert.assertEquals(Types.VARCHAR, meta.getParameterType(1));
+                ps.setString(1, "S5");
+                try (ResultSet rs = ps.executeQuery()) {
+                    sink.clear();
+                    assertResultSet("name[VARCHAR],px[DOUBLE]\nn5,5.0\nn5,15.0\n", sink, rs);
+                }
+            }
+
+            // Reused PG_UNSPECIFIED parameter also bound to an INT column stays INT and is not copied to r.vk.
+            final String sameParamSql = "DECLARE @x := ? SELECT l.id lid, r.id rid FROM tf_u_l l JOIN tf_u_r r ON l.sym = r.vk WHERE l.sym = @x AND l.id = @x ORDER BY lid";
+            try (PreparedStatement explainPs = connection.prepareStatement("EXPLAIN " + sameParamSql)) {
+                final ParameterMetaData meta = explainPs.getParameterMetaData();
+                Assert.assertEquals(1, meta.getParameterCount());
+                Assert.assertEquals(Types.INTEGER, meta.getParameterType(1));
+                explainPs.setObject(1, "5", Types.OTHER);
+                final String plan = readExplainPlan(explainPs);
+                Assert.assertFalse("INT-inferred bind must not be copied to vk:\n" + plan, plan.contains("vk=$0::int"));
+                Assert.assertFalse("INT-inferred bind must not be copied to vk:\n" + plan, plan.contains("$0::int=vk"));
+            }
+            try (PreparedStatement ps = connection.prepareStatement(sameParamSql)) {
+                final ParameterMetaData meta = ps.getParameterMetaData();
+                Assert.assertEquals(Types.INTEGER, meta.getParameterType(1));
+                ps.setInt(1, 1);
+                try (ResultSet rs = ps.executeQuery()) {
+                    sink.clear();
+                    assertResultSet("lid[INTEGER],rid[INTEGER]\n", sink, rs);
+                }
+            }
+
+            // Separate parameters: $2 on l.sym still gets copied while $1 on l.id is inferred as INT.
+            final String multiParamSql = "SELECT l.id lid, r.id rid FROM tf_u_l l JOIN tf_u_r r ON l.sym = r.vk WHERE l.id = ? AND l.sym = ? ORDER BY lid";
+            try (PreparedStatement explainPs = connection.prepareStatement("EXPLAIN " + multiParamSql)) {
+                final ParameterMetaData meta = explainPs.getParameterMetaData();
+                Assert.assertEquals(2, meta.getParameterCount());
+                Assert.assertEquals(Types.INTEGER, meta.getParameterType(1));
+                Assert.assertEquals(Types.VARCHAR, meta.getParameterType(2));
+                explainPs.setObject(1, "1", Types.OTHER);
+                explainPs.setObject(2, "5", Types.OTHER);
+                final String plan = readExplainPlan(explainPs);
+                Assert.assertTrue("expected transitive filter for $2 in plan:\n" + plan, plan.contains("$1::string=vk"));
             }
         });
     }
@@ -1699,6 +1840,16 @@ public class PreparedStatementInvalidationTest extends BasePGTest {
                             7\t2
                             """);
         });
+    }
+
+    private String readExplainPlan(PreparedStatement explainPs) throws SQLException {
+        try (ResultSet rs = explainPs.executeQuery()) {
+            sink.clear();
+            while (rs.next()) {
+                sink.put(rs.getString(1)).put('\n');
+            }
+            return sink.toString();
+        }
     }
 
     @FunctionalInterface

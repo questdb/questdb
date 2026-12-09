@@ -33,6 +33,8 @@ import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.IndexType;
+import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
@@ -103,6 +105,7 @@ import io.questdb.std.ObjectPool;
 import io.questdb.std.Transient;
 import io.questdb.std.Uuid;
 import io.questdb.std.datetime.CommonUtils;
+import io.questdb.std.datetime.nanotime.Nanos;
 import io.questdb.std.str.FlyweightCharSequence;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
@@ -173,6 +176,7 @@ public class SqlOptimiser implements Mutable {
                     | REWRITE_STATUS_USE_WINDOW_MODEL;
     private static final Log LOG = LogFactory.getLog(SqlOptimiser.class);
     private static final String LONG_MAX_VALUE_STR = "" + Long.MAX_VALUE;
+    private static final int MAX_COLUMN_TYPE_DEPTH = 64;
     // Maximum depth of nested window functions (e.g., sum(sum(row_number() OVER ()) OVER ()) OVER () is 3 levels)
     private static final int MAX_WINDOW_FUNCTION_NESTING_DEPTH = 8;
     private static final int NOT_OP_AND = 2;
@@ -286,6 +290,9 @@ public class SqlOptimiser implements Mutable {
     private final ObjectPool<QueryModel> queryModelPool;
     // Reusable hash set for collecting referenced column aliases during pass-through optimization
     private final LowerCaseCharSequenceHashSet referencedAliasesSet = new LowerCaseCharSequenceHashSet();
+    // 0-based indices of undefined $n binds skipped by isTextJoinFilterValue() (bare vs in an expression).
+    private final IntList skippedUndefinedExprBindIndexes = new IntList();
+    private final IntList skippedUndefinedTextBindIndexes = new IntList();
     private final ArrayDeque<ExpressionNode> sqlNodeStack = new ArrayDeque<>();
     // Second stack, separate from sqlNodeStack because some operations
     // call methods that clear and reuse sqlNodeStack.
@@ -596,6 +603,8 @@ public class SqlOptimiser implements Mutable {
         nullingAnchorByExecPos.clear();
         nullingAnchorByModelPos.clear();
         nullingExecPosByModel.clear();
+        skippedUndefinedExprBindIndexes.clear();
+        skippedUndefinedTextBindIndexes.clear();
         expressionNodePool.clear();
         characterStore.clear();
         tablesSoFar.clear();
@@ -913,6 +922,45 @@ public class SqlOptimiser implements Mutable {
         };
     }
 
+    private static QueryColumn getOutputColumn(IQueryModel model, int index) {
+        final ObjList<QueryColumn> columns = model.getColumns();
+        if (columns.size() > 0) {
+            return columns.getQuick(index);
+        }
+        return model.getAliasToColumnMap().get(model.getWildcardColumnNames().getQuick(index));
+    }
+
+    private static int getOutputColumnCount(IQueryModel model) {
+        final ObjList<QueryColumn> columns = model.getColumns();
+        return columns.size() > 0 ? columns.size() : model.getWildcardColumnNames().size();
+    }
+
+    private static int getOutputColumnIndex(IQueryModel model, QueryColumn column) {
+        final ObjList<QueryColumn> columns = model.getColumns();
+        if (columns.size() > 0) {
+            for (int i = 0, n = columns.size(); i < n; i++) {
+                if (columns.getQuick(i) == column) {
+                    return i;
+                }
+            }
+            final CharSequence name = column.getName();
+            for (int i = 0, n = columns.size(); i < n; i++) {
+                if (Chars.equalsIgnoreCase(columns.getQuick(i).getName(), name)) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+        final ObjList<CharSequence> names = model.getWildcardColumnNames();
+        final CharSequence name = column.getName();
+        for (int i = 0, n = names.size(); i < n; i++) {
+            if (Chars.equalsIgnoreCase(names.getQuick(i), name)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
     private static boolean hasLinearFill(ObjList<ExpressionNode> fill) {
         for (int i = 0, n = fill.size(); i < n; i++) {
             if (isLinearKeyword(fill.getQuick(i).token)) {
@@ -1021,6 +1069,20 @@ public class SqlOptimiser implements Mutable {
                 || joinType == IQueryModel.JOIN_CROSS_FULL;
     }
 
+    private static boolean isMicrosInNanosRange(long micros) {
+        final long maxNanosInMicros = Long.MAX_VALUE / Nanos.MICRO_NANOS;
+        return micros >= -maxNanosInMicros && micros <= maxNanosInMicros;
+    }
+
+    /**
+     * Returns true for a join key column that can join with a key of another type: SYMBOL, STRING
+     * and VARCHAR join with each other, as do TIMESTAMP columns of either precision. A key of
+     * unknown type (-1) may be one of them. Keys of every other type join only with their own type.
+     */
+    private static boolean isMixedTypeJoinKey(int columnType) {
+        return columnType < 0 || ColumnType.isSymbolOrStringOrVarchar(columnType) || ColumnType.isTimestamp(columnType);
+    }
+
     /**
      * Returns true for a join whose result depends on which master rows arrive NULL-extended: INNER
      * and CROSS drop or multiply them, RIGHT and FULL OUTER drop the unmatched ones. Such a join
@@ -1062,6 +1124,27 @@ public class SqlOptimiser implements Mutable {
     ) throws SqlException {
         final ExpressionNode viewNameExpr = model.getViewNameExpr();
         return viewNameExpr != null && TableUtils.getTableFunctionView(viewNameExpr, executionContext).isDependency(tableToken);
+    }
+
+    private static boolean isSameInstantTimestampLiteral(CharSequence quotedToken, int targetType) {
+        final long micros;
+        final long nanos;
+        try {
+            micros = MicrosTimestampDriver.INSTANCE.parseQuotedLiteral(quotedToken);
+            nanos = NanosTimestampDriver.INSTANCE.parseQuotedLiteral(quotedToken);
+        } catch (NumericException e) {
+            return false;
+        }
+        if (!isMicrosInNanosRange(micros) || micros * Nanos.MICRO_NANOS != nanos) {
+            return false;
+        }
+        // A literal that FunctionParser.getAdaptiveTimestampType promotes to TIMESTAMP_NS
+        // (more than 6 digits after '.' or ':', e.g. .000000000Z or 2024-W01-1T00:00:0012345)
+        // causes EqTimestampFunctionFactory against a TIMESTAMP target in the Java filter to
+        // convert every row via CommonUtils.microsToNanos, which throws ImplicitCastException on
+        // rows outside the TIMESTAMP_NS range (e.g. 2300-01-01 or 9999-12-31). Against a
+        // TIMESTAMP_NS target, both operands are already TIMESTAMP_NS and no per-row conversion occurs.
+        return targetType == ColumnType.TIMESTAMP_NANO || !triggersAdaptiveNanoTimestamp(quotedToken);
     }
 
     /**
@@ -1513,6 +1596,34 @@ public class SqlOptimiser implements Mutable {
                 || hasFillFastPathTz)
                 && sampleByOffset != null
                 && sampleByOffset != SqlParser.ZERO_OFFSET;
+    }
+
+    /**
+     * Conservatively checks whether {@code FunctionParser.getAdaptiveTimestampType} can promote
+     * the quoted timestamp literal to {@code TIMESTAMP_NS} (a {@code '.'} or {@code ':'} followed
+     * by more than 6 consecutive ASCII digits, such as {@code .123456000Z} or
+     * {@code 2024-W01-1T00:00:0012345}).
+     */
+    private static boolean triggersAdaptiveNanoTimestamp(CharSequence quotedToken) {
+        final int hi = quotedToken.length() - 1;
+        for (int i = 1; i < hi; i++) {
+            final char sep = quotedToken.charAt(i);
+            if (sep == '.' || sep == ':') {
+                int digits = 0;
+                int j = i + 1;
+                for (; j < hi; j++) {
+                    final char c = quotedToken.charAt(j);
+                    if (c < '0' || c > '9') {
+                        break;
+                    }
+                    if (++digits > 6) {
+                        return true;
+                    }
+                }
+                i = j - 1;
+            }
+        }
+        return false;
     }
 
     // If every window column shares one identical OVER (ORDER BY <col> <dir>), returns the first such
@@ -2593,6 +2704,11 @@ public class SqlOptimiser implements Mutable {
                         if (!isTransitiveFilterSafe) {
                             continue;
                         }
+                        final int sourceType = getJoinColumnType(joinModels, sourceIndex, name);
+                        final int targetType = getJoinColumnType(joinModels, jc.aIndexes.getQuick(k), jc.aNames.getQuick(k));
+                        if (!canCopyTransitiveFilter(sourceType, targetType, token, constNode, sqlExecutionContext)) {
+                            continue;
+                        }
                         OperatorExpression op = OperatorExpression.chooseRegistry(configuration.getCairoSqlLegacyOperatorPrecedence())
                                 .getOperatorDefinition(token);
                         ExpressionNode node = expressionNodePool.next().of(OPERATION, op.operator.token, op.precedence, 0);
@@ -3127,6 +3243,47 @@ public class SqlOptimiser implements Mutable {
             } while (true);
         }
         return model;
+    }
+
+    /**
+     * Checks whether copying a {@code column op constant} filter across a join equality from
+     * {@code sourceType} to {@code targetType} preserves query semantics.
+     * <p>
+     * Joins compare keys of mixed types ({@code SYMBOL}/{@code STRING}/{@code VARCHAR};
+     * {@code TIMESTAMP}/{@code TIMESTAMP_NS}) by value, whereas {@code column op constant} follows
+     * the column's own type: a {@code STRING} column casts to the number it is compared with, a
+     * {@code SYMBOL} column compares the number's text, and a {@code TIMESTAMP} column interprets
+     * a number in its own unit and fails when a far date does not fit {@code TIMESTAMP_NS}.
+     * Copying is safe when both keys share a known type, when either key is a non-mixed type
+     * (which joins only with its own type), or within a single mixed-type family when the constant
+     * has identical semantics on both sides. Cross-family pairs (e.g. text vs timestamp) return
+     * {@code false} so invalid joins are rejected with a type mismatch rather than failing on a
+     * copied filter. The optimiser does not know the type of a computed key ({@code -1}).
+     */
+    private boolean canCopyTransitiveFilter(
+            int sourceType,
+            int targetType,
+            CharSequence token,
+            ExpressionNode constNode,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        if ((sourceType == targetType && sourceType >= 0)
+                || !isMixedTypeJoinKey(sourceType)
+                || !isMixedTypeJoinKey(targetType)) {
+            return true;
+        }
+        final boolean hasText = ColumnType.isSymbolOrStringOrVarchar(sourceType)
+                || ColumnType.isSymbolOrStringOrVarchar(targetType);
+        final boolean hasTimestamp = ColumnType.isTimestamp(sourceType)
+                || ColumnType.isTimestamp(targetType);
+        if (hasText && !hasTimestamp) {
+            return isTextJoinFilterValue(constNode, sqlExecutionContext);
+        }
+        if (hasTimestamp && !hasText) {
+            return joinOps.get(token) == JOIN_OP_EQUAL
+                    && isTimestampJoinFilterValue(constNode, targetType, sqlExecutionContext);
+        }
+        return false;
     }
 
     // pushing predicates to sample by model is only allowed for sample by fill none align to calendar and expressions on non-timestamp columns
@@ -6755,22 +6912,153 @@ public class SqlOptimiser implements Mutable {
         return null;
     }
 
+    /**
+     * Returns the type of a join model's column, or -1 when the optimiser cannot tell it, as for a
+     * computed column. The column name comes from a join context or the constant registry, both of
+     * which hold the names LiteralCollector stripped of their table prefix.
+     */
+    private int getJoinColumnType(ObjList<IQueryModel> joinModels, int modelIndex, CharSequence columnName) {
+        assert Chars.indexOfLastUnquoted(columnName, '.') < 0;
+        final IQueryModel model = joinModels.getQuick(modelIndex);
+        return getQueryColumnType(model, model.getAliasToColumnMap().get(columnName));
+    }
+
     private int getQueryColumnType(IQueryModel model, QueryColumn column) {
-        while (column != null && column.getColumnType() < 0) {
-            final ExpressionNode ast = column.getAst();
-            model = model.getNestedModel();
-            if (ast == null || ast.type != LITERAL || model == null) {
-                return -1;
+        return getQueryColumnType(model, column, 0, true);
+    }
+
+    private int getQueryColumnType(IQueryModel model, QueryColumn column, int depth, boolean followUnion) {
+        if (depth > MAX_COLUMN_TYPE_DEPTH) {
+            return -1;
+        }
+        while (model != null && column != null) {
+            if (followUnion && model.getUnionModel() != null) {
+                return getSetOperationColumnType(model, column, depth);
             }
-            column = findOutputColumn(model, ast.token);
-            if (column == null) {
-                final CharSequence alias = model.getColumnNameToAliasMap().get(ast.token);
-                if (alias != null) {
-                    column = model.getAliasToColumnMap().get(alias);
+            followUnion = true;
+            final IQueryModel nested = model.getNestedModel();
+            if (nested == null) {
+                final int type = column.getColumnType();
+                return type > 0 ? type : -1;
+            }
+            // NONE and DISTINCT layers pass their nested model's columns through unchanged (NONE's
+            // copyColumnsFrom copies the nested QueryColumn with its stale AST), so resolve by output
+            // name there and evaluate the alias mapping only on projecting layers.
+            final int selectModelType = model.getSelectModelType();
+            if (selectModelType == SELECT_MODEL_NONE || selectModelType == SELECT_MODEL_DISTINCT) {
+                if (nested.getJoinModels().size() > 1) {
+                    return -1;
+                }
+                model = nested;
+                column = model.getAliasToColumnMap().get(column.getName());
+            } else {
+                if (column.isWindowExpression()) {
+                    return -1;
+                }
+                final ExpressionNode ast = column.getAst();
+                if (ast == null) {
+                    return -1;
+                }
+                final CharSequence token;
+                final boolean requireTimestamp;
+                if (ast.type == LITERAL) {
+                    token = ast.token;
+                    requireTimestamp = false;
+                } else if (ast.type == FUNCTION
+                        && ast.args.size() == 5
+                        && Chars.equalsIgnoreCase(ast.token, TimestampFloorFromOffsetUtcFunctionFactory.NAME)
+                        && ast.args.getQuick(3).type == LITERAL) {
+                    // Calendar-aligned SAMPLE BY rewrites the designated timestamp column into
+                    // timestamp_floor_utc(stride, ts, from, offset, tz), whose output type matches ts
+                    // whenever ts is TIMESTAMP or TIMESTAMP_NS (args are stored in reverse order).
+                    token = ast.args.getQuick(3).token;
+                    requireTimestamp = true;
+                } else {
+                    return -1;
+                }
+                if (token == null) {
+                    return -1;
+                }
+                if (nested.getJoinModels().size() > 1) {
+                    final int dot = Chars.indexOfLastUnquoted(token, '.');
+                    int colStart = dot > 0 ? dot + 1 : 0;
+                    int colEnd = token.length();
+                    if (colEnd - colStart >= 2 && token.charAt(colStart) == '"' && token.charAt(colEnd - 1) == '"') {
+                        colStart++;
+                        colEnd--;
+                    }
+                    if (dot > 0) {
+                        final int index = nested.getModelAliasIndex(token, 0, dot);
+                        if (index < 0) {
+                            return -1;
+                        }
+                        model = nested.getJoinModels().getQuick(index);
+                        column = model.getAliasToColumnMap().get(token, colStart, colEnd);
+                    } else {
+                        final ObjList<IQueryModel> joinModels = nested.getJoinModels();
+                        IQueryModel matchedModel = null;
+                        QueryColumn matchedColumn = null;
+                        for (int i = 0, n = joinModels.size(); i < n; i++) {
+                            final IQueryModel jm = joinModels.getQuick(i);
+                            final QueryColumn qc = jm.getAliasToColumnMap().get(token, colStart, colEnd);
+                            if (qc != null) {
+                                if (matchedColumn != null) {
+                                    return -1;
+                                }
+                                matchedModel = jm;
+                                matchedColumn = qc;
+                            }
+                        }
+                        model = matchedModel;
+                        column = matchedColumn;
+                    }
+                } else {
+                    model = nested;
+                    column = findOutputColumn(model, token);
+                }
+                if (requireTimestamp) {
+                    final int tsType = getQueryColumnType(model, column, depth + 1, true);
+                    return ColumnType.isTimestamp(tsType) ? tsType : -1;
                 }
             }
         }
-        return column != null ? column.getColumnType() : -1;
+        return -1;
+    }
+
+    private int getSetOperationColumnType(IQueryModel model, QueryColumn column, int depth) {
+        final int columnCount = getOutputColumnCount(model);
+        if (columnCount <= 0) {
+            return -1;
+        }
+        final int columnIndex = getOutputColumnIndex(model, column);
+        if (columnIndex < 0) {
+            return -1;
+        }
+        final int commonType = getQueryColumnType(model, column, depth + 1, false);
+        if (commonType <= 0 || ColumnType.tagOf(commonType) == ColumnType.VARCHAR_SLICE) {
+            return -1;
+        }
+        boolean allUnion = true;
+        for (IQueryModel prev = model, branch = model.getUnionModel(); branch != null; prev = branch, branch = branch.getUnionModel()) {
+            final int setOp = prev.getSetOperationType();
+            if (setOp != SET_OPERATION_UNION && setOp != SET_OPERATION_UNION_ALL) {
+                allUnion = false;
+            }
+            if (getOutputColumnCount(branch) != columnCount) {
+                return -1;
+            }
+            final QueryColumn branchColumn = getOutputColumn(branch, columnIndex);
+            if (getQueryColumnType(branch, branchColumn, depth + 1, false) != commonType) {
+                return -1;
+            }
+        }
+        // UNION and UNION ALL re-symbolise columns that are SYMBOL on every branch back to SYMBOL.
+        // EXCEPT and INTERSECT do not: if any other column requires a cast, widenSetMetadata
+        // widens SYMBOL to STRING without re-symbolising, so leave the type unknown there.
+        if (!allUnion && ColumnType.isSymbol(commonType)) {
+            return -1;
+        }
+        return commonType;
     }
 
     // The type of the column of the FROM clause of a model, source, that a column name names, resolved through the
@@ -7634,12 +7922,7 @@ public class SqlOptimiser implements Mutable {
         if (!isFoldableConstantExpression(constNode, sqlExecutionContext)) {
             return false;
         }
-        final IQueryModel model = joinModels.getQuick(modelIndex);
-        final int dot = Chars.indexOfLastUnquoted(columnName, '.');
-        final QueryColumn column = dot > -1
-                ? model.getAliasToColumnMap().get(columnName, dot + 1, columnName.length())
-                : model.getAliasToColumnMap().get(columnName);
-        final int columnType = getQueryColumnType(model, column);
+        final int columnType = getJoinColumnType(joinModels, modelIndex, columnName);
         if (columnType < 0) {
             return false;
         }
@@ -7753,6 +8036,94 @@ public class SqlOptimiser implements Mutable {
 
     private boolean isSimpleIntegerColumn(ExpressionNode column, IQueryModel model) {
         return checkSimpleIntegerColumn(column, model) != null;
+    }
+
+    private boolean isTextJoinFilterValue(ExpressionNode node, SqlExecutionContext sqlExecutionContext) {
+        if (node == null) {
+            return false;
+        }
+        if (node.type == CONSTANT) {
+            final CharSequence token = node.token;
+            if (Chars.isQuoted(token)) {
+                // Single-char literal '\0' (CharConstant.ZERO) has divergent NULL/"\u0000"
+                // semantics across SYMBOL, STRING, VARCHAR and indexed SYMBOL.
+                return token.length() != 3 || token.charAt(1) != 0;
+            }
+            return token != null
+                    && token.length() > 2
+                    && token.charAt(0) == 'E'
+                    && token.charAt(1) == '\''
+                    && token.charAt(token.length() - 1) == '\'';
+        }
+        if (node.type == BIND_VARIABLE) {
+            final Function bind = SqlUtil.getBindVariableFunction(sqlExecutionContext.getBindVariableService(), node.token);
+            if (bind == null || ColumnType.isUndefined(bind.getType())) {
+                final int index = SqlUtil.getIndexedBindVariableIndex(node.token);
+                if (index >= 0) {
+                    skippedUndefinedTextBindIndexes.add(index);
+                }
+                return false;
+            }
+            // Exclude CHAR bind variables: a CHAR bind can hold (char) 0 at runtime (including on
+            // re-execution), where non-indexed SYMBOL/STRING match both NULL and "\u0000" while
+            // VARCHAR and indexed SYMBOL match NULL only.
+            return ColumnType.isSymbolOrStringOrVarchar(bind.getType());
+        }
+        final Function function = parseJoinFilterConstantFunction(node, sqlExecutionContext, skippedUndefinedExprBindIndexes);
+        if (function == null) {
+            return false;
+        }
+        try {
+            if (!function.isConstant() && !function.isRuntimeConstant()) {
+                return false;
+            }
+            final int type = function.getType();
+            if (ColumnType.isSymbolOrStringOrVarchar(type)) {
+                return true;
+            }
+            // Only allow compile-time constant non-zero CHAR; runtime-constant CHAR (e.g. $1::CHAR)
+            // can evaluate to (char) 0 at runtime with divergent NULL/"\u0000" semantics across text types.
+            return type == ColumnType.CHAR && function.isConstant() && function.getChar(null) != 0;
+        } catch (CairoException | ImplicitCastException | UnsupportedOperationException ignored) {
+            return false;
+        } finally {
+            Misc.free(function);
+        }
+    }
+
+    private boolean isTimestampJoinFilterValue(
+            ExpressionNode node,
+            int targetType,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        if (node == null || node.type == BIND_VARIABLE) {
+            return false;
+        }
+        if (node.type == CONSTANT) {
+            return Chars.isQuoted(node.token) && isSameInstantTimestampLiteral(node.token, targetType);
+        }
+        final Function function = parseJoinFilterConstantFunction(node, sqlExecutionContext, null);
+        if (function == null) {
+            return false;
+        }
+        try {
+            if (!function.isConstant()) {
+                return false;
+            }
+            final int type = function.getType();
+            if (type == ColumnType.TIMESTAMP_MICRO) {
+                return isMicrosInNanosRange(function.getTimestamp(null));
+            }
+            if (type == ColumnType.TIMESTAMP_NANO && targetType == ColumnType.TIMESTAMP_NANO) {
+                final long nanos = function.getTimestamp(null);
+                return nanos != Numbers.LONG_NULL && nanos % Nanos.MICRO_NANOS == 0;
+            }
+            return false;
+        } catch (CairoException | ImplicitCastException | UnsupportedOperationException ignored) {
+            return false;
+        } finally {
+            Misc.free(function);
+        }
     }
 
     private boolean isTimestampLiteral(ExpressionNode node, CharSequence timestampColumn) {
@@ -9365,6 +9736,27 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
+    private @Nullable Function parseJoinFilterConstantFunction(
+            ExpressionNode node,
+            SqlExecutionContext sqlExecutionContext,
+            @Nullable IntList outUndefinedBindIndexes
+    ) {
+        // Reject expressions with undefined bind variables, columns or subqueries before calling
+        // functionParser so probing never mutates bindVariableService or compiles a subquery.
+        if (rejectNonConstantOrRecordUndefinedBinds(node, sqlExecutionContext.getBindVariableService(), outUndefinedBindIndexes)) {
+            return null;
+        }
+        try {
+            return functionParser.parseFunction(
+                    ExpressionNode.deepClone(expressionNodePool, node),
+                    EmptyRecordMetadata.INSTANCE,
+                    sqlExecutionContext
+            );
+        } catch (CairoException | ImplicitCastException | SqlException | UnsupportedOperationException ignored) {
+            return null;
+        }
+    }
+
     private void parseFunctionAndEnumerateColumns(
             @NotNull IQueryModel model,
             @NotNull SqlExecutionContext executionContext,
@@ -10547,6 +10939,53 @@ public class SqlOptimiser implements Mutable {
     private void registerWindowFunction(QueryColumn column, int hash) {
         ObjList<QueryColumn> list = getOrCreateColumnListForHash(hash);
         list.add(column);
+    }
+
+    private boolean rejectNonConstantOrRecordUndefinedBinds(
+            ExpressionNode node,
+            @Nullable BindVariableService bindVariableService,
+            @Nullable IntList outUndefinedBindIndexes
+    ) {
+        final int initialSize = outUndefinedBindIndexes != null ? outUndefinedBindIndexes.size() : 0;
+        boolean hasUndefinedBind = false;
+        sqlNodeStack2.clear();
+        while (node != null) {
+            if (node.type == ExpressionNode.QUERY || node.type == LITERAL) {
+                sqlNodeStack2.clear();
+                if (outUndefinedBindIndexes != null) {
+                    outUndefinedBindIndexes.setPos(initialSize);
+                }
+                return true;
+            }
+            if (node.type == BIND_VARIABLE) {
+                final Function bind = SqlUtil.getBindVariableFunction(bindVariableService, node.token);
+                if (bind == null || ColumnType.isUndefined(bind.getType())) {
+                    hasUndefinedBind = true;
+                    if (outUndefinedBindIndexes == null) {
+                        sqlNodeStack2.clear();
+                        return true;
+                    }
+                    final int index = SqlUtil.getIndexedBindVariableIndex(node.token);
+                    if (index >= 0) {
+                        outUndefinedBindIndexes.add(index);
+                    }
+                }
+            }
+            if (node.lhs != null) {
+                sqlNodeStack2.push(node.lhs);
+            }
+            for (int i = 0, n = node.args.size(); i < n; i++) {
+                sqlNodeStack2.push(node.args.getQuick(i));
+            }
+            if (node.rhs != null) {
+                node = node.rhs;
+            } else if (!sqlNodeStack2.isEmpty()) {
+                node = sqlNodeStack2.poll();
+            } else {
+                node = null;
+            }
+        }
+        return hasUndefinedBind;
     }
 
     // SAMPLE BY FILL cannot tell apart the rows of two grouping sets that hold the same keys, so it
@@ -17980,6 +18419,25 @@ public class SqlOptimiser implements Mutable {
         return failure;
     }
 
+    boolean hasInferredTextBindForSkippedTransitiveFilter(@Nullable BindVariableService bindVariableService) {
+        if (bindVariableService == null) {
+            return false;
+        }
+        for (int i = 0, n = skippedUndefinedTextBindIndexes.size(); i < n; i++) {
+            final Function bind = bindVariableService.getFunction(skippedUndefinedTextBindIndexes.getQuick(i));
+            if (bind != null && ColumnType.isSymbolOrStringOrVarchar(bind.getType())) {
+                return true;
+            }
+        }
+        for (int i = 0, n = skippedUndefinedExprBindIndexes.size(); i < n; i++) {
+            final Function bind = bindVariableService.getFunction(skippedUndefinedExprBindIndexes.getQuick(i));
+            if (bind != null && !ColumnType.isUndefined(bind.getType())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * Returns whether the order the last optimise() that is not nested in another required of the result of the
      * query, its {@code topLevelOrderByMnemonic}, changed the plan of the query. The query then plans otherwise as a
@@ -18023,6 +18481,8 @@ public class SqlOptimiser implements Mutable {
                 bareNoArgCallNames.clear();
                 bareNoArgCallPositions.clear();
             }
+            skippedUndefinedExprBindIndexes.clear();
+            skippedUndefinedTextBindIndexes.clear();
         }
         if (!model.isOptimisable()) {
             return model;

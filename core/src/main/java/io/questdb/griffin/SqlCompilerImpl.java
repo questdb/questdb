@@ -4615,20 +4615,27 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         ExplainModel explainModel = initialExplainModel;
         long expiryPolicyVersion = initialExpiryPolicyVersion;
         int remainingRetries = maxRecompileAttempts;
+        boolean retriedForInferredBinds = false;
         try {
             for (; ; ) {
                 final RecordCursorFactory factory = generateExplain(explainModel, executionContext);
                 final long currentExpiryPolicyVersion = engine.getMetadataCache().getExpiryPolicyVersion();
-                if (expiryPolicyVersion == currentExpiryPolicyVersion) {
-                    return factory;
+                final boolean expiryChanged = expiryPolicyVersion != currentExpiryPolicyVersion;
+                if (!expiryChanged) {
+                    if (retriedForInferredBinds || !optimiser.hasInferredTextBindForSkippedTransitiveFilter(executionContext.getBindVariableService())) {
+                        return factory;
+                    }
+                    retriedForInferredBinds = true;
                 }
 
                 Misc.free(factory);
-                if (--remainingRetries < 0) {
-                    throw SqlException.position(0).put("too many row-expiry policy changes during compilation");
+                if (expiryChanged) {
+                    if (--remainingRetries < 0) {
+                        throw SqlException.position(0).put("too many row-expiry policy changes during compilation");
+                    }
+                    LOG.info().$("retrying explain after row-expiry policy change [fd=")
+                            .$(executionContext.getRequestFd()).I$();
                 }
-                LOG.info().$("retrying explain after row-expiry policy change [fd=")
-                        .$(executionContext.getRequestFd()).I$();
                 freeTableNameFunctions(explainModel);
                 clearExceptSqlText();
                 lexer.restart();
@@ -4845,6 +4852,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         ExecutionModel executionModel = initialExecutionModel;
         long expiryPolicyVersion = initialExpiryPolicyVersion;
         int remainingRetries = maxRecompileAttempts;
+        boolean retriedForInferredBinds = false;
         try {
             for (; ; ) {
                 final Runnable barrier = insertSelectFactoryGenerationBarrier;
@@ -4853,16 +4861,22 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 }
                 final InsertOperation insertOperation = compileInsertAsSelectOneShot(executionModel, executionContext);
                 final long currentExpiryPolicyVersion = engine.getMetadataCache().getExpiryPolicyVersion();
-                if (expiryPolicyVersion == currentExpiryPolicyVersion) {
-                    return insertOperation;
+                final boolean expiryChanged = expiryPolicyVersion != currentExpiryPolicyVersion;
+                if (!expiryChanged) {
+                    if (retriedForInferredBinds || !optimiser.hasInferredTextBindForSkippedTransitiveFilter(executionContext.getBindVariableService())) {
+                        return insertOperation;
+                    }
+                    retriedForInferredBinds = true;
                 }
 
                 Misc.free(insertOperation);
-                if (--remainingRetries < 0) {
-                    throw SqlException.position(0).put("too many row-expiry policy changes during compilation");
+                if (expiryChanged) {
+                    if (--remainingRetries < 0) {
+                        throw SqlException.position(0).put("too many row-expiry policy changes during compilation");
+                    }
+                    LOG.info().$("retrying insert-select after row-expiry policy change [fd=")
+                            .$(executionContext.getRequestFd()).I$();
                 }
-                LOG.info().$("retrying insert-select after row-expiry policy change [fd=")
-                        .$(executionContext.getRequestFd()).I$();
                 freeTableNameFunctions(executionModel.getQueryModel());
                 clearExceptSqlText();
                 lexer.restart();
@@ -5335,6 +5349,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         IQueryModel queryModel = initialQueryModel;
         long expiryPolicyVersion = initialExpiryPolicyVersion;
         int remainingRetries = maxRecompileAttempts;
+        boolean retriedForInferredBinds = false;
         try {
             for (; ; ) {
                 // Read the flag before generating: generateSelectWithRetries() recompiles the execution
@@ -5348,17 +5363,23 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         generateProgressLogger
                 );
                 final long currentExpiryPolicyVersion = engine.getMetadataCache().getExpiryPolicyVersion();
-                if (expiryPolicyVersion == currentExpiryPolicyVersion) {
-                    compiledQuery.ofSelect(factory, cacheable);
-                    return;
+                final boolean expiryChanged = expiryPolicyVersion != currentExpiryPolicyVersion;
+                if (!expiryChanged) {
+                    if (retriedForInferredBinds || !optimiser.hasInferredTextBindForSkippedTransitiveFilter(executionContext.getBindVariableService())) {
+                        compiledQuery.ofSelect(factory, cacheable);
+                        return;
+                    }
+                    retriedForInferredBinds = true;
                 }
 
                 Misc.free(factory);
-                if (--remainingRetries < 0) {
-                    throw SqlException.position(0).put("too many row-expiry policy changes during compilation");
+                if (expiryChanged) {
+                    if (--remainingRetries < 0) {
+                        throw SqlException.position(0).put("too many row-expiry policy changes during compilation");
+                    }
+                    LOG.info().$("retrying plan after row-expiry policy change [q=`").$(queryModel)
+                            .$("`, fd=").$(executionContext.getRequestFd()).I$();
                 }
-                LOG.info().$("retrying plan after row-expiry policy change [q=`").$(queryModel)
-                        .$("`, fd=").$(executionContext.getRequestFd()).I$();
                 freeTableNameFunctions(queryModel);
                 clearExceptSqlText();
                 lexer.restart();
@@ -5581,6 +5602,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         IQueryModel updateQueryModel = initialUpdateQueryModel;
         long expiryPolicyVersion = initialExpiryPolicyVersion;
         int remainingRetries = maxRecompileAttempts;
+        boolean retriedForInferredBinds = false;
         try {
             for (; ; ) {
                 final TableToken tableToken = executionContext.getTableToken(updateQueryModel.getTableName());
@@ -5589,16 +5611,22 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     updateOperation = generateUpdate(updateQueryModel, executionContext, metadata);
                 }
                 final long currentExpiryPolicyVersion = engine.getMetadataCache().getExpiryPolicyVersion();
-                if (expiryPolicyVersion == currentExpiryPolicyVersion) {
-                    return updateOperation;
+                final boolean expiryChanged = expiryPolicyVersion != currentExpiryPolicyVersion;
+                if (!expiryChanged) {
+                    if (retriedForInferredBinds || !optimiser.hasInferredTextBindForSkippedTransitiveFilter(executionContext.getBindVariableService())) {
+                        return updateOperation;
+                    }
+                    retriedForInferredBinds = true;
                 }
 
                 Misc.free(updateOperation);
-                if (--remainingRetries < 0) {
-                    throw SqlException.position(0).put("too many row-expiry policy changes during compilation");
+                if (expiryChanged) {
+                    if (--remainingRetries < 0) {
+                        throw SqlException.position(0).put("too many row-expiry policy changes during compilation");
+                    }
+                    LOG.info().$("retrying update after row-expiry policy change [fd=")
+                            .$(executionContext.getRequestFd()).I$();
                 }
-                LOG.info().$("retrying update after row-expiry policy change [fd=")
-                        .$(executionContext.getRequestFd()).I$();
                 freeTableNameFunctions(updateQueryModel);
                 clearExceptSqlText();
                 lexer.restart();

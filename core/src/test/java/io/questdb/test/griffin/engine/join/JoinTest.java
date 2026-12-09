@@ -30,6 +30,8 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableWriter;
@@ -37,12 +39,14 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
+import io.questdb.jit.JitUtil;
 import io.questdb.std.Chars;
 import io.questdb.std.Files;
 import io.questdb.std.Numbers;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.std.TestFilesFacadeImpl;
@@ -10714,6 +10718,1557 @@ public class JoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTransitiveFilterKeepsPushingWhenMeaningIsTheSame() throws Exception {
+        // The optimiser still copies "key = constant" across the join when the copy means the same
+        // on the other key: a string literal on keys of mixed types, any constant on keys of one type.
+        assertMemoryLeak(() -> {
+            createTransitiveFilterTables();
+            final String select = "SELECT l.id lid, r.id rid FROM ";
+
+            bindVariableService.clear();
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = '5' ORDER BY lid", "1\t1\n", "filter: vk='5'", 1);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.vk = r.s WHERE l.vk = 's2' ORDER BY lid", "3\t3\n", "filter: s='s2'", 1);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.s = r.sym WHERE l.s ~ '5$' ORDER BY lid", "1\t1\n2\t2\n", "filter: sym ~ 5$", 1);
+            // TIMESTAMP and TIMESTAMP_NS: an in-range microsecond timestamp literal means the same instant in both units
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.t = r.tn WHERE l.t = '2024-01-02T00:00:00.123456Z' ORDER BY lid", "2\t2\n", "=tn", 1);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.tn = r.t WHERE l.tn = '2024-01-02T00:00:00.123456Z' ORDER BY lid", "2\t2\n", "=t\n", 1);
+            // keys of one type: the filter runs on both sides
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.id = r.id WHERE l.id = 2 ORDER BY lid", "2\t2\n", "filter: id=2", 2);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.t = r.t WHERE l.t = 1_000_000 ORDER BY lid", "4\t4\n", "filter: 1000000=t\n", 2);
+            assertTransitiveFilter(select + "tf_n l JOIN tf_n r ON l.s = r.s WHERE l.s = 5 ORDER BY lid", "1\t1\n2\t2\n", "filter: s=5", 2);
+            // an INT key joins only with INT, so a number reaches a computed key of unknown type
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT id + 0 id2, id FROM tf_r) r ON l.id = r.id2 WHERE l.id = 2 ORDER BY lid", "2\t2\n", "id2=2", 1);
+            assertTransitiveFilter(select + "(SELECT id + 0 id2, id FROM tf_l) l JOIN tf_r r ON l.id2 = r.id WHERE l.id2 = 2 ORDER BY lid", "2\t2\n", "filter: id=2", 1);
+            // a string literal reaches a computed key, whose type the optimiser does not know
+            assertTransitiveFilter(select + "(SELECT s::SYMBOL sym2, id FROM tf_l) l JOIN tf_r r ON l.sym2 = r.vk WHERE l.sym2 = '5' ORDER BY lid", "1\t1\n", "filter: vk='5'", 1);
+            assertTransitiveFilter("SELECT l.x lid, r.x rid FROM long_sequence(5) l JOIN long_sequence(5) r ON l.x = r.x WHERE l.x = 2 ORDER BY lid", "2\t2\n", "filter: x=2", 2);
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT sym::VARCHAR vk2, id FROM tf_r) r ON l.sym = r.vk2 WHERE l.sym = '5' ORDER BY lid", "1\t1\n", "vk2='5'", 1);
+
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "5");
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.sym WHERE l.sym = $1 ORDER BY lid", "1\t1\n", "sym=$0::string", 2);
+        });
+    }
+
+    @Test
+    public void testTransitiveFilterMixedTextBindVariablesAndCasts() throws Exception {
+        assertMemoryLeak(() -> {
+            createTransitiveFilterTables();
+            final String select = "SELECT l.id lid, r.id rid FROM ";
+
+            // STRING bind variable (indexed and named) across mixed text join keys
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "5");
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1 ORDER BY lid", "1\t1\n", "$0::string=vk", 1);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.s WHERE l.sym = $1 ORDER BY lid", "1\t1\n", "s=$0::string", 1);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.vk = r.sym WHERE l.vk = $1 ORDER BY lid", "1\t1\n", "sym=$0::string", 1);
+            assertTransitiveFilter(select + "(SELECT s::SYMBOL sym2, id FROM tf_l) l JOIN tf_r r ON l.sym2 = r.vk WHERE l.sym2 = $1 ORDER BY lid", "1\t1\n", "$0::string=vk", 1);
+
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "s2");
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.vk = r.s WHERE l.vk = $1 ORDER BY lid", "3\t3\n", "s=$0::string", 1);
+
+            bindVariableService.clear();
+            bindVariableService.setStr("k", "5");
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = :k ORDER BY lid", "1\t1\n", ":k::string=vk", 1);
+
+            // Empty string and NULL values on STRING bind variable
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "");
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1 ORDER BY lid", "4\t4\n", "$0::string=vk", 1);
+            bindVariableService.setStr(0, null);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1 ORDER BY lid", "5\t5\n", "$0::string=vk", 1);
+
+            // VARCHAR bind variable across mixed text join keys
+            bindVariableService.clear();
+            bindVariableService.setVarchar(0, new Utf8String("5"));
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1 ORDER BY lid", "1\t1\n", "vk=$0::varchar", 1);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.vk = r.sym WHERE l.vk = $1 ORDER BY lid", "1\t1\n", "sym=$0::varchar", 1);
+            bindVariableService.setVarchar(0, null);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1 ORDER BY lid", "5\t5\n", "vk=$0::varchar", 1);
+
+            // Regex with STRING and VARCHAR bind variables
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "5$");
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.s = r.sym WHERE l.s ~ $1 ORDER BY lid", "1\t1\n2\t2\n", "filter: sym ~ ", 1);
+            bindVariableService.clear();
+            bindVariableService.setVarchar(0, new Utf8String("5$"));
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym ~ $1 ORDER BY lid", "1\t1\n2\t2\n", "filter: vk ~ ", 1);
+
+            // Text casts and constant text expressions across mixed text join keys
+            bindVariableService.clear();
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = '5' ORDER BY lid", "1\t1\n", "filter: vk='5'", 1);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = '5'::SYMBOL ORDER BY lid", "1\t1\n", "filter: vk='5'", 1);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = cast('5' as symbol) ORDER BY lid", "1\t1\n", "filter: vk='5'", 1);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = '5'::VARCHAR ORDER BY lid", "1\t1\n", "filter: vk='5'", 1);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.vk = r.sym WHERE l.vk = '5'::STRING ORDER BY lid", "1\t1\n", "filter: sym='5'", 1);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = '5'::CHAR ORDER BY lid", "1\t1\n", "filter: vk='5'", 1);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.vk = r.sym WHERE l.vk = '5'::CHAR ORDER BY lid", "1\t1\n", "filter: sym='5'", 1);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = 5::VARCHAR ORDER BY lid", "1\t1\n", "filter: vk='5'", 1);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = (2 + 3)::VARCHAR ORDER BY lid", "1\t1\n", "filter: vk='5'", 1);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = E's2' ORDER BY lid", "3\t3\n", "filter: vk='s2'", 1);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.s = r.sym WHERE l.s ~ '5$'::VARCHAR ORDER BY lid", "1\t1\n2\t2\n", "filter: sym ~ 5$", 1);
+
+            // Numeric bind variable explicitly cast to text evaluates as text on both sides
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 5);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1::VARCHAR ORDER BY lid", "1\t1\n", "vk=$0::int::varchar", 1);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1::SYMBOL ORDER BY lid", "1\t1\n", "$0::int::symbol=vk", 1);
+        });
+    }
+
+    @Test
+    public void testTransitiveFilterMixedTextPreparedStatementReexecution() throws Exception {
+        assertMemoryLeak(() -> {
+            createTransitiveFilterTables();
+            final String query = "SELECT l.id lid, r.id rid FROM tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1 ORDER BY lid";
+
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "5");
+            final String plan = queryResult("EXPLAIN " + query);
+            Assert.assertTrue("expected transitive filter on vk in plan:\n" + plan, plan.contains("$0::string=vk"));
+
+            try (RecordCursorFactory factory = select(query)) {
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("lid\trid\n1\t1\n", cursor, factory.getMetadata(), true);
+                }
+
+                bindVariableService.setStr(0, "s2");
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("lid\trid\n3\t3\n", cursor, factory.getMetadata(), true);
+                }
+
+                bindVariableService.setStr(0, "");
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("lid\trid\n4\t4\n", cursor, factory.getMetadata(), true);
+                }
+
+                bindVariableService.setStr(0, null);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("lid\trid\n5\t5\n", cursor, factory.getMetadata(), true);
+                }
+
+                // Calling setInt without clear() keeps the existing STRING bind variable type ("5")
+                bindVariableService.setInt(0, 5);
+                Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("lid\trid\n1\t1\n", cursor, factory.getMetadata(), true);
+                }
+
+                // Replacing the bind variable with INT under a factory compiled for STRING must not silently misbehave
+                bindVariableService.clear();
+                bindVariableService.setInt(0, 5);
+                try {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        while (cursor.hasNext()) {
+                            // consume
+                        }
+                    }
+                    Assert.fail("expected UnsupportedOperationException when bind variable type changes under compiled factory");
+                } catch (UnsupportedOperationException expected) {
+                    // expected: factory compiled with STRING bind rejects INT bind
+                }
+            }
+
+            // Recompiling with INT bind skips the transitive filter and returns the right row
+            assertTransitiveFilter(query, "1\t1\n", "vk=$0::int", 0);
+        });
+    }
+
+    @Test
+    public void testTransitiveFilterMixedTextInferredBindVariables() throws Exception {
+        assertMemoryLeak(() -> {
+            createTransitiveFilterTables();
+            execute("CREATE TABLE ref_vc (ticker VARCHAR, name VARCHAR)");
+            execute("INSERT INTO ref_vc VALUES ('S1', 'n1'), ('S5', 'n5'), ('S9', 'n9')");
+            execute("CREATE TABLE trades_idx (sym SYMBOL INDEX, px DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO trades_idx VALUES ('S1', 1.0, '2024-01-01T00:00:00Z'), ('S5', 5.0, '2024-01-01T00:00:01Z'), ('S5', 15.0, '2024-01-01T00:00:02Z'), ('S9', 9.0, '2024-01-01T00:00:03Z')");
+            execute("CREATE TABLE tf_char_l (sym SYMBOL, ch CHAR, id INT)");
+            execute("INSERT INTO tf_char_l VALUES ('5', '5', 1), ('s2', 's', 3)");
+
+            final String select = "SELECT l.id lid, r.id rid FROM ";
+
+            // Bare undefined bind variable on SYMBOL -> VARCHAR: Pass 1 infers STRING, Pass 2 copies to vk
+            bindVariableService.clear();
+            final String symToVkQuery = select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1 ORDER BY lid";
+            final String symToVkPlan = queryResult("EXPLAIN " + symToVkQuery);
+            Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
+            Assert.assertTrue("inferred STRING bind should be copied to vk:\n" + symToVkPlan, symToVkPlan.contains("$0::string=vk"));
+
+            bindVariableService.clear();
+            try (RecordCursorFactory factory = select(symToVkQuery)) {
+                Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
+                bindVariableService.setStr(0, "5");
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("lid\trid\n1\t1\n", cursor, factory.getMetadata(), true);
+                }
+                bindVariableService.setStr(0, "s2");
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("lid\trid\n3\t3\n", cursor, factory.getMetadata(), true);
+                }
+                bindVariableService.setStr(0, "");
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("lid\trid\n4\t4\n", cursor, factory.getMetadata(), true);
+                }
+                bindVariableService.setStr(0, null);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("lid\trid\n5\t5\n", cursor, factory.getMetadata(), true);
+                }
+            }
+
+            // Bare undefined bind variable on VARCHAR -> indexed SYMBOL: Pass 1 infers STRING (unchanged by Pass 2)
+            // and Pass 2 enables the deferred indexed symbol scan on trades_idx.sym
+            bindVariableService.clear();
+            final String vcToSymIdxQuery = "SELECT r.name, t.px FROM ref_vc r JOIN trades_idx t ON r.ticker = t.sym WHERE r.ticker = $1 ORDER BY t.px";
+            final String vcToSymIdxPlan = queryResult("EXPLAIN " + vcToSymIdxQuery);
+            Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
+            Assert.assertTrue("expected indexed symbol scan in plan:\n" + vcToSymIdxPlan, vcToSymIdxPlan.contains("Index forward scan on: sym"));
+            Assert.assertTrue("expected transitive filter on sym in plan:\n" + vcToSymIdxPlan, vcToSymIdxPlan.contains("sym=$0::string"));
+
+            bindVariableService.clear();
+            try (RecordCursorFactory factory = select(vcToSymIdxQuery)) {
+                Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
+                bindVariableService.setStr(0, "S5");
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("name\tpx\nn5\t5.0\nn5\t15.0\n", cursor, factory.getMetadata(), true);
+                }
+            }
+
+            // Explicit text cast over an undefined bind variable ($1::VARCHAR): Pass 1 infers STRING, Pass 2 copies
+            bindVariableService.clear();
+            final String castVarcharQuery = select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1::VARCHAR ORDER BY lid";
+            final String castVarcharPlan = queryResult("EXPLAIN " + castVarcharQuery);
+            Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
+            Assert.assertTrue("expected transitive filter for $1::VARCHAR in plan:\n" + castVarcharPlan, castVarcharPlan.contains("vk=$0::string::varchar"));
+
+            bindVariableService.clear();
+            try (RecordCursorFactory factory = select(castVarcharQuery)) {
+                bindVariableService.setStr(0, "5");
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("lid\trid\n1\t1\n", cursor, factory.getMetadata(), true);
+                }
+            }
+
+            // DECLARE alias wrapping an undefined bind variable (single text use -> copied)
+            bindVariableService.clear();
+            final String declareTextQuery = "DECLARE @x := $1 " + select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = @x ORDER BY lid";
+            final String declareTextPlan = queryResult("EXPLAIN " + declareTextQuery);
+            Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
+            Assert.assertTrue("expected transitive filter for DECLARE @x := $1 in plan:\n" + declareTextPlan, declareTextPlan.contains("$0::string=vk"));
+
+            // Reused undefined bind variable inferred as INT by another predicate must not be copied to vk
+            // or change its inferred type. (AND operands evaluate right-to-left after concatFilters, so
+            // l.id = $1 infers INT first.)
+            bindVariableService.clear();
+            final String multiUseIntQuery = select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1 AND l.id = $1 ORDER BY lid";
+            final String multiUseIntPlan = queryResult("EXPLAIN " + multiUseIntQuery);
+            Assert.assertEquals(ColumnType.INT, bindVariableService.getFunction(0).getType());
+            Assert.assertFalse("INT-inferred bind must not be copied to vk:\n" + multiUseIntPlan, multiUseIntPlan.contains("vk=$0::int"));
+            Assert.assertFalse("INT-inferred bind must not be copied to vk:\n" + multiUseIntPlan, multiUseIntPlan.contains("$0::int=vk"));
+
+            bindVariableService.clear();
+            try (RecordCursorFactory factory = select(multiUseIntQuery)) {
+                Assert.assertEquals(ColumnType.INT, bindVariableService.getFunction(0).getType());
+                bindVariableService.setInt(0, 1);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    // tf_l row id=1 has sym='5' != 1 -> 0 rows; must not fail with ImplicitCastException on 's2'
+                    assertCursor("lid\trid\n", cursor, factory.getMetadata(), true);
+                }
+            }
+
+            // DECLARE alias reused with INT predicate must not be copied to vk
+            bindVariableService.clear();
+            final String declareIntQuery = "DECLARE @x := $1 " + select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = @x AND l.id = @x ORDER BY lid";
+            final String declareIntPlan = queryResult("EXPLAIN " + declareIntQuery);
+            Assert.assertEquals(ColumnType.INT, bindVariableService.getFunction(0).getType());
+            Assert.assertFalse("INT-inferred DECLARE bind must not be copied to vk:\n" + declareIntPlan, declareIntPlan.contains("vk=$0::int"));
+            Assert.assertFalse("INT-inferred DECLARE bind must not be copied to vk:\n" + declareIntPlan, declareIntPlan.contains("$0::int=vk"));
+
+            // Reused undefined bind variable inferred as CHAR must not be copied to vk
+            bindVariableService.clear();
+            final String multiUseCharQuery = select + "tf_char_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1 AND l.ch < $1 ORDER BY lid";
+            final String multiUseCharPlan = queryResult("EXPLAIN " + multiUseCharQuery);
+            Assert.assertEquals(ColumnType.CHAR, bindVariableService.getFunction(0).getType());
+            Assert.assertFalse("CHAR-inferred bind must not be copied to vk:\n" + multiUseCharPlan, multiUseCharPlan.contains("$0::char=vk"));
+            Assert.assertFalse("CHAR-inferred bind must not be copied to vk:\n" + multiUseCharPlan, multiUseCharPlan.contains("vk=$0::char"));
+
+            // Cast to CHAR over an undefined bind ($1::CHAR) stays skipped after Pass 1 infers STRING
+            bindVariableService.clear();
+            final String castCharPlan = queryResult("EXPLAIN " + select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1::CHAR ORDER BY lid");
+            Assert.assertFalse("$1::CHAR must not be copied to vk:\n" + castCharPlan, castCharPlan.contains("::char=vk"));
+            Assert.assertFalse("$1::CHAR must not be copied to vk:\n" + castCharPlan, castCharPlan.contains("vk=$0::string::char"));
+
+            // Probing a cast over an undefined bind variable must not mutate bindVariableService
+            // before another predicate infers its type (e.g. l.id = $1 infers INT, not DOUBLE),
+            // and $1::INT must remain skipped in Pass 2 as well.
+            bindVariableService.clear();
+            final String castIntPlan = queryResult("EXPLAIN " + select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1::INT AND l.id = $1 ORDER BY lid");
+            Assert.assertEquals(ColumnType.INT, bindVariableService.getFunction(0).getType());
+            Assert.assertFalse("$1::INT must not be copied to vk:\n" + castIntPlan, castIntPlan.contains("vk=$0::int"));
+            Assert.assertFalse("$1::INT must not be copied to vk:\n" + castIntPlan, castIntPlan.contains("$0::int=vk"));
+
+            // INSERT INTO ... SELECT also retries once with inferred text binds
+            execute("CREATE TABLE ins_dst (name VARCHAR, px DOUBLE)");
+            bindVariableService.clear();
+            final String insPlan = queryResult("EXPLAIN INSERT INTO ins_dst " + vcToSymIdxQuery);
+            Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
+            Assert.assertTrue("expected indexed symbol scan in INSERT SELECT plan:\n" + insPlan, insPlan.contains("Index forward scan on: sym"));
+            bindVariableService.clear();
+            try (SqlCompiler compiler = engine.getSqlCompiler(); var op = compiler.compile("INSERT INTO ins_dst " + vcToSymIdxQuery, sqlExecutionContext).popInsertOperation()) {
+                Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
+                bindVariableService.setStr(0, "S5");
+                op.execute(sqlExecutionContext).await();
+            }
+            assertQuery("SELECT name, px FROM ins_dst ORDER BY px")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("name\tpx\nn5\t5.0\nn5\t15.0\n");
+
+            // UPDATE ... FROM ... JOIN also retries once with inferred text binds
+            final String updateSql = "UPDATE ref_vc SET name = 'hit' FROM trades_idx t WHERE ref_vc.ticker = t.sym AND ref_vc.ticker = $1";
+            bindVariableService.clear();
+            final String updatePlan = queryResult("EXPLAIN " + updateSql);
+            Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
+            Assert.assertTrue("expected indexed symbol scan in UPDATE plan:\n" + updatePlan, updatePlan.contains("Index forward scan on: sym"));
+            bindVariableService.clear();
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                final var cq = compiler.compile(updateSql, sqlExecutionContext);
+                Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
+                bindVariableService.setStr(0, "S5");
+                try (var future = cq.execute(sqlExecutionContext, null, true)) {
+                    future.await();
+                }
+            }
+            assertQuery("SELECT ticker, name FROM ref_vc ORDER BY ticker")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("ticker\tname\nS1\tn1\nS5\thit\nS9\tn9\n");
+        });
+    }
+
+    @Test
+    public void testTransitiveFilterMixedTextSkipsNonTextValues() throws Exception {
+        assertMemoryLeak(() -> {
+            createTransitiveFilterTables();
+            final String select = "SELECT l.id lid, r.id rid FROM ";
+
+            // Numeric bind variables must still be skipped
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 5);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1 ORDER BY lid", "1\t1\n", "vk=$0::int", 0);
+
+            bindVariableService.clear();
+            bindVariableService.setLong(0, 5L);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1 ORDER BY lid", "1\t1\n", "vk=$0::long", 0);
+
+            bindVariableService.clear();
+            bindVariableService.setDouble(0, 5.0);
+            assertTransitiveFilter(select + "tf_n l JOIN tf_r r ON l.vk = r.sym WHERE l.vk = $1 ORDER BY lid", "1\t1\n2\t2\n", "sym=$0::double", 0);
+
+            // Numeric casts must still be skipped
+            bindVariableService.clear();
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = '5'::INT ORDER BY lid", "1\t1\n", "vk=5", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = cast('5' as int) ORDER BY lid", "1\t1\n", "vk=5", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = 5::LONG ORDER BY lid", "1\t1\n", "vk=5", 0);
+
+            // Constant CHAR(0) has divergent NULL/"\u0000" semantics across text types
+            bindVariableService.clear();
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.vk = r.sym WHERE l.vk = 0::CHAR ORDER BY lid", "5\t5\n", "sym='", 0);
+
+            // CHAR bind variables and runtime-constant CHAR casts (e.g. $1::CHAR) must be skipped
+            // on mixed text joins because (char) 0 matches both NULL and "\u0000" on non-indexed
+            // SYMBOL and STRING, whereas VARCHAR and indexed SYMBOL match NULL only.
+            execute("CREATE TABLE tf_zero_l (sym SYMBOL, s STRING, vk VARCHAR, id INT)");
+            execute("CREATE TABLE tf_zero_r (sym SYMBOL, sym_idx SYMBOL INDEX, s STRING, vk VARCHAR, id INT)");
+            execute("INSERT INTO tf_zero_l VALUES ('5', '5', '5', 1), (NULL, NULL, NULL, 5)");
+            execute("INSERT INTO tf_zero_r VALUES ('5', '5', '5', '5', 1), (NULL, NULL, NULL, NULL, 5)");
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "\u0000");
+            execute("INSERT INTO tf_zero_l VALUES ($1, $1, $1, 6)");
+            execute("INSERT INTO tf_zero_r VALUES ($1, $1, $1, $1, 6)");
+            assertQuery("SELECT id, length(sym), length(s), length(vk) FROM tf_zero_l WHERE id = 6")
+                    .noLeakCheck()
+                    .returns("id\tlength\tlength1\tlength2\n6\t1\t1\t1\n");
+            assertQuery("SELECT id, length(sym), length(sym_idx), length(s), length(vk) FROM tf_zero_r WHERE id = 6")
+                    .noLeakCheck()
+                    .returns("id\tlength\tlength1\tlength2\tlength3\n6\t1\t1\t1\t1\n");
+
+            // Non-zero CHAR bind variable skips transitive filter on mixed text joins (equality and regex)
+            bindVariableService.clear();
+            bindVariableService.setChar(0, '5');
+            assertTransitiveFilter(select + "tf_zero_l l JOIN tf_zero_r r ON l.sym = r.vk WHERE l.sym = $1 ORDER BY lid", "1\t1\n", "$0::char=vk", 0);
+            assertTransitiveFilter(select + "tf_zero_l l JOIN tf_zero_r r ON l.vk = r.sym WHERE l.vk = $1 ORDER BY lid", "1\t1\n", "sym=$0::char", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.s = r.sym WHERE l.s ~ $1 ORDER BY lid", "1\t1\n2\t2\n", "filter: sym ~ ", 0);
+
+            // CHAR bind variable = (char) 0 preserves the "\u0000" row across SYMBOL/STRING/VARCHAR,
+            // indexed SYMBOL, and LEFT JOIN
+            bindVariableService.clear();
+            bindVariableService.setChar(0, (char) 0);
+            assertTransitiveFilter(select + "tf_zero_l l JOIN tf_zero_r r ON l.sym = r.vk WHERE l.sym = $1 ORDER BY lid", "5\t5\n6\t6\n", "$0::char=vk", 0);
+            assertTransitiveFilter(select + "tf_zero_l l JOIN tf_zero_r r ON l.s = r.vk WHERE l.s = $1 ORDER BY lid", "5\t5\n6\t6\n", "$0::char=vk", 0);
+            final String indexedSymCharQuery = select + "tf_zero_l l JOIN tf_zero_r r ON l.s = r.sym_idx WHERE l.s = $1 ORDER BY lid";
+            final String indexedSymCharPlan = queryResult("EXPLAIN " + indexedSymCharQuery);
+            Assert.assertFalse("CHAR bind must not be copied to indexed sym_idx:\n" + indexedSymCharPlan, indexedSymCharPlan.contains("sym_idx=$0::char"));
+            Assert.assertFalse("CHAR bind must not be copied to indexed sym_idx:\n" + indexedSymCharPlan, indexedSymCharPlan.contains("$0::char=sym_idx"));
+            Assert.assertFalse("CHAR bind must not trigger index filter on sym_idx:\n" + indexedSymCharPlan, indexedSymCharPlan.contains("Index "));
+            assertQuery(indexedSymCharQuery).noLeakCheck().returns("lid\trid\n5\t5\n6\t6\n");
+            assertTransitiveFilter(select + "tf_zero_l l LEFT JOIN tf_zero_r r ON l.sym = r.vk WHERE l.sym = $1 ORDER BY lid", "5\t5\n6\t6\n", "$0::char=vk", 0);
+
+            // Compiling with CHAR bind '5' and re-executing with (char) 0 must preserve the "\u0000" row
+            final String charReexecQuery = select + "tf_zero_l l JOIN tf_zero_r r ON l.sym = r.vk WHERE l.sym = $1 ORDER BY lid";
+            bindVariableService.clear();
+            bindVariableService.setChar(0, '5');
+            final String charReexecPlan = queryResult("EXPLAIN " + charReexecQuery);
+            Assert.assertFalse("CHAR bind must not be copied to vk:\n" + charReexecPlan, charReexecPlan.contains("$0::char=vk"));
+            Assert.assertFalse("CHAR bind must not be copied to vk:\n" + charReexecPlan, charReexecPlan.contains("vk=$0::char"));
+            try (RecordCursorFactory factory = select(charReexecQuery)) {
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("lid\trid\n1\t1\n", cursor, factory.getMetadata(), true);
+                }
+                bindVariableService.setChar(0, (char) 0);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("lid\trid\n5\t5\n6\t6\n", cursor, factory.getMetadata(), true);
+                }
+            }
+
+            // Runtime-constant CHAR cast ($1::CHAR) skips the transitive filter and preserves the "\u0000" row
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 0);
+            final String runtimeCharCastQuery = select + "tf_zero_l l JOIN tf_zero_r r ON l.sym = r.vk WHERE l.sym = $1::CHAR ORDER BY lid";
+            final String runtimeCharCastPlan = queryResult("EXPLAIN " + runtimeCharCastQuery);
+            Assert.assertFalse("runtime-constant CHAR cast must not be copied to vk:\n" + runtimeCharCastPlan, runtimeCharCastPlan.contains("::char=vk"));
+            Assert.assertFalse("runtime-constant CHAR cast must not be copied to vk:\n" + runtimeCharCastPlan, runtimeCharCastPlan.contains("vk=$0::int::char"));
+            assertQuery(runtimeCharCastQuery).noLeakCheck().returns("lid\trid\n5\t5\n6\t6\n");
+            assertTransitiveFilter(select + "tf_zero_l l LEFT JOIN tf_zero_r r ON l.sym = r.vk WHERE l.sym = $1::CHAR ORDER BY lid", "5\t5\n6\t6\n", "::char=vk", 0);
+
+            bindVariableService.clear();
+            bindVariableService.setInt(0, '5');
+            try (RecordCursorFactory factory = select(runtimeCharCastQuery)) {
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("lid\trid\n1\t1\n", cursor, factory.getMetadata(), true);
+                }
+                bindVariableService.setInt(0, 0);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("lid\trid\n5\t5\n6\t6\n", cursor, factory.getMetadata(), true);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testTransitiveFilterMixedTimestampIntervalScan() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ts_micro (ts TIMESTAMP, id INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE ts_nano (ts TIMESTAMP_NS, id INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO ts_micro VALUES
+                        ('1970-01-01T00:00:01.000000Z', 1),
+                        ('2024-01-01T00:00:00.000000Z', 2),
+                        ('2024-01-02T00:00:00.000000Z', 3),
+                        ('2024-01-02T00:00:00.123456Z', 4),
+                        ('2024-01-02T12:00:00.000000Z', 5),
+                        ('2024-01-03T00:00:00.000000Z', 6),
+                        ('2261-12-31T23:59:59.999999Z', 7)""");
+            execute("""
+                    INSERT INTO ts_nano VALUES
+                        ('1970-01-01T00:00:01.000000000Z', 1),
+                        ('2024-01-01T00:00:00.000000000Z', 2),
+                        ('2024-01-02T00:00:00.000000000Z', 3),
+                        ('2024-01-02T00:00:00.000000500Z', 30),
+                        ('2024-01-02T00:00:00.123456000Z', 4),
+                        ('2024-01-02T00:00:00.123456789Z', 40),
+                        ('2024-01-02T12:00:00.000000000Z', 5),
+                        ('2024-01-03T00:00:00.000000000Z', 6),
+                        ('2261-12-31T23:59:59.999999000Z', 7)""");
+
+            final String select = "SELECT l.id lid, r.id rid FROM ";
+            final String[][] literalCases = {
+                    // full microsecond precision with Z
+                    {"'2024-01-02T00:00:00.123456Z'", "4\t4\n"},
+                    // seconds with and without Z
+                    {"'2024-01-02T00:00:00Z'", "3\t3\n"},
+                    {"'2024-01-02T00:00:00'", "3\t3\n"},
+                    // milliseconds and space separator
+                    {"'2024-01-02T00:00:00.000Z'", "3\t3\n"},
+                    {"'2024-01-02 00:00:00.123456'", "4\t4\n"},
+                    // partial / date-only literals (parsed via parseFloor -> exact midnight/hour/minute)
+                    {"'2024-01-02T12:00'", "5\t5\n"},
+                    {"'2024-01-02'", "3\t3\n"},
+                    {"'2024-01'", "2\t2\n"},
+                    {"'2024'", "2\t2\n"},
+                    // ISO week literal (2024-W01-1 is 2024-01-01)
+                    {"'2024-W01-1'", "2\t2\n"},
+                    // UTC offsets
+                    {"'2024-01-02T02:00:00.123456+02:00'", "4\t4\n"},
+                    {"'2024-01-01T19:00:00.123456-0500'", "4\t4\n"},
+                    // upper boundary of designated TIMESTAMP_NS
+                    {"'2261-12-31T23:59:59.999999Z'", "7\t7\n"},
+                    // compile-time constant TIMESTAMP casts
+                    {"'2024-01-02T00:00:00.123456Z'::TIMESTAMP", "4\t4\n"},
+                    {"cast('2024-01-02' as timestamp)", "3\t3\n"},
+                    {"1_000_000::TIMESTAMP", "1\t1\n"},
+            };
+
+            bindVariableService.clear();
+            for (String[] tc : literalCases) {
+                final String lit = tc[0];
+                final String expected = tc[1];
+                // TIMESTAMP -> TIMESTAMP_NS
+                assertTransitiveFilter(
+                        select + "ts_micro l JOIN ts_nano r ON l.ts = r.ts WHERE l.ts = " + lit + " ORDER BY lid",
+                        expected,
+                        "Interval forward scan",
+                        2
+                );
+                // TIMESTAMP_NS -> TIMESTAMP
+                assertTransitiveFilter(
+                        select + "ts_nano l JOIN ts_micro r ON l.ts = r.ts WHERE l.ts = " + lit + " ORDER BY lid",
+                        expected,
+                        "Interval forward scan",
+                        2
+                );
+            }
+
+            // Reversed operand order, LEFT/RIGHT/FULL joins, and enclosing query pushdown
+            assertTransitiveFilter(
+                    select + "ts_micro l JOIN ts_nano r ON l.ts = r.ts WHERE '2024-01-02T00:00:00.123456Z' = l.ts ORDER BY lid",
+                    "4\t4\n",
+                    "Interval forward scan",
+                    2
+            );
+            assertTransitiveFilter(
+                    select + "ts_micro l LEFT JOIN ts_nano r ON l.ts = r.ts WHERE l.ts = '2024-01-02T00:00:00.123456Z' ORDER BY lid",
+                    "4\t4\n",
+                    "Interval forward scan",
+                    2
+            );
+            assertTransitiveFilter(
+                    select + "ts_micro l RIGHT JOIN ts_nano r ON l.ts = r.ts WHERE l.ts = '2024-01-02T00:00:00.123456Z' ORDER BY lid",
+                    "4\t4\n",
+                    "Interval forward scan on: ts_nano",
+                    1
+            );
+            assertTransitiveFilter(
+                    select + "ts_micro l FULL JOIN ts_nano r ON l.ts = r.ts WHERE l.ts = '2024-01-02T00:00:00.123456Z' ORDER BY lid",
+                    "4\t4\n",
+                    "Interval forward scan on: ts_nano",
+                    1
+            );
+            assertTransitiveFilter(
+                    "SELECT lid, rid FROM (SELECT l.ts, l.id lid, r.id rid FROM ts_micro l JOIN ts_nano r ON l.ts = r.ts) WHERE ts = '2024-01-02T00:00:00.123456Z' ORDER BY lid",
+                    "4\t4\n",
+                    "Interval forward scan",
+                    2
+            );
+
+            // Trailing zeros (9 fractional digits ending in 000) and exact-micros TIMESTAMP_NS cast
+            // are safely pushed onto a TIMESTAMP_NS target (both sides compare natively without
+            // per-row microsToNanos conversion on the target).
+            assertTransitiveFilter(
+                    select + "ts_micro l JOIN ts_nano r ON l.ts = r.ts WHERE l.ts = '2024-01-02T00:00:00.123456000Z' ORDER BY lid",
+                    "4\t4\n",
+                    "Interval forward scan",
+                    2
+            );
+            assertTransitiveFilter(
+                    select + "ts_micro l JOIN ts_nano r ON l.ts = r.ts WHERE l.ts = '2024-01-02T00:00:00.123456000Z'::TIMESTAMP_NS ORDER BY lid",
+                    "4\t4\n",
+                    "Interval forward scan",
+                    2
+            );
+        });
+    }
+
+    @Test
+    public void testTransitiveFilterMixedTimestampSkipsUnsafeValues() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ts_m (t TIMESTAMP, id INT)");
+            execute("CREATE TABLE ts_n (tn TIMESTAMP_NS, id INT)");
+            execute("CREATE TABLE ts_vk (vk VARCHAR, id INT)");
+            execute("""
+                    INSERT INTO ts_m VALUES
+                        ('1600-01-01T00:00:00.000000Z', 1),
+                        ('1677-09-21T00:12:43.145224Z', 2),
+                        ('1677-09-22T00:00:00.000000Z', 3),
+                        ('1678-01-01T00:00:00.000000Z', 4),
+                        ('1969-12-31T23:59:59.999999Z', 5),
+                        ('1970-01-01T00:00:00.000000Z', 6),
+                        ('1970-01-01T00:00:01.000000Z', 7),
+                        ('2024-01-01T00:00:00.000000Z', 14),
+                        ('2024-01-02T00:00:00.123456Z', 8),
+                        ('2262-04-11T23:47:16.854775Z', 9),
+                        ('2262-04-11T23:47:16.854776Z', 10),
+                        ('2300-01-01T00:00:00.000000Z', 11),
+                        ('9999-12-31T00:00:00.000000Z', 12),
+                        (NULL, 13)""");
+            execute("""
+                    INSERT INTO ts_n VALUES
+                        ('1678-01-01T00:00:00.000000000Z', 4),
+                        ('1969-12-31T23:59:59.999999000Z', 5),
+                        ('1970-01-01T00:00:00.000000000Z', 6),
+                        ('1970-01-01T00:00:01.000000000Z', 7),
+                        ('2024-01-01T00:00:00.000000000Z', 14),
+                        ('2024-01-02T00:00:00.123456000Z', 8),
+                        ('2024-01-02T00:00:00.123456789Z', 80),
+                        ('2024-01-02T00:00:00.000000500Z', 81),
+                        ('2262-04-11T23:47:16.854775000Z', 9),
+                        (NULL, 13)""");
+            execute("INSERT INTO ts_vk VALUES ('not-a-date', 1)");
+
+            final String select = "SELECT l.id lid, r.id rid FROM ";
+            final int prevJitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    sqlExecutionContext.setJitMode(jitMode);
+                    bindVariableService.clear();
+
+                    // Boundary in-range dates (pre-epoch negative, 1678, exact max TIMESTAMP_NS microsecond) ARE pushed
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = '1678-01-01T00:00:00.000000Z' ORDER BY lid", "4\t4\n", "=tn", 1);
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = '1969-12-31T23:59:59.999999Z' ORDER BY lid", "5\t5\n", "=tn", 1);
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = '2262-04-11T23:47:16.854775Z' ORDER BY lid", "9\t9\n", "=tn", 1);
+                    assertTransitiveFilter(select + "ts_n l JOIN ts_m r ON l.tn = r.t WHERE l.tn = '2262-04-11T23:47:16.854775Z' ORDER BY lid", "9\t9\n", "=t\n", 1);
+
+                    // Compile-time constant TIMESTAMP casts ARE pushed in both directions on the non-designated filter path
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = '2024-01-02T00:00:00.123456Z'::TIMESTAMP ORDER BY lid", "8\t8\n", "=tn", 1);
+                    assertTransitiveFilter(select + "ts_n l JOIN ts_m r ON l.tn = r.t WHERE l.tn = '2024-01-02T00:00:00.123456Z'::TIMESTAMP ORDER BY lid", "8\t8\n", "=t\n", 1);
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = 1_000_000::TIMESTAMP ORDER BY lid", "7\t7\n", "=tn", 1);
+                    assertTransitiveFilter(select + "ts_n l JOIN ts_m r ON l.tn = r.t WHERE l.tn = 1_000_000::TIMESTAMP ORDER BY lid", "7\t7\n", "=t\n", 1);
+
+                    // Numeric constants (including 0) must still be skipped
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = 0 ORDER BY lid", "6\t6\n", "=tn", 0);
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = 1_000_000 ORDER BY lid", "7\t7\n", "=tn", 0);
+                    assertTransitiveFilter(select + "ts_n l JOIN ts_m r ON l.tn = r.t WHERE l.tn = 1_000_000_000 ORDER BY lid", "7\t7\n", "=t\n", 0);
+
+                    // Out-of-range dates and late-1677 (NanosTimestampDriver.parseFloor saturation bug) must be skipped
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = '1600-01-01T00:00:00.000000Z' ORDER BY lid", "", "=tn", 0);
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = '2300-01-01T00:00:00.000000Z' ORDER BY lid", "", "=tn", 0);
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = '1677-09-21T00:12:43.145224Z' ORDER BY lid", "", "=tn", 0);
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = '1677-09-21T00:12:43.145225Z' ORDER BY lid", "", "=tn", 0);
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = '1677-09-22T00:00:00.000000Z' ORDER BY lid", "", "=tn", 0);
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = '2262-04-11T23:47:16.854776Z' ORDER BY lid", "", "=tn", 0);
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = '2262-04-11T23:47:16.854775-01:00' ORDER BY lid", "", "=tn", 0);
+
+                    // Out-of-range / NULL casts must be skipped
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = '2300-01-01T00:00:00.000000Z'::TIMESTAMP ORDER BY lid", "", "=tn", 0);
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = '1600-01-01T00:00:00.000000Z'::TIMESTAMP ORDER BY lid", "", "=tn", 0);
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = NULL::TIMESTAMP ORDER BY lid", "13\t13\n", "=tn", 0);
+
+                    // Sub-microsecond literals must be skipped in both directions
+                    assertTransitiveFilter(select + "ts_n l JOIN ts_m r ON l.tn = r.t WHERE l.tn = '2024-01-02T00:00:00.123456789Z' ORDER BY lid", "", "=t\n", 0);
+                    assertTransitiveFilter(select + "ts_n l JOIN ts_m r ON l.tn = r.t WHERE l.tn = '2024-01-02T00:00:00.000000500Z' ORDER BY lid", "", "=t\n", 0);
+                    assertTransitiveFilter(select + "ts_n l JOIN ts_m r ON l.tn = r.t WHERE l.tn = '2024-01-02T00:00:00.123456001Z' ORDER BY lid", "", "=t\n", 0);
+                    // Sub-microsecond with UTC offset: FunctionParser truncates to micros while JIT keeps nanos
+                    assertTransitiveFilter(
+                            select + "ts_n l JOIN ts_m r ON l.tn = r.t WHERE l.tn = '2024-01-02T02:00:00.123456789+02:00' ORDER BY lid",
+                            JitUtil.isJitSupported() && jitMode == SqlJitMode.JIT_MODE_ENABLED ? "" : "8\t8\n",
+                            "=t\n",
+                            0
+                    );
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = '2024-01-02T02:00:00.123456789+02:00' ORDER BY lid", "8\t8\n", "=tn", 0);
+                    assertTransitiveFilter(select + "ts_n l JOIN ts_m r ON l.tn = r.t WHERE l.tn = '2024-01-02T00:00:00.123456789Z'::TIMESTAMP_NS ORDER BY lid", "", "=t\n", 0);
+
+                    // >6 digits after '.' or ':' (e.g. .123456000Z or 2024-W01-1T00:00:0012345) or ::TIMESTAMP_NS
+                    // must NOT be copied onto a TIMESTAMP target: in the Java filter, FunctionParser
+                    // promotes the literal to TIMESTAMP_NS and EqTimestampFunctionFactory runs
+                    // microsToNanos() on every row of ts_m, failing on 2300-01-01 / 9999-12-31.
+                    assertTransitiveFilter(select + "ts_n l JOIN ts_m r ON l.tn = r.t WHERE l.tn = '2024-01-02T00:00:00.123456000Z' ORDER BY lid", "8\t8\n", "=t\n", 0);
+                    assertTransitiveFilter(select + "ts_n l JOIN ts_m r ON l.tn = r.t WHERE l.tn = '2024-01-02T00:00:00.123456000Z'::TIMESTAMP_NS ORDER BY lid", "8\t8\n", "=t\n", 0);
+                    assertTransitiveFilter(select + "ts_n l JOIN ts_m r ON l.tn = r.t WHERE l.tn = '2024-W01-1T00:00:0012345' ORDER BY lid", "14\t14\n", "=t\n", 0);
+
+                    // Runtime constants and bind variables must be skipped
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = now() ORDER BY lid", "", "=tn", 0);
+
+                    bindVariableService.clear();
+                    bindVariableService.setTimestamp(0, MicrosTimestampDriver.INSTANCE.parseFloorLiteral("2024-01-02T00:00:00.123456Z"));
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = $1 ORDER BY lid", "8\t8\n", "=tn", 0);
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = $1::TIMESTAMP ORDER BY lid", "8\t8\n", "=tn", 0);
+
+                    // Re-executing a compiled query with a TIMESTAMP bind variable set to an out-of-range
+                    // date (2300-01-01) must succeed without failing on ts_n
+                    try (RecordCursorFactory factory = select(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = $1 ORDER BY lid")) {
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            assertCursor("lid\trid\n8\t8\n", cursor, factory.getMetadata(), true);
+                        }
+                        bindVariableService.setTimestamp(0, MicrosTimestampDriver.INSTANCE.parseFloorLiteral("2300-01-01T00:00:00.000000Z"));
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            assertCursor("lid\trid\n", cursor, factory.getMetadata(), true);
+                        }
+                    }
+
+                    bindVariableService.clear();
+                    bindVariableService.setTimestampNano(0, NanosTimestampDriver.INSTANCE.parseFloorLiteral("2024-01-02T00:00:00.123456000Z"));
+                    assertTransitiveFilter(select + "ts_n l JOIN ts_m r ON l.tn = r.t WHERE l.tn = $1 ORDER BY lid", "8\t8\n", "=t\n", 0);
+
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, "2024-01-02T00:00:00.123456Z");
+                    assertTransitiveFilter(select + "ts_n l JOIN ts_m r ON l.tn = r.t WHERE l.tn = $1 ORDER BY lid", "8\t8\n", "=t\n", 0);
+
+                    bindVariableService.clear();
+                    bindVariableService.setLong(0, 1_000_000L);
+                    assertTransitiveFilter(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = $1 ORDER BY lid", "7\t7\n", "=tn", 0);
+                }
+
+                // Invalid / non-timestamp quoted literals fail cleanly with Invalid date (no crash in optimiser)
+                bindVariableService.clear();
+                assertFailure(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = ''", "Invalid date", 76);
+                assertFailure(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = 'null'", "Invalid date", 76);
+                assertFailure(select + "ts_m l JOIN ts_n r ON l.t = r.tn WHERE l.t = 'not-a-timestamp'", "Invalid date", 76);
+
+                // Cross-family VARCHAR = TIMESTAMP joins must not copy filters across families, so they
+                // report join column type mismatch rather than failing on a copied filter (e.g. Invalid date)
+                assertFailure(select + "ts_vk l JOIN ts_m r ON l.vk = r.t WHERE l.vk = 'not-a-date'", "join column type mismatch", 61);
+                assertFailure(select + "ts_vk l JOIN ts_n r ON l.vk = r.tn WHERE l.vk = 'not-a-date'", "join column type mismatch", 61);
+                assertFailure(select + "ts_m l JOIN ts_vk r ON l.t = r.vk WHERE l.t = '2024-01-02'::TIMESTAMP", "join column type mismatch", 60);
+                assertFailure(select + "ts_n l JOIN ts_vk r ON l.tn = r.vk WHERE l.tn = '2024-01-02'::TIMESTAMP", "join column type mismatch", 61);
+            } finally {
+                sqlExecutionContext.setJitMode(prevJitMode);
+            }
+        });
+    }
+
+    @Test
+    public void testTransitiveFilterSkipsKeysOfDifferentTypes() throws Exception {
+        // The join compares SYMBOL, STRING and VARCHAR keys, and TIMESTAMP keys of either precision,
+        // by value. "column = 5" follows the column's type instead: a STRING or VARCHAR column casts
+        // to a number, so '05' matches and 's2' fails the query, while a SYMBOL column compares the
+        // text '5'. A TIMESTAMP column reads a number in its own unit. Copying such a filter to a key
+        // of another type failed the query or dropped rows, so the optimiser leaves it where it is.
+        assertMemoryLeak(() -> {
+            createTransitiveFilterTables();
+            final String select = "SELECT l.id lid, r.id rid FROM ";
+
+            bindVariableService.clear();
+            // SYMBOL to VARCHAR and STRING: the copy cast 's2' to INT and failed the query
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.s WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "s=5", 0);
+            assertTransitiveFilter(select + "tf_l l LEFT JOIN tf_r r ON l.sym = r.vk WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+            assertTransitiveFilter("SELECT count(*) FROM tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = -42", "0\n", "vk=-42", 0);
+            // the predicate reaches the join through an enclosing query
+            assertTransitiveFilter("SELECT lid, rid FROM (SELECT l.sym, l.id lid, r.id rid FROM tf_l l JOIN tf_r r ON l.sym = r.vk) WHERE sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+            // STRING and VARCHAR to SYMBOL: the copy dropped the '05' row
+            assertTransitiveFilter(select + "tf_n l JOIN tf_r r ON l.s = r.sym WHERE l.s = 5 ORDER BY lid", "1\t1\n2\t2\n", "sym='5'", 0);
+            assertTransitiveFilter(select + "tf_n l JOIN tf_r r ON l.vk = r.sym WHERE l.vk = 5 ORDER BY lid", "1\t1\n2\t2\n", "sym='5'", 0);
+            // TIMESTAMP and TIMESTAMP_NS: the copy read the number in the other unit
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.t = r.tn WHERE l.t = 1_000_000 ORDER BY lid", "4\t4\n", "1000000=tn", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.tn = r.t WHERE l.tn = 1_000_000_000 ORDER BY lid", "4\t4\n", "1000000000=t\n", 0);
+            // a date that TIMESTAMP holds and TIMESTAMP_NS does not: the copy failed the query
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.t = r.tn WHERE l.t = '2300-01-01T00:00:00.000000Z' ORDER BY lid", "", "=tn", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.t = r.tn WHERE l.t = '1600-01-01T00:00:00.000000Z' ORDER BY lid", "", "=tn", 0);
+            // a join inside the sub-query: its key column has the name of a column of another type
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT b.k, b.id FROM tf_ki a JOIN tf_kv b ON a.id = b.id) r ON l.sym = r.k WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "k=5", 0, true);
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT b.k, b.id FROM tf_ks a JOIN tf_kv b ON a.id = b.id) r ON l.sym = r.k WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "k=5", 0, true);
+            // a UNION whose second branch widens the key
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT sym k, id FROM tf_r UNION ALL SELECT vk k, id FROM tf_r) r ON l.sym = r.k WHERE l.sym = 5 ORDER BY lid", "1\t1\n1\t1\n", "k=5", 0, true);
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT t k, id FROM tf_r UNION ALL SELECT tn k, id FROM tf_r) r ON l.t = r.k WHERE l.t = 1_000_000 ORDER BY lid", "4\t4\n4\t4\n", "1000000=k", 0, true);
+            // a computed key has no type the optimiser knows, on either side
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT sym::VARCHAR vk2, id FROM tf_r) r ON l.sym = r.vk2 WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk2=5", 0);
+            assertTransitiveFilter(select + "(SELECT s::SYMBOL sym2, id FROM tf_l) l JOIN tf_r r ON l.sym2 = r.vk WHERE l.sym2 = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+            assertTransitiveFilter(select + "(SELECT s::SYMBOL sym2, id FROM tf_l) l JOIN (SELECT sym::VARCHAR vk2, id FROM tf_r) r ON l.sym2 = r.vk2 WHERE l.sym2 = 5 ORDER BY lid", "1\t1\n", "vk2=5", 0);
+
+            // a bind variable of type INT behaves as the literal does
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 5);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1 ORDER BY lid", "1\t1\n", "vk=$0::int", 0);
+        });
+    }
+
+    @Test
+    public void testTransitiveFilterSwappedAliases() throws Exception {
+        assertMemoryLeak(() -> {
+            createTransitiveFilterTables();
+            final String select = "SELECT l.id lid, r.id rid FROM ";
+
+            bindVariableService.clear();
+            // VARCHAR/SYMBOL swap: r.sym is really VARCHAR (vk), so l.sym = 5 must not copy onto vk
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT vk AS sym, sym AS vk, id FROM tf_r) r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+            assertTransitiveFilter(select + "(SELECT vk AS sym, sym AS vk, id FROM tf_n) l JOIN tf_r r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n2\t2\n", "sym='5'", 0);
+            assertTransitiveFilter(select + "(SELECT vk AS sym, sym AS vk, id FROM tf_l) l JOIN (SELECT sym AS vk, vk AS sym, id FROM tf_r) r ON l.vk = r.sym WHERE l.vk = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+            // predicate pushed into the join from an enclosing query (moveWhereInsideSubQueries path)
+            assertTransitiveFilter("SELECT lid, rid FROM (SELECT l.sym, l.id lid, r.id rid FROM tf_l l JOIN (SELECT vk AS sym, sym AS vk, id FROM tf_r) r ON l.sym = r.sym) WHERE sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+
+            // TIMESTAMP/TIMESTAMP_NS swap: numeric filter must not copy across units
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT tn AS t, t AS tn, id FROM tf_r) r ON l.t = r.t WHERE l.t = 1_000_000 ORDER BY lid", "4\t4\n", "1000000=tn", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT t AS tn, tn AS t, id FROM tf_r) r ON l.tn = r.tn WHERE l.tn = 1_000_000_000 ORDER BY lid", "4\t4\n", "1000000000=t\n", 0);
+            assertTransitiveFilter(select + "(SELECT tn AS t, t AS tn, id FROM tf_l) l JOIN tf_r r ON l.t = r.t WHERE l.t = 1_000_000_000 ORDER BY lid", "4\t4\n", "1000000000=t\n", 0);
+
+            // STRING/SYMBOL swap with '05' data: copying onto SYMBOL would drop '05', copying onto STRING would fail on 's2'
+            assertTransitiveFilter(select + "tf_n l JOIN (SELECT sym AS s, s AS sym, id FROM tf_r) r ON l.s = r.s WHERE l.s = 5 ORDER BY lid", "1\t1\n2\t2\n", "sym='5'", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT s AS sym, sym AS s, id FROM tf_r) r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "s=5", 0);
+
+            // LEFT JOIN: a wrong copied filter fails on 's2' or turns matching rows into NULL-extended rows
+            assertTransitiveFilter(select + "tf_l l LEFT JOIN (SELECT vk AS sym, sym AS vk, id FROM tf_r) r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+            assertTransitiveFilter(select + "tf_l l LEFT JOIN (SELECT tn AS t, t AS tn, id FROM tf_r) r ON l.t = r.t WHERE l.t = 1_000_000 ORDER BY lid", "4\t4\n", "1000000=tn", 0);
+
+            // VIEW
+            execute("CREATE VIEW v_swap_r AS (SELECT vk AS sym, sym AS vk, tn AS t, t AS tn, id FROM tf_r)");
+            assertTransitiveFilter(select + "tf_l l JOIN v_swap_r r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN v_swap_r r ON l.t = r.t WHERE l.t = 1_000_000 ORDER BY lid", "4\t4\n", "1000000=tn", 0);
+
+            // CTE (single-use and shared multi-use via QueryModelWrapper)
+            assertTransitiveFilter("WITH v AS (SELECT vk AS sym, sym AS vk, id FROM tf_r) " + select + "tf_l l JOIN v r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+            assertTransitiveFilter("WITH v AS (SELECT tn AS t, t AS tn, id FROM tf_r) " + select + "tf_l l JOIN v r ON l.t = r.t WHERE l.t = 1_000_000 ORDER BY lid", "4\t4\n", "1000000=tn", 0);
+            assertTransitiveFilter("WITH v AS (SELECT vk AS sym, sym AS vk, id FROM tf_r) " + select + "tf_l l JOIN v r ON l.sym = r.sym JOIN v r2 ON r.id = r2.id WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+
+            // Qualified table references and mixed-case swapped aliases
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT t.vk AS sym, t.sym AS vk, t.id FROM tf_r t) r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT t.tn AS t, t.t AS tn, t.id FROM tf_r t) r ON l.t = r.t WHERE l.t = 1_000_000 ORDER BY lid", "4\t4\n", "1000000=tn", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT vk AS Sym, sym AS Vk, id FROM tf_r) r ON l.sym = r.Sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+
+            // Nested double-swap (swapped back to the original type -> filter copies) and triple-swap (net swapped -> skipped)
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT sym AS vk, vk AS sym, id FROM (SELECT vk AS sym, sym AS vk, id FROM tf_r)) r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "sym='5'", 2);
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT tn AS t, t AS tn, id FROM (SELECT tn AS t, t AS tn, id FROM tf_r)) r ON l.t = r.t WHERE l.t = 1_000_000 ORDER BY lid", "4\t4\n", "1000000=t\n", 2);
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT vk AS sym, sym AS vk, id FROM (SELECT sym AS vk, vk AS sym, id FROM (SELECT vk AS sym, sym AS vk, id FROM tf_r))) r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+
+            // WHERE, ORDER BY, LIMIT, DISTINCT, GROUP BY, and WINDOW layers over swapped aliases
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT vk AS sym, sym AS vk, id FROM tf_r WHERE id > 0) r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT * FROM (SELECT vk AS sym, sym AS vk, id FROM tf_r) WHERE id > 0) r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT vk AS sym, sym AS vk, id FROM tf_r ORDER BY id DESC LIMIT 10) r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT vk AS sym, sym AS vk, id FROM tf_r ORDER BY s DESC) r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT DISTINCT vk AS sym, sym AS vk, id FROM tf_r) r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT DISTINCT vk AS sym, sym AS vk, max(id) id FROM tf_r GROUP BY vk, sym) r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0, true);
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT vk AS sym, sym AS vk, max(id) id FROM tf_r GROUP BY vk, sym) r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT vk AS sym, sym AS vk, id, row_number() OVER () rn FROM tf_r) r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0, true);
+
+            // Ordinary rename and same-type swap still resolve the true underlying type and copy the filter
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT sym AS k, id FROM tf_r) r ON l.sym = r.k WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "sym='5'", 2);
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT t AS ts2, id FROM tf_r) r ON l.t = r.ts2 WHERE l.t = 1_000_000 ORDER BY lid", "4\t4\n", "1000000=t\n", 2);
+            execute("CREATE TABLE tf_same (t1 TIMESTAMP, t2 TIMESTAMP, id INT)");
+            execute("INSERT INTO tf_same VALUES ('1970-01-01T00:00:01.000000Z', '1970-01-01T00:00:01.000000Z', 4), ('2024-01-01T00:00:00.000001Z', '2024-01-01T00:00:00.000001Z', 1)");
+            assertTransitiveFilter(select + "tf_same l JOIN (SELECT t2 AS t1, t1 AS t2, id FROM tf_same) r ON l.t1 = r.t1 WHERE l.t1 = 1_000_000 ORDER BY lid", "4\t4\n", "1000000=t2", 1);
+            assertTransitiveFilter(select + "tf_same l JOIN (SELECT t2 AS t1, t1 AS t2, id FROM tf_same) r ON l.t1 = r.t1 WHERE l.t1 = 1_000_000 ORDER BY lid", "4\t4\n", "1000000=t1", 1);
+        });
+    }
+
+    @Test
+    public void testTransitiveFilterSwappedAliasesOuterJoinNullRejection() throws Exception {
+        // SHORT has no NULL sentinel (NullRecord yields 0), so "= 0" does NOT reject NULL-extended
+        // outer-join rows on a SHORT column, whereas INT uses Integer.MIN_VALUE and DOES reject them.
+        // Swapping SHORT and INT aliases verifies isNullRejectingJoinConstant inspects the real type.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE oj_l (k SHORT, n INT, id INT)");
+            execute("INSERT INTO oj_l VALUES (0::SHORT, 0, 1), (2::SHORT, 2, 2)");
+            execute("CREATE TABLE oj_r (k SHORT, n INT, id INT)");
+            execute("INSERT INTO oj_r VALUES (0::SHORT, 0, 1), (3::SHORT, 3, 3)");
+
+            // Real type of l.n is SHORT: NULL-extended row (null, 3) satisfies l.n = 0, so r.k = 0 must NOT be pushed
+            assertTransitiveFilter(
+                    "SELECT l.id lid, r.id rid FROM (SELECT k AS n, n AS k, id FROM oj_l) l RIGHT JOIN oj_r r ON l.n = r.k WHERE l.n = 0 ORDER BY rid",
+                    "1\t1\nnull\t3\n",
+                    "filter: k=0",
+                    0
+            );
+            assertTransitiveFilter(
+                    "SELECT l.id lid, r.id rid FROM (SELECT k AS n, n AS k, id FROM oj_l) l FULL OUTER JOIN oj_r r ON l.n = r.k WHERE l.n = 0 ORDER BY rid",
+                    "1\t1\nnull\t3\n",
+                    "filter: k=0",
+                    0
+            );
+
+            // Real type of l.k is INT: l.k = 0 rejects NULL-extended rows, so r.n = 0 IS pushed onto oj_r
+            assertTransitiveFilter(
+                    "SELECT l.id lid, r.id rid FROM (SELECT n AS k, k AS n, id FROM oj_l) l RIGHT JOIN oj_r r ON l.k = r.n WHERE l.k = 0 ORDER BY rid",
+                    "1\t1\n",
+                    "filter: n=0",
+                    1
+            );
+            assertTransitiveFilter(
+                    "SELECT l.id lid, r.id rid FROM (SELECT n AS k, k AS n, id FROM oj_l) l FULL OUTER JOIN oj_r r ON l.k = r.n WHERE l.k = 0 ORDER BY rid",
+                    "1\t1\n",
+                    "filter: n=0",
+                    1
+            );
+        });
+    }
+
+    @Test
+    public void testTransitiveFilterUnionAndSetOperations() throws Exception {
+        assertMemoryLeak(() -> {
+            createTransitiveFilterTables();
+            execute("CREATE TABLE ts_u1 (ts TIMESTAMP, id INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE ts_u2 (ts TIMESTAMP, id INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE ts_un (ts TIMESTAMP_NS, id INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE ts_big (ts TIMESTAMP, id INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE ts_big_n (ts TIMESTAMP_NS, id INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO ts_u1 VALUES ('1970-01-01T00:00:01.000000Z', 1), ('2024-01-02T00:00:00.000000Z', 2)");
+            execute("INSERT INTO ts_u2 VALUES ('2024-01-02T00:00:00.000000Z', 3), ('2024-01-03T00:00:00.000000Z', 4)");
+            execute("INSERT INTO ts_un VALUES ('1970-01-01T00:00:01.000000000Z', 1), ('2024-01-02T00:00:00.000000000Z', 2)");
+            execute("INSERT INTO ts_big VALUES ('1970-01-01T00:00:01.000000Z', 10), ('2024-01-02T00:00:00.000000Z', 20), ('2024-01-03T00:00:00.000000Z', 30)");
+            execute("INSERT INTO ts_big_n VALUES ('1970-01-01T00:00:01.000000000Z', 10), ('2024-01-02T00:00:00.000000000Z', 20), ('2024-01-03T00:00:00.000000000Z', 30)");
+            execute("CREATE TABLE tf_sym_long (sym SYMBOL, id LONG)");
+            execute("INSERT INTO tf_sym_long VALUES ('9', 99L)");
+
+            final String select = "SELECT l.id lid, r.id rid FROM ";
+            bindVariableService.clear();
+
+            // 2-branch and 3-branch same-type UNION / UNION ALL with designated TIMESTAMP restore interval scan on ts_big
+            assertTransitiveFilter(
+                    select + "(SELECT ts, id FROM ts_u1 UNION ALL SELECT ts AS t2, id AS i2 FROM ts_u2) l JOIN ts_big r ON l.ts = r.ts WHERE l.ts = '2024-01-02T00:00:00.000000Z' ORDER BY lid",
+                    "2\t20\n3\t20\n",
+                    "Interval forward scan on: ts_big",
+                    1
+            );
+            assertTransitiveFilter(
+                    select + "(SELECT ts, id FROM ts_u1 UNION ALL SELECT ts, id FROM ts_u2) l JOIN ts_big r ON l.ts = r.ts WHERE l.ts = 1_000_000 ORDER BY lid",
+                    "1\t10\n",
+                    "Interval forward scan on: ts_big",
+                    1
+            );
+            assertTransitiveFilter(
+                    select + "(SELECT ts, id FROM ts_u1 UNION SELECT ts AS t2, id AS i2 FROM ts_u2) l JOIN ts_big r ON l.ts = r.ts WHERE l.ts = '2024-01-02T00:00:00.000000Z' ORDER BY lid",
+                    "2\t20\n3\t20\n",
+                    "Interval forward scan on: ts_big",
+                    1
+            );
+            assertTransitiveFilter(
+                    select + "(SELECT ts, id FROM ts_u1 UNION ALL SELECT ts, id FROM ts_u2 UNION ALL SELECT ts, id FROM ts_u1) l JOIN ts_big r ON l.ts = r.ts WHERE l.ts = 1_000_000 ORDER BY lid",
+                    "1\t10\n1\t10\n",
+                    "Interval forward scan on: ts_big",
+                    1
+            );
+            // Left-nested and right-nested parenthesized UNION ALL
+            assertTransitiveFilter(
+                    select + "((SELECT ts, id FROM ts_u1 UNION ALL SELECT ts, id FROM ts_u2) UNION ALL SELECT ts, id FROM ts_u1) l JOIN ts_big r ON l.ts = r.ts WHERE l.ts = 1_000_000 ORDER BY lid",
+                    "1\t10\n1\t10\n",
+                    "Interval forward scan on: ts_big",
+                    1
+            );
+            assertTransitiveFilter(
+                    select + "(SELECT ts, id FROM ts_u1 UNION ALL (SELECT ts, id FROM ts_u2 UNION ALL SELECT ts, id FROM ts_u1)) l JOIN ts_big r ON l.ts = r.ts WHERE l.ts = 1_000_000 ORDER BY lid",
+                    "1\t10\n1\t10\n",
+                    "Interval forward scan on: ts_big",
+                    1
+            );
+            // Raw table UNION ALL (SELECT_MODEL_NONE branches)
+            assertTransitiveFilter(
+                    select + "(ts_u1 UNION ALL ts_u2) l JOIN ts_big r ON l.ts = r.ts WHERE l.ts = 1_000_000 ORDER BY lid",
+                    "1\t10\n",
+                    "Interval forward scan on: ts_big",
+                    1
+            );
+            // Same-type TIMESTAMP_NS UNION ALL restores interval scan for numeric filter
+            assertTransitiveFilter(
+                    select + "(SELECT ts, id FROM ts_un UNION ALL SELECT ts, id FROM ts_un) l JOIN ts_big_n r ON l.ts = r.ts WHERE l.ts = 1_000_000_000 ORDER BY lid",
+                    "1\t10\n1\t10\n",
+                    "Interval forward scan on: ts_big_n",
+                    1
+            );
+
+            // UNION / UNION ALL of SYMBOL columns re-symbolises back to SYMBOL at runtime, even when
+            // another column widens (INT + LONG), so numeric filters and bind variables copy safely.
+            assertTransitiveFilter(
+                    select + "(SELECT sym, id FROM tf_l UNION ALL SELECT sym AS s2, id AS i2 FROM tf_l) l JOIN tf_r r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid",
+                    "1\t1\n1\t1\n",
+                    "filter: sym='5'",
+                    2
+            );
+            assertTransitiveFilter(
+                    select + "(SELECT sym, id FROM tf_l UNION SELECT sym, id FROM tf_l) l JOIN tf_r r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid",
+                    "1\t1\n",
+                    "filter: sym='5'",
+                    2
+            );
+            assertTransitiveFilter(
+                    select + "(SELECT sym, id FROM tf_l UNION ALL SELECT sym, id FROM tf_sym_long) l JOIN tf_r r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid",
+                    "1\t1\n",
+                    "filter: sym='5'",
+                    2
+            );
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "5");
+            assertTransitiveFilter(
+                    select + "(SELECT sym, id FROM tf_l UNION ALL SELECT sym, id FROM tf_l) l JOIN tf_r r ON l.sym = r.sym WHERE l.sym = $1 ORDER BY lid",
+                    "1\t1\n1\t1\n",
+                    "sym=$0::string",
+                    2
+            );
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 5);
+            assertTransitiveFilter(
+                    select + "(SELECT sym, id FROM tf_l UNION ALL SELECT sym, id FROM tf_l) l JOIN tf_r r ON l.sym = r.sym WHERE l.sym = $1 ORDER BY lid",
+                    "1\t1\n1\t1\n",
+                    "sym=$0::int",
+                    2
+            );
+            // Same-type VARCHAR and STRING UNION ALL
+            bindVariableService.clear();
+            assertTransitiveFilter(
+                    select + "(SELECT vk, id FROM tf_n UNION ALL SELECT vk, id FROM tf_n) l JOIN tf_n r ON l.vk = r.vk WHERE l.vk = 5 ORDER BY lid",
+                    "1\t1\n1\t1\n2\t2\n2\t2\n",
+                    "filter: vk=5",
+                    2
+            );
+            assertTransitiveFilter(
+                    select + "(SELECT s, id FROM tf_n UNION ALL SELECT s, id FROM tf_n) l JOIN tf_n r ON l.s = r.s WHERE l.s = 5 ORDER BY lid",
+                    "1\t1\n1\t1\n2\t2\n2\t2\n",
+                    "filter: s=5",
+                    2
+            );
+
+            // EXCEPT / EXCEPT ALL / INTERSECT / INTERSECT ALL on TIMESTAMP restore interval scan
+            assertTransitiveFilter(
+                    select + "(SELECT ts, id FROM ts_u1 EXCEPT SELECT ts, id FROM ts_u2) l JOIN ts_big r ON l.ts = r.ts WHERE l.ts = 1_000_000 ORDER BY lid",
+                    "1\t10\n",
+                    "Interval forward scan on: ts_big",
+                    1
+            );
+            assertTransitiveFilter(
+                    select + "(SELECT ts, id FROM ts_u1 EXCEPT ALL SELECT ts, id FROM ts_u2) l JOIN ts_big r ON l.ts = r.ts WHERE l.ts = 1_000_000 ORDER BY lid",
+                    "1\t10\n",
+                    "Interval forward scan on: ts_big",
+                    1
+            );
+            assertTransitiveFilter(
+                    select + "(SELECT ts, id FROM ts_u1 INTERSECT SELECT ts, id FROM ts_u1) l JOIN ts_big r ON l.ts = r.ts WHERE l.ts = 1_000_000 ORDER BY lid",
+                    "1\t10\n",
+                    "Interval forward scan on: ts_big",
+                    1
+            );
+            assertTransitiveFilter(
+                    select + "(SELECT ts, id FROM ts_u1 INTERSECT ALL SELECT ts, id FROM ts_u1) l JOIN ts_big r ON l.ts = r.ts WHERE l.ts = 1_000_000 ORDER BY lid",
+                    "1\t10\n",
+                    "Interval forward scan on: ts_big",
+                    1
+            );
+            // EXCEPT / INTERSECT do not re-symbolise when another column triggers widenSetMetadata:
+            // here id is INT vs LONG, so l.sym widens to STRING at runtime ('05' matches l.sym = 5).
+            // Copying l.sym = 5 onto r.sym (SYMBOL) would drop '05', so it must be skipped.
+            assertTransitiveFilter(
+                    select + "(SELECT sym, id FROM tf_n EXCEPT SELECT sym, id FROM tf_sym_long) l JOIN tf_r r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid",
+                    "1\t1\n2\t2\n",
+                    "filter: sym='5'",
+                    0
+            );
+            assertTransitiveFilter(
+                    select + "(SELECT sym, id FROM tf_n INTERSECT SELECT sym, id::LONG FROM tf_n) l JOIN tf_r r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid",
+                    "1\t1\n2\t2\n",
+                    "filter: sym='5'",
+                    0
+            );
+            // String literals and string bind variables still copy on EXCEPT / INTERSECT of SYMBOL
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "5");
+            assertTransitiveFilter(
+                    select + "(SELECT sym, id FROM tf_n EXCEPT SELECT sym, id FROM tf_sym_long) l JOIN tf_r r ON l.sym = r.sym WHERE l.sym = $1 ORDER BY lid",
+                    "1\t1\n",
+                    "sym=$0::string",
+                    2
+            );
+
+            // CTE (single-use and shared multi-use) and VIEW over UNION ALL
+            bindVariableService.clear();
+            assertTransitiveFilter(
+                    "WITH u AS (SELECT ts, id FROM ts_u1 UNION ALL SELECT ts, id FROM ts_u2) " + select + "u l JOIN ts_big r ON l.ts = r.ts WHERE l.ts = 1_000_000 ORDER BY lid",
+                    "1\t10\n",
+                    "Interval forward scan on: ts_big",
+                    1
+            );
+            assertTransitiveFilter(
+                    "WITH u AS (SELECT sym, id FROM tf_l UNION ALL SELECT sym, id FROM tf_l) " + select + "u l JOIN tf_r r ON l.sym = r.sym JOIN u l2 ON l.id = l2.id WHERE l.sym = 5 ORDER BY lid",
+                    "1\t1\n1\t1\n1\t1\n1\t1\n",
+                    "filter: sym='5'",
+                    2,
+                    true
+            );
+            execute("CREATE VIEW v_ts_union AS (SELECT ts, id FROM ts_u1 UNION ALL SELECT ts, id FROM ts_u2)");
+            assertTransitiveFilter(
+                    select + "v_ts_union l JOIN ts_big r ON l.ts = r.ts WHERE l.ts = 1_000_000 ORDER BY lid",
+                    "1\t10\n",
+                    "Interval forward scan on: ts_big",
+                    1
+            );
+
+            // Mixed-type UNION ALL must still skip unsafe filters (no wrong rows / no errors)
+            assertTransitiveFilter(
+                    select + "ts_big l JOIN (SELECT ts, id FROM ts_u1 UNION ALL SELECT ts, id FROM ts_un) r ON l.ts = r.ts WHERE l.ts = 1_000_000 ORDER BY lid",
+                    "10\t1\n10\t1\n",
+                    "Interval forward scan on: ts_u",
+                    0,
+                    true
+            );
+            assertTransitiveFilter(
+                    select + "(SELECT t ts, id FROM tf_r UNION ALL SELECT tn ts, id FROM tf_r) l JOIN ts_big r ON l.ts = r.ts WHERE l.ts = 1_000_000_000 ORDER BY lid",
+                    "4\t10\n4\t10\n",
+                    "Interval forward scan on: ts_big",
+                    0
+            );
+            // Mixed-precision TIMESTAMP + TIMESTAMP_NS UNION ALL still restores interval scan for exact-instant literal
+            assertTransitiveFilter(
+                    select + "(SELECT ts, id FROM ts_u1 UNION ALL SELECT ts, id FROM ts_un) l JOIN ts_big r ON l.ts = r.ts WHERE l.ts = '2024-01-02T00:00:00.000000Z' ORDER BY lid",
+                    "2\t20\n2\t20\n",
+                    "Interval forward scan on: ts_big",
+                    1
+            );
+            // Mixed SYMBOL + VARCHAR raw-table UNION ALL must skip numeric filter
+            assertTransitiveFilter(
+                    select + "tf_l l JOIN (tf_ks UNION ALL tf_kv) r ON l.sym = r.k WHERE l.sym = 5 ORDER BY lid",
+                    "1\t1\n",
+                    "k=5",
+                    0,
+                    true
+            );
+            // Mixed parenthesized UNION ALL (inner branch widens SYMBOL to VARCHAR) must skip numeric filter
+            assertTransitiveFilter(
+                    select + "tf_l l JOIN ((SELECT sym k, id FROM tf_r UNION ALL SELECT vk k, id FROM tf_r) UNION ALL SELECT sym k, id FROM tf_r) r ON l.sym = r.k WHERE l.sym = 5 ORDER BY lid",
+                    "1\t1\n1\t1\n1\t1\n",
+                    "k=5",
+                    0,
+                    true
+            );
+            // UNION ALL with a computed column in one branch must skip numeric filter
+            assertTransitiveFilter(
+                    select + "(SELECT t ts, id FROM tf_r UNION ALL SELECT dateadd('s', 0, tn) ts, id FROM tf_r) l JOIN ts_big r ON l.ts = r.ts WHERE l.ts = 1_000_000_000 ORDER BY lid",
+                    "4\t10\n4\t10\n",
+                    "Interval forward scan on: ts_big",
+                    0
+            );
+        });
+    }
+
+    @Test
+    public void testTransitiveFilterJoinSubqueryViewAndCte() throws Exception {
+        assertMemoryLeak(() -> {
+            createTransitiveFilterTables();
+            execute("CREATE TABLE jt_a (ts TIMESTAMP, sym SYMBOL, id INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE jt_b (ts TIMESTAMP, vk VARCHAR, sym_b SYMBOL, id INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE jt_big (ts TIMESTAMP, sym SYMBOL, id INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO jt_a VALUES
+                        ('1970-01-01T00:00:01.000000Z', '5', 1),
+                        ('2024-01-02T00:00:00.000000Z', '05', 2),
+                        ('2024-01-03T00:00:00.000000Z', 's2', 3)""");
+            execute("""
+                    INSERT INTO jt_b VALUES
+                        ('1970-01-01T00:00:01.000000Z', '5', '5', 1),
+                        ('2024-01-02T00:00:00.000000Z', '05', '05', 2),
+                        ('2024-01-03T00:00:00.000000Z', 's2', 's2', 3)""");
+            execute("""
+                    INSERT INTO jt_big VALUES
+                        ('1970-01-01T00:00:01.000000Z', '5', 10),
+                        ('2024-01-02T00:00:00.000000Z', '05', 20),
+                        ('2024-01-03T00:00:00.000000Z', 's2', 30)""");
+
+            final String select = "SELECT l.id lid, r.id rid FROM ";
+            bindVariableService.clear();
+
+            // Qualified reference from join sub-query (both master and slave sides): restores interval scan and numeric filter
+            assertTransitiveFilter(
+                    select + "(SELECT a.ts, a.sym, a.id FROM jt_a a JOIN jt_b b ON a.id = b.id) l JOIN jt_big r ON l.ts = r.ts WHERE l.ts = '2024-01-02T00:00:00.000000Z' ORDER BY lid",
+                    "2\t20\n",
+                    "Interval forward scan on: jt_big",
+                    1
+            );
+            assertTransitiveFilter(
+                    select + "(SELECT a.ts, a.sym, a.id FROM jt_a a JOIN jt_b b ON a.id = b.id) l JOIN jt_big r ON l.ts = r.ts WHERE l.ts = 1_000_000 ORDER BY lid",
+                    "1\t10\n",
+                    "Interval forward scan on: jt_big",
+                    1
+            );
+            assertTransitiveFilter(
+                    select + "(SELECT a.sym, a.id FROM jt_a a JOIN jt_b b ON a.id = b.id) l JOIN jt_big r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid",
+                    "1\t10\n",
+                    "filter: sym='5'",
+                    2
+            );
+            assertTransitiveFilter(
+                    select + "(SELECT b.sym_b AS sym, a.id FROM jt_a a LEFT JOIN jt_b b ON a.id = b.id) l JOIN jt_big r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid",
+                    "1\t10\n",
+                    "filter: sym='5'",
+                    1
+            );
+
+            // Unqualified reference (unique to one join branch) inside join sub-query, unquoted and quoted
+            assertTransitiveFilter(
+                    select + "(SELECT sym, a.id FROM jt_a a JOIN jt_b b ON a.id = b.id) l JOIN jt_big r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid",
+                    "1\t10\n",
+                    "filter: sym='5'",
+                    2
+            );
+            assertTransitiveFilter(
+                    select + "(SELECT \"sym\", a.id FROM jt_a a JOIN jt_b b ON a.id = b.id) l JOIN jt_big r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid",
+                    "1\t10\n",
+                    "filter: sym='5'",
+                    2
+            );
+            assertTransitiveFilter(
+                    select + "(SELECT sym_b AS sym, a.id FROM jt_a a JOIN jt_b b ON a.id = b.id) l JOIN jt_big r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid",
+                    "1\t10\n",
+                    "filter: sym='5'",
+                    1
+            );
+
+            // Bind variable on SYMBOL key from join sub-query
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "5");
+            assertTransitiveFilter(
+                    select + "(SELECT a.sym, a.id FROM jt_a a JOIN jt_b b ON a.id = b.id) l JOIN jt_big r ON l.sym = r.sym WHERE l.sym = $1 ORDER BY lid",
+                    "1\t10\n",
+                    "sym=$0::string",
+                    2
+            );
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 5);
+            assertTransitiveFilter(
+                    select + "(SELECT a.sym, a.id FROM jt_a a JOIN jt_b b ON a.id = b.id) l JOIN jt_big r ON l.sym = r.sym WHERE l.sym = $1 ORDER BY lid",
+                    "1\t10\n",
+                    "sym=$0::int",
+                    2
+            );
+
+            // Nested join-inside-join, join-inside-UNION, and UNION-inside-join
+            bindVariableService.clear();
+            assertTransitiveFilter(
+                    select + "(SELECT x.ts, x.sym, x.id FROM (SELECT a.ts, a.sym, a.id FROM jt_a a JOIN jt_b b ON a.id = b.id) x JOIN jt_b c ON x.id = c.id) l JOIN jt_big r ON l.ts = r.ts WHERE l.ts = 1_000_000 ORDER BY lid",
+                    "1\t10\n",
+                    "Interval forward scan on: jt_big",
+                    1
+            );
+            assertTransitiveFilter(
+                    select + "(SELECT a.ts, a.id FROM jt_a a JOIN jt_b b ON a.id = b.id UNION ALL SELECT ts, id FROM jt_a) l JOIN jt_big r ON l.ts = r.ts WHERE l.ts = 1_000_000 ORDER BY lid",
+                    "1\t10\n1\t10\n",
+                    "Interval forward scan on: jt_big",
+                    1
+            );
+            assertTransitiveFilter(
+                    select + "(SELECT u.ts, u.id FROM (SELECT ts, id FROM jt_a UNION ALL SELECT ts, id FROM jt_b) u JOIN jt_a b ON u.id = b.id) l JOIN jt_big r ON l.ts = r.ts WHERE l.ts = 1_000_000 ORDER BY lid",
+                    "1\t10\n1\t10\n",
+                    "Interval forward scan on: jt_big",
+                    1
+            );
+
+            // VIEW and CTE (single-use and shared multi-use) containing a join
+            execute("CREATE VIEW v_join_sub AS (SELECT a.ts, a.sym, a.id FROM jt_a a JOIN jt_b b ON a.id = b.id)");
+            assertTransitiveFilter(
+                    select + "v_join_sub l JOIN jt_big r ON l.ts = r.ts WHERE l.ts = 1_000_000 ORDER BY lid",
+                    "1\t10\n",
+                    "Interval forward scan on: jt_big",
+                    1
+            );
+            assertTransitiveFilter(
+                    select + "v_join_sub l JOIN jt_big r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid",
+                    "1\t10\n",
+                    "filter: sym='5'",
+                    2
+            );
+            assertTransitiveFilter(
+                    "WITH j AS (SELECT a.ts, a.sym, a.id FROM jt_a a JOIN jt_b b ON a.id = b.id) " + select + "j l JOIN jt_big r ON l.ts = r.ts WHERE l.ts = 1_000_000 ORDER BY lid",
+                    "1\t10\n",
+                    "Interval forward scan on: jt_big",
+                    1
+            );
+            assertTransitiveFilter(
+                    "WITH j AS (SELECT a.sym, a.id FROM jt_a a JOIN jt_b b ON a.id = b.id) " + select + "j l JOIN jt_big r ON l.sym = r.sym JOIN j l2 ON l.id = l2.id WHERE l.sym = 5 ORDER BY lid",
+                    "1\t10\n",
+                    "filter: sym='5'",
+                    2,
+                    true
+            );
+
+            // Swapped aliases inside a join sub-query: r.sym is really b.vk (VARCHAR), so l.sym = 5 must NOT copy
+            assertTransitiveFilter(
+                    select + "tf_l l JOIN (SELECT b.vk AS sym, a.sym AS vk, a.id FROM tf_l a JOIN tf_r b ON a.id = b.id) r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid",
+                    "1\t1\n",
+                    "vk=5",
+                    0,
+                    true
+            );
+            assertTransitiveFilter(
+                    select + "tf_l l JOIN (SELECT b.tn AS t, a.t AS tn, a.id FROM tf_l a JOIN tf_r b ON a.id = b.id) r ON l.t = r.t WHERE l.t = 1_000_000 ORDER BY lid",
+                    "4\t4\n",
+                    "1000000=tn",
+                    0,
+                    true
+            );
+            // Same-type swapped aliases inside a join sub-query: b.sym_b is SYMBOL, so l.sym = 5 DOES copy
+            assertTransitiveFilter(
+                    select + "jt_big l JOIN (SELECT b.sym_b AS sym, a.sym AS sym_b, a.id FROM jt_a a JOIN jt_b b ON a.id = b.id) r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid",
+                    "10\t1\n",
+                    "filter: sym_b='5'",
+                    1,
+                    true
+            );
+            // Mixed-type key from join sub-query still copies string literal / string bind safely
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "5");
+            assertTransitiveFilter(
+                    select + "tf_l l JOIN (SELECT b.vk AS sym, a.id FROM tf_l a JOIN tf_r b ON a.id = b.id) r ON l.sym = r.sym WHERE l.sym = $1 ORDER BY lid",
+                    "1\t1\n",
+                    "$0::string=vk",
+                    1,
+                    true
+            );
+        });
+    }
+
+    @Test
+    public void testTransitiveFilterUnionAndJoinSubqueryOuterJoinNullRejection() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE oj_u1 (k SHORT, n INT, sym SYMBOL, ts TIMESTAMP, id INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE oj_u2 (k SHORT, n INT, sym SYMBOL, ts TIMESTAMP, id INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE oj_r (k SHORT, n INT, sym SYMBOL, ts TIMESTAMP, id INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO oj_u1 VALUES (0::SHORT, 0, '5', '2024-01-01T00:00:00.000000Z', 1)");
+            execute("INSERT INTO oj_u2 VALUES (2::SHORT, 2, '6', '2024-01-02T00:00:00.000000Z', 2)");
+            execute("INSERT INTO oj_r VALUES (0::SHORT, 0, '5', '2024-01-01T00:00:00.000000Z', 1), (3::SHORT, 3, '7', '2024-01-03T00:00:00.000000Z', 3)");
+
+            // UNION ALL master on RIGHT / FULL OUTER JOIN: nullable INT, TIMESTAMP, SYMBOL restore pruning
+            assertTransitiveFilter(
+                    "SELECT l.id lid, r.id rid FROM (SELECT n, id FROM oj_u1 UNION ALL SELECT n, id FROM oj_u2) l RIGHT JOIN oj_r r ON l.n = r.n WHERE l.n = 0 ORDER BY rid",
+                    "1\t1\n",
+                    "filter: n=0",
+                    1
+            );
+            assertTransitiveFilter(
+                    "SELECT l.id lid, r.id rid FROM (SELECT n, id FROM oj_u1 UNION ALL SELECT n, id FROM oj_u2) l FULL OUTER JOIN oj_r r ON l.n = r.n WHERE l.n = 0 ORDER BY rid",
+                    "1\t1\n",
+                    "filter: n=0",
+                    1
+            );
+            assertTransitiveFilter(
+                    "SELECT l.id lid, r.id rid FROM (SELECT ts, id FROM oj_u1 UNION ALL SELECT ts, id FROM oj_u2) l RIGHT JOIN oj_r r ON l.ts = r.ts WHERE l.ts = '2024-01-01T00:00:00.000000Z' ORDER BY rid",
+                    "1\t1\n",
+                    "Interval forward scan on: oj_r",
+                    1
+            );
+            assertTransitiveFilter(
+                    "SELECT l.id lid, r.id rid FROM (SELECT sym, id FROM oj_u1 UNION ALL SELECT sym, id FROM oj_u2) l RIGHT JOIN oj_r r ON l.sym = r.sym WHERE l.sym = '5' ORDER BY rid",
+                    "1\t1\n",
+                    "filter: sym='5'",
+                    1
+            );
+            // SHORT has no NULL sentinel (NullRecord yields 0), so l.k = 0 must NOT prune oj_r
+            assertTransitiveFilter(
+                    "SELECT l.id lid, r.id rid FROM (SELECT k, id FROM oj_u1 UNION ALL SELECT k, id FROM oj_u2) l RIGHT JOIN oj_r r ON l.k = r.k WHERE l.k = 0 ORDER BY rid",
+                    "1\t1\nnull\t3\n",
+                    "filter: k=0",
+                    0
+            );
+            assertTransitiveFilter(
+                    "SELECT l.id lid, r.id rid FROM (SELECT k, id FROM oj_u1 UNION ALL SELECT k, id FROM oj_u2) l FULL OUTER JOIN oj_r r ON l.k = r.k WHERE l.k = 0 ORDER BY rid",
+                    "1\t1\nnull\t3\n",
+                    "filter: k=0",
+                    0
+            );
+
+            // Join sub-query master on RIGHT / FULL OUTER JOIN: nullable INT, TIMESTAMP, SYMBOL restore pruning
+            assertTransitiveFilter(
+                    "SELECT l.id lid, r.id rid FROM (SELECT a.n, a.id FROM oj_u1 a JOIN oj_u1 b ON a.id = b.id) l RIGHT JOIN oj_r r ON l.n = r.n WHERE l.n = 0 ORDER BY rid",
+                    "1\t1\n",
+                    "filter: n=0",
+                    1
+            );
+            assertTransitiveFilter(
+                    "SELECT l.id lid, r.id rid FROM (SELECT a.n, a.id FROM oj_u1 a JOIN oj_u1 b ON a.id = b.id) l FULL OUTER JOIN oj_r r ON l.n = r.n WHERE l.n = 0 ORDER BY rid",
+                    "1\t1\n",
+                    "filter: n=0",
+                    1
+            );
+            assertTransitiveFilter(
+                    "SELECT l.id lid, r.id rid FROM (SELECT a.ts, a.id FROM oj_u1 a JOIN oj_u1 b ON a.id = b.id) l RIGHT JOIN oj_r r ON l.ts = r.ts WHERE l.ts = '2024-01-01T00:00:00.000000Z' ORDER BY rid",
+                    "1\t1\n",
+                    "Interval forward scan on: oj_r",
+                    1
+            );
+            assertTransitiveFilter(
+                    "SELECT l.id lid, r.id rid FROM (SELECT a.sym, a.id FROM oj_u1 a JOIN oj_u1 b ON a.id = b.id) l RIGHT JOIN oj_r r ON l.sym = r.sym WHERE l.sym = '5' ORDER BY rid",
+                    "1\t1\n",
+                    "filter: sym='5'",
+                    1
+            );
+            // SHORT on join sub-query master must still block pruning
+            assertTransitiveFilter(
+                    "SELECT l.id lid, r.id rid FROM (SELECT a.k, a.id FROM oj_u1 a JOIN oj_u1 b ON a.id = b.id) l RIGHT JOIN oj_r r ON l.k = r.k WHERE l.k = 0 ORDER BY rid",
+                    "1\t1\nnull\t3\n",
+                    "filter: k=0",
+                    0
+            );
+            assertTransitiveFilter(
+                    "SELECT l.id lid, r.id rid FROM (SELECT a.k, a.id FROM oj_u1 a JOIN oj_u1 b ON a.id = b.id) l FULL OUTER JOIN oj_r r ON l.k = r.k WHERE l.k = 0 ORDER BY rid",
+                    "1\t1\nnull\t3\n",
+                    "filter: k=0",
+                    0
+            );
+        });
+    }
+
+    @Test
+    public void testTransitiveFilterOneSideUnknownComputedKey() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ck_m (ts TIMESTAMP, id INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE ck_n (ts TIMESTAMP_NS, id INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE ck_big_m (ts TIMESTAMP, id INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE ck_big_n (ts TIMESTAMP_NS, id INT) TIMESTAMP(ts) PARTITION BY DAY");
+            final String microRows = """
+                    ('1970-01-01T00:00:01.000000Z', 1),
+                    ('2024-01-02T00:00:00.123456Z', 2),
+                    ('2300-01-01T00:00:00.000000Z', 3)""";
+            final String nanoRows = """
+                    ('1970-01-01T00:00:01.000000000Z', 1),
+                    ('2024-01-02T00:00:00.123456000Z', 2),
+                    ('2024-01-02T00:00:00.123456789Z', 20)""";
+            execute("INSERT INTO ck_m VALUES " + microRows);
+            execute("INSERT INTO ck_big_m VALUES " + microRows);
+            execute("INSERT INTO ck_n VALUES " + nanoRows);
+            execute("INSERT INTO ck_big_n VALUES " + nanoRows);
+
+            final String select = "SELECT l.id lid, r.id rid FROM ";
+            bindVariableService.clear();
+
+            // Exact-instant timestamp literal restores interval scan against both TIMESTAMP and TIMESTAMP_NS
+            assertTransitiveFilter(
+                    select + "(SELECT dateadd('s', 0, ts) ts, id FROM ck_m) l JOIN ck_big_m r ON l.ts = r.ts WHERE l.ts = '2024-01-02T00:00:00.123456Z' ORDER BY lid",
+                    "2\t2\n",
+                    "Interval forward scan on: ck_big_m",
+                    1
+            );
+            assertTransitiveFilter(
+                    select + "(SELECT dateadd('s', 0, ts) ts, id FROM ck_m) l JOIN ck_big_n r ON l.ts = r.ts WHERE l.ts = '2024-01-02T00:00:00.123456Z' ORDER BY lid",
+                    "2\t2\n",
+                    "Interval forward scan on: ck_big_n",
+                    1
+            );
+            assertTransitiveFilter(
+                    select + "(SELECT dateadd('s', 0, ts) ts, id FROM ck_n) l JOIN ck_big_m r ON l.ts = r.ts WHERE l.ts = '2024-01-02T00:00:00.123456Z' ORDER BY lid",
+                    "2\t2\n",
+                    "Interval forward scan on: ck_big_m",
+                    1
+            );
+            assertTransitiveFilter(
+                    select + "(SELECT dateadd('s', 0, ts) ts, id FROM ck_n) l JOIN ck_big_n r ON l.ts = r.ts WHERE l.ts = '2024-01-02T00:00:00.123456Z' ORDER BY lid",
+                    "2\t2\n",
+                    "Interval forward scan on: ck_big_n",
+                    1
+            );
+
+            // Unsafe values (numeric, sub-microsecond, out-of-range) are skipped when one side is unknown
+            assertTransitiveFilter(
+                    select + "(SELECT dateadd('s', 0, ts) ts, id FROM ck_m) l JOIN ck_big_n r ON l.ts = r.ts WHERE l.ts = 1_000_000 ORDER BY lid",
+                    "1\t1\n",
+                    "Interval forward scan on: ck_big_n",
+                    0
+            );
+            assertTransitiveFilter(
+                    select + "(SELECT dateadd('s', 0, ts) ts, id FROM ck_n) l JOIN ck_big_m r ON l.ts = r.ts WHERE l.ts = 1_000_000_000 ORDER BY lid",
+                    "1\t1\n",
+                    "Interval forward scan on: ck_big_m",
+                    0
+            );
+            assertTransitiveFilter(
+                    select + "(SELECT dateadd('s', 0, ts) ts, id FROM ck_n) l JOIN ck_big_m r ON l.ts = r.ts WHERE l.ts = '2024-01-02T00:00:00.123456789Z' ORDER BY lid",
+                    "",
+                    "Interval forward scan on: ck_big_m",
+                    0
+            );
+            assertTransitiveFilter(
+                    select + "(SELECT dateadd('s', 0, ts) ts, id FROM ck_m) l JOIN ck_big_n r ON l.ts = r.ts WHERE l.ts = '2300-01-01T00:00:00.000000Z' ORDER BY lid",
+                    "",
+                    "Interval forward scan on: ck_big_n",
+                    0
+            );
+        });
+    }
+
+    @Test
+    public void testTransitiveFilterSampleByBucket() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE sb_m (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE sb_n (ts TIMESTAMP_NS, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE sb_big_m (ts TIMESTAMP, id INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE sb_big_n (ts TIMESTAMP_NS, id INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO sb_m VALUES
+                        ('1970-01-01T01:00:00.000000Z', 1),
+                        ('1970-01-01T01:30:00.000000Z', 2),
+                        ('2024-01-02T00:00:00.000000Z', 3),
+                        ('2024-01-02T00:15:00.000000Z', 4),
+                        ('2024-01-02T01:00:00.000000Z', 5)""");
+            execute("""
+                    INSERT INTO sb_n VALUES
+                        ('1970-01-01T01:00:00.000000000Z', 1),
+                        ('1970-01-01T01:30:00.000000000Z', 2),
+                        ('2024-01-02T00:00:00.000000000Z', 3),
+                        ('2024-01-02T00:15:00.000000000Z', 4),
+                        ('2024-01-02T01:00:00.000000000Z', 5)""");
+            execute("""
+                    INSERT INTO sb_big_m VALUES
+                        ('1970-01-01T01:00:00.000000Z', 10),
+                        ('2024-01-02T00:00:00.000000Z', 20),
+                        ('2024-01-02T01:00:00.000000Z', 30)""");
+            execute("""
+                    INSERT INTO sb_big_n VALUES
+                        ('1970-01-01T01:00:00.000000000Z', 10),
+                        ('2024-01-02T00:00:00.000000000Z', 20),
+                        ('2024-01-02T01:00:00.000000000Z', 30)""");
+
+            final String select = "SELECT l.cnt lid, r.id rid FROM ";
+            bindVariableService.clear();
+
+            // Same-precision SAMPLE BY (TIMESTAMP and TIMESTAMP_NS): restores interval scan for both literal and numeric filters
+            assertTransitiveFilter(
+                    select + "(SELECT ts, count() cnt FROM sb_m SAMPLE BY 1h) l JOIN sb_big_m r ON l.ts = r.ts WHERE l.ts = '2024-01-02T00:00:00.000000Z' ORDER BY rid",
+                    "2\t20\n",
+                    "Interval forward scan on: sb_big_m",
+                    1
+            );
+            assertTransitiveFilter(
+                    select + "(SELECT ts, count() cnt FROM sb_m SAMPLE BY 1h) l JOIN sb_big_m r ON l.ts = r.ts WHERE l.ts = 3_600_000_000 ORDER BY rid",
+                    "2\t10\n",
+                    "Interval forward scan on: sb_big_m",
+                    1
+            );
+            assertTransitiveFilter(
+                    select + "(SELECT ts, count() cnt FROM sb_n SAMPLE BY 1h) l JOIN sb_big_n r ON l.ts = r.ts WHERE l.ts = '2024-01-02T00:00:00.000000Z' ORDER BY rid",
+                    "2\t20\n",
+                    "Interval forward scan on: sb_big_n",
+                    1
+            );
+            assertTransitiveFilter(
+                    select + "(SELECT ts, count() cnt FROM sb_n SAMPLE BY 1h) l JOIN sb_big_n r ON l.ts = r.ts WHERE l.ts = 3_600_000_000_000 ORDER BY rid",
+                    "2\t10\n",
+                    "Interval forward scan on: sb_big_n",
+                    1
+            );
+            // ALIGN TO FIRST OBSERVATION and RIGHT / FULL OUTER JOIN on SAMPLE BY bucket
+            assertTransitiveFilter(
+                    select + "(SELECT ts, count() cnt FROM sb_m SAMPLE BY 1h ALIGN TO FIRST OBSERVATION) l JOIN sb_big_m r ON l.ts = r.ts WHERE l.ts = '2024-01-02T00:00:00.000000Z' ORDER BY rid",
+                    "2\t20\n",
+                    "Interval forward scan on: sb_big_m",
+                    1
+            );
+            assertTransitiveFilter(
+                    select + "(SELECT ts, count() cnt FROM sb_m SAMPLE BY 1h) l RIGHT JOIN sb_big_m r ON l.ts = r.ts WHERE l.ts = '2024-01-02T00:00:00.000000Z' ORDER BY rid",
+                    "2\t20\n",
+                    "Interval forward scan on: sb_big_m",
+                    1
+            );
+
+            // Mixed-precision SAMPLE BY: exact-instant literal restores interval scan, numeric filter is skipped
+            assertTransitiveFilter(
+                    select + "(SELECT ts, count() cnt FROM sb_m SAMPLE BY 1h) l JOIN sb_big_n r ON l.ts = r.ts WHERE l.ts = '2024-01-02T00:00:00.000000Z' ORDER BY rid",
+                    "2\t20\n",
+                    "Interval forward scan on: sb_big_n",
+                    1
+            );
+            assertTransitiveFilter(
+                    select + "(SELECT ts, count() cnt FROM sb_n SAMPLE BY 1h) l JOIN sb_big_m r ON l.ts = r.ts WHERE l.ts = '2024-01-02T00:00:00.000000Z' ORDER BY rid",
+                    "2\t20\n",
+                    "Interval forward scan on: sb_big_m",
+                    1
+            );
+            assertTransitiveFilter(
+                    select + "(SELECT ts, count() cnt FROM sb_m SAMPLE BY 1h) l JOIN sb_big_n r ON l.ts = r.ts WHERE l.ts = 3_600_000_000 ORDER BY rid",
+                    "2\t10\n",
+                    "Interval forward scan on: sb_big_n",
+                    0
+            );
+            assertTransitiveFilter(
+                    select + "(SELECT ts, count() cnt FROM sb_n SAMPLE BY 1h) l JOIN sb_big_m r ON l.ts = r.ts WHERE l.ts = 3_600_000_000_000 ORDER BY rid",
+                    "2\t10\n",
+                    "Interval forward scan on: sb_big_m",
+                    0
+            );
+        });
+    }
+
+    @Test
     public void testTypeMismatch() throws Exception {
         testTypeMismatch0(false);
     }
@@ -10922,6 +12477,24 @@ public class JoinTest extends AbstractCairoTest {
         assertHashJoinSql(query, expected, null, false, true);
     }
 
+    private void assertTransitiveFilter(String query, String expectedRows, String planFragment, int expectedCount) throws Exception {
+        assertTransitiveFilter(query, expectedRows, planFragment, expectedCount, false);
+    }
+
+    private void assertTransitiveFilter(String query, String expectedRows, String planFragment, int expectedCount, boolean expectSize) throws Exception {
+        final String plan = queryResult("EXPLAIN " + query);
+        int count = 0;
+        for (int i = plan.indexOf(planFragment); i > -1; i = plan.indexOf(planFragment, i + 1)) {
+            count++;
+        }
+        Assert.assertEquals("occurrences of [" + planFragment + "] in the plan of [" + query + "]:\n" + plan, expectedCount, count);
+        if (query.startsWith("SELECT count(*)")) {
+            assertQuery(query).noLeakCheck().noRandomAccess().expectSize().returns("count\n" + expectedRows);
+        } else {
+            assertQuery(query).noLeakCheck().expectSize(expectSize).returns("lid\trid\n" + expectedRows);
+        }
+    }
+
     private void assertRepeatedJoinQuery(String query, String left, boolean expectSize) throws Exception {
         assertQuery(query.replace("#JOIN_TYPE#", left))
                 .noLeakCheck()
@@ -11008,6 +12581,31 @@ public class JoinTest extends AbstractCairoTest {
                     ('2024-01-02T09:00:00.000000Z', 'A', 104.0),
                     ('2024-01-02T09:00:01.000000Z', 'A', 105.0)""");
         execute("INSERT INTO weights VALUES ('A', 10.0), ('B', 20.0)");
+    }
+
+    private void createTransitiveFilterTables() throws SqlException {
+        final String columns = " (sym SYMBOL, s STRING, vk VARCHAR, t TIMESTAMP, tn TIMESTAMP_NS, id INT)";
+        final String numericRows = """
+                ('5', '5', '5', '2024-01-01T00:00:00.000001Z', '2024-01-01T00:00:00.000001Z', 1),
+                ('05', '05', '05', '2024-01-02T00:00:00.123456Z', '2024-01-02T00:00:00.123456Z', 2)""";
+        // tf_n holds only text that casts to INT, so "s = 5" runs on it without an error
+        execute("CREATE TABLE tf_n" + columns);
+        execute("INSERT INTO tf_n VALUES" + numericRows);
+        // three tables with a column k of different types, for a join inside a sub-query
+        execute("CREATE TABLE tf_ki (k INT, id INT)");
+        execute("INSERT INTO tf_ki VALUES (5, 1), (6, 2), (7, 3)");
+        execute("CREATE TABLE tf_ks (k SYMBOL, id INT)");
+        execute("INSERT INTO tf_ks VALUES ('a', 1), ('b', 2), ('c', 3)");
+        execute("CREATE TABLE tf_kv (k VARCHAR, id INT)");
+        execute("INSERT INTO tf_kv VALUES ('5', 1), ('05', 2), ('s2', 3)");
+        for (String table : new String[]{"tf_l", "tf_r"}) {
+            execute("CREATE TABLE " + table + columns);
+            execute("INSERT INTO " + table + " VALUES" + numericRows + """
+                    ,
+                    ('s2', 's2', 's2', '2024-01-03', '2024-01-03', 3),
+                    ('', '', '', '1970-01-01T00:00:01.000000Z', '1970-01-01T00:00:01.000000Z', 4),
+                    (NULL, NULL, NULL, NULL, NULL, 5)""");
+        }
     }
 
     private String queryResult(String query) throws SqlException {
