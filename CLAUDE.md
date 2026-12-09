@@ -635,6 +635,14 @@ one.
 - **New features and fixes go into the new planner only.** Do not port them to
   the legacy planner, and do not make shared or new code depend on legacy
   classes. A bug that only the legacy planner has stays unfixed.
+- **Implement and port changes natively across the new planner's layers.** When
+  adding a feature or porting a fix into the new planner, design it for the
+  typed logical plan and preserve strict layer boundaries: binding and
+  validation belong in `griffin/bind` (using declarative `FunctionFactory`
+  contracts rather than constructing runtime `Function` instances), logical
+  rewrites and physical operator choices belong in `griffin/optimiser`, and
+  `griffin/codegen` emits cursor factories from planned choices without
+  re-deriving logical semantics or porting legacy `QueryModel` workarounds.
 - **Edit legacy code only to keep it building.** When a change to shared code
   (functions, cursor factories, runtime, storage) breaks the legacy planner,
   adapt it with the smallest mechanical edit.
