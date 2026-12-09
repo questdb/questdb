@@ -5408,6 +5408,87 @@ public class MatViewBackfillStateFileTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testSyncMatViewDefinitionCasLossReturnsNewerDefinition() throws Exception {
+        // When a concurrent ALTER advances dependentViewGraph and state to def2 (0 HOURS) before
+        // syncViewDefinition() executes its CAS from def0 (1 HOUR) to def1 (2 HOURS), the CAS fails,
+        // syncMatViewDefinition() returns def2 (not stale graphDef def1), isBackfillableMatView()
+        // returns false, and state.getViewDefinition() remains def2.
+        assertMemoryLeak(() -> {
+            createBase("('a', 1.0, '2024-09-10T12:00'), ('a', 2.0, '2024-09-13T12:00')");
+            execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL DEFERRED AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            setClock("2024-09-13T12:30:00");
+
+            final TableToken token = viewToken();
+            final AtomicInteger syncCalls = new AtomicInteger();
+
+            for (int i = 0; i < 2; i++) {
+                final boolean isViaGate = i == 1;
+                execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+                drainWalQueue();
+
+                // Window P2 drift: hydrated state holds def0 (1 HOUR), dependentViewGraph holds def1 (2 HOURS).
+                demote();
+                execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 2 HOURS");
+                final MatViewStateStoreImpl inner = new MatViewStateStoreImpl(engine);
+                engine.hydrateMatViewStateStore(inner);
+                drainWalQueue();
+
+                final MatViewState state = inner.getViewState(token);
+                Assert.assertNotNull(state);
+                final MatViewDefinition def0 = state.getViewDefinition();
+                final MatViewDefinition def1 = engine.getDependentViewGraph().getViewDefinition(token);
+                Assert.assertNotNull(def0);
+                Assert.assertNotNull(def1);
+                Assert.assertEquals(1, def0.getRefreshLimitHoursOrMonths());
+                Assert.assertEquals(2, def1.getRefreshLimitHoursOrMonths());
+
+                final AtomicReference<MatViewDefinition> def2Ref = new AtomicReference<>();
+                install(new ForwardingMatViewStateStore(inner) {
+                    @Override
+                    public void syncViewDefinition(
+                            TableToken matViewToken,
+                            MatViewState viewState,
+                            MatViewDefinition expected,
+                            MatViewDefinition updated
+                    ) {
+                        syncCalls.incrementAndGet();
+                        Assert.assertSame(def0, expected);
+                        Assert.assertSame(def1, updated);
+                        try {
+                            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 0 HOURS");
+                            drainWalQueue();
+                        } catch (Exception e) {
+                            throw new AssertionError("Failed to advance definition to 0 HOURS", e);
+                        }
+                        final MatViewDefinition def2 = engine.getDependentViewGraph().getViewDefinition(matViewToken);
+                        Assert.assertNotNull(def2);
+                        Assert.assertEquals(0, def2.getRefreshLimitHoursOrMonths());
+                        Assert.assertSame(def2, viewState.getViewDefinition());
+                        def2Ref.set(def2);
+                        super.syncViewDefinition(matViewToken, viewState, expected, updated);
+                    }
+                });
+
+                if (isViaGate) {
+                    Assert.assertFalse(engine.isBackfillableMatView(token));
+                } else {
+                    final MatViewDefinition returned = engine.syncMatViewDefinition(token, state);
+                    Assert.assertNotNull(def2Ref.get());
+                    Assert.assertSame(def2Ref.get(), returned);
+                    Assert.assertNotSame(def1, returned);
+                    Assert.assertEquals(0, returned.getRefreshLimitHoursOrMonths());
+                }
+
+                Assert.assertEquals(i + 1, syncCalls.get());
+                Assert.assertNotNull(def2Ref.get());
+                Assert.assertSame(def2Ref.get(), state.getViewDefinition());
+                Assert.assertEquals(0, state.getViewDefinition().getRefreshLimitHoursOrMonths());
+                Assert.assertSame(def2Ref.get(), engine.getDependentViewGraph().getViewDefinition(token));
+            }
+        });
+    }
+
     private static WorkerPool newFiberHostPool() {
         return new WorkerPool(new WorkerPoolConfiguration() {
             @Override
