@@ -1021,6 +1021,60 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
         }
     }
 
+    @Test
+    public void testProbeReaderDecodeMaskFastPathAndNarrowedPath() throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 50);
+        setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 512 * 1024);
+        assertMemoryLeak(() -> {
+            createWideParquetTables();
+
+            // 1. Full-payload ON residual: subquery s has payload [k, x] and probeColumnSet is {k, x}.
+            // Both probe readers and output reader must take the zero-mask fast path (hasReaderDecodeMask == false).
+            assertProbeDecodeMask(
+                    "SELECT a.id, s.x FROM a LEFT JOIN (SELECT k, x FROM b) s ON a.k = s.k AND a.y > s.x + s.k",
+                    false
+            );
+
+            // 2. Narrowed ON residual: b's payload is [x, v] and probeColumnSet is {x}.
+            // Probe readers use a decode mask (true); output reader takes the zero-mask fast path (false).
+            assertProbeDecodeMask(
+                    "SELECT a.id, b.v FROM a LEFT JOIN b ON a.k = b.k AND a.y > b.x",
+                    true
+            );
+
+            // 3. Empty probe projection: b's payload is [v] and probeColumnSet is {}.
+            // Probe readers use a decode mask (true); output reader takes the zero-mask fast path (false).
+            assertProbeDecodeMask(
+                    "SELECT a.id, b.v FROM a LEFT JOIN b ON a.k = b.k",
+                    true
+            );
+        });
+    }
+
+    private static void assertProbeDecodeMask(String sql, boolean expectedProbeMask) throws SqlException {
+        final String expected = ordinary(sql, sqlExecutionContext);
+        try (RecordCursorFactory factory = select(sql)) {
+            final AsyncHashJoinRecordCursorFactory join = find(factory);
+            Assert.assertNotNull(sql, join);
+            final int workerCount = sqlExecutionContext.getSharedQueryWorkerCount();
+            assertCursorResultAndCheck(factory, sqlExecutionContext, expected, sql, true, () -> {
+                final HashJoinBuildStage stage = join.getAtom().getStage(0);
+                int probeReaderCount = 0;
+                for (int slot = -1; slot < workerCount; slot++) {
+                    final HashJoinPayloadSource.Reader reader = stage.getPayloadReader(slot);
+                    if (reader != null) {
+                        probeReaderCount++;
+                        Assert.assertEquals(sql + " slot=" + slot, expectedProbeMask, HashJoinBuildFrames.hasReaderDecodeMask(reader));
+                    }
+                }
+                Assert.assertTrue(sql + " expected non-null probe readers", probeReaderCount > 0);
+                final HashJoinPayloadSource.Reader output = stage.getPayloadReader(workerCount);
+                Assert.assertNotNull(sql + " expected non-null output reader", output);
+                Assert.assertFalse(sql + " output reader must not use decode mask", HashJoinBuildFrames.hasReaderDecodeMask(output));
+            });
+        }
+    }
+
     private static void assertIntSetEquals(String label, int[] expected, IntHashSet actual) {
         Assert.assertEquals(label + " size: " + actual, expected.length, actual.size());
         for (int col : expected) {

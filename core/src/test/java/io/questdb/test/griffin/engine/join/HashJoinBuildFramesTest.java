@@ -1699,6 +1699,493 @@ public class HashJoinBuildFramesTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testReaderDecodeMaskAndSymbolPaths() throws Exception {
+        assertMemoryLeak(() -> {
+            // Day 1 -> Parquet (column top on s_top); Day 2 -> native (column top on s_top, address == 0);
+            // Day 3 -> native (s_top present, address != 0). NULL symbol every 5th row.
+            execute("CREATE TABLE sym_mask (k INT, a INT, s1 SYMBOL, s2 SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO sym_mask
+                    SELECT x::INT, (x * 10)::INT,
+                        CASE WHEN x % 5 = 0 THEN NULL ELSE ('a' || (x % 4))::SYMBOL END,
+                        CASE WHEN x % 5 = 0 THEN NULL ELSE ('b' || (x % 3))::SYMBOL END,
+                        timestamp_sequence('2020-01-01', 7_200_000_000L)
+                    FROM long_sequence(24)
+                    """);
+            execute("ALTER TABLE sym_mask ADD COLUMN s_top SYMBOL");
+            execute("""
+                    INSERT INTO sym_mask
+                    SELECT (24 + x)::INT, ((24 + x) * 10)::INT,
+                        CASE WHEN (24 + x) % 5 = 0 THEN NULL ELSE ('a' || ((24 + x) % 4))::SYMBOL END,
+                        CASE WHEN (24 + x) % 5 = 0 THEN NULL ELSE ('b' || ((24 + x) % 3))::SYMBOL END,
+                        timestamp_sequence('2020-01-03', 7_200_000_000L),
+                        CASE WHEN (24 + x) % 5 = 0 THEN NULL ELSE ('t' || ((24 + x) % 3))::SYMBOL END
+                    FROM long_sequence(12)
+                    """);
+            execute("ALTER TABLE sym_mask CONVERT PARTITION TO PARQUET WHERE ts < '2020-01-02'");
+
+            try (RecordCursorFactory factory = select("sym_mask")) {
+                final RecordMetadata metadata = factory.getMetadata();
+                // Columns: k(0), a(1), s1(2), s2(3), ts(4), s_top(5).
+                final IntList allPayload = ints(1, 2, 3, 5);
+
+                // 1. probeColumnSet == null -> zero-mask fast path.
+                try (HashJoinBuildFrames frames = new HashJoinBuildFrames(configuration, allPayload, metadata, 4, null);
+                     HashJoinPayloadSource.Reader reader = frames.newReader()) {
+                    Assert.assertFalse(HashJoinBuildFrames.hasReaderDecodeMask(reader));
+                }
+
+                // 2. Empty payloadColumns (n == 0) with null and non-null empty probeColumnSet -> zero-mask fast path.
+                for (IntHashSet probeSet : new IntHashSet[]{null, new IntHashSet()}) {
+                    try (HashJoinBuildFrames frames = new HashJoinBuildFrames(configuration, new IntList(), metadata, 4, probeSet);
+                         HashJoinPayloadSource.Reader reader = frames.newReader()) {
+                        Assert.assertFalse(HashJoinBuildFrames.hasReaderDecodeMask(reader));
+                    }
+                }
+
+                // 3. Full non-null probeColumnSet covering every payload column -> zero-mask fast path,
+                // unaffected by later caller mutation.
+                final IntHashSet fullSet = new IntHashSet();
+                fullSet.add(1);
+                fullSet.add(2);
+                fullSet.add(3);
+                fullSet.add(5);
+                try (HashJoinBuildFrames frames = new HashJoinBuildFrames(configuration, allPayload, metadata, 4, fullSet);
+                     HashJoinPayloadSource.Reader reader = frames.newReader()) {
+                    fullSet.clear();
+                    Assert.assertFalse(HashJoinBuildFrames.hasReaderDecodeMask(reader));
+                    Assert.assertEquals(4, HashJoinBuildFrames.getReaderProjection(reader).size());
+                }
+
+                // 4. Empty probeColumnSet over non-empty payload -> probe mask active, output reader zero-mask.
+                try (HashJoinBuildFrames frames = new HashJoinBuildFrames(configuration, allPayload, metadata, 4, new IntHashSet())) {
+                    try (HashJoinPayloadSource.Reader probeReader = frames.newReader()) {
+                        Assert.assertTrue(HashJoinBuildFrames.hasReaderDecodeMask(probeReader));
+                    }
+                    frames.setOutputReaders(true);
+                    try (HashJoinPayloadSource.Reader outputReader = frames.newReader()) {
+                        Assert.assertFalse(HashJoinBuildFrames.hasReaderDecodeMask(outputReader));
+                    } finally {
+                        frames.setOutputReaders(false);
+                    }
+                }
+
+                // 5. Missing at index 0: payload [1, 2, 3], probe {2, 3}.
+                final IntHashSet missingFirst = new IntHashSet();
+                missingFirst.add(2);
+                missingFirst.add(3);
+                try (HashJoinBuildFrames frames = new HashJoinBuildFrames(configuration, ints(1, 2, 3), metadata, 4, missingFirst);
+                     IntHashJoinBuild build = new IntHashJoinBuild(true, 2, 16)) {
+                    final FrozenHashJoinBuild.IntKeyed frozen = FrameBuilds.buildInt(configuration, build, frames, factory, 0, sqlExecutionContext);
+                    try (FrozenHashJoinBuild.IntProbe probe = frozen.newProbe()) {
+                        final HashJoinPayloadSource.Reader reader = (HashJoinPayloadSource.Reader) probe.getRecord();
+                        Assert.assertTrue(HashJoinBuildFrames.hasReaderDecodeMask(reader));
+                        probe.find(1);
+                        Assert.assertTrue(probe.hasNext());
+                        probe.next();
+                        Assert.assertThrows(AssertionError.class, () -> reader.getInt(0));
+                        TestUtils.assertEquals("a1", reader.getSymA(1));
+                        TestUtils.assertEquals("b1", reader.getSymA(2));
+                    }
+                }
+
+                // 6. Missing in middle: payload [1, 2, 3], probe {1, 3}.
+                final IntHashSet missingMiddle = new IntHashSet();
+                missingMiddle.add(1);
+                missingMiddle.add(3);
+                try (HashJoinBuildFrames frames = new HashJoinBuildFrames(configuration, ints(1, 2, 3), metadata, 4, missingMiddle);
+                     IntHashJoinBuild build = new IntHashJoinBuild(true, 2, 16)) {
+                    final FrozenHashJoinBuild.IntKeyed frozen = FrameBuilds.buildInt(configuration, build, frames, factory, 0, sqlExecutionContext);
+                    try (FrozenHashJoinBuild.IntProbe probe = frozen.newProbe()) {
+                        final HashJoinPayloadSource.Reader reader = (HashJoinPayloadSource.Reader) probe.getRecord();
+                        Assert.assertTrue(HashJoinBuildFrames.hasReaderDecodeMask(reader));
+                        probe.find(26);
+                        Assert.assertTrue(probe.hasNext());
+                        probe.next();
+                        Assert.assertEquals(260, reader.getInt(0));
+                        Assert.assertThrows(AssertionError.class, () -> reader.getSymA(1));
+                        TestUtils.assertEquals("b2", reader.getSymA(2));
+                    }
+                }
+
+                // 7. Multiple missing columns with present before and after: payload [1, 2, 3, 5], probe {1, 3}.
+                // Also verifies reopen() symbol-table preload on narrowed vs full vs output readers.
+                final IntList requestedSymbolCols = new IntList();
+                final IntHashSet multiMissing = new IntHashSet();
+                multiMissing.add(1);
+                multiMissing.add(3);
+                try (HashJoinBuildFrames frames = new HashJoinBuildFrames(configuration, allPayload, metadata, 4, multiMissing)) {
+                    final PageFrameCursor baseCursor = factory.getPageFrameCursor(sqlExecutionContext, ORDER_ASC);
+                    frames.open(new RecordingSymbolTablePageFrameCursor(baseCursor, requestedSymbolCols), metadata, sqlExecutionContext);
+                    frames.loadFrames();
+
+                    requestedSymbolCols.clear();
+                    try (HashJoinPayloadSource.Reader probeReader = frames.newReader()) {
+                        Assert.assertTrue(HashJoinBuildFrames.hasReaderDecodeMask(probeReader));
+                        probeReader.reopen();
+                        Assert.assertEquals(1, requestedSymbolCols.size());
+                        Assert.assertEquals(3, requestedSymbolCols.getQuick(0));
+                    }
+
+                    requestedSymbolCols.clear();
+                    frames.setOutputReaders(true);
+                    try (HashJoinPayloadSource.Reader outputReader = frames.newReader()) {
+                        Assert.assertFalse(HashJoinBuildFrames.hasReaderDecodeMask(outputReader));
+                        outputReader.reopen();
+                        Assert.assertEquals(3, requestedSymbolCols.size());
+                        Assert.assertEquals(2, requestedSymbolCols.getQuick(0));
+                        Assert.assertEquals(3, requestedSymbolCols.getQuick(1));
+                        Assert.assertEquals(5, requestedSymbolCols.getQuick(2));
+                    } finally {
+                        frames.setOutputReaders(false);
+                    }
+                }
+
+                // Full non-null probeColumnSet reopen() also preloads all 3 symbol columns via decodedPayload == null.
+                final IntHashSet fullReopenSet = new IntHashSet();
+                fullReopenSet.add(1);
+                fullReopenSet.add(2);
+                fullReopenSet.add(3);
+                fullReopenSet.add(5);
+                try (HashJoinBuildFrames frames = new HashJoinBuildFrames(configuration, allPayload, metadata, 4, fullReopenSet)) {
+                    final PageFrameCursor baseCursor = factory.getPageFrameCursor(sqlExecutionContext, ORDER_ASC);
+                    frames.open(new RecordingSymbolTablePageFrameCursor(baseCursor, requestedSymbolCols), metadata, sqlExecutionContext);
+                    frames.loadFrames();
+
+                    requestedSymbolCols.clear();
+                    try (HashJoinPayloadSource.Reader probeReader = frames.newReader()) {
+                        Assert.assertFalse(HashJoinBuildFrames.hasReaderDecodeMask(probeReader));
+                        probeReader.reopen();
+                        Assert.assertEquals(3, requestedSymbolCols.size());
+                        Assert.assertEquals(2, requestedSymbolCols.getQuick(0));
+                        Assert.assertEquals(3, requestedSymbolCols.getQuick(1));
+                        Assert.assertEquals(5, requestedSymbolCols.getQuick(2));
+                    }
+                }
+
+                // 8. Duplicate build columns in payloadColumns: [1, 2, 1, 3].
+                final IntList dupPayload = ints(1, 2, 1, 3);
+                final IntHashSet dupSubset = new IntHashSet();
+                dupSubset.add(1);
+                try (HashJoinBuildFrames frames = new HashJoinBuildFrames(configuration, dupPayload, metadata, 4, dupSubset);
+                     IntHashJoinBuild build = new IntHashJoinBuild(true, 2, 16)) {
+                    final FrozenHashJoinBuild.IntKeyed frozen = FrameBuilds.buildInt(configuration, build, frames, factory, 0, sqlExecutionContext);
+                    try (FrozenHashJoinBuild.IntProbe probe = frozen.newProbe()) {
+                        final HashJoinPayloadSource.Reader reader = (HashJoinPayloadSource.Reader) probe.getRecord();
+                        Assert.assertTrue(HashJoinBuildFrames.hasReaderDecodeMask(reader));
+                        probe.find(14);
+                        Assert.assertTrue(probe.hasNext());
+                        probe.next();
+                        Assert.assertEquals(140, reader.getInt(0));
+                        Assert.assertThrows(AssertionError.class, () -> reader.getSymA(1));
+                        Assert.assertEquals(140, reader.getInt(2));
+                        Assert.assertThrows(AssertionError.class, () -> reader.getSymA(3));
+                    }
+                }
+                final IntHashSet dupFull = new IntHashSet();
+                dupFull.add(1);
+                dupFull.add(2);
+                dupFull.add(3);
+                try (HashJoinBuildFrames frames = new HashJoinBuildFrames(configuration, dupPayload, metadata, 4, dupFull);
+                     HashJoinPayloadSource.Reader reader = frames.newReader()) {
+                    Assert.assertFalse(HashJoinBuildFrames.hasReaderDecodeMask(reader));
+                }
+
+                // 9. getSymA / getSymB across Parquet (1..12), native column-top (13..24), and native non-top (25..36),
+                // both before and after copyPayload(), with both narrowed mask (decodedPayload != null) and full
+                // output reader (decodedPayload == null), verifying non-null, NULL, column-top, and A/B independence.
+                final IntHashSet symProbeCols = new IntHashSet();
+                symProbeCols.add(2); // s1 (payload col 1)
+                symProbeCols.add(5); // s_top (payload col 3)
+                try (HashJoinBuildFrames frames = new HashJoinBuildFrames(configuration, allPayload, metadata, 4, symProbeCols);
+                     IntHashJoinBuild build = new IntHashJoinBuild(true, 2, 16)) {
+                    final FrozenHashJoinBuild.IntKeyed frozen = FrameBuilds.buildInt(configuration, build, frames, factory, 0, sqlExecutionContext);
+                    // Test uncopied (Parquet + native direct + native column top) then copied (copyRow != 0).
+                    for (boolean isCopied : new boolean[]{false, true}) {
+                        if (isCopied) {
+                            // Copy pass uses copy reader with decodedPayload == null and copies all 4 payload columns.
+                            frames.copyPayload(frozen, sqlExecutionContext.getCircuitBreaker());
+                            Assert.assertEquals(36L * frames.getCopyRowSize(), frames.getCopySize());
+                        }
+
+                        // Narrowed probe reader (decodedPayload != null): s1(1) & s_top(3) allowed; a(0) & s2(2) throw.
+                        try (FrozenHashJoinBuild.IntProbe probe = frozen.newProbe()) {
+                            final HashJoinPayloadSource.Reader reader = (HashJoinPayloadSource.Reader) probe.getRecord();
+                            Assert.assertTrue(HashJoinBuildFrames.hasReaderDecodeMask(reader));
+                            for (int key = 1; key <= 36; key++) {
+                                probe.find(key);
+                                Assert.assertTrue(probe.hasNext());
+                                probe.next();
+                                final String expectedS1 = key % 5 == 0 ? null : "a" + (key % 4);
+                                final String expectedTop = key <= 24 || key % 5 == 0 ? null : "t" + (key % 3);
+                                TestUtils.assertEquals("copied=" + isCopied + " key=" + key + " s1 A", expectedS1, reader.getSymA(1));
+                                TestUtils.assertEquals("copied=" + isCopied + " key=" + key + " s1 B", expectedS1, reader.getSymB(1));
+                                TestUtils.assertEquals("copied=" + isCopied + " key=" + key + " s_top A", expectedTop, reader.getSymA(3));
+                                TestUtils.assertEquals("copied=" + isCopied + " key=" + key + " s_top B", expectedTop, reader.getSymB(3));
+                                Assert.assertNotNull(reader.getSymbolTable(1));
+                                Assert.assertNotNull(reader.getSymbolTable(3));
+                                Assert.assertThrows(AssertionError.class, () -> reader.getInt(0));
+                                Assert.assertThrows(AssertionError.class, () -> reader.getSymA(2));
+                                Assert.assertThrows(AssertionError.class, () -> reader.getSymB(2));
+                                Assert.assertThrows(AssertionError.class, () -> reader.getSymbolTable(2));
+                            }
+                            // A/B independence within same frame (Parquet: 1&2, native top: 13&14, native non-top: 26&27).
+                            for (int keyA : new int[]{1, 13, 26}) {
+                                final int keyB = keyA + 1;
+                                probe.find(keyA);
+                                probe.next();
+                                final CharSequence symA1 = reader.getSymA(1);
+                                final CharSequence symATop = reader.getSymA(3);
+                                probe.find(keyB);
+                                probe.next();
+                                final CharSequence symB1 = reader.getSymB(1);
+                                final CharSequence symBTop = reader.getSymB(3);
+                                TestUtils.assertEquals("a" + (keyA % 4), symA1);
+                                TestUtils.assertEquals("a" + (keyB % 4), symB1);
+                                TestUtils.assertEquals(keyA <= 24 ? null : "t" + (keyA % 3), symATop);
+                                TestUtils.assertEquals(keyB <= 24 ? null : "t" + (keyB % 3), symBTop);
+                            }
+                        }
+
+                        // Output reader (decodedPayload == null): all 4 payload columns succeed, including s2(2).
+                        frames.setOutputReaders(true);
+                        try (FrozenHashJoinBuild.IntProbe outProbe = frozen.newProbe()) {
+                            final HashJoinPayloadSource.Reader outputReader = (HashJoinPayloadSource.Reader) outProbe.getRecord();
+                            Assert.assertFalse(HashJoinBuildFrames.hasReaderDecodeMask(outputReader));
+                            for (int key = 1; key <= 36; key++) {
+                                outProbe.find(key);
+                                Assert.assertTrue(outProbe.hasNext());
+                                outProbe.next();
+                                Assert.assertEquals(key * 10, outputReader.getInt(0));
+                                TestUtils.assertEquals(key % 5 == 0 ? null : "a" + (key % 4), outputReader.getSymA(1));
+                                TestUtils.assertEquals(key % 5 == 0 ? null : "b" + (key % 3), outputReader.getSymA(2));
+                                TestUtils.assertEquals(key % 5 == 0 ? null : "b" + (key % 3), outputReader.getSymB(2));
+                                TestUtils.assertEquals(key <= 24 || key % 5 == 0 ? null : "t" + (key % 3), outputReader.getSymA(3));
+                                TestUtils.assertEquals(key <= 24 || key % 5 == 0 ? null : "t" + (key % 3), outputReader.getSymB(3));
+                            }
+                        } finally {
+                            frames.setOutputReaders(false);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testProbeDecodeMaskEnforcedAcrossAllGetterTypes() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE all_types ("
+                    + "k INT, excl INT, b BOOLEAN, by BYTE, sh SHORT, ch CHAR, i INT, l LONG, "
+                    + "d DATE, ts_val TIMESTAMP, f FLOAT, dbl DOUBLE, s SYMBOL, ip IPV4, u UUID, l256 LONG256, "
+                    + "g1 GEOHASH(1c), g3 GEOHASH(3c), g6 GEOHASH(6c), g12 GEOHASH(12c), "
+                    + "dec8 DECIMAL(2,1), dec16 DECIMAL(4,1), dec32 DECIMAL(9,2), "
+                    + "dec64 DECIMAL(18,2), dec128 DECIMAL(38,2), dec256 DECIMAL(50,2), "
+                    + "str STRING, vc VARCHAR, bin BINARY, arr DOUBLE[], pts TIMESTAMP"
+                    + ") TIMESTAMP(pts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO all_types VALUES
+                    (1, 101, true, 12::BYTE, 1234::SHORT, 'Q', 42, 9_876_543_210L,
+                     100_000L::DATE, 123_456_789L::TIMESTAMP, 1.25::FLOAT, 3.5, 'alpha', '10.0.0.1',
+                     '11111111-2222-3333-4444-555555555555',
+                     '0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+                     'q', 'sp0', 'sp052w', 'sp052w92p1p8',
+                     1.5::DECIMAL(2,1), 12.5::DECIMAL(4,1), 1234.56::DECIMAL(9,2),
+                     1234567890.12::DECIMAL(18,2), 123456789012345678.90::DECIMAL(38,2),
+                     12345678901234567890123456.78::DECIMAL(50,2),
+                     'hello', 'v_one', from_base64('AAEC'), ARRAY[1.5, 2.5], '2020-01-01T00:00:00.000000Z'),
+                    (2, 102, false, -5::BYTE, -321::SHORT, 'Z', -99, -1_234_567_890L,
+                     200_000L::DATE, 987_654_321L::TIMESTAMP, -2.5::FLOAT, -6.25, 'beta', '10.0.0.2',
+                     'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+                     '0xfedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210',
+                     'u', 'u4p', 'u4pruy', 'u4pruydqqvj8',
+                     -3.4::DECIMAL(2,1), -56.7::DECIMAL(4,1), -8765.43::DECIMAL(9,2),
+                     -9876543210.98::DECIMAL(18,2), -987654321098765432.10::DECIMAL(38,2),
+                     -98765432109876543210987654.32::DECIMAL(50,2),
+                     'world!', 'v_two_long', from_base64('AwQF'), ARRAY[3.5, 4.5, 5.5], '2020-01-02T00:00:00.000000Z')
+                    """);
+            // Day 1 (key 1) is Parquet; Day 2 (key 2) is native.
+            execute("ALTER TABLE all_types CONVERT PARTITION TO PARQUET WHERE pts < '2020-01-02'");
+
+            try (RecordCursorFactory factory = select("all_types")) {
+                final RecordMetadata metadata = factory.getMetadata();
+                // Payload columns: excl(1)..arr(29), so payload index p maps to table column p + 1.
+                final IntList payloadCols = new IntList();
+                for (int c = 1; c <= 29; c++) {
+                    payloadCols.add(c);
+                }
+                final int arrType = metadata.getColumnType("arr");
+
+                // 1. Only excl(table col 1, payload col 0) is projected -> all 38 getters on cols 1..28
+                // must throw AssertionError on both Parquet (key 1) and native (key 2), and reader stays usable.
+                final IntHashSet onlyExcl = new IntHashSet();
+                onlyExcl.add(1);
+                try (HashJoinBuildFrames frames = new HashJoinBuildFrames(configuration, payloadCols, metadata, 4, onlyExcl);
+                     IntHashJoinBuild build = new IntHashJoinBuild(true, 2, 16)) {
+                    final FrozenHashJoinBuild.IntKeyed frozen = FrameBuilds.buildInt(configuration, build, frames, factory, 0, sqlExecutionContext);
+                    try (FrozenHashJoinBuild.IntProbe probe = frozen.newProbe()) {
+                        final HashJoinPayloadSource.Reader reader = (HashJoinPayloadSource.Reader) probe.getRecord();
+                        Assert.assertTrue(HashJoinBuildFrames.hasReaderDecodeMask(reader));
+                        for (int key : new int[]{1, 2}) {
+                            probe.find(key);
+                            Assert.assertTrue(probe.hasNext());
+                            probe.next();
+                            assertAll38GettersThrow(reader, arrType);
+                            // Reader remains usable for in-projection reads after AssertionErrors.
+                            Assert.assertEquals(100 + key, reader.getInt(0));
+                        }
+                    }
+                }
+
+                // 2. All typed columns (table cols 2..29) projected, excl(table col 1, payload col 0) excluded ->
+                // narrowed mask active, excl throws AssertionError, and all 38 getters return exact values
+                // on both Parquet and native rows; output reader (decodedPayload == null) reads all 29 columns.
+                final IntHashSet allTyped = new IntHashSet();
+                for (int c = 2; c <= 29; c++) {
+                    allTyped.add(c);
+                }
+                try (HashJoinBuildFrames frames = new HashJoinBuildFrames(configuration, payloadCols, metadata, 4, allTyped);
+                     IntHashJoinBuild build = new IntHashJoinBuild(true, 2, 16)) {
+                    final FrozenHashJoinBuild.IntKeyed frozen = FrameBuilds.buildInt(configuration, build, frames, factory, 0, sqlExecutionContext);
+                    try (FrozenHashJoinBuild.IntProbe probe = frozen.newProbe()) {
+                        final HashJoinPayloadSource.Reader reader = (HashJoinPayloadSource.Reader) probe.getRecord();
+                        Assert.assertTrue(HashJoinBuildFrames.hasReaderDecodeMask(reader));
+                        for (int key : new int[]{1, 2}) {
+                            probe.find(key);
+                            Assert.assertTrue(probe.hasNext());
+                            probe.next();
+                            Assert.assertThrows(AssertionError.class, () -> reader.getInt(0));
+                            assertAll38GettersValues(reader, key, arrType);
+                        }
+                    }
+                    frames.setOutputReaders(true);
+                    try (FrozenHashJoinBuild.IntProbe outProbe = frozen.newProbe()) {
+                        final HashJoinPayloadSource.Reader outputReader = (HashJoinPayloadSource.Reader) outProbe.getRecord();
+                        Assert.assertFalse(HashJoinBuildFrames.hasReaderDecodeMask(outputReader));
+                        for (int key : new int[]{1, 2}) {
+                            outProbe.find(key);
+                            Assert.assertTrue(outProbe.hasNext());
+                            outProbe.next();
+                            Assert.assertEquals(100 + key, outputReader.getInt(0));
+                            assertAll38GettersValues(outputReader, key, arrType);
+                        }
+                    } finally {
+                        frames.setOutputReaders(false);
+                    }
+                }
+            }
+        });
+    }
+
+    private static void assertAll38GettersThrow(HashJoinPayloadSource.Reader reader, int arrType) {
+        final Decimal128 d128 = new Decimal128();
+        final Decimal256 d256 = new Decimal256();
+        final StringSink sink = new StringSink();
+        Assert.assertThrows(AssertionError.class, () -> reader.getBool(1));
+        Assert.assertThrows(AssertionError.class, () -> reader.getByte(2));
+        Assert.assertThrows(AssertionError.class, () -> reader.getShort(3));
+        Assert.assertThrows(AssertionError.class, () -> reader.getChar(4));
+        Assert.assertThrows(AssertionError.class, () -> reader.getInt(5));
+        Assert.assertThrows(AssertionError.class, () -> reader.getLong(6));
+        Assert.assertThrows(AssertionError.class, () -> reader.getDate(7));
+        Assert.assertThrows(AssertionError.class, () -> reader.getTimestamp(8));
+        Assert.assertThrows(AssertionError.class, () -> reader.getFloat(9));
+        Assert.assertThrows(AssertionError.class, () -> reader.getDouble(10));
+        Assert.assertThrows(AssertionError.class, () -> reader.getSymA(11));
+        Assert.assertThrows(AssertionError.class, () -> reader.getSymB(11));
+        Assert.assertThrows(AssertionError.class, () -> reader.getSymbolTable(11));
+        Assert.assertThrows(AssertionError.class, () -> reader.getIPv4(12));
+        Assert.assertThrows(AssertionError.class, () -> reader.getLong128Hi(13));
+        Assert.assertThrows(AssertionError.class, () -> reader.getLong128Lo(13));
+        Assert.assertThrows(AssertionError.class, () -> reader.getLong256(14, sink));
+        Assert.assertThrows(AssertionError.class, () -> reader.getLong256A(14));
+        Assert.assertThrows(AssertionError.class, () -> reader.getLong256B(14));
+        Assert.assertThrows(AssertionError.class, () -> reader.getGeoByte(15));
+        Assert.assertThrows(AssertionError.class, () -> reader.getGeoShort(16));
+        Assert.assertThrows(AssertionError.class, () -> reader.getGeoInt(17));
+        Assert.assertThrows(AssertionError.class, () -> reader.getGeoLong(18));
+        Assert.assertThrows(AssertionError.class, () -> reader.getDecimal8(19));
+        Assert.assertThrows(AssertionError.class, () -> reader.getDecimal16(20));
+        Assert.assertThrows(AssertionError.class, () -> reader.getDecimal32(21));
+        Assert.assertThrows(AssertionError.class, () -> reader.getDecimal64(22));
+        Assert.assertThrows(AssertionError.class, () -> reader.getDecimal128(23, d128));
+        Assert.assertThrows(AssertionError.class, () -> reader.getDecimal256(24, d256));
+        Assert.assertThrows(AssertionError.class, () -> reader.getStrA(25));
+        Assert.assertThrows(AssertionError.class, () -> reader.getStrB(25));
+        Assert.assertThrows(AssertionError.class, () -> reader.getStrLen(25));
+        Assert.assertThrows(AssertionError.class, () -> reader.getVarcharA(26));
+        Assert.assertThrows(AssertionError.class, () -> reader.getVarcharB(26));
+        Assert.assertThrows(AssertionError.class, () -> reader.getVarcharSize(26));
+        Assert.assertThrows(AssertionError.class, () -> reader.getBin(27));
+        Assert.assertThrows(AssertionError.class, () -> reader.getBinLen(27));
+        Assert.assertThrows(AssertionError.class, () -> reader.getArray(28, arrType));
+    }
+
+    private static void assertAll38GettersValues(HashJoinPayloadSource.Reader reader, int key, int arrType) {
+        final boolean isFirst = key == 1;
+        final Decimal128 d128 = new Decimal128();
+        final Decimal256 d256 = new Decimal256();
+        final StringSink sink = new StringSink();
+        Assert.assertEquals(isFirst, reader.getBool(1));
+        Assert.assertEquals(isFirst ? (byte) 12 : (byte) -5, reader.getByte(2));
+        Assert.assertEquals(isFirst ? (short) 1234 : (short) -321, reader.getShort(3));
+        Assert.assertEquals(isFirst ? 'Q' : 'Z', reader.getChar(4));
+        Assert.assertEquals(isFirst ? 42 : -99, reader.getInt(5));
+        Assert.assertEquals(isFirst ? 9_876_543_210L : -1_234_567_890L, reader.getLong(6));
+        Assert.assertEquals(isFirst ? 100_000L : 200_000L, reader.getDate(7));
+        Assert.assertEquals(isFirst ? 123_456_789L : 987_654_321L, reader.getTimestamp(8));
+        Assert.assertEquals(isFirst ? 1.25f : -2.5f, reader.getFloat(9), 0f);
+        Assert.assertEquals(isFirst ? 3.5 : -6.25, reader.getDouble(10), 0.0);
+        final String expectedSym = isFirst ? "alpha" : "beta";
+        TestUtils.assertEquals(expectedSym, reader.getSymA(11));
+        TestUtils.assertEquals(expectedSym, reader.getSymB(11));
+        Assert.assertNotNull(reader.getSymbolTable(11));
+        Assert.assertEquals(Numbers.parseIPv4(isFirst ? "10.0.0.1" : "10.0.0.2"), reader.getIPv4(12));
+        Assert.assertEquals(isFirst ? 0x1111111122223333L : 0xaaaaaaaabbbbccccL, reader.getLong128Hi(13));
+        Assert.assertEquals(isFirst ? 0x4444555555555555L : 0xddddeeeeeeeeeeeeL, reader.getLong128Lo(13));
+        final String expectedL256 = isFirst
+                ? "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                : "0xfedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        reader.getLong256(14, sink);
+        TestUtils.assertEquals(expectedL256, sink);
+        TestUtils.assertEquals(expectedL256, reader.getLong256A(14).toString());
+        TestUtils.assertEquals(expectedL256, reader.getLong256B(14).toString());
+        Assert.assertEquals(GeoHashes.fromString(isFirst ? "q" : "u", 0, 1), reader.getGeoByte(15));
+        Assert.assertEquals(GeoHashes.fromString(isFirst ? "sp0" : "u4p", 0, 3), reader.getGeoShort(16));
+        Assert.assertEquals(GeoHashes.fromString(isFirst ? "sp052w" : "u4pruy", 0, 6), reader.getGeoInt(17));
+        Assert.assertEquals(GeoHashes.fromString(isFirst ? "sp052w92p1p8" : "u4pruydqqvj8", 0, 12), reader.getGeoLong(18));
+        Assert.assertEquals(isFirst ? (byte) 15 : (byte) -34, reader.getDecimal8(19));
+        Assert.assertEquals(isFirst ? (short) 125 : (short) -567, reader.getDecimal16(20));
+        Assert.assertEquals(isFirst ? 123_456 : -876_543, reader.getDecimal32(21));
+        Assert.assertEquals(isFirst ? 123_456_789_012L : -987_654_321_098L, reader.getDecimal64(22));
+        reader.getDecimal128(23, d128);
+        d128.of(d128.getHigh(), d128.getLow(), 2);
+        TestUtils.assertEquals(isFirst ? "123456789012345678.90" : "-987654321098765432.10", d128.toString());
+        reader.getDecimal256(24, d256);
+        d256.of(d256.getHh(), d256.getHl(), d256.getLh(), d256.getLl(), 2);
+        TestUtils.assertEquals(isFirst ? "12345678901234567890123456.78" : "-98765432109876543210987654.32", d256.toString());
+        final String expectedStr = isFirst ? "hello" : "world!";
+        TestUtils.assertEquals(expectedStr, reader.getStrA(25));
+        TestUtils.assertEquals(expectedStr, reader.getStrB(25));
+        Assert.assertEquals(expectedStr.length(), reader.getStrLen(25));
+        final String expectedVc = isFirst ? "v_one" : "v_two_long";
+        Assert.assertEquals(expectedVc, Utf8s.stringFromUtf8Bytes(reader.getVarcharA(26)));
+        Assert.assertEquals(expectedVc, Utf8s.stringFromUtf8Bytes(reader.getVarcharB(26)));
+        Assert.assertEquals(expectedVc.length(), reader.getVarcharSize(26));
+        final BinarySequence bin = reader.getBin(27);
+        Assert.assertNotNull(bin);
+        Assert.assertEquals(3, reader.getBinLen(27));
+        Assert.assertEquals(isFirst ? (byte) 0 : (byte) 3, bin.byteAt(0));
+        Assert.assertEquals(isFirst ? (byte) 1 : (byte) 4, bin.byteAt(1));
+        Assert.assertEquals(isFirst ? (byte) 2 : (byte) 5, bin.byteAt(2));
+        final ArrayView arr = reader.getArray(28, arrType);
+        Assert.assertFalse(arr.isNull());
+        Assert.assertEquals(isFirst ? 2 : 3, arr.getDimLen(0));
+        Assert.assertEquals(isFirst ? 1.5 : 3.5, arr.getDouble(0), 0.0);
+        Assert.assertEquals(isFirst ? 2.5 : 4.5, arr.getDouble(1), 0.0);
+    }
+
     @Nullable
     private static String utf8(@Nullable Utf8Sequence value) {
         return value != null ? Utf8s.stringFromUtf8Bytes(value) : null;

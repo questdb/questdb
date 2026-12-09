@@ -77,6 +77,8 @@ import io.questdb.std.str.Utf8SplitString;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
+import java.util.Arrays;
+
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_DESC;
 
@@ -164,6 +166,10 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
     // Build scan columns that probe readers decode from Parquet frames; equal to payloadColumnSet
     // when no narrower probe projection was provided.
     private final IntHashSet probeColumnSet;
+    // Per-payload-column decode mask for narrowed probe readers, or null when probe readers decode
+    // every payload column.
+    @Nullable
+    private final boolean[] probeDecodedPayload;
     // The most probe readers that one execution reads through, which share the Parquet decode cache budget.
     private final int readerCount;
     // The copied payload of this execution, or zero while readers read the columns where they live.
@@ -265,6 +271,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
         }
         if (probeColumnSet == null) {
             this.probeColumnSet = payloadColumnSet;
+            this.probeDecodedPayload = null;
         } else {
             this.probeColumnSet = new IntHashSet();
             for (int i = 0, m = probeColumnSet.size(); i < m; i++) {
@@ -272,6 +279,18 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
                 assert payloadColumnSet.contains(column);
                 this.probeColumnSet.add(column);
             }
+            boolean[] decoded = null;
+            for (int i = 0; i < n; i++) {
+                if (!this.probeColumnSet.contains(this.payloadColumns[i])) {
+                    if (decoded == null) {
+                        decoded = new boolean[n];
+                        Arrays.fill(decoded, 0, i, true);
+                    }
+                } else if (decoded != null) {
+                    decoded[i] = true;
+                }
+            }
+            this.probeDecodedPayload = decoded;
         }
         this.copyOffsets = isCopyable ? offsets : new int[0];
         this.copyRowSize = isCopyable ? (offset + rowAlignment - 1) & -rowAlignment : 0;
@@ -328,6 +347,15 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
     }
 
     /**
+     * True when the reader checks a per-payload-column decode mask rather than decoding every
+     * payload column.
+     */
+    @TestOnly
+    public static boolean hasReaderDecodeMask(HashJoinPayloadSource.Reader reader) {
+        return ((Reader) reader).decodedPayload != null;
+    }
+
+    /**
      * Bytes of one copied row with these payload column types, or zero when a type cannot be copied,
      * so that the owner can bound a copy before it allocates one.
      */
@@ -357,7 +385,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
             // A copy reader walks its frames in order, and the MONOTONIC hint caps its cache at four
             // row groups and a quarter of its budget, so it keeps the configured budget rather than
             // a probe reader's share.
-            copyReaders.add(new Reader(configuration.getSqlParquetCacheMemorySize(), payloadColumnSet));
+            copyReaders.add(new Reader(configuration.getSqlParquetCacheMemorySize(), payloadColumnSet, null));
         }
         pendingCopyAddress = Unsafe.malloc(size, MemoryTag.NATIVE_JOIN_MAP, memoryTracker);
         pendingCopySize = size;
@@ -596,8 +624,8 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
     @Override
     public HashJoinPayloadSource.Reader newReader() {
         return isOutputReaders
-                ? new Reader(configuration.getSqlParquetCacheMemorySize(), payloadColumnSet)
-                : new Reader(getReaderCacheSize(), probeColumnSet);
+                ? new Reader(configuration.getSqlParquetCacheMemorySize(), payloadColumnSet, null)
+                : new Reader(getReaderCacheSize(), probeColumnSet, probeDecodedPayload);
     }
 
     /**
@@ -811,6 +839,10 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
         private final Decimal256 decimal256;
         // Build scan columns that this reader's pool decodes from Parquet frames.
         private final IntHashSet decodeColumns;
+        // Per-payload-column decode mask for narrowed probe readers, or null when the reader decodes
+        // every payload column.
+        @Nullable
+        private final boolean[] decodedPayload;
         // One flyweight per LONG256 column over the copy, and a second set for getLong256B(), whose
         // contract is that it survives a getLong256A() on the same column; null for other columns.
         private final ObjList<Long256Impl> long256A = new ObjList<>();
@@ -836,9 +868,11 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
         private int recordFrameIndex = -1;
         private long row;
 
-        private Reader(long cacheSize, IntHashSet decodeColumns) {
+        private Reader(long cacheSize, IntHashSet decodeColumns, @Nullable boolean[] decodedPayload) {
+            assert decodedPayload == null || decodedPayload.length == payloadColumns.length;
             this.cacheSize = cacheSize;
             this.decodeColumns = decodeColumns;
+            this.decodedPayload = decodedPayload;
             pool = new PageFrameMemoryPool(configuration, cacheSize);
             final int n = payloadTypes.length;
             long256A.setPos(n);
@@ -893,7 +927,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public ArrayView getArray(int col, int columnType) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (isDirect) {
                 // As a page frame record reads it: the aux page, absent for a column top, says NULL.
                 final BorrowedArray array = arrays.getQuick(col);
@@ -919,7 +953,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public BinarySequence getBin(int col) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (isDirect) {
                 final long address = varSizeValueAddress(col);
                 if (address != 0) {
@@ -933,7 +967,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public long getBinLen(int col) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (isDirect) {
                 final long address = varSizeValueAddress(col);
                 return address != 0 ? Unsafe.getLong(address) : NullMemoryCMR.INSTANCE.getBinLen(0);
@@ -943,7 +977,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public boolean getBool(int col) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getByte(copied(col)) == 1;
             }
@@ -956,7 +990,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public byte getByte(int col) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getByte(copied(col));
             }
@@ -969,7 +1003,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public char getChar(int col) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getChar(copied(col));
             }
@@ -982,7 +1016,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public long getDate(int col) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getLong(copied(col));
             }
@@ -995,7 +1029,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public void getDecimal128(int col, Decimal128 sink) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 final long address = copied(col);
                 sink.ofRaw(Unsafe.getLong(address), Unsafe.getLong(address + Long.BYTES));
@@ -1006,7 +1040,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public short getDecimal16(int col) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getShort(copied(col));
             }
@@ -1019,7 +1053,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public void getDecimal256(int col, Decimal256 sink) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 sink.ofRawAddress(copied(col));
                 return;
@@ -1029,7 +1063,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public int getDecimal32(int col) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getInt(copied(col));
             }
@@ -1042,7 +1076,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public long getDecimal64(int col) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getLong(copied(col));
             }
@@ -1055,7 +1089,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public byte getDecimal8(int col) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getByte(copied(col));
             }
@@ -1068,7 +1102,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public double getDouble(int col) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getDouble(copied(col));
             }
@@ -1081,7 +1115,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public float getFloat(int col) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getFloat(copied(col));
             }
@@ -1094,7 +1128,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public byte getGeoByte(int col) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getByte(copied(col));
             }
@@ -1107,7 +1141,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public int getGeoInt(int col) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getInt(copied(col));
             }
@@ -1120,7 +1154,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public long getGeoLong(int col) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getLong(copied(col));
             }
@@ -1133,7 +1167,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public short getGeoShort(int col) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getShort(copied(col));
             }
@@ -1146,7 +1180,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public int getIPv4(int col) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getInt(copied(col));
             }
@@ -1159,7 +1193,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public int getInt(int col) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getInt(copied(col));
             }
@@ -1172,7 +1206,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public long getLong(int col) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getLong(copied(col));
             }
@@ -1185,7 +1219,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public long getLong128Hi(int col) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getLong(copied(col) + Long.BYTES);
             }
@@ -1198,7 +1232,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public long getLong128Lo(int col) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getLong(copied(col));
             }
@@ -1211,7 +1245,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public void getLong256(int col, CharSink<?> sink) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 Numbers.appendLong256FromUnsafe(copied(col), sink);
                 return;
@@ -1221,7 +1255,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public Long256 getLong256A(int col) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return copiedLong256(long256A, col);
             }
@@ -1230,7 +1264,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public Long256 getLong256B(int col) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return copiedLong256(long256B, col);
             }
@@ -1239,7 +1273,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public short getShort(int col) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getShort(copied(col));
             }
@@ -1252,7 +1286,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public CharSequence getStrA(int col) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (isDirect) {
                 return directStr(col, stringsA.getQuick(col));
             }
@@ -1261,7 +1295,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public CharSequence getStrB(int col) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (isDirect) {
                 return directStr(col, stringsB.getQuick(col));
             }
@@ -1270,7 +1304,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public int getStrLen(int col) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (isDirect) {
                 final long address = varSizeValueAddress(col);
                 return address != 0 ? Unsafe.getInt(address) : NullMemoryCMR.INSTANCE.getStrLen(0);
@@ -1280,39 +1314,39 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public CharSequence getSymA(int col) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
-                return getSymbolTable(col).valueOf(Unsafe.getInt(copied(col)));
+                return record.getSymbolTable(payloadColumns[col]).valueOf(Unsafe.getInt(copied(col)));
             }
             if (isDirect) {
                 final long address = payloadAddresses.getQuick(addressBase + col);
-                return address != 0 ? getSymbolTable(col).valueOf(Unsafe.getInt(address + (row << 2))) : null;
+                return address != 0 ? record.getSymbolTable(payloadColumns[col]).valueOf(Unsafe.getInt(address + (row << 2))) : null;
             }
             return record().getSymA(payloadColumns[col]);
         }
 
         @Override
         public CharSequence getSymB(int col) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
-                return getSymbolTable(col).valueBOf(Unsafe.getInt(copied(col)));
+                return record.getSymbolTable(payloadColumns[col]).valueBOf(Unsafe.getInt(copied(col)));
             }
             if (isDirect) {
                 final long address = payloadAddresses.getQuick(addressBase + col);
-                return address != 0 ? getSymbolTable(col).valueBOf(Unsafe.getInt(address + (row << 2))) : null;
+                return address != 0 ? record.getSymbolTable(payloadColumns[col]).valueBOf(Unsafe.getInt(address + (row << 2))) : null;
             }
             return record().getSymB(payloadColumns[col]);
         }
 
         @Override
         public SymbolTable getSymbolTable(int col) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             return record.getSymbolTable(payloadColumns[col]);
         }
 
         @Override
         public long getTimestamp(int col) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getLong(copied(col));
             }
@@ -1325,7 +1359,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public Utf8Sequence getVarcharA(int col) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (isDirect) {
                 return directVarchar(col, varcharsA.getQuick(col));
             }
@@ -1334,7 +1368,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public Utf8Sequence getVarcharB(int col) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (isDirect) {
                 return directVarchar(col, varcharsB.getQuick(col));
             }
@@ -1343,7 +1377,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
 
         @Override
         public int getVarcharSize(int col) {
-            assert decodeColumns.contains(payloadColumns[col]);
+            assert decodedPayload == null || decodedPayload[col];
             if (isDirect) {
                 final long auxAddress = payloadAuxAddresses.getQuick(addressBase + col);
                 return auxAddress != 0 ? VarcharTypeDriver.getValueSize(auxAddress, row) : TableUtils.NULL_LEN;
@@ -1397,7 +1431,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
             // owner, rather than on first use from a worker. Only pre-load symbol columns that
             // this reader decodes.
             for (int i = 0; i < payloadColumns.length; i++) {
-                if (payloadSymbols[i] && decodeColumns.contains(payloadColumns[i])) {
+                if (payloadSymbols[i] && (decodedPayload == null || decodedPayload[i])) {
                     record.getSymbolTable(payloadColumns[i]);
                 }
             }

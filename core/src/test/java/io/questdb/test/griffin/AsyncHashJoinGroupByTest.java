@@ -74,9 +74,12 @@ import io.questdb.griffin.engine.functions.groupby.SumDoubleGroupByFunction;
 import io.questdb.griffin.engine.groupby.GroupByMergeShardJob;
 import io.questdb.griffin.engine.orderby.RecordComparatorCompiler;
 import io.questdb.griffin.engine.orderby.SortedLightRecordCursorFactory;
+import io.questdb.griffin.engine.join.HashJoinPayloadSource;
 import io.questdb.griffin.engine.join.IntHashJoinBuild;
 import io.questdb.griffin.engine.table.AsyncFilterContext;
 import io.questdb.griffin.engine.table.AsyncHashJoinGroupByRecordCursorFactory;
+import io.questdb.griffin.engine.table.HashJoinBuildFrames;
+import io.questdb.griffin.engine.table.HashJoinBuildStage;
 import io.questdb.griffin.engine.table.HashJoinGroupByBuildChoiceRecordCursorFactory;
 import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
 import io.questdb.griffin.model.ExpressionNode;
@@ -345,6 +348,34 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
                     // The first read builds, and finds no group.
                     Assert.assertFalse(cursor.hasNext());
                     Assert.assertEquals(5, ((AsyncHashJoinGroupByRecordCursorFactory) fused).getAtom().getFrozenBuild().getRowCount());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testBuildReadersUseZeroMaskFastPath() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            for (String sql : new String[]{AGGREGATES + INNER, AGGREGATES + OUTER}) {
+                try (Fixture f = new Fixture(sql)) {
+                    f.assertResults(sql);
+                    try (RecordCursor cursor = f.queryFactory.getCursor(sqlExecutionContext)) {
+                        while (cursor.hasNext()) {
+                            cursor.getRecord();
+                        }
+                        final HashJoinBuildStage stage = f.factory.getAtom().getBuildingStage();
+                        final int workerCount = sqlExecutionContext.getSharedQueryWorkerCount();
+                        int readerCount = 0;
+                        for (int slot = -1; slot < workerCount; slot++) {
+                            final HashJoinPayloadSource.Reader reader = stage.getPayloadReader(slot);
+                            if (reader != null) {
+                                readerCount++;
+                                Assert.assertFalse(sql + " slot=" + slot, HashJoinBuildFrames.hasReaderDecodeMask(reader));
+                            }
+                        }
+                        Assert.assertTrue(sql + " expected non-null build payload readers", readerCount > 0);
+                    }
                 }
             }
         });
