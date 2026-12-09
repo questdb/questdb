@@ -132,7 +132,6 @@ public final class FunctionInstantiator implements Mutable {
     };
     private final MonotonicTimestampFunctionFactory.ConstantArguments constantArguments = new MonotonicTimestampFunctionFactory.ConstantArguments();
     private final ObjectPool<InstantiationArguments> instantiations;
-    private final LongObjHashMap<TableColumnMetadata> nullProbeColumnMetadata = new LongObjHashMap<>();
     private final ObjList<Function> nullProbeConstants = new ObjList<>(1);
     private final ObjList<String> nullProbeNames = new ObjList<>();
     private final GenericRecordMetadata nullProbeMetadata = new GenericRecordMetadata();
@@ -145,6 +144,8 @@ public final class FunctionInstantiator implements Mutable {
     private final ObjList<CursorExpression> sharedBoundCursors = new ObjList<>();
     private final ObjList<ScalarTimestampBoundHolder> sharedBoundHolders = new ObjList<>();
     private final SubqueryCompiler subqueryCompiler;
+    private boolean hasOversizedInstantiationFrame;
+    private LongObjHashMap<TableColumnMetadata> nullProbeColumnMetadata = new LongObjHashMap<>();
     private int workerCloneDepth;
 
     /**
@@ -263,6 +264,13 @@ public final class FunctionInstantiator implements Mutable {
         parkedSubqueries.clear();
         parkedCursors.clear();
         instantiations.clear();
+        if (hasOversizedInstantiationFrame) {
+            boolean isStillOversized = false;
+            for (int i = 0, n = instantiations.getCapacity(); i < n; i++) {
+                isStillOversized |= instantiations.peekQuick(i).trim();
+            }
+            hasOversizedInstantiationFrame = isStillOversized;
+        }
         sharedBoundCursors.clear();
         sharedBoundHolders.clear();
         nullProbeMetadata.clear();
@@ -270,7 +278,7 @@ public final class FunctionInstantiator implements Mutable {
         nullProbeConstants.clear();
         nullProbeSchema.clearAndTrim();
         if (nullProbeColumnMetadata.size() > OutputSchema.MAX_RETAINED_CAPACITY) {
-            nullProbeColumnMetadata.clear();
+            nullProbeColumnMetadata = new LongObjHashMap<>();
         }
         if (nullProbeNames.size() > OutputSchema.MAX_RETAINED_CAPACITY) {
             nullProbeNames.restoreInitialCapacity();
@@ -300,7 +308,9 @@ public final class FunctionInstantiator implements Mutable {
         try {
             final InstantiationArguments frame = instantiations.next();
             final int count = arguments == null ? 0 : arguments.size();
-            frame.prepare(count);
+            if (frame.prepare(count)) {
+                hasOversizedInstantiationFrame = true;
+            }
             try {
                 for (int i = 0; i < count; i++) {
                     frame.functions.setQuick(i, instantiateNew(arguments.getQuick(i), input, null, executionContext));
@@ -769,7 +779,9 @@ public final class FunctionInstantiator implements Mutable {
         }
         final InstantiationArguments frame = instantiations.next();
         final int count = call.getArgumentCount();
-        frame.prepare(count);
+        if (frame.prepare(count)) {
+            hasOversizedInstantiationFrame = true;
+        }
         try {
             final boolean isSubqueryExecuted = workerCloneDepth > 0 && call.getOverload().getFactory().isCursorArgumentExecutedPerWorker();
             for (int i = 0; i < count; i++) {
@@ -1016,27 +1028,37 @@ public final class FunctionInstantiator implements Mutable {
     }
 
     private static final class InstantiationArguments implements Mutable {
+        private static final int MIN_RETAINED_CAPACITY = 64;
+        private static final int MAX_IDLE_CAPACITY = MIN_RETAINED_CAPACITY * 2;
         private final ObjList<Function> functions = new ObjList<>();
         private final IntList positions = new IntList();
-        private final RetainedCapacity retainedCapacity = new RetainedCapacity(64);
+        private final RetainedCapacity retainedCapacity = new RetainedCapacity(MIN_RETAINED_CAPACITY);
         private int peakCount;
 
         @Override
         public void clear() {
-            final int keep = retainedCapacity.endUse(peakCount);
-            peakCount = 0;
-            if (functions.capacity() > keep) {
-                functions.restoreInitialCapacity();
-            } else {
-                functions.clear();
-            }
-            positions.clearAndTrim(keep);
+            functions.clear();
+            positions.clear();
         }
 
-        void prepare(int count) {
+        boolean prepare(int count) {
             peakCount = Math.max(peakCount, count);
             functions.setPos(count);
             positions.setPos(count);
+            return functions.capacity() > MAX_IDLE_CAPACITY || positions.capacity() > MAX_IDLE_CAPACITY;
+        }
+
+        boolean trim() {
+            final int keep = retainedCapacity.endUse(peakCount);
+            peakCount = 0;
+            final int maxCapacity = Math.max(MAX_IDLE_CAPACITY, keep * 2);
+            if (functions.capacity() > maxCapacity) {
+                functions.restoreInitialCapacity();
+            }
+            if (positions.capacity() > maxCapacity) {
+                positions.restoreInitialCapacity();
+            }
+            return functions.capacity() > MAX_IDLE_CAPACITY || positions.capacity() > MAX_IDLE_CAPACITY;
         }
     }
 

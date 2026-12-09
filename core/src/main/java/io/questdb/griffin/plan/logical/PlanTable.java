@@ -70,7 +70,7 @@ public final class PlanTable implements Mutable, TableAccessInfo {
             columnIndexes = new LowerCaseCharSequenceIntHashMap();
             symbolColumnIndexes.restoreInitialCapacity();
         } else {
-            for (int i = 0; i < columnCount; i++) {
+            for (int i = 0, n = Math.min(columnCount, columns.size()); i < n; i++) {
                 columns.getQuick(i).clear();
             }
             columnIndexes.clear();

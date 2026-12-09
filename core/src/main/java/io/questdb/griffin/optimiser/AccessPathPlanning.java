@@ -160,6 +160,7 @@ final class AccessPathPlanning implements Mutable {
         isCapturing = false;
         pendingStep = null;
         table = null;
+        intervals.clear();
         intervals.of(ColumnType.TIMESTAMP_MICRO);
         keys.clear();
     }

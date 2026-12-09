@@ -27,6 +27,7 @@ package io.questdb.griffin.bind;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.TimestampDriver;
+import io.questdb.griffin.CompilerTemporaries;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionResolver;
@@ -75,10 +76,10 @@ final class TemporalLiteralBinder implements Mutable {
     private final ComparedInstant comparedInstant = new ComparedInstant();
     private final BindContext ctx;
     // the indexes of the members a canonicalization drops, see canonicalizeTemporalMembers()
-    private final IntList droppedMembers = new IntList();
+    private final IntList droppedMembers;
     private final RetainedCapacity instantsRetainedCapacity = new RetainedCapacity(MAX_RETAINED_INSTANTS);
     // the intervals of a text member a canonicalization reads, see canonicalizeTemporalMembers()
-    private final LongList memberIntervals = new LongList();
+    private final LongList memberIntervals;
     private final StringSink memberSink = new StringSink();
     private final FunctionResolver resolver;
     private int peakInstants;
@@ -87,12 +88,15 @@ final class TemporalLiteralBinder implements Mutable {
             FunctionBinder binder,
             BindContext ctx,
             FunctionResolver resolver,
-            ObjList<BoundExpression> arguments
+            ObjList<BoundExpression> arguments,
+            CompilerTemporaries temporaries
     ) {
         this.binder = binder;
         this.ctx = ctx;
         this.resolver = resolver;
         this.arguments = arguments;
+        this.droppedMembers = temporaries.newIntList();
+        this.memberIntervals = temporaries.newLongList();
     }
 
     @Override
@@ -100,13 +104,10 @@ final class TemporalLiteralBinder implements Mutable {
         final int keep = instantsRetainedCapacity.endUse(peakInstants);
         peakInstants = 0;
         if (argumentInstants.size() > keep) {
-            argumentInstants.setPos(keep);
-            if (keep == MAX_RETAINED_INSTANTS && argumentInstants.capacity() > MAX_RETAINED_INSTANTS) {
-                argumentInstants.restoreInitialCapacity();
-            }
+            argumentInstants.remove(keep, argumentInstants.size() - 1);
         }
-        droppedMembers.clearAndTrim(keep);
-        memberIntervals.clearAndTrim(keep * 2);
+        droppedMembers.clear();
+        memberIntervals.clear();
         memberSink.clear();
     }
 

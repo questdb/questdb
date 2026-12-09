@@ -159,7 +159,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             return TreeWalk.CONTINUE;
         };
         this.positionStack = temporaries.newIntList();
-        this.temporalLiteralBinder = new TemporalLiteralBinder(this, ctx, resolver, arguments);
+        this.temporalLiteralBinder = new TemporalLiteralBinder(this, ctx, resolver, arguments, temporaries);
     }
 
     /**

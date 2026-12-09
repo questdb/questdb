@@ -74,6 +74,16 @@ final class ReferencedColumns implements ExpressionVisitor, PlanExpressionVisito
     private final PlanVisitor statedReads = this::collect;
     private int passedPosition;
 
+    @Override
+    public void clear() {
+        if (positions.capacity() > OutputSchema.MAX_RETAINED_CAPACITY) {
+            positions.restoreInitialCapacity();
+        } else if (positions.size() > 0) {
+            positions.clear();
+        }
+        passedPosition = 0;
+    }
+
     /**
      * The id of the column {@code expression} references, a column of its own query level or of an outer one, or -1
      * when it is no column reference.
@@ -84,16 +94,6 @@ final class ReferencedColumns implements ExpressionVisitor, PlanExpressionVisito
             case OuterColumnExpression outer -> outer.getColumnId();
             default -> -1;
         };
-    }
-
-    @Override
-    public void clear() {
-        if (positions.capacity() > OutputSchema.MAX_RETAINED_CAPACITY) {
-            positions.restoreInitialCapacity();
-        } else if (positions.size() > 0) {
-            positions.clear();
-        }
-        passedPosition = 0;
     }
 
     @Override

@@ -698,8 +698,12 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
         planTables.clear();
         subqueries.clear();
         failure = Misc.clearBestEffort(failure, functionInstantiator);
-        binder.clearExpressions();
-        expressionRewriter.clear();
+        try {
+            binder.clearExpressions();
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailure(failure, th);
+        }
+        failure = Misc.clearBestEffort(failure, expressionRewriter);
         try {
             planNodePools.clearExpressions();
         } catch (Throwable th) {
