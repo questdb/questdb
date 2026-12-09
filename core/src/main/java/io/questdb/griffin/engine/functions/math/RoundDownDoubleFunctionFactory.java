@@ -44,7 +44,6 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
-
 public class RoundDownDoubleFunctionFactory implements FunctionFactory {
 
     @Override
@@ -72,11 +71,6 @@ public class RoundDownDoubleFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return "round_down(DI)";
-    }
-
-    @Override
-    public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) {
-        return !isNullScale(args.getQuick(1));
     }
 
     @Override

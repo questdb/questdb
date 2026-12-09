@@ -302,10 +302,6 @@ public final class FunctionBindingHarness implements Closeable {
         return rewriter;
     }
 
-    public Function instantiate(BoundExpression expression, OutputSchema input) {
-        return instantiator.instantiate(expression, input);
-    }
-
     public Function instantiate(BoundExpression expression, OutputSchema input, SqlExecutionContext executionContext) throws SqlException {
         return instantiator.instantiate(expression, input, executionContext);
     }

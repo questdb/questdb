@@ -76,7 +76,7 @@ import java.util.Locale;
  * <p>
  * The function of a conversion is neither the text itself nor keeps its order, so its call declares no order facts, and
  * it is transparent in plans. Each conversion has a policy variant, see {@link FunctionFactory#getPolicyVariant}, which
- * an EXPIRE ROWS policy records in its place, see {@link io.questdb.griffin.FunctionResolver#convertPolicyText}: it
+ * an EXPIRE ROWS policy records in its place, see {@link io.questdb.griffin.FunctionResolver#convertPolicyTextBound}: it
  * reads the text as the conversion does, and text the conversion rejects as NULL text. The variant of a conversion that
  * no comparison reads converts through {@link PolicyTextFunctionFactory}, whose parse is the one the text's getter
  * runs, as the conversion's own is.

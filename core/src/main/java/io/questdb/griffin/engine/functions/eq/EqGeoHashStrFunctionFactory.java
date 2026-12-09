@@ -54,7 +54,7 @@ public class EqGeoHashStrFunctionFactory extends EqGeoHashGeoHashFunctionFactory
             final int bits = ColumnType.getGeoHashBits(geoType);
             final CharSequence str = ColumnType.tagOf(strExpr.getDataType()) == ColumnType.CHAR
                     ? (strExpr.getCharValue() != 0 ? strExpr.getChars() : null)
-                    : strExpr.getText();
+                    : strExpr.getStr();
             CastStrToGeoHashFunctionFactory.parseGeoHash(str, position, bits);
         }
         return null;

@@ -60,7 +60,7 @@ public class ContainsEqIPv4Utils {
         if (textExpr instanceof ConstantExpression constant) {
             final CharSequence constValue = ColumnType.tagOf(constant.getDataType()) == ColumnType.CHAR
                     ? (constant.getCharValue() != 0 ? constant.getChars() : null)
-                    : constant.getText();
+                    : constant.getStr();
             if (constValue == null) {
                 return bindContext.nextConstant().ofBoolean(false, position);
             }

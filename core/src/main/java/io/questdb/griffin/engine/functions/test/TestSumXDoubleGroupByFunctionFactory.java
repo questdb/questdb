@@ -31,8 +31,10 @@ import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -51,6 +53,9 @@ public class TestSumXDoubleGroupByFunctionFactory implements FunctionFactory {
     ) throws SqlException {
         if (!args.getQuick(1).isConstant()) {
             throw SqlException.$(argPositions.getQuick(1), "constant expected");
+        }
+        if (args.getQuick(1) instanceof ConstantExpression c) {
+            SqlUtil.implicitCastStrAsDouble(c.getStr());
         }
         return null;
     }

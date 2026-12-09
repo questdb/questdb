@@ -58,7 +58,7 @@ public class VarcharToDateFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) throws SqlException {
-        final CharSequence pattern = ((ConstantExpression) args.getQuick(1)).getText();
+        final CharSequence pattern = ((ConstantExpression) args.getQuick(1)).getStr();
         if (pattern == null) {
             throw SqlException.$(argPositions.getQuick(1), "pattern is required");
         }

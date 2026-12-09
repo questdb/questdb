@@ -964,7 +964,7 @@ final class FilterPushdown implements OptimiserPass {
             return result;
         }
         final BoundExpression residual = conjunctSplit.getRemainder();
-        final BoundExpression remapped = context.getRewriter().remapColumns(movable, columnMap, aggregate.getChild().getOutput());
+        final BoundExpression remapped = context.getRewriter().remapColumns(movable, columnMap);
         final FilterPlan pushed = filters.next().of(aggregate.getChild(), remapped, remapped.getPosition());
         aggregate.replaceInput(0, pushDownScopedFilter(pushed));
         return spliceResidual(result, parent, filter, aggregate, residual);

@@ -52,8 +52,8 @@ public class InformationSchemaQuestDBColumnsFunctionFactory implements FunctionF
     }
 
     @Override
-    public boolean isCursor() {
-        return true;
+    public int getResultType(IntList argTypes) {
+        return ColumnType.CURSOR;
     }
 
     @Override
@@ -69,6 +69,6 @@ public class InformationSchemaQuestDBColumnsFunctionFactory implements FunctionF
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) {
-        return new CursorFunction(new InformationSchemaColumnsFunctionFactory.ColumnsCursorFactory(TYPE_TO_NAME, configuration));
+        return new CursorFunction(new InformationSchemaColumnsFunctionFactory.ColumnsCursorFactory(TYPE_TO_NAME, configuration), true);
     }
 }

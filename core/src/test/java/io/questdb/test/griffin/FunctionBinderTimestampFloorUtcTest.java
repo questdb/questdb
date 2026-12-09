@@ -151,9 +151,6 @@ public class FunctionBinderTimestampFloorUtcTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             final FunctionParser parser = new FunctionParser(configuration, engine.getFunctionFactoryCache());
             final FunctionFactoryDescriptor descriptor = new FunctionFactoryDescriptor(new TimestampFloorFromOffsetUtcFunctionFactory());
-            Assert.assertTrue(descriptor.isRelocatableScalar());
-            Assert.assertFalse(new FunctionFactoryDescriptor(new TimestampFloorFromOffsetUtcFunctionFactory() {
-            }).isRelocatableScalar());
             for (boolean failClose : new boolean[]{false, true}) {
                 final CountingTimestamp timestamp = new CountingTimestamp(failClose);
                 final ObjList<Function> args = new ObjList<>(new StrConstant("1h"), timestamp,

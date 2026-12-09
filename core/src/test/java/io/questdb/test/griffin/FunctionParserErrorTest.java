@@ -45,7 +45,7 @@ import java.util.function.Supplier;
 public class FunctionParserErrorTest extends AbstractCairoTest {
 
     @Test
-    public void testAdmitUnconstructedAndCreateFunctionPassthroughErrors() throws Exception {
+    public void testCreateFunctionPassthroughErrors() throws Exception {
         assertMemoryLeak(() -> {
             final FunctionResolver resolver = new FunctionResolver(configuration, engine.getFunctionFactoryCache());
             final ObjList<Supplier<CairoException>> passthroughErrors = new ObjList<>();
@@ -59,22 +59,6 @@ public class FunctionParserErrorTest extends AbstractCairoTest {
             for (int i = 0, n = passthroughErrors.size(); i < n; i++) {
                 final Supplier<CairoException> supplier = passthroughErrors.getQuick(i);
                 final FunctionFactoryDescriptor descriptor = new FunctionFactoryDescriptor(new ThrowingFactory(supplier));
-                final TrackingIntFunction deferArg = new TrackingIntFunction();
-                final ObjList<Function> deferArgs = new ObjList<>();
-                deferArgs.add(deferArg);
-                final CairoException deferThrown = Assert.assertThrows(
-                        CairoException.class,
-                        () -> resolver.admitUnconstructed(descriptor, 7, "throwing_fn", deferArgs, positions, sqlExecutionContext)
-                );
-                Assert.assertTrue(
-                        deferThrown.isAuthorizationError()
-                                || deferThrown.isOutOfMemory()
-                                || deferThrown.isInterruption()
-                                || deferThrown.isCancellation()
-                );
-                // admitUnconstructed leaves argument ownership with the caller.
-                Assert.assertEquals(0, deferArg.closeCount);
-
                 final TrackingIntFunction createArg = new TrackingIntFunction();
                 final ObjList<Function> createArgs = new ObjList<>();
                 createArgs.add(createArg);
@@ -96,17 +80,6 @@ public class FunctionParserErrorTest extends AbstractCairoTest {
             final FunctionFactoryDescriptor nonPassthrough = new FunctionFactoryDescriptor(
                     new ThrowingFactory(() -> CairoException.nonCritical().put("internal bug"))
             );
-            final TrackingIntFunction deferArg = new TrackingIntFunction();
-            final ObjList<Function> deferArgs = new ObjList<>();
-            deferArgs.add(deferArg);
-            final SqlException deferWrapped = Assert.assertThrows(
-                    SqlException.class,
-                    () -> resolver.admitUnconstructed(nonPassthrough, 7, "throwing_fn", deferArgs, positions, sqlExecutionContext)
-            );
-            Assert.assertEquals(7, deferWrapped.getPosition());
-            TestUtils.assertContains(deferWrapped.getFlyweightMessage(), "internal bug");
-            Assert.assertEquals(0, deferArg.closeCount);
-
             final TrackingIntFunction createArg = new TrackingIntFunction();
             final ObjList<Function> createArgs = new ObjList<>();
             createArgs.add(createArg);
@@ -169,16 +142,6 @@ public class FunctionParserErrorTest extends AbstractCairoTest {
         @Override
         public String getSignature() {
             return "throwing_fn(I)";
-        }
-
-        @Override
-        public boolean isConstructionDeferrable(
-                int position,
-                ObjList<Function> args,
-                IntList argPositions,
-                CairoConfiguration configuration
-        ) {
-            throw supplier.get();
         }
 
         @Override

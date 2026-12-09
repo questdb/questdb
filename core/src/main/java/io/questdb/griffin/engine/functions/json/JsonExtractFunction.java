@@ -455,6 +455,16 @@ public class JsonExtractFunction implements Function {
     }
 
     @Override
+    public boolean isNonDeterministic() {
+        return json.isNonDeterministic() || path.isNonDeterministic();
+    }
+
+    @Override
+    public boolean isRandom() {
+        return json.isRandom() || path.isRandom();
+    }
+
+    @Override
     public boolean isRuntimeConstant() {
         // 'path' is frozen into 'pointer' at init(), so per-row variability comes only from 'json', and the
         // value is known once init() has run when 'json' is constant or runtime constant, as the factories
@@ -463,6 +473,21 @@ public class JsonExtractFunction implements Function {
         // getXxx(null) - the runtime-const wrapper and the half-runtime-const eq factories - reading it
         // per row instead of dereferencing a null record.
         return json.isConstant() || json.isRuntimeConstant();
+    }
+
+    @Override
+    public boolean isStableWithinExecution() {
+        return json.isStableWithinExecution() && path.isStableWithinExecution();
+    }
+
+    @Override
+    public boolean supportsParallelism() {
+        return json.supportsParallelism() && path.supportsParallelism();
+    }
+
+    @Override
+    public boolean supportsRandomAccess() {
+        return json.supportsRandomAccess() && path.supportsRandomAccess();
     }
 
     @Override

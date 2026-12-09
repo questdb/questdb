@@ -245,7 +245,7 @@ public interface FunctionFactory {
      * so a factory whose function parses the text of an argument itself returns one whose function reads text that
      * spells no value as NULL text, without throwing, and reads any other text as this factory's function does; any
      * other factory returns itself. A policy converts the text a parameter of another type receives through a
-     * conversion the bound tree records instead, see {@link FunctionResolver#convertPolicyText}.
+     * conversion the bound tree records instead, see {@link FunctionResolver#convertPolicyTextBound}.
      */
     default FunctionFactory getPolicyVariant() throws SqlException {
         return this;
@@ -317,10 +317,6 @@ public interface FunctionFactory {
      * function compares the SYMBOL's keys where the text would add the hashing of each row's value. Only the types and
      * the constness of the arguments are read.
      */
-    default SymbolRead getSymbolRead(@Transient ObjList<Function> args) {
-        return SymbolRead.NONE;
-    }
-
     default SymbolRead getSymbolReadBound(@Transient ObjList<BoundExpression> args) {
         return SymbolRead.NONE;
     }
@@ -379,36 +375,6 @@ public interface FunctionFactory {
      */
     default boolean isBoolean() {
         return false;
-    }
-
-    /**
-     * Vets the arguments of a call that has non-constant arguments, so that its construction can wait for code
-     * generation: raises the errors {@link #newInstance} raises for these arguments, in its order, and answers
-     * whether {@link #newInstance} then builds a non-constant function of the {@link #getResultType declared type}
-     * that does not stand in for one of its arguments. Only the values of constant arguments may be read; the others
-     * can be placeholders. The default answers true only when no argument is a constant value, so a call with
-     * constant arguments is constructed while binding.
-     * <p>
-     * The method leaves {@code args} and {@code argPositions} as it found them: it closes, replaces and moves none of
-     * the arguments, unlike {@link #newInstance}, which may. The binder then constructs the call over the same
-     * arguments when the answer is false, and closes them when the method raises an error. A fold that the method
-     * shares with {@link #newInstance} therefore frees the arguments in {@link #newInstance} only.
-     *
-     * @param position      the position of the call in the SQL statement
-     * @param args          the arguments {@link #newInstance} would receive, left as they are
-     * @param argPositions  the positions of the arguments in the SQL statement, left as they are
-     * @param configuration the configuration {@link #newInstance} would receive
-     * @return true when the call can be constructed later with the same outcome
-     * @throws SqlException the error {@link #newInstance} raises for these arguments
-     */
-    default boolean isConstructionDeferrable(int position, @Transient ObjList<Function> args, @Transient IntList argPositions, CairoConfiguration configuration) throws SqlException {
-        for (int i = 0, n = args.size(); i < n; i++) {
-            final Function arg = args.getQuick(i);
-            if (arg.isConstant() && !(arg instanceof TypeConstant)) {
-                return false;
-            }
-        }
-        return true;
     }
 
     /**
@@ -512,7 +478,7 @@ public interface FunctionFactory {
     /**
      * Whether the function the factory builds is the text of its first argument, a SYMBOL, as a cast to STRING is, and
      * a {@link io.questdb.griffin.engine.functions.UnaryFunction} over that argument: a call that reads a SYMBOL as its
-     * text, see {@link #getSymbolRead}, binds over the argument in its place.
+     * text, see {@link #getSymbolReadBound}, binds over the argument in its place.
      */
     default boolean isSymbolText() {
         return false;
@@ -548,18 +514,6 @@ public interface FunctionFactory {
      */
     default PatternMatch getPatternMatch() {
         return PatternMatch.NONE;
-    }
-
-    /**
-     * Whether the function {@link #newInstance} builds for a call over an array column depends on how the input lays
-     * the column out, beyond the column's type: such a function, built while binding, cannot serve the final input of
-     * the query, so the instantiator builds the call again under that input. Array access, slicing and dim_length()
-     * declare it.
-     *
-     * @return true when the built function depends on the layout of an array column
-     */
-    default boolean isArrayColumnLayoutSensitive() {
-        return false;
     }
 
     /**
@@ -897,7 +851,7 @@ public interface FunctionFactory {
     }
 
     /**
-     * How a function reads a SYMBOL first argument, see {@link #getSymbolRead}.
+     * How a function reads a SYMBOL first argument, see {@link #getSymbolReadBound}.
      */
     enum SymbolRead {
         /**

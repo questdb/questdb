@@ -112,7 +112,7 @@ public class SharedRandom {
         if (tag == ColumnType.CHAR) {
             return expr.getCharValue() != 0 ? expr.getChars() : null;
         }
-        return expr.getText();
+        return expr.getStr();
     }
 
     static long asTimestamp(ConstantExpression expr, TimestampDriver driver) {
@@ -147,7 +147,7 @@ public class SharedRandom {
                     throw ImplicitCastException.inconvertibleValue(c, ColumnType.CHAR, ColumnType.LONG);
                 }
             }
-            case ColumnType.STRING, ColumnType.SYMBOL -> SqlUtil.implicitCastStrAsLong(expr.getText());
+            case ColumnType.STRING, ColumnType.SYMBOL -> SqlUtil.implicitCastStrAsLong(expr.getStr());
             case ColumnType.VARCHAR -> SqlUtil.implicitCastVarcharAsLong(expr.getVarcharValue());
             default -> throw SqlException.position(position).put("argument type ")
                     .put(ColumnType.nameOf(type)).put(" is not supported");

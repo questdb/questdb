@@ -137,7 +137,7 @@ public class FunctionBinderTemporalCastTest extends AbstractCairoTest {
                 } catch (SqlException e) {
                     TestUtils.assertContains(e.getFlyweightMessage(), "invalid IPv4 constant");
                 }
-                Assert.assertTrue(hasNativeChild[0]);
+                Assert.assertFalse(hasNativeChild[0]);
                 Assert.assertEquals(memoryBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_FUNC_RSS));
                 final BoundExpression recovered = binder.bind(cast(literal("value"), "date"), input, null, sqlExecutionContext);
                 try (Function function = binder.instantiate(recovered, input, sqlExecutionContext)) {

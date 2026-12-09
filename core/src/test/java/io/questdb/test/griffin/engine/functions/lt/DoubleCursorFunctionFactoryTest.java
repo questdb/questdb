@@ -736,16 +736,9 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
                 TestUtils.assertContains(failure.getMessage(), "right-hand side of HORIZON JOIN can only be a table with an optional filter");
                 Assert.assertEquals(TestFaultFunctionFactory.created(), TestFaultFunctionFactory.closeCalls());
                 Assert.assertEquals(0, engine.getBusyReaderCount());
-                // HORIZON retains one interpreted owner filter per pending slave.
-                // Worker clones are compiled only after the join passes validation.
-                Assert.assertEquals(2, TestFaultFunctionFactory.created());
-                Assert.assertArrayEquals(
-                        new Throwable[]{
-                                TestFaultFunctionFactory.closeFailure(1),
-                                TestFaultFunctionFactory.closeFailure(0)
-                        },
-                        failure.getSuppressed()
-                );
+                // Right-hand side validation rejects the query during binding, before instantiating any slave filter.
+                Assert.assertEquals(0, TestFaultFunctionFactory.created());
+                Assert.assertEquals(0, failure.getSuppressed().length);
             } finally {
                 TestFaultFunctionFactory.disarm();
             }
@@ -1592,9 +1585,8 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             TestTimestampCounterFactory.COUNTER.set(0);
             TestWorkerCloneFunctionFactory.arm(5000);
             try {
-                final int owner = bindTimePreparations();
                 try (RecordCursorFactory factory = compiler.compile(query, ctx).getRecordCursorFactory()) {
-                    Assert.assertEquals("owner plus four worker instances", owner + 5, TestWorkerCloneFunctionFactory.created());
+                    Assert.assertEquals("owner plus four worker instances", 5, TestWorkerCloneFunctionFactory.created());
                     try (RecordCursor cursor = factory.getCursor(ctx)) {
                         TestUtils.assertCursor("s\n5000\n", cursor, factory.getMetadata(), true, sink);
                     }
@@ -1605,13 +1597,10 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
                 Assert.assertTrue("a non-owner thread must evaluate a worker clone", TestWorkerCloneFunctionFactory.workerEvaluations() > 0);
                 int totalEvaluations = 0;
                 int evaluatedClones = 0;
-                for (int i = 0; i < owner; i++) {
-                    Assert.assertEquals("the bind-time preparation must never evaluate", 0, TestWorkerCloneFunctionFactory.evaluations(i));
-                }
-                for (int i = owner, n = TestWorkerCloneFunctionFactory.created(); i < n; i++) {
+                for (int i = 0, n = TestWorkerCloneFunctionFactory.created(); i < n; i++) {
                     final int evaluations = TestWorkerCloneFunctionFactory.evaluations(i);
                     totalEvaluations += evaluations;
-                    if (i > owner && evaluations > 0) {
+                    if (i > 0 && evaluations > 0) {
                         evaluatedClones++;
                     }
                 }
@@ -2164,18 +2153,10 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
         compiler.compile(query, ctx).getRecordCursorFactory().close();
         Assert.assertEquals(
                 "each aggregate must compile once for the owner and once per worker clone",
-                bindTimePreparations() + 5,
+                5,
                 TestCloseCounterFunctionFactory.created()
         );
         Assert.assertEquals(TestCloseCounterFunctionFactory.created(), TestCloseCounterFunctionFactory.closeCalls());
-    }
-
-    /**
-     * The logical plan path binds and then closes one type-check preparation of each expression
-     * before it generates the owner, so that preparation precedes the owner in creation order.
-     */
-    private static int bindTimePreparations() {
-        return 1;
     }
 
     private static void assertHorizonCompileRollback(
@@ -2183,24 +2164,23 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             SqlExecutionContext ctx,
             String query
     ) {
-        final int owner = bindTimePreparations();
-        TestFaultFunctionFactory.armCloseFailures(owner);
+        TestFaultFunctionFactory.armCloseFailures(0);
         // Owner assembly compiles once; fail on the second worker clone after one worker succeeds.
-        TestFaultFunctionFactory.armToFailAfterCompiles(owner + 2);
+        TestFaultFunctionFactory.armToFailAfterCompiles(2);
         try {
             compiler.compile(query, ctx);
             Assert.fail("compilation should have failed with the injected fault");
         } catch (Throwable failure) {
             Assert.assertSame(TestFaultFunctionFactory.lastCompileFailure(), failure);
             Assert.assertEquals(TestFaultFunctionFactory.created(), TestFaultFunctionFactory.closeCalls());
-            Assert.assertEquals(owner + 2, TestFaultFunctionFactory.created());
+            Assert.assertEquals(2, TestFaultFunctionFactory.created());
             Assert.assertEquals(2, TestFaultFunctionFactory.closeFailureCount());
             final Throwable[] suppressed = failure.getSuppressed();
             Assert.assertEquals(2, suppressed.length);
             // Failures are assigned at function creation: owner first, then the successful worker clone.
             // The worker compiler rolls its clone back before the horizon generator closes the owner.
-            Assert.assertSame(TestFaultFunctionFactory.closeFailure(owner + 1), suppressed[0]);
-            Assert.assertSame(TestFaultFunctionFactory.closeFailure(owner), suppressed[1]);
+            Assert.assertSame(TestFaultFunctionFactory.closeFailure(1), suppressed[0]);
+            Assert.assertSame(TestFaultFunctionFactory.closeFailure(0), suppressed[1]);
             Assert.assertEquals("all master and slave factories must release their readers", 0, engine.getBusyReaderCount());
         } finally {
             TestFaultFunctionFactory.disarm();

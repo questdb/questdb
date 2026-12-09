@@ -27,7 +27,6 @@ package io.questdb.griffin.plan.logical;
 import io.questdb.ParanoiaState;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
-import io.questdb.griffin.StaticTypeFunction;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
@@ -38,8 +37,7 @@ import org.jetbrains.annotations.TestOnly;
 /**
  * The pools the binder, at every nesting depth, and the optimiser draw plan nodes, sub-queries and bound expressions from. A
  * node lives until the compiler rebuilds the statement's plan, so the nodes of a sub-query stay valid while the query
- * that contains it consumes them. {@link #staticTypes} live for one binding call instead: the call takes a
- * mark on entry and rewinds to it on exit, so a sub-query bound inside the call releases only its own. Between
+ * that contains it consumes them. Between
  * statements a pool keeps what its recent uses took, see {@link io.questdb.std.RetainedCapacity}, and never trims
  * below the configured expression pool capacity for bound expressions or the configured model pool capacity for plan
  * nodes. The pools also number the columns the nodes define: an id is unique across the statement, whichever query
@@ -78,7 +76,6 @@ public final class PlanNodePools implements Mutable {
     public final ObjectPool<SetOperationPlan> setOperations;
     public final ObjectPool<SortPlan> sorts;
     public final ObjectPool<SourceReadPlan> sourceReads;
-    public final ObjectPool<StaticTypeFunction> staticTypes;
     public final ObjectPool<Subquery> subqueries;
     public final ObjectPool<TypeExpression> types;
     public final ObjectPool<UnnestSpec> unnestSpecs;
@@ -141,7 +138,6 @@ public final class PlanNodePools implements Mutable {
         this.setOperations = new ObjectPool<>(SetOperationPlan.FACTORY, 4, planCapacity);
         this.sorts = new ObjectPool<>(SortPlan.FACTORY, 4, planCapacity);
         this.sourceReads = new ObjectPool<>(SourceReadPlan.FACTORY, 2, planCapacity);
-        this.staticTypes = new ObjectPool<>(StaticTypeFunction::new, 8, expressionCapacity);
         this.subqueries = new ObjectPool<>(Subquery.FACTORY, 4, planCapacity);
         this.types = new ObjectPool<>(TypeExpression.FACTORY, 8, expressionCapacity);
         this.unnestSpecs = new ObjectPool<>(UnnestSpec.FACTORY, 4, planCapacity);
@@ -219,7 +215,6 @@ public final class PlanNodePools implements Mutable {
         setOperations.clear();
         sorts.clear();
         sourceReads.clear();
-        staticTypes.clear();
         unnestSpecs.clear();
         windowJoinPlans.clear();
         windowJoinSteps.clear();

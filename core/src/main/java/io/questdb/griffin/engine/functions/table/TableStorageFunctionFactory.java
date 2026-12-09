@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.table;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
@@ -50,8 +51,8 @@ public class TableStorageFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public boolean isCursor() {
-        return true;
+    public int getResultType(IntList argTypes) {
+        return ColumnType.CURSOR;
     }
 
     @Override
@@ -67,6 +68,6 @@ public class TableStorageFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) {
-        return new CursorFunction(new TableStorageRecordCursorFactory(sqlExecutionContext.getCairoEngine()));
+        return new CursorFunction(new TableStorageRecordCursorFactory(sqlExecutionContext.getCairoEngine()), true);
     }
 }

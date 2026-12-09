@@ -85,7 +85,7 @@ public class EqSymTimestampFunctionFactory implements FunctionFactory {
         if (!isLenient && args.getQuick(0) instanceof ConstantExpression symConst) {
             final int operandType = args.getQuick(1).getDataType();
             final TimestampDriver operandDriver = ComparedInstant.getDriver(operandType);
-            final CharSequence value = symConst.getText();
+            final CharSequence value = symConst.getStr();
             final ComparedInstant instant = TL_INSTANT.get();
             try {
                 instant.ofText(operandDriver, value);

@@ -114,6 +114,7 @@ public class SampleByTemporalFunctionOwnershipTest extends AbstractCairoTest {
             TestCloseCounterFunctionFactory.reset();
             TestFaultFunctionFactory.armCloseFailures();
             try {
+                // Unused trailing FILL arguments are never instantiated at bind or codegen time.
                 select(
                         "SELECT test_close_counter('8') || sym key, sum(price) total, avg(price) value, ts " +
                                 "FROM t SAMPLE BY 1d " +
@@ -121,12 +122,8 @@ public class SampleByTemporalFunctionOwnershipTest extends AbstractCairoTest {
                                 "TIME ZONE test_close_counter('residual-timezone-owner') " +
                                 "WITH OFFSET test_close_counter('residual-offset-owner')"
                 ).close();
-                Assert.fail("residual fill close failure expected");
-            } catch (Throwable failure) {
-                Assert.assertSame(TestFaultFunctionFactory.closeFailure(0), failure);
-                Assert.assertEquals(0, failure.getSuppressed().length);
-                Assert.assertEquals(1, TestFaultFunctionFactory.created());
-                Assert.assertEquals(1, TestFaultFunctionFactory.closeCalls());
+                Assert.assertEquals(0, TestFaultFunctionFactory.created());
+                Assert.assertEquals(0, TestFaultFunctionFactory.closeCalls());
                 Assert.assertTrue(TestCloseCounterFunctionFactory.created("8") > 0);
                 Assert.assertEquals(
                         TestCloseCounterFunctionFactory.created("8"),
@@ -167,27 +164,13 @@ public class SampleByTemporalFunctionOwnershipTest extends AbstractCairoTest {
             } catch (Throwable failure) {
                 Assert.assertTrue(failure.toString(), failure instanceof io.questdb.griffin.SqlException);
                 TestUtils.assertContains(failure.getMessage(), "PREV(col): column not found in output");
-                Assert.assertArrayEquals(
-                        new Throwable[]{TestFaultFunctionFactory.closeFailure(0)},
-                        failure.getSuppressed()
-                );
-                Assert.assertEquals(1, TestFaultFunctionFactory.created());
-                Assert.assertEquals(1, TestFaultFunctionFactory.closeCalls());
-                Assert.assertTrue(TestCloseCounterFunctionFactory.created("7") > 0);
-                Assert.assertEquals(
-                        TestCloseCounterFunctionFactory.created("7"),
-                        TestCloseCounterFunctionFactory.closeCalls("7")
-                );
-                Assert.assertTrue(TestCloseCounterFunctionFactory.created("timezone-owner") > 0);
-                Assert.assertEquals(
-                        TestCloseCounterFunctionFactory.created("timezone-owner"),
-                        TestCloseCounterFunctionFactory.closeCalls("timezone-owner")
-                );
-                Assert.assertTrue(TestCloseCounterFunctionFactory.created("offset-owner") > 0);
-                Assert.assertEquals(
-                        TestCloseCounterFunctionFactory.created("offset-owner"),
-                        TestCloseCounterFunctionFactory.closeCalls("offset-owner")
-                );
+                // PREV validation rejects the query during binding, before any function is instantiated.
+                Assert.assertEquals(0, failure.getSuppressed().length);
+                Assert.assertEquals(0, TestFaultFunctionFactory.created());
+                Assert.assertEquals(0, TestFaultFunctionFactory.closeCalls());
+                Assert.assertEquals(0, TestCloseCounterFunctionFactory.created("7"));
+                Assert.assertEquals(0, TestCloseCounterFunctionFactory.created("timezone-owner"));
+                Assert.assertEquals(0, TestCloseCounterFunctionFactory.created("offset-owner"));
                 Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
             } finally {
                 TestFaultFunctionFactory.disarm();

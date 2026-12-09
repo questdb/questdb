@@ -35,6 +35,10 @@ public final class BindVariableExpression extends BoundExpression {
     private boolean isPredefined;
     private CharSequence name;
 
+    public void assignDataType(int dataType) {
+        configure(dataType, getPosition(), getFunctionFlags());
+    }
+
     @Override
     public void clear() {
         super.clear();

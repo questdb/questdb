@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.test;
 
 import io.questdb.cairo.AbstractRecordCursorFactory;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.GenericRecordMetadata;
@@ -56,8 +57,8 @@ public class TestTableReferenceOutOfDateFunctionFactory implements FunctionFacto
     }
 
     @Override
-    public boolean isCursor() {
-        return true;
+    public int getResultType(IntList argTypes) {
+        return ColumnType.CURSOR;
     }
 
     @Override

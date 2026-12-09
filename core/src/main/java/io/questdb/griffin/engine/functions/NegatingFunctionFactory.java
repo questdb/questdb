@@ -118,14 +118,6 @@ public class NegatingFunctionFactory implements FunctionFactory {
         return delegate.getTemporalReading(index);
     }
 
-    /**
-     * Every comparison result a delegate defers is a {@link NegatableBooleanFunction}.
-     */
-    @Override
-    public boolean isConstructionDeferrable(int position, @Transient ObjList<Function> args, @Transient IntList argPositions, CairoConfiguration configuration) throws SqlException {
-        return delegate.isConstructionDeferrable(position, args, argPositions, configuration);
-    }
-
     @Override
     public boolean isNonDeterministic() {
         return delegate.isNonDeterministic();

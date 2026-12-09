@@ -24,7 +24,6 @@
 
 package io.questdb.griffin.engine.functions.regex;
 
-
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
@@ -112,11 +111,6 @@ public abstract class AbstractLikeStrFunctionFactory implements FunctionFactory 
     @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.BOOLEAN;
-    }
-
-    @Override
-    public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) throws SqlException {
-        return isPatternDeferrable(args.getQuick(1), argPositions);
     }
 
     @Override
@@ -213,7 +207,7 @@ public abstract class AbstractLikeStrFunctionFactory implements FunctionFactory 
     ) throws SqlException {
         final BoundExpression pattern = args.getQuick(1);
         if (pattern instanceof ConstantExpression constant) {
-            final CharSequence likeSeq = constant.getText();
+            final CharSequence likeSeq = constant.getStr();
             if (likeSeq == null || likeSeq.isEmpty()) {
                 return bindContext.nextConstant().ofBoolean(false, position);
             }
@@ -251,22 +245,6 @@ public abstract class AbstractLikeStrFunctionFactory implements FunctionFactory 
             return true;
         }
         throw SqlException.$(argPositions.getQuick(1), "use constant or bind variable");
-    }
-
-    /**
-     * Whether a LIKE over this pattern builds a matcher, after the errors its construction raises for the pattern.
-     */
-    static boolean isPatternDeferrable(Function pattern, IntList argPositions) throws SqlException {
-        if (!isMatchingPattern(pattern, argPositions)) {
-            return false;
-        }
-        if (pattern.isConstant()) {
-            final CharSequence likeSeq = pattern.getStrA(null);
-            if (countChar(likeSeq, '\\') > 0) {
-                escapeSpecialChars(likeSeq, null);
-            }
-        }
-        return true;
     }
 
     protected abstract boolean isCaseInsensitive();

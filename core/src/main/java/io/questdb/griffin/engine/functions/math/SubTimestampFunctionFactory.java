@@ -64,11 +64,6 @@ public class SubTimestampFunctionFactory implements FunctionFactory, MonotonicTi
     }
 
     @Override
-    public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) {
-        return true;
-    }
-
-    @Override
     public boolean isNullPropagating() {
         return true;
     }
@@ -84,7 +79,6 @@ public class SubTimestampFunctionFactory implements FunctionFactory, MonotonicTi
                 && preservesOrder(call.argumentAt(0).getDataType(), call.getDataType(),
                 MonotonicTimestampFunction.constantShift(arguments.constant(call.argumentAt(1))));
     }
-
 
     private static int invert(Interval io, long k, long shiftInputCeiling) {
         if (k == Numbers.LONG_NULL) {

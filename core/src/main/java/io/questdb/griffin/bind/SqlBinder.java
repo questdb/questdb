@@ -41,7 +41,6 @@ import io.questdb.griffin.ExpressionParser;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.PostOrderTreeTraversalAlgo;
-import io.questdb.griffin.PreparedFunctions;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlHints;
@@ -142,7 +141,6 @@ public final class SqlBinder implements Mutable {
             CharacterStore characterStore,
             PlanNodePools planNodePools,
             PlanTables planTables,
-            PreparedFunctions preparedFunctions,
             TableFunctionSources functionSources,
             BoundExpressionRewriter expressionRewriter,
             FunctionInstantiator functionInstantiator,
@@ -159,7 +157,7 @@ public final class SqlBinder implements Mutable {
         this.hintScopes = new ObjectPool<>(LowerCaseCharSequenceObjHashMap::new, 4, configuration.getSqlModelPoolCapacity());
         this.tmpOutputColumns = temporaries.newIntList();
         this.ctx = new BindContext(subqueryCompiler, functionParser, scopes, sqlNodePool, characterStore, emptySchema, planNodePools, planTables,
-                preparedFunctions, functionSources, expressionRewriter, functionInstantiator, traversalAlgo, planReadIds, temporaries);
+                functionSources, expressionRewriter, functionInstantiator, traversalAlgo, planReadIds, temporaries);
         this.expiryReadBinder = new ExpiryReadBinder(ctx, this, expiryPolicyParser);
         this.expiryPolicyBinder = new ExpiryPolicyBinder(ctx, this, expiryReadBinder, expiryPolicyParser, statementExpressionBinder);
         this.windowBinder = new WindowBinder(ctx, temporaries);

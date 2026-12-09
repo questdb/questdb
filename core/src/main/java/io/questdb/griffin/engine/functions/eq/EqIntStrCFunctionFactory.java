@@ -57,7 +57,7 @@ public class EqIntStrCFunctionFactory implements FunctionFactory {
         if (args.getQuick(1) instanceof ConstantExpression strExpr) {
             final CharSequence value = ColumnType.tagOf(strExpr.getDataType()) == ColumnType.CHAR
                     ? (strExpr.getCharValue() != 0 ? strExpr.getChars() : null)
-                    : strExpr.getText();
+                    : strExpr.getStr();
             if (value != null) {
                 try {
                     Numbers.parseInt(value);
@@ -76,19 +76,6 @@ public class EqIntStrCFunctionFactory implements FunctionFactory {
 
     @Override
     public boolean isBoolean() {
-        return true;
-    }
-
-    @Override
-    public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) {
-        final CharSequence value = args.getQuick(1).getStrA(null);
-        if (value != null) {
-            try {
-                Numbers.parseInt(value);
-            } catch (NumericException e) {
-                return false;
-            }
-        }
         return true;
     }
 

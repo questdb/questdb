@@ -84,21 +84,15 @@ public class FunctionFactoryDescriptorTest {
 
     @Test
     public void testArrayTraitDeclarations() throws SqlException {
-        final TreeSet<String> layoutSensitive = new TreeSet<>();
         final TreeSet<String> elementWise = new TreeSet<>();
         for (FunctionFactory factory : new FunctionFactoryCacheBuilder().scan(null).build()) {
             final FunctionFactoryDescriptor descriptor = new FunctionFactoryDescriptor(factory);
-            Assert.assertEquals(factory.isArrayColumnLayoutSensitive(), descriptor.isArrayColumnLayoutSensitive());
             Assert.assertEquals(factory.isArrayElementWiseScalar(), descriptor.isArrayElementWiseScalar());
-            if (factory.isArrayColumnLayoutSensitive()) {
-                layoutSensitive.add(factory.getSignature());
-            }
             if (factory.isArrayElementWiseScalar()) {
                 Assert.assertFalse(factory.getSignature(), factory.isGroupBy());
                 elementWise.add(factory.getSignature());
             }
         }
-        Assert.assertEquals("[[](D[]LV), [](D[]\u0394V), dim_length(D[]I)]", layoutSensitive.toString());
         Assert.assertEquals("[array_elem_avg(D[]V), array_elem_max(D[]V), array_elem_min(D[]V), array_elem_sum(D[]V)]", elementWise.toString());
     }
 
@@ -128,6 +122,53 @@ public class FunctionFactoryDescriptorTest {
                 "[EQUAL =, GREATER >, GREATER_OR_EQUAL >=, LESS <, LESS_OR_EQUAL <=, NOT_EQUAL !=, NOT_EQUAL <>]",
                 comparisons.toString()
         );
+    }
+
+    @Test
+    public void testDeclarativeContractsAcrossRegistry() throws SqlException {
+        final IntList argTypes = new IntList();
+        for (FunctionFactory factory : new FunctionFactoryCacheBuilder().scan(null).build()) {
+            final FunctionFactoryDescriptor descriptor = new FunctionFactoryDescriptor(factory);
+            if (factory.isCursor()) {
+                Assert.assertFalse(factory.getSignature(), factory.isGroupBy());
+                Assert.assertFalse(factory.getSignature(), factory.isWindow());
+                continue;
+            }
+            argTypes.clear();
+            for (int i = 0, n = descriptor.getSigArgCount(); i < n; i++) {
+                final int argWithFlags = descriptor.getArgTypeWithFlags(i);
+                final int tag = FunctionFactoryDescriptor.toTypeTag(argWithFlags);
+                if (tag == ColumnType.VAR_ARG) {
+                    continue;
+                }
+                final int type;
+                if (FunctionFactoryDescriptor.isArray(argWithFlags)) {
+                    type = tag == ColumnType.DOUBLE || tag == ColumnType.LONG
+                            ? ColumnType.encodeArrayType((short) tag, 1)
+                            : ColumnType.encodeArrayType(ColumnType.DOUBLE, 1);
+                } else {
+                    type = switch (tag) {
+                        case ColumnType.ARRAY -> ColumnType.encodeArrayType(ColumnType.DOUBLE, 1);
+                        case ColumnType.DECIMAL -> ColumnType.getDecimalType(10, 2);
+                        case ColumnType.GEOHASH -> ColumnType.getGeoHashTypeWithBits(20);
+                        case ColumnType.TIMESTAMP -> ColumnType.TIMESTAMP_MICRO;
+                        default -> tag;
+                    };
+                }
+                argTypes.add(type);
+            }
+            final int resultType = factory.getResultType(argTypes);
+            if (ColumnType.isCursor(resultType)) {
+                Assert.assertFalse(factory.getSignature(), factory.isGroupBy());
+                Assert.assertFalse(factory.getSignature(), factory.isWindow());
+            }
+            if (factory.isRandom()) {
+                Assert.assertTrue(
+                        "random factory must also be non-deterministic: " + factory.getSignature(),
+                        factory.isNonDeterministic()
+                );
+            }
+        }
     }
 
     @Test
@@ -335,7 +376,6 @@ public class FunctionFactoryDescriptorTest {
                     Assert.assertNotSame(conversion, variant);
                     Assert.assertEquals(conversion.getFactory().getSignature(), variant.getFactory().getSignature());
                     Assert.assertSame(variant, variant.getPolicyVariant());
-                    Assert.assertTrue(variant.isRelocatableScalar());
                 }
             }
         }
@@ -348,7 +388,6 @@ public class FunctionFactoryDescriptorTest {
             final FunctionFactoryDescriptor conversion = PolicyTextFunctionFactory.of(textType);
             Assert.assertEquals(textType, FunctionFactoryDescriptor.toTypeTag(conversion.getArgTypeWithFlags(0)));
             Assert.assertSame(conversion, conversion.getPolicyVariant());
-            Assert.assertTrue(conversion.isRelocatableScalar());
         }
     }
 

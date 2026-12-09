@@ -186,30 +186,6 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
     }
 
     /**
-     * Keeps a tick expression with date variables built: vetting it would compile it once more. The intervals the
-     * binder parsed need no vetting.
-     */
-    @Override
-    public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) throws SqlException {
-        final int listKind = listKind(args, argPositions);
-        if (listKind != LIST_CONSTANT) {
-            return listKind != LIST_INTERVAL;
-        }
-        final int keyType = args.getQuick(0).getType();
-        final IntervalSearch search = boundIntervalSearch(args, ColumnType.getTimestampType(keyType));
-        if (search != null) {
-            return search.getCompiledExpr() == null;
-        }
-        // the binder attaches the intervals of a single text, which only a call the legacy planner builds lacks, and the
-        // legacy planner constructs every call
-        assert !IntervalSearch.isSingleIntervalText(args.size(), args.getQuick(1).getType()) : "single interval text without its search";
-        final LongList values = VETTED_VALUES.get();
-        values.clear();
-        parseElements(keyType, args, argPositions, configuration, values, CONSTANT_TEXT_READER.get());
-        return true;
-    }
-
-    /**
      * A single STRING or VARCHAR text after the key is the interval text {@code ts IN '2024-01'} searches, and each text
      * element of a longer list may spell intervals too, see {@link IntervalSearch#parseElement}.
      */

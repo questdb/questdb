@@ -30,11 +30,14 @@ import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
 import io.questdb.griffin.engine.functions.ScalarSubQueryTimestampFunction;
-import io.questdb.griffin.engine.functions.columns.BindableColumn;
+import io.questdb.griffin.engine.functions.columns.ColumnFunction;
 import io.questdb.griffin.model.ScalarTimestampBoundHolder;
 import io.questdb.griffin.model.TimestampMonotonicInverter;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
+import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.Interval;
 import io.questdb.std.Misc;
@@ -87,10 +90,20 @@ public final class InstantiatedIntervalBounds implements IntervalBoundSource {
 
     @Override
     public int monotonicColumnId(BoundExpression operand, Function head) {
+        operand = LogicalPlans.skipIdentities(operand);
         while (head instanceof MonotonicTimestampFunction monotonic) {
+            if (!(operand instanceof FunctionExpression call)) {
+                return -1;
+            }
+            final int index = call.getTimestampArgumentIndex();
+            if (index < 0) {
+                return -1;
+            }
             head = monotonic.getTimestampArg();
+            operand = LogicalPlans.skipIdentities(call.argumentAt(index));
         }
-        return head instanceof BindableColumn column && ColumnType.isTimestamp(head.getType()) ? column.getColumnId() : -1;
+        return head instanceof ColumnFunction && ColumnType.isTimestamp(head.getType()) && operand instanceof ColumnExpression column
+                ? column.getColumnId() : -1;
     }
 
     @Override

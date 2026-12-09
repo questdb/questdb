@@ -4930,7 +4930,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                                 + "LIST (0s) AS h";
                         TestWorkerCloneFunctionFactory.arm(-500);
                         try (RecordCursorFactory factory = engine.select(query, context)) {
-                            Assert.assertEquals(hasMultipleSlaves ? 12 : 6, TestWorkerCloneFunctionFactory.created());
+                            Assert.assertEquals(hasMultipleSlaves ? 10 : 5, TestWorkerCloneFunctionFactory.created());
                             final MemoryTracker tracker;
                             try (RecordCursor cursor = factory.getCursor(context)) {
                                 tracker = context.getMemoryTracker();

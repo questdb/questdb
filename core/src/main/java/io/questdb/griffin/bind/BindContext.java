@@ -26,7 +26,6 @@ package io.questdb.griffin.bind;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.RecordSinkFactory;
-import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.CharacterStore;
 import io.questdb.griffin.CharacterStoreEntry;
 import io.questdb.griffin.CompilerTemporaries;
@@ -36,7 +35,6 @@ import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.PostOrderTreeTraversalAlgo;
-import io.questdb.griffin.PreparedFunctions;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlKeywords;
@@ -107,7 +105,6 @@ final class BindContext implements Mutable {
     final PlanNodePools planNodes;
     final PlanReadIds planReadIds;
     final PlanTables planTables;
-    final PreparedFunctions preparedFunctions;
     final ObjectPool<ExpressionNode> syntheticNodes;
     /**
      * The objects the statement names besides the tables it binds, each as the statement writes it: the views it
@@ -155,7 +152,6 @@ final class BindContext implements Mutable {
             OutputSchema emptySchema,
             PlanNodePools planNodes,
             PlanTables planTables,
-            PreparedFunctions preparedFunctions,
             TableFunctionSources functionSources,
             BoundExpressionRewriter expressionRewriter,
             FunctionInstantiator functionInstantiator,
@@ -169,7 +165,6 @@ final class BindContext implements Mutable {
         this.emptySchema = emptySchema;
         this.planNodes = planNodes;
         this.planTables = planTables;
-        this.preparedFunctions = preparedFunctions;
         this.syntheticNodes = new ObjectPool<>(ExpressionNode.FACTORY, 32, planNodes.minRetainedExpressions);
         this.windowSyntax = new ObjectPool<>(WindowExpression.FACTORY, 4, planNodes.minRetainedExpressions);
         this.functionSources = functionSources;
@@ -666,17 +661,6 @@ final class BindContext implements Mutable {
     }
 
     /**
-     * The function binding built for the bound root, which the preparations own until code generation adopts it.
-     */
-    Function preparedRoot(BoundExpression root) {
-        final PreparedFunctions.Entry entry = preparedFunctions.findOwned(root);
-        if (entry == null) {
-            throw new IllegalStateException("bound root has no prepared function");
-        }
-        return preparedFunctions.root(entry);
-    }
-
-    /**
      * A bare name of a select list that no column matches reads as a call to the zero-argument function of that name
      * in the SQL of a regular view inlined into the query, so that the view means the same wherever it is read. In the
      * query's own text it does only while the context allows it, and stays a column reference otherwise, which fails to
@@ -854,19 +838,14 @@ final class BindContext implements Mutable {
         }
         boolean isRowCount = false;
         if (hasNonNullRowCountOverload(call.token) && isInputFree(call.rhs)) {
-            final int mark = preparedFunctions.mark();
-            try {
-                final BoundExpression argument = call.paramCount == 0 ? null : functionBinder.bind(call.rhs, emptySchema, null, executionContext);
-                if (argument != null && ColumnType.isBoolean(argument.getDataType())) {
-                    isRowCount = argument instanceof ConstantExpression;
-                } else {
-                    final FunctionExpression count = call.windowExpression == null
-                            ? functionBinder.bindAggregate(call, emptySchema, null, executionContext)
-                            : bindOverAllRows(call, executionContext);
-                    isRowCount = argument == null ? count.isRowCount() : isNonNullCount(count, executionContext);
-                }
-            } finally {
-                preparedFunctions.closeSince(mark, null);
+            final BoundExpression argument = call.paramCount == 0 ? null : functionBinder.bind(call.rhs, emptySchema, null, executionContext);
+            if (argument != null && ColumnType.isBoolean(argument.getDataType())) {
+                isRowCount = argument instanceof ConstantExpression;
+            } else {
+                final FunctionExpression count = call.windowExpression == null
+                        ? functionBinder.bindAggregate(call, emptySchema, null, executionContext)
+                        : bindOverAllRows(call, executionContext);
+                isRowCount = argument == null ? count.isRowCount() : isNonNullCount(count, executionContext);
             }
         }
         rowCountCalls.add(call);

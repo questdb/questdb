@@ -128,18 +128,6 @@ public class TimestampAddFunctionFactory implements FunctionFactory, MonotonicTi
     }
 
     @Override
-    public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) throws SqlException {
-        final Function periodFunc = args.getQuick(0);
-        if (periodFunc.isConstant()) {
-            addMethod(periodFunc.getChar(null), ColumnType.getImplicitTimestampType(args.getQuick(2).getType()), argPositions.getQuick(0));
-            if (args.getQuick(1).isConstant()) {
-                constantStride(args.getQuick(1), argPositions.getQuick(1));
-            }
-        }
-        return true;
-    }
-
-    @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) throws SqlException {
         Function periodFunc = args.getQuick(0);
         Function strideFunc = args.getQuick(1);

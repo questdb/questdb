@@ -70,7 +70,7 @@ public class PgDatabaseFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) {
-        return new CursorFunction(new PgDatabaseRecordCursorFactory());
+        return new CursorFunction(new PgDatabaseRecordCursorFactory(), true);
     }
 
     private static class PgDatabaseRecord implements Record {

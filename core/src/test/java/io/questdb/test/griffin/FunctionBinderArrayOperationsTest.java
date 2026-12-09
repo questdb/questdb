@@ -351,9 +351,9 @@ public class FunctionBinderArrayOperationsTest extends AbstractCairoTest {
                             binary(name, unary(name, literal()), literal()), input, null, sqlExecutionContext));
                     Assert.assertEquals(0, constructions[0]);
                     Assert.assertFalse(((FunctionExpression) binder.bindGroupByExpression(binary(name, literal(), literal()), input, null, sqlExecutionContext)).isAggregate());
-                    Assert.assertEquals(1, constructions[0]);
+                    Assert.assertEquals(0, constructions[0]);
                     Assert.assertTrue(((FunctionExpression) binder.bindGroupByExpression(unary(name, literal()), input, null, sqlExecutionContext)).isAggregate());
-                    Assert.assertEquals(2, constructions[0]);
+                    Assert.assertEquals(0, constructions[0]);
                     binder.clear();
                 }
             }

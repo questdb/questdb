@@ -174,6 +174,11 @@ public final class SymbolFunctionMemoizer extends SymbolFunction implements Memo
     }
 
     @Override
+    public boolean supportsParallelism() {
+        return fn.supportsParallelism();
+    }
+
+    @Override
     public boolean supportsRandomAccess() {
         return fn.supportsRandomAccess();
     }

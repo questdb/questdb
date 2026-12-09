@@ -56,7 +56,7 @@ public class ToDateFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) throws SqlException {
-        final CharSequence pattern = ((ConstantExpression) args.getQuick(1)).getText();
+        final CharSequence pattern = ((ConstantExpression) args.getQuick(1)).getStr();
         if (pattern == null) {
             throw SqlException.$(argPositions.getQuick(1), "pattern is required");
         }
@@ -72,12 +72,6 @@ public class ToDateFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return "to_date(Ss)";
-    }
-
-    @Override
-    public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) throws SqlException {
-        DateFormatFactory.INSTANCE.get(pattern(args.getQuick(1), argPositions));
-        return true;
     }
 
     @Override

@@ -192,7 +192,7 @@ public abstract class AbstractWindowFunctionFactory implements FunctionFactory {
         return switch (ColumnType.tagOf(constant.getDataType())) {
             case ColumnType.NULL -> null;
             case ColumnType.CHAR -> constant.getCharValue() == 0 ? null : constant.getChars();
-            default -> constant.getText();
+            default -> constant.getStr();
         };
     }
 

@@ -47,11 +47,6 @@ public class PowDoubleFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) {
-        return true;
-    }
-
-    @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration1, SqlExecutionContext sqlExecutionContext) {
         return new Func(args.getQuick(0), args.getQuick(1));
     }

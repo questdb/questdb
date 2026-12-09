@@ -58,7 +58,9 @@ public class TimestampSequenceFunctionFactory implements FunctionFactory {
             BindCallContext bindContext
     ) {
         if (args.getQuick(0) instanceof ConstantExpression c
-                && MicrosTimestampDriver.INSTANCE.from(c.getLongValue(), c.getDataType()) == Numbers.LONG_NULL) {
+                && (c.getDataType() == ColumnType.NULL
+                || c.getDataType() == ColumnType.INT && c.getIntValue() == Numbers.INT_NULL
+                || MicrosTimestampDriver.INSTANCE.from(c.getLongValue(), c.getDataType()) == Numbers.LONG_NULL)) {
             return bindContext.nullConstant(ColumnType.TIMESTAMP_MICRO, position);
         }
         return null;
@@ -160,6 +162,11 @@ public class TimestampSequenceFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean isRandom() {
+            return longIncrement.isRandom();
+        }
+
+        @Override
         public void offerStateTo(Function that) {
             if (that instanceof TimestampSequenceFunction other) {
                 longIncrement.offerStateTo(other.longIncrement);
@@ -169,6 +176,11 @@ public class TimestampSequenceFunctionFactory implements FunctionFactory {
         @Override
         public boolean shouldMemoize() {
             return true;
+        }
+
+        @Override
+        public boolean supportsParallelism() {
+            return longIncrement.supportsParallelism();
         }
 
         @Override
@@ -231,11 +243,21 @@ public class TimestampSequenceFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean isRandom() {
+            return start.isRandom() || longIncrement.isRandom();
+        }
+
+        @Override
         public void offerStateTo(Function that) {
             if (that instanceof TimestampSequenceVariableFunction other) {
                 start.offerStateTo(other.start);
                 longIncrement.offerStateTo(other.longIncrement);
             }
+        }
+
+        @Override
+        public boolean supportsParallelism() {
+            return start.supportsParallelism() && longIncrement.supportsParallelism();
         }
 
         @Override

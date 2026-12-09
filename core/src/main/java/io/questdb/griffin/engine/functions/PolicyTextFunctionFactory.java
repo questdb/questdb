@@ -44,7 +44,7 @@ import io.questdb.std.Transient;
 
 /**
  * The conversion of the text an EXPIRE ROWS policy passes to a parameter of another type, which
- * {@link io.questdb.griffin.FunctionResolver#convertPolicyText} performs and the bound tree records as a call of the
+ * {@link io.questdb.griffin.FunctionResolver#convertPolicyTextBound} performs and the bound tree records as a call of the
  * descriptor {@link #of} gives over the text and the type the parameter receives it as. Each descriptor declares the
  * type of the text it converts: STRING, VARCHAR or SYMBOL. The cache does not register the factory, so SQL cannot call
  * it.

@@ -65,11 +65,6 @@ public class ToNanoTimestampVCFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) throws SqlException {
-        return ToTimestampVCFunctionFactory.isDeferrable(args, argPositions, ColumnType.TIMESTAMP_NANO);
-    }
-
-    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,

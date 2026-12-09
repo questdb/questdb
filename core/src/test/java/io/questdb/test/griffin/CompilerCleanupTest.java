@@ -26,11 +26,11 @@ package io.questdb.test.griffin;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
-import io.questdb.cairo.pool.SqlCompilerPool;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.SqlCompiler;
@@ -41,6 +41,7 @@ import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.IntFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.math.AddIntFunctionFactory;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.ObjList;
@@ -48,6 +49,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -90,27 +92,27 @@ public class CompilerCleanupTest extends AbstractCairoTest {
                 try (SqlCompilerImpl compiler = new SqlCompilerImpl(statementEngine)) {
                     assertRejected(compiler, executionContext,
                             "INSERT INTO lp_target (id) SELECT id,ts FROM lp_source WHERE id+1>0",
-                            "column count mismatch", counts, 1);
+                            "column count mismatch", counts);
                     assertRejected(compiler, executionContext,
                             "UPDATE lp_source SET missing=id WHERE id+1>0",
-                            "Invalid column", counts, 2);
+                            "Invalid column", counts);
                     // Binding and INSERT authorization succeeded; this rejection occurs in
                     // compileUsingModel, after the model-validation catch has already returned.
                     assertRejected(compiler, executionContext,
                             "INSERT INTO lp_view SELECT id,ts FROM lp_source WHERE id+1>0",
-                            "cannot modify view", counts, 3);
+                            "cannot modify view", counts);
 
                     try (RecordCursorFactory factory = compiler.compile(
                             "SELECT id FROM lp_source WHERE id+1>0", executionContext
                     ).getRecordCursorFactory()) {
-                        Assert.assertEquals(4, counts[0]);
-                        Assert.assertEquals(3, counts[1]);
+                        Assert.assertEquals(1, counts[0]);
+                        Assert.assertEquals(0, counts[1]);
                         assertFactory(factory).withContext(executionContext).inferRandomAccess().inferTimestamp()
                                 .sizeMayVary().returns("id\n1\n");
                     }
-                    Assert.assertEquals(4, counts[1]);
+                    Assert.assertEquals(1, counts[1]);
                 }
-                Assert.assertEquals(4, counts[1]);
+                Assert.assertEquals(1, counts[1]);
             }
         });
     }
@@ -120,8 +122,7 @@ public class CompilerCleanupTest extends AbstractCairoTest {
             SqlExecutionContext executionContext,
             String sql,
             String error,
-            int[] counts,
-            int expectedCount
+            int[] counts
     ) throws SqlException {
         try {
             compiler.compile(sql, executionContext);
@@ -129,9 +130,9 @@ public class CompilerCleanupTest extends AbstractCairoTest {
         } catch (SqlException e) {
             TestUtils.assertContains(e.getFlyweightMessage(), error);
         }
-        // Check before another compile/clear/close can release a stranded preparation.
-        Assert.assertEquals(expectedCount, counts[0]);
-        Assert.assertEquals(expectedCount, counts[1]);
+        // Rejected statements construct no functions during binding and leave nothing open.
+        Assert.assertEquals(0, counts[0]);
+        Assert.assertEquals(0, counts[1]);
     }
 
     private static void trackAddIntResults(CairoEngine engine, int[] counts) throws SqlException {
@@ -141,8 +142,24 @@ public class CompilerCleanupTest extends AbstractCairoTest {
             if (original.getClass() == AddIntFunctionFactory.class) {
                 final FunctionFactory tracking = new FunctionFactory() {
                     @Override
+                    public @Nullable BoundExpression bindCall(
+                            int position,
+                            ObjList<BoundExpression> args,
+                            IntList argPositions,
+                            CairoConfiguration configuration,
+                            BindCallContext bindContext
+                    ) throws SqlException {
+                        return original.bindCall(position, args, argPositions, configuration, bindContext);
+                    }
+
+                    @Override
                     public Constness getConstness() {
                         return original.getConstness();
+                    }
+
+                    @Override
+                    public int getResultType(IntList argTypes) {
+                        return original.getResultType(argTypes);
                     }
 
                     @Override

@@ -62,7 +62,7 @@ public class EqStrCharFunctionFactory implements FunctionFactory {
         if (strExpr instanceof ConstantExpression strConst && !(charExpr instanceof ConstantExpression)) {
             final CharSequence str = ColumnType.tagOf(strConst.getDataType()) == ColumnType.CHAR
                     ? (strConst.getCharValue() != 0 ? strConst.getChars() : null)
-                    : strConst.getText();
+                    : strConst.getStr();
             if (str != null && str.length() != 1) {
                 return bindContext.nextConstant().ofBoolean(false, position);
             }

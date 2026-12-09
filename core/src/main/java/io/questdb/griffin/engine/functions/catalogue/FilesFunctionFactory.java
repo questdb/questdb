@@ -64,8 +64,8 @@ public class FilesFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public boolean isCursor() {
-        return true;
+    public int getResultType(IntList argTypes) {
+        return ColumnType.CURSOR;
     }
 
     @Override
@@ -86,7 +86,7 @@ public class FilesFunctionFactory implements FunctionFactory {
         if (Chars.isBlank(root)) {
             throw SqlException.$(position, "root path must be non-empty");
         }
-        final Function result = new CursorFunction(new FilesRecordCursorFactory(configuration, root));
+        final Function result = new CursorFunction(new FilesRecordCursorFactory(configuration, root), true);
         Misc.freeObjList(args);
         return result;
     }

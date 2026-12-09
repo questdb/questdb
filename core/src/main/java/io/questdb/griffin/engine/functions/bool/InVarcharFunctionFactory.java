@@ -96,15 +96,6 @@ public class InVarcharFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) throws SqlException {
-        if (args.size() == 1) {
-            return false;
-        }
-        isConstantList(args, argPositions);
-        return true;
-    }
-
-    @Override
     public boolean isMembershipTest() {
         return true;
     }

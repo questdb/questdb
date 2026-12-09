@@ -209,7 +209,7 @@ public class FunctionBinderWideCastTest extends AbstractCairoTest {
                     for (boolean swapped : new boolean[]{false, true}) {
                         final String sql = swapped ? "'invalid uuid'" + op + operand : operand + op + "'invalid uuid'";
                         final BoundExpression expression = binder.bind(compiler.parseExpression(sql), input, null, sqlExecutionContext);
-                        Assert.assertTrue(allocated[0]);
+                        Assert.assertFalse(allocated[0]);
                         Assert.assertTrue(expression instanceof ConstantExpression);
                         Assert.assertEquals(before, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_FUNC_RSS));
                         try (Function owner = binder.instantiate(expression, new OutputSchema(), sqlExecutionContext)) {

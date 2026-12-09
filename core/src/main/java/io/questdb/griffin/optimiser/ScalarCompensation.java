@@ -501,13 +501,13 @@ final class ScalarCompensation implements Mutable {
                 final BoundExpression second = reading == BoundReading.CHECKED ? limitBound(reading, hi, Numbers.LONG_NULL, input) : hi;
                 final BoundExpression lower = context.bindCall("<", position, context.bindCall("least", position, first, second, input), rank, input);
                 final BoundExpression greatest = context.bindCall("greatest", position, context.getRewriter().copy(first), context.getRewriter().copy(second), input);
-                final BoundExpression upper = context.bindCall(">=", position, greatest, rank, input);
+                final BoundExpression upper = context.bindCall(">=", position, greatest, context.getRewriter().copy(rank), input);
                 return context.getRewriter().combineConjunction(lower, upper, position);
             }
             final boolean isDescending = lo instanceof ConstantExpression first && hi instanceof ConstantExpression second
                     && LimitBounds.isDescending(LogicalPlans.limitValue(first), LogicalPlans.limitValue(second));
-            final BoundExpression upper = isNegativeConstant(hi) ? tailComparison(">=", hi, rank, size, input)
-                    : limitComparison(">=", reading, isDescending ? lo : hi, 0, rank, input);
+            final BoundExpression upper = isNegativeConstant(hi) ? tailComparison(">=", hi, context.getRewriter().copy(rank), size, input)
+                    : limitComparison(">=", reading, isDescending ? lo : hi, 0, context.getRewriter().copy(rank), input);
             return context.getRewriter().combineConjunction(limitComparison("<", reading, isDescending ? hi : lo, 0, rank, input), upper, position);
         }
         long second = 0;

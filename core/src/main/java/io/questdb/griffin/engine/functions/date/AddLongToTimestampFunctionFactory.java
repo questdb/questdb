@@ -72,11 +72,6 @@ public class AddLongToTimestampFunctionFactory implements FunctionFactory, Monot
     }
 
     @Override
-    public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) {
-        return true;
-    }
-
-    @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         Function arg = args.getQuick(0);
         return new AddLongFunc(arg, args.getQuick(1), ColumnType.getTimestampType(arg.getType()));
@@ -88,7 +83,6 @@ public class AddLongToTimestampFunctionFactory implements FunctionFactory, Monot
                 && preservesOrder(call.argumentAt(0).getDataType(), call.getDataType(),
                 MonotonicTimestampFunction.constantShift(arguments.constant(call.argumentAt(1))));
     }
-
 
     private static int invert(Interval io, long k, long shiftInputCeiling) {
         if (k == Numbers.LONG_NULL) {

@@ -39,6 +39,7 @@ import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf16Sink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
+import io.questdb.std.str.Utf8StringSink;
 import io.questdb.std.str.Utf8s;
 
 /**
@@ -47,6 +48,7 @@ import io.questdb.std.str.Utf8s;
 public final class ConstantExpression extends BoundExpression {
     public static final ObjectFactory<ConstantExpression> FACTORY = ConstantExpression::new;
     private final StringSink decodedText = new StringSink();
+    private final Utf8StringSink decodedUtf8 = new Utf8StringSink();
     private final Long256Impl long256 = new Long256Impl();
     private RequirementFact administrativeFact;
     private long hh;
@@ -147,7 +149,7 @@ public final class ConstantExpression extends BoundExpression {
     }
 
     public int getIntValue() {
-        return (int) longValue;
+        return getDataType() == ColumnType.NULL ? Numbers.INT_NULL : (int) longValue;
     }
 
     public long getIntervalHi() {
@@ -195,6 +197,23 @@ public final class ConstantExpression extends BoundExpression {
      */
     public FunctionExpression getSource() {
         return source;
+    }
+
+    /**
+     * The UTF-16 text of a STRING, SYMBOL, VARCHAR or non-zero CHAR constant, matching
+     * {@link io.questdb.cairo.sql.Function#getStrA}; null for a NULL value, a zero CHAR, or any other type.
+     */
+    public CharSequence getStr() {
+        if (ColumnType.tagOf(getDataType()) == ColumnType.CHAR) {
+            final char c = (char) longValue;
+            if (c == 0) {
+                return null;
+            }
+            decodedText.clear();
+            decodedText.put(c);
+            return decodedText;
+        }
+        return getText();
     }
 
     public String getStrValue() {
@@ -246,6 +265,35 @@ public final class ConstantExpression extends BoundExpression {
     public CharSequence getTimestampText() {
         assert ColumnType.isTimestamp(getDataType());
         return (CharSequence) value;
+    }
+
+    /**
+     * The UTF-8 bytes of a VARCHAR, STRING, SYMBOL or non-zero CHAR constant, matching
+     * {@link io.questdb.cairo.sql.Function#getVarcharA}; null for a NULL value, a zero CHAR, or any other type.
+     */
+    public Utf8Sequence getUtf8() {
+        return switch (ColumnType.tagOf(getDataType())) {
+            case ColumnType.VARCHAR -> (Utf8Sequence) value;
+            case ColumnType.STRING, ColumnType.SYMBOL -> {
+                final String s = (String) value;
+                if (s == null) {
+                    yield null;
+                }
+                decodedUtf8.clear();
+                decodedUtf8.put(s);
+                yield decodedUtf8;
+            }
+            case ColumnType.CHAR -> {
+                final char c = (char) longValue;
+                if (c == 0) {
+                    yield null;
+                }
+                decodedUtf8.clear();
+                decodedUtf8.put(c);
+                yield decodedUtf8;
+            }
+            default -> null;
+        };
     }
 
     public Utf8Sequence getVarcharValue() {

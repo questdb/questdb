@@ -28,7 +28,6 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.SqlException;
-import io.questdb.griffin.engine.functions.columns.BindableColumn;
 import io.questdb.griffin.engine.functions.columns.CharColumn;
 import io.questdb.griffin.engine.functions.columns.ColumnFunction;
 import io.questdb.std.str.Utf8Sequence;
@@ -38,7 +37,7 @@ import org.junit.Test;
 public class CharColumnTest {
 
     @Test
-    public void testBindableAndBuiltColumnsAgreeOnThreadSafety() throws SqlException {
+    public void testBuiltColumnsAgreeOnThreadSafety() throws SqlException {
         final int[] types = {
                 ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.INT, ColumnType.LONG,
                 ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.STRING,
@@ -48,10 +47,9 @@ public class CharColumnTest {
         };
         for (int type : types) {
             final boolean isThreadSafe = ColumnFunction.isThreadSafeType(type);
-            Assert.assertEquals(ColumnType.nameOf(type), isThreadSafe, BindableColumn.newInstance(1, type, false).isThreadSafe());
             Assert.assertEquals(ColumnType.nameOf(type), isThreadSafe, FunctionResolver.createColumn(0, 0, type, false).isThreadSafe());
         }
-        Assert.assertFalse(BindableColumn.newInstance(1, ColumnType.CHAR, false).isThreadSafe());
+        Assert.assertFalse(FunctionResolver.createColumn(0, 0, ColumnType.CHAR, false).isThreadSafe());
     }
 
     @Test

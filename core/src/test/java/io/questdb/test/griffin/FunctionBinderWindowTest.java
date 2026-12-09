@@ -115,9 +115,7 @@ public class FunctionBinderWindowTest extends AbstractCairoTest {
                         try {
                             configure(new VirtualRecord(prototypePartition), ignoreNulls, WindowExpression.FRAMING_ROWS, 0, 0);
                             final FunctionExpression expression = binder.bindWindow(window, input, null, sqlExecutionContext);
-                            if (!name.equals("last_value") || ignoreNulls) {
-                                Assert.assertNull(prototypePartition.getQuick(0));
-                            }
+                            Assert.assertNotNull(prototypePartition.getQuick(0));
                             final ObjList<Function> runtimePartition = new ObjList<>();
                             runtimePartition.add(binder.instantiate(partition, input, metadata, sqlExecutionContext));
                             try {
@@ -245,11 +243,11 @@ public class FunctionBinderWindowTest extends AbstractCairoTest {
                     Assert.assertTrue(expression.isWindow());
                     Assert.assertFalse(expression.isAggregate());
                     final int constructionCount = isComputedArgument ? 2 : 1;
-                    Assert.assertEquals(constructionCount, constructions.size());
+                    Assert.assertEquals(0, constructions.size());
                     try (WindowFunction owner = binder.instantiateWindow(expression, pruned, metadata(false), sqlExecutionContext);
                          WindowFunction worker = binder.instantiateWindow(expression, full, metadata(true), sqlExecutionContext)) {
-                        Assert.assertEquals(3 * constructionCount, constructions.size());
-                        Assert.assertNotSame(constructions.getQuick(constructionCount - 1), owner);
+                        Assert.assertEquals(2 * constructionCount, constructions.size());
+                        Assert.assertSame(constructions.getQuick(constructionCount - 1), owner);
                         Assert.assertNotSame(owner, worker);
                         binder.clear();
                         parser.clear();

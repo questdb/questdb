@@ -66,7 +66,7 @@ public class TimestampAddWithTimezoneFunctionFactory implements FunctionFactory,
     ) throws SqlException {
         if (args.getQuick(0) instanceof ConstantExpression periodConst && args.getQuick(3) instanceof ConstantExpression tzConst) {
             final int timestampType = ColumnType.getImplicitTimestampType(args.getQuick(2).getDataType());
-            final CharSequence timezone = tzConst.getText();
+            final CharSequence timezone = tzConst.getStr();
             if (timezone == null) {
                 throw SqlException.$(argPositions.getQuick(3), "NULL timezone");
             }

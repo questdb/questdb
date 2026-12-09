@@ -76,11 +76,6 @@ public class MulIntFunctionFactory implements FunctionFactory, ArithmeticFunctio
     }
 
     @Override
-    public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) {
-        return !args.getQuick(0).isNullConstant() && !args.getQuick(1).isNullConstant();
-    }
-
-    @Override
     public Function newInstance(
             int position,
             @Transient ObjList<Function> args,

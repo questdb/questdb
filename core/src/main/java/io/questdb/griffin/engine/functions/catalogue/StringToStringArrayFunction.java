@@ -46,7 +46,7 @@ public class StringToStringArrayFunction extends StrArrayFunction implements Fun
     private final ObjList<CharSequence> items = new ObjList<>();
     private final StringSink sink = new StringSink();
 
-    public static void validate(int position, CharSequence type) throws SqlException {
+    public static int validate(int position, CharSequence type) throws SqlException {
         if (type == null) {
             throw SqlException.$(position, "NULL is not allowed");
         }
@@ -134,6 +134,7 @@ public class StringToStringArrayFunction extends StrArrayFunction implements Fun
                 throw SqlException.$(position, "unexpected character after '}'");
             }
         }
+        return itemCount;
     }
 
     private static int findArrayOpeningBracketIndexStatic(int position, CharSequence type) throws SqlException {

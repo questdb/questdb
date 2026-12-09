@@ -32,6 +32,7 @@ import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.FunctionFactoryDescriptor;
@@ -44,12 +45,10 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.IntFunction;
-import io.questdb.griffin.engine.functions.TernaryFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.bool.OrFunctionFactory;
-import io.questdb.griffin.engine.functions.columns.BindableColumn;
 import io.questdb.griffin.engine.functions.columns.ColumnFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.functions.constants.IntConstant;
@@ -151,13 +150,13 @@ public class FunctionBinderTest extends AbstractCairoTest {
                 final BoundExpression expression = binder.bind(binary("=", 5,
                                 binary("&", 2, literal("t.i", 0), constant("7", 4)), constant("3", 7)),
                         original, "t", sqlExecutionContext);
-                Assert.assertEquals(2, constructions[0]);
+                Assert.assertEquals(0, constructions[0]);
                 final FunctionExpression call = (FunctionExpression) expression;
                 TestUtils.assertEquals("=(II)", call.getSignature());
                 Assert.assertEquals(2, call.getArgumentPosition(0));
                 Assert.assertEquals(7, call.getArgumentPosition(1));
                 Assert.assertEquals(27, ((ColumnExpression) ((FunctionExpression) call.argumentAt(0)).argumentAt(0)).getColumnId());
-                try (Function function = binder.instantiate(expression, pruned)) {
+                try (Function function = binder.instantiate(expression, pruned, sqlExecutionContext)) {
                     Assert.assertSame(constructed.getQuick(1), function);
                     Assert.assertEquals(2, constructions[0]);
                     binder.clear();
@@ -205,7 +204,12 @@ public class FunctionBinderTest extends AbstractCairoTest {
                 Assert.assertEquals(0, constructions[0]);
                 final FunctionExpression retry = binder.bindAggregate(unary("sum", 3, literal("i", 7)), input, null, sqlExecutionContext);
                 Assert.assertTrue(retry.isAggregate());
-                Assert.assertEquals(1, constructions[0]);
+                Assert.assertEquals(0, constructions[0]);
+                final GenericRecordMetadata meta = new GenericRecordMetadata();
+                meta.add(new TableColumnMetadata("i", ColumnType.INT));
+                try (Function ignored = binder.instantiateAggregate(retry, input, meta, sqlExecutionContext)) {
+                    Assert.assertEquals(1, constructions[0]);
+                }
             }
         });
     }
@@ -235,8 +239,7 @@ public class FunctionBinderTest extends AbstractCairoTest {
             try (FunctionBindingHarness binder = new FunctionBindingHarness(engine, parser)) {
                 final FunctionExpression expression = binder.bindAggregate(unary("sum", 0, literal("i", 4)),
                         original, "t", sqlExecutionContext);
-                Assert.assertEquals(1, constructed.size());
-                Assert.assertFalse(((UnaryFunction) constructed.getQuick(0)).getArg() instanceof ColumnFunction);
+                Assert.assertEquals(0, constructed.size());
                 try (
                         Function first = binder.instantiateAggregate(expression, pruned, metadata, sqlExecutionContext);
                         Function second = binder.instantiateAggregate(expression, original, originalMetadata, sqlExecutionContext);
@@ -258,17 +261,11 @@ public class FunctionBinderTest extends AbstractCairoTest {
                         };
                         SimpleMapValue values = new SimpleMapValue(2)
                 ) {
-                    Assert.assertEquals(3, constructed.size());
-                    Assert.assertSame(constructed.getQuick(1), first);
-                    Assert.assertSame(constructed.getQuick(2), second);
+                    Assert.assertEquals(2, constructed.size());
+                    Assert.assertSame(constructed.getQuick(0), first);
+                    Assert.assertSame(constructed.getQuick(1), second);
                     Assert.assertEquals(0, ((ColumnFunction) ((UnaryFunction) first).getArg()).getColumnIndex());
                     Assert.assertEquals(1, ((ColumnFunction) ((UnaryFunction) second).getArg()).getColumnIndex());
-                    try {
-                        binder.instantiate(expression, pruned);
-                        Assert.fail("unused preparation still owned after final-layout reconstruction");
-                    } catch (IllegalStateException e) {
-                        TestUtils.assertContains(e.getMessage(), "bound function is not owned");
-                    }
                     final GroupByFunction firstAggregate = (GroupByFunction) first;
                     final GroupByFunction secondAggregate = (GroupByFunction) second;
                     final ArrayColumnTypes valueTypes = new ArrayColumnTypes();
@@ -514,7 +511,7 @@ public class FunctionBinderTest extends AbstractCairoTest {
                 Assert.assertTrue(identity instanceof ColumnExpression);
                 Assert.assertFalse(((ColumnExpression) identity).isDirectReference());
                 Assert.assertEquals(0, identity.getPosition());
-                try (Function function = binder.instantiate(identity, input)) {
+                try (Function function = binder.instantiate(identity, input, sqlExecutionContext)) {
                     Assert.assertEquals(4, function.getInt(intRecord(4)));
                 }
                 for (String type : new String[]{"int", "long", "float", "double"}) {
@@ -548,14 +545,14 @@ public class FunctionBinderTest extends AbstractCairoTest {
             try (FunctionBindingHarness binder = new FunctionBindingHarness(engine, parser)) {
                 final FunctionExpression original = (FunctionExpression) binder.bind(binary("<=", 6,
                         binary("&", 3, literal("alias", 0), constant("7", 5)), constant("3", 9)), consumerInput, "t", sqlExecutionContext);
-                Assert.assertEquals(2, constructions[0]);
+                Assert.assertEquals(0, constructions[0]);
                 final FunctionExpression copy = (FunctionExpression) binder.getRewriter().copyRemappedColumns(original, columnIds);
                 Assert.assertNotSame(original, copy);
                 Assert.assertNotSame(original.argumentAt(1), copy.argumentAt(1));
                 Assert.assertEquals(20, ((ColumnExpression) ((FunctionExpression) original.argumentAt(0)).argumentAt(0)).getColumnId());
                 Assert.assertEquals(7, ((ColumnExpression) ((FunctionExpression) copy.argumentAt(0)).argumentAt(0)).getColumnId());
                 try (Function function = binder.instantiate(copy, input, sqlExecutionContext)) {
-                    Assert.assertEquals(4, constructions[0]);
+                    Assert.assertEquals(2, constructions[0]);
                     Assert.assertTrue(function.getBool(intRecord(3)));
                     Assert.assertFalse(function.getBool(intRecord(4)));
                 }
@@ -589,10 +586,10 @@ public class FunctionBinderTest extends AbstractCairoTest {
             try (FunctionBindingHarness binder = new FunctionBindingHarness(engine, parser)) {
                 final FunctionExpression original = (FunctionExpression) binder.bind(binary("<=", 6,
                         binary("&", 3, literal("alias", 0), constant("7", 5)), constant("3", 9)), consumerInput, "t", sqlExecutionContext);
-                Assert.assertEquals(2, constructions[0]);
-                Assert.assertSame(original, binder.getRewriter().remapColumns(original, columnIds, consumerInput));
+                Assert.assertEquals(0, constructions[0]);
+                Assert.assertSame(original, binder.getRewriter().remapColumns(original, columnIds));
                 columnIds.put(20, 7);
-                final FunctionExpression replacement = (FunctionExpression) binder.getRewriter().remapColumns(original, columnIds, input);
+                final FunctionExpression replacement = (FunctionExpression) binder.getRewriter().remapColumns(original, columnIds);
                 Assert.assertNotSame(original, replacement);
                 Assert.assertSame(original.argumentAt(1), replacement.argumentAt(1));
                 Assert.assertEquals(20, ((ColumnExpression) ((FunctionExpression) original.argumentAt(0)).argumentAt(0)).getColumnId());
@@ -661,6 +658,11 @@ public class FunctionBinderTest extends AbstractCairoTest {
                     }
 
                     @Override
+                    public int getResultType(IntList argTypes) {
+                        return ColumnType.BOOLEAN;
+                    }
+
+                    @Override
                     public String getSignature() {
                         return name + "()";
                     }
@@ -698,7 +700,7 @@ public class FunctionBinderTest extends AbstractCairoTest {
                             Assert.assertTrue(predicate instanceof FunctionExpression lt && "<".contentEquals(lt.getName()));
                             Assert.assertNull(RequirementFact.firstAdministrative(predicate));
                         }
-                        try (Function function = binder.instantiate(predicate, input)) {
+                        try (Function function = binder.instantiate(predicate, input, sqlExecutionContext)) {
                             Assert.assertTrue(function.getBool(numericRecord(ColumnType.LONG, 0, 4)));
                             Assert.assertFalse(function.getBool(numericRecord(ColumnType.LONG, 0, 6)));
                         }
@@ -730,9 +732,9 @@ public class FunctionBinderTest extends AbstractCairoTest {
                 Assert.assertTrue(((FunctionExpression) expression.argumentAt(0)).argumentAt(1) instanceof ConstantExpression);
                 final BoundExpression nullSum = binder.bind(binary("+", 2, literal("i", 0), constant("null", 4)), input, "t", sqlExecutionContext);
                 Assert.assertTrue(nullSum instanceof ConstantExpression);
-                Assert.assertEquals(2, constructions[0]);
+                Assert.assertEquals(1, constructions[0]);
                 try (Function function = binder.instantiate(expression, input, sqlExecutionContext)) {
-                    Assert.assertEquals(4, constructions[0]);
+                    Assert.assertEquals(3, constructions[0]);
                     Assert.assertTrue(function.getBool(intRecord(4)));
                     Assert.assertFalse(function.getBool(intRecord(5)));
                 }
@@ -863,13 +865,12 @@ public class FunctionBinderTest extends AbstractCairoTest {
                 }
                 Assert.assertEquals(0, constructed.size());
                 final FunctionExpression expression = binder.bindAggregate(count, input, null, sqlExecutionContext);
-                Assert.assertEquals(1, constructed.size());
+                Assert.assertEquals(0, constructed.size());
                 Assert.assertEquals(0, expression.getArgumentCount());
                 Assert.assertEquals(ColumnType.LONG, expression.getDataType());
                 Assert.assertEquals(7, expression.getPosition());
                 TestUtils.assertEquals("count()", expression.getSignature());
                 Assert.assertTrue(expression.isAggregate());
-                Assert.assertFalse(expression.getOverload().isRelocatableScalar());
                 try (
                         Function first = binder.instantiateAggregate(expression, input, new GenericRecordMetadata(), sqlExecutionContext);
                         Function second = binder.instantiateAggregate(expression, input, new GenericRecordMetadata(), sqlExecutionContext)
@@ -901,9 +902,8 @@ public class FunctionBinderTest extends AbstractCairoTest {
                 }
                 Assert.assertEquals(2, constructed.size());
                 final FunctionExpression retry = binder.bindAggregate(count, input, null, sqlExecutionContext);
-                Assert.assertEquals(3, constructed.size());
+                Assert.assertEquals(2, constructed.size());
                 Assert.assertEquals(0, retry.getArgumentCount());
-                // Leave the final preparation unclaimed: compiler cleanup owns it.
             }
         });
     }
@@ -990,6 +990,11 @@ public class FunctionBinderTest extends AbstractCairoTest {
                 }
 
                 @Override
+                public int getResultType(IntList argTypes) {
+                    return ColumnType.INT;
+                }
+
+                @Override
                 public String getSignature() {
                     return "counted_len()";
                 }
@@ -1010,28 +1015,27 @@ public class FunctionBinderTest extends AbstractCairoTest {
                 final BoundExpression substring = binder.bind(countedSubstring(), input, "t", sqlExecutionContext);
                 Assert.assertTrue(substring instanceof FunctionExpression);
                 Assert.assertEquals(1, constructions[0]);
-                Assert.assertEquals(0, closes[0]);
+                Assert.assertEquals(1, closes[0]);
                 try (
                         Function first = binder.instantiate(substring, withoutX, sqlExecutionContext);
                         Function second = binder.instantiate(substring, withoutX, sqlExecutionContext)
                 ) {
-                    Assert.assertTrue(((TernaryFunction) first).getRight() instanceof CountingIntConstant);
-                    Assert.assertFalse(((TernaryFunction) second).getRight() instanceof CountingIntConstant);
                     Assert.assertEquals(1, constructions[0]);
+                    Assert.assertEquals(1, closes[0]);
                     binder.clear();
-                    Assert.assertEquals(0, closes[0]);
                     TestUtils.assertEquals("bc", first.getStrA(textAndIntRecord("abcdef", 2)));
                     TestUtils.assertEquals("bc", second.getStrA(textAndIntRecord("abcdef", 2)));
                 }
                 Assert.assertEquals(1, closes[0]);
 
-                // A call that is never generated leaves its constant to the prepared functions.
+                // A bound constant call closes its evaluated constant function immediately during binding.
                 binder.bind(countedSubstring(), input, "t", sqlExecutionContext);
-                binder.clear();
                 Assert.assertEquals(2, constructions[0]);
                 Assert.assertEquals(2, closes[0]);
+                binder.clear();
+                Assert.assertEquals(2, closes[0]);
 
-                // Binding fails after the call handed its constant over.
+                // Binding fails after evaluating the constant call; nothing remains open.
                 try {
                     final ExpressionNode negative = call("substring", 40, new ObjList<>(literal("s", 50), literal("i", 52), constant("-1", 54)));
                     binder.bind(call("concat", 0, new ObjList<>(negative, countedSubstring())), input, "t", sqlExecutionContext);
@@ -1045,7 +1049,7 @@ public class FunctionBinderTest extends AbstractCairoTest {
                 binder.clear();
                 Assert.assertEquals(3, closes[0]);
 
-                // Generation fails after the call adopted its constant.
+                // Generation fails after binding folded the constant call; nothing remains open.
                 final BoundExpression concat = binder.bind(call("concat", 0, new ObjList<>(countedSubstring(), literal("x", 30))),
                         input, "t", sqlExecutionContext);
                 try {
@@ -1147,6 +1151,11 @@ public class FunctionBinderTest extends AbstractCairoTest {
             factories.add(new AddIntFunctionFactory());
             factories.add(new FunctionFactory() {
                 @Override
+                public int getResultType(IntList argTypes) {
+                    return ColumnType.INT;
+                }
+
+                @Override
                 public String getSignature() {
                     return "failing(I)";
                 }
@@ -1171,8 +1180,11 @@ public class FunctionBinderTest extends AbstractCairoTest {
                 final ExpressionNode parent = ExpressionNode.FACTORY.newInstance().of(ExpressionNode.FUNCTION, "failing", 0, 0);
                 parent.paramCount = 1;
                 parent.rhs = binary("+", 12, literal("i", 10), constant("1", 14));
+                final BoundExpression boundParent = binder.bind(parent, input, "t", sqlExecutionContext);
+                Assert.assertEquals(0, constructions[0]);
+                Assert.assertEquals(0, closes[0]);
                 try {
-                    binder.bind(parent, input, "t", sqlExecutionContext);
+                    binder.instantiate(boundParent, input, sqlExecutionContext);
                     Assert.fail();
                 } catch (SqlException e) {
                     TestUtils.assertContains(e.getFlyweightMessage(), "parent rejected");
@@ -1202,7 +1214,7 @@ public class FunctionBinderTest extends AbstractCairoTest {
                         binary("+", 4, constant("1.25", 0), constant("2.25", 6)), empty, "t", sqlExecutionContext);
                 Assert.assertEquals(ColumnType.DOUBLE, sum.getDataType());
                 Assert.assertEquals(3.5, sum.getDoubleValue(), 0.0);
-                try (Function function = binder.instantiate(sum, empty)) {
+                try (Function function = binder.instantiate(sum, empty, sqlExecutionContext)) {
                     Assert.assertEquals(sum.getDoubleValue(), function.getDouble(null), 0.0);
                 }
                 for (int type : new int[]{ColumnType.LONG, ColumnType.FLOAT, ColumnType.DOUBLE}) {
@@ -1210,7 +1222,7 @@ public class FunctionBinderTest extends AbstractCairoTest {
                     final ConstantExpression folded = (ConstantExpression) binder.bind(
                             binary("+", 10, literal("discarded", 0), constant("null", 12)), input, "t", sqlExecutionContext);
                     Assert.assertEquals(type, folded.getDataType());
-                    try (Function function = binder.instantiate(folded, empty)) {
+                    try (Function function = binder.instantiate(folded, empty, sqlExecutionContext)) {
                         Assert.assertTrue(function.isNullConstant());
                         if (type == ColumnType.FLOAT) {
                             Assert.assertTrue(Float.isNaN(folded.getFloatValue()));
@@ -1226,16 +1238,31 @@ public class FunctionBinderTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testFoldClosesAndForgetsTheLeavesOfTheDroppedOperand() throws Exception {
+    public void testFoldDropsUnusedOperandColumnDependency() throws Exception {
         assertMemoryLeak(() -> {
-            final ObjList<Function> folded = new ObjList<>();
             final java.util.ArrayList<FunctionFactory> factories = new java.util.ArrayList<>();
             factories.add(new OrFunctionFactory());
             factories.add(new LtLongFunctionFactory());
             factories.add(new FunctionFactory() {
                 @Override
+                public BoundExpression bindCall(
+                        int position,
+                        ObjList<BoundExpression> args,
+                        IntList argPositions,
+                        io.questdb.cairo.CairoConfiguration configuration,
+                        BindCallContext bindContext
+                ) {
+                    return bindContext.nextConstant().ofBoolean(false, position);
+                }
+
+                @Override
                 public Constness getConstness() {
                     return Constness.CONSTANT;
+                }
+
+                @Override
+                public int getResultType(IntList argTypes) {
+                    return ColumnType.BOOLEAN;
                 }
 
                 @Override
@@ -1246,8 +1273,6 @@ public class FunctionBinderTest extends AbstractCairoTest {
                 @Override
                 public Function newInstance(int position, ObjList<Function> args, IntList argPositions,
                                             io.questdb.cairo.CairoConfiguration configuration, SqlExecutionContext context) {
-                    // Folds without closing its operand, as a fold that drops an operand may.
-                    folded.add(args.getQuick(0));
                     return BooleanConstant.FALSE;
                 }
             });
@@ -1262,11 +1287,7 @@ public class FunctionBinderTest extends AbstractCairoTest {
                 final BoundExpression predicate = binder.bindPredicate(binary("or", 17, dropped,
                         binary("<", 22, literal("v", 20), constant("5", 24))), input, "t", sqlExecutionContext);
                 Assert.assertTrue(predicate instanceof FunctionExpression call && "<".contentEquals(call.getName()));
-                Assert.assertEquals(1, folded.size());
-                Assert.assertTrue(folded.getQuick(0) instanceof BindableColumn);
-                Assert.assertFalse(((BindableColumn) folded.getQuick(0)).isOpen());
-                try (Function function = binder.instantiate(predicate, withoutCnt)) {
-                    Assert.assertFalse(((BindableColumn) folded.getQuick(0)).isOpen());
+                try (Function function = binder.instantiate(predicate, withoutCnt, sqlExecutionContext)) {
                     binder.clear();
                     Assert.assertTrue(function.getBool(numericRecord(ColumnType.LONG, 0, 4)));
                     Assert.assertFalse(function.getBool(numericRecord(ColumnType.LONG, 0, 6)));
@@ -1342,11 +1363,11 @@ public class FunctionBinderTest extends AbstractCairoTest {
                 Assert.assertTrue(cast.argumentAt(1) instanceof TypeExpression);
                 Assert.assertEquals(ColumnType.STRING, cast.argumentAt(1).getDataType());
                 Assert.assertEquals(7, cast.getArgumentPosition(0));
-                Assert.assertEquals(1, constructions[0]);
+                Assert.assertEquals(0, constructions[0]);
                 try (Function first = binder.instantiate(expression, pruned, sqlExecutionContext);
                      Function second = binder.instantiate(expression, pruned, sqlExecutionContext);
                      Function text = binder.instantiate(cast, pruned, sqlExecutionContext)) {
-                    Assert.assertEquals(4, constructions[0]);
+                    Assert.assertEquals(5, constructions[0]);
                     binder.clear();
                     final Record ip = numericRecord(ColumnType.IPv4, 0, 0x01020304);
                     Assert.assertEquals(7, first.getInt(ip));
@@ -1402,7 +1423,7 @@ public class FunctionBinderTest extends AbstractCairoTest {
                 final FunctionExpression expression = (FunctionExpression) binder.bind(
                         binary("=", 2, literal("l", 0), constant("null", 4)), input, "t", sqlExecutionContext);
                 TestUtils.assertEquals("=(LK)", expression.getSignature());
-                try (Function function = binder.instantiate(expression, input)) {
+                try (Function function = binder.instantiate(expression, input, sqlExecutionContext)) {
                     Assert.assertTrue(function.getBool(new Record() {
                         @Override
                         public long getLong(int columnIndex) {
@@ -1466,7 +1487,7 @@ public class FunctionBinderTest extends AbstractCairoTest {
                 Assert.assertEquals(ColumnType.INT, parameter.getDataType());
                 Assert.assertEquals(ColumnType.INT, bindVariableService.getFunction(0).getType());
                 Assert.assertTrue((runtimeConstant.getFunctionFlags() & BoundExpression.RUNTIME_CONSTANT) != 0);
-                try (Function function = binder.instantiate(expression, input)) {
+                try (Function function = binder.instantiate(expression, input, sqlExecutionContext)) {
                     binder.clear();
                     bindVariableService.setInt(0, 2);
                     function.init(null, sqlExecutionContext);
@@ -1506,7 +1527,6 @@ public class FunctionBinderTest extends AbstractCairoTest {
                         final FunctionExpression expression = binder.bindAggregate(
                                 unary(name, 7, literal("v", 11)), original, "t", sqlExecutionContext);
                         Assert.assertTrue(expression.isAggregate());
-                        Assert.assertFalse(expression.getOverload().isRelocatableScalar());
                         Assert.assertEquals(1, expression.getArgumentCount());
                         Assert.assertEquals(type, expression.argumentAt(0).getDataType());
                         Assert.assertEquals(27, ((ColumnExpression) expression.argumentAt(0)).getColumnId());
@@ -1568,7 +1588,7 @@ public class FunctionBinderTest extends AbstractCairoTest {
                 Assert.assertFalse(mapped.isDirectReference());
                 Assert.assertTrue(direct.isDirectReference());
                 Assert.assertEquals(7, mapped.getColumnId());
-                try (Function function = binder.instantiate(mapped, scan.getOutput())) {
+                try (Function function = binder.instantiate(mapped, scan.getOutput(), sqlExecutionContext)) {
                     Assert.assertEquals(12, function.getInt(intRecord(12)));
                 }
 
@@ -1577,7 +1597,7 @@ public class FunctionBinderTest extends AbstractCairoTest {
                         binary("cast", 0, literal("alias", 5), constant("int", 14)), projection.getOutput(), null, sqlExecutionContext);
                 final ColumnExpression mappedCast = (ColumnExpression) binder.remapColumns(castOutput, projection);
                 Assert.assertFalse(mappedCast.isDirectReference());
-                try (Function function = binder.instantiate(mappedCast, scan.getOutput())) {
+                try (Function function = binder.instantiate(mappedCast, scan.getOutput(), sqlExecutionContext)) {
                     Assert.assertEquals(13, function.getInt(intRecord(13)));
                 }
                 binder.clear();
@@ -1601,12 +1621,6 @@ public class FunctionBinderTest extends AbstractCairoTest {
                 final BoundExpression bound = binder.bind(literal("alias", 0), projection.getOutput(), null, sqlExecutionContext);
                 final ColumnExpression mapped = (ColumnExpression) binder.remapColumns(bound, projection);
                 Assert.assertEquals(7, mapped.getColumnId());
-                try {
-                    binder.instantiate(mapped, scan.getOutput());
-                    Assert.fail("adopted a symbol leaf whose static capability changed");
-                } catch (IllegalStateException e) {
-                    Assert.assertEquals("bound function requires final-layout reconstruction", e.getMessage());
-                }
                 try (Function function = binder.instantiate(mapped, scan.getOutput(), sqlExecutionContext)) {
                     Assert.assertFalse(((SymbolFunction) function).isSymbolTableStatic());
                 }
@@ -1635,7 +1649,7 @@ public class FunctionBinderTest extends AbstractCairoTest {
                 final FunctionExpression original = (FunctionExpression) binder.bind(binary("<=", 6,
                                 binary("&", 3, literal("alias", 0), constant("7", 5)), constant("3", 9)),
                         projection.getOutput(), "t", sqlExecutionContext);
-                Assert.assertEquals(2, constructions[0]);
+                Assert.assertEquals(0, constructions[0]);
                 final FunctionExpression replacement = (FunctionExpression) binder.remapColumns(original, projection);
                 Assert.assertNotSame(original, replacement);
                 Assert.assertEquals(20, ((ColumnExpression) ((FunctionExpression) original.argumentAt(0)).argumentAt(0)).getColumnId());
@@ -1745,7 +1759,7 @@ public class FunctionBinderTest extends AbstractCairoTest {
                 projection.getExpressions().add(new ColumnExpression().of(27, ColumnType.LONG, 0));
                 final BoundExpression remapped = binder.remapColumns(combined, projection);
                 Assert.assertEquals(7, ((ColumnExpression) ((FunctionExpression) combined.argumentAt(0)).argumentAt(0)).getColumnId());
-                Assert.assertEquals(2, constructed.size());
+                Assert.assertEquals(0, constructed.size());
                 try (Function first = binder.instantiate(remapped, scan.getOutput(), sqlExecutionContext)) {
                     Assert.assertEquals(3, constructed.size());
                     Assert.assertSame(constructed.getQuick(0), ((BinaryFunction) first).getLeft());
@@ -1895,7 +1909,7 @@ public class FunctionBinderTest extends AbstractCairoTest {
                 final BoundExpression projection = binder.bind(parameter("$1", 0), empty, "t", ColumnType.STRING, sqlExecutionContext);
                 Assert.assertEquals(ColumnType.STRING, projection.getDataType());
                 Assert.assertTrue(((BindVariableExpression) projection).isDirectReference());
-                try (Function function = binder.instantiate(projection, empty)) {
+                try (Function function = binder.instantiate(projection, empty, sqlExecutionContext)) {
                     bindVariableService.setStr(0, "first");
                     function.init(null, sqlExecutionContext);
                     TestUtils.assertEquals("first", function.getStrA(null));
@@ -1906,7 +1920,7 @@ public class FunctionBinderTest extends AbstractCairoTest {
                 Assert.assertFalse(((BindVariableExpression) cast).isDirectReference());
                 Assert.assertEquals(ColumnType.DOUBLE, cast.getDataType());
                 Assert.assertEquals(ColumnType.DOUBLE, bindVariableService.getFunction(1).getType());
-                try (Function function = binder.instantiate(cast, empty)) {
+                try (Function function = binder.instantiate(cast, empty, sqlExecutionContext)) {
                     bindVariableService.setDouble(1, 2.5);
                     function.init(null, sqlExecutionContext);
                     Assert.assertEquals(2.5, function.getDouble(null), 0.0);
@@ -2018,13 +2032,13 @@ public class FunctionBinderTest extends AbstractCairoTest {
                             input, null, sqlExecutionContext);
                     Assert.assertTrue(expression instanceof ConstantExpression);
                     TestUtils.assertEquals(expected.getQuick(i), ((ConstantExpression) expression).getStrValue());
-                    try (Function function = binder.instantiate(expression, input)) {
+                    try (Function function = binder.instantiate(expression, input, sqlExecutionContext)) {
                         TestUtils.assertEquals(expected.getQuick(i), function.getStrA(null));
                     }
                     final BoundExpression nullExpression = binder.bind(unary(names.getQuick(i), 0,
                             binary("cast", 6, constant("null", 11), constant("string", 19))), input, null, sqlExecutionContext);
                     Assert.assertEquals(ColumnType.STRING, nullExpression.getDataType());
-                    try (Function function = binder.instantiate(nullExpression, input)) {
+                    try (Function function = binder.instantiate(nullExpression, input, sqlExecutionContext)) {
                         Assert.assertNull(function.getStrA(null));
                     }
                 }
@@ -2042,7 +2056,7 @@ public class FunctionBinderTest extends AbstractCairoTest {
                 final BoundExpression expression = binder.bind(unary("lower", 0, unary("trim", 6, parameter("$1", 11))),
                         input, null, sqlExecutionContext);
                 Assert.assertTrue((expression.getFunctionFlags() & BoundExpression.RUNTIME_CONSTANT) != 0);
-                try (Function retained = binder.instantiate(expression, input);
+                try (Function retained = binder.instantiate(expression, input, sqlExecutionContext);
                      Function rebuilt = binder.instantiate(expression, input, sqlExecutionContext)) {
                     retained.init(null, sqlExecutionContext);
                     rebuilt.init(null, sqlExecutionContext);
@@ -2262,6 +2276,11 @@ public class FunctionBinderTest extends AbstractCairoTest {
                 @Override
                 public Constness getConstness() {
                     return Constness.CONSTANT;
+                }
+
+                @Override
+                public int getResultType(IntList argTypes) {
+                    return ColumnType.VARCHAR;
                 }
 
                 @Override
@@ -2605,7 +2624,7 @@ public class FunctionBinderTest extends AbstractCairoTest {
                         TestUtils.assertContains(e.getFlyweightMessage(), "invalid");
                     }
                     binder.clear();
-                    try (Function recovered = binder.instantiate(binder.bind(literal("v", 0), input, "t", sqlExecutionContext), input)) {
+                    try (Function recovered = binder.instantiate(binder.bind(literal("v", 0), input, "t", sqlExecutionContext), input, sqlExecutionContext)) {
                         Assert.assertEquals(9, recovered.getDouble(numericRecord(type, 0, 9)), 0);
                     }
                 }

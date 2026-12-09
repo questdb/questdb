@@ -94,7 +94,7 @@ public class CastStrToGeoHashFunctionFactory implements FunctionFactory {
             final int geoType = args.getQuick(1).getDataType();
             final int bits = ColumnType.getGeoHashBits(geoType);
             assert bits > 0 && bits < GEOLONG_MAX_BITS + 1;
-            final long hash = parseGeoHash(c.getText(), argPositions.getQuick(0), bits);
+            final long hash = parseGeoHash(c.getStr(), argPositions.getQuick(0), bits);
             return bindContext.nextConstant().ofGeoHash(hash, geoType, position);
         }
         return null;

@@ -49,7 +49,7 @@ public class WaitWalTableSeqTxnFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) throws SqlException {
-        if (args.getQuick(0) instanceof ConstantExpression c && c.getText() == null) {
+        if (args.getQuick(0) instanceof ConstantExpression c && c.getStr() == null) {
             throw SqlException.$(argPositions.getQuick(0), "table name cannot be NULL");
         }
         final BoundExpression seqTxnArg = args.getQuick(1);

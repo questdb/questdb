@@ -98,7 +98,6 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     private final PlanNodePools planNodePools;
     private final PlanReadIds planReadIds = new PlanReadIds();
     private final PlanTables planTables = new PlanTables();
-    private final PreparedFunctions preparedFunctions;
     private final BindScopeStack scopes = new BindScopeStack();
     private final ObjectPool<ExpressionNode> sqlNodePool;
     private final SqlParser sqlParser;
@@ -149,10 +148,9 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
         try {
             this.planNodePools = new PlanNodePools(configuration);
             this.updateTarget = new UpdateTarget(temporaries.names);
-            this.preparedFunctions = new PreparedFunctions(configuration.getSqlExpressionPoolCapacity());
             this.expressionRewriter = newExpressionRewriter(functionParser);
             this.functionInstantiator = newFunctionInstantiator(functionParser);
-            this.functionSources = new TableFunctionSources(functionResolver, preparedFunctions, functionInstantiator, planNodePools);
+            this.functionSources = new TableFunctionSources(functionResolver, functionInstantiator, planNodePools);
             this.joinGraphBuilder = new JoinGraphBuilder(configuration, planNodePools, temporaries);
             this.codeGenerator = new SqlCodeGenerator(configuration, characterStore, asm, entityColumnFilter, emptySchema, planTables,
                     expressionRewriter, functionInstantiator, functionSources, temporaries);
@@ -314,7 +312,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
 
     Throwable closePrepared(Throwable primary) {
         planTables.clear();
-        return functionSources.closePrepared(preparedFunctions.closePrepared(primary));
+        return functionSources.closePrepared(primary);
     }
 
     /**
@@ -427,21 +425,18 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     }
 
     @TestOnly
+    int getBoundFunctionCount() {
+        return planNodePools.functions.getPos();
+    }
+
+    @TestOnly
     int getPlanColumnPoolCapacity() {
         return planNodePools.columns.getCapacity();
     }
 
     @TestOnly
-    int getPreparedFunctionCapacity() {
-        return preparedFunctions.getEntryCapacity();
-    }
-
-    /**
-     * Returns how many roots the binder prepared for the last statement it bound, until it binds another.
-     */
-    @TestOnly
-    int getPreparedFunctionCount() {
-        return preparedFunctions.mark();
+    int getPlanFunctionPoolCapacity() {
+        return planNodePools.functions.getCapacity();
     }
 
     /**
@@ -678,19 +673,14 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     }
 
     /**
-     * Recycles the bound expressions, their preparations and the sub-queries they read while the plan nodes stay: a
+     * Recycles the bound expressions and the sub-queries they read while the plan nodes stay: a
      * standalone expression keeps only the function it instantiated.
      */
     private void clearExpressions() {
         planTables.clear();
-        final Throwable failure = Misc.clearBestEffort(null, preparedFunctions);
-        try {
-            CairoException.rethrowCleanupFailure(failure);
-        } finally {
-            subqueries.clear();
-            clearExpressionStages();
-            planNodePools.clearExpressions();
-        }
+        subqueries.clear();
+        clearExpressionStages();
+        planNodePools.clearExpressions();
     }
 
     private Throwable clearPlan(Throwable failure) {
@@ -699,7 +689,6 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
         compiledSubqueryModels.clear();
         compiledSubqueries.clear();
         planTables.clear();
-        failure = Misc.clearBestEffort(failure, preparedFunctions);
         return Misc.clearBestEffort(failure, functionSources);
     }
 
@@ -783,17 +772,16 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
 
     private SqlBinder newBinder(FunctionParser functionParser, BindScopeStack scopes, BoundExpressionRewriter rewriter, FunctionInstantiator instantiator) {
         return new SqlBinder(configuration, functionParser, this, this, new ExpiryPolicyParser(sqlParser), scopes,
-                sqlNodePool, characterStore, planNodePools, planTables, preparedFunctions, functionSources, rewriter, instantiator, joinGraphBuilder,
+                sqlNodePool, characterStore, planNodePools, planTables, functionSources, rewriter, instantiator, joinGraphBuilder,
                 updateTarget, emptySchema, traversalAlgo, planReadIds, temporaries);
     }
 
     private BoundExpressionRewriter newExpressionRewriter(FunctionParser parser) {
-        return new BoundExpressionRewriter(parser.getFunctionFactoryCache(), planNodePools, temporaries.arguments, temporaries.positions,
-                preparedFunctions);
+        return new BoundExpressionRewriter(parser.getFunctionFactoryCache(), planNodePools, temporaries.arguments, temporaries.positions);
     }
 
     private FunctionInstantiator newFunctionInstantiator(FunctionParser parser) {
-        return new FunctionInstantiator(this, parser.getFunctionResolver(), preparedFunctions, temporaries.scope,
+        return new FunctionInstantiator(this, parser.getFunctionResolver(), temporaries.scope,
                 planNodePools.minRetainedExpressions);
     }
 

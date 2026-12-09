@@ -79,9 +79,8 @@ public class FunctionBinderCountDistinctTest extends AbstractCairoTest {
                     final ExpressionNode ast = unary("count_distinct", literal("v"));
                     final FunctionExpression expression = binder.bindAggregate(ast, original, null, sqlExecutionContext);
                     ast.clear();
-                    Assert.assertEquals(1, constructions.size());
+                    Assert.assertEquals(0, constructions.size());
                     Assert.assertTrue(expression.isAggregate());
-                    Assert.assertFalse(expression.getOverload().isRelocatableScalar());
                     Assert.assertEquals(type, expression.argumentAt(0).getDataType());
                     Assert.assertEquals(27, ((ColumnExpression) expression.argumentAt(0)).getColumnId());
                     try (Function owner = binder.instantiateAggregate(expression, pruned, prunedMetadata, sqlExecutionContext);
@@ -90,8 +89,9 @@ public class FunctionBinderCountDistinctTest extends AbstractCairoTest {
                          FastGroupByAllocator workerAllocator = new FastGroupByAllocator(1024, 4096);
                          SimpleMapValue ownerValue = new SimpleMapValue(2);
                          SimpleMapValue workerValue = new SimpleMapValue(5)) {
-                        Assert.assertEquals(3, constructions.size());
-                        Assert.assertNotSame(constructions.getQuick(0), owner);
+                        Assert.assertEquals(2, constructions.size());
+                        Assert.assertSame(constructions.getQuick(0), owner);
+                        Assert.assertSame(constructions.getQuick(1), worker);
                         Assert.assertNotSame(owner, worker);
                         Assert.assertEquals(0, ((ColumnFunction) ((UnaryFunction) owner).getArg()).getColumnIndex());
                         Assert.assertEquals(1, ((ColumnFunction) ((UnaryFunction) worker).getArg()).getColumnIndex());
@@ -142,12 +142,13 @@ public class FunctionBinderCountDistinctTest extends AbstractCairoTest {
                 final ProjectPlan right = projection(11);
                 final BoundExpression firstCopy = binder.copyRemappedColumns(expression, left);
                 final BoundExpression secondCopy = binder.copyRemappedColumns(expression, right);
-                Assert.assertEquals(1, constructions.size());
+                Assert.assertEquals(0, constructions.size());
                 try (Function first = binder.instantiate(firstCopy, left.getChild().getOutput(), sqlExecutionContext);
                      Function second = binder.instantiate(secondCopy, right.getChild().getOutput(), sqlExecutionContext);
                      Function retained = binder.instantiate(expression, original, sqlExecutionContext)) {
-                    Assert.assertSame(constructions.getQuick(0), retained);
+                    Assert.assertSame(constructions.getQuick(2), retained);
                     Assert.assertNotSame(first, second);
+                    Assert.assertNotSame(first, retained);
                     Assert.assertEquals(3, constructions.size());
                     binder.clear();
                     final ValueRecord record = new ValueRecord(0).of(5);
@@ -227,7 +228,7 @@ public class FunctionBinderCountDistinctTest extends AbstractCairoTest {
                 }
                 Assert.assertEquals(0, constructions.size());
                 binder.bindAggregate(unary("count_distinct", literal("v")), input, null, sqlExecutionContext);
-                Assert.assertEquals(1, constructions.size());
+                Assert.assertEquals(0, constructions.size());
             }
         });
     }

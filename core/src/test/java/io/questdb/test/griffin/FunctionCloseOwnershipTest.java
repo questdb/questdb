@@ -87,10 +87,22 @@ public class FunctionCloseOwnershipTest extends AbstractCairoTest {
                         1970-01-01T00:00:00.000000000Z
                         1970-01-01T00:00:00.000000002Z
                         """);
-                assertClosesIncrement(fixture, compiler, "timestamp_sequence(NULL, owned_long($1))", "t\n\n\n");
-                assertClosesIncrement(fixture, compiler, "timestamp_sequence_ns(NULL, owned_long($1))", "t\n\n\n");
+                assertFoldsIncrement(fixture, compiler, "timestamp_sequence(NULL, owned_long($1))", "t\n\n\n");
+                assertFoldsIncrement(fixture, compiler, "timestamp_sequence_ns(NULL, owned_long($1))", "t\n\n\n");
             }
         });
+    }
+
+    private static void assertFoldsIncrement(OwnershipFixture fixture, SqlCompiler compiler, String call, String expected) throws Exception {
+        fixture.reset();
+        try (
+                RecordCursorFactory factory = compiler.compile("SELECT " + call + " t FROM long_sequence(2)", sqlExecutionContext).getRecordCursorFactory();
+                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+        ) {
+            println(factory, cursor);
+        }
+        TestUtils.assertEquals(expected, sink);
+        Assert.assertEquals(0, fixture.longCount());
     }
 
     private static void assertCloseFailure(String sql, String expected) throws Exception {

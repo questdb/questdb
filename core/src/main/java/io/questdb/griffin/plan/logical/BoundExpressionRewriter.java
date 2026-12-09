@@ -29,10 +29,8 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionResolver;
-import io.questdb.griffin.PreparedFunctions;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory;
-import io.questdb.griffin.engine.functions.TemporalTextFunctionFactory;
 import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
@@ -68,7 +66,6 @@ public final class BoundExpressionRewriter implements Mutable {
     private final ObjectPool<FunctionExpression> functions;
     private final ObjectPool<OuterColumnExpression> outerColumns;
     private final ObjectPool<BindVariableExpression> parameters;
-    private final PreparedFunctions prepared;
     private final ExpressionMap projectedOffsetUnwrap = new ExpressionMap() {
         @Override
         BoundExpression mapLeaf(BoundExpression leaf) {
@@ -88,7 +85,6 @@ public final class BoundExpressionRewriter implements Mutable {
     private final ProjectionSubstitution projectionSubstitution = new ProjectionSubstitution();
     private final IntList tmpPositions;
     private final RemappedCopy remappedCopy = new RemappedCopy();
-    private final RemappedMove remappedMove = new RemappedMove();
     private final ObjectPool<ObjList<BoundExpression>> rewriteArguments;
     private final RewrittenArguments rewrittenArguments = new RewrittenArguments();
     private final Substitution substitution = new Substitution();
@@ -124,15 +120,14 @@ public final class BoundExpressionRewriter implements Mutable {
     }
 
     /**
-     * Allocates descriptions from the expression pools of {@code planNodes}, which their owner empties, and retargets
-     * the given preparations; the temporary lists are borrowed for single calls only.
+     * Allocates descriptions from the expression pools of {@code planNodes}, which their owner empties; the temporary
+     * lists are borrowed for single calls only.
      */
     public BoundExpressionRewriter(
             FunctionFactoryCache functionFactoryCache,
             PlanNodePools planNodes,
             ObjList<BoundExpression> tmpArguments,
-            IntList tmpPositions,
-            PreparedFunctions prepared
+            IntList tmpPositions
     ) {
         this.functionFactoryCache = functionFactoryCache;
         this.rewriteArguments = new ObjectPool<>(ObjList::new, 8, planNodes.minRetainedExpressions);
@@ -144,7 +139,6 @@ public final class BoundExpressionRewriter implements Mutable {
         this.types = planNodes.types;
         this.tmpArguments = tmpArguments;
         this.tmpPositions = tmpPositions;
-        this.prepared = prepared;
     }
 
     @Override
@@ -319,19 +313,10 @@ public final class BoundExpressionRewriter implements Mutable {
 
     /**
      * Returns the expression with each column and outer column the map holds read under its mapped id, as a
-     * column. Unchanged sub-expressions are shared; a changed call is a fresh description without a preparation.
+     * column. Unchanged sub-expressions are shared.
      */
     public BoundExpression remapColumns(BoundExpression expression, IntIntHashMap columnIds) {
         return map(expression, columnRemap.of(columnIds), false);
-    }
-
-    /**
-     * Moves an expression onto {@code input}, reading each column the map holds under its mapped id. Unchanged
-     * sub-expressions are shared; an unadopted preparation follows its rewritten description and only its private
-     * leaves change ids. Call only when replacing the old expression occurrence.
-     */
-    public BoundExpression remapColumns(BoundExpression expression, IntIntHashMap columnIds, OutputSchema input) {
-        return map(expression, remappedMove.of(columnIds, input), false);
     }
 
     /**
@@ -632,22 +617,6 @@ public final class BoundExpressionRewriter implements Mutable {
         }
     }
 
-    private void retargetPreparation(BoundExpression expression, BoundExpression replacement, ProjectPlan projection) {
-        if (replacement != expression) {
-            final PreparedFunctions.Entry entry = prepared.findOwned(expression);
-            if (entry != null) {
-                prepared.retarget(entry, replacement, projection);
-            }
-        }
-    }
-
-    private void retargetPreparation(BoundExpression expression, BoundExpression replacement, IntIntHashMap columnIds, OutputSchema input) {
-        final PreparedFunctions.Entry entry = prepared.findOwned(expression);
-        if (entry != null) {
-            prepared.retarget(entry, replacement, columnIds, input);
-        }
-    }
-
     private BoundExpression substituteColumn0(BoundExpression expression, int columnId, BoundExpression replacement) {
         substitutedColumnId.clear();
         substitutedColumnId.add(columnId);
@@ -737,19 +706,10 @@ public final class BoundExpressionRewriter implements Mutable {
         }
     }
 
-    // Reads each column through a projection of plain columns, moving the preparations the original owns or copying.
+    // Reads each column through a projection of plain columns, moving or copying descriptions.
     private final class ProjectionRemap extends ExpressionMap {
         private boolean isMoving;
         private ProjectPlan projection;
-
-        @Override
-        BoundExpression mapCall(FunctionExpression call, ObjList<BoundExpression> arguments) {
-            final BoundExpression replacement = super.mapCall(call, arguments);
-            if (isMoving) {
-                retargetPreparation(call, replacement, projection);
-            }
-            return replacement;
-        }
 
         @Override
         BoundExpression mapLeaf(BoundExpression leaf) {
@@ -759,13 +719,9 @@ public final class BoundExpressionRewriter implements Mutable {
             final ColumnExpression input = projectionColumn(projection, column.getColumnId(), column.getDataType());
             final boolean isDirectReference = column.isDirectReference() && input.isDirectReference();
             final boolean isCast = column.isCast() || input.isCast();
-            final BoundExpression replacement = isMoving && input.getColumnId() == column.getColumnId()
+            return isMoving && input.getColumnId() == column.getColumnId()
                     && isDirectReference == column.isDirectReference() && isCast == column.isCast() ? column
                     : columns.next().of(input.getColumnId(), column.getDataType(), column.getPosition(), isDirectReference, isCast);
-            if (isMoving) {
-                retargetPreparation(column, replacement, projection);
-            }
-            return replacement;
         }
 
         private ProjectionRemap of(ProjectPlan projection, boolean isMoving) {
@@ -822,40 +778,6 @@ public final class BoundExpressionRewriter implements Mutable {
 
         private RemappedCopy of(IntIntHashMap columnIds) {
             this.columnIds = columnIds;
-            return this;
-        }
-    }
-
-    // Reads each column the map holds under its mapped id over the input, moving the preparations the original owns.
-    private final class RemappedMove extends ExpressionMap {
-        private IntIntHashMap columnIds;
-        private OutputSchema input;
-
-        @Override
-        BoundExpression mapCall(FunctionExpression call, ObjList<BoundExpression> arguments) {
-            final BoundExpression replacement = super.mapCall(call, arguments);
-            retargetPreparation(call, replacement, columnIds, input);
-            return replacement;
-        }
-
-        @Override
-        BoundExpression mapLeaf(BoundExpression leaf) {
-            if (!(leaf instanceof ColumnExpression column)) {
-                return leaf;
-            }
-            final int columnId = columnIds.get(column.getColumnId());
-            if (columnId < 0 || columnId == column.getColumnId()) {
-                return column;
-            }
-            final ColumnExpression replacement = columns.next().of(columnId, column.getDataType(), column.getPosition(),
-                    column.isDirectReference(), column.isCast());
-            retargetPreparation(column, replacement, columnIds, input);
-            return replacement;
-        }
-
-        private RemappedMove of(IntIntHashMap columnIds, OutputSchema input) {
-            this.columnIds = columnIds;
-            this.input = input;
             return this;
         }
     }

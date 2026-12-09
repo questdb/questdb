@@ -81,11 +81,6 @@ public class ConcatFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) {
-        return true;
-    }
-
-    @Override
     public Function newInstance(
             int position,
             @Transient ObjList<Function> args,

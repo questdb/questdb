@@ -62,7 +62,7 @@ public class ReplaceStrFunctionFactory implements FunctionFactory {
             return bindContext.nullConstant(ColumnType.STRING, position);
         }
         if (args.getQuick(1) instanceof ConstantExpression term) {
-            final CharSequence termText = term.getText();
+            final CharSequence termText = term.getStr();
             if (termText == null) {
                 return bindContext.nullConstant(ColumnType.STRING, position);
             }
@@ -71,7 +71,7 @@ public class ReplaceStrFunctionFactory implements FunctionFactory {
             }
         }
         if (args.getQuick(0) instanceof ConstantExpression value) {
-            final CharSequence valText = value.getText();
+            final CharSequence valText = value.getStr();
             if (valText == null || valText.isEmpty()) {
                 return value;
             }
@@ -81,6 +81,17 @@ public class ReplaceStrFunctionFactory implements FunctionFactory {
 
     @Override
     public int getResultType(IntList argTypes) {
+        return argTypes.getQuick(0) == ColumnType.STRING ? ColumnType.STRING : ColumnType.UNDEFINED;
+    }
+
+    @Override
+    public int resolveResultType(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
         return ColumnType.STRING;
     }
 

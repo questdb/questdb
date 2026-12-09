@@ -61,7 +61,7 @@ public class EqIPv4StrFunctionFactory implements FunctionFactory {
                 case ColumnType.NULL -> {
                 }
                 case ColumnType.VARCHAR -> SqlUtil.implicitCastStrAsIPv4(constant.getVarcharValue());
-                default -> SqlUtil.implicitCastStrAsIPv4(constant.getText());
+                default -> SqlUtil.implicitCastStrAsIPv4(constant.getStr());
             }
             return null;
         }
@@ -78,12 +78,6 @@ public class EqIPv4StrFunctionFactory implements FunctionFactory {
 
     @Override
     public boolean isBoolean() {
-        return true;
-    }
-
-    @Override
-    public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) throws SqlException {
-        constantIPv4(args.getQuick(1), argPositions.getQuick(1));
         return true;
     }
 

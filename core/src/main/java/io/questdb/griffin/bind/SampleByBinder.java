@@ -531,13 +531,6 @@ final class SampleByBinder {
         return sampleByTimezone(source) == null ? null : sampleBy.getTimezone();
     }
 
-    /**
-     * The function of a SUBSAMPLE argument bound on its own, see {@link FunctionBinder#bindStandalone}.
-     */
-    private Function subsampleArgument(ExpressionNode argument, SqlExecutionContext executionContext) throws SqlException {
-        return ctx.preparedRoot(ctx.functionBinder.bindStandalone(argument, executionContext));
-    }
-
     private int subsampleTimestamp(LogicalPlan plan) {
         final OutputSchema output = plan.getOutput();
         switch (plan) {
@@ -728,7 +721,7 @@ final class SampleByBinder {
 
     private void validateSdtCompdev(ExpressionNode compdev, SqlExecutionContext executionContext) throws SqlException {
         try {
-            SubsampleValidator.validateSdtCompdev(subsampleArgument(compdev, executionContext), compdev.position);
+            FunctionBinder.validateSubsampleSdtCompdev(ctx.functionBinder.bindStandalone(compdev, executionContext), compdev.position);
         } catch (SqlException e) {
             if (SubsampleValidator.hasUnresolvableSdtCompdevReference(compdev, executionContext)) {
                 throw SqlException.$(compdev.position, "SUBSAMPLE sdt requires a constant, non-negative finite compdev");
@@ -1213,10 +1206,10 @@ final class SampleByBinder {
             if (isSdt) {
                 validateSdtCompdev(target, executionContext);
             } else {
-                SubsampleValidator.validatePositionTargetOrThrow(subsampleArgument(target, executionContext), target.position, isCadence);
+                FunctionBinder.validateSubsamplePositionTarget(ctx.functionBinder.bindStandalone(target, executionContext), target.position, isCadence);
             }
             if (seed != null && pendingIndex < 0) {
-                SubsampleValidator.validateCadenceSeedOrThrow(subsampleArgument(seed, executionContext), seed.position);
+                FunctionBinder.validateSubsampleCadenceSeed(ctx.functionBinder.bindStandalone(seed, executionContext), seed.position);
             }
         }
         final CharSequence timestampName = SqlUtil.protectColumnAlias(ctx.characterStore, output.getColumnName(timestampIndex));

@@ -91,11 +91,6 @@ public class InSymbolCursorFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public SymbolRead getSymbolRead(ObjList<Function> args) {
-        return SymbolRead.KEY_OR_TEXT;
-    }
-
-    @Override
     public SymbolRead getSymbolReadBound(@Transient ObjList<BoundExpression> args) {
         return SymbolRead.KEY_OR_TEXT;
     }

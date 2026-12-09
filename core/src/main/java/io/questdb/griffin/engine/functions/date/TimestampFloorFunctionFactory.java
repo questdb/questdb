@@ -56,7 +56,7 @@ public class TimestampFloorFunctionFactory implements FunctionFactory, Monotonic
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) throws SqlException {
-        final CharSequence str = ((ConstantExpression) args.getQuick(0)).getText();
+        final CharSequence str = ((ConstantExpression) args.getQuick(0)).getStr();
         final char c = stride(str) > 0 ? unit(str) : 1;
         unitName(c, str, argPositions.getQuick(0));
         return null;
@@ -91,16 +91,6 @@ public class TimestampFloorFunctionFactory implements FunctionFactory, Monotonic
         final TimestampDriver timestampDriver = ColumnType.getTimestampDriver(call.getDataType());
         return stride > 1 ? TimestampFloorFunctions.invertFloorWithStride(io, timestampDriver, unit, stride)
                 : TimestampFloorFunctions.invertFloor(io, timestampDriver, unit);
-    }
-
-    @Override
-    public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) throws SqlException {
-        final CharSequence str = args.getQuick(0).getStrA(null);
-        final char c = stride(str) > 0 ? unit(str) : 1;
-        return switch (c) {
-            case 'M', 'y', 'w', 'd', 'h', 'm', 's', 'T', 'U', 'n' -> true;
-            default -> throw invalidUnit(c, str, argPositions.getQuick(0));
-        };
     }
 
     @Override

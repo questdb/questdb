@@ -66,7 +66,7 @@ public class FunctionBinderTextPredicateTest extends AbstractCairoTest {
             final OutputSchema pruned = new OutputSchema().add(70, "v", ColumnType.VARCHAR, true);
             try (FunctionBindingHarness binder = new FunctionBindingHarness(engine, parser)) {
                 final FunctionExpression expression = (FunctionExpression) binder.bind(binary("like", unary("trim", literal("v")), parameter("$1")), original, null, sqlExecutionContext);
-                Assert.assertEquals(2, constructed.size());
+                Assert.assertEquals(0, constructed.size());
                 try (Function owner = binder.instantiate(expression, pruned, sqlExecutionContext);
                      Function worker = binder.instantiate(expression, original, sqlExecutionContext)) {
                     Assert.assertSame(constructed.getQuick(1), owner);

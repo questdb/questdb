@@ -44,7 +44,6 @@ public class FunctionFactoryDescriptor {
     private final ComparisonOperator comparisonOperator;
     private final FunctionFactory factory;
     private final boolean isAnd;
-    private final boolean isArrayColumnLayoutSensitive;
     private final boolean isArrayElementWiseScalar;
     private final boolean isCase;
     private final boolean isCast;
@@ -52,7 +51,6 @@ public class FunctionFactoryDescriptor {
     private final boolean isListed;
     private final boolean isNot;
     private final boolean isOr;
-    private final boolean isRelocatableScalar;
     private final boolean isRowCount;
     private final boolean isSwitch;
     private final String name;
@@ -63,31 +61,29 @@ public class FunctionFactoryDescriptor {
     private FunctionFactoryDescriptor commutedEquality;
 
     public FunctionFactoryDescriptor(FunctionFactory factory) throws SqlException {
-        this(factory, RelocatableScalarFactories.contains(factory), FunctionFactoryScanner.isListed(factory));
+        this(factory, FunctionFactoryScanner.isListed(factory));
     }
 
     /**
      * Describes an argument-swapping or negating alias the cache derives from the source overload. The alias inherits
-     * the source's audited relocatable-scalar contract and its place in the function list, so that
+     * the source's place in the function list, so that
      * {@link OverloadResolver} breaks a tie between two aliases exactly as it breaks the tie between their sources:
      * {@code a != b} binds the negation of the overload {@code a = b} binds, and {@code b > a}, {@code a >= b} and
      * {@code b <= a} bind the overload {@code a < b} binds.
      */
     FunctionFactoryDescriptor(FunctionFactory alias, FunctionFactoryDescriptor source) throws SqlException {
-        this(alias, source.isRelocatableScalar, source.isListed);
+        this(alias, source.isListed);
     }
 
-    private FunctionFactoryDescriptor(FunctionFactory factory, boolean isRelocatableScalar, boolean isListed) throws SqlException {
+    private FunctionFactoryDescriptor(FunctionFactory factory, boolean isListed) throws SqlException {
         this.factory = factory;
         final Class<?> factoryClass = factory.getClass();
         this.isAnd = factoryClass == AndFunctionFactory.class;
-        this.isArrayColumnLayoutSensitive = factory.isArrayColumnLayoutSensitive();
         this.isArrayElementWiseScalar = factory.isArrayElementWiseScalar();
         this.isCase = factoryClass == CaseFunctionFactory.class;
         this.isListed = isListed;
         this.isNot = factoryClass == NotFunctionFactory.class;
         this.isOr = factoryClass == OrFunctionFactory.class;
-        this.isRelocatableScalar = isRelocatableScalar;
         this.isSwitch = factoryClass == SwitchFunctionFactory.class;
 
         final String sig = factory.getSignature();
@@ -144,7 +140,7 @@ public class FunctionFactoryDescriptor {
         this.isEquality = comparisonOperator == ComparisonOperator.EQUAL;
         this.isRowCount = sigArgCount == 0 && factory.isGroupBy() && factory.isNonNullRowCount();
         final FunctionFactory variant = factory.getPolicyVariant();
-        this.policyVariant = variant == factory ? this : new FunctionFactoryDescriptor(variant, isRelocatableScalar, isListed);
+        this.policyVariant = variant == factory ? this : new FunctionFactoryDescriptor(variant, isListed);
     }
 
     public static short getArgTypeTag(char c) {
@@ -358,10 +354,6 @@ public class FunctionFactoryDescriptor {
         return isAnd;
     }
 
-    public boolean isArrayColumnLayoutSensitive() {
-        return isArrayColumnLayoutSensitive;
-    }
-
     public boolean isArrayElementWiseScalar() {
         return isArrayElementWiseScalar;
     }
@@ -396,15 +388,6 @@ public class FunctionFactoryDescriptor {
 
     public boolean isOr() {
         return isOr;
-    }
-
-    /**
-     * Audited scalar construction depends only on typed arguments: private leaves
-     * may relocate before adoption, and selected calls may be constructed again.
-     * FunctionBinder additionally enforces branch restrictions for NULL overloads.
-     */
-    public boolean isRelocatableScalar() {
-        return isRelocatableScalar;
     }
 
     /**

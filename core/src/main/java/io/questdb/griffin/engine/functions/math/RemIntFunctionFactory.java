@@ -48,11 +48,6 @@ public class RemIntFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) {
-        return true;
-    }
-
-    @Override
     public boolean isNullPropagating() {
         return true;
     }

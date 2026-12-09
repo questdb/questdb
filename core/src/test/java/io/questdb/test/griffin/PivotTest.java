@@ -4193,9 +4193,9 @@ public class PivotTest extends AbstractSqlParserTest {
             try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
                 for (String key : new String[]{"d", "f", "l"}) {
                     final boolean isFloating = !key.equals("l");
-                    final int count100 = preparedFunctionCount(compiler, inListPivot(key, 100, isFloating));
-                    final int count200 = preparedFunctionCount(compiler, inListPivot(key, 200, isFloating));
-                    final int count400 = preparedFunctionCount(compiler, inListPivot(key, 400, isFloating));
+                    final int count100 = boundFunctionCount(compiler, inListPivot(key, 100, isFloating));
+                    final int count200 = boundFunctionCount(compiler, inListPivot(key, 200, isFloating));
+                    final int count400 = boundFunctionCount(compiler, inListPivot(key, 400, isFloating));
                     Assert.assertEquals(key, 2 * (count200 - count100), count400 - count200);
                 }
             }
@@ -7993,9 +7993,9 @@ public class PivotTest extends AbstractSqlParserTest {
         }
     }
 
-    private static int preparedFunctionCount(SqlCompilerImpl compiler, String sql) throws SqlException {
+    private static int boundFunctionCount(SqlCompilerImpl compiler, String sql) throws SqlException {
         try (RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
-            return compiler.getPreparedFunctionCount();
+            return compiler.getBoundFunctionCount();
         }
     }
 
@@ -8376,16 +8376,28 @@ public class PivotTest extends AbstractSqlParserTest {
 
     // functionName() returns the constant the supplier makes and needs the Enterprise security context of its caller
     private static void registerAdminConstant(String functionName, Supplier<Function> constant) throws SqlException {
+        final int resultType;
+        final Function sample = constant.get();
+        try {
+            resultType = sample.getType();
+        } finally {
+            Misc.free(sample);
+        }
         final ObjList<FunctionFactoryDescriptor> descriptors = new ObjList<>();
         descriptors.add(new FunctionFactoryDescriptor(new FunctionFactory() {
+            @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
             @Override
             public int getExecutionRequirements() {
                 return SqlExecutionRequirements.REQUIRES_ENTERPRISE_SECURITY_CONTEXT;
             }
 
             @Override
-            public Constness getConstness() {
-                return Constness.CONSTANT;
+            public int getResultType(IntList argTypes) {
+                return resultType;
             }
 
             @Override
@@ -8415,13 +8427,18 @@ public class PivotTest extends AbstractSqlParserTest {
         final ObjList<FunctionFactoryDescriptor> descriptors = new ObjList<>();
         descriptors.add(new FunctionFactoryDescriptor(new FunctionFactory() {
             @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
+            @Override
             public int getExecutionRequirements() {
                 return requirements.get();
             }
 
             @Override
-            public Constness getConstness() {
-                return Constness.CONSTANT;
+            public int getResultType(IntList argTypes) {
+                return ColumnType.VARCHAR;
             }
 
             @Override
@@ -8453,13 +8470,18 @@ public class PivotTest extends AbstractSqlParserTest {
         final ObjList<FunctionFactoryDescriptor> descriptors = new ObjList<>();
         descriptors.add(new FunctionFactoryDescriptor(new FunctionFactory() {
             @Override
+            public Constness getConstness() {
+                return Constness.ROW;
+            }
+
+            @Override
             public int getExecutionRequirements() {
                 return SqlExecutionRequirements.REQUIRES_ENTERPRISE_SECURITY_CONTEXT;
             }
 
             @Override
-            public Constness getConstness() {
-                return Constness.ROW;
+            public int getResultType(IntList argTypes) {
+                return ColumnType.VARCHAR;
             }
 
             @Override

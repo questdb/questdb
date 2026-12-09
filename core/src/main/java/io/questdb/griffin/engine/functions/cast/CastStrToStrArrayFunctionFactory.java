@@ -53,7 +53,7 @@ public class CastStrToStrArrayFunctionFactory implements FunctionFactory {
         if (!(arg instanceof ConstantExpression constant)) {
             throw SqlException.$(argPosition, "constant expected");
         }
-        StringToStringArrayFunction.validate(argPosition, constant.getText());
+        StringToStringArrayFunction.validate(argPosition, constant.getStr());
         return null;
     }
 

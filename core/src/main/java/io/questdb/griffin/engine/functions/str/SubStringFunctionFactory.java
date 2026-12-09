@@ -86,11 +86,6 @@ public class SubStringFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) throws SqlException {
-        return foldedConstant(args, position) == null;
-    }
-
-    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,
@@ -108,8 +103,7 @@ public class SubStringFunctionFactory implements FunctionFactory {
 
     /**
      * The constant the call folds to for its constant arguments, null when it builds a substring function; raises
-     * the error for a negative constant length. Frees no argument, as {@link #isConstructionDeferrable} requires;
-     * {@link #newInstance} frees them when the call folds.
+     * the error for a negative constant length. {@link #newInstance} frees the arguments when the call folds.
      */
     private static StrConstant foldedConstant(ObjList<Function> args, int position) throws SqlException {
         final Function startFunc = args.getQuick(1);

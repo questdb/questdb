@@ -41,11 +41,6 @@ public interface BindCallContext {
     SqlExecutionContext getExecutionContext();
 
     /**
-     * Returns the function resolver for cast and equality overload checks (for example, in CASE/SWITCH).
-     */
-    FunctionResolver getFunctionResolver();
-
-    /**
      * Returns a reusable scratch {@link IntList} owned by the binder for type resolution.
      */
     IntList getScratchArgTypes();

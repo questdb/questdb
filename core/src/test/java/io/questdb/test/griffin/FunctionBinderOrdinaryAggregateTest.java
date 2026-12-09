@@ -87,8 +87,9 @@ public class FunctionBinderOrdinaryAggregateTest extends AbstractCairoTest {
                              FastGroupByAllocator workerAllocator = new FastGroupByAllocator(1024, 4096);
                              SimpleMapValue ownerValue = new SimpleMapValue(3);
                              SimpleMapValue workerValue = new SimpleMapValue(7)) {
-                            Assert.assertEquals(3, constructions.size());
-                            Assert.assertNotSame(constructions.getQuick(0), owner);
+                            Assert.assertEquals(2, constructions.size());
+                            Assert.assertSame(constructions.getQuick(0), owner);
+                            Assert.assertSame(constructions.getQuick(1), worker);
                             Assert.assertNotSame(owner, worker);
                             assertColumnIndex(owner, 0);
                             assertColumnIndex(worker, 1);

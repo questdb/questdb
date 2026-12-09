@@ -57,7 +57,7 @@ public class NotMatchStrFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) throws SqlException {
-        final CharSequence regex = ((ConstantExpression) args.getQuick(1)).getText();
+        final CharSequence regex = ((ConstantExpression) args.getQuick(1)).getStr();
         if (regex == null) {
             return bindContext.nextConstant().ofBoolean(false, position);
         }

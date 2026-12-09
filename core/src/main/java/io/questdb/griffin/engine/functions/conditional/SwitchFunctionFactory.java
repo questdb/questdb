@@ -151,13 +151,22 @@ public class SwitchFunctionFactory implements FunctionFactory {
         for (int i = 1; i < n; i += 2) {
             final BoundExpression arg = args.getQuick(i);
             final int constantPosition = argPositions.getQuick(i);
-            if (!(arg instanceof ConstantExpression constant)) {
+            if (!arg.isConstant()) {
                 throw SqlException.$(constantPosition, "constant expected");
             }
             if (isOperandKnown) {
-                checkConvertibleKey(constant.getDataType(), keyType, constantPosition);
+                checkConvertibleKey(arg.getDataType(), keyType, constantPosition);
             } else {
                 try {
+                    if (!(arg instanceof ConstantExpression constant)) {
+                        checkConvertibleKey(arg.getDataType(), keyType, constantPosition);
+                        if (!isKeyType(keyType)) {
+                            throw SqlException.$(keyPosition, "type ")
+                                    .put(ColumnType.nameOf(keyType))
+                                    .put(" is not supported in 'switch' type of 'case' statement");
+                        }
+                        throw SqlException.$(constantPosition, "constant expected");
+                    }
                     recordBoundKey(keyType, lookupType, constant, constantPosition, keyPosition, longKeys, strKeys, keyPositions);
                 } catch (SqlException | ImplicitCastException keyError) {
                     if (!isMemoizableType(keyType)) {
@@ -167,7 +176,7 @@ public class SwitchFunctionFactory implements FunctionFactory {
                     final StringSink keyErrorMessage = tlKeyError.get();
                     keyErrorMessage.clear();
                     keyErrorMessage.put(keyError.getFlyweightMessage());
-                    validateBoundEqualityArm(keyType, constant, constantPosition, keyErrorPosition, keyErrorMessage, bindContext);
+                    validateBoundEqualityArm(keyType, arg, constantPosition, keyErrorPosition, keyErrorMessage, bindContext);
                 }
             }
 
@@ -741,13 +750,13 @@ public class SwitchFunctionFactory implements FunctionFactory {
 
     private static void validateBoundEqualityArm(
             int keyType,
-            ConstantExpression constant,
+            BoundExpression arg,
             int constantPosition,
             int keyErrorPosition,
             StringSink keyErrorMessage,
             BindCallContext bindContext
     ) throws SqlException {
-        final int constantType = constant.getDataType();
+        final int constantType = arg.getDataType();
         if (!bindContext.hasEqualityOverload(keyType, constantType)) {
             throw SqlException.$(keyErrorPosition, keyErrorMessage);
         }
@@ -757,25 +766,23 @@ public class SwitchFunctionFactory implements FunctionFactory {
         if (keyType == ColumnType.IPv4 && ColumnType.isVarcharOrString(constantType)) {
             throw SqlException.$(keyErrorPosition, keyErrorMessage);
         }
-        final short constTag = ColumnType.tagOf(constantType);
-        if (ColumnType.isGeoHash(keyType) && (ColumnType.isVarcharOrString(constantType) || constTag == ColumnType.CHAR)) {
-            final CharSequence str = constTag == ColumnType.CHAR
-                    ? (constant.getCharValue() != 0 ? constant.getChars() : null)
-                    : constant.getText();
-            try {
-                CastStrToGeoHashFunctionFactory.parseGeoHash(str, constantPosition, ColumnType.getGeoHashBits(keyType));
-            } catch (SqlException | ImplicitCastException e) {
-                throw SqlException.$(keyErrorPosition, keyErrorMessage);
-            }
-        } else if (keyType == ColumnType.LONG256 && (ColumnType.isVarcharOrString(constantType) || constTag == ColumnType.CHAR)) {
-            final CharSequence str = constTag == ColumnType.CHAR
-                    ? (constant.getCharValue() != 0 ? constant.getChars() : null)
-                    : constant.getText();
-            if (str != null) {
+        if (arg instanceof ConstantExpression constant) {
+            final short constTag = ColumnType.tagOf(constantType);
+            if (ColumnType.isGeoHash(keyType) && (ColumnType.isVarcharOrString(constantType) || constTag == ColumnType.CHAR)) {
+                final CharSequence str = constant.getStr();
                 try {
-                    Long256FromCharSequenceDecoder.decode(str, 2, str.length(), NOOP_LONG256_ACCEPTOR);
-                } catch (ImplicitCastException e) {
+                    CastStrToGeoHashFunctionFactory.parseGeoHash(str, constantPosition, ColumnType.getGeoHashBits(keyType));
+                } catch (SqlException | ImplicitCastException e) {
                     throw SqlException.$(keyErrorPosition, keyErrorMessage);
+                }
+            } else if (keyType == ColumnType.LONG256 && (ColumnType.isVarcharOrString(constantType) || constTag == ColumnType.CHAR)) {
+                final CharSequence str = constant.getStr();
+                if (str != null) {
+                    try {
+                        Long256FromCharSequenceDecoder.decode(str, 2, str.length(), NOOP_LONG256_ACCEPTOR);
+                    } catch (ImplicitCastException e) {
+                        throw SqlException.$(keyErrorPosition, keyErrorMessage);
+                    }
                 }
             }
         }
@@ -2194,6 +2201,11 @@ public class SwitchFunctionFactory implements FunctionFactory {
         @Override
         public SymbolTable newSymbolTable() {
             return memo.newSymbolTable();
+        }
+
+        @Override
+        public boolean supportsParallelism() {
+            return memo.supportsParallelism();
         }
 
         @Override

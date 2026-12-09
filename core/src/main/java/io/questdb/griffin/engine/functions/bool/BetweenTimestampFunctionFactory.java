@@ -94,15 +94,6 @@ public class BetweenTimestampFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) {
-        final Function fromFn = args.getQuick(1);
-        final Function toFn = args.getQuick(2);
-        return !fromFn.isConstant() || !toFn.isConstant()
-                || fromFn.getTimestamp(null) != Numbers.LONG_NULL && toFn.getTimestamp(null) != Numbers.LONG_NULL;
-    }
-
-
-    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,

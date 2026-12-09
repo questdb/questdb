@@ -27,6 +27,7 @@ package io.questdb.test.griffin;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.Function;
@@ -122,9 +123,12 @@ final class OwnershipFixture implements AutoCloseable {
         register(new FunctionFactory() {
             @Override
             public Constness getConstness() {
-                // exact while the function reports runtime constness, as it does unless setLongRuntimeConstant(false),
-                // which only legacy planner tests set and the legacy planner never checks against a declaration
-                return Constness.ARGUMENTS;
+                return isLongRuntimeConstant ? Constness.RUNTIME_CONSTANT : Constness.ROW;
+            }
+
+            @Override
+            public int getResultType(IntList argTypes) {
+                return ColumnType.LONG;
             }
 
             @Override
@@ -574,6 +578,11 @@ final class OwnershipFixture implements AutoCloseable {
                 throw initFailure;
             }
             UnaryFunction.super.init(symbolTableSource, executionContext);
+        }
+
+        @Override
+        public boolean isConstant() {
+            return false;
         }
 
         // runtime constant over a constant or a runtime constant, unless the fixture switches it off

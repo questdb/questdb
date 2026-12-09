@@ -118,16 +118,6 @@ public class InDoubleFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) throws SqlException {
-        if (constantElementCount(args, argPositions) == args.size() - 1) {
-            for (int i = 1, n = args.size(); i < n; i++) {
-                parseValue(argPositions, args.getQuick(i), i);
-            }
-        }
-        return true;
-    }
-
-    @Override
     public boolean isMembershipTest() {
         return true;
     }

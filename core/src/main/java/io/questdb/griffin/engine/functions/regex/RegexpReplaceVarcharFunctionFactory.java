@@ -114,11 +114,11 @@ public class RegexpReplaceVarcharFunctionFactory extends RegexpReplaceStrFunctio
         validateBoundInputs(pattern, patternPos, replacement, replacementPos);
 
         if (pattern instanceof ConstantExpression patternConst && replacement instanceof ConstantExpression replacementConst) {
-            final CharSequence patternStr = patternConst.getText();
+            final CharSequence patternStr = patternConst.getStr();
             if (patternStr == null) {
                 return bindContext.nullConstant(ColumnType.VARCHAR, position);
             }
-            final CharSequence replacementStr = replacementConst.getText();
+            final CharSequence replacementStr = replacementConst.getStr();
             if (replacementStr == null) {
                 return bindContext.nullConstant(ColumnType.VARCHAR, position);
             }
@@ -166,11 +166,11 @@ public class RegexpReplaceVarcharFunctionFactory extends RegexpReplaceStrFunctio
         validateBoundInputs(pattern, patternPos, replacement, replacementPos);
 
         if (pattern instanceof ConstantExpression patternConst && replacement instanceof ConstantExpression replacementConst) {
-            final CharSequence patternStr = patternConst.getText();
+            final CharSequence patternStr = patternConst.getStr();
             if (patternStr == null) {
                 return ColumnType.VARCHAR;
             }
-            final CharSequence replacementStr = replacementConst.getText();
+            final CharSequence replacementStr = replacementConst.getStr();
             if (replacementStr == null) {
                 return ColumnType.VARCHAR;
             }

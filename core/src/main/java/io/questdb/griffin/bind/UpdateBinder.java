@@ -27,17 +27,18 @@ package io.questdb.griffin.bind;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableToken;
-import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.QueryColumn;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
+import io.questdb.griffin.plan.logical.OuterColumnExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
@@ -82,6 +83,20 @@ final class UpdateBinder implements Mutable {
                 || ColumnType.isTimestamp(targetType) && ColumnType.isConvertibleFrom(type, targetType)
                 || ColumnType.isSymbolOrString(targetType) && ColumnType.isConvertibleFrom(type, ColumnType.STRING)
                 || targetType == ColumnType.VARCHAR && ColumnType.isConvertibleFrom(type, ColumnType.VARCHAR);
+    }
+
+    private static boolean isStaticSymbol(BoundExpression expression, int convertedType, OutputSchema input) {
+        if (!ColumnType.isSymbol(convertedType) || !ColumnType.isSymbol(expression.getDataType())) {
+            return false;
+        }
+        if (expression instanceof ColumnExpression column) {
+            final int index = input.getColumnIndexById(column.getColumnId());
+            return index >= 0 && input.isSymbolTableStatic(index);
+        }
+        if (expression instanceof OuterColumnExpression outer) {
+            return outer.isSymbolTableStatic();
+        }
+        return expression instanceof FunctionExpression call && call.isSymbolTableStatic();
     }
 
     private SqlException aggregateException(QueryModel model) {
@@ -133,9 +148,10 @@ final class UpdateBinder implements Mutable {
             targetTypes.add(targetType);
             final BoundExpression expression = project.getExpressions().getQuick(i);
             if (targetType >= 0 && expression.getDataType() != targetType) {
-                final Function function = ctx.functionInstantiator.prepareUpdateAssignment(expression, targetType, executionContext);
-                output.setColumnType(i, LogicalPlans.updateColumnType(function.getType(), targetType));
-                output.setSymbolTableStatic(i, function instanceof SymbolFunction symbol && symbol.isSymbolTableStatic());
+                final OutputSchema input = project.getChild().getOutput();
+                final int convertedType = ctx.functionInstantiator.resolveUpdateAssignmentType(expression, targetType, executionContext);
+                output.setColumnType(i, LogicalPlans.updateColumnType(convertedType, targetType));
+                output.setSymbolTableStatic(i, isStaticSymbol(expression, convertedType, input));
                 hasConversions = true;
             }
         }

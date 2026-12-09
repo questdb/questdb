@@ -57,7 +57,7 @@ public class CastStrToRegClassFunctionFactory implements FunctionFactory {
             BindCallContext bindContext
     ) throws SqlException {
         if (args.getQuick(0) instanceof ConstantExpression c) {
-            final CharSequence name = c.getText();
+            final CharSequence name = c.getStr();
             if (name == null) {
                 return bindContext.nullConstant(ColumnType.INT, position);
             }

@@ -58,7 +58,7 @@ public class ExtractFromTimestampFunctionFactory implements FunctionFactory, Mon
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) throws SqlException {
-        resolvePartResultType(((ConstantExpression) args.getQuick(0)).getText(), argPositions.getQuick(0));
+        resolvePartResultType(((ConstantExpression) args.getQuick(0)).getStr(), argPositions.getQuick(0));
         return null;
     }
 
@@ -110,7 +110,7 @@ public class ExtractFromTimestampFunctionFactory implements FunctionFactory, Mon
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) throws SqlException {
-        return resolvePartResultType(((ConstantExpression) args.getQuick(0)).getText(), argPositions.getQuick(0));
+        return resolvePartResultType(((ConstantExpression) args.getQuick(0)).getStr(), argPositions.getQuick(0));
     }
 
     private static int resolvePartResultType(CharSequence part, int partPos) throws SqlException {

@@ -82,8 +82,8 @@ public class WalTransactionsFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public boolean isCursor() {
-        return true;
+    public int getResultType(IntList argTypes) {
+        return ColumnType.CURSOR;
     }
 
     @Override
@@ -108,7 +108,7 @@ public class WalTransactionsFunctionFactory implements FunctionFactory {
         final SqlExecutionContext.TableFunctionView view = sqlExecutionContext.getTableFunctionView();
         final TableToken tableToken = getWalTableToken(sqlExecutionContext, tableName, argPositions.get(0), view, true);
         final int timestampType = getTimestampType(sqlExecutionContext.getCairoEngine(), tableToken);
-        final Function result = new CursorFunction(new WalTransactionsCursorFactory(tableToken, timestampType, argPositions.get(0), view));
+        final Function result = new CursorFunction(new WalTransactionsCursorFactory(tableToken, timestampType, argPositions.get(0), view), true);
         Misc.free(args.getQuick(0));
         return result;
     }

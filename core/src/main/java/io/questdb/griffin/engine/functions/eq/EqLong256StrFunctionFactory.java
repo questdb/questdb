@@ -50,7 +50,6 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
-
 public class EqLong256StrFunctionFactory implements FunctionFactory {
     private static final FiberLocal<Long256ConstDecoder> DECODER = new FiberLocal<>(Long256ConstDecoder::new);
 
@@ -66,7 +65,7 @@ public class EqLong256StrFunctionFactory implements FunctionFactory {
         if (strExpr instanceof ConstantExpression constant) {
             final CharSequence value = ColumnType.tagOf(constant.getDataType()) == ColumnType.CHAR
                     ? (constant.getCharValue() != 0 ? constant.getChars() : null)
-                    : constant.getText();
+                    : constant.getStr();
             if (value != null) {
                 DECODER.get().decode(value);
             }
@@ -85,12 +84,6 @@ public class EqLong256StrFunctionFactory implements FunctionFactory {
 
     @Override
     public boolean isBoolean() {
-        return true;
-    }
-
-    @Override
-    public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) throws SqlException {
-        constantValue(args.getQuick(1), argPositions.getQuick(1));
         return true;
     }
 

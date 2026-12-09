@@ -22,7 +22,6 @@
  *
  ******************************************************************************/
 
-
 package io.questdb.griffin.engine.functions.bool;
 
 import io.questdb.cairo.CairoConfiguration;
@@ -33,6 +32,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -47,8 +47,20 @@ import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public class AllNotEqSymbolFunctionFactory implements FunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        return AllNotEqStrFunctionFactory.bindEmptyArray(position, args, bindContext);
+    }
 
     @Override
     public int getResultType(IntList argTypes) {
@@ -58,11 +70,6 @@ public class AllNotEqSymbolFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return "<>all(Kw)";
-    }
-
-    @Override
-    public SymbolRead getSymbolRead(ObjList<Function> args) {
-        return SymbolRead.KEY_OR_TEXT;
     }
 
     @Override

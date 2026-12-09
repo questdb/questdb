@@ -48,7 +48,6 @@ import io.questdb.griffin.engine.functions.PerWorkerFunctionList;
 import io.questdb.griffin.engine.functions.ScalarSubQueryBoundRefFunction;
 import io.questdb.griffin.engine.functions.ScalarSubQueryTimestampFunction;
 import io.questdb.griffin.engine.functions.bool.BooleanSubQueryFunction;
-import io.questdb.griffin.engine.functions.columns.BindableColumn;
 import io.questdb.griffin.engine.functions.columns.RecordColumn;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.functions.constants.ByteConstant;
@@ -82,6 +81,7 @@ import io.questdb.griffin.engine.functions.constants.SymbolConstant;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.griffin.engine.functions.constants.UuidConstant;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
+import io.questdb.griffin.engine.functions.groupby.FirstGeoHashGroupByFunctionShort;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.griffin.model.IntervalSearch;
 import io.questdb.griffin.model.ScalarTimestampBoundHolder;
@@ -111,14 +111,10 @@ import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * Turns bound expressions into executable functions for the generator: adopts each prepared root once, rebuilds
- * the rest from the selected overloads under the final input layout, and generates sub-queries on demand.
+ * Turns bound expressions into executable functions for the generator from their selected overloads under the final
+ * input layout, evaluates constant calls for the binder, and generates sub-queries on demand.
  */
 public final class FunctionInstantiator implements Mutable {
-    private static final ExpressionVisitor ARRAY_LAYOUT_SENSITIVE_CALLS = expression -> expression instanceof FunctionExpression call
-            && call.getOverload().isArrayColumnLayoutSensitive() ? TreeWalk.STOP : TreeWalk.CONTINUE;
-    private static final ExpressionVisitor UNRELOCATABLE_CALLS = expression -> expression instanceof FunctionExpression call
-            && !call.getOverload().isRelocatableScalar() && !call.getOverload().isArrayColumnLayoutSensitive() ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private static final String NULL_PROBE_COLUMN = "null_probe";
     private static final int NULL_PROBE_REJECTED_FLAGS = BoundExpression.RUNTIME_CONSTANT | BoundExpression.NON_DETERMINISTIC | BoundExpression.RANDOM;
     // An empty static symbol table for every NULL probe column, whose only key is the NULL key.
@@ -144,26 +140,21 @@ public final class FunctionInstantiator implements Mutable {
     private final ObjList<CursorExpression> parkedCursors = new ObjList<>();
     private final ObjList<Function> parkedSubqueries = new ObjList<>();
     private final ExpressionVisitor nullProbeColumns = this::addNullProbeColumn;
-    private final PreparedFunctions prepared;
     private final FunctionResolver resolver;
     private final ObjList<CursorExpression> sharedBoundCursors = new ObjList<>();
     private final ObjList<ScalarTimestampBoundHolder> sharedBoundHolders = new ObjList<>();
     private final SubqueryCompiler subqueryCompiler;
-    private int bindingDepth;
-    private final ExpressionVisitor sharedBoundCursorReads = expression -> expression instanceof CursorExpression cursor
-            && sharedBoundCursors.indexOf(cursor) >= 0 ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private int workerCloneDepth;
 
     /**
-     * Instantiates for the planner's binder, adopting from the statement's preparations; a query generates at the
-     * nesting depth the scope stack enters. The NULL probe schema is borrowed for single predicates only.
+     * Instantiates bound expressions for the planner; a query generates at the nesting depth the scope stack enters.
+     * The NULL probe schema is borrowed for single predicates only.
      */
-    public FunctionInstantiator(SubqueryCompiler subqueryCompiler, FunctionResolver resolver, PreparedFunctions prepared, OutputSchema nullProbeSchema,
+    public FunctionInstantiator(SubqueryCompiler subqueryCompiler, FunctionResolver resolver, OutputSchema nullProbeSchema,
                                 int minRetainedInstantiations) {
         this.subqueryCompiler = subqueryCompiler;
         this.instantiations = new ObjectPool<>(InstantiationArguments::new, 8, minRetainedInstantiations);
         this.resolver = resolver;
-        this.prepared = prepared;
         this.nullProbeSchema = nullProbeSchema;
         this.nullProbeRecord = new VirtualRecord(nullProbeConstants);
     }
@@ -242,9 +233,13 @@ public final class FunctionInstantiator implements Mutable {
         };
     }
 
+    public static Function createColumnFunction(int position, int index, int type, boolean isSymbolTableStatic) throws SqlException {
+        return FunctionResolver.createColumn(position, index, type, isSymbolTableStatic);
+    }
+
     public static Function createColumnFunction(int position, int index, int type, OutputSchema input) throws SqlException {
         if (ColumnType.tagOf(type) != ColumnType.RECORD) {
-            return FunctionResolver.createColumn(position, index, type, input.isSymbolTableStatic(index));
+            return createColumnFunction(position, index, type, input.isSymbolTableStatic(index));
         }
         final OutputSchema record = input.getMetadata(index);
         if (record == null) {
@@ -255,16 +250,6 @@ public final class FunctionInstantiator implements Mutable {
             metadata.add(new TableColumnMetadata(Chars.toString(record.getColumnName(i)), record.getColumnType(i)));
         }
         return new RecordColumn(index, metadata);
-    }
-
-    /**
-     * The function of a column a prepared root reads: a {@link BindableColumn} leaf the root relocates, or, for a
-     * type without one, a column fixed at its input position, which {@link PreparedFunctions.Entry#addColumn}
-     * makes the root rebuild.
-     */
-    public static Function createColumnLeaf(int position, int columnId, int index, int type, OutputSchema input) throws SqlException {
-        return BindableColumn.isBindableType(type) ? BindableColumn.newInstance(columnId, type, input.isSymbolTableStatic(index))
-                : createColumnFunction(position, index, type, input);
     }
 
     public void beginWorkerClones() {
@@ -285,6 +270,50 @@ public final class FunctionInstantiator implements Mutable {
     }
 
     /**
+     * Evaluates a call whose arguments are all compile-time constants or type constants, folds its result into a
+     * constant function, and returns it for the caller to convert and close.
+     */
+    public Function evaluateConstantCall(
+            FunctionFactoryDescriptor overload,
+            int position,
+            CharSequence name,
+            @Nullable @Transient ObjList<BoundExpression> arguments,
+            @Nullable @Transient IntList positions,
+            OutputSchema input,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        final int mark = instantiations.getPos();
+        try {
+            final InstantiationArguments frame = instantiations.next();
+            final int count = arguments == null ? 0 : arguments.size();
+            frame.functions.setPos(count);
+            frame.positions.setPos(count);
+            try {
+                for (int i = 0; i < count; i++) {
+                    frame.functions.setQuick(i, instantiateNew(arguments.getQuick(i), input, null, executionContext));
+                    frame.positions.setQuick(i, positions.getQuick(i));
+                }
+                final Function function = resolver.createFunction(
+                        overload,
+                        position,
+                        name,
+                        count == 0 ? null : frame.functions,
+                        count == 0 ? null : frame.positions,
+                        executionContext
+                );
+                return function.isConstant() ? resolver.functionToConstant(function, position) : function;
+            } catch (Throwable th) {
+                Misc.freeObjList(frame.functions, th);
+                throw th;
+            } finally {
+                frame.clear();
+            }
+        } finally {
+            instantiations.rewind(mark);
+        }
+    }
+
+    /**
      * An owned factory of the sub-query for a consumer that reads it directly. The sub-query owns the functions it
      * generates, also when a worker clone generates it.
      */
@@ -299,27 +328,8 @@ public final class FunctionInstantiator implements Mutable {
     }
 
     /**
-     * Transfers the unchanged prepared closure once, after assigning its final
-     * input positions. The caller owns the returned function, including on later
-     * cursor-construction failure. This overload requires an owned preparation the
-     * input can adopt; the context-taking overload rebuilds one that requires
-     * reconstruction and can reconstruct additional consumers.
-     */
-    public Function instantiate(BoundExpression expression, OutputSchema input) {
-        final PreparedFunctions.Entry entry = prepared.findOwned(expression, -1);
-        if (entry == null) {
-            throw new IllegalStateException("bound function is not owned");
-        }
-        if (!isPreparationCompatible(entry, input, null)) {
-            throw new IllegalStateException("bound function requires final-layout reconstruction");
-        }
-        return adoptPreparation(entry, input);
-    }
-
-    /**
-     * Adopts the original prepared root when it is available, otherwise builds an
-     * independent closure from selected overloads. Used for rewritten expressions
-     * and additional execution consumers; the returned root belongs to the caller.
+     * Builds an independent closure from selected overloads under the given input layout; the caller owns the returned
+     * root.
      */
     public Function instantiate(BoundExpression expression, OutputSchema input, SqlExecutionContext executionContext) throws SqlException {
         return instantiate(expression, input, null, executionContext);
@@ -340,18 +350,15 @@ public final class FunctionInstantiator implements Mutable {
         checkAdministrativeCalls(expression, executionContext);
         final int mark = instantiations.getPos();
         try {
-            return instantiateNew(expression, input, metadata, executionContext, true, null);
+            return instantiateNew(expression, input, metadata, executionContext);
         } finally {
             instantiations.rewind(mark);
         }
     }
 
     /**
-     * Builds reviewed aggregates with native column accessors after the physical
-     * layout is final, preserving direct-input and static-symbol optimizations.
-     * The unused preparation is closed; reconstruction uses selected registrations.
-     * COUNT() can adopt its preparation unchanged. The caller
-     * owns the returned root; metadata is borrowed only during construction.
+     * Builds aggregates with native column accessors after the physical layout is final, preserving direct-input and
+     * static-symbol optimizations. The caller owns the returned root; metadata is borrowed only during construction.
      */
     public Function instantiateAggregate(
             FunctionExpression expression,
@@ -368,10 +375,9 @@ public final class FunctionInstantiator implements Mutable {
             throw new IllegalStateException("bound aggregate input metadata has changed");
         }
         checkAdministrativeCalls(expression, executionContext);
-        closePreparation(expression);
         final int mark = instantiations.getPos();
         try {
-            return instantiateNew(expression, input, metadata, executionContext, false, null);
+            return instantiateNew(expression, input, metadata, executionContext);
         } finally {
             instantiations.rewind(mark);
         }
@@ -381,13 +387,6 @@ public final class FunctionInstantiator implements Mutable {
                                                 RecordMetadata metadata, SqlExecutionContext executionContext) throws SqlException {
         if (metadata.getColumnCount() != input.getColumnCount()) {
             throw new IllegalStateException("bound function input metadata has changed");
-        }
-        final PreparedFunctions.Entry entry = prepared.findOwned(expression, targetType);
-        if (entry != null) {
-            if (isPreparationCompatible(entry, input, metadata)) {
-                return adoptPreparation(entry, input);
-            }
-            Misc.free(prepared.detach(entry));
         }
         return convertUpdateFunction(instantiate(expression, input, metadata, executionContext), targetType,
                 expression.getPosition(), executionContext);
@@ -412,10 +411,9 @@ public final class FunctionInstantiator implements Mutable {
             throw new IllegalStateException("bound window input metadata has changed");
         }
         checkAdministrativeCalls(expression, executionContext);
-        closePreparation(expression);
         final int mark = instantiations.getPos();
         try {
-            return (WindowFunction) instantiateNew(expression, input, metadata, executionContext, false, null);
+            return (WindowFunction) instantiateNew(expression, input, metadata, executionContext);
         } finally {
             instantiations.rewind(mark);
         }
@@ -507,7 +505,7 @@ public final class FunctionInstantiator implements Mutable {
         Function function = null;
         final int mark = instantiations.getPos();
         try {
-            function = instantiateNew(predicate, nullProbeSchema, nullProbeMetadata, executionContext, false, null);
+            function = instantiateNew(predicate, nullProbeSchema, nullProbeMetadata, executionContext);
             function.init(NULL_PROBE_SYMBOL_TABLES, executionContext);
             return !function.getBool(nullProbeRecord);
         } catch (CairoException | ImplicitCastException | SqlException | UnsupportedOperationException e) {
@@ -520,53 +518,27 @@ public final class FunctionInstantiator implements Mutable {
     }
 
     /**
-     * Converts the owned root of an UPDATE assignment for the target column type in place, so the generator adopts
-     * the converted root ({@link #instantiateUpdateAssignment}). Returns the converted root, which its prepared slot
-     * keeps owning.
+     * Validates an UPDATE assignment expression against {@code targetType} and returns the type the converted
+     * assignment produces, without leaving any constructed function open.
      */
-    public Function prepareUpdateAssignment(BoundExpression expression, int targetType, SqlExecutionContext executionContext) throws SqlException {
-        final PreparedFunctions.Entry entry = prepared.findOwned(expression);
-        if (entry == null) {
-            throw new IllegalStateException("UPDATE assignment is not owned");
+    public int resolveUpdateAssignmentType(
+            BoundExpression expression,
+            int targetType,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        if (expression instanceof ConstantExpression constant) {
+            final Function converted = convertUpdateFunction(constantFunction(constant), targetType, expression.getPosition(), executionContext);
+            try {
+                return converted.getType();
+            } finally {
+                Misc.free(converted);
+            }
         }
-        if (entry.updateTargetType >= 0) {
-            throw new IllegalStateException("UPDATE assignment already prepared");
+        final int fromType = expression.getDataType();
+        if (!LogicalPlans.isUpdateCast(fromType, targetType)) {
+            return fromType;
         }
-        final int slot = prepared.reserve();
-        final Function function = convertUpdateFunction(prepared.detach(entry), targetType, expression.getPosition(), executionContext);
-        prepared.own(entry, slot, function);
-        entry.updateTargetType = targetType;
-        return function;
-    }
-
-    /**
-     * Builds a call the binder typed without constructing it, under the binding input, when a parent must be
-     * constructed while binding; its column leaves join {@code preparation} so the prepared root stays relocatable.
-     */
-    public Function realize(BoundExpression expression, OutputSchema input, PreparedFunctions.Entry preparation, SqlExecutionContext executionContext) throws SqlException {
-        final int mark = instantiations.getPos();
-        bindingDepth++;
-        try {
-            return instantiateNew(expression, input, null, executionContext, false, preparation);
-        } finally {
-            bindingDepth--;
-            instantiations.rewind(mark);
-        }
-    }
-
-    /**
-     * Builds an independent closure from the selected overloads, never adopting a prepared root; the
-     * binder rebuilds replacement arguments this way while it constructs their parent.
-     */
-    public Function rebuild(BoundExpression expression, OutputSchema input, SqlExecutionContext executionContext) throws SqlException {
-        final int mark = instantiations.getPos();
-        bindingDepth++;
-        try {
-            return instantiateNew(expression, input, null, executionContext, false, null);
-        } finally {
-            bindingDepth--;
-            instantiations.rewind(mark);
-        }
+        return hasImplicitCast(fromType, targetType) ? targetType : fromType;
     }
 
     /**
@@ -627,8 +599,51 @@ public final class FunctionInstantiator implements Mutable {
         }
     }
 
-    private static boolean hasArrayColumnLayoutDependency(BoundExpression expression) {
-        return !expression.walk(ARRAY_LAYOUT_SENSITIVE_CALLS);
+    private static boolean hasImplicitCast(int fromType, int toType) {
+        switch (fromType) {
+            case ColumnType.STRING, ColumnType.SYMBOL -> {
+                if (toType == ColumnType.UUID
+                        || ColumnType.isTimestamp(toType)
+                        || ColumnType.isArray(toType)
+                        || ColumnType.isGeoHash(toType)
+                        || ColumnType.isDecimal(toType)) {
+                    return true;
+                }
+            }
+            case ColumnType.VARCHAR -> {
+                if (toType == ColumnType.UUID
+                        || ColumnType.isTimestamp(toType)
+                        || ColumnType.isGeoHash(toType)
+                        || ColumnType.isDecimal(toType)) {
+                    return true;
+                }
+            }
+            case ColumnType.UUID, ColumnType.IPv4 -> {
+                if (toType == ColumnType.STRING || toType == ColumnType.VARCHAR) {
+                    return true;
+                }
+            }
+            case ColumnType.CHAR -> {
+                if (toType == ColumnType.SYMBOL || ColumnType.isDecimal(toType)) {
+                    return true;
+                }
+            }
+            default -> {
+                if (ColumnType.isGeoHash(fromType) && ColumnType.isGeoHash(toType)
+                        && ColumnType.getGeoHashBits(toType) < ColumnType.getGeoHashBits(fromType)) {
+                    return true;
+                }
+            }
+        }
+        if (ColumnType.isDecimal(toType)) {
+            return switch (ColumnType.tagOf(fromType)) {
+                case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32,
+                     ColumnType.DECIMAL64, ColumnType.DECIMAL128, ColumnType.DECIMAL256,
+                     ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG -> true;
+                default -> false;
+            };
+        }
+        return false;
     }
 
     private static boolean isThreadSafe(ObjList<? extends Function> functions) {
@@ -638,29 +653,6 @@ public final class FunctionInstantiator implements Mutable {
             }
         }
         return true;
-    }
-
-    private static boolean requiresReconstruction(BoundExpression expression) {
-        return !expression.walk(UNRELOCATABLE_CALLS);
-    }
-
-    /**
-     * Transfers a root {@link #isPreparationCompatible} admitted, its leaves at their input positions.
-     */
-    private Function adoptPreparation(PreparedFunctions.Entry entry, OutputSchema input) {
-        assert !(entry.getExpression() instanceof FunctionExpression call && call.isWindow()) : "bind-time window function is adopted";
-        final Function root = prepared.detach(entry);
-        if (!root.isConstant()) {
-            entry.relocate(input);
-        }
-        return root;
-    }
-
-    private void closePreparation(BoundExpression expression) {
-        final PreparedFunctions.Entry entry = prepared.findOwned(expression);
-        if (entry != null) {
-            Misc.free(prepared.detach(entry));
-        }
     }
 
     /**
@@ -674,10 +666,6 @@ public final class FunctionInstantiator implements Mutable {
             }
         }
         return targetType == ColumnType.SYMBOL && function instanceof NullConstant ? SymbolConstant.NULL : function;
-    }
-
-    private boolean hasSharedBound(BoundExpression expression) {
-        return sharedBoundCursors.size() > 0 && !expression.walk(sharedBoundCursorReads);
     }
 
     private boolean hasSharedBoundArgument(FunctionExpression call) {
@@ -695,23 +683,8 @@ public final class FunctionInstantiator implements Mutable {
             BoundExpression expression,
             OutputSchema input,
             RecordMetadata metadata,
-            SqlExecutionContext executionContext,
-            boolean isAdoptionAllowed,
-            PreparedFunctions.Entry preparation
+            SqlExecutionContext executionContext
     ) throws SqlException {
-        if (isAdoptionAllowed && !hasSharedBound(expression)) {
-            // Independently bound conjuncts may now belong to a new AND
-            // description. Adopt each exact owned root once; the parent's frame
-            // owns it after detachment, including if a later sibling fails.
-            final PreparedFunctions.Entry entry = prepared.findOwned(expression, -1);
-            if (entry != null) {
-                // A column reference over metadata reads the metadata's column, as a fresh one below does.
-                if (isPreparationCompatible(entry, input, metadata) && (metadata == null || !(expression instanceof ColumnExpression))) {
-                    return adoptPreparation(entry, input);
-                }
-                Misc.free(prepared.detach(entry));
-            }
-        }
         if (expression instanceof ColumnExpression column) {
             final int index = input.getColumnIndexById(column.getColumnId());
             if (index < 0 || input.getColumnType(index) != column.getDataType()) {
@@ -723,24 +696,12 @@ public final class FunctionInstantiator implements Mutable {
                 }
                 return FunctionResolver.createColumn(column.getPosition(), index, metadata);
             }
-            if (preparation != null) {
-                return preparation.addColumn(createColumnLeaf(column.getPosition(), column.getColumnId(), index, column.getDataType(), input));
-            }
-            if (ColumnType.isArray(column.getDataType()) || !BindableColumn.isBindableType(column.getDataType())) {
-                return createColumnFunction(column.getPosition(), index, column.getDataType(), input);
-            }
-            final BindableColumn leaf = BindableColumn.newInstance(column.getColumnId(), column.getDataType(), input.isSymbolTableStatic(index));
-            leaf.setColumnIndex(index);
-            return leaf;
+            return createColumnFunction(column.getPosition(), index, column.getDataType(), input);
         }
-        if (expression instanceof OuterColumnExpression outer && BindableColumn.isBindableType(outer.getDataType())) {
-            return BindableColumn.newInstance(outer.getColumnId(), outer.getDataType(), outer.isSymbolTableStatic());
+        if (expression instanceof OuterColumnExpression outer) {
+            return createColumnFunction(outer.getPosition(), 0, outer.getDataType(), outer.isSymbolTableStatic());
         }
         if (expression instanceof ConstantExpression constant) {
-            final PreparedFunctions.Entry entry = prepared.findOwned(constant, -1);
-            if (entry != null) {
-                return prepared.detach(entry);
-            }
             return constantFunction(constant);
         }
         if (expression instanceof TypeExpression type) {
@@ -795,7 +756,7 @@ public final class FunctionInstantiator implements Mutable {
                 final BoundExpression argument = call.argumentAt(i);
                 final Function child = isSubqueryExecuted && argument instanceof CursorExpression cursor
                         ? new CursorFunction(generateSubquery(cursor, executionContext))
-                        : instantiateNew(argument, input, metadata, executionContext, isAdoptionAllowed, preparation);
+                        : instantiateNew(argument, input, metadata, executionContext);
                 frame.functions.setQuick(i, child);
                 frame.positions.setQuick(i, call.getArgumentPosition(i));
             }
@@ -838,13 +799,23 @@ public final class FunctionInstantiator implements Mutable {
                 final int actualFlags = BoundExpression.functionFlags(function) & ~BoundExpression.STATIC_SYMBOL_TABLE;
                 if (function.getType() != call.getDataType() || ParanoiaState.PLAN_PARANOIA_MODE
                         && (actualFlags & (flags | ~BoundExpression.STABLE_WITHIN_EXECUTION)) != flags) {
-                    throw new IllegalStateException("bound function semantics have changed");
+                    throw new IllegalStateException("bound function semantics have changed [sig="
+                            + overload.getFactory().getSignature()
+                            + ", type=" + ColumnType.nameOf(function.getType())
+                            + ", expectedType=" + ColumnType.nameOf(call.getDataType())
+                            + ", flags=" + actualFlags
+                            + ", expectedFlags=" + flags + ']');
                 }
                 if (ParanoiaState.PLAN_PARANOIA_MODE && !isDeclaredTimestampOrder(call, function, timestampArgument)) {
                     throw new IllegalStateException("declared timestamp order differs from the built function");
                 }
                 if (ParanoiaState.PLAN_PARANOIA_MODE && declaredConstness >= 0 && constnessOf(BoundExpression.functionFlags(function)) != declaredConstness) {
                     throw new IllegalStateException("declared constness differs from the built function: " + overload.getFactory().getSignature());
+                }
+                if (ParanoiaState.PLAN_PARANOIA_MODE && function instanceof GroupByFunction groupBy
+                        && !(groupBy instanceof FirstGeoHashGroupByFunctionShort)
+                        && groupBy.getSampleByFlags() != overload.getFactory().getSampleByFlags()) {
+                    throw new IllegalStateException("declared sample by flags differ from the built function: " + overload.getFactory().getSignature());
                 }
                 return function;
             } catch (Throwable th) {
@@ -957,13 +928,6 @@ public final class FunctionInstantiator implements Mutable {
         return isDeclared == isBuilt;
     }
 
-    private boolean isPreparationCompatible(PreparedFunctions.Entry entry, OutputSchema input, RecordMetadata metadata) {
-        final BoundExpression expression = entry.getExpression();
-        return !hasArrayColumnLayoutDependency(expression)
-                && (entry.leaves.size() == 0 || !requiresReconstruction(expression))
-                && entry.isRelocatable(input, metadata);
-    }
-
     // A shared bound reads a TIMESTAMP value, so select the same operator's timestamp overload.
     private FunctionFactoryDescriptor sharedBoundOverload(FunctionFactoryDescriptor overload) {
         final ObjList<FunctionFactoryDescriptor> candidates = resolver.getFunctionFactoryCache().getOverloadList(overload.getName());
@@ -994,9 +958,8 @@ public final class FunctionInstantiator implements Mutable {
             parkedSubqueries.remove(parked);
             return function;
         }
-        if (bindingDepth > 0 || workerCloneDepth > 0) {
-            // Binding builds against the output metadata, and the generator rebuilds the root. A worker clone
-            // inherits its owner's sub-query value and never opens the sub-query.
+        if (workerCloneDepth > 0) {
+            // A worker clone inherits its owner's sub-query value and never opens the sub-query.
             return new CursorFunction(cursor.getSubquery().getOutputMetadata());
         }
         return new CursorFunction(generateSubquery(cursor, executionContext));

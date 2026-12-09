@@ -77,9 +77,9 @@ public class FunctionBinderSymbolTest extends AbstractCairoTest {
                 }
             };
             try (FunctionBindingHarness binder = new FunctionBindingHarness(engine, parser);
-                 Function integer = binder.instantiate(binder.bind(literal("i"), input, null, sqlExecutionContext), input);
-                 Function string = binder.instantiate(binder.bind(literal("s"), input, null, sqlExecutionContext), input);
-                 Function varchar = binder.instantiate(binder.bind(literal("v"), input, null, sqlExecutionContext), input)) {
+                 Function integer = binder.instantiate(binder.bind(literal("i"), input, null, sqlExecutionContext), input, sqlExecutionContext);
+                 Function string = binder.instantiate(binder.bind(literal("s"), input, null, sqlExecutionContext), input, sqlExecutionContext);
+                 Function varchar = binder.instantiate(binder.bind(literal("v"), input, null, sqlExecutionContext), input, sqlExecutionContext)) {
                 binder.clear();
                 integer.close();
                 string.close();
@@ -210,13 +210,10 @@ public class FunctionBinderSymbolTest extends AbstractCairoTest {
                         final BoundExpression expression = binder.bind(call("switch", args), full, null, sqlExecutionContext);
                         try (Function owner = binder.instantiate(expression, pruned, narrowed.getMetadata(), sqlExecutionContext);
                              Function worker = binder.instantiate(expression, full, original.getMetadata(), sqlExecutionContext)) {
-                            Assert.assertEquals(isDynamic ? 3 : 2, constructed.size());
+                            Assert.assertEquals(2, constructed.size());
+                            Assert.assertSame(constructed.getQuick(0), owner);
+                            Assert.assertSame(constructed.getQuick(1), worker);
                             Assert.assertNotSame(owner, worker);
-                            if (isDynamic) {
-                                Assert.assertNotSame(constructed.getQuick(0), owner);
-                            } else {
-                                Assert.assertSame(constructed.getQuick(0), owner);
-                            }
                             Assert.assertFalse(owner.isThreadSafe());
                             Assert.assertFalse(worker.isThreadSafe());
                             binder.clear();

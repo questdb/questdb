@@ -63,7 +63,7 @@ public class ReplaceVarcharFunctionFactory implements FunctionFactory {
             return bindContext.nullConstant(ColumnType.VARCHAR, position);
         }
         if (args.getQuick(1) instanceof ConstantExpression lookFor) {
-            final Utf8Sequence lf = lookFor.getVarcharValue();
+            final Utf8Sequence lf = lookFor.getUtf8();
             if (lf == null) {
                 return bindContext.nullConstant(ColumnType.VARCHAR, position);
             }
@@ -79,6 +79,17 @@ public class ReplaceVarcharFunctionFactory implements FunctionFactory {
 
     @Override
     public int getResultType(IntList argTypes) {
+        return argTypes.getQuick(0) == ColumnType.VARCHAR ? ColumnType.VARCHAR : ColumnType.UNDEFINED;
+    }
+
+    @Override
+    public int resolveResultType(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
         return ColumnType.VARCHAR;
     }
 

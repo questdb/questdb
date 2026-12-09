@@ -509,6 +509,11 @@ public class GroupByUtils {
         final int flags = function.getSampleByFlags();
         assert (flags & GroupByFunction.SAMPLE_BY_FILL_NONE) != 0 :
                 "aggregate must support FILL(NONE): " + function.getClass().getName();
+        return getUnsupportedSampleByFill(flags, token);
+    }
+
+    public static CharSequence getUnsupportedSampleByFill(int flags, CharSequence token) {
+        assert (flags & GroupByFunction.SAMPLE_BY_FILL_NONE) != 0 : "aggregate must support FILL(NONE)";
         if (SqlKeywords.isNullKeyword(token)) {
             return (flags & GroupByFunction.SAMPLE_BY_FILL_NULL) == 0 ? "NULL" : null;
         }

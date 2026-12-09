@@ -918,8 +918,9 @@ public class SqlBinderTest extends AbstractCairoTest {
                         sqlExecutionContext
                 ));
                 TestUtils.assertContains(actual.getFlyweightMessage(), "there is no matching function `abs`");
-                Assert.assertTrue(OwnershipFixture.hasSuppressed(actual, cleanup));
-                fixture.assertAllClosedOnce();
+                // Overload resolution rejects abs(owned_long($1), id) during binding before instantiating owned_long.
+                Assert.assertEquals(0, actual.getSuppressed().length);
+                Assert.assertEquals(0, fixture.longCount());
             }
         });
     }
@@ -1009,20 +1010,19 @@ public class SqlBinderTest extends AbstractCairoTest {
 
     @Test
     public void testPrunedColumnCloseFailureFailsTheStatement() throws Exception {
-        // the outer SELECT reads no y, so the plan never adopts owned_long(), and the close of what binding prepared
-        // fails the statement instead of passing its factory on
+        // The outer SELECT reads no y, so declarative binding never instantiates owned_long(1).
         assertMemoryLeak(() -> {
             try (OwnershipFixture fixture = new OwnershipFixture(engine);
                  SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
                 final RuntimeException cleanup = new RuntimeException("owned_long close");
                 fixture.failLongClose(cleanup);
-                final RuntimeException actual = Assert.assertThrows(RuntimeException.class, () -> compiler.compile(
+                try (RecordCursorFactory factory = compiler.compile(
                         "SELECT x FROM (SELECT x, owned_long(1) y FROM long_sequence(1))",
                         sqlExecutionContext
-                ));
-                Assert.assertSame(cleanup, actual);
-                Assert.assertEquals(1, fixture.longCount());
-                fixture.assertAllClosedOnce();
+                ).getRecordCursorFactory()) {
+                    assertRowsOnly(factory, "x\n1\n");
+                }
+                Assert.assertEquals(0, fixture.longCount());
                 try (RecordCursorFactory factory = compiler.compile("SELECT x FROM long_sequence(2)", sqlExecutionContext).getRecordCursorFactory()) {
                     assertRowsOnly(factory, "x\n1\n2\n");
                 }
@@ -1081,15 +1081,16 @@ public class SqlBinderTest extends AbstractCairoTest {
 
     @Test
     public void testStatementExpressionCloseFailureFreesTheResult() throws Exception {
-        // the CASE folds to its THEN branch, so the value of the INSERT never adopts owned_long(), and the close of what
-        // binding prepared fails the statement after the value is built, which the failure frees
+        // Declarative binding does not instantiate owned_long(1) during compile(); INSERT instantiates it on execute()
+        // and closes it cleanly on teardown, surfacing the close failure without leaking or leaving the table locked.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (v LONG)");
             try (OwnershipFixture fixture = new OwnershipFixture(engine);
                  SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
                 final RuntimeException cleanup = new RuntimeException("owned_long close");
                 fixture.failLongClose(cleanup);
-                final RuntimeException actual = Assert.assertThrows(RuntimeException.class, () -> compiler.compile(
+                final RuntimeException actual = Assert.assertThrows(RuntimeException.class, () -> execute(
+                        compiler,
                         "INSERT INTO t VALUES (CASE WHEN true THEN 7 ELSE owned_long(1) END)",
                         sqlExecutionContext
                 ));
@@ -1098,7 +1099,7 @@ public class SqlBinderTest extends AbstractCairoTest {
                 fixture.assertAllClosedOnce();
                 execute(compiler, "INSERT INTO t VALUES (8)", sqlExecutionContext);
             }
-            assertRowsOnly("SELECT v FROM t", "v\n8\n");
+            assertRowsOnly("SELECT v FROM t", "v\n7\n8\n");
         });
     }
 

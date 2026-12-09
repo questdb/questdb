@@ -52,7 +52,7 @@ public class GlobStrFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) throws SqlException {
-        final CharSequence globPattern = ((ConstantExpression) args.getQuick(1)).getText();
+        final CharSequence globPattern = ((ConstantExpression) args.getQuick(1)).getStr();
         if (globPattern == null || globPattern.isEmpty()) {
             throw SqlException.$(argPositions.getQuick(1), "glob pattern must not be null or empty");
         }

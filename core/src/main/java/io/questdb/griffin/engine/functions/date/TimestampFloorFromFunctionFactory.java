@@ -59,7 +59,7 @@ public class TimestampFloorFromFunctionFactory implements FunctionFactory, Monot
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) throws SqlException {
-        final CharSequence str = ((ConstantExpression) args.getQuick(0)).getText();
+        final CharSequence str = ((ConstantExpression) args.getQuick(0)).getStr();
         final int unitPos = argPositions.getQuick(0);
         CommonUtils.getStrideMultiple(str, unitPos);
         CommonUtils.getStrideUnit(str, unitPos);

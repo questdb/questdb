@@ -44,7 +44,6 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
-
 public class RoundUpDoubleFunctionFactory implements FunctionFactory {
 
     private static final String SYMBOL = "round_up";
@@ -75,11 +74,6 @@ public class RoundUpDoubleFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return SIGNATURE;
-    }
-
-    @Override
-    public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) {
-        return !isNullScale(args.getQuick(1));
     }
 
     @Override

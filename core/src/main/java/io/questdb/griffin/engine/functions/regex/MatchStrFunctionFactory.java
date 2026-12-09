@@ -69,7 +69,7 @@ public class MatchStrFunctionFactory implements FunctionFactory {
         final BoundExpression pattern = args.getQuick(1);
         final int patternPosition = argPositions.getQuick(1);
         if (pattern instanceof ConstantExpression constant) {
-            final CharSequence regex = constant.getText();
+            final CharSequence regex = constant.getStr();
             if (regex == null) {
                 return bindContext.nextConstant().ofBoolean(false, position);
             }

@@ -75,11 +75,6 @@ public class RightVarcharFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) {
-        return !isNullCount(args.getQuick(1));
-    }
-
-    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,

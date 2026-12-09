@@ -65,7 +65,7 @@ public final class EqUuidStrFunctionFactory implements FunctionFactory {
         if (args.getQuick(1) instanceof ConstantExpression strExpr) {
             final CharSequence uuidStr = ColumnType.tagOf(strExpr.getDataType()) == ColumnType.CHAR
                     ? (strExpr.getCharValue() != 0 ? strExpr.getChars() : null)
-                    : strExpr.getText();
+                    : strExpr.getStr();
             if (uuidStr != null) {
                 try {
                     CONSTANT_UUID.get().of(uuidStr);
@@ -85,12 +85,6 @@ public final class EqUuidStrFunctionFactory implements FunctionFactory {
     @Override
     public boolean isBoolean() {
         return true;
-    }
-
-    @Override
-    public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) {
-        final Function strFunc = args.getQuick(1);
-        return !strFunc.isConstant() || constantUuid(strFunc) != null;
     }
 
     @Override

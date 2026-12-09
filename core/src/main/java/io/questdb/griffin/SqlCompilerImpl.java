@@ -785,6 +785,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     @TestOnly
+    public int getBoundFunctionCount() {
+        return planner.getBoundFunctionCount();
+    }
+
+    @TestOnly
     public int getPlanColumnPoolCapacity() {
         return planner.getPlanColumnPoolCapacity();
     }
@@ -798,16 +803,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     @TestOnly
-    public int getPreparedFunctionCapacity() {
-        return planner.getPreparedFunctionCapacity();
-    }
-
-    /**
-     * Returns how many roots the binder prepared for the last statement this compiler bound, until it binds another.
-     */
-    @TestOnly
-    public int getPreparedFunctionCount() {
-        return planner.getPreparedFunctionCount();
+    public int getPlanFunctionPoolCapacity() {
+        return planner.getPlanFunctionPoolCapacity();
     }
 
     @TestOnly

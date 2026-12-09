@@ -41,9 +41,20 @@ import org.jetbrains.annotations.NotNull;
 
 public class CursorFunction implements Function {
     private final RecordCursorFactory factory;
+    private final boolean isRuntimeConstant;
 
     public CursorFunction(RecordCursorFactory factory) {
+        this(factory, false);
+    }
+
+    public CursorFunction(RecordCursorFactory factory, boolean isRuntimeConstant) {
         this.factory = factory;
+        this.isRuntimeConstant = isRuntimeConstant;
+    }
+
+    @Override
+    public boolean isRuntimeConstant() {
+        return isRuntimeConstant;
     }
 
     @Override

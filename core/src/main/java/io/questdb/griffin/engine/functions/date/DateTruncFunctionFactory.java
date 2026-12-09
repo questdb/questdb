@@ -52,12 +52,7 @@ public class DateTruncFunctionFactory implements FunctionFactory, MonotonicTimes
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) throws SqlException {
-        final String unit = unit(((ConstantExpression) args.getQuick(0)).getText(), argPositions.getQuick(0));
-        final BoundExpression innerArg = args.getQuick(1);
-        final int timestampType = ColumnType.getImplicitTimestampType(innerArg.getDataType());
-        if (isIdentity(unit, timestampType)) {
-            return innerArg;
-        }
+        unit(((ConstantExpression) args.getQuick(0)).getStr(), argPositions.getQuick(0));
         return null;
     }
 
@@ -86,12 +81,6 @@ public class DateTruncFunctionFactory implements FunctionFactory, MonotonicTimes
     public int invertTimestampInterval(FunctionExpression call, Interval io, boolean isTimestampArgMonotonic, ConstantArguments arguments) throws SqlException {
         return TimestampFloorFunctions.invertFloor(io, ColumnType.getTimestampDriver(call.getDataType()),
                 unit(arguments.constant(call.argumentAt(0)).getStrA(null), call.argumentAt(0).getPosition()));
-    }
-
-    @Override
-    public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) throws SqlException {
-        final String unit = unit(args.getQuick(0).getStrA(null), argPositions.getQuick(0));
-        return !isIdentity(unit, timestampType(args.getQuick(1)));
     }
 
     @Override
@@ -125,7 +114,7 @@ public class DateTruncFunctionFactory implements FunctionFactory, MonotonicTimes
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) throws SqlException {
-        final String unit = unit(((ConstantExpression) args.getQuick(0)).getText(), argPositions.getQuick(0));
+        final String unit = unit(((ConstantExpression) args.getQuick(0)).getStr(), argPositions.getQuick(0));
         final int argType = args.getQuick(1).getDataType();
         final int timestampType = ColumnType.getImplicitTimestampType(argType);
         return isIdentity(unit, timestampType) ? argType : timestampType;

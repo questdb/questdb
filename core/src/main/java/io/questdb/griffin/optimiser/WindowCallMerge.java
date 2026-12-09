@@ -114,7 +114,7 @@ final class WindowCallMerge implements OptimiserPass, PlanExpressionVisitor, Exp
     @Override
     public BoundExpression visitExpression(BoundExpression expression) {
         return expression.walk(this) ? expression
-                : context.getRewriter().remapColumns(expression, tmpColumnMap, redirectConsumer.inputAt(0).getOutput());
+                : context.getRewriter().remapColumns(expression, tmpColumnMap);
     }
 
     /**

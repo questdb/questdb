@@ -53,7 +53,6 @@ import static io.questdb.griffin.engine.functions.regex.AbstractLikeStrFunctionF
 import static io.questdb.griffin.engine.functions.regex.AbstractLikeStrFunctionFactory.countChar;
 import static io.questdb.griffin.engine.functions.regex.AbstractLikeStrFunctionFactory.escapeSpecialChars;
 import static io.questdb.griffin.engine.functions.regex.AbstractLikeStrFunctionFactory.isMatchingPattern;
-import static io.questdb.griffin.engine.functions.regex.AbstractLikeStrFunctionFactory.isPatternDeferrable;
 
 public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFactory {
 
@@ -76,11 +75,6 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
     @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.BOOLEAN;
-    }
-
-    @Override
-    public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) throws SqlException {
-        return isPatternDeferrable(args.getQuick(1), argPositions);
     }
 
     @Override

@@ -30,7 +30,6 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.HashJoinGroupByMetadata;
-import io.questdb.griffin.PreparedFunctions;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -64,7 +63,7 @@ final class HashJoinGroupByTestSupport {
     }
 
     static FunctionInstantiator instantiator(SqlCompilerImpl compiler, FunctionResolver resolver) {
-        return new FunctionInstantiator(compiler.getSubqueryCompilerForTesting(), resolver, new PreparedFunctions(4), new OutputSchema(), 4);
+        return new FunctionInstantiator(compiler.getSubqueryCompilerForTesting(), resolver, new OutputSchema(), 4);
     }
 
     static int sourceColumn(LogicalPlan input, int columnId) {

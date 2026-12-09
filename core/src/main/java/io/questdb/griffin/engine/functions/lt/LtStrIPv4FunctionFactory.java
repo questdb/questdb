@@ -62,7 +62,7 @@ public class LtStrIPv4FunctionFactory implements FunctionFactory {
                 case ColumnType.NULL -> {
                 }
                 case ColumnType.VARCHAR -> SqlUtil.implicitCastStrAsIPv4(constant.getVarcharValue());
-                default -> SqlUtil.implicitCastStrAsIPv4(constant.getText());
+                default -> SqlUtil.implicitCastStrAsIPv4(constant.getStr());
             }
             return null;
         }

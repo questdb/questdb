@@ -45,6 +45,7 @@ import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.model.WindowExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
@@ -59,6 +60,7 @@ import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.LowerCaseCharSequenceIntHashMap;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
+import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
@@ -1274,14 +1276,21 @@ final class WindowBinder implements Mutable {
      * reads as the digit it spells, otherwise as NULL. Rejects a value that reads as no integer, and a negative one.
      */
     long constantBoundValue(BoundExpression bound, int position) throws SqlException {
-        final Function constant = ctx.preparedRoot(bound);
+        if (!(bound instanceof ConstantExpression constant)) {
+            throw SqlException.$(position, "integer expression expected");
+        }
         final long value;
         try {
-            if (ColumnType.tagOf(constant.getType()) == ColumnType.CHAR) {
-                final long digit = constant.getChar(null) - '0';
+            if (ColumnType.tagOf(constant.getDataType()) == ColumnType.CHAR) {
+                final long digit = constant.getCharValue() - '0';
                 value = digit > -1 && digit < 10 ? digit : Numbers.LONG_NULL;
             } else {
-                value = constant.getLong(null);
+                final Function function = FunctionInstantiator.constantFunction(constant);
+                try {
+                    value = function.getLong(null);
+                } finally {
+                    Misc.free(function);
+                }
             }
         } catch (UnsupportedOperationException | ImplicitCastException e) {
             throw SqlException.$(position, "integer expression expected");

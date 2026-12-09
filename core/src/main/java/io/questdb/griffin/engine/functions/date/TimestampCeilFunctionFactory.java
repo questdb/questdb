@@ -63,7 +63,7 @@ public class TimestampCeilFunctionFactory implements FunctionFactory, MonotonicT
         final ConstantExpression kindConst = (ConstantExpression) args.getQuick(0);
         final char c = ColumnType.isChar(kindConst.getDataType())
                 ? kindConst.getCharValue()
-                : SqlUtil.implicitCastStrAsChar(kindConst.getText());
+                : SqlUtil.implicitCastStrAsChar(kindConst.getStr());
         return switch (c) {
             case 'd', 'M', 'y', 'w', 'h', 'm', 's', 'T', 'U', 'n' -> null;
             default -> throw invalidUnit(c, argPositions.getQuick(0));
@@ -93,15 +93,6 @@ public class TimestampCeilFunctionFactory implements FunctionFactory, MonotonicT
     @Override
     public int invertTimestampInterval(FunctionExpression call, Interval io, boolean isTimestampArgMonotonic, ConstantArguments arguments) throws SqlException {
         return TimestampCeilFunction.invert(io, TimestampCeilFunction.fixedSize(ColumnType.getTimestampDriver(call.getDataType()), arguments.constant(call.argumentAt(0)).getChar(null)));
-    }
-
-    @Override
-    public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) throws SqlException {
-        final char c = args.getQuick(0).getChar(null);
-        return switch (c) {
-            case 'd', 'M', 'y', 'w', 'h', 'm', 's', 'T', 'U', 'n' -> true;
-            default -> throw invalidUnit(c, argPositions.getQuick(0));
-        };
     }
 
     @Override

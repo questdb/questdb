@@ -77,11 +77,6 @@ public class RoundHalfEvenDoubleFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) {
-        return !isNullScale(args.getQuick(1));
-    }
-
-    @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         Function scale = args.getQuick(1);
         if (isNullScale(scale)) {
@@ -211,6 +206,5 @@ public class RoundHalfEvenDoubleFunctionFactory implements FunctionFactory {
             sink.val(SYMBOL).val('(').val(arg).val(',').val(scale).val(')');
         }
     }
-
 
 }

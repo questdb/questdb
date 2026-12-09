@@ -54,7 +54,7 @@ public class CastVarcharToIPv4FunctionFactory implements FunctionFactory {
             BindCallContext bindContext
     ) throws SqlException {
         if (args.getQuick(0) instanceof ConstantExpression c) {
-            final Utf8Sequence value = c.getVarcharValue();
+            final Utf8Sequence value = c.getUtf8();
             if (value == null || value.size() == 0) {
                 return bindContext.nullConstant(ColumnType.IPv4, position);
             }

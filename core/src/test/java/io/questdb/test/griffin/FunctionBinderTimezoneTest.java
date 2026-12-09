@@ -158,7 +158,6 @@ public class FunctionBinderTimezoneTest extends AbstractCairoTest {
             final FunctionParser parser = new FunctionParser(configuration, engine.getFunctionFactoryCache());
             for (FunctionFactory factory : new FunctionFactory[]{new ToUTCTimestampFunctionFactory(), new ToTimezoneTimestampFunctionFactory()}) {
                 final FunctionFactoryDescriptor descriptor = new FunctionFactoryDescriptor(factory);
-                Assert.assertTrue(descriptor.isRelocatableScalar());
                 for (String zone : new String[]{"Europe/Berlin", "+02:30", "Invalid/Zone", null}) {
                     for (boolean failClose : new boolean[]{false, true}) {
                         final CountingTimestamp timestamp = new CountingTimestamp();

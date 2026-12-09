@@ -66,7 +66,7 @@ public class ToUTCTimestampFunctionFactory implements FunctionFactory, Monotonic
             BindCallContext bindContext
     ) throws SqlException {
         if (args.getQuick(1) instanceof ConstantExpression tzConst) {
-            ToTimezoneTimestampFunctionFactory.constantZoneRules(tzConst.getText(), argPositions.getQuick(1), ColumnType.getImplicitTimestampType(args.getQuick(0).getDataType()));
+            ToTimezoneTimestampFunctionFactory.constantZoneRules(tzConst.getStr(), argPositions.getQuick(1), ColumnType.getImplicitTimestampType(args.getQuick(0).getDataType()));
         }
         return null;
     }
@@ -100,15 +100,6 @@ public class ToUTCTimestampFunctionFactory implements FunctionFactory, Monotonic
                 ? MonotonicTimestampFunction.invertZoneOffsetShift(io, rules, ColumnType.getTimestampDriver(timestampType), 1)
                 : MonotonicTimestampFunction.invertConstantShift(io, fixedOffset(tz, timestampType),
                 MonotonicTimestampFunction.shiftInputCeiling(isTimestampArgMonotonic, timestampType));
-    }
-
-    @Override
-    public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) throws SqlException {
-        final Function timezoneFunc = args.getQuick(1);
-        if (timezoneFunc.isConstant()) {
-            ToTimezoneTimestampFunctionFactory.constantZoneRules(timezoneFunc.getStrA(null), argPositions.getQuick(1), ColumnType.getImplicitTimestampType(args.getQuick(0).getType()));
-        }
-        return true;
     }
 
     @Override

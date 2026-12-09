@@ -71,7 +71,7 @@ public class CastVarcharToGeoHashFunctionFactory implements FunctionFactory {
             final int geoType = args.getQuick(1).getDataType();
             final int bits = ColumnType.getGeoHashBits(geoType);
             assert bits > 0 && bits < GEOLONG_MAX_BITS + 1;
-            final long hash = parseGeoHash(c.getVarcharValue(), argPositions.getQuick(0), bits);
+            final long hash = parseGeoHash(c.getUtf8(), argPositions.getQuick(0), bits);
             return bindContext.nextConstant().ofGeoHash(hash, geoType, position);
         }
         return null;

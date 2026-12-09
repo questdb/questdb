@@ -119,7 +119,7 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) throws SqlException {
-        final CharSequence unitStr = ((ConstantExpression) args.getQuick(0)).getText();
+        final CharSequence unitStr = ((ConstantExpression) args.getQuick(0)).getStr();
         final int unitPos = argPositions.getQuick(0);
         CommonUtils.getStrideMultiple(unitStr, unitPos);
         final char unit = CommonUtils.getStrideUnit(unitStr, unitPos);
@@ -128,12 +128,12 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
         final BoundExpression offsetArg = args.getQuick(3);
         final int offsetPos = argPositions.getQuick(3);
         if (offsetArg instanceof ConstantExpression offsetConst) {
-            constantOffset(offsetConst.getText(), offsetPos, timestampDriver);
+            constantOffset(offsetConst.getStr(), offsetPos, timestampDriver);
         }
         final BoundExpression tzArg = args.getQuick(4);
         final int tzPos = argPositions.getQuick(4);
         if (tzArg instanceof ConstantExpression tzConst) {
-            constantZoneRules(tzConst.getText(), tzPos, timestampDriver);
+            constantZoneRules(tzConst.getStr(), tzPos, timestampDriver);
         } else if (!tzArg.isRuntimeConstant()) {
             throw SqlException.$(tzPos, "const or runtime const expected");
         }
@@ -141,25 +141,6 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
             throw SqlException.$(offsetPos, "const or runtime const expected");
         }
         return null;
-    }
-
-    @Override
-    public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) throws SqlException {
-        final CharSequence unitStr = args.getQuick(0).getStrA(null);
-        final int unitPos = argPositions.getQuick(0);
-        CommonUtils.getStrideMultiple(unitStr, unitPos);
-        final char unit = CommonUtils.getStrideUnit(unitStr, unitPos);
-        args.getQuick(2).getTimestamp(null);
-        validateUnit(unit, unitPos);
-        final TimestampDriver timestampDriver = ColumnType.getTimestampDriver(ColumnType.getImplicitTimestampType(args.getQuick(1).getType()));
-        final Function offsetFunc = args.getQuick(3);
-        final int offsetPos = argPositions.getQuick(3);
-        if (offsetFunc.isConstant()) {
-            constantOffset(offsetFunc.getStrA(null), offsetPos, timestampDriver);
-        }
-        zoneRules(args.getQuick(4), argPositions.getQuick(4), timestampDriver);
-        checkOffsetArgument(offsetFunc, offsetPos);
-        return true;
     }
 
     @Override

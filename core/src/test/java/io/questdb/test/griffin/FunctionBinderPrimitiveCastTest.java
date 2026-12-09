@@ -121,7 +121,7 @@ public class FunctionBinderPrimitiveCastTest extends AbstractCairoTest {
                 } catch (SqlException e) {
                     TestUtils.assertContains(e.getFlyweightMessage(), "no matching function");
                 }
-                Assert.assertTrue(hasNativeChild[0]);
+                Assert.assertFalse(hasNativeChild[0]);
                 Assert.assertEquals(memoryBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_FUNC_RSS));
                 final BoundExpression recovered = binder.bind(cast(literal("id"), "byte"), input, null, sqlExecutionContext);
                 try (Function function = binder.instantiate(recovered, input, sqlExecutionContext)) {

@@ -1100,7 +1100,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                             ) timestamp(ts) partition by DAY""")
                     .expectSize()
                     .returns("k\tprice\tts\n");
-            Assert.assertTrue(TestMatchFunctionFactory.isClosed());
+            Assert.assertEquals(0, TestMatchFunctionFactory.getOpenCounter());
         });
     }
 
@@ -2397,7 +2397,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                             ) timestamp(ts) partition by DAY""")
                     .expectSize()
                     .returns("k\tprice\tts\n");
-            Assert.assertTrue(TestMatchFunctionFactory.isClosed());
+            Assert.assertEquals(0, TestMatchFunctionFactory.getOpenCounter());
         });
     }
 

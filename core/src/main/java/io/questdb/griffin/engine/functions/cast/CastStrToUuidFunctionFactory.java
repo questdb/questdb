@@ -50,7 +50,7 @@ public final class CastStrToUuidFunctionFactory implements FunctionFactory {
             BindCallContext bindContext
     ) throws SqlException {
         if (args.getQuick(0) instanceof ConstantExpression c) {
-            final CharSequence value = c.getText();
+            final CharSequence value = c.getStr();
             if (value == null || value.isEmpty()) {
                 return bindContext.nullConstant(ColumnType.UUID, position);
             }

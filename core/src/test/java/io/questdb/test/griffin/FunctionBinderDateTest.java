@@ -415,12 +415,13 @@ public class FunctionBinderDateTest extends AbstractCairoTest {
             try (FunctionBindingHarness binder = new FunctionBindingHarness(engine, parser)) {
                 final FunctionExpression expression = (FunctionExpression) binder.bind(
                         binary("date_trunc", constant("'nanosecond'"), literal("nt")), original, null, sqlExecutionContext);
-                Assert.assertEquals(1, constructions[0]);
+                Assert.assertEquals(0, constructions[0]);
                 Assert.assertEquals(ColumnType.TIMESTAMP_NANO, expression.getDataType());
                 TestUtils.assertEquals("date_trunc(sN)", expression.getSignature());
                 try (Function first = binder.instantiate(expression, firstLayout, sqlExecutionContext);
                      Function second = binder.instantiate(expression, secondLayout, sqlExecutionContext)) {
                     Assert.assertSame(constructed.getQuick(0), first);
+                    Assert.assertSame(constructed.getQuick(1), second);
                     Assert.assertNotSame(first, second);
                     Assert.assertEquals(2, constructions[0]);
                     Assert.assertEquals(first.getType(), second.getType());

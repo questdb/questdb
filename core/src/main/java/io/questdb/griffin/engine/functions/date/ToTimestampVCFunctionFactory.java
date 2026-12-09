@@ -65,7 +65,7 @@ public class ToTimestampVCFunctionFactory implements FunctionFactory {
     }
 
     static void validateBoundPattern(ObjList<BoundExpression> args, IntList argPositions, int timestampType) throws SqlException {
-        final CharSequence pattern = ((ConstantExpression) args.getQuick(1)).getText();
+        final CharSequence pattern = ((ConstantExpression) args.getQuick(1)).getStr();
         if (pattern == null) {
             throw SqlException.$(argPositions.getQuick(1), "pattern is required");
         }
@@ -80,11 +80,6 @@ public class ToTimestampVCFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return "to_timestamp(Ss)";
-    }
-
-    @Override
-    public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) throws SqlException {
-        return isDeferrable(args, argPositions, ColumnType.TIMESTAMP_MICRO);
     }
 
     @Override
@@ -119,15 +114,6 @@ public class ToTimestampVCFunctionFactory implements FunctionFactory {
         }
 
         return driver.getTimestampConstantNull();
-    }
-
-    /**
-     * Whether a call with a non-constant value builds a parsing function, after the errors its construction raises
-     * for the pattern.
-     */
-    static boolean isDeferrable(ObjList<Function> args, IntList argPositions, int timestampType) throws SqlException {
-        ColumnType.getTimestampDriver(timestampType).getTimestampDateFormatFactory().get(pattern(args.getQuick(1), argPositions));
-        return !args.getQuick(0).isConstant();
     }
 
     /**

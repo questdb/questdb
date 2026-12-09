@@ -356,7 +356,7 @@ public class FunctionBinderTimestampRangeTest extends AbstractCairoTest {
                 final ExpressionNode value = cast(cast(call("in", literal("id"), constant("1"), constant("2"), constant("3")), "long"), "timestamp");
                 final BoundExpression expression = binder.bind(call("between", value, constant("null"), cast(constant("1"), "timestamp")),
                         input, null, sqlExecutionContext);
-                Assert.assertTrue(allocated[0]);
+                Assert.assertFalse(allocated[0]);
                 Assert.assertTrue(expression instanceof ConstantExpression);
                 Assert.assertEquals(0, ((ConstantExpression) expression).getLongValue());
                 Assert.assertEquals(memoryBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_FUNC_RSS));

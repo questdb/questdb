@@ -62,7 +62,7 @@ public class ToStrDateFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) throws SqlException {
-        final CharSequence format = ((ConstantExpression) args.getQuick(1)).getText();
+        final CharSequence format = ((ConstantExpression) args.getQuick(1)).getStr();
         if (format == null) {
             throw SqlException.$(argPositions.getQuick(1), "format must not be null");
         }
@@ -78,12 +78,6 @@ public class ToStrDateFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return "to_str(Ms)";
-    }
-
-    @Override
-    public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) throws SqlException {
-        dateFormat(args.getQuick(1), argPositions);
-        return !args.getQuick(0).isConstant();
     }
 
     @Override

@@ -97,11 +97,6 @@ public class ArrayDimLengthFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public boolean isArrayColumnLayoutSensitive() {
-        return true;
-    }
-
-    @Override
     public Function newInstance(
             int position,
             @Transient ObjList<Function> args,

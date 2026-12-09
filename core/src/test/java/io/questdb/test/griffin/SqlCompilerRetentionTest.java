@@ -385,7 +385,7 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
                                 3
                                 """);
                 compiler.clear();
-                Assert.assertTrue("IN-list constants must not take prepared function slots", compiler.getPreparedFunctionCapacity() <= ceiling);
+                Assert.assertTrue("IN-list constants must not take bound function slots", compiler.getPlanFunctionPoolCapacity() <= ceiling);
             }
         });
     }
@@ -432,7 +432,7 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
                 final int viewLexerSequences = compiler.getViewLexerMaxPoolCapacity();
                 final int generationFrames = compiler.getGenerationFrameCount();
                 final int planColumns = compiler.getPlanColumnPoolCapacity();
-                final int preparedFunctions = compiler.getPreparedFunctionCapacity();
+                final int planFunctions = compiler.getPlanFunctionPoolCapacity();
                 for (int i = 0; i < 3; i++) {
                     assertQuery(sql)
                             .withCompiler(compiler)
@@ -451,7 +451,7 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
                     Assert.assertEquals(characterStore, compiler.getCharacterStorePoolCapacity());
                     Assert.assertEquals(generationFrames, compiler.getGenerationFrameCount());
                     Assert.assertEquals(planColumns, compiler.getPlanColumnPoolCapacity());
-                    Assert.assertEquals(preparedFunctions, compiler.getPreparedFunctionCapacity());
+                    Assert.assertEquals(planFunctions, compiler.getPlanFunctionPoolCapacity());
                 }
             }
         });
@@ -680,15 +680,15 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
                 compileAndClose(compiler, sql);
                 Assert.assertTrue(compiler.getSqlNodePoolCapacity() > ceiling);
                 Assert.assertTrue(compiler.getPlanColumnPoolCapacity() > ceiling);
-                Assert.assertTrue(compiler.getPreparedFunctionCapacity() > ceiling);
+                Assert.assertTrue(compiler.getPlanFunctionPoolCapacity() > ceiling);
                 compiler.clear();
                 Assert.assertTrue(compiler.getSqlNodePoolCapacity() > ceiling);
                 Assert.assertTrue(compiler.getPlanColumnPoolCapacity() > ceiling);
-                Assert.assertTrue(compiler.getPreparedFunctionCapacity() > ceiling);
+                Assert.assertTrue(compiler.getPlanFunctionPoolCapacity() > ceiling);
                 clearPastRetention(compiler);
                 Assert.assertEquals(ceiling, compiler.getSqlNodePoolCapacity());
                 Assert.assertEquals(ceiling, compiler.getPlanColumnPoolCapacity());
-                Assert.assertEquals(ceiling, compiler.getPreparedFunctionCapacity());
+                Assert.assertEquals(ceiling, compiler.getPlanFunctionPoolCapacity());
 
                 assertQuery("SELECT x + 1 c0, x + 2 c1 FROM long_sequence(2)")
                         .withCompiler(compiler)
@@ -800,7 +800,7 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
                 + ", generationFrames=" + compiler.getGenerationFrameCount()
                 + ", joinEqualities=" + compiler.getJoinEqualityCapacity()
                 + ", planColumns=" + compiler.getPlanColumnPoolCapacity()
-                + ", preparedFunctions=" + compiler.getPreparedFunctionCapacity()
+                + ", planFunctions=" + compiler.getPlanFunctionPoolCapacity()
                 + ", queryModels=" + compiler.getQueryModelPoolCapacity()
                 + ", sqlNodes=" + compiler.getSqlNodePoolCapacity()
                 + ", subqueries=" + compiler.getSubqueryPoolCapacity()

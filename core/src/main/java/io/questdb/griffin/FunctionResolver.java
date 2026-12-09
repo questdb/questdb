@@ -29,7 +29,6 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.MillisTimestampDriver;
-import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.arr.FunctionArray;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.Function;
@@ -39,19 +38,24 @@ import io.questdb.griffin.engine.functions.PolicyTextFunctionFactory;
 import io.questdb.griffin.engine.functions.RuntimeConstFunction;
 import io.questdb.griffin.engine.functions.ScalarSubQueryUtils;
 import io.questdb.griffin.engine.functions.TemporalTextFunctionFactory;
+import io.questdb.griffin.engine.functions.array.ArrayCreateFunctionFactory;
 import io.questdb.griffin.engine.functions.bind.IndexedParameterLinkFunction;
 import io.questdb.griffin.engine.functions.bind.NamedParameterLinkFunction;
 import io.questdb.griffin.engine.functions.bool.BooleanSubQueryFunction;
 import io.questdb.griffin.engine.functions.cast.AbstractCastToLong256Function;
 import io.questdb.griffin.engine.functions.cast.CastByteToDecimalFunctionFactory;
+import io.questdb.griffin.engine.functions.cast.CastByteToLong256FunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastCharToSymbolFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastGeoHashToGeoHashFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastIPv4ToStrFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastIPv4ToVarcharFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastIntToDecimalFunctionFactory;
+import io.questdb.griffin.engine.functions.cast.CastIntToLong256FunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastIntervalToStrFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastLongToDecimalFunctionFactory;
+import io.questdb.griffin.engine.functions.cast.CastLongToLong256FunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastShortToDecimalFunctionFactory;
+import io.questdb.griffin.engine.functions.cast.CastShortToLong256FunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastStrToDecimalFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastStrToDoubleArrayFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastStrToGeoHashFunctionFactory;
@@ -125,9 +129,15 @@ import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.griffin.engine.functions.constants.UuidConstant;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
 import io.questdb.griffin.model.ComparedInstant;
+import io.questdb.griffin.plan.logical.BindVariableExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.RequirementFact;
+import io.questdb.griffin.plan.logical.TypeExpression;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.Chars;
@@ -150,12 +160,10 @@ import static io.questdb.griffin.SqlKeywords.*;
 
 /**
  * Resolves and constructs functions for every consumer that builds them: literal constants, bind variables and
- * calls. A call resolves in phases over its already-built and folded ({@link #foldArgument}) arguments -
- * {@link #resolveCast}, then {@link #selectOverload}, both driven by {@link #resolveCastOrOverload}, then
- * {@link #coerceArguments}, then {@link #convertTemporalText} - and is then constructed by {@link #createFunction}, or
- * admitted unconstructed by {@link #admitUnconstructed}. Arguments are
- * functions: constants, columns, and the placeholders of calls left unconstructed. Every phase but
- * {@link #resolveCast} releases the arguments when it fails.
+ * calls. A call resolves in phases over its bound arguments (via {@link #resolveCastOrOverloadBound},
+ * {@link #coerceArgumentsBound}, {@link #convertTemporalTextBound} / {@link #convertPolicyTextBound}) or over
+ * already-built functions ({@link #resolveCastOrOverload}, {@link #coerceArguments}, {@link #convertTemporalText},
+ * {@link #createFunction}).
  */
 public class FunctionResolver implements Mutable, SwitchFunctionFactory.EqualityFactory {
     private static final boolean ASSERTIONS_ENABLED = FunctionResolver.class.desiredAssertionStatus();
@@ -185,6 +193,50 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     public FunctionResolver(CairoConfiguration configuration, FunctionFactoryCache functionFactoryCache) {
         this.configuration = configuration;
         this.functionFactoryCache = functionFactoryCache;
+    }
+
+    /**
+     * Assigns {@code targetType} to an undefined bound expression: defines an indexed bind variable in
+     * {@link BindVariableService} and updates its {@link BindVariableExpression}, or copies a
+     * {@link FunctionExpression} (such as an empty or weak-dimensionality array) with the concrete type.
+     */
+    public static BoundExpression assignBoundType(
+            BoundExpression expression,
+            int targetType,
+            PlanNodePools planNodes,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        if (expression instanceof BindVariableExpression parameter) {
+            if (parameter.getName().charAt(0) == ':') {
+                throw new UnsupportedOperationException();
+            }
+            final int variableIndex = bindVariableIndex(parameter.getPosition(), parameter.getName());
+            final int assigned = getBindVariableService(executionContext).define(variableIndex, targetType, parameter.getPosition());
+            parameter.assignDataType(assigned);
+            return parameter;
+        }
+        if (expression instanceof FunctionExpression call) {
+            final FunctionExpression typed = planNodes.functions.next().of(
+                    call.getOverload(),
+                    call.getArguments(),
+                    call.getArgumentPositions(),
+                    targetType,
+                    call.getFunctionFlags(),
+                    call.getPosition()
+            ).setAdministrativeFact(call.getAdministrativeFact());
+            typed.setOrderFacts(call.getTimestampArgumentIndex(), call.getOrderArgumentIndex(), call.isOrderIdentity());
+            if (call.isPolicyPredicate()) {
+                typed.markPolicyPredicate();
+            }
+            if (call.isSetOperation()) {
+                typed.markSetOperation();
+            }
+            if (call.isProjectedOffset()) {
+                typed.markProjectedOffset();
+            }
+            return typed;
+        }
+        throw new UnsupportedOperationException();
     }
 
     /**
@@ -269,6 +321,23 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
 
     public static boolean isNotEqualsOperator(CharSequence operator) {
         return Chars.equals(operator, "!=") || Chars.equals(operator, "<>");
+    }
+
+    public static void validateColumnType(int position, int columnType) throws SqlException {
+        switch (ColumnType.tagOf(columnType)) {
+            case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.INT,
+                 ColumnType.LONG, ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.STRING, ColumnType.VARCHAR,
+                 ColumnType.VARCHAR_SLICE, ColumnType.SYMBOL, ColumnType.BINARY, ColumnType.DATE,
+                 ColumnType.TIMESTAMP, ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT,
+                 ColumnType.GEOLONG, ColumnType.NULL, ColumnType.LONG256, ColumnType.LONG128, ColumnType.UUID,
+                 ColumnType.IPv4, ColumnType.INTERVAL, ColumnType.ARRAY, ColumnType.DECIMAL8, ColumnType.DECIMAL16,
+                 ColumnType.DECIMAL32, ColumnType.DECIMAL64, ColumnType.DECIMAL128, ColumnType.DECIMAL256,
+                 ColumnType.RECORD -> {
+            }
+            default -> throw SqlException.position(position)
+                    .put("unsupported column type ")
+                    .put(ColumnType.nameOf(columnType));
+        }
     }
 
     /**
@@ -440,38 +509,38 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     }
 
     /**
-     * Applies the checks constructing the overload would for a call the binder types without constructing it: the
-     * factory's checks of its arguments ({@link FunctionFactory#isConstructionDeferrable}), then the checks of its
-     * execution requirements, then records them. Returns false, checking and recording nothing more, when the call
-     * must be constructed now. The caller keeps ownership of the arguments.
+     * Checks execution requirements of a bound call before its factory validates arguments.
      */
-    public boolean admitUnconstructed(
+    public void checkRequirementsBound(
             FunctionFactoryDescriptor overload,
             int position,
             CharSequence name,
-            @Transient ObjList<Function> args,
-            @Transient IntList argPositions,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        final FunctionFactory factory = overload.getFactory();
-        final boolean isDeferrable;
-        try {
-            isDeferrable = factory.isConstructionDeferrable(position, args, argPositions, configuration);
-        } catch (SqlException | ImplicitCastException e) {
-            throw e;
-        } catch (Throwable e) {
-            if (e instanceof CairoException ce && isPassthroughFactoryError(ce)) {
-                throw ce;
+        admitRequirements(overload.getFactory().getExecutionRequirements(), position, name, false, executionContext);
+    }
+
+    /**
+     * Records execution requirements and non-determinism for a bound call after its factory validates arguments.
+     */
+    public void recordRequirementsBound(
+            FunctionFactoryDescriptor overload,
+            int position,
+            CharSequence name,
+            boolean isNonDeterministic,
+            SqlExecutionContext executionContext
+    ) {
+        if (!executionContext.allowNonDeterministicFunctions() && isNonDeterministic) {
+            RequirementFact fact = null;
+            if (nonDeterministicCallIndex < 0) {
+                nonDeterministicCallIndex = executionRequirements.getDeferredCount();
+                fact = firstNonDeterministicCall = RequirementFact.nonDeterministic(name, position);
             }
-            LOG.error().$("exception in function factory: ").$(e).$();
-            throw SqlException.factoryFailure(position, e);
+            if (isCapturing(CAPTURED_NON_DETERMINISTIC)) {
+                capture(CAPTURED_NON_DETERMINISTIC, fact != null ? fact : RequirementFact.nonDeterministic(name, position));
+            }
         }
-        if (!isDeferrable) {
-            return false;
-        }
-        admitRequirements(factory.getExecutionRequirements(), position, name, false, executionContext);
-        executionRequirements.add(factory.getExecutionRequirements(), getRequirementPosition(position));
-        return true;
+        executionRequirements.add(overload.getFactory().getExecutionRequirements(), getRequirementPosition(position));
     }
 
     /**
@@ -706,35 +775,204 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     }
 
     /**
-     * Converts the text an EXPIRE ROWS policy passes to another type, in place of {@link #convertTemporalText}, and
-     * records each conversion on {@code resolution}, as an implicit cast is recorded. Every read of a
-     * materialized view applies its policy, and the reader can change neither the policy nor the rows of the view, so
-     * a value the policy cannot convert must not fail the read: it reads as NULL, as the type's NULL, or as the 0 a
-     * BYTE, SHORT or CHAR reads NULL text as, so the policy reads it as it reads a NULL value. Any other value converts
-     * exactly as it does outside a policy, by the same parse.
-     * <p>
-     * Temporal text converts as {@link #convertTemporalText} converts it, through the policy variant of the conversion,
-     * see {@link TemporalTextFunctionFactory}. Other text that a parameter of another type receives, see
-     * {@link #policyTextType}, converts through {@link PolicyTextFunctionFactory}, which parses it as the getter of the
-     * text function does outside a policy. A constant converts as it does outside a policy, so text that spells no value
-     * fails the statement that sets the policy. Each conversion takes ownership of the argument it replaces. Releases the
-     * arguments on failure.
+     * Applies the selected overload's argument coercions over bound expressions in place without constructing
+     * {@link Function} instances. Records implicit conversions and their target types on {@code resolution}.
      */
-    public void convertPolicyText(
+    public void coerceArgumentsBound(
             Resolution resolution,
-            FunctionFactoryDescriptor overload,
-            @Nullable @Transient ObjList<Function> args,
-            @Transient IntList argPositions
+            FunctionFactoryDescriptor candidateDescriptor,
+            int position,
+            CharSequence name,
+            @Nullable @Transient ObjList<BoundExpression> args,
+            @Nullable @Transient IntList argPositions,
+            TimestampTextError timestampTextError,
+            PlanNodePools planNodes,
+            SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
-        convertTemporalText(resolution, overload, args, argPositions, true);
-        for (int i = 0, n = args == null ? 0 : args.size(); i < n; i++) {
-            final Function arg = args.getQuick(i);
-            final int type = policyTextType(overload, i, arg);
-            if (type != ColumnType.UNDEFINED) {
-                args.setQuick(i, PolicyTextFunctionFactory.convert(arg, type));
-                resolution.conversions.setQuick(i, PolicyTextFunctionFactory.of(arg.getType()));
+        final int argCount = args == null ? 0 : args.size();
+        final ObjList<FunctionFactoryDescriptor> implicitConversions = resolution.conversions;
+        implicitConversions.clear();
+        implicitConversions.setPos(argCount);
+        resolution.conversionTypes.clear();
+        resolution.conversionTypes.setAll(argCount, ColumnType.UNDEFINED);
+        final IntList undefinedVariables = argTraits;
+        undefinedVariables.clear();
+        for (int i = 0; i < argCount; i++) {
+            if (args.getQuick(i).getDataType() == ColumnType.UNDEFINED) {
+                undefinedVariables.add(i);
             }
         }
+
+        final FunctionFactory candidate = candidateDescriptor.getFactory();
+        int candidateSigArgCount = candidateDescriptor.getSigArgCount();
+        boolean isCandidateSigVarArgConst = false;
+        if (candidateSigArgCount > 0) {
+            final int lastSigArgTypeWithFlags = candidateDescriptor.getArgTypeWithFlags(candidateSigArgCount - 1);
+            if (FunctionFactoryDescriptor.toTypeTag(lastSigArgTypeWithFlags) == ColumnType.VAR_ARG) {
+                candidateSigArgCount--;
+                isCandidateSigVarArgConst = FunctionFactoryDescriptor.isConstant(lastSigArgTypeWithFlags);
+            }
+        }
+
+        if (candidateDescriptor.isCase()) {
+            for (int k = 0, n = argCount - (argCount & 1); k < n; k += 2) {
+                final BoundExpression wrapped = maybeWrapBooleanSubquery(args.getQuick(k), planNodes);
+                if (wrapped != null) {
+                    args.setQuick(k, wrapped);
+                }
+            }
+        }
+        if (isCandidateSigVarArgConst) {
+            for (int k = candidateSigArgCount; k < argCount; k++) {
+                if (!args.getQuick(k).isConstantOrRuntimeConstant()) {
+                    assert argPositions != null;
+                    throw SqlException.$(argPositions.getQuick(k), "constant expected");
+                }
+            }
+        }
+        // resolve previously UNDEFINED bind variable types
+        for (int i = 0, n = undefinedVariables.size(); i < n; i++) {
+            final int pos = undefinedVariables.getQuick(i);
+            if (pos < candidateSigArgCount) {
+                final int t = candidateDescriptor.getArgTypeWithFlags(pos);
+                final short sigArgType = FunctionFactoryDescriptor.toTypeTag(t);
+                final int argType = FunctionFactoryDescriptor.isArray(t)
+                        ? ColumnType.encodeArrayTypeWithWeakDims(sigArgType, sigArgType != ColumnType.VARCHAR)
+                        : sigArgType;
+                assert args != null;
+                args.setQuick(pos, assignBoundType(args.getQuick(pos), argType, planNodes, sqlExecutionContext));
+            } else {
+                assert argPositions != null;
+                final int type = candidate.resolvePreferredVariadicTypeBound(argPositions.getQuick(pos), pos, args);
+                assert args != null;
+                args.setQuick(pos, assignBoundType(args.getQuick(pos), type, planNodes, sqlExecutionContext));
+            }
+        }
+
+        final boolean hasCursorParameter = hasCursorParameter(candidateDescriptor);
+        for (int k = 0; k < candidateSigArgCount; k++) {
+            assert args != null;
+            final BoundExpression arg = args.getQuick(k);
+            final int sigArgType = candidateDescriptor.getArgTypeWithFlags(k);
+            final short sigArgTypeTag = FunctionFactoryDescriptor.toTypeTag(sigArgType);
+            final short argTypeTag = ColumnType.tagOf(arg.getDataType());
+
+            if (isUntypedEmptyArrayLiteral(arg) && FunctionFactoryDescriptor.isArray(sigArgType)) {
+                final int typedArray = ColumnType.encodeArrayType(sigArgTypeTag, ColumnType.decodeArrayDimensionality(arg.getDataType()));
+                args.setQuick(k, assignBoundType(arg, typedArray, planNodes, sqlExecutionContext));
+            } else if (argTypeTag == ColumnType.DOUBLE && arg instanceof ConstantExpression constant && Numbers.isNull(constant.getDoubleValue())) {
+                if (sigArgTypeTag == ColumnType.LONG) {
+                    args.setQuick(k, copyConstantSource(planNodes.constants.next().ofLong(Numbers.LONG_NULL, arg.getPosition()), constant));
+                } else if (sigArgTypeTag == ColumnType.INT) {
+                    args.setQuick(k, copyConstantSource(planNodes.constants.next().ofInt(Numbers.INT_NULL, arg.getPosition()), constant));
+                }
+            } else if (argTypeTag == ColumnType.SYMBOL && sigArgTypeTag == ColumnType.INT) {
+                recordConversion(resolution, k, castConversion(CastSymbolToIntFunctionFactory.class), ColumnType.INT);
+            } else if ((argTypeTag == ColumnType.STRING || argTypeTag == ColumnType.SYMBOL || argTypeTag == ColumnType.VARCHAR)
+                    && arg instanceof ConstantExpression constant
+                    && !isTemporal(comparedTypeBound(candidate, args, k))) {
+                if (sigArgTypeTag == ColumnType.TIMESTAMP) {
+                    final CharSequence timestampStr = constant.getText();
+                    try {
+                        final int adaptiveType = ComparedInstant.getAdaptiveTimestampType(timestampStr, FunctionFactoryDescriptor.toType(sigArgType));
+                        final long value = ColumnType.getTimestampDriver(adaptiveType).parseFloorLiteral(timestampStr);
+                        args.setQuick(k, copyConstantSource(
+                                planNodes.constants.next().ofTimestamp(value, adaptiveType, arg.getPosition()).withTimestampText(timestampStr),
+                                constant
+                        ));
+                    } catch (NumericException e) {
+                        assert argPositions != null;
+                        throw timestampTextError.timestampTextError(name, k, timestampStr, argPositions.getQuick(k));
+                    }
+                } else if (sigArgTypeTag == ColumnType.DATE) {
+                    assert argPositions != null;
+                    final long date = parseDate(constant.getText(), argPositions.getQuick(k));
+                    args.setQuick(k, copyConstantSource(planNodes.constants.next().ofDate(date, arg.getPosition()), constant));
+                }
+            } else if (argTypeTag == ColumnType.UUID && sigArgTypeTag == ColumnType.STRING) {
+                recordConversion(resolution, k, castConversion(CastUuidToStrFunctionFactory.class), ColumnType.STRING);
+            } else if (argTypeTag == ColumnType.IPv4 && sigArgTypeTag == ColumnType.STRING) {
+                recordConversion(resolution, k, castConversion(CastIPv4ToStrFunctionFactory.class), ColumnType.STRING);
+            } else if (argTypeTag == ColumnType.IPv4 && sigArgTypeTag == ColumnType.VARCHAR) {
+                recordConversion(resolution, k, castConversion(CastIPv4ToVarcharFunctionFactory.class), ColumnType.VARCHAR);
+            } else if (argTypeTag == ColumnType.INTERVAL && sigArgTypeTag == ColumnType.STRING) {
+                recordConversion(resolution, k, castConversion(CastIntervalToStrFunctionFactory.class), ColumnType.STRING);
+            } else if (argTypeTag == ColumnType.INT && sigArgTypeTag == ColumnType.DECIMAL) {
+                final int precision = arg instanceof ConstantExpression constant
+                        ? Math.max(Numbers.getPrecision(constant.getIntValue()), 1)
+                        : Numbers.getPrecision(Integer.MAX_VALUE);
+                recordConversion(resolution, k, castConversion(CastIntToDecimalFunctionFactory.class), ColumnType.getDecimalType(precision, 0));
+            } else if (argTypeTag == ColumnType.LONG && sigArgTypeTag == ColumnType.DECIMAL) {
+                final int precision = arg instanceof ConstantExpression constant
+                        ? Math.max(Numbers.getPrecision(constant.getLongValue()), 1)
+                        : Numbers.getPrecision(Long.MAX_VALUE);
+                recordConversion(resolution, k, castConversion(CastLongToDecimalFunctionFactory.class), ColumnType.getDecimalType(precision, 0));
+            } else if (argTypeTag == ColumnType.SHORT && sigArgTypeTag == ColumnType.DECIMAL) {
+                final int precision = arg instanceof ConstantExpression constant
+                        ? Math.max(Numbers.getPrecision(constant.getShortValue()), 1)
+                        : Numbers.getPrecision(Short.MAX_VALUE);
+                recordConversion(resolution, k, castConversion(CastShortToDecimalFunctionFactory.class), ColumnType.getDecimalType(precision, 0));
+            } else if (argTypeTag == ColumnType.BYTE && sigArgTypeTag == ColumnType.DECIMAL) {
+                final int precision = arg instanceof ConstantExpression constant
+                        ? Math.max(Numbers.getPrecision(constant.getByteValue()), 1)
+                        : Numbers.getPrecision(Byte.MAX_VALUE);
+                recordConversion(resolution, k, castConversion(CastByteToDecimalFunctionFactory.class), ColumnType.getDecimalType(precision, 0));
+            } else if (sigArgTypeTag == ColumnType.LONG256) {
+                final Class<? extends FunctionFactory> widening = switch (argTypeTag) {
+                    case ColumnType.BYTE -> CastByteToLong256FunctionFactory.class;
+                    case ColumnType.SHORT -> CastShortToLong256FunctionFactory.class;
+                    case ColumnType.INT -> CastIntToLong256FunctionFactory.class;
+                    case ColumnType.LONG -> CastLongToLong256FunctionFactory.class;
+                    default -> null;
+                };
+                if (widening != null) {
+                    recordConversion(resolution, k, castConversion(widening), ColumnType.LONG256);
+                }
+            }
+            if (hasCursorParameter && implicitConversions.getQuick(k) != null) {
+                assert argPositions != null;
+                throw ScalarSubQueryUtils.unsupportedOperand(argPositions.getQuick(k), arg.getDataType());
+            }
+        }
+
+        if (!sqlExecutionContext.getWindowContext().isEmpty() && candidate.isWindow() && argCount > 0
+                && ColumnType.tagOf(args.getQuick(0).getDataType()) == ColumnType.NULL
+                && countWindowOverloads(functionFactoryCache.getOverloadList(name)) > 1) {
+            throw SqlException.$(position, "window function ").put(name)
+                    .put(" does not support an untyped NULL argument; cast it to a concrete type, e.g. null::double");
+        }
+    }
+
+    /**
+     * Records policy text conversions for bound arguments of a call in an EXPIRE ROWS policy.
+     */
+    public void convertPolicyTextBound(
+            Resolution resolution,
+            FunctionFactoryDescriptor overload,
+            @Nullable @Transient ObjList<BoundExpression> args
+    ) {
+        convertTemporalTextBound(resolution, overload, args, true);
+        for (int i = 0, n = args == null ? 0 : args.size(); i < n; i++) {
+            if (resolution.conversions.getQuick(i) != null) {
+                continue;
+            }
+            final BoundExpression arg = args.getQuick(i);
+            final int type = policyTextTypeBound(overload, i, arg);
+            if (type != ColumnType.UNDEFINED) {
+                recordConversion(resolution, i, PolicyTextFunctionFactory.of(arg.getDataType()), type);
+            }
+        }
+    }
+
+    /**
+     * Records temporal text conversions for bound arguments of a call.
+     */
+    public void convertTemporalTextBound(
+            Resolution resolution,
+            FunctionFactoryDescriptor overload,
+            @Nullable @Transient ObjList<BoundExpression> args
+    ) {
+        convertTemporalTextBound(resolution, overload, args, false);
     }
 
     /**
@@ -753,7 +991,20 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
             @Nullable @Transient ObjList<Function> args,
             @Transient IntList argPositions
     ) throws SqlException {
-        convertTemporalText(resolution, overload, args, argPositions, false);
+        final int count = args == null ? 0 : args.size();
+        resolution.conversions.clear();
+        resolution.conversions.setPos(count);
+        if (count == 0) {
+            return;
+        }
+        try {
+            convertTemporalText(overload, functionArguments.of(args, argPositions, resolution.conversions), false);
+        } catch (Throwable th) {
+            Misc.freeObjList(args, th);
+            throw th;
+        } finally {
+            functionArguments.clear();
+        }
     }
 
     /**
@@ -1162,15 +1413,21 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     }
 
     /**
-     * Whether an EXPIRE ROWS policy converts any argument of a call of the overload, see {@link #policyTextType}.
+     * Returns true when an equality overload {@code =} exists for a value of {@code leftType} and a constant of
+     * {@code rightType}, without constructing any {@link Function}.
      */
-    public boolean hasPolicyText(FunctionFactoryDescriptor overload, @Nullable @Transient ObjList<Function> args) {
-        for (int i = 0, n = args == null ? 0 : args.size(); i < n; i++) {
-            if (policyTextType(overload, i, args.getQuick(i)) != ColumnType.UNDEFINED) {
-                return true;
-            }
+    public boolean hasEqualityOverload(int leftType, int rightType) {
+        final ObjList<FunctionFactoryDescriptor> overloads = functionFactoryCache.getOverloadList("=");
+        if (overloads == null) {
+            return false;
         }
-        return false;
+        argTypes.clear();
+        argTypes.add(leftType);
+        argTypes.add(rightType);
+        argTraits.clear();
+        argTraits.add(0);
+        argTraits.add(OverloadResolver.ARG_CONSTANT);
+        return OverloadResolver.resolve(overloads, argTypes, argTraits, false, false, argDistancesA, argDistancesB) != null;
     }
 
     /**
@@ -1209,7 +1466,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
 
     /**
      * The type an EXPIRE ROWS policy converts argument {@code index} of a call of the overload to through
-     * {@link PolicyTextFunctionFactory}, see {@link #convertPolicyText}, or {@link ColumnType#UNDEFINED} when the
+     * {@link PolicyTextFunctionFactory}, see {@link #convertPolicyTextBound}, or {@link ColumnType#UNDEFINED} when the
      * argument converts as it does outside a policy: it is no STRING, VARCHAR or SYMBOL value, it is a constant, or the
      * parameter is of a type whose getter of the text function fails on no value or that the getter does not
      * implement, as a SYMBOL function implements no DATE, FLOAT, SHORT or BYTE getter and reads any symbol as a CHAR. A
@@ -1217,9 +1474,16 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
      * a cursor receives its arguments as they are, see {@link #coerceArguments}.
      */
     public int policyTextType(FunctionFactoryDescriptor overload, int index, Function arg) {
-        final int argType = arg.getType();
+        return policyTextType(overload, index, arg.getType(), arg.isConstant());
+    }
+
+    public int policyTextTypeBound(FunctionFactoryDescriptor overload, int index, BoundExpression arg) {
+        return policyTextType(overload, index, arg.getDataType(), arg.isConstant());
+    }
+
+    private int policyTextType(FunctionFactoryDescriptor overload, int index, int argType, boolean isConstant) {
         final boolean isSymbol = ColumnType.isSymbol(argType);
-        if (arg.isConstant() || !ColumnType.isVarcharOrString(argType) && !isSymbol
+        if (isConstant || !ColumnType.isVarcharOrString(argType) && !isSymbol
                 || index >= overload.getSigArgCount() || hasCursorParameter(overload)
                 || FunctionFactoryDescriptor.isArray(overload.getArgTypeWithFlags(index))) {
             return ColumnType.UNDEFINED;
@@ -1236,6 +1500,157 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
 
     public void resetCursorFunctionInstantiated() {
         isCursorFunctionInstantiated = false;
+    }
+
+    /**
+     * Resolves a CAST over bound arguments that needs no factory without constructing any {@link Function}.
+     */
+    public @Nullable BoundExpression resolveCastBound(
+            CharSequence name,
+            int position,
+            @Nullable ObjList<BoundExpression> args,
+            @Nullable CharSequence literal,
+            int literalPosition,
+            PlanNodePools planNodes,
+            SqlExecutionContext sqlExecutionContext
+    ) throws SqlException {
+        if (!SqlKeywords.isCastKeyword(name) || args == null || args.size() != 2 || !args.getQuick(1).isConstant()) {
+            return null;
+        }
+        final BoundExpression arg0 = args.getQuick(0);
+        final int fromType = arg0.getDataType();
+        final int castToType = args.getQuick(1).getDataType();
+        if (fromType == castToType) {
+            return arg0;
+        }
+
+        if (arg0 instanceof ConstantExpression constant && constant.isNull() && ColumnType.isSymbolOrStringOrVarchar(castToType)) {
+            return planNodes.constants.next().ofNullOfType(castToType, position)
+                    .markLiteral(null)
+                    .withAdministrativeFact(constant.getAdministrativeFact());
+        }
+
+        if (literal != null && ColumnType.isDecimal(castToType) && (fromType == ColumnType.DOUBLE || fromType == ColumnType.FLOAT)) {
+            final ConstantFunction decimalConst = DecimalUtil.parseDecimalConstant(literalPosition, sqlExecutionContext, literal,
+                    ColumnType.getDecimalPrecision(castToType), ColumnType.getDecimalScale(castToType));
+            try {
+                return decimalConstantExpression(decimalConst, position, planNodes).markLiteral(null);
+            } finally {
+                Misc.free(decimalConst);
+            }
+        }
+
+        if (ColumnType.isUndefined(fromType)) {
+            final int assignType = switch (ColumnType.tagOf(castToType)) {
+                case ColumnType.VARCHAR, ColumnType.STRING, ColumnType.CHAR -> ColumnType.STRING;
+                case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG, ColumnType.FLOAT,
+                     ColumnType.DOUBLE -> ColumnType.DOUBLE;
+                case ColumnType.ARRAY, ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32,
+                     ColumnType.DECIMAL64, ColumnType.DECIMAL128, ColumnType.DECIMAL256 -> castToType;
+                default -> ColumnType.UNDEFINED;
+            };
+            if (assignType != ColumnType.UNDEFINED) {
+                final BoundExpression assigned = assignBoundType(arg0, assignType, planNodes, sqlExecutionContext);
+                args.setQuick(0, assigned);
+                if (assignType == castToType) {
+                    return assigned;
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Resolves a call over bound arguments into {@code resolution} without constructing any {@link Function}.
+     */
+    public Resolution resolveCastOrOverloadBound(
+            Resolution resolution,
+            CharSequence name,
+            int position,
+            @Nullable @Transient ObjList<BoundExpression> args,
+            @Nullable @Transient IntList argPositions,
+            @Nullable CharSequence literal,
+            int literalPosition,
+            @Nullable BoundExpression symbol,
+            boolean isSymbolTableStatic,
+            PlanNodePools planNodes,
+            SqlExecutionContext sqlExecutionContext
+    ) throws SqlException {
+        resolution.clear();
+        FunctionFactoryDescriptor overload;
+        do {
+            final BoundExpression cast = resolveCastBound(name, position, args, literal, literalPosition, planNodes, sqlExecutionContext);
+            if (cast != null) {
+                resolution.boundCast = cast;
+                return resolution;
+            }
+            if (symbol != null) {
+                assert args != null && args.size() > 0 : "the text of a SYMBOL is the first argument";
+                overload = selectSymbolOverloadBound(name, args, symbol, isSymbolTableStatic, sqlExecutionContext);
+                if (overload != null) {
+                    resolution.overload = overload;
+                    return resolution;
+                }
+            }
+            overload = selectOverloadBound(name, position, args, argPositions, planNodes, sqlExecutionContext);
+        } while (overload == null);
+        resolution.overload = overload;
+        return resolution;
+    }
+
+    /**
+     * Selects the overload of the named function for bound arguments without constructing any {@link Function}.
+     */
+    public @Nullable FunctionFactoryDescriptor selectOverloadBound(
+            CharSequence name,
+            int position,
+            @Nullable @Transient ObjList<BoundExpression> args,
+            @Nullable @Transient IntList argPositions,
+            PlanNodePools planNodes,
+            SqlExecutionContext sqlExecutionContext
+    ) throws SqlException {
+        final ObjList<FunctionFactoryDescriptor> overload = functionFactoryCache.getOverloadList(name);
+        if (overload == null) {
+            throw invalidFunctionBound(name, position, args);
+        }
+
+        final int argCount = args == null ? 0 : args.size();
+        final boolean isWindowContext = !sqlExecutionContext.getWindowContext().isEmpty();
+        final FunctionFactoryDescriptor candidateDescriptor = matchOverloadBound(name, overload, args, isWindowContext);
+        if (candidateDescriptor != null) {
+            return candidateDescriptor;
+        }
+
+        boolean isCoerced = false;
+        for (int i = 0; i < argCount; i++) {
+            final BoundExpression wrapped = maybeWrapBooleanSubquery(args.getQuick(i), planNodes);
+            if (wrapped != null) {
+                args.setQuick(i, wrapped);
+                isCoerced = true;
+            }
+        }
+        if (isCoerced) {
+            return null;
+        }
+
+        FunctionFactoryDescriptor expectedDescriptor = null;
+        if (overload.size() == 1) {
+            expectedDescriptor = overload.getQuick(0);
+        } else {
+            FunctionFactoryDescriptor contextMatch = null;
+            int contextMatchCount = 0;
+            for (int i = 0, n = overload.size(); i < n; i++) {
+                final FunctionFactoryDescriptor d = overload.getQuick(i);
+                if (isWindowContext == d.getFactory().isWindow()) {
+                    contextMatch = d;
+                    contextMatchCount++;
+                }
+            }
+            if (contextMatchCount == 1) {
+                expectedDescriptor = contextMatch;
+            }
+        }
+        throw invalidArgumentBound(name, position, args, argPositions, expectedDescriptor);
     }
 
     /**
@@ -1315,31 +1730,6 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
             int literalPosition,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
-        return resolveCastOrOverload(resolution, name, position, args, argPositions, literal, literalPosition, null, false, sqlExecutionContext);
-    }
-
-    /**
-     * Resolves the call as {@link #resolveCastOrOverload(Resolution, CharSequence, int, ObjList, IntList, CharSequence,
-     * int, SqlExecutionContext)} does, where its first argument is the text of a SYMBOL, see
-     * {@link FunctionFactory#isSymbolText()}, whose function, or one of its type, {@code symbol} is, or null for any
-     * other first argument: selects an overload over the SYMBOL in place of its text, when one matches whose value over
-     * the SYMBOL, of a static symbol table or not, {@code isSymbolTableStatic}, is its value over the text, see
-     * {@link FunctionFactory#getSymbolRead}, and puts {@code symbol} in the argument's place, see
-     * {@link Resolution#isSymbolTextDropped()}. Such an overload compares the SYMBOL's keys where the text would add
-     * the hashing of each row's value. Otherwise it resolves the call over the text, whose type its errors name.
-     */
-    public Resolution resolveCastOrOverload(
-            Resolution resolution,
-            CharSequence name,
-            int position,
-            @Nullable @Transient ObjList<Function> args,
-            @Nullable @Transient IntList argPositions,
-            @Nullable CharSequence literal,
-            int literalPosition,
-            @Nullable Function symbol,
-            boolean isSymbolTableStatic,
-            SqlExecutionContext sqlExecutionContext
-    ) throws SqlException {
         resolution.clear();
         FunctionFactoryDescriptor overload;
         do {
@@ -1347,15 +1737,6 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
             if (cast != null) {
                 resolution.cast = cast;
                 return resolution;
-            }
-            if (symbol != null) {
-                assert args != null && args.size() > 0 : "the text of a SYMBOL is the first argument";
-                overload = selectSymbolOverload(name, args, symbol, isSymbolTableStatic, sqlExecutionContext);
-                if (overload != null) {
-                    resolution.overload = overload;
-                    resolution.isSymbolTextDropped = true;
-                    return resolution;
-                }
             }
             overload = selectOverload(name, position, args, argPositions, sqlExecutionContext);
         } while (overload == null);
@@ -1457,16 +1838,35 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         return OverloadResolver.resolve(overload, argTypes, argTraits, SqlKeywords.isCastKeyword(name), isWindowContext, argDistancesA, argDistancesB);
     }
 
-    /**
-     * The overload of the named function that matches the arguments with the SYMBOL {@code symbol} in place of the
-     * first, its text, and whose value over that SYMBOL, of a static symbol table or not, {@code isSymbolTableStatic},
-     * is its value over the text, see {@link FunctionFactory#getSymbolRead}; it puts the SYMBOL in the first argument's
-     * place. Null when none does, which leaves the arguments as they are.
-     */
-    private @Nullable FunctionFactoryDescriptor selectSymbolOverload(
+    private @Nullable FunctionFactoryDescriptor matchOverloadBound(
             CharSequence name,
-            @Transient ObjList<Function> args,
-            Function symbol,
+            ObjList<FunctionFactoryDescriptor> overload,
+            @Nullable @Transient ObjList<BoundExpression> args,
+            boolean isWindowContext
+    ) {
+        final int argCount = args == null ? 0 : args.size();
+        final boolean isOrdering = argCount == 2 && isOrderingOperator(name);
+        argTypes.clear();
+        argTraits.clear();
+        for (int i = 0; i < argCount; i++) {
+            final BoundExpression arg = args.getQuick(i);
+            final int type = arg.getDataType();
+            final boolean isConstant = arg.isConstant();
+            argTypes.add(type);
+            argTraits.add((isConstant ? OverloadResolver.ARG_CONSTANT : 0)
+                    | (arg instanceof TypeExpression && type == ColumnType.CHAR ? OverloadResolver.ARG_CHAR_TYPE : 0)
+                    | (isOrdering && isConstant && isNullCharOrderedAgainstNullOrCharBound(arg, args.getQuick(1 - i))
+                    ? OverloadResolver.ARG_NULL_CHAR_ORDERED : 0)
+                    | (isUntypedEmptyArrayLiteral(arg) ? OverloadResolver.ARG_UNTYPED_EMPTY_ARRAY : 0)
+                    | (isMultiCharStringConstant(arg) ? OverloadResolver.ARG_MULTI_CHAR : 0));
+        }
+        return OverloadResolver.resolve(overload, argTypes, argTraits, SqlKeywords.isCastKeyword(name), isWindowContext, argDistancesA, argDistancesB);
+    }
+
+    private @Nullable FunctionFactoryDescriptor selectSymbolOverloadBound(
+            CharSequence name,
+            @Transient ObjList<BoundExpression> args,
+            BoundExpression symbol,
             boolean isSymbolTableStatic,
             SqlExecutionContext sqlExecutionContext
     ) {
@@ -1474,14 +1874,261 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         if (overload == null) {
             return null;
         }
-        final Function text = args.getQuick(0);
+        final BoundExpression text = args.getQuick(0);
         args.setQuick(0, symbol);
-        final FunctionFactoryDescriptor candidate = matchOverload(name, overload, args, !sqlExecutionContext.getWindowContext().isEmpty());
-        if (candidate != null && candidate.getFactory().getSymbolRead(args).isText(isSymbolTableStatic)) {
+        final FunctionFactoryDescriptor candidate = matchOverloadBound(name, overload, args, !sqlExecutionContext.getWindowContext().isEmpty());
+        if (candidate != null && candidate.getFactory().getSymbolReadBound(args).isText(isSymbolTableStatic)) {
             return candidate;
         }
         args.setQuick(0, text);
         return null;
+    }
+
+    private static int comparedTypeBound(FunctionFactory factory, ObjList<BoundExpression> args, int index) {
+        final int compared = factory.getComparedTimestampIndex(index);
+        assert compared < args.size() : "comparison declares an operand it does not have";
+        return compared >= 0 ? args.getQuick(compared).getDataType() : ColumnType.UNDEFINED;
+    }
+
+    private static ConstantExpression copyConstantSource(ConstantExpression target, ConstantExpression original) {
+        target.withAdministrativeFact(original.getAdministrativeFact());
+        return original.isLiteral() ? target.markLiteral(original.getSource()) : target.withSource(original.getSource());
+    }
+
+    private static ConstantExpression decimalConstantExpression(ConstantFunction decimalConst, int position, PlanNodePools planNodes) {
+        final int decimalType = decimalConst.getType();
+        return switch (ColumnType.tagOf(decimalType)) {
+            case ColumnType.DECIMAL8 -> planNodes.constants.next().ofDecimal(decimalType, 0, 0, 0, decimalConst.getDecimal8(null), position);
+            case ColumnType.DECIMAL16 -> planNodes.constants.next().ofDecimal(decimalType, 0, 0, 0, decimalConst.getDecimal16(null), position);
+            case ColumnType.DECIMAL32 -> planNodes.constants.next().ofDecimal(decimalType, 0, 0, 0, decimalConst.getDecimal32(null), position);
+            case ColumnType.DECIMAL64 -> planNodes.constants.next().ofDecimal(decimalType, 0, 0, 0, decimalConst.getDecimal64(null), position);
+            case ColumnType.DECIMAL128 -> {
+                final Decimal128 d128 = Misc.getThreadLocalDecimal128();
+                decimalConst.getDecimal128(null, d128);
+                yield planNodes.constants.next().ofDecimal(decimalType, 0, 0, d128.getHigh(), d128.getLow(), position);
+            }
+            case ColumnType.DECIMAL256 -> {
+                final Decimal256 d256 = Misc.getThreadLocalDecimal256();
+                decimalConst.getDecimal256(null, d256);
+                yield planNodes.constants.next().ofDecimal(decimalType, d256.getHh(), d256.getHl(), d256.getLh(), d256.getLl(), position);
+            }
+            default -> throw new IllegalStateException("unexpected decimal constant type: " + ColumnType.nameOf(decimalType));
+        };
+    }
+
+    private static boolean isMultiCharStringConstant(BoundExpression arg) {
+        return arg instanceof ConstantExpression constant
+                && ColumnType.tagOf(constant.getDataType()) == ColumnType.STRING
+                && constant.getStrValue() != null
+                && constant.getStrValue().length() > 1;
+    }
+
+    private static boolean isNullCharOrderedAgainstNullOrCharBound(BoundExpression arg, BoundExpression other) {
+        if (!(arg instanceof ConstantExpression constant)
+                || ColumnType.tagOf(constant.getDataType()) != ColumnType.CHAR
+                || constant.getCharValue() != Numbers.CHAR_NULL) {
+            return false;
+        }
+        final int otherType = other.getDataType();
+        return otherType == ColumnType.NULL || otherType == ColumnType.CHAR;
+    }
+
+    private static boolean isUntypedEmptyArrayLiteral(BoundExpression expression) {
+        return expression instanceof FunctionExpression call
+                && call.getArgumentCount() == 0
+                && call.getOverload() != null
+                && call.getOverload().getFactory() instanceof ArrayCreateFunctionFactory
+                && ColumnType.decodeArrayElementType(call.getDataType()) == ColumnType.UNDEFINED;
+    }
+
+    private static @Nullable BoundExpression maybeWrapBooleanSubquery(BoundExpression expression, PlanNodePools planNodes) {
+        if (expression instanceof CursorExpression cursor && ColumnType.isCursor(cursor.getDataType())) {
+            final OutputSchema output = cursor.getPlan().getOutput();
+            if (output.getColumnCount() == 1 && ColumnType.tagOf(output.getColumnType(0)) == ColumnType.BOOLEAN) {
+                return planNodes.cursors.next().ofBoolean(
+                        cursor,
+                        BoundExpression.RUNTIME_CONSTANT
+                                | (cursor.getFunctionFlags() & (BoundExpression.STABLE_WITHIN_EXECUTION | BoundExpression.NON_DETERMINISTIC))
+                );
+            }
+        }
+        return null;
+    }
+
+    private static void recordConversion(Resolution resolution, int index, FunctionFactoryDescriptor conversion, int targetType) {
+        resolution.conversions.setQuick(index, conversion);
+        resolution.conversionTypes.setQuick(index, targetType);
+    }
+
+    private static SqlException invalidArgumentBound(
+            CharSequence name,
+            int position,
+            @Nullable ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            FunctionFactoryDescriptor descriptor
+    ) {
+        final SqlException ex = SqlException.position(position);
+        if (descriptor != null) {
+            if (args != null) {
+                if (args.size() != descriptor.getSigArgCount()) {
+                    ex.put("wrong number of arguments for function `").put(name)
+                            .put("`; expected: ").put(descriptor.getSigArgCount())
+                            .put(", provided: ").put(args.size());
+                } else if (args.size() == 2) {
+                    ex.put("expression type mismatch,");
+                    for (int i = 0, n = descriptor.getSigArgCount(); i < n; i++) {
+                        final int typeWithFlags = descriptor.getArgTypeWithFlags(i);
+                        final int expectedType = FunctionFactoryDescriptor.toTypeTag(typeWithFlags);
+                        final int actualType = args.getQuick(i).getDataType();
+                        final boolean isExpectedConstant = FunctionFactoryDescriptor.isConstant(typeWithFlags);
+                        final boolean isActualConstant = args.getQuick(i).isConstant();
+
+                        if (FunctionFactoryDescriptor.isArray(typeWithFlags)) {
+                            if (ColumnType.isArray(actualType)
+                                    && expectedType == ColumnType.decodeArrayElementType(actualType)
+                                    && (!isExpectedConstant || isActualConstant)) {
+                                continue;
+                            }
+                            ex.put(" expected: ").put(ColumnType.nameOf(expectedType)).put("[]");
+                            if (ColumnType.isArray(actualType) && expectedType == ColumnType.decodeArrayElementType(actualType)) {
+                                ex.put(" constant");
+                            }
+                            ex.put(", actual: ").put(ColumnType.nameOf(actualType));
+                            ex.setPosition(argPositions.getQuick(i));
+                            break;
+                        } else {
+                            if (expectedType != actualType || (isExpectedConstant && !isActualConstant)) {
+                                handleExpectedAndActual(argPositions, ex, i, expectedType, actualType);
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    ex.put("argument type mismatch for function `").put(name).put('`');
+                    for (int i = 0, n = descriptor.getSigArgCount(); i < n; i++) {
+                        final int typeWithFlags = descriptor.getArgTypeWithFlags(i);
+                        final int expectedType = FunctionFactoryDescriptor.toTypeTag(typeWithFlags);
+                        final boolean isExpectedConstant = FunctionFactoryDescriptor.isConstant(typeWithFlags);
+                        final int actualType = args.getQuick(i).getDataType();
+                        final boolean isActualConstant = args.getQuick(i).isConstant();
+
+                        if (expectedType != actualType || (isExpectedConstant && !isActualConstant)) {
+                            ex.put(" at #").put(i + 1);
+                            handleExpectedAndActual(argPositions, ex, i, expectedType, actualType);
+                        }
+                    }
+                }
+                return ex;
+            }
+
+            ex.put("function `");
+            ex.put(name);
+            ex.put("` requires arguments: ");
+            ex.put(name);
+            ex.put('(');
+            for (int i = 0, n = descriptor.getSigArgCount(); i < n; i++) {
+                if (i > 0) {
+                    ex.put(", ");
+                }
+                final int typeWithFlags = descriptor.getArgTypeWithFlags(i);
+                ex.put(ColumnType.nameOf(FunctionFactoryDescriptor.toTypeTag(typeWithFlags)));
+                if (FunctionFactoryDescriptor.isArray(typeWithFlags)) {
+                    ex.put("[]");
+                }
+                if (FunctionFactoryDescriptor.isConstant(typeWithFlags)) {
+                    ex.put(" constant");
+                }
+            }
+            ex.put(')');
+            return ex;
+        }
+
+        final OperatorExpression op = OperatorExpression.getRegistry().getOperatorDefinition(name);
+        if (op == null) {
+            if (args != null) {
+                ex.put("there is no matching function `").put(name).put("` with the argument types: (");
+                for (int i = 0, n = args.size(); i < n; i++) {
+                    if (i > 0) {
+                        ex.put(", ");
+                    }
+                    putArgTypeBound(args, i, ex);
+                }
+                ex.put(')');
+            } else {
+                ex.put("function `").put(name).put("` requires arguments");
+            }
+            return ex;
+        }
+
+        if (args != null && args.size() == 2) {
+            ex.put("there is no matching operator `").put(name).put("` with the argument types: ");
+            putArgTypeBound(args, 0, ex);
+            ex.put(' ');
+            ex.put(name);
+            ex.put(' ');
+            putArgTypeBound(args, 1, ex);
+            return ex;
+        }
+
+        assert args != null;
+
+        ex.put("there is no matching operator `").put(name).put("` with the argument type: ");
+        putArgTypeBound(args, 0, ex);
+        return ex;
+    }
+
+    private static SqlException invalidFunctionBound(CharSequence name, int position, @Nullable ObjList<BoundExpression> args) {
+        if (isUnnestKeyword(name)) {
+            return SqlException.position(position)
+                    .put("UNNEST cannot be used as an expression; use it in the FROM clause");
+        }
+        final SqlException ex = SqlException.position(position);
+        ex.put("unknown function name");
+        ex.put(": ");
+        ex.put(name);
+        ex.put('(');
+        if (args != null) {
+            for (int i = 0, n = args.size(); i < n; i++) {
+                if (i > 0) {
+                    ex.put(',');
+                }
+                ex.put(ColumnType.nameOf(args.getQuick(i).getDataType()));
+            }
+        }
+        ex.put(')');
+        return ex;
+    }
+
+    private static void putArgTypeBound(ObjList<BoundExpression> args, int i, SqlException ex) {
+        ex.put(ColumnType.nameOf(args.getQuick(i).getDataType()));
+    }
+
+    private void convertTemporalTextBound(
+            Resolution resolution,
+            FunctionFactoryDescriptor overload,
+            @Nullable @Transient ObjList<BoundExpression> args,
+            boolean isPolicy
+    ) {
+        final int count = args == null ? 0 : args.size();
+        resolution.conversions.clear();
+        resolution.conversions.setPos(count);
+        resolution.conversionTypes.clear();
+        resolution.conversionTypes.setAll(count, ColumnType.UNDEFINED);
+        if (count == 0) {
+            return;
+        }
+        final FunctionFactory factory = overload.getFactory();
+        for (int i = 0; i < count; i++) {
+            final int compared = factory.getComparedTimestampIndex(i);
+            assert compared < count : "comparison declares an operand it does not have";
+            final int comparedType = compared >= 0 ? args.getQuick(compared).getDataType() : ColumnType.UNDEFINED;
+            final BoundExpression arg = args.getQuick(i);
+            final FunctionFactoryDescriptor conversion = conversionOf(overload, i, arg.getDataType(), arg.getFunctionFlags(), comparedType);
+            if (conversion != null) {
+                recordConversion(resolution, i, isPolicy ? conversion.getPolicyVariant() : conversion,
+                        TemporalTextFunctionFactory.typeOf(conversion, comparedType));
+            }
+        }
     }
 
     private static int comparedType(FunctionFactory factory, ObjList<Function> args, int index) {
@@ -1843,29 +2490,6 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         }
     }
 
-    private void convertTemporalText(
-            Resolution resolution,
-            FunctionFactoryDescriptor overload,
-            @Nullable @Transient ObjList<Function> args,
-            @Transient IntList argPositions,
-            boolean isPolicy
-    ) throws SqlException {
-        final int count = args == null ? 0 : args.size();
-        resolution.conversions.clear();
-        resolution.conversions.setPos(count);
-        if (count == 0) {
-            return;
-        }
-        try {
-            convertTemporalText(overload, functionArguments.of(args, argPositions, resolution.conversions), isPolicy);
-        } catch (Throwable th) {
-            Misc.freeObjList(args, th);
-            throw th;
-        } finally {
-            functionArguments.clear();
-        }
-    }
-
     private static boolean isPassthroughFactoryError(CairoException ce) {
         return ce.isAuthorizationError() || ce.isOutOfMemory() || ce.isInterruption() || ce.isCancellation();
     }
@@ -2138,21 +2762,31 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
 
     /**
      * What {@link #resolveCastOrOverload} resolved one call to, and the conversions {@link #coerceArguments},
-     * {@link #convertTemporalText} and {@link #convertPolicyText} then put in place of its arguments. A caller reuses
+     * {@link #convertTemporalTextBound} and {@link #convertPolicyTextBound} then put in place of its arguments. A caller reuses
      * one instance for the calls it resolves one after another.
      */
     public static final class Resolution implements Mutable {
+        private final IntList conversionTypes = new IntList();
         private final ObjList<FunctionFactoryDescriptor> conversions = new ObjList<>();
+        private BoundExpression boundCast;
         private Function cast;
-        private boolean isSymbolTextDropped;
         private FunctionFactoryDescriptor overload;
 
         @Override
         public void clear() {
+            conversionTypes.clear();
             conversions.clear();
+            boundCast = null;
             cast = null;
-            isSymbolTextDropped = false;
             overload = null;
+        }
+
+        /**
+         * The bound expression of the CAST that needs no factory the call resolved to, or null when it resolved to
+         * {@link #getOverload()}.
+         */
+        public @Nullable BoundExpression getBoundCast() {
+            return boundCast;
         }
 
         /**
@@ -2173,18 +2807,17 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         }
 
         /**
+         * The target column type for the conversion at {@code index}, or {@link ColumnType#UNDEFINED}.
+         */
+        public int getConversionType(int index) {
+            return index < conversionTypes.size() ? conversionTypes.getQuick(index) : ColumnType.UNDEFINED;
+        }
+
+        /**
          * The overload the call resolved to, or null when it resolved to {@link #getCast()}.
          */
         public FunctionFactoryDescriptor getOverload() {
             return overload;
-        }
-
-        /**
-         * Whether the overload reads the SYMBOL the first argument is the text of, which then stands in the argument's
-         * place.
-         */
-        public boolean isSymbolTextDropped() {
-            return isSymbolTextDropped;
         }
     }
 

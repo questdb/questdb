@@ -119,16 +119,6 @@ public class ArgSwappingFunctionFactory implements FunctionFactory {
         return delegate.getTemporalReading(1 - index);
     }
 
-    @Override
-    public boolean isConstructionDeferrable(int position, @Transient ObjList<Function> args, @Transient IntList argPositions, CairoConfiguration configuration) throws SqlException {
-        swapArgs(args, argPositions);
-        try {
-            return delegate.isConstructionDeferrable(position, args, argPositions, configuration);
-        } finally {
-            swapArgs(args, argPositions);
-        }
-    }
-
     /**
      * The call over swapped arguments is NULL wherever the delegate's call over them is.
      */

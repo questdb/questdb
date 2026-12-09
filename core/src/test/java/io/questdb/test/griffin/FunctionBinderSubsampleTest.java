@@ -249,12 +249,11 @@ public class FunctionBinderSubsampleTest extends AbstractCairoTest {
                 configure();
                 try {
                     final FunctionExpression expression = binder.bindWindow(window("uniform", sum), input, null, sqlExecutionContext);
-                    Assert.assertEquals(2, constructions.size());
+                    Assert.assertEquals(1, constructions.size());
                     Assert.assertEquals("+", constructions.getQuick(0));
-                    Assert.assertEquals("uniform", constructions.getQuick(1));
                     try (WindowFunction function = binder.instantiateWindow(expression, input, metadata(), sqlExecutionContext)) {
-                        Assert.assertEquals(3, constructions.size());
-                        Assert.assertEquals("uniform", constructions.getQuick(2));
+                        Assert.assertEquals(2, constructions.size());
+                        Assert.assertEquals("uniform", constructions.getQuick(1));
                         function.init(null, sqlExecutionContext);
                     }
                 } finally {

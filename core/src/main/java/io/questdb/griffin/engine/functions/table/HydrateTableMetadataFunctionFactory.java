@@ -183,7 +183,7 @@ public class HydrateTableMetadataFunctionFactory implements FunctionFactory {
         }
         final CharSequence tableName = ColumnType.isChar(type)
                 ? (constant.getCharValue() == 0 ? null : constant.getChars())
-                : constant.getText();
+                : constant.getStr();
         if (tableName == null) {
             throw SqlException.$(argPositions.getQuick(index), "table name cannot be NULL");
         }

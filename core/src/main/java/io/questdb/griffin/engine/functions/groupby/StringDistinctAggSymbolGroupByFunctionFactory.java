@@ -78,11 +78,6 @@ public class StringDistinctAggSymbolGroupByFunctionFactory implements FunctionFa
     }
 
     @Override
-    public SymbolRead getSymbolRead(ObjList<Function> args) {
-        return SymbolRead.KEY;
-    }
-
-    @Override
     public boolean isGroupBy() {
         return true;
     }

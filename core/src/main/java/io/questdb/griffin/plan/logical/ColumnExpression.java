@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.plan.logical;
 
+import io.questdb.cairo.ColumnType;
 import io.questdb.std.ObjectFactory;
 
 public final class ColumnExpression extends BoundExpression {
@@ -64,7 +65,11 @@ public final class ColumnExpression extends BoundExpression {
         if (columnId < 0) {
             throw new IllegalArgumentException("negative logical column ID");
         }
-        configure(dataType, position);
+        if (ColumnType.isNull(dataType)) {
+            configure(dataType, position, CONSTANT | STABLE_WITHIN_EXECUTION);
+        } else {
+            configure(dataType, position);
+        }
         this.columnId = columnId;
         this.isCast = isCast;
         this.isDirectReference = isDirectReference;
