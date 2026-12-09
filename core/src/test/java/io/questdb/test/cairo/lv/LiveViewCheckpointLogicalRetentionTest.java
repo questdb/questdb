@@ -47,6 +47,7 @@ import io.questdb.cairo.lv.LiveViewCheckpointSuperblock;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineEntry;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineReader;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineStoreWriter;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewRefreshStats;
@@ -68,7 +69,6 @@ import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.std.TestFilesFacadeImpl;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
 import org.junit.After;
@@ -166,9 +166,6 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
             2026-01-01T23:57:00.000000Z\ta\t1.5\t1.5
             2026-01-01T23:58:00.000000Z\ta\t2.5\t4.0
             """;
-    // What the restatement guard logs when a restore that failed its count stands it down, so the
-    // rebuild from the applied base runs without it.
-    private static final String GUARD_STAND_DOWN = "live view rebuild from the applied base runs without the restatement guard";
     // One upsert over the head-miss departure fixture: 00:57 to a new value, 00:58 and 00:59 out
     // of the filter.
     private static final String HEAD_MISS_KEPT_ROW_DEPARTURE = "('2026-01-01T00:57:00.000000Z', 'a', 5.0), "
@@ -216,16 +213,6 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
     // day the base lost.
     private static final String LATE_ROW_HISTORY_FLOOR = "the view holds rows from 2025-12-31T12:00:00.000000Z "
             + "but the base table's earliest row is at 2026-01-01T00:00:30.000000Z";
-    // What the retire logs when its check of _timeline after the unlink fails: it cannot tell whether
-    // the file went, and the view refuses the timeline as one the retire kept.
-    private static final String KEPT_TIMELINE_CHECK_FAILED = "could not check the live view checkpoint timeline after a retire [view=lv";
-    // What the retire logs when it keeps _timeline and cannot write the marker beside it.
-    private static final String KEPT_TIMELINE_MARKER_WRITE_FAILED = "could not write the live view checkpoint repair marker "
-            + "beside a timeline its retire could not remove [view=lv";
-    // What the retire logs when it keeps _timeline and the view refuses no timeline yet: once for
-    // each file a retire keeps, until a retire removes it.
-    private static final String KEPT_TIMELINE_NEWLY_KEPT = "live view could not remove the checkpoint timeline it retired, "
-            + "refusing it until a retire removes it [view=lv";
     // What a read or a write of the checkpoint timeline fails with while a retire's kept _timeline
     // stands.
     private static final String KEPT_TIMELINE_REFUSAL = "live view checkpoint timeline is retired, its _timeline could not be removed";
@@ -644,8 +631,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 generationBefore = generation(instance);
                 corruptNewestRootDataSegment(instance);
             }
-            final LogCapture capture = new LogCapture();
-            capture.start();
+            final LiveViewEventRecorder events = new LiveViewEventRecorder();
+            events.start();
             try {
                 engine.getLiveViewRegistry().clear();
                 engine.buildViewGraphs();
@@ -659,13 +646,12 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     driveRefreshToQuiescence(job);
                 }
                 Assert.assertTrue("the restart must have reached the heal", isCancelled.get());
-                capture.drain();
-                capture.assertLogged("live view checkpoint restore fell back past corrupt roots, reconstructing [view=lv, "
+                events.assertLogged(LiveViewEvent.CORRUPT_ROOTS_RESTORE_FALLBACK, "[view=lv, "
                         + "predecessorMaxTs=2026-01-01T00:01:00.000000Z, corruptCeilingMaxTs=2026-01-01T00:02:00.000000Z]");
-                capture.assertLogged("live view refresh cancelled [view=lv");
-                capture.assertNotLogged("could not reconstruct corrupt live view checkpoint roots");
-                capture.assertNotLogged("reconstructed corrupt live view checkpoint roots");
-                capture.assertNotLogged("could not restore live view from checkpoint timeline");
+                events.assertLogged(LiveViewEvent.REFRESH_CANCELLED, "[view=lv");
+                events.assertNotLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCT_RETRYING, LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCT_FAILED);
+                events.assertNotLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCTED);
+                events.assertNotLogged(LiveViewEvent.TIMELINE_RESTORE_RETRYING, LiveViewEvent.TIMELINE_RESTORE_FAILED);
                 Assert.assertEquals("a cancelled heal must not start a rebuild", 0, cancelled.getCheckpointRebuildAttempts());
                 Assert.assertFalse(cancelled.isInvalid());
                 Assert.assertFalse(cancelled.isCheckpointRecoveryBlocked());
@@ -673,11 +659,10 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewRows(owedRootText(PAUSE_FIXTURE_ROWS, day, false), DEPARTURE_ROWS_QUERY);
 
                 restartAndRefresh();
-                capture.drain();
-                capture.assertLogged("reconstructed corrupt live view checkpoint roots [view=lv, "
+                events.assertLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCTED, "[view=lv, "
                         + "predecessorMaxTs=2026-01-01T00:01:00.000000Z, corruptCeilingMaxTs=2026-01-01T00:02:00.000000Z, roots=");
             } finally {
-                capture.stop();
+                events.stop();
             }
             assertRestoredFromTimeline("lv");
             assertViewRows(owedRootText(PAUSE_FIXTURE_ROWS, day, false), DEPARTURE_ROWS_QUERY);
@@ -709,8 +694,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     day,
                     true
             );
-            final LogCapture capture = new LogCapture();
-            capture.start();
+            final LiveViewEventRecorder events = new LiveViewEventRecorder();
+            events.start();
             try {
                 fault.arm(LiveViewCheckpointDiskFullFault.OP_ALLOCATE, LiveViewCheckpointLayout.DATA_DIR_NAME, 1);
                 engine.getLiveViewRegistry().clear();
@@ -720,15 +705,14 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     driveRefreshToQuiescence(job);
                     fault.disarm();
                     Assert.assertNotNull("the heal must reach a data segment", fault.getFailedFile());
-                    capture.drain();
-                    capture.assertLogged("live view checkpoint restore fell back past corrupt roots, reconstructing [view=lv, "
+                    events.assertLogged(LiveViewEvent.CORRUPT_ROOTS_RESTORE_FALLBACK, "[view=lv, "
                             + "predecessorMaxTs=2026-01-01T00:01:00.000000000Z, corruptCeilingMaxTs=2026-01-01T00:02:00.000000000Z]");
-                    capture.assertLogged("could not reconstruct corrupt live view checkpoint roots, retrying [view=lv, "
+                    events.assertLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCT_RETRYING, "[view=lv, "
                             + "corruptCeilingMaxTs=2026-01-01T00:02:00.000000000Z, error=");
-                    capture.assertLogged("could not restore live view from checkpoint timeline, retrying [view=lv");
-                    capture.assertNotLogged("could not reconstruct corrupt live view checkpoint roots [view=");
-                    capture.assertNotLogged("reconstructed corrupt live view checkpoint roots");
-                    capture.assertNotLogged("live view restart rebuilding from applied base");
+                    events.assertLogged(LiveViewEvent.TIMELINE_RESTORE_RETRYING, "[view=lv");
+                    events.assertNotLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCT_FAILED);
+                    events.assertNotLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCTED);
+                    events.assertNotLogged(LiveViewEvent.RESTART_REBUILD);
                     Assert.assertEquals("a full disk must not start a rebuild", 0, instance.getCheckpointRebuildAttempts());
                     Assert.assertFalse(instance.isInvalid());
                     Assert.assertFalse(instance.isCheckpointRecoveryBlocked());
@@ -738,11 +722,10 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
 
                     commitDeparture(job, "('" + day + "T00:05:00.000000Z', 'a', 2.0)");
                 }
-                capture.drain();
-                capture.assertLogged("reconstructed corrupt live view checkpoint roots [view=lv, "
+                events.assertLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCTED, "[view=lv, "
                         + "predecessorMaxTs=2026-01-01T00:01:00.000000000Z, corruptCeilingMaxTs=2026-01-01T00:02:00.000000000Z, roots=");
-                capture.assertNotLogged("live view restart rebuilding from applied base");
-                capture.assertNotLogged("live view recomputed window state from applied base");
+                events.assertNotLogged(LiveViewEvent.RESTART_REBUILD);
+                events.assertNotLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED);
                 Assert.assertEquals(0, instance.getCheckpointRebuildAttempts());
                 Assert.assertEquals("the retry must have restored from the timeline", 1, instance.getCheckpointRuntimeRestores());
                 Assert.assertEquals("the full disk is the one fault", 1, instance.getRefreshFaultCount());
@@ -750,7 +733,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 Assert.assertFalse(instance.isInvalid());
                 assertViewRows(rowsWithTheNextCommit, DEPARTURE_ROWS_QUERY);
             } finally {
-                capture.stop();
+                events.stop();
             }
             restartAndRefresh();
             assertRestoredFromTimeline("lv");
@@ -773,8 +756,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 driveSeedToCompletion(job, "lv");
                 corruptNewestRootDataSegment(commitTwoRowsAboveTheNewestRoot(job, day, false));
             }
-            final LogCapture capture = new LogCapture();
-            capture.start();
+            final LiveViewEventRecorder events = new LiveViewEventRecorder();
+            events.start();
             try {
                 engine.getLiveViewRegistry().clear();
                 engine.buildViewGraphs();
@@ -786,16 +769,15 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     job.setCheckpointTimelineTestFailureStage(0);
                     driveRefreshToQuiescence(job);
                 }
-                capture.drain();
-                capture.assertLogged("live view checkpoint restore fell back past corrupt roots, reconstructing [view=lv, "
+                events.assertLogged(LiveViewEvent.CORRUPT_ROOTS_RESTORE_FALLBACK, "[view=lv, "
                         + "predecessorMaxTs=2026-01-01T00:01:00.000000000Z, corruptCeilingMaxTs=2026-01-01T00:02:00.000000000Z]");
-                capture.assertLogged("could not reconstruct corrupt live view checkpoint roots [view=lv, "
+                events.assertLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCT_FAILED, "[view=lv, "
                         + "corruptCeilingMaxTs=2026-01-01T00:02:00.000000000Z, error=");
-                capture.assertLogged("test failure after live view checkpoint data publication");
-                capture.assertNotLogged("could not reconstruct corrupt live view checkpoint roots, retrying");
-                capture.assertNotLogged("reconstructed corrupt live view checkpoint roots");
+                events.assertLogged("test failure after live view checkpoint data publication");
+                events.assertNotLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCT_RETRYING);
+                events.assertNotLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCTED);
             } finally {
-                capture.stop();
+                events.stop();
             }
             assertRebuiltFromAppliedBase("lv");
             assertViewRows(owedRootText(PAUSE_FIXTURE_ROWS, day, true), DEPARTURE_ROWS_QUERY);
@@ -816,8 +798,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 driveSeedToCompletion(job, "lv");
                 corruptNewestRootDataSegment(commitTwoRowsAboveTheNewestRoot(job, day, false));
             }
-            final LogCapture capture = new LogCapture();
-            capture.start();
+            final LiveViewEventRecorder events = new LiveViewEventRecorder();
+            events.start();
             try {
                 engine.getLiveViewRegistry().clear();
                 engine.buildViewGraphs();
@@ -827,14 +809,13 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     });
                     driveRefreshToQuiescence(job);
                 }
-                capture.drain();
-                capture.assertLogged("could not reconstruct corrupt live view checkpoint roots [view=lv, "
+                events.assertLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCT_FAILED, "[view=lv, "
                         + "corruptCeilingMaxTs=2026-01-01T00:02:00.000000Z, "
                         + "error=java.lang.IllegalStateException: simulated corrupt-root heal bug");
-                capture.assertNotLogged("could not reconstruct corrupt live view checkpoint roots, retrying");
-                capture.assertNotLogged("reconstructed corrupt live view checkpoint roots");
+                events.assertNotLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCT_RETRYING);
+                events.assertNotLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCTED);
             } finally {
-                capture.stop();
+                events.stop();
             }
             assertRebuiltFromAppliedBase("lv");
             assertViewRows(owedRootText(PAUSE_FIXTURE_ROWS, day, false), DEPARTURE_ROWS_QUERY);
@@ -857,8 +838,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 driveSeedToCompletion(job, "lv");
                 corruptNewestRootDataSegment(commitTwoRowsAboveTheNewestRoot(job, day, false));
             }
-            final LogCapture capture = new LogCapture();
-            capture.start();
+            final LiveViewEventRecorder events = new LiveViewEventRecorder();
+            events.start();
             try {
                 engine.getLiveViewRegistry().clear();
                 engine.buildViewGraphs();
@@ -877,11 +858,10 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     driveRefreshToQuiescence(job);
                 }
                 Assert.assertTrue("the restart must have reached the heal", isAltered.get());
-                capture.drain();
-                capture.assertNotLogged("could not reconstruct corrupt live view checkpoint roots");
-                capture.assertNotLogged("live view restart rebuilding from applied base");
-                capture.assertNotLogged("live view recomputed window state from applied base");
-                capture.assertLogged("reconstructed corrupt live view checkpoint roots [view=lv, "
+                events.assertNotLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCT_RETRYING, LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCT_FAILED);
+                events.assertNotLogged(LiveViewEvent.RESTART_REBUILD);
+                events.assertNotLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED);
+                events.assertLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCTED, "[view=lv, "
                         + "predecessorMaxTs=2026-01-01T00:01:00.000000Z, corruptCeilingMaxTs=2026-01-01T00:02:00.000000Z, roots=");
                 Assert.assertEquals("a base ALTER must not start a rebuild", 0, instance.getCheckpointRebuildAttempts());
                 Assert.assertEquals("the drift recovery must have restored from the timeline", 1, instance.getCheckpointRuntimeRestores());
@@ -891,7 +871,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 Assert.assertFalse(instance.isWindowStateDirty());
                 assertViewRows(owedRootText(PAUSE_FIXTURE_ROWS, day, false), DEPARTURE_ROWS_QUERY);
             } finally {
-                capture.stop();
+                events.stop();
             }
             restartAndRefresh();
             assertRestoredFromTimeline("lv");
@@ -1326,7 +1306,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 corruptNewestRootDataSegment(viewInstance());
             }
 
-            final LogCapture capture = restartAndRefreshCapturingLog();
+            final LiveViewEventRecorder events = restartAndRefreshRecordingEvents();
             try (LiveViewRefreshJob resumed = new LiveViewRefreshJob(0, engine, 1)) {
                 commitAndRefresh(resumed, "('2026-01-01T02:00:20.000000Z', 'a', 9)");
                 driveRefreshToQuiescence(resumed);
@@ -1343,9 +1323,9 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     2026-01-01T01:59:50.000000Z\ta\t7.0
                     2026-01-01T02:00:10.000000Z\ta\t15.0
                     """);
-            capture.assertLogged(HEAL_DECLINED_ROWS + " on a timestamp [view=lv, "
+            events.assertLogged(LiveViewEvent.HEAL_DECLINED_ROWS_ON_TIMESTAMP, HEAL_DECLINED_ROWS + " on a timestamp [view=lv, "
                     + "timestamp=2026-01-01T01:59:50.000000Z, durableRows=1, baseRows=0]");
-            capture.assertNotLogged("reconstructed corrupt live view checkpoint roots");
+            events.assertNotLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCTED);
         });
     }
 
@@ -1494,19 +1474,18 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // 2025-12-31 row only the view still holds. The marker reads as live instead: each restart
         // rebuilds with the guard armed, which refuses, and the view stops with every row.
         final DepartureMarkerCrash crash = new DepartureMarkerCrash();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(crash, () -> {
                 crashAheadOfTheFrontierTruncateAndRestart(crash, true, false);
                 assertRebuildBlockedByTheRepairMarker(singleDepartureRows(true), OWED_ROOT_HISTORY_FLOOR);
                 assertRestartsBlockedByTheRepairMarker(singleDepartureRows(true), OWED_ROOT_HISTORY_FLOOR);
-                capture.drain();
-                capture.assertNotLogged("does not match durable materialization");
-                capture.assertNotLogged("runs without the restatement guard");
+                events.assertNotLogged(LiveViewRefreshJob.RESTORE_MISMATCH_MESSAGE);
+                events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -1568,14 +1547,13 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // sits above the row that became the frontier. The base lost nothing here, and the
         // rebuild gives what a recompute gives.
         final DepartureMarkerCrash crash = new DepartureMarkerCrash();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(crash, () -> {
                 crashAheadOfTheFrontierTruncateAndRestart(crash, false, false);
-                capture.drain();
-                capture.assertLogged("live view restart rebuilding from applied base [view=lv, cause=prefix preservation repair marker present");
-                capture.assertNotLogged("does not match durable materialization");
+                events.assertLogged(LiveViewEvent.RESTART_REBUILD, "[view=lv, cause=prefix preservation repair marker present");
+                events.assertNotLogged(LiveViewRefreshJob.RESTORE_MISMATCH_MESSAGE);
                 assertRebuiltFromAppliedBase("lv");
                 Assert.assertFalse(viewInstance().isCheckpointRecoveryBlocked());
                 assertViewMatchesRecompute(DEPARTURE_VIEW_SQL);
@@ -1584,7 +1562,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewMatchesRecompute(DEPARTURE_VIEW_SQL);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -1642,8 +1620,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // seal there leaves a generation whose newest root sits below the frontier, under the
         // marker the truncate wrote. The marker reads as live, so the restart rebuilds from the
         // applied base rather than restore from that generation.
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(() -> {
                 createDepartureView();
@@ -1673,8 +1651,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     assertMarkerNames(generationBefore + 1);
                 }
                 restartAndRefresh();
-                capture.drain();
-                capture.assertLogged("live view restart rebuilding from applied base [view=lv, cause=prefix preservation repair marker present");
+                events.assertLogged(LiveViewEvent.RESTART_REBUILD, "[view=lv, cause=prefix preservation repair marker present");
                 assertRebuiltFromAppliedBase("lv");
                 assertViewMatchesRecompute(DEPARTURE_VIEW_SQL);
                 restartAndRefresh();
@@ -1682,7 +1659,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewMatchesRecompute(DEPARTURE_VIEW_SQL);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -1714,8 +1691,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // restart rebuilds rather than restore that generation, and the restatement guard refuses
         // the rebuild over the day the base lost: the view stops with every row.
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -1723,12 +1700,11 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     failTheFrontierSealWithItsTimelineLocked(fault, job, false, true, false);
                 }
                 assertRestartsBlockedByTheRepairMarker(singleDepartureRows(true), OWED_ROOT_HISTORY_FLOOR);
-                capture.drain();
-                capture.assertNotLogged("does not match durable materialization");
-                capture.assertNotLogged(GUARD_STAND_DOWN);
+                events.assertNotLogged(LiveViewRefreshJob.RESTORE_MISMATCH_MESSAGE);
+                events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -1738,8 +1714,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // rebuild's retire removes the generation and the marker with it. The rebuild gives what a
         // recompute gives, and the restart after it restores the fresh history.
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -1747,8 +1723,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     failTheFrontierSealWithItsTimelineLocked(fault, job, false, false, false);
                 }
                 restartAndRefresh();
-                capture.drain();
-                capture.assertLogged("live view restart rebuilding from applied base [view=lv, cause=prefix preservation repair marker present");
+                events.assertLogged(LiveViewEvent.RESTART_REBUILD, "[view=lv, cause=prefix preservation repair marker present");
                 assertRebuiltFromAppliedBase("lv");
                 final LiveViewInstance instance = viewInstance();
                 Assert.assertFalse(instance.isCheckpointRecoveryBlocked());
@@ -1761,7 +1736,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewRows(singleDepartureRows(false), DEPARTURE_ROWS_QUERY);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -1777,8 +1752,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // view keeps every row throughout.
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
         final String rows = singleDepartureRows(true) + "2026-01-01T00:04:00.000000Z\ta\t8.0\t12.0\n";
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -1812,13 +1787,12 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     assertRestoredFromTimeline("lv");
                     assertViewRows(rows, DEPARTURE_ROWS_QUERY);
                 }
-                capture.drain();
-                capture.assertNotLogged("reset live view checkpoint directory");
-                capture.assertNotLogged("does not match durable materialization");
-                capture.assertNotLogged(GUARD_STAND_DOWN);
+                events.assertNotLogged(LiveViewEvent.CHECKPOINT_DIRECTORY_RESET);
+                events.assertNotLogged(LiveViewRefreshJob.RESTORE_MISMATCH_MESSAGE);
+                events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -1977,8 +1951,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // restatement guard refuses the rebuild over the day the base lost: the view stops with
         // every row.
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -2015,12 +1989,11 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 restartAndRefresh();
                 assertRebuildBlockedByTheRepairMarker(singleDepartureRows(true), OWED_ROOT_HISTORY_FLOOR);
                 assertRestartsBlockedByTheRepairMarker(singleDepartureRows(true), OWED_ROOT_HISTORY_FLOOR);
-                capture.drain();
-                capture.assertNotLogged("does not match durable materialization");
-                capture.assertNotLogged(GUARD_STAND_DOWN);
+                events.assertNotLogged(LiveViewRefreshJob.RESTORE_MISMATCH_MESSAGE);
+                events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -2293,7 +2266,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // still carries no write time, so the next cycle, with the clock where it was, publishes
         // the root at its own commit and ends the streak.
         final LiveViewTableReadFault fault = new LiveViewTableReadFault();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -2305,7 +2278,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     hooks(job).setSimulateNoRowHeadCheckpointStart(
                             () -> job.setCheckpointTimelineTestFailureStage(LiveViewCheckpointTimelineStoreWriter.TEST_FAIL_AFTER_METADATA_PUBLISH)
                     );
-                    capture.start();
+                    events.start();
                     try {
                         // seqTxn 6.
                         commitDeparture(job, "('2026-01-01T00:03:00.000000Z', 'a', -1.0)");
@@ -2313,9 +2286,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                         hooks(job).setSimulateNoRowHeadCheckpointStart(null);
                         job.setCheckpointTimelineTestFailureStage(0);
                     }
-                    capture.drain();
-                    capture.stop();
-                    capture.assertLogged("could not advance live view head checkpoint base [view=lv, baseSeqTxn=6, consecutiveFailures=1, error=");
+                    events.stop();
+                    events.assertLogged(LiveViewEvent.HEAD_BASE_ADVANCE_FAILED, "[view=lv, baseSeqTxn=6, consecutiveFailures=1, error=");
                     Assert.assertEquals("the publication fails", sealFailuresBefore + 1, instance.getCheckpointSealFailures());
                     Assert.assertEquals(1, instance.getSealFailureStreak());
                     Assert.assertEquals("and retires nothing", resetsBefore, instance.getCheckpointTimelineResets());
@@ -2345,7 +2317,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 }
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -2413,7 +2385,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // applied base is refused over the day the base lost, and the view stops with every row.
         configureWalPurge();
         final LiveViewTableReadFault fault = new LiveViewTableReadFault();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -2422,16 +2394,15 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     final long mismatchesBefore = instance.getCheckpointRowCountMismatches();
                     final long sealFailuresBefore = instance.getCheckpointSealFailures();
                     hooks(job).setSimulateNoRowHeadCheckpointStart(() -> instance.addLvRowsTotal(1));
-                    capture.start();
+                    events.start();
                     try {
                         // seqTxn 6.
                         commitDeparture(job, "('2026-01-01T00:03:00.000000Z', 'a', -1.0)");
                     } finally {
                         hooks(job).setSimulateNoRowHeadCheckpointStart(null);
                     }
-                    capture.drain();
-                    capture.stop();
-                    capture.assertLogged("live view emitted row count does not match its durable output, retiring the timeline [view=lv");
+                    events.stop();
+                    events.assertLogged(LiveViewEvent.ROW_COUNT_MISMATCH_TIMELINE_RETIRED, "[view=lv");
                     Assert.assertEquals("the cycle meets the drift", mismatchesBefore + 1, instance.getCheckpointRowCountMismatches());
                     Assert.assertEquals("and re-seats the count on the table's size", 2, instance.getLvRowsTotal());
                     Assert.assertEquals("a drift is no failure", sealFailuresBefore, instance.getCheckpointSealFailures());
@@ -2461,7 +2432,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertRestartsBlocked(DEPARTURE_ROWS_OVER_THE_LOST_DAY, OWED_ROOT_HISTORY_FLOOR, "timeline is absent");
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -2473,7 +2444,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // the newest row the view holds, and counts no failure. The next cycle reads the timeline
         // and publishes the root at its commit.
         final LiveViewTableReadFault fault = new LiveViewTableReadFault();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -2482,17 +2453,16 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     final long generationBefore = generation(instance);
                     final long sealFailuresBefore = instance.getCheckpointSealFailures();
                     hooks(job).setSimulateNoRowHeadCheckpointStart(() -> fault.failTheNextTimelineRead(instance));
-                    capture.start();
+                    events.start();
                     try {
                         // seqTxn 6.
                         commitDeparture(job, "('2026-01-01T00:03:00.000000Z', 'a', -1.0)");
                     } finally {
                         hooks(job).setSimulateNoRowHeadCheckpointStart(null);
                     }
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
                     Assert.assertEquals("the read of the timeline fails", 1, fault.getFailedTimelineOpens());
-                    capture.assertLogged("could not read the live view checkpoint root at the frontier [view=lv, frontier=2026-01-01T00:01:00.000000Z, error=");
+                    events.assertLogged(LiveViewEvent.ROOT_AT_FRONTIER_UNREADABLE, "[view=lv, frontier=2026-01-01T00:01:00.000000Z, error=");
                     Assert.assertEquals(
                             "the seal declines a first root above the newest row",
                             1,
@@ -2519,7 +2489,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewRows(DEPARTURE_ROWS_OVER_THE_LOST_DAY, DEPARTURE_ROWS_QUERY);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -2530,7 +2500,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // publishes nothing, which counts neither a failure nor a decline. The next cycle reads the
         // table and publishes the root at the frontier at its commit.
         final LiveViewTableReadFault fault = new LiveViewTableReadFault();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -2539,7 +2509,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     final long generationBefore = generation(instance);
                     final long sealFailuresBefore = instance.getCheckpointSealFailures();
                     hooks(job).setSimulateNoRowHeadCheckpointStart(() -> fault.failTheNextViewTableRead(engine, instance));
-                    capture.start();
+                    events.start();
                     try {
                         // seqTxn 6.
                         commitDeparture(job, "('2026-01-01T00:03:00.000000Z', 'a', -1.0)");
@@ -2559,8 +2529,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
 
                     // seqTxn 7.
                     commitDeparture(job, "('2026-01-01T00:04:00.000000Z', 'a', -1.0)");
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
                     Assert.assertEquals(1, job.getStatsForTest().get(LiveViewRefreshStats.CLEARED_HEAD_PUBLICATION_COUNT));
                     Assert.assertEquals("the next cycle publishes", ts("2026-01-01T00:01:00.000000Z"), instance.getHeadCheckpointMaxTs());
                     Assert.assertEquals(7, instance.getHeadCheckpointBaseSeqTxn());
@@ -2570,7 +2539,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     // The failed read logs once, and the read that lands logs nothing.
                     Assert.assertEquals(
                             1,
-                            capture.countOccurrences("could not measure live view rows before a checkpoint seal [view=lv, error=")
+                            events.count(LiveViewEvent.PRE_SEAL_ROW_COUNT_FAILED, "[view=lv, error=")
                     );
                     assertCheckpointLadder(instance, false, RESTAMP_DEPARTURE_LADDER);
                     assertNoRefreshFaults("lv");
@@ -2580,7 +2549,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewRows(DEPARTURE_ROWS_OVER_THE_LOST_DAY, DEPARTURE_ROWS_QUERY);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -2593,8 +2562,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // view retains no row a rebuild could drop. The rows after it seal a fresh history, which
         // the restart after them restores.
         final DepartureMarkerCrash crash = new DepartureMarkerCrash();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(crash, () -> {
                 createHeadMissDepartureView();
@@ -2612,9 +2581,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     crashAtTheFrontierTruncateMarker(crash, job, "('2026-01-01T00:05:00.000000Z', 'a', -2.5)");
                 }
                 restoreTheCrashImageAndRestart(crash);
-                capture.drain();
-                capture.assertLogged("live view restart rebuilding from applied base [view=lv, cause=prefix preservation repair marker present");
-                capture.assertNotLogged("could not restore live view from checkpoint timeline");
+                events.assertLogged(LiveViewEvent.RESTART_REBUILD, "[view=lv, cause=prefix preservation repair marker present");
+                events.assertNotLogged(LiveViewEvent.TIMELINE_RESTORE_RETRYING, LiveViewEvent.TIMELINE_RESTORE_FAILED);
                 assertRebuiltFromAppliedBase("lv");
                 final LiveViewInstance instance = viewInstance();
                 Assert.assertFalse(instance.isCheckpointRecoveryBlocked());
@@ -2641,7 +2609,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewRows(rows, DEPARTURE_ROWS_QUERY);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -3044,8 +3012,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // the restart after it restores.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final DepartureMarkerCrash crash = new DepartureMarkerCrash();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(crash, () -> {
                 createHeadMissDepartureView();
@@ -3057,9 +3025,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 restoreTheCrashImageAndRestart(crash);
                 assertRebuildBlockedByTheRepairMarker(HEAD_MISS_KEPT_ROW_DEPARTURE_ROWS, HEAD_MISS_OWED_ROOT_HISTORY_FLOOR);
                 assertRestartsBlockedByTheRepairMarker(HEAD_MISS_KEPT_ROW_DEPARTURE_ROWS, HEAD_MISS_OWED_ROOT_HISTORY_FLOOR);
-                capture.drain();
-                capture.assertNotLogged("does not match durable materialization");
-                capture.assertNotLogged("runs without the restatement guard");
+                events.assertNotLogged(LiveViewRefreshJob.RESTORE_MISMATCH_MESSAGE);
+                events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
                 execute("INSERT INTO base VALUES ('2025-12-31T23:55:00.000000Z', 'a', 0.5)");
                 drainWalQueue();
                 restartAndRefresh();
@@ -3072,7 +3039,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewRows(HEAD_MISS_KEPT_ROW_DEPARTURE_ROWS, DEPARTURE_ROWS_QUERY);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -3139,8 +3106,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // rebuild gives what a recompute gives.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final DepartureMarkerCrash crash = new DepartureMarkerCrash();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(crash, () -> {
                 createHeadMissDepartureView();
@@ -3150,9 +3117,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     crashAtTheHeadMissFrontierTruncateMarker(crash, job, HEAD_MISS_KEPT_ROW_DEPARTURE);
                 }
                 restoreTheCrashImageAndRestart(crash);
-                capture.drain();
-                capture.assertLogged("live view restart rebuilding from applied base [view=lv, cause=prefix preservation repair marker present");
-                capture.assertNotLogged("does not match durable materialization");
+                events.assertLogged(LiveViewEvent.RESTART_REBUILD, "[view=lv, cause=prefix preservation repair marker present");
+                events.assertNotLogged(LiveViewRefreshJob.RESTORE_MISMATCH_MESSAGE);
                 assertRebuiltFromAppliedBase("lv");
                 Assert.assertFalse(viewInstance().isCheckpointRecoveryBlocked());
                 assertViewRows(HEAD_MISS_KEPT_ROW_DEPARTURE_ROWS, DEPARTURE_ROWS_QUERY);
@@ -3162,7 +3128,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewMatchesRecompute(HEAD_MISS_DEPARTURE_VIEW_SQL);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -3197,8 +3163,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // marker the truncate wrote. The marker reads as live, so the restart rebuilds from the
         // applied base rather than restore from that generation.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(() -> {
                 createHeadMissDepartureView();
@@ -3226,8 +3192,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     assertMarkerNames(generationBefore + 1);
                 }
                 restartAndRefresh();
-                capture.drain();
-                capture.assertLogged("live view restart rebuilding from applied base [view=lv, cause=prefix preservation repair marker present");
+                events.assertLogged(LiveViewEvent.RESTART_REBUILD, "[view=lv, cause=prefix preservation repair marker present");
                 assertRebuiltFromAppliedBase("lv");
                 assertViewMatchesRecompute(HEAD_MISS_DEPARTURE_VIEW_SQL);
                 restartAndRefresh();
@@ -3235,7 +3200,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewMatchesRecompute(HEAD_MISS_DEPARTURE_VIEW_SQL);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -3265,8 +3230,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // every row.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createHeadMissDepartureView();
@@ -3274,12 +3239,11 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     failTheFrontierSealWithItsTimelineLocked(fault, job, true, true, false);
                 }
                 assertRestartsBlockedByTheRepairMarker(HEAD_MISS_KEPT_ROW_DEPARTURE_ROWS, HEAD_MISS_OWED_ROOT_HISTORY_FLOOR);
-                capture.drain();
-                capture.assertNotLogged("does not match durable materialization");
-                capture.assertNotLogged(GUARD_STAND_DOWN);
+                events.assertNotLogged(LiveViewRefreshJob.RESTORE_MISMATCH_MESSAGE);
+                events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -3877,8 +3841,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // restores the fresh history.
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
         final String markerRebuild = "live view restart rebuilding from applied base [view=lv, cause=prefix preservation repair marker present";
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createView();
@@ -3916,11 +3880,10 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 restartAndRefresh();
                 assertRestoredFromTimeline("lv");
                 assertViewMatchesRecompute();
-                capture.drain();
-                Assert.assertEquals(3, capture.countOccurrences(markerRebuild));
+                Assert.assertEquals(3, events.count(LiveViewEvent.RESTART_REBUILD, markerRebuild));
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -4183,8 +4146,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // late row unconsumed, and so does each restart.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -4210,15 +4173,13 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     Assert.assertEquals("the third splice never published", generationBefore + 2, generation(instance));
                     assertMarkerNames(generationBefore + 2);
                 }
-                capture.drain();
-                capture.assertLogged(runtimeRestoreDeclinedOverTheMarker(MID_DRAIN_CAUSE));
+                events.assertLogged(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING, runtimeRestoreDeclinedOverTheMarker(MID_DRAIN_CAUSE));
                 assertViewRows(OWED_ROOT_SECOND_LATE_ROW_ROWS, DEPARTURE_ROWS_QUERY);
                 assertRestartsBlockedByTheRepairMarker(OWED_ROOT_SECOND_LATE_ROW_ROWS, OWED_ROOT_HISTORY_FLOOR);
-                capture.drain();
-                capture.assertNotLogged(GUARD_STAND_DOWN);
+                events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -4252,8 +4213,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // restatement guard refuses over the day the base lost. The view stops with every row.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -4296,12 +4257,11 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     assertViewRows(OWED_ROOT_SECOND_LATE_ROW_ROWS, DEPARTURE_ROWS_QUERY);
                 }
                 assertRestartsBlockedByTheRepairMarker(OWED_ROOT_SECOND_LATE_ROW_ROWS, OWED_ROOT_HISTORY_FLOOR);
-                capture.drain();
-                capture.assertNotLogged("does not match durable materialization");
-                capture.assertNotLogged(GUARD_STAND_DOWN);
+                events.assertNotLogged(LiveViewRefreshJob.RESTORE_MISMATCH_MESSAGE);
+                events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -4313,8 +4273,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // rows, and opens a fresh history at its frontier, which each restart restores from.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -4342,18 +4302,16 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     assertNoRepairMarker(instance);
                     assertViewRows(OWED_ROOT_SECOND_LATE_ROW_ROWS, DEPARTURE_ROWS_QUERY);
                 }
-                capture.drain();
-                capture.assertLogged(runtimeRestoreDeclinedOverTheMarker(MID_DRAIN_CAUSE));
+                events.assertLogged(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING, runtimeRestoreDeclinedOverTheMarker(MID_DRAIN_CAUSE));
                 for (int restart = 0; restart < 2; restart++) {
                     restartAndRefresh();
                     assertRestoredFromTimeline("lv");
                     assertViewRows(OWED_ROOT_SECOND_LATE_ROW_ROWS, DEPARTURE_ROWS_QUERY);
                 }
-                capture.drain();
-                capture.assertNotLogged(GUARD_STAND_DOWN);
+                events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -4366,8 +4324,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // refuses the rebuild over the day the base lost: the view stops with every row it held.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -4394,11 +4352,10 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     Assert.assertFalse(instance.isCheckpointRecoveryBlocked());
                 }
                 assertRestartsBlockedByTheRepairMarker(OWED_ROOT_ROWS, OWED_ROOT_HISTORY_FLOOR);
-                capture.drain();
-                capture.assertNotLogged(GUARD_STAND_DOWN);
+                events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -4411,8 +4368,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // restatement guard refuses over the day the base lost, and the view stops with every row.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final RepairMarkerWitness markers = new RepairMarkerWitness();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(markers, () -> {
                 createDepartureView();
@@ -4428,16 +4385,14 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     Assert.assertEquals("over the live one, it names the splice's generation", generationBefore + 1, markers.getGeneration(0));
                     Assert.assertEquals("and records no seqTxn", Numbers.LONG_NULL, markers.getLvSeqTxn(0));
                     assertTheCrashImage(generationBefore + 1, generationBefore + 1, Numbers.LONG_NULL);
-                    capture.drain();
-                    capture.assertLogged("live view O3 resume declined the checkpoint chain, truncating instead [view=lv");
+                    events.assertLogged(LiveViewEvent.O3_RESUME_CHAIN_DECLINED, "[view=lv");
                 }
                 putTheCrashImageBack();
                 assertRestartsBlockedByTheRepairMarker(OWED_ROOT_ROWS, OWED_ROOT_HISTORY_FLOOR);
-                capture.drain();
-                capture.assertNotLogged(GUARD_STAND_DOWN);
+                events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -4451,8 +4406,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // the view keeps every row over the day the base lost and keeps refreshing.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -4484,18 +4439,16 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     assertNoRepairMarker(instance);
                     assertViewRows(OWED_ROOT_SECOND_LATE_ROW_ROWS + OWED_ROOT_ROW_0005, DEPARTURE_ROWS_QUERY);
                 }
-                capture.drain();
-                capture.assertLogged("live view restored its runtime from the checkpoint timeline [view=lv, cause=mid-drain refresh failure");
+                events.assertLogged(LiveViewEvent.RUNTIME_RESTORED, "[view=lv, cause=mid-drain refresh failure");
                 for (int restart = 0; restart < 2; restart++) {
                     restartAndRefresh();
                     assertRestoredFromTimeline("lv");
                     assertViewRows(OWED_ROOT_SECOND_LATE_ROW_ROWS + OWED_ROOT_ROW_0005, DEPARTURE_ROWS_QUERY);
                 }
-                capture.drain();
-                capture.assertNotLogged(GUARD_STAND_DOWN);
+                events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -4547,8 +4500,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // refuses over the day the base lost: the view stops with every row it held.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createHeadMissDepartureView();
@@ -4561,11 +4514,10 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     stopAtTheSecondHeadMissCommit(job, instance, generationBefore);
                 }
                 assertRestartsBlockedByTheRepairMarker(headMissRowsWithTheLateRow(55), HEAD_MISS_OWED_ROOT_HISTORY_FLOOR);
-                capture.drain();
-                capture.assertNotLogged(GUARD_STAND_DOWN);
+                events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -4577,8 +4529,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // every row it holds, and so does each restart.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createHeadMissDepartureView();
@@ -4603,15 +4555,13 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     Assert.assertEquals("the second splice never published", generationBefore + 1, generation(recovered));
                     assertMarkerNames(generationBefore + 1);
                 }
-                capture.drain();
-                capture.assertLogged(runtimeRestoreDeclinedOverTheMarker("base table metadata change"));
+                events.assertLogged(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING, runtimeRestoreDeclinedOverTheMarker("base table metadata change"));
                 assertViewRows(headMissRowsWithTheLateRow(55), DEPARTURE_ROWS_QUERY);
                 assertRestartsBlockedByTheRepairMarker(headMissRowsWithTheLateRow(55), HEAD_MISS_OWED_ROOT_HISTORY_FLOOR);
-                capture.drain();
-                capture.assertNotLogged(GUARD_STAND_DOWN);
+                events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -4714,8 +4664,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // holds, and so does each restart.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createHeadMissDepartureView();
@@ -4742,18 +4692,16 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     Assert.assertEquals("the second splice never published", generationBefore + 1, generation(instance));
                     assertMarkerNames(generationBefore + 1);
                 }
-                capture.drain();
                 // The late row's frame reaches past the frontier, so its rebuild has no upper bound.
-                capture.assertLoggedRE("live view O3 replay \\[view=lv, lateRowTs=" + ts("2026-01-01T00:54:30.000000Z")
+                events.assertLoggedRE(LiveViewEvent.O3_REPLAY, "\\[view=lv, lateRowTs=" + ts("2026-01-01T00:54:30.000000Z")
                         + ", .*, highTsExclusive=null, resumeFromAnchor=false, ");
-                capture.assertLogged(runtimeRestoreDeclinedOverTheMarker(MID_DRAIN_CAUSE));
+                events.assertLogged(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING, runtimeRestoreDeclinedOverTheMarker(MID_DRAIN_CAUSE));
                 assertViewRows(headMissRowsWithTheLateRow(55), DEPARTURE_ROWS_QUERY);
                 assertRestartsBlockedByTheRepairMarker(headMissRowsWithTheLateRow(55), HEAD_MISS_OWED_ROOT_HISTORY_FLOOR);
-                capture.drain();
-                capture.assertNotLogged(GUARD_STAND_DOWN);
+                events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -4767,8 +4715,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // from the applied base is refused over the day the base lost: the view stops with every
         // row it holds, the late row unconsumed, and so does each restart.
         final LiveViewMarkerClearFault fault = new LiveViewMarkerClearFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -4798,15 +4746,13 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     assertMidDrainRebuildBlocked(instance, LATE_ROW_HISTORY_FLOOR);
                     assertMarkerNames(generationBefore + 2);
                 }
-                capture.drain();
-                capture.assertLogged(runtimeRestoreDeclinedOverTheMarker(MID_DRAIN_CAUSE));
+                events.assertLogged(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING, runtimeRestoreDeclinedOverTheMarker(MID_DRAIN_CAUSE));
                 assertViewRows(DEPARTURE_ROWS_OVER_THE_LOST_DAY, DEPARTURE_ROWS_QUERY);
                 assertRestartsBlockedByTheRepairMarker(DEPARTURE_ROWS_OVER_THE_LOST_DAY, LATE_ROW_HISTORY_FLOOR);
-                capture.drain();
-                capture.assertNotLogged(GUARD_STAND_DOWN);
+                events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -4943,7 +4889,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // the day the base lost: the view stops with every row it holds.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(fault, () -> {
                 createHeadMissDepartureView(false);
@@ -4968,10 +4914,9 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     hooks(job).setSimulateHeadMissHeadSealStart(
                             () -> fault.arm(LiveViewCheckpointDiskFullFault.OP_ALLOCATE, LiveViewCheckpointLayout.DATA_DIR_NAME, 1)
                     );
-                    capture.start();
+                    events.start();
                     commitDeparture(job, "('2026-01-01T00:49:30.000000Z', 'a', 1.0)");
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
                     hooks(job).setSimulateHeadMissHeadSealStart(null);
                     fault.disarm();
                     Assert.assertEquals("the head-miss rebuild repairs the late row", headMissRepairsBefore + 1, countHeadMissRepairs(job));
@@ -4979,15 +4924,14 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     Assert.assertEquals(sealFailuresBefore + 4, instance.getCheckpointSealFailures());
                     Assert.assertEquals("one retire", resetsBefore + 1, instance.getCheckpointTimelineResets());
                     assertTimelineAndMarkerRetired(instance);
-                    Assert.assertEquals(1, capture.countOccurrences("live view checkpoint seal keeps failing, retiring the timeline and backing off "
-                            + "[view=lv, consecutiveFailures=4, backoffMicros=120000000]"));
-                    Assert.assertEquals(0, capture.countOccurrences("live view O3 repair kept its repair marker"));
+                    Assert.assertEquals(1, events.count(LiveViewEvent.SEAL_FAILING_RETIRING_TIMELINE, "[view=lv, consecutiveFailures=4, backoffMicros=120000000]"));
+                    Assert.assertEquals(0, events.count(LiveViewEvent.O3_REPAIR_MARKER_KEPT));
                     assertNoRefreshFaults("lv");
                 }
                 assertRestartsBlocked(headMissRowsWithTheLateRow(55), HEAD_MISS_OWED_ROOT_HISTORY_FLOOR, "timeline is absent");
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -5199,7 +5143,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 return super.openRO(name);
             }
         };
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(ff, () -> {
                 createDepartureView();
@@ -5222,7 +5166,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                         failedOpenDir.set(instance.getLiveViewToken().getDirName());
                     });
                     setCurrentMicros(currentMicros + DURATION_CADENCE_ELAPSED_MICROS);
-                    capture.start();
+                    events.start();
                     commitDeparture(job, "('2026-01-01T00:05:00.000000Z', 'b', -1.0)");
                     hooks(job).setSimulateNoRowHeadCheckpointStart(null);
                     Assert.assertEquals("the seal's read of the view's table fails", 1, failedOpens.get());
@@ -5236,8 +5180,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     assertRepairMarkerLive(instance, generationBefore);
 
                     commitDeparture(job, "('2026-01-01T00:06:00.000000Z', 'b', -1.0)");
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
                     Assert.assertEquals("the next cycle lands the owed root", ts("2026-01-01T00:03:00.000000Z"), instance.getHeadCheckpointMaxTs());
                     Assert.assertEquals("at its commit", 8, instance.getHeadCheckpointBaseSeqTxn());
                     Assert.assertEquals("the splice and the owed root", generationBefore + 2, generation(instance));
@@ -5250,7 +5193,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     // The failed read logs once, and the read that lands logs nothing.
                     Assert.assertEquals(
                             1,
-                            capture.countOccurrences("could not measure live view rows before a checkpoint seal [view=lv, error=")
+                            events.count(LiveViewEvent.PRE_SEAL_ROW_COUNT_FAILED, "[view=lv, error=")
                     );
                     assertNoRefreshFaults("lv");
                 }
@@ -5261,7 +5204,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 }
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -5490,8 +5433,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         configureWalPurge();
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createHeadMissDepartureView();
@@ -5514,8 +5457,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
 
                     final long headMissRepairsBefore = countHeadMissRepairs(job);
                     commitDeparture(job, "('2026-01-01T00:49:45.000000Z', 'a', 1.0)");
-                    capture.drain();
-                    capture.assertLoggedRE("live view O3 replay \\[view=lv, lateRowTs=" + ts("2026-01-01T00:49:45.000000Z")
+                    events.assertLoggedRE(LiveViewEvent.O3_REPLAY, "\\[view=lv, lateRowTs=" + ts("2026-01-01T00:49:45.000000Z")
                             + ", .*, highTsExclusive=null, resumeFromAnchor=false, ");
                     Assert.assertEquals("the head-miss rebuild repairs the late row", headMissRepairsBefore + 1, countHeadMissRepairs(job));
                     Assert.assertEquals(
@@ -5560,7 +5502,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 }
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -5689,7 +5631,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // applied base is refused over the day the base lost, and the view stops with every row.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -5702,10 +5644,9 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     final long declinesBefore = job.getStatsForTest().get(LiveViewRefreshStats.SEAL_ABOVE_DURABLE_FRONTIER_DECLINE_COUNT);
                     hooks(job).setSimulateNoRowHeadCheckpointStart(() -> instance.addLvRowsTotal(1));
                     setCurrentMicros(currentMicros + DURATION_CADENCE_ELAPSED_MICROS);
-                    capture.start();
+                    events.start();
                     commitDeparture(job, "('2026-01-01T00:05:00.000000Z', 'b', -1.0)");
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
                     hooks(job).setSimulateNoRowHeadCheckpointStart(null);
                     Assert.assertEquals("the seal meets the drift", mismatchesBefore + 1, instance.getCheckpointRowCountMismatches());
                     Assert.assertEquals("and re-seats the count on the table's size", 4, instance.getLvRowsTotal());
@@ -5717,7 +5658,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     );
                     Assert.assertEquals("no root lands", Numbers.LONG_NULL, instance.getHeadCheckpointMaxTs());
                     assertTimelineAndMarkerRetired(instance);
-                    capture.assertLogged("live view emitted row count does not match its durable output, retiring the timeline [view=lv");
+                    events.assertLogged(LiveViewEvent.ROW_COUNT_MISMATCH_TIMELINE_RETIRED, "[view=lv");
 
                     setCurrentMicros(currentMicros + DURATION_CADENCE_ELAPSED_MICROS);
                     commitDeparture(job, "('2026-01-01T00:06:00.000000Z', 'b', -1.0)");
@@ -5733,7 +5674,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertRestartsBlocked(OWED_ROOT_DEPARTED_FRONTIER_ROWS, OWED_ROOT_HISTORY_FLOOR, "timeline is absent");
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -5898,8 +5839,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
         final String rows = OWED_ROOT_ROWS + OWED_ROOT_ROW_0005 + OWED_ROOT_ROW_0006 + OWED_ROOT_ROW_0007;
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -5949,12 +5890,11 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     assertViewRows(rows, DEPARTURE_ROWS_QUERY);
                 }
                 assertRestartsBlockedByTheRepairMarker(rows, OWED_ROOT_HISTORY_FLOOR);
-                capture.drain();
-                capture.assertNotLogged("does not match durable materialization");
-                capture.assertNotLogged(GUARD_STAND_DOWN);
+                events.assertNotLogged(LiveViewRefreshJob.RESTORE_MISMATCH_MESSAGE);
+                events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -6162,20 +6102,18 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // nothing. The first one after it republishes the root at its commit though the cadence
         // is not due, which moves the base WAL floor, and each restart restores.
         configureWalPurge();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(() -> {
                 createDepartureView();
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                     final LiveViewInstance instance = commitThreeRoots(job);
                     final long resetsBefore = instance.getCheckpointTimelineResets();
-                    capture.start();
+                    events.start();
                     failThreePublications(job, instance);
-                    capture.drain();
-                    capture.stop();
-                    capture.assertLogged("live view checkpoint seal keeps failing, keeping the timeline and backing off "
-                            + "[view=lv, consecutiveFailures=3, backoffMicros=60000000]");
-                    Assert.assertEquals(0, capture.countOccurrences("retiring the timeline"));
+                    events.stop();
+                    events.assertLogged(LiveViewEvent.SEAL_FAILING_KEEPING_TIMELINE, "[view=lv, consecutiveFailures=3, backoffMicros=60000000]");
+                    Assert.assertEquals(0, (events.count(LiveViewEvent.SEAL_FAILING_RETIRING_TIMELINE) + events.count(LiveViewEvent.ROW_COUNT_MISMATCH_TIMELINE_RETIRED) + events.count(LiveViewEvent.O3_HEAD_MISS_NO_ROW_NO_ROOT_RETIRED)));
                     job.setCheckpointTimelineTestFailureStage(0);
 
                     departTheNewestRootInsideThePause(job, instance);
@@ -6210,7 +6148,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 }
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -6220,7 +6158,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // the first one after it fails, the fourth failure in a row, which retires the timeline and
         // releases both base WAL arms. The first kept row past the two-minute cooldown opens a fresh
         // history, which each restart restores over the day the base lost.
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(() -> {
                 createDepartureView();
@@ -6237,17 +6175,15 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     Assert.assertEquals("the pause holds the publication", sealFailuresBefore + 3, instance.getCheckpointSealFailures());
 
                     setCurrentMicros(currentMicros + 61_000_000L);
-                    capture.start();
+                    events.start();
                     commitDeparture(job, "('2026-01-01T00:02:50.000000Z', 'b', -1.0)");
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
                     job.setCheckpointTimelineTestFailureStage(0);
                     Assert.assertEquals(sealFailuresBefore + 4, instance.getCheckpointSealFailures());
                     Assert.assertEquals("the fourth failure retires", resetsBefore + 1, instance.getCheckpointTimelineResets());
                     Assert.assertEquals(Numbers.LONG_NULL, instance.getHeadCheckpointMaxTs());
                     assertTimelineAndMarkerRetired(instance);
-                    capture.assertLogged("live view checkpoint seal keeps failing, retiring the timeline and backing off "
-                            + "[view=lv, consecutiveFailures=4, backoffMicros=120000000]");
+                    events.assertLogged(LiveViewEvent.SEAL_FAILING_RETIRING_TIMELINE, "[view=lv, consecutiveFailures=4, backoffMicros=120000000]");
                     Assert.assertTrue(instance.isSealOnCooldown(currentMicros + 119_000_000L));
                     Assert.assertFalse(instance.isSealOnCooldown(currentMicros + 121_000_000L));
 
@@ -6264,7 +6200,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 }
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -6361,7 +6297,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // each restart restores.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -6377,17 +6313,16 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                         hooks(job).setSimulateResumeHeadSealStart(
                                 () -> fault.arm(LiveViewCheckpointDiskFullFault.OP_ALLOCATE, LiveViewCheckpointLayout.DATA_DIR_NAME, 1)
                         );
-                        capture.start();
+                        events.start();
                         commitDeparture(job, "('2026-01-01T" + lateRow + ".000000Z', 'a', 1.0)");
-                        capture.drain();
-                        capture.stop();
+                        events.stop();
                         hooks(job).setSimulateResumeHeadSealStart(null);
                         fault.disarm();
                         Assert.assertEquals(resumesBefore + 1, job.getStatsForTest().getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_RESUME_FROM_ANCHOR));
                         Assert.assertNull("the pause holds the closing seal", fault.getFailedFile());
                         Assert.assertEquals(
                                 1,
-                                capture.countOccurrences("live view O3 repair kept its repair marker, no root at the frontier [view=lv, "
+                                events.count(LiveViewEvent.O3_REPAIR_MARKER_KEPT, "[view=lv, "
                                         + "frontier=2026-01-01T00:07:00.000000Z, spliceHeadRootMaxTs=2026-01-01T00:02:00.000000Z]")
                         );
                         Assert.assertEquals(sealFailuresBefore + 3, instance.getCheckpointSealFailures());
@@ -6400,18 +6335,16 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
 
                     setCurrentMicros(currentMicros + 61_000_000L);
                     fault.arm(LiveViewCheckpointDiskFullFault.OP_ALLOCATE, LiveViewCheckpointLayout.DATA_DIR_NAME, 1);
-                    capture.start();
+                    events.start();
                     commitDeparture(job, "('2026-01-01T00:08:00.000000Z', 'a', 1.0)");
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
                     fault.disarm();
                     Assert.assertNotNull("the first row after the pause attempts the seal", fault.getFailedFile());
                     Assert.assertEquals("exactly one attempt", sealFailuresBefore + 4, instance.getCheckpointSealFailures());
                     Assert.assertEquals(resetsBefore + 1, instance.getCheckpointTimelineResets());
                     Assert.assertEquals(Numbers.LONG_NULL, instance.getHeadCheckpointMaxTs());
                     assertTimelineAndMarkerRetired(instance);
-                    capture.assertLogged("live view checkpoint seal keeps failing, retiring the timeline and backing off "
-                            + "[view=lv, consecutiveFailures=4, backoffMicros=120000000]");
+                    events.assertLogged(LiveViewEvent.SEAL_FAILING_RETIRING_TIMELINE, "[view=lv, consecutiveFailures=4, backoffMicros=120000000]");
 
                     setCurrentMicros(currentMicros + 121_000_000L);
                     commitDeparture(job, "('2026-01-01T00:09:00.000000Z', 'a', 1.0)");
@@ -6437,7 +6370,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 }
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -6490,7 +6423,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // timeline and its marker, so the repair finds no marker left to report it kept.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -6504,25 +6437,23 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     hooks(job).setSimulateResumeHeadSealStart(
                             () -> fault.arm(LiveViewCheckpointDiskFullFault.OP_ALLOCATE, LiveViewCheckpointLayout.DATA_DIR_NAME, 1)
                     );
-                    capture.start();
+                    events.start();
                     commitDeparture(job, "('2026-01-01T00:04:00.000000Z', 'a', -1.0)");
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
                     hooks(job).setSimulateResumeHeadSealStart(null);
                     fault.disarm();
                     Assert.assertNotNull("the closing seal after the pause is attempted", fault.getFailedFile());
                     Assert.assertEquals(sealFailuresBefore + 4, instance.getCheckpointSealFailures());
                     Assert.assertEquals("one retire", resetsBefore + 1, instance.getCheckpointTimelineResets());
-                    Assert.assertEquals(1, capture.countOccurrences("live view checkpoint seal keeps failing, retiring the timeline and backing off "
-                            + "[view=lv, consecutiveFailures=4, backoffMicros=120000000]"));
-                    Assert.assertEquals(0, capture.countOccurrences("live view O3 repair kept its repair marker"));
+                    Assert.assertEquals(1, events.count(LiveViewEvent.SEAL_FAILING_RETIRING_TIMELINE, "[view=lv, consecutiveFailures=4, backoffMicros=120000000]"));
+                    Assert.assertEquals(0, events.count(LiveViewEvent.O3_REPAIR_MARKER_KEPT));
                     assertTimelineAndMarkerRetired(instance);
                     assertNoRefreshFaults("lv");
                 }
                 assertRestartsBlocked(OWED_ROOT_DEPARTED_FRONTIER_ROWS, OWED_ROOT_HISTORY_FLOOR, "timeline is absent");
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -6564,7 +6495,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // applied base is refused over the day the base lost, and the view stops with every row.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -6579,10 +6510,9 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     hooks(job).setSimulateNoRowHeadCheckpointStart(
                             () -> fault.arm(LiveViewCheckpointDiskFullFault.OP_ALLOCATE, LiveViewCheckpointLayout.DATA_DIR_NAME, 1)
                     );
-                    capture.start();
+                    events.start();
                     commitDeparture(job, "('2026-01-01T00:05:00.000000Z', 'b', -1.0)");
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
                     hooks(job).setSimulateNoRowHeadCheckpointStart(null);
                     fault.disarm();
                     Assert.assertNotNull("the first cycle after the pause attempts the seal", fault.getFailedFile());
@@ -6590,8 +6520,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     Assert.assertEquals("retires the timeline", resetsBefore + 1, instance.getCheckpointTimelineResets());
                     Assert.assertEquals(Numbers.LONG_NULL, instance.getHeadCheckpointMaxTs());
                     assertTimelineAndMarkerRetired(instance);
-                    capture.assertLogged("live view checkpoint seal keeps failing, retiring the timeline and backing off "
-                            + "[view=lv, consecutiveFailures=4, backoffMicros=120000000]");
+                    events.assertLogged(LiveViewEvent.SEAL_FAILING_RETIRING_TIMELINE, "[view=lv, consecutiveFailures=4, backoffMicros=120000000]");
                     Assert.assertTrue(instance.isSealOnCooldown(currentMicros + 119_000_000L));
                     Assert.assertFalse(instance.isSealOnCooldown(currentMicros + 121_000_000L));
 
@@ -6613,7 +6542,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertRestartsBlocked(OWED_ROOT_DEPARTED_FRONTIER_ROWS, OWED_ROOT_HISTORY_FLOOR, "timeline is absent");
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -6627,8 +6556,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // the view stops with every row it holds.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -6680,18 +6609,15 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     assertRepairMarkerLive(instance, generationBefore);
                     assertViewRows(OWED_ROOT_DEPARTED_FRONTIER_ROWS, DEPARTURE_ROWS_QUERY);
                 }
-                capture.drain();
-                capture.assertLogged("live view O3 repair kept its repair marker, no root at the frontier [view=lv, "
+                events.assertLogged(LiveViewEvent.O3_REPAIR_MARKER_KEPT, "[view=lv, "
                         + "frontier=2026-01-01T00:03:00.000000Z, spliceHeadRootMaxTs=2026-01-01T00:02:00.000000Z]");
-                capture.assertLogged("live view checkpoint seal keeps failing, retiring the timeline and backing off "
-                        + "[view=lv, consecutiveFailures=4, backoffMicros=120000000]");
+                events.assertLogged(LiveViewEvent.SEAL_FAILING_RETIRING_TIMELINE, "[view=lv, consecutiveFailures=4, backoffMicros=120000000]");
                 assertRestartsBlockedByTheRepairMarker(OWED_ROOT_DEPARTED_FRONTIER_ROWS, OWED_ROOT_HISTORY_FLOOR);
-                capture.drain();
-                capture.assertNotLogged("does not match durable materialization");
-                capture.assertNotLogged(GUARD_STAND_DOWN);
+                events.assertNotLogged(LiveViewRefreshJob.RESTORE_MISMATCH_MESSAGE);
+                events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -6793,7 +6719,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // restart restores over the day the base lost.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -6809,18 +6735,16 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     Assert.assertEquals(sealFailuresBefore + 3, instance.getCheckpointSealFailures());
 
                     setCurrentMicros(currentMicros + 61_000_000L);
-                    capture.start();
+                    events.start();
                     commitDeparture(job, "('2026-01-01T00:09:00.000000Z', 'a', 1.0)");
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
                     fault.disarm();
                     Assert.assertNotNull("the first row after the pause attempts the seal", fault.getFailedFile());
                     Assert.assertEquals(sealFailuresBefore + 4, instance.getCheckpointSealFailures());
                     Assert.assertEquals(resetsBefore + 1, instance.getCheckpointTimelineResets());
                     Assert.assertEquals(Numbers.LONG_NULL, instance.getHeadCheckpointMaxTs());
                     assertTimelineAndMarkerRetired(instance);
-                    capture.assertLogged("live view checkpoint seal keeps failing, retiring the timeline and backing off "
-                            + "[view=lv, consecutiveFailures=4, backoffMicros=120000000]");
+                    events.assertLogged(LiveViewEvent.SEAL_FAILING_RETIRING_TIMELINE, "[view=lv, consecutiveFailures=4, backoffMicros=120000000]");
                     Assert.assertTrue(instance.isSealOnCooldown(currentMicros + 119_000_000L));
                     Assert.assertFalse(instance.isSealOnCooldown(currentMicros + 121_000_000L));
 
@@ -6842,7 +6766,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 }
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -6851,7 +6775,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // Two failed publications, then a departure whose re-stamp puts the head on the root at the
         // new frontier: the re-stamp writes nothing, so it proves nothing about the fault and leaves
         // the failure streak where it was. The next failed publication is the third in a row.
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(() -> {
                 createDepartureView();
@@ -6872,20 +6796,18 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
 
                     job.setCheckpointTimelineTestFailureStage(LiveViewCheckpointTimelineStoreWriter.TEST_FAIL_AFTER_METADATA_PUBLISH);
                     setCurrentMicros(currentMicros + DURATION_CADENCE_ELAPSED_MICROS);
-                    capture.start();
+                    events.start();
                     commitDeparture(job, "('2026-01-01T00:02:30.000000Z', 'b', -1.0)");
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
                     job.setCheckpointTimelineTestFailureStage(0);
                     Assert.assertEquals(sealFailuresBefore + 3, instance.getCheckpointSealFailures());
-                    capture.assertLoggedRE("could not advance live view head checkpoint base \\[view=lv, baseSeqTxn=\\d+, consecutiveFailures=3,");
-                    capture.assertLogged("live view checkpoint seal keeps failing, keeping the timeline and backing off "
-                            + "[view=lv, consecutiveFailures=3, backoffMicros=60000000]");
+                    events.assertLoggedRE(LiveViewEvent.HEAD_BASE_ADVANCE_FAILED, "\\[view=lv, baseSeqTxn=\\d+, consecutiveFailures=3,");
+                    events.assertLogged(LiveViewEvent.SEAL_FAILING_KEEPING_TIMELINE, "[view=lv, consecutiveFailures=3, backoffMicros=60000000]");
                     assertNoRefreshFaults("lv");
                 }
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -6986,7 +6908,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // after it is the first of a new one. Each restart restores over the day the base lost.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -6997,13 +6919,12 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
 
                     setCurrentMicros(currentMicros + DURATION_CADENCE_ELAPSED_MICROS);
                     fault.arm(LiveViewCheckpointDiskFullFault.OP_ALLOCATE, LiveViewCheckpointLayout.DATA_DIR_NAME, 1);
-                    capture.start();
+                    events.start();
                     commitDeparture(job, "('2026-01-01T00:09:00.000000Z', 'a', 1.0)");
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
                     fault.disarm();
                     Assert.assertNotNull("the cadence seal must reach its data segment", fault.getFailedFile());
-                    capture.assertLoggedRE("could not write live view head checkpoint \\[view=lv, lvSeqTxn=\\d+, consecutiveFailures=1,");
+                    events.assertLoggedRE(LiveViewEvent.HEAD_CHECKPOINT_WRITE_FAILED, "\\[view=lv, lvSeqTxn=\\d+, consecutiveFailures=1,");
                     assertNoRefreshFaults("lv");
                 }
                 for (int restart = 0; restart < 2; restart++) {
@@ -7017,7 +6938,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 }
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -7048,7 +6969,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // streak had reached.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -7059,26 +6980,24 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     final long resetsBefore = instance.getCheckpointTimelineResets();
                     landTheSealAfterThePause(job, fault, instance);
                     setCurrentMicros(currentMicros + DURATION_CADENCE_ELAPSED_MICROS);
-                    capture.start();
+                    events.start();
                     for (int minute = 9; minute <= 11; minute++) {
                         fault.arm(LiveViewCheckpointDiskFullFault.OP_ALLOCATE, LiveViewCheckpointLayout.DATA_DIR_NAME, 1);
                         commitDeparture(job, "('2026-01-01T00:" + (minute < 10 ? "0" : "") + minute + ":00.000000Z', 'a', 1.0)");
                         fault.disarm();
                         Assert.assertNotNull("the seal must reach its data segment", fault.getFailedFile());
                     }
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
                     Assert.assertEquals(sealFailuresBefore + 6, instance.getCheckpointSealFailures());
                     Assert.assertEquals("no retire", resetsBefore, instance.getCheckpointTimelineResets());
-                    capture.assertLogged("live view checkpoint seal keeps failing, keeping the timeline and backing off "
-                            + "[view=lv, consecutiveFailures=3, backoffMicros=60000000]");
-                    Assert.assertEquals(0, capture.countOccurrences("retiring the timeline"));
+                    events.assertLogged(LiveViewEvent.SEAL_FAILING_KEEPING_TIMELINE, "[view=lv, consecutiveFailures=3, backoffMicros=60000000]");
+                    Assert.assertEquals(0, (events.count(LiveViewEvent.SEAL_FAILING_RETIRING_TIMELINE) + events.count(LiveViewEvent.ROW_COUNT_MISMATCH_TIMELINE_RETIRED) + events.count(LiveViewEvent.O3_HEAD_MISS_NO_ROW_NO_ROOT_RETIRED)));
                     Assert.assertEquals(ts("2026-01-01T00:08:00.000000Z"), instance.getHeadCheckpointMaxTs());
                     assertNoRefreshFaults("lv");
                 }
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -7126,7 +7045,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // root's marker with it, releasing both base WAL arms about a minute after the third.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -7138,22 +7057,20 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     failThreeLateRowSeals(job, fault, instance);
                     setCurrentMicros(currentMicros + 61_000_000L);
                     fault.arm(LiveViewCheckpointDiskFullFault.OP_ALLOCATE, LiveViewCheckpointLayout.DATA_DIR_NAME, 1);
-                    capture.start();
+                    events.start();
                     commitDeparture(job, "('2026-01-01T00:05:00.000000Z', 'a', 1.0)");
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
                     fault.disarm();
                     Assert.assertNotNull("the first row after the pause attempts the seal", fault.getFailedFile());
                     Assert.assertEquals(sealFailuresBefore + 4, instance.getCheckpointSealFailures());
                     Assert.assertEquals(resetsBefore + 1, instance.getCheckpointTimelineResets());
                     assertTimelineAndMarkerRetired(instance);
-                    capture.assertLogged("live view checkpoint seal keeps failing, retiring the timeline and backing off "
-                            + "[view=lv, consecutiveFailures=4, backoffMicros=120000000]");
+                    events.assertLogged(LiveViewEvent.SEAL_FAILING_RETIRING_TIMELINE, "[view=lv, consecutiveFailures=4, backoffMicros=120000000]");
                     assertNoRefreshFaults("lv");
                 }
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -7403,7 +7320,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // stale and ends the failure streak, so a failure after it is the first of a new one.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -7438,13 +7355,12 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
 
                     setCurrentMicros(currentMicros + DURATION_CADENCE_ELAPSED_MICROS);
                     fault.arm(LiveViewCheckpointDiskFullFault.OP_ALLOCATE, LiveViewCheckpointLayout.DATA_DIR_NAME, 1);
-                    capture.start();
+                    events.start();
                     commitDeparture(job, "('2026-01-01T00:07:00.000000Z', 'a', 1.0)");
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
                     fault.disarm();
                     Assert.assertNotNull("the cadence seal must reach its data segment", fault.getFailedFile());
-                    capture.assertLoggedRE("could not write live view head checkpoint \\[view=lv, lvSeqTxn=\\d+, consecutiveFailures=1,");
+                    events.assertLoggedRE(LiveViewEvent.HEAD_CHECKPOINT_WRITE_FAILED, "\\[view=lv, lvSeqTxn=\\d+, consecutiveFailures=1,");
                     assertNoRefreshFaults("lv");
                 }
                 for (int restart = 0; restart < 2; restart++) {
@@ -7454,7 +7370,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 }
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -7489,8 +7405,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // waits unconsumed.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -7520,14 +7436,12 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     );
                     assertRepairMarkerLive(instance, generationBefore);
                 }
-                capture.drain();
-                capture.assertLogged("live view cannot restore its runtime from the checkpoint timeline, rebuilding from the applied base "
-                        + "[view=lv, cause=mid-drain refresh failure, reason=prefix preservation repair marker present]");
+                events.assertLogged(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING, "[view=lv, cause=mid-drain refresh failure, reason=prefix preservation repair marker present]");
                 assertViewRows(OWED_ROOT_ROWS, DEPARTURE_ROWS_QUERY);
                 assertRestartsBlockedByTheRepairMarker(OWED_ROOT_ROWS, OWED_ROOT_HISTORY_FLOOR);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -7874,8 +7788,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // repairs it from scratch. Once the lock goes, the first seal past the pause retires the
         // kept file and opens a fresh history, which a restart restores.
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -7896,7 +7810,6 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
 
                     final long resumesBefore = job.getStatsForTest().getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_RESUME_FROM_ANCHOR);
                     final long headMissRepairsBefore = countHeadMissRepairs(job);
-                    capture.drain();
                     commitDeparture(job, "('2026-01-01T00:03:30.000000Z', 'a', 2.0)");
                     Assert.assertEquals(
                             "the late row takes no anchor",
@@ -7904,9 +7817,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                             job.getStatsForTest().getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_RESUME_FROM_ANCHOR)
                     );
                     Assert.assertEquals("the head-miss rebuild repairs it", headMissRepairsBefore + 1, countHeadMissRepairs(job));
-                    capture.drain();
-                    capture.assertLogged("live view checkpoint timeline holds no resume anchor [view=lv");
-                    capture.assertLogged(KEPT_TIMELINE_REFUSAL);
+                    events.assertLogged(LiveViewEvent.RESUME_ANCHOR_MISSING, "[view=lv");
+                    events.assertLogged(KEPT_TIMELINE_REFUSAL);
                     Assert.assertEquals("the rebuild's retire, then its closing seal's retry of it", 5, fault.getRefusedTimelineUnlinks());
                     Assert.assertEquals("the splice's retire and the rebuild's", resetsBefore + 2, instance.getCheckpointTimelineResets());
                     Assert.assertEquals("the third refusal", sealFailuresBefore + 3, instance.getCheckpointSealFailures());
@@ -7935,7 +7847,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewMatchesRecompute(DEPARTURE_VIEW_SQL);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -8008,8 +7920,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // the lock refuses follow that schedule. Once the lock goes, the first seal past the pause
         // opens a fresh history and ends the streak.
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -8050,13 +7962,9 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     Assert.assertFalse(instance.isSealOnCooldown(currentMicros + 241_000_000L));
                     assertTimelineRetirePending(instance, generationBefore, generationBefore);
                     assertSpliceMarkerLive(instance);
-                    capture.drain();
-                    capture.assertLogged("live view checkpoint seal keeps failing, keeping the timeline and backing off "
-                            + "[view=lv, consecutiveFailures=3, backoffMicros=60000000]");
-                    capture.assertLogged("live view checkpoint seal keeps failing, retiring the timeline and backing off "
-                            + "[view=lv, consecutiveFailures=4, backoffMicros=120000000]");
-                    capture.assertLogged("live view checkpoint seal keeps failing, retiring the timeline and backing off "
-                            + "[view=lv, consecutiveFailures=5, backoffMicros=240000000]");
+                    events.assertLogged(LiveViewEvent.SEAL_FAILING_KEEPING_TIMELINE, "[view=lv, consecutiveFailures=3, backoffMicros=60000000]");
+                    events.assertLogged(LiveViewEvent.SEAL_FAILING_RETIRING_TIMELINE, "[view=lv, consecutiveFailures=4, backoffMicros=120000000]");
+                    events.assertLogged(LiveViewEvent.SEAL_FAILING_RETIRING_TIMELINE, "[view=lv, consecutiveFailures=5, backoffMicros=240000000]");
                     assertViewMatchesRecompute(DEPARTURE_VIEW_SQL);
 
                     fault.unlock();
@@ -8071,7 +7979,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewMatchesRecompute(DEPARTURE_VIEW_SQL);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -8083,8 +7991,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // the file. A retire that keeps it again under a new lock then logs once more, and the
         // seal's retry after it does not.
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -8093,8 +8001,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     changeBelowEveryRootUnderALock(job, fault);
                     commitDeparture(job, "('2026-01-01T00:05:00.000000Z', 'a', 5.0)");
                     Assert.assertEquals("the retire, then two retries of it", 3, fault.getRefusedTimelineUnlinks());
-                    capture.drain();
-                    Assert.assertEquals("only the retire that kept the file first logs it", 1, capture.countOccurrences(KEPT_TIMELINE_NEWLY_KEPT));
+                    Assert.assertEquals("only the retire that kept the file first logs it", 1, events.count(LiveViewEvent.RETIRED_TIMELINE_KEPT, "[view=lv"));
 
                     fault.unlock();
                     commitDeparture(job, "('2026-01-01T00:06:00.000000Z', 'a', 6.0)");
@@ -8105,13 +8012,12 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     commitDeparture(job, "('2026-01-01T00:07:00.000000Z', 'a', 7.0)");
                     Assert.assertEquals("the truncate's retire, then the seal's retry of it", 2, fault.getRefusedTimelineUnlinks());
                     Assert.assertTrue(instance.isCheckpointTimelineRetirePending());
-                    capture.drain();
-                    Assert.assertEquals("the retire that keeps the file again logs it once more", 2, capture.countOccurrences(KEPT_TIMELINE_NEWLY_KEPT));
+                    Assert.assertEquals("the retire that keeps the file again logs it once more", 2, events.count(LiveViewEvent.RETIRED_TIMELINE_KEPT, "[view=lv"));
                     fault.unlock();
                 }
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -8134,8 +8040,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // seal is refused. The seal after it retries again, finds the file gone, removes the marker
         // and opens a fresh history.
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -8151,11 +8057,9 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     Assert.assertEquals("the closing seal is refused", sealFailuresBefore + 1, instance.getCheckpointSealFailures());
 
                     fault.failTheCheckAfterTheNextTimelineUnlink();
-                    capture.drain();
                     commitDeparture(job, "('2026-01-01T00:05:00.000000Z', 'a', 5.0)");
                     Assert.assertEquals("the retry's check of the timeline fails", 1, fault.getFailedTimelineChecks());
-                    capture.drain();
-                    capture.assertLogged("could not check the live view checkpoint timeline after a retire [view=lv");
+                    events.assertLogged(LiveViewEvent.RETIRED_TIMELINE_CHECK_FAILED, "[view=lv");
                     assertTimelineOnDisk(instance, false);
                     assertMarkerNames(Numbers.LONG_NULL);
                     Assert.assertTrue("the view goes on refusing the timeline it could not check", instance.isCheckpointTimelineRetirePending());
@@ -8164,8 +8068,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     Assert.assertEquals("no head stands", Numbers.LONG_NULL, instance.getHeadCheckpointMaxTs());
 
                     commitDeparture(job, "('2026-01-01T00:06:00.000000Z', 'a', 6.0)");
-                    capture.drain();
-                    capture.assertLogged("live view removed the checkpoint timeline an earlier retire left behind [view=lv");
+                    events.assertLogged(LiveViewEvent.LEFTOVER_TIMELINE_REMOVED, "[view=lv");
                     Assert.assertFalse("the next retry finds the file gone", instance.isCheckpointTimelineRetirePending());
                     assertNoRepairMarker(instance);
                     Assert.assertEquals("and its seal opens a fresh history", 1, generation(instance));
@@ -8182,7 +8085,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewMatchesRecompute(DEPARTURE_VIEW_SQL);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -8194,8 +8097,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // The closing seal's retry of the retire finds the file gone, which takes the marker with
         // it, and opens a fresh history at the frontier. The late row then finds no root below it.
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -8227,10 +8130,9 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     Assert.assertFalse("which the retire removed", isTimelineAtTheSeal.get());
                     Assert.assertTrue("with the marker a kept file needs beside it", isMarkerAtTheSeal.get());
                     Assert.assertEquals("naming no generation", Long.valueOf(Numbers.LONG_NULL), markerBaseAtTheSeal.get());
-                    capture.drain();
-                    Assert.assertEquals(1, capture.countOccurrences(KEPT_TIMELINE_CHECK_FAILED));
-                    Assert.assertEquals(1, capture.countOccurrences(KEPT_TIMELINE_NEWLY_KEPT));
-                    capture.assertLogged("live view removed the checkpoint timeline an earlier retire left behind [view=lv");
+                    Assert.assertEquals(1, events.count(LiveViewEvent.RETIRED_TIMELINE_CHECK_FAILED, "[view=lv"));
+                    Assert.assertEquals(1, events.count(LiveViewEvent.RETIRED_TIMELINE_KEPT, "[view=lv"));
+                    events.assertLogged(LiveViewEvent.LEFTOVER_TIMELINE_REMOVED, "[view=lv");
                     Assert.assertFalse("the closing seal's retry finds the file gone", instance.isCheckpointTimelineRetirePending());
                     assertNoRepairMarker(instance);
                     Assert.assertEquals("and its seal opens a fresh history", 1, generation(instance));
@@ -8250,7 +8152,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewMatchesRecompute(DEPARTURE_VIEW_SQL);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -8372,8 +8274,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // the path of _timeline afresh and finds the file gone, so the view refuses nothing, and the
         // closing seal opens a fresh history over the directories the retire left.
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -8383,10 +8285,9 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     fault.throwAtTheNextMetaDirRemoval();
                     commitDeparture(job, "('2026-01-01T00:01:00.000000Z', 'a', 100.0)");
                     Assert.assertEquals("the retire's removal of the meta directory throws", 1, fault.getThrownMetaDirRemovals());
-                    capture.drain();
-                    Assert.assertEquals(1, capture.countOccurrences("could not retire live view checkpoint timeline [view=lv"));
-                    capture.assertNotLogged(KEPT_TIMELINE_CHECK_FAILED);
-                    capture.assertNotLogged(KEPT_TIMELINE_NEWLY_KEPT);
+                    Assert.assertEquals(1, events.count(LiveViewEvent.TIMELINE_RETIRE_FAILED, "[view=lv"));
+                    events.assertNotLogged(LiveViewEvent.RETIRED_TIMELINE_CHECK_FAILED);
+                    events.assertNotLogged(LiveViewEvent.RETIRED_TIMELINE_KEPT);
                     Assert.assertFalse("the check finds _timeline gone", instance.isCheckpointTimelineRetirePending());
                     assertNoRepairMarker(instance);
                     Assert.assertEquals("the closing seal opens a fresh history", 1, generation(instance));
@@ -8397,7 +8298,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewMatchesRecompute(DEPARTURE_VIEW_SQL);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -8486,8 +8387,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         setProperty(PropertyKey.CAIRO_WAL_SEGMENT_ROLLOVER_ROW_COUNT, 1);
         setProperty(PropertyKey.CAIRO_WAL_PURGE_INTERVAL, 0);
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -8510,15 +8411,14 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 }
                 Assert.assertEquals("the purge removes every base WAL segment the view consumed", 0, countBaseWalSegments());
                 restartAndRefresh();
-                capture.drain();
-                capture.assertLogged("live view restart rebuilding from applied base [view=lv, cause=prefix preservation repair marker present");
-                capture.assertNotLogged("could not restore live view from checkpoint timeline");
+                events.assertLogged(LiveViewEvent.RESTART_REBUILD, "[view=lv, cause=prefix preservation repair marker present");
+                events.assertNotLogged(LiveViewEvent.TIMELINE_RESTORE_RETRYING, LiveViewEvent.TIMELINE_RESTORE_FAILED);
                 assertRebuiltFromAppliedBase("lv");
                 assertViewRows(CHANGE_BELOW_EVERY_ROOT_ROWS, DEPARTURE_ROWS_QUERY);
                 assertViewMatchesRecompute(DEPARTURE_VIEW_SQL);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -8528,8 +8428,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // would write over the retire's: nothing publishes, and its own failure path retires once
         // more, which meets the lock too.
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -8539,7 +8439,6 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     changeBelowEveryRootUnderALock(job, fault);
                     final long resetsBefore = instance.getCheckpointTimelineResets();
                     final int markerRenamesBefore = fault.getMarkerRenames();
-                    capture.drain();
                     Assert.assertFalse(
                             "the truncate retires instead of keeping the roots below 00:03",
                             job.truncateOrRetireTimelineOnO3ForTest(instance, ts("2026-01-01T00:03:00.000000Z"))
@@ -8549,14 +8448,13 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     Assert.assertEquals("no truncate marker replaces the retire's", markerRenamesBefore, fault.getMarkerRenames());
                     assertTimelineRetirePending(instance, generationBefore, generationBefore);
                     assertSpliceMarkerLive(instance);
-                    capture.drain();
-                    capture.assertLogged("could not preserve live view checkpoint timeline prefix, retiring [view=lv");
-                    capture.assertLogged(KEPT_TIMELINE_REFUSAL);
+                    events.assertLogged(LiveViewEvent.TIMELINE_PREFIX_PRESERVE_FAILED, "[view=lv");
+                    events.assertLogged(KEPT_TIMELINE_REFUSAL);
                     fault.unlock();
                 }
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -8570,8 +8468,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // added in place restores it, and so do two restarts, instead of stopping at the rebuild
         // the restatement guard refuses over the day the base lost.
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -8593,8 +8491,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     Assert.assertEquals("the seal is refused", sealFailuresBefore + 1, instance.getCheckpointSealFailures());
                     assertNoHistory(instance);
                     assertMarkerNames(generationBefore);
-                    capture.drain();
-                    capture.assertLoggedRE(Pattern.quote(HEAD_SEAL_FAILED) + "[^\\n]*" + Pattern.quote(LEFTOVER_MARKER_REFUSAL));
+                    events.assertLoggedRE(LiveViewEvent.HEAD_CHECKPOINT_WRITE_FAILED, Pattern.quote(HEAD_SEAL_FAILED) + "[^\\n]*" + Pattern.quote(LEFTOVER_MARKER_REFUSAL));
 
                     fault.lockMarker(false);
                     commitDeparture(job, "('2026-01-01T00:06:00.000000Z', 'a', 6.0)");
@@ -8616,11 +8513,10 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     assertRestoredFromTimeline("lv");
                     assertViewRows(rows, DEPARTURE_ROWS_QUERY);
                 }
-                capture.drain();
-                capture.assertNotLogged("prefix preservation repair marker present");
+                events.assertNotLogged(LiveViewRefreshJob.PREFIX_MARKER_REASON);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -8698,8 +8594,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // and rebuilds from the applied base, which the intact base allows, and the rebuild's closing
         // seal opens a history without the marker, which the next restart restores.
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -8737,8 +8633,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 }
                 putTheCrashImageBack();
                 restartAndRefresh();
-                capture.drain();
-                capture.assertLogged("live view restart rebuilding from applied base [view=lv, cause=prefix preservation repair marker present");
+                events.assertLogged(LiveViewEvent.RESTART_REBUILD, "[view=lv, cause=prefix preservation repair marker present");
                 assertRebuiltFromAppliedBase("lv");
                 final LiveViewInstance restarted = viewInstance();
                 Assert.assertEquals("the rebuild's closing seal opens the history", 1, generation(restarted));
@@ -8753,7 +8648,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewMatchesRecompute(DEPARTURE_VIEW_SQL);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -8764,8 +8659,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // seal opens no history. Once the lock goes, the next seal opens one, which the next restart
         // restores.
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -8775,8 +8670,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     markerGeneration = retireOverALiveTruncateMarkerThatKeepsTheMarker(job, fault);
                 }
                 restartAndRefresh();
-                capture.drain();
-                capture.assertLogged("live view restart rebuilding from applied base [view=lv, cause=prefix preservation repair marker present");
+                events.assertLogged(LiveViewEvent.RESTART_REBUILD, "[view=lv, cause=prefix preservation repair marker present");
                 assertRebuiltFromAppliedBase("lv");
                 final LiveViewInstance restarted = viewInstance();
                 Assert.assertEquals("the rebuild's closing seal is refused", 1, restarted.getCheckpointSealFailures());
@@ -8796,7 +8690,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewMatchesRecompute(DEPARTURE_VIEW_SQL);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -8863,8 +8757,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // generation is published, and no base WAL arm stands. Once the lock goes, the first seal
         // past the pause opens the history and ends the streak.
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -8910,13 +8804,9 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     assertMarkerNames(generationBefore);
                     Assert.assertEquals("no head arm stands", Numbers.LONG_NULL, instance.getHeadCheckpointBaseSeqTxn());
                     Assert.assertEquals("nor a timeline arm", Numbers.LONG_NULL, instance.getCheckpointTimelineWalPurgeFloor());
-                    capture.drain();
-                    capture.assertLogged("live view checkpoint seal keeps failing, keeping the timeline and backing off "
-                            + "[view=lv, consecutiveFailures=3, backoffMicros=60000000]");
-                    capture.assertLogged("live view checkpoint seal keeps failing, retiring the timeline and backing off "
-                            + "[view=lv, consecutiveFailures=4, backoffMicros=120000000]");
-                    capture.assertLogged("live view checkpoint seal keeps failing, retiring the timeline and backing off "
-                            + "[view=lv, consecutiveFailures=5, backoffMicros=240000000]");
+                    events.assertLogged(LiveViewEvent.SEAL_FAILING_KEEPING_TIMELINE, "[view=lv, consecutiveFailures=3, backoffMicros=60000000]");
+                    events.assertLogged(LiveViewEvent.SEAL_FAILING_RETIRING_TIMELINE, "[view=lv, consecutiveFailures=4, backoffMicros=120000000]");
+                    events.assertLogged(LiveViewEvent.SEAL_FAILING_RETIRING_TIMELINE, "[view=lv, consecutiveFailures=5, backoffMicros=240000000]");
                     assertViewMatchesRecompute(DEPARTURE_VIEW_SQL);
 
                     fault.lockMarker(false);
@@ -8931,7 +8821,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewMatchesRecompute(DEPARTURE_VIEW_SQL);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -9086,8 +8976,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // restart reads the marker against, so it is refused while the marker stays, and the forward
         // row's seal opens it once the marker can go.
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createSeedingView(SEED_ROWS - 2, 2);
@@ -9104,8 +8994,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     Assert.assertEquals("the abandon's two retires, then the turn's seal", 3, fault.getRefusedTimelineUnlinks());
                     Assert.assertTrue(instance.isCheckpointTimelineRetirePending());
                     assertMarkerNames(Numbers.LONG_NULL);
-                    capture.drain();
-                    Assert.assertEquals("the turn's seed seal is refused", 1, capture.countOccurrences(SEED_SEAL_FAILED));
+                    Assert.assertEquals("the turn's seed seal is refused", 1, events.count(LiveViewEvent.SEED_CHECKPOINT_WRITE_FAILED, SEED_SEAL_FAILED));
 
                     fault.unlock();
                     fault.lockMarker(true);
@@ -9121,8 +9010,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     }
                     Assert.assertEquals("no later seed seal tries the removal", 2, fault.getRefusedMarkerUnlinks());
                     assertMarkerNames(Numbers.LONG_NULL);
-                    capture.drain();
-                    Assert.assertEquals("no seed seal fails over the marker", 1, capture.countOccurrences(SEED_SEAL_FAILED));
+                    Assert.assertEquals("no seed seal fails over the marker", 1, events.count(LiveViewEvent.SEED_CHECKPOINT_WRITE_FAILED, SEED_SEAL_FAILED));
                 }
                 engine.getLiveViewRegistry().clear();
                 engine.buildViewGraphs();
@@ -9134,8 +9022,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     driveSeedToCompletion(job, "lv");
                     Assert.assertEquals(LiveViewState.SEED_STATE_ACTIVE, restarted.getStateReader().getSeedState());
                     Assert.assertEquals("the completion seal is refused", sealFailuresBefore + 1, restarted.getCheckpointSealFailures());
-                    capture.drain();
-                    capture.assertLoggedRE(Pattern.quote(HEAD_SEAL_FAILED) + "[^\\n]*" + Pattern.quote(LEFTOVER_MARKER_REFUSAL));
+                    events.assertLoggedRE(LiveViewEvent.HEAD_CHECKPOINT_WRITE_FAILED, Pattern.quote(HEAD_SEAL_FAILED) + "[^\\n]*" + Pattern.quote(LEFTOVER_MARKER_REFUSAL));
                     assertNoHistory(restarted);
                     assertMarkerNames(Numbers.LONG_NULL);
                     assertViewMatchesRecompute(SEED_VIEW_SQL);
@@ -9151,7 +9038,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewMatchesRecompute(SEED_VIEW_SQL);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -9166,8 +9053,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // runtime history once it can go.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 2);
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createSeedingView(7, 2);
@@ -9185,12 +9072,10 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     }
                     Assert.assertEquals("the sweep's read of the second day faults", 1, fault.getRefusedBaseColumnOpens());
                     Assert.assertEquals("which is the view's one refresh fault", 1, instance.getRefreshFaultCount());
-                    capture.drain();
-                    capture.assertLogged("live view mid-seed refresh failure, sweep will resume [view=lv");
+                    events.assertLogged(LiveViewEvent.MID_SEED_REFRESH_FAILURE, "[view=lv");
                     advanceClockToNextRefreshPass();
                     runSeedTurns(job, 1);
-                    capture.drain();
-                    capture.assertNotLogged(SEED_RESUME_ABANDONED);
+                    events.assertNotLogged(LiveViewEvent.SEED_CHECKPOINT_RESTORE_FAILED);
                     Assert.assertEquals("the re-armed sweep resumes from the root at 6 and feeds two rows", 8, instance.getSeedDataOffset());
                     Assert.assertEquals(4, generation(instance));
                     Assert.assertEquals(8, seedCursorOffset(instance));
@@ -9219,7 +9104,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 );
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -9270,8 +9155,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // clears the marker over a root kept at the frontier, but not beside a timeline a retire
         // could not remove: the marker stays live, and the restart rebuilds.
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -9302,17 +9187,15 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                         Assert.assertEquals(Numbers.LONG_NULL, LiveViewCheckpointRepairMarker.readLvSeqTxn(configuration, dir));
                     }
                 }
-                capture.drain();
-                capture.assertLogged("live view emitted row count does not match its durable output, retiring the timeline [view=lv");
+                events.assertLogged(LiveViewEvent.ROW_COUNT_MISMATCH_TIMELINE_RETIRED, "[view=lv");
                 restartAndRefresh();
-                capture.drain();
-                capture.assertLogged("live view restart rebuilding from applied base [view=lv, cause=prefix preservation repair marker present");
+                events.assertLogged(LiveViewEvent.RESTART_REBUILD, "[view=lv, cause=prefix preservation repair marker present");
                 assertRebuiltFromAppliedBase("lv");
                 assertViewRows("ts\tsym\tx\ts\n2026-01-01T00:01:00.000000Z\ta\t1.5\t1.5\n", DEPARTURE_ROWS_QUERY);
                 assertViewMatchesRecompute(DEPARTURE_VIEW_SQL);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -9327,8 +9210,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // restart rebuilds over it.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createHeadMissDepartureView();
@@ -9353,16 +9236,12 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                         Assert.assertEquals(cycle < 3 ? cycle + 2 : 6, fault.getRefusedTimelineUnlinks());
                         assertTimelineRetirePending(instance, spliceBaseGeneration + 1, spliceBaseGeneration);
                     }
-                    capture.drain();
-                    capture.assertLogged("live view checkpoint seal keeps failing, keeping the timeline and backing off "
-                            + "[view=lv, consecutiveFailures=3, backoffMicros=60000000]");
-                    capture.assertLogged("live view checkpoint seal keeps failing, retiring the timeline and backing off "
-                            + "[view=lv, consecutiveFailures=4, backoffMicros=120000000]");
+                    events.assertLogged(LiveViewEvent.SEAL_FAILING_KEEPING_TIMELINE, "[view=lv, consecutiveFailures=3, backoffMicros=60000000]");
+                    events.assertLogged(LiveViewEvent.SEAL_FAILING_RETIRING_TIMELINE, "[view=lv, consecutiveFailures=4, backoffMicros=120000000]");
                     fault.unlock();
                 }
                 restartAndRefresh();
-                capture.drain();
-                capture.assertLogged("live view restart rebuilding from applied base [view=lv, cause=prefix preservation repair marker present");
+                events.assertLogged(LiveViewEvent.RESTART_REBUILD, "[view=lv, cause=prefix preservation repair marker present");
                 assertRebuiltFromAppliedBase("lv");
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                     commitDeparture(job, "('2026-01-01T00:58:30.000000Z', 'a', 2.0)");
@@ -9380,7 +9259,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewMatchesRecompute(HEAD_MISS_DEPARTURE_VIEW_SQL);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -9439,8 +9318,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // nothing publishes over it.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createHeadMissDepartureView();
@@ -9452,12 +9331,10 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     final long resetsBefore = instance.getCheckpointTimelineResets();
                     final long sealFailuresBefore = instance.getCheckpointSealFailures();
                     final long headMissRepairsBefore = countHeadMissRepairs(job);
-                    capture.drain();
                     commitDeparture(job, "('2026-01-01T00:30:00.000000Z', 'a', 4.0)");
                     Assert.assertEquals("the head-miss rebuild repairs the change", headMissRepairsBefore + 1, countHeadMissRepairs(job));
-                    capture.drain();
-                    capture.assertLogged("live view checkpoint timeline repair capture unavailable, truncating instead [view=lv");
-                    capture.assertLogged("could not preserve live view checkpoint timeline prefix, retiring [view=lv");
+                    events.assertLogged(LiveViewEvent.REPAIR_CAPTURE_UNAVAILABLE, "[view=lv");
+                    events.assertLogged(LiveViewEvent.TIMELINE_PREFIX_PRESERVE_FAILED, "[view=lv");
                     Assert.assertEquals("no splice re-versions a root", rootsVersionedBefore, instance.getCheckpointRepairRootsVersioned());
                     Assert.assertEquals("the truncate's failure path retires", resetsBefore + 1, instance.getCheckpointTimelineResets());
                     // The tail's retire, then the truncate's and the closing seal's retry of it.
@@ -9469,7 +9346,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewMatchesRecompute(HEAD_MISS_DEPARTURE_VIEW_SQL);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -9484,8 +9361,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // restart rebuilds over the marker.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createHeadMissDepartureView();
@@ -9518,20 +9395,18 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     try (Path dir = checkpointsDir(instance)) {
                         Assert.assertEquals(Numbers.LONG_NULL, LiveViewCheckpointRepairMarker.readLvSeqTxn(configuration, dir));
                     }
-                    capture.drain();
-                    capture.assertLogged("could not read the live view checkpoint repair marker beside a timeline its retire could not remove, writing one [view=lv");
+                    events.assertLogged(LiveViewEvent.KEPT_TIMELINE_REPAIR_MARKER_UNREADABLE, "[view=lv");
                     fault.refuseTimelineOpens(false);
                     fault.unlock();
                 }
                 assertViewRows(HEAD_MISS_KEPT_ROW_DEPARTURE_ROWS, DEPARTURE_ROWS_QUERY);
                 restartAndRefresh();
-                capture.drain();
-                capture.assertLogged("live view restart rebuilding from applied base [view=lv, cause=prefix preservation repair marker present");
+                events.assertLogged(LiveViewEvent.RESTART_REBUILD, "[view=lv, cause=prefix preservation repair marker present");
                 assertRebuiltFromAppliedBase("lv");
                 assertViewMatchesRecompute(HEAD_MISS_DEPARTURE_VIEW_SQL);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -9543,8 +9418,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // rows declines its boundary over the empty table. The restart rebuilds over the marker,
         // with no row, and the forward row after it opens a fresh history.
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createHeadMissDepartureView();
@@ -9590,8 +9465,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 final String noRows = "ts\tsym\tx\ts\n";
                 assertViewRows(noRows, DEPARTURE_ROWS_QUERY);
                 restartAndRefresh();
-                capture.drain();
-                capture.assertLogged("live view restart rebuilding from applied base [view=lv, cause=prefix preservation repair marker present");
+                events.assertLogged(LiveViewEvent.RESTART_REBUILD, "[view=lv, cause=prefix preservation repair marker present");
                 assertRebuiltFromAppliedBase("lv");
                 assertViewRows(noRows, DEPARTURE_ROWS_QUERY);
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
@@ -9604,7 +9478,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewMatchesRecompute(HEAD_MISS_DEPARTURE_VIEW_SQL);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -9614,8 +9488,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // recovery reads the marker the retire wrote, and rebuilds from the applied base rather than
         // restore the kept generation.
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -9631,8 +9505,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     Assert.assertFalse(instance.isInvalid());
                     fault.unlock();
                 }
-                capture.drain();
-                capture.assertLogged(runtimeRestoreDeclinedOverTheMarker("base table metadata change"));
+                events.assertLogged(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING, runtimeRestoreDeclinedOverTheMarker("base table metadata change"));
                 assertViewRows(CHANGE_BELOW_EVERY_ROOT_ROWS, DEPARTURE_ROWS_QUERY);
                 TestUtils.assertSqlCursors(
                         engine,
@@ -9644,7 +9517,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 );
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -9670,8 +9543,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // goes ACTIVE with no head, and nothing publishes over the seed generation. A restart meets
         // the marker the retire wrote and rebuilds rather than restore that generation.
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createSeedingView(SEED_ROWS - 2, 2);
@@ -9691,13 +9564,12 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 }
                 assertViewMatchesRecompute(SEED_VIEW_SQL);
                 restartAndRefresh();
-                capture.drain();
-                capture.assertLogged("live view restart rebuilding from applied base [view=lv, cause=prefix preservation repair marker present");
+                events.assertLogged(LiveViewEvent.RESTART_REBUILD, "[view=lv, cause=prefix preservation repair marker present");
                 assertRebuiltFromAppliedBase("lv");
                 assertViewMatchesRecompute(SEED_VIEW_SQL);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -9726,8 +9598,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // completes as a recompute does once the lock goes.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 2);
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createSeedingView(7, 2);
@@ -9743,19 +9615,17 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                     runSeedTurns(job, 1);
                     Assert.assertEquals("the abandon's two retires, then the turn's seal", 3, fault.getRefusedTimelineUnlinks());
-                    capture.drain();
-                    Assert.assertEquals("the torn root abandons the resume", 1, capture.countOccurrences(SEED_RESUME_ABANDONED));
+                    Assert.assertEquals("the torn root abandons the resume", 1, events.count(LiveViewEvent.SEED_CHECKPOINT_RESTORE_FAILED, SEED_RESUME_ABANDONED));
                     fault.failTheNextBaseColumnOpen(engine.verifyTableName("base").getDirName(), "2026-01-02");
-                    for (int pass = 0; pass < REFRESH_QUIESCENCE_PASSES && capture.countOccurrences(SEED_RESUME_ABANDONED) < 2; pass++) {
+                    for (int pass = 0; pass < REFRESH_QUIESCENCE_PASSES && events.count(LiveViewEvent.SEED_CHECKPOINT_RESTORE_FAILED, SEED_RESUME_ABANDONED) < 2; pass++) {
                         advanceClockToNextRefreshPass();
                         runSeedTurns(job, 1);
-                        capture.drain();
                     }
                     Assert.assertEquals("the sweep's read of the second day faults", 1, fault.getRefusedBaseColumnOpens());
                     Assert.assertEquals("which is the view's one refresh fault", 1, instance.getRefreshFaultCount());
-                    capture.assertLogged("live view mid-seed refresh failure, sweep will resume [view=lv");
-                    Assert.assertEquals("the re-armed resume is abandoned too", 2, capture.countOccurrences(SEED_RESUME_ABANDONED));
-                    capture.assertLoggedRE(Pattern.quote(SEED_RESUME_ABANDONED) + "[^\\n]*" + Pattern.quote(KEPT_TIMELINE_REFUSAL));
+                    events.assertLogged(LiveViewEvent.MID_SEED_REFRESH_FAILURE, "[view=lv");
+                    Assert.assertEquals("the re-armed resume is abandoned too", 2, events.count(LiveViewEvent.SEED_CHECKPOINT_RESTORE_FAILED, SEED_RESUME_ABANDONED));
+                    events.assertLoggedRE(LiveViewEvent.SEED_CHECKPOINT_RESTORE_FAILED, Pattern.quote(SEED_RESUME_ABANDONED) + "[^\\n]*" + Pattern.quote(KEPT_TIMELINE_REFUSAL));
                     assertTimelineRetirePending(instance, generationBefore, Numbers.LONG_NULL);
                     Assert.assertEquals("and no seed root landed", Numbers.LONG_NULL, instance.getSeedCheckpointDataOffset());
                     fault.unlock();
@@ -9776,7 +9646,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewMatchesRecompute(SEED_VIEW_SQL);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -9790,8 +9660,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_KEYED_SCAN_INDEX_OPEN_ROWS, 1);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_KEYED_REPLAY_ENABLED, "true");
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 final StringSink seed = new StringSink();
@@ -9811,10 +9681,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     final long generationBefore = superblockGeneration(instance);
                     final long keyedRepairsBefore = job.getStatsForTest().getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_KEYED_CLOSED_SEGMENT);
                     final long rootsVersionedBefore = instance.getCheckpointRepairRootsVersioned();
-                    capture.drain();
                     commitToTx(job, anchoredRow(2, 0, 30, "acct-2"));
-                    capture.drain();
-                    capture.assertLogged("live view could not vet the boundaries a keyed repair re-versions [view=lv");
+                    events.assertLogged(LiveViewEvent.KEYED_REPAIR_BOUNDARY_VET_FAILED, "[view=lv");
                     Assert.assertEquals(
                             "the keyed route is declined",
                             keyedRepairsBefore,
@@ -9827,7 +9695,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertAnchoredViewMatchesRecompute();
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -9840,8 +9708,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // go back to sits in a timeline a retire kept: the lookup is refused, and the union range
         // repairs the change instead.
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 final StringSink seed = new StringSink();
@@ -9867,21 +9735,19 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                         // Ahead of the pass that reads the two commits, which is the turn after this one.
                         hooks(job).setSimulatePeerTurnBeforeRefreshLatch(() -> drainWalQueue());
                     });
-                    capture.drain();
                     try {
                         commitToTx(job, anchoredRow(9, 3, 0, "acct-2"));
                     } finally {
                         hooks(job).setSimulatePeerTurnBeforeRefreshLatch(null);
                     }
-                    capture.drain();
-                    capture.assertNotLogged("live view restored its runtime to the root at the frontier ahead of a segment loop");
+                    events.assertNotLogged(LiveViewEvent.FRONTIER_ROOT_RESTORED);
                     assertTimelineRetirePending(instance, generationBefore, Numbers.LONG_NULL);
                     fault.unlock();
                 }
                 assertAnchoredViewMatchesRecompute();
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -10114,8 +9980,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         final FrontierTruncateDoubleFault fault = new FrontierTruncateDoubleFault(isOnlyTheTimelineKept);
         final String rows = isHeadMiss ? HEAD_MISS_KEPT_ROW_DEPARTURE_ROWS : singleDepartureRows(true);
         final String historyFloor = isHeadMiss ? HEAD_MISS_OWED_ROOT_HISTORY_FLOOR : OWED_ROOT_HISTORY_FLOOR;
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 final String departure;
@@ -10174,17 +10040,14 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                             "would drop rows it retains [cause=base table metadata change]: " + historyFloor
                     );
                 }
-                capture.drain();
-                capture.assertLogged("live view cannot restore its runtime from the checkpoint timeline, rebuilding from the applied base "
-                        + "[view=lv, cause=base table metadata change, reason=prefix preservation repair marker present]");
+                events.assertLogged(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING, "[view=lv, cause=base table metadata change, reason=prefix preservation repair marker present]");
                 assertViewRows(rows, DEPARTURE_ROWS_QUERY);
                 assertRestartsBlockedByTheRepairMarker(rows, historyFloor);
-                capture.drain();
-                capture.assertNotLogged("does not match durable materialization");
-                capture.assertNotLogged("runs without the restatement guard");
+                events.assertNotLogged(LiveViewRefreshJob.RESTORE_MISMATCH_MESSAGE);
+                events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -10317,7 +10180,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
     private void assertCadenceSealFaultSpanningThreeFlushesKeepsTheTimeline(boolean isDayDropped) throws Exception {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -10325,13 +10188,11 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     driveSeedToCompletion(job, "lv");
                     final LiveViewInstance instance = commitTwoRowsAboveTheNewestRoot(job, "2026-01-01", isDayDropped);
                     final long sealFailuresBefore = instance.getCheckpointSealFailures();
-                    capture.start();
+                    events.start();
                     failThreeCadenceSeals(job, fault, instance);
-                    capture.drain();
-                    capture.stop();
-                    capture.assertLogged("live view checkpoint seal keeps failing, keeping the timeline and backing off "
-                            + "[view=lv, consecutiveFailures=3, backoffMicros=60000000]");
-                    Assert.assertEquals(0, capture.countOccurrences("retiring the timeline"));
+                    events.stop();
+                    events.assertLogged(LiveViewEvent.SEAL_FAILING_KEEPING_TIMELINE, "[view=lv, consecutiveFailures=3, backoffMicros=60000000]");
+                    Assert.assertEquals(0, (events.count(LiveViewEvent.SEAL_FAILING_RETIRING_TIMELINE) + events.count(LiveViewEvent.ROW_COUNT_MISMATCH_TIMELINE_RETIRED) + events.count(LiveViewEvent.O3_HEAD_MISS_NO_ROW_NO_ROOT_RETIRED)));
                     assertQuery("SELECT view_status, checkpoint_seal_failures FROM live_views() WHERE view_name = 'lv'")
                             .noLeakCheck()
                             .noRandomAccess()
@@ -10354,7 +10215,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 }
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -10785,8 +10646,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
         final String restoreRefused = "live view could not restore its runtime from the checkpoint timeline, rebuilding from "
                 + "the applied base [view=lv, cause=base table metadata change, error=";
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -10821,18 +10682,16 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     }
                     fault.unlock();
                 }
-                capture.drain();
-                Assert.assertEquals("one restore, refused", 1, capture.countOccurrences(restoreRefused));
-                capture.assertLoggedRE(Pattern.quote(restoreRefused) + "[^\\n]*" + Pattern.quote(KEPT_TIMELINE_REFUSAL));
-                capture.assertNotLogged("live view could not restore its runtime from the checkpoint timeline, retrying [view=lv");
+                Assert.assertEquals("one restore, refused", 1, events.count(LiveViewEvent.RUNTIME_RESTORE_FAILED_REBUILDING, restoreRefused));
+                events.assertLoggedRE(LiveViewEvent.RUNTIME_RESTORE_FAILED_REBUILDING, Pattern.quote(restoreRefused) + "[^\\n]*" + Pattern.quote(KEPT_TIMELINE_REFUSAL));
+                events.assertNotLogged(LiveViewEvent.RUNTIME_RESTORE_RETRYING);
                 if (isDayLost) {
-                    capture.assertLogged("live view rebuild from the applied base refused, it would drop rows the view retains "
-                            + "[view=lv, cause=base table metadata change, reason=");
-                    capture.assertNotLogged("live view restore failed and its rebuild would drop rows the view retains, retrying the restore");
-                    capture.assertNotLogged(GUARD_STAND_DOWN);
+                    events.assertLogged(LiveViewEvent.REBUILD_REFUSED, "[view=lv, cause=base table metadata change, reason=");
+                    events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED_RESTORE_RETRYING);
+                    events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
                     assertViewRows(CHANGE_BELOW_EVERY_ROOT_OVER_THE_LOST_DAY_ROWS, DEPARTURE_ROWS_QUERY);
                 } else {
-                    capture.assertLogged("live view recomputed window state from applied base [view=lv, cause=base table metadata change]");
+                    events.assertLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED, "[view=lv, cause=base table metadata change]");
                     assertViewRows(CHANGE_BELOW_EVERY_ROOT_ROWS, DEPARTURE_ROWS_QUERY);
                     TestUtils.assertSqlCursors(
                             engine,
@@ -10845,7 +10704,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 }
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -10860,8 +10719,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
      */
     private void assertChangeBelowEveryRootWhileItsTimelineStaysLockedRepairsLateRowsWithoutAnAnchor(boolean isTheCheckFailing) throws Exception {
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -10881,9 +10740,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     Assert.assertEquals("the retry rewrites no live marker", markerRenamesBefore, fault.getMarkerRenames());
                     assertTimelineRetirePending(instance, generationBefore, generationBefore);
                     assertSpliceMarkerLive(instance);
-                    capture.drain();
-                    Assert.assertEquals("checks that failed", isTheCheckFailing ? 2 : 0, capture.countOccurrences(KEPT_TIMELINE_CHECK_FAILED));
-                    Assert.assertEquals("only the retire that kept the file first logs it", 1, capture.countOccurrences(KEPT_TIMELINE_NEWLY_KEPT));
+                    Assert.assertEquals("checks that failed", isTheCheckFailing ? 2 : 0, events.count(LiveViewEvent.RETIRED_TIMELINE_CHECK_FAILED, "[view=lv"));
+                    Assert.assertEquals("only the retire that kept the file first logs it", 1, events.count(LiveViewEvent.RETIRED_TIMELINE_KEPT, "[view=lv"));
                     final long resumesBefore = job.getStatsForTest().getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_RESUME_FROM_ANCHOR);
                     commitDeparture(job, "('2026-01-01T00:01:30.000000Z', 'a', 0.5)");
                     Assert.assertEquals(
@@ -10915,7 +10773,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewMatchesRecompute(DEPARTURE_VIEW_SQL);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -10983,8 +10841,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
      */
     private void assertChangeBelowEveryRootWhoseTimelineStaysLockedRebuildsOnRestart(boolean isTheCheckFailing) throws Exception {
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -10994,8 +10852,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     changeBelowEveryRootUnderALock(job, fault, isTheCheckFailing);
                 }
                 restartAndRefresh();
-                capture.drain();
-                capture.assertLogged("live view restart rebuilding from applied base [view=lv, cause=prefix preservation repair marker present");
+                events.assertLogged(LiveViewEvent.RESTART_REBUILD, "[view=lv, cause=prefix preservation repair marker present");
                 assertRebuiltFromAppliedBase("lv");
                 final LiveViewInstance restarted = viewInstance();
                 Assert.assertTrue("the rebuild's retire meets the lock too", restarted.isCheckpointTimelineRetirePending());
@@ -11023,7 +10880,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewMatchesRecompute(DEPARTURE_VIEW_SQL);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -11037,8 +10894,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
      */
     private void assertChangeBelowEveryRootWhoseTimelineStaysLockedStopsTheRestartOverTheDayTheBaseLost(boolean isTheCheckFailing) throws Exception {
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -11051,12 +10908,11 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 }
                 assertViewRows(CHANGE_BELOW_EVERY_ROOT_OVER_THE_LOST_DAY_ROWS, DEPARTURE_ROWS_QUERY);
                 assertRestartsBlockedByTheRepairMarker(CHANGE_BELOW_EVERY_ROOT_OVER_THE_LOST_DAY_ROWS, OWED_ROOT_HISTORY_FLOOR);
-                capture.drain();
-                capture.assertNotLogged(GUARD_STAND_DOWN);
-                capture.assertNotLogged("does not match durable materialization");
+                events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
+                events.assertNotLogged(LiveViewRefreshJob.RESTORE_MISMATCH_MESSAGE);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -11107,8 +10963,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
      */
     private void assertRetireThatKeepsTheTimelineAndCannotWriteItsMarkerStillRefusesIt(boolean isTheCheckFailing) throws Exception {
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -11133,8 +10989,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     Assert.assertEquals("the pre-commit and retire marker writes fail", 2, fault.getRefusedMarkerWrites());
                     Assert.assertTrue("the retire refuses the kept timeline all the same", isPendingAtTheSeal.get());
                     Assert.assertFalse("with no marker beside it", isMarkerAtTheSeal.get());
-                    capture.drain();
-                    capture.assertLogged(KEPT_TIMELINE_MARKER_WRITE_FAILED);
+                    events.assertLogged(LiveViewEvent.KEPT_TIMELINE_REPAIR_MARKER_WRITE_FAILED, "[view=lv");
                     // The closing seal's retry of the retire writes it.
                     assertTimelineRetirePending(instance, generationBefore, Numbers.LONG_NULL);
                     try (Path dir = checkpointsDir(instance)) {
@@ -11153,7 +11008,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewMatchesRecompute(DEPARTURE_VIEW_SQL);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -11200,8 +11055,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
      */
     private void assertChangeBelowEveryRootWhoseRetireKeepsTheTimelineOpensAFreshHistory(boolean isNanos, boolean isTheCheckFailing) throws Exception {
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView(isNanos);
@@ -11215,9 +11070,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     } finally {
                         fault.unlock();
                     }
-                    capture.drain();
-                    Assert.assertEquals("the retire's check fails", isTheCheckFailing ? 1 : 0, capture.countOccurrences(KEPT_TIMELINE_CHECK_FAILED));
-                    Assert.assertEquals("the view refuses the timeline", 1, capture.countOccurrences(KEPT_TIMELINE_NEWLY_KEPT));
+                    Assert.assertEquals("the retire's check fails", isTheCheckFailing ? 1 : 0, events.count(LiveViewEvent.RETIRED_TIMELINE_CHECK_FAILED, "[view=lv"));
+                    Assert.assertEquals("the view refuses the timeline", 1, events.count(LiveViewEvent.RETIRED_TIMELINE_KEPT, "[view=lv"));
                     assertTimelineRetirePending(instance, generationBefore, generationBefore);
                     assertSpliceMarkerLive(instance);
                     Assert.assertEquals("the closing seal is refused", sealFailuresBefore + 1, instance.getCheckpointSealFailures());
@@ -11245,7 +11099,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewMatchesRecompute(DEPARTURE_VIEW_SQL);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -11276,8 +11130,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 2026-01-01T00:03:00.000000Z\ta\t3.0\t6.0
                 2026-01-01T00:04:00.000000Z\ta\t4.0\t9.0
                 """;
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -11308,18 +11162,16 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 if (isDayLost) {
                     assertRebuildBlockedByTheRepairMarker(rowsBeforeTheChange, OWED_ROOT_HISTORY_FLOOR);
                     assertRestartsBlockedByTheRepairMarker(rowsBeforeTheChange, OWED_ROOT_HISTORY_FLOOR);
-                    capture.drain();
-                    capture.assertNotLogged(GUARD_STAND_DOWN);
+                    events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
                 } else {
-                    capture.drain();
-                    capture.assertLogged("live view restart rebuilding from applied base [view=lv, cause=prefix preservation repair marker present");
+                    events.assertLogged(LiveViewEvent.RESTART_REBUILD, "[view=lv, cause=prefix preservation repair marker present");
                     assertRebuiltFromAppliedBase("lv");
                     assertViewRows(CHANGE_BELOW_EVERY_ROOT_ROWS, DEPARTURE_ROWS_QUERY);
                     assertViewMatchesRecompute(DEPARTURE_VIEW_SQL);
                 }
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -11336,8 +11188,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
      */
     private void assertSeedSweepOverAKeptTimeline(boolean isRestartedWhileLocked) throws Exception {
         final TimelineUnlinkFault fault = new TimelineUnlinkFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createSeedingView(SEED_ROWS - 2, 2);
@@ -11357,9 +11209,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                         Assert.assertEquals("no seed root lands", Numbers.LONG_NULL, instance.getSeedCheckpointDataOffset());
                     }
                     assertTimelineRetirePending(instance, generationBefore, Numbers.LONG_NULL);
-                    capture.drain();
-                    Assert.assertEquals("the torn root abandons the resume", 1, capture.countOccurrences(SEED_RESUME_ABANDONED));
-                    Assert.assertEquals("each turn's seed seal is refused", 3, capture.countOccurrences(SEED_SEAL_FAILED));
+                    Assert.assertEquals("the torn root abandons the resume", 1, events.count(LiveViewEvent.SEED_CHECKPOINT_RESTORE_FAILED, SEED_RESUME_ABANDONED));
+                    Assert.assertEquals("each turn's seed seal is refused", 3, events.count(LiveViewEvent.SEED_CHECKPOINT_WRITE_FAILED, SEED_SEAL_FAILED));
                     if (!isRestartedWhileLocked) {
                         fault.unlock();
                         runSeedTurns(job, 1);
@@ -11375,8 +11226,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     final LiveViewInstance restarted = viewInstance();
                     try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                         runSeedTurns(job, 1);
-                        capture.drain();
-                        Assert.assertEquals("the restarted resume cannot read the kept root either", 2, capture.countOccurrences(SEED_RESUME_ABANDONED));
+                        Assert.assertEquals("the restarted resume cannot read the kept root either", 2, events.count(LiveViewEvent.SEED_CHECKPOINT_RESTORE_FAILED, SEED_RESUME_ABANDONED));
                         Assert.assertTrue("and its retire keeps the file", restarted.isCheckpointTimelineRetirePending());
                         fault.unlock();
                         driveSeedToCompletion(job, "lv");
@@ -11388,7 +11238,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewMatchesRecompute(SEED_VIEW_SQL);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -11730,7 +11580,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
     private void assertClearedHeadPublicationThatFailsThreeTimesInARow(boolean isFailingAfterThePause) throws Exception {
         configureWalPurge();
         final LiveViewTableReadFault fault = new LiveViewTableReadFault();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -11740,7 +11590,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     final long sealFailuresBefore = instance.getCheckpointSealFailures();
                     final long resetsBefore = instance.getCheckpointTimelineResets();
                     job.setCheckpointTimelineTestFailureStage(LiveViewCheckpointTimelineStoreWriter.TEST_FAIL_AFTER_METADATA_PUBLISH);
-                    capture.start();
+                    events.start();
                     try {
                         // seqTxn 6 to 8, with the clock where the departure left it: the head carries
                         // no write time, so each cycle is due.
@@ -11774,15 +11624,14 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     } finally {
                         job.setCheckpointTimelineTestFailureStage(0);
                     }
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
                     Assert.assertEquals(
                             "every failed publication logs",
                             isFailingAfterThePause ? 4 : 3,
-                            capture.countOccurrences("could not advance live view head checkpoint base [view=lv, baseSeqTxn=")
+                            events.count(LiveViewEvent.HEAD_BASE_ADVANCE_FAILED, "[view=lv, baseSeqTxn=")
                     );
                     if (isFailingAfterThePause) {
-                        capture.assertLogged("live view checkpoint seal keeps failing, retiring the timeline and backing off [view=lv, consecutiveFailures=4");
+                        events.assertLogged(LiveViewEvent.SEAL_FAILING_RETIRING_TIMELINE, "[view=lv, consecutiveFailures=4");
                         Assert.assertEquals("the fourth failure", sealFailuresBefore + 4, instance.getCheckpointSealFailures());
                         Assert.assertEquals("retires the timeline", resetsBefore + 1, instance.getCheckpointTimelineResets());
                         Assert.assertEquals(Numbers.LONG_NULL, instance.getHeadCheckpointMaxTs());
@@ -11825,7 +11674,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 }
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -11841,7 +11690,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         configureWalPurge();
         final String day = "2026-01-01";
         final LiveViewTableReadFault fault = new LiveViewTableReadFault();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView(isNanos);
@@ -11854,17 +11703,16 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
 
                     final AtomicLong clockAtTheCycle = new AtomicLong(Numbers.LONG_NULL);
                     hooks(job).setSimulateNoRowHeadCheckpointStart(() -> clockAtTheCycle.set(currentMicros));
-                    capture.start();
+                    events.start();
                     try {
                         // seqTxn 6.
                         commitDeparture(job, "('2026-01-01T00:03:00.000000Z', 'a', -1.0)");
                     } finally {
                         hooks(job).setSimulateNoRowHeadCheckpointStart(null);
                     }
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
                     Assert.assertEquals(1, job.getStatsForTest().get(LiveViewRefreshStats.CLEARED_HEAD_PUBLICATION_COUNT));
-                    capture.assertLogged(owedRootText(
+                    events.assertLogged(LiveViewEvent.CLEARED_HEAD_PUT_ON_NEWEST_ROOT, owedRootText(
                             "live view put its cleared head checkpoint on the root at its newest row [view=lv, "
                                     + "root=2026-01-01T00:01:00.000000Z, baseSeqTxn=6]",
                             day,
@@ -11910,7 +11758,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 }
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -11971,7 +11819,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_MAX_CHAINED_BOUNDARIES, 0);
         final String day = "2026-01-01";
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(() -> {
                 createHeadMissDepartureView(isNanos);
@@ -11979,11 +11827,10 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     driveSeedToCompletion(job, "lv");
                     commitHeadMissDepartureFixture(job, false, 59);
                     final LiveViewInstance instance = viewInstance();
-                    capture.start();
+                    events.start();
                     commitDeparture(job, HEAD_MISS_KEPT_ROW_DEPARTURE);
-                    capture.drain();
-                    capture.stop();
-                    capture.assertLogged(owedRootText("live view O3 head miss declined the checkpoint splice, truncating instead "
+                    events.stop();
+                    events.assertLogged(LiveViewEvent.O3_HEAD_MISS_SPLICE_DECLINED, owedRootText("live view O3 head miss declined the checkpoint splice, truncating instead "
                             + "[view=lv, boundaries=1, max=0, outputLowTs=2026-01-01T00:57:00.000000Z]", day, isNanos));
                     Assert.assertEquals(0, job.getStatsForTest().get(LiveViewRefreshStats.HEAD_MISS_SPLICE_FRONTIER_TRUNCATE_COUNT));
                     assertCheckpointLadder(
@@ -12000,7 +11847,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewRows(owedRootText(HEAD_MISS_KEPT_ROW_DEPARTURE_ROWS, day, isNanos), DEPARTURE_ROWS_QUERY);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -12015,18 +11862,17 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_MAX_CHAINED_BOUNDARIES, 0);
         final String day = "2026-01-01";
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(() -> {
                 createDepartureView(isNanos);
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                     driveSeedToCompletion(job, "lv");
                     final LiveViewInstance instance = commitTwoRowsAboveTheNewestRoot(job);
-                    capture.start();
+                    events.start();
                     commitDeparture(job, "('2026-01-01T00:01:30.000000Z', 'a', 1.0)");
-                    capture.drain();
-                    capture.stop();
-                    capture.assertLogged(owedRootText("live view O3 resume declined the checkpoint chain, truncating instead "
+                    events.stop();
+                    events.assertLogged(LiveViewEvent.O3_RESUME_CHAIN_DECLINED, owedRootText("live view O3 resume declined the checkpoint chain, truncating instead "
                             + "[view=lv, boundaries=1, max=0, anchorMaxTs=2026-01-01T00:01:00.000000Z]", day, isNanos));
                     assertCheckpointLadder(instance, isNanos, owedRootText("""
                             2025-12-31T12:00:00.000000Z -> 1
@@ -12042,7 +11888,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewRows(owedRootText(OWED_ROOT_ROWS, day, isNanos), DEPARTURE_ROWS_QUERY);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -12057,7 +11903,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
     private void assertHeadMissSpliceAboveTheFrontierTruncatesAtIt(boolean isNanos) throws Exception {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final String day = "2026-01-01";
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(() -> {
                 createHeadMissDepartureView(isNanos);
@@ -12070,12 +11916,11 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                             isNanos,
                             owedRootText("2025-12-31T23:55:00.000000Z -> 1\n2026-01-01T00:59:00.000000Z -> 61\n", day, isNanos)
                     );
-                    capture.start();
+                    events.start();
                     commitDeparture(job, HEAD_MISS_KEPT_ROW_DEPARTURE);
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
                     Assert.assertEquals(1, job.getStatsForTest().get(LiveViewRefreshStats.HEAD_MISS_SPLICE_FRONTIER_TRUNCATE_COUNT));
-                    capture.assertLogged(owedRootText("live view O3 head miss output ended below its spliced roots, truncating at the "
+                    events.assertLogged(LiveViewEvent.O3_HEAD_MISS_OUTPUT_BELOW_SPLICED_ROOTS, owedRootText("live view O3 head miss output ended below its spliced roots, truncating at the "
                             + "frontier [view=lv, frontier=2026-01-01T00:57:00.000000Z, spliceHeadRootMaxTs=2026-01-01T00:59:00.000000Z, "
                             + "rowsEmitted=1]", day, isNanos));
                     assertCheckpointLadder(
@@ -12092,7 +11937,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewRows(owedRootText(HEAD_MISS_KEPT_ROW_DEPARTURE_ROWS, day, isNanos), DEPARTURE_ROWS_QUERY);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -12106,7 +11951,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
      */
     private void assertResumeSpliceAboveTheFrontierTruncatesAtIt(boolean isNanos) throws Exception {
         final String day = "2026-01-01";
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(() -> {
                 createDepartureView(isNanos);
@@ -12120,12 +11965,11 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                             isNanos,
                             owedRootText("2026-01-01T00:01:00.000000Z -> 1\n2026-01-01T00:03:00.000000Z -> 3\n", day, isNanos)
                     );
-                    capture.start();
+                    events.start();
                     commitDeparture(job, "('2026-01-01T00:03:00.000000Z', 'a', -9.5)");
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
                     Assert.assertEquals(1, job.getStatsForTest().get(LiveViewRefreshStats.SPLICE_FRONTIER_TRUNCATE_COUNT));
-                    capture.assertLogged(owedRootText("live view O3 resume output ended below its spliced roots, truncating at the "
+                    events.assertLogged(LiveViewEvent.O3_RESUME_OUTPUT_BELOW_SPLICED_ROOTS, owedRootText("live view O3 resume output ended below its spliced roots, truncating at the "
                             + "frontier [view=lv, frontier=2026-01-01T00:02:00.000000Z, spliceHeadRootMaxTs=2026-01-01T00:03:00.000000Z, "
                             + "rowsEmitted=1]", day, isNanos));
                     assertCheckpointLadder(
@@ -12142,7 +11986,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewRows(owedRootText(singleDepartureRows(false), day, isNanos), DEPARTURE_ROWS_QUERY);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -12162,7 +12006,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final String day = "2026-01-01";
         final LiveViewMidDrainFault fault = new LiveViewMidDrainFault();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(fault.facade(), () -> {
                 createDepartureView(isNanos);
@@ -12172,18 +12016,17 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     final long resetsBefore = instance.getCheckpointTimelineResets();
                     final long faultsBefore = instance.getRefreshFaultCount();
                     fault.armAnchorRestoreOpen(errno);
-                    capture.start();
+                    events.start();
                     commitDeparture(job, "('" + day + "T00:01:30.000000Z', 'a', 1.0)");
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
                     Assert.assertEquals("the restore of the anchor must reach its first open", 1, fault.getAnchorRestoreOpenFailures());
                     if (errno == ERRNO_EMFILE) {
-                        capture.assertLogged(owedRootText("could not restore live view O3 resume anchor, retrying [view=lv, "
+                        events.assertLogged(LiveViewEvent.O3_RESUME_ANCHOR_RESTORE_RETRYING, owedRootText("could not restore live view O3 resume anchor, retrying [view=lv, "
                                 + "anchorMaxTs=2026-01-01T00:01:00.000000Z, anchorCheckpointId=1, keyed=false, error=", day, isNanos));
                         Assert.assertEquals(
                                 "the gate of the turn after the fault restores the runtime once",
                                 1,
-                                capture.countOccurrences(owedRootText("live view restored its runtime from the checkpoint timeline "
+                                events.count(LiveViewEvent.RUNTIME_RESTORED, owedRootText("live view restored its runtime from the checkpoint timeline "
                                         + "[view=lv, cause=mid-drain refresh failure, generation=3, checkpointId=2, "
                                         + "boundary=2026-01-01T00:02:00.000000Z, frontier=2026-01-01T00:04:00.000000Z, baseSeqTxn=4, "
                                         + "replayedRows=2]", day, isNanos))
@@ -12196,13 +12039,12 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                                 instance.getHeadCheckpointMaxTs()
                         );
                     } else {
-                        capture.assertLogged(owedRootText("could not restore live view O3 resume anchor [view=lv, "
+                        events.assertLogged(LiveViewEvent.O3_RESUME_ANCHOR_RESTORE_FAILED, owedRootText("could not restore live view O3 resume anchor [view=lv, "
                                 + "anchorMaxTs=2026-01-01T00:01:00.000000Z, anchorCheckpointId=1, error=", day, isNanos));
                         // The resume retires the timeline, and the recovery of its turn rebuilds
                         // the view from the applied base, which retires what is left again.
                         Assert.assertEquals("a root that is gone retires the timeline", resetsBefore + 2, instance.getCheckpointTimelineResets());
-                        capture.assertLogged("live view cannot restore its runtime from the checkpoint timeline, rebuilding from the applied base "
-                                + "[view=lv, cause=mid-drain refresh failure, reason=timeline is absent]");
+                        events.assertLogged(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING, "[view=lv, cause=mid-drain refresh failure, reason=timeline is absent]");
                     }
                 }
                 assertViewRows(owedRootText(OWED_ROOT_ROWS, day, isNanos), DEPARTURE_ROWS_QUERY);
@@ -12211,7 +12053,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewRows(owedRootText(OWED_ROOT_ROWS, day, isNanos), DEPARTURE_ROWS_QUERY);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -12237,7 +12079,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 return super.rename(from, to);
             }
         };
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(ff, () -> {
                 createDepartureView(isNanos);
@@ -12246,15 +12088,14 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     final LiveViewInstance instance = commitTwoRowsAboveTheNewestRoot(job);
                     final long resetsBefore = instance.getCheckpointTimelineResets();
                     isArmed.set(true);
-                    capture.start();
+                    events.start();
                     commitDeparture(job, "('" + day + "T00:01:30.000000Z', 'a', 1.0)");
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
                     isArmed.set(false);
                     Assert.assertEquals("the resume attempts its marker once", 1, markerAttempts.get());
                     // The resume replays every row strictly above its anchor 00:01, so its output
                     // floor is one unit of the base above it.
-                    capture.assertLogged("could not write the live view checkpoint repair marker [view=lv, floorTs="
+                    events.assertLogged(LiveViewEvent.REPAIR_MARKER_WRITE_FAILED, "[view=lv, floorTs="
                             + (isNanos ? "2026-01-01T00:01:00.000000001Z" : "2026-01-01T00:01:00.000001Z") + ", error=");
                     Assert.assertEquals("no marker, no splice: the timeline retires", resetsBefore + 1, instance.getCheckpointTimelineResets());
                     assertNoRepairMarker(instance);
@@ -12266,7 +12107,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewRows(owedRootText(OWED_ROOT_ROWS, day, isNanos), DEPARTURE_ROWS_QUERY);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -12285,10 +12126,10 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 driveSeedToCompletion(job, "lv");
                 corruptNewestRootDataSegment(commitTwoRowsAboveTheNewestRoot(job, day, false));
             }
-            final LogCapture capture = restartAndRefreshCapturingLog();
-            capture.assertLogged(owedRootText("live view checkpoint restore fell back past corrupt roots, reconstructing [view=lv, "
+            final LiveViewEventRecorder events = restartAndRefreshRecordingEvents();
+            events.assertLogged(LiveViewEvent.CORRUPT_ROOTS_RESTORE_FALLBACK, owedRootText("live view checkpoint restore fell back past corrupt roots, reconstructing [view=lv, "
                     + "predecessorMaxTs=2026-01-01T00:01:00.000000Z, corruptCeilingMaxTs=2026-01-01T00:02:00.000000Z]", day, isNanos));
-            capture.assertLogged(owedRootText("reconstructed corrupt live view checkpoint roots [view=lv, "
+            events.assertLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCTED, owedRootText("reconstructed corrupt live view checkpoint roots [view=lv, "
                     + "predecessorMaxTs=2026-01-01T00:01:00.000000Z, corruptCeilingMaxTs=2026-01-01T00:02:00.000000Z, roots=", day, isNanos));
             assertViewRows(owedRootText(PAUSE_FIXTURE_ROWS, day, isNanos), DEPARTURE_ROWS_QUERY);
             assertViewMatchesRecompute(DEPARTURE_VIEW_SQL);
@@ -12303,14 +12144,14 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         assertMemoryLeak(() -> {
             seedCorruptNewestRootUnderAHigherFrontierOverALossyBase(isNanos, "('" + timestamp(70) + "', 'b', 5)");
 
-            final LogCapture capture = restartAndRefreshCapturingLog();
+            final LiveViewEventRecorder events = restartAndRefreshRecordingEvents();
             Assert.assertTrue(viewInstance().isCheckpointRecoveryBlocked());
             Assert.assertEquals(
                     "rebuild_blocked",
                     LiveViewCheckpointRecoveryPhase.routeName(viewInstance().getCheckpointRestoreRoute())
             );
             assertViewRows(owedRootText(HIGHER_FRONTIER_SEEDED_ROWS, "2026-01-01", isNanos));
-            capture.assertLogged(owedRootText(HEAL_DECLINED_ROWS + " on its frontier [view=lv, "
+            events.assertLogged(LiveViewEvent.HEAL_DECLINED_ROWS_ON_FRONTIER, owedRootText(HEAL_DECLINED_ROWS + " on its frontier [view=lv, "
                     + "frontier=2026-01-01T00:01:10.000000Z, durableRows=1, baseRows=2]", "2026-01-01", isNanos));
         });
     }
@@ -12338,7 +12179,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     engine.getTableSequencerAPI().lastTxn(engine.verifyTableName("base")),
                     viewInstance().getLastProcessedSeqTxn()
             );
-            final LogCapture capture = restartAndRefreshCapturingLog();
+            final LiveViewEventRecorder events = restartAndRefreshRecordingEvents();
             try (LiveViewRefreshJob resumed = new LiveViewRefreshJob(0, engine, 1)) {
                 commitAndRefresh(resumed, "('2026-01-01T02:00:20.000000Z', 'a', 8)");
                 driveRefreshToQuiescence(resumed);
@@ -12352,9 +12193,9 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     LiveViewCheckpointRecoveryPhase.routeName(viewInstance().getCheckpointRestoreRoute())
             );
             assertViewRows(owedRootText(LOST_ROW_INTERVAL_SEEDED_ROWS, "2026-01-01", isNanos));
-            capture.assertLogged(owedRootText(HEAL_DECLINED_ROWS + " [view=lv, lowTsExclusive=2026-01-01T00:00:30.000000Z, "
+            events.assertLogged(LiveViewEvent.HEAL_DECLINED_ROWS, owedRootText(HEAL_DECLINED_ROWS + " [view=lv, lowTsExclusive=2026-01-01T00:00:30.000000Z, "
                     + "highTsInclusive=2026-01-01T02:00:00.000000Z, durableRows=3, baseRows=2]", "2026-01-01", isNanos));
-            capture.assertNotLogged("reconstructed corrupt live view checkpoint roots");
+            events.assertNotLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCTED);
         });
     }
 
@@ -12383,7 +12224,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 corruptNewestRootDataSegment(viewInstance());
             }
 
-            final LogCapture capture = restartAndRefreshCapturingLog();
+            final LiveViewEventRecorder events = restartAndRefreshRecordingEvents();
             try (LiveViewRefreshJob resumed = new LiveViewRefreshJob(0, engine, 1)) {
                 commitAndRefresh(resumed, "('2026-01-01T02:00:20.000000Z', 'a', 9)");
                 driveRefreshToQuiescence(resumed);
@@ -12399,9 +12240,9 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     2026-01-01T01:59:50.000000Z\ta\t7.0
                     2026-01-01T02:00:10.000000Z\ta\t15.0
                     """);
-            capture.assertLogged(owedRootText(HEAL_DECLINED_ROWS + " on a timestamp [view=lv, "
+            events.assertLogged(LiveViewEvent.HEAL_DECLINED_ROWS_ON_TIMESTAMP, owedRootText(HEAL_DECLINED_ROWS + " on a timestamp [view=lv, "
                     + "timestamp=2026-01-01T01:59:50.000000Z, durableRows=1, baseRows=0]", "2026-01-01", isNanos));
-            capture.assertNotLogged("reconstructed corrupt live view checkpoint roots");
+            events.assertNotLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCTED);
         });
     }
 
@@ -12429,11 +12270,11 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertCheckpointLadder(viewInstance(), isNanos, firstRootTs + " -> 1\n" + boundaryTs + " -> 2\n");
                 assertNoRefreshFaults("lv");
             }
-            final LogCapture capture = restartAndRefreshCapturingLog();
+            final LiveViewEventRecorder events = restartAndRefreshRecordingEvents();
             assertRestoredFromTimeline("lv");
             Assert.assertEquals(
                     1,
-                    capture.countOccurrences("restored live view from checkpoint timeline [view=lv, generation=2, checkpointId=1, "
+                    events.count(LiveViewEvent.TIMELINE_RESTORED, "[view=lv, generation=2, checkpointId=1, "
                             + "boundary=" + boundaryTs + ", frontier=" + frontierTs + ", baseSeqTxn=3, replayedRows=1]")
             );
             assertViewRows(
@@ -12473,8 +12314,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 return super.openRW(name, opts);
             }
         };
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(ff, () -> {
                 createHeadMissDepartureView(isNanos);
@@ -12486,8 +12327,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     isArmed.set(true);
                     commitDeparture(job, "('2026-01-01T00:59:00.000000Z', 'a', -1.0)");
                     Assert.assertEquals(1, refusedReads.get());
-                    capture.drain();
-                    capture.assertLogged(owedRootText(
+                    events.assertLogged(LiveViewEvent.ROOT_AT_FRONTIER_UNREADABLE, owedRootText(
                             "could not read the live view checkpoint root at the frontier [view=lv, frontier=2026-01-01T00:56:00.000000Z, error=",
                             "2026-01-01",
                             isNanos
@@ -12507,7 +12347,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertViewMatchesRecompute(HEAD_MISS_DEPARTURE_VIEW_SQL);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -12522,8 +12362,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final String day = "2026-01-01";
         final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createHeadMissDepartureView(isNanos);
@@ -12545,14 +12385,13 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                         owedRootText(HEAD_MISS_OWED_ROOT_HISTORY_FLOOR, day, isNanos)
                 );
             });
-            capture.drain();
             Assert.assertEquals(
                     1,
-                    capture.countOccurrences(owedRootText("live view O3 repair kept its repair marker, no root at the frontier [view=lv, "
+                    events.count(LiveViewEvent.O3_REPAIR_MARKER_KEPT, owedRootText("live view O3 repair kept its repair marker, no root at the frontier [view=lv, "
                             + "frontier=2026-01-01T00:55:00.000000Z, spliceHeadRootMaxTs=2026-01-01T00:50:00.000000Z]", day, isNanos))
             );
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -12562,18 +12401,17 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
      * naming the frontier 00:04 and the splice's newest root 00:02 in the view's own unit.
      */
     private void assertOwedResumeSealFaultLogsTheKeptMarkerOnce(boolean isNanos) throws Exception {
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertOwedResumeSealFaultBlocksTheRestarts(LiveViewCheckpointDiskFullFault.OP_ALLOCATE, isNanos, false, true);
-            capture.drain();
             Assert.assertEquals(
                     1,
-                    capture.countOccurrences(owedRootText("live view O3 repair kept its repair marker, no root at the frontier [view=lv, "
+                    events.count(LiveViewEvent.O3_REPAIR_MARKER_KEPT, owedRootText("live view O3 repair kept its repair marker, no root at the frontier [view=lv, "
                             + "frontier=2026-01-01T00:04:00.000000Z, spliceHeadRootMaxTs=2026-01-01T00:02:00.000000Z]", "2026-01-01", isNanos))
             );
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -12652,7 +12490,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final String day = "2026-01-01";
         final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView(isNanos);
@@ -12661,18 +12499,16 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     final LiveViewInstance instance = commitTwoRowsAboveTheNewestRoot(job);
                     final long sealFailuresBefore = instance.getCheckpointSealFailures();
                     final long resetsBefore = instance.getCheckpointTimelineResets();
-                    capture.start();
+                    events.start();
                     final long generationBefore = departAtTheThirdFailureInARow(job, fault, instance, isNanos, isPublicationFault);
-                    capture.drain();
-                    capture.stop();
-                    capture.assertLogged("live view checkpoint seal keeps failing, keeping the timeline and backing off "
-                            + "[view=lv, consecutiveFailures=3, backoffMicros=60000000]");
+                    events.stop();
+                    events.assertLogged(LiveViewEvent.SEAL_FAILING_KEEPING_TIMELINE, "[view=lv, consecutiveFailures=3, backoffMicros=60000000]");
                     Assert.assertEquals(
                             1,
-                            capture.countOccurrences(owedRootText("live view O3 repair kept its repair marker, no root at the frontier "
+                            events.count(LiveViewEvent.O3_REPAIR_MARKER_KEPT, owedRootText("live view O3 repair kept its repair marker, no root at the frontier "
                                     + "[view=lv, frontier=2026-01-01T00:03:00.000000Z, spliceHeadRootMaxTs=2026-01-01T00:02:00.000000Z]", day, isNanos))
                     );
-                    Assert.assertEquals(0, capture.countOccurrences("retiring the timeline"));
+                    Assert.assertEquals(0, (events.count(LiveViewEvent.SEAL_FAILING_RETIRING_TIMELINE) + events.count(LiveViewEvent.ROW_COUNT_MISMATCH_TIMELINE_RETIRED) + events.count(LiveViewEvent.O3_HEAD_MISS_NO_ROW_NO_ROOT_RETIRED)));
 
                     final long declinesBefore = job.getStatsForTest().get(LiveViewRefreshStats.SEAL_ABOVE_DURABLE_FRONTIER_DECLINE_COUNT);
                     armTheSealFault(job, fault, isPublicationFault);
@@ -12719,7 +12555,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 }
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -13033,8 +12869,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         final String rows = owedRootText(OWED_ROOT_ROWS, day, isNanos);
         final String historyFloor = owedRootText(OWED_ROOT_HISTORY_FLOOR, day, isNanos);
         final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView(isNanos);
@@ -13061,15 +12897,13 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     Assert.assertEquals("the second splice never published", generationBefore + 1, generation(instance));
                     assertMarkerNames(generationBefore + 1);
                 }
-                capture.drain();
-                capture.assertLogged(runtimeRestoreDeclinedOverTheMarker(MID_DRAIN_CAUSE));
+                events.assertLogged(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING, runtimeRestoreDeclinedOverTheMarker(MID_DRAIN_CAUSE));
                 assertViewRows(rows, DEPARTURE_ROWS_QUERY);
                 assertRestartsBlockedByTheRepairMarker(rows, historyFloor);
-                capture.drain();
-                capture.assertNotLogged(GUARD_STAND_DOWN);
+                events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -13088,8 +12922,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
     ) throws Exception {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         final RepairMarkerOpenFault fault = new RepairMarkerOpenFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
@@ -13123,8 +12957,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     assertNoRefreshFaults("lv");
                     assertViewRows(OWED_ROOT_SECOND_LATE_ROW_ROWS, DEPARTURE_ROWS_QUERY);
                 }
-                capture.drain();
-                capture.assertLogged(expectedLog);
+                events.assertLogged(expectedLog);
                 for (int restart = 0; restart < 2; restart++) {
                     restartAndRefresh();
                     assertRestoredFromTimeline("lv");
@@ -13132,7 +12965,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 }
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -13455,11 +13288,11 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
             String... unconsumedCommits
     ) throws Exception {
         seedALostRowAmongUnconsumedRowsInItsInterval(isNanos, VIEW_SQL, null, unconsumedCommits);
-        final LogCapture capture = restartAndRefreshCapturingLog();
+        final LiveViewEventRecorder events = restartAndRefreshRecordingEvents();
         if (declineLine != null) {
-            capture.assertLogged(owedRootText(declineLine, "2026-01-01", isNanos));
+            events.assertLogged(owedRootText(declineLine, "2026-01-01", isNanos));
         }
-        capture.assertNotLogged("reconstructed corrupt live view checkpoint roots");
+        events.assertNotLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCTED);
         try (LiveViewRefreshJob resumed = new LiveViewRefreshJob(0, engine, 1)) {
             commitAndRefresh(resumed, "('2026-01-01T02:00:20.000000Z', 'a', 8)");
             driveRefreshToQuiescence(resumed);
@@ -14492,19 +14325,18 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         }
     }
 
-    // Restarts as restartAndRefresh does, with the log captured, so a case whose outcome several
-    // checks can produce asserts the one that fired. The capture stops before it returns, and keeps
-    // what it captured for the assertions.
-    private LogCapture restartAndRefreshCapturingLog() {
-        final LogCapture capture = new LogCapture();
-        capture.start();
+    // Restarts as restartAndRefresh does, recording the live view events, so a case whose outcome
+    // several checks can produce asserts the one that fired. The recorder stops before it returns,
+    // and keeps what it recorded for the assertions.
+    private LiveViewEventRecorder restartAndRefreshRecordingEvents() {
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             restartAndRefresh();
-            capture.drain();
         } finally {
-            capture.stop();
+            events.stop();
         }
-        return capture;
+        return events;
     }
 
     // A RANGE view over a base partitioned by hour, whose newest root at 02:00:00 sits under an

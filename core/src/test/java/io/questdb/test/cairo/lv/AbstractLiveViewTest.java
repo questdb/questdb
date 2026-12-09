@@ -63,7 +63,6 @@ import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactor
 import io.questdb.griffin.engine.lv.LiveViewRecordCursor;
 import io.questdb.griffin.engine.lv.LiveViewRecordCursorFactory;
 import io.questdb.griffin.engine.window.WindowFunction;
-import io.questdb.log.LogFactory;
 import io.questdb.mp.Job;
 import io.questdb.std.Chars;
 import io.questdb.std.LongList;
@@ -1214,29 +1213,18 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
     }
 
     // Removes the filter installSeedFilter installs, which would otherwise answer test_latched_counter() in the
-    // next test of the JVM. A hook of its own name, like the two below, so a subclass overriding tearDown()
+    // next test of the JVM. A hook of its own name, like the one below, so a subclass overriding tearDown()
     // without calling super cannot skip it.
     @After
     public void clearSeedFilter() {
         TestLatchedCounterFunctionFactory.reset(null);
     }
 
-    // A stalled stdout backs the async log ring up, and a full ring drops every record that
-    // does not wait for a slot. Hosted CI agents stall it for seconds at a time, which dropped
-    // the refresh job lines tests assert through LogCapture. A guaranteed logger waits instead.
-    // LiveViewCheckpointLifecycle, whose purge sweep runs inside the refresh job's seals, gets
-    // the same logger mode. Both hooks carry their own names, so a subclass overriding setUp()
-    // or tearDown() without calling super cannot skip them.
-    @Before
-    public void enableGuaranteedRefreshJobLogging() {
-        if (isRefreshJobLoggingGuaranteed()) {
-            LogFactory.enableGuaranteedLogging(LiveViewRefreshJob.class, LiveViewCheckpointLifecycle.class);
-        }
-    }
-
+    // A recorder a failed test did not stop would keep recording into the next test. The hook
+    // carries its own name, so a subclass overriding tearDown() without calling super cannot skip it.
     @After
-    public void restoreRefreshJobLogging() {
-        LogFactory.disableGuaranteedLogging(LiveViewRefreshJob.class, LiveViewCheckpointLifecycle.class);
+    public void stopLiveViewEventRecorders() {
+        LiveViewEventRecorder.stopAll();
     }
 
     @Before
@@ -1778,17 +1766,6 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
      * exists to prevent.
      */
     protected boolean isMillisecondClockSimulated() {
-        return true;
-    }
-
-    /**
-     * Whether {@link LiveViewRefreshJob} and {@link LiveViewCheckpointLifecycle} log through a
-     * guaranteed logger for the test. A guaranteed record waits for a ring slot, so while stdout
-     * stalls the refresh job stalls with it. A suite that asserts no refresh job lines and runs
-     * refresh workers under a liveness deadline overrides this to return false, keeping a stdout
-     * stall out of its refresh workers.
-     */
-    protected boolean isRefreshJobLoggingGuaranteed() {
         return true;
     }
 

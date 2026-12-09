@@ -185,7 +185,7 @@ public final class LiveViewCheckpointRepairSession implements QuietCloseable {
                 // half-restored accumulators. settleRepairRuntime() takes the same position on the
                 // settled path, where it can set windowStateDirty and rethrow directly.
                 isWindowStateRestoreFailed = true;
-                LOG.critical().$("could not restore the window state of an abandoned live view repair [error=")
+                LiveViewEvent.ABANDONED_REPAIR_WINDOW_STATE_RESTORE_FAILED.critical(LOG).$("could not restore the window state of an abandoned live view repair [error=")
                         .$(t).I$();
             }
         }

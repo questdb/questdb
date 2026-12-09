@@ -50,6 +50,7 @@ import io.questdb.cairo.lv.LiveViewCheckpointTimelineEntry;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineReader;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineStoreReader;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineStoreWriter;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewFunctionSnapshot;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
@@ -58,6 +59,7 @@ import io.questdb.cairo.lv.LiveViewWindow;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.engine.window.WindowFunction;
+import io.questdb.log.LogLevel;
 import io.questdb.std.Chars;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
@@ -74,7 +76,6 @@ import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.std.TestFilesFacadeImpl;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
 import org.junit.After;
@@ -1199,10 +1200,10 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
         // and the tracker refuses it with the error it raises for any allocation over the limit.
         final CaptureStagingBreach ff = new CaptureStagingBreach();
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_REFRESH_MEMORY_LIMIT_BYTES, CAPTURE_BREACH_REFRESH_MEMORY_LIMIT_BYTES);
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         assertMemoryLeak(ff, () -> {
             createWideRangeView();
-            capture.start();
+            events.start();
             try {
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                     final LiveViewInstance instance = buildHistory(job);
@@ -1235,11 +1236,10 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
                             instance.getLastProcessedSeqTxn()
                     );
                 }
-                capture.drain();
-                capture.assertLogged("live view restored its runtime from the checkpoint timeline [view=lv, cause=mid-drain refresh failure");
-                capture.assertLogged("live view exceeded its refresh memory limit, invalidating [view=lv");
+                events.assertLogged(LiveViewEvent.RUNTIME_RESTORED, "[view=lv, cause=mid-drain refresh failure");
+                events.assertLogged(LiveViewEvent.REFRESH_MEMORY_LIMIT_EXCEEDED, "[view=lv");
             } finally {
-                capture.stop();
+                events.stop();
             }
 
             // Nothing of the abandoned repair reached the output: the newest row is still the
@@ -1270,10 +1270,10 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_FLUSH_RETRY_MAX, CAPTURE_FAULT_RETRY_MAX);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_FLUSH_RETRY_MAX_DURATION_MICROS, CAPTURE_FAULT_RETRY_MAX_DURATION_MICROS);
         final CaptureStagingFault ff = new CaptureStagingFault();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         assertMemoryLeak(ff, () -> {
             createWideRangeView();
-            capture.start();
+            events.start();
             try {
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                     final LiveViewInstance instance = buildHistory(job);
@@ -1304,18 +1304,14 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
                             instance.getLastProcessedSeqTxn()
                     );
                 }
-                capture.drain();
-                capture.assertLogged("live view restored its runtime from the checkpoint timeline [view=lv, cause=mid-drain refresh failure");
-                capture.assertLoggedRE("E i\\.q\\.c\\.l\\.LiveViewRefreshJob live view refresh failed, window state recovered, retrying "
-                        + "\\[view=lv, retryCount=0, elapsedUs=0, " + CAPTURE_FAULT_ERROR_RE);
+                events.assertLogged(LiveViewEvent.RUNTIME_RESTORED, "[view=lv, cause=mid-drain refresh failure");
+                events.assertLoggedRE(LiveViewEvent.REFRESH_FAILED_WINDOW_STATE_RECOVERED, LogLevel.ERROR, "\\[view=lv, retryCount=0, elapsedUs=0, " + CAPTURE_FAULT_ERROR_RE);
                 final int chargedTurns = refreshRetryTurnsUntilDurationExhausts(CAPTURE_FAULT_RETRY_MAX_DURATION_MICROS);
-                capture.assertLoggedRE("E i\\.q\\.c\\.l\\.LiveViewRefreshJob live view refresh failed, window state recovered, retrying "
-                        + "\\[view=lv, retryCount=0, elapsedUs=" + refreshRetryStreakMicros(chargedTurns - 1) + ", "
+                events.assertLoggedRE(LiveViewEvent.REFRESH_FAILED_WINDOW_STATE_RECOVERED, LogLevel.ERROR, "\\[view=lv, retryCount=0, elapsedUs=" + refreshRetryStreakMicros(chargedTurns - 1) + ", "
                         + CAPTURE_FAULT_ERROR_RE);
-                capture.assertLoggedRE("C i\\.q\\.c\\.l\\.LiveViewRefreshJob live view refresh budget exhausted, invalidating "
-                        + "\\[view=lv, retryCount=0, elapsedUs=" + refreshRetryStreakMicros(chargedTurns) + ", " + CAPTURE_FAULT_ERROR_RE);
+                events.assertLoggedRE(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED, LogLevel.CRITICAL, "\\[view=lv, retryCount=0, elapsedUs=" + refreshRetryStreakMicros(chargedTurns) + ", " + CAPTURE_FAULT_ERROR_RE);
             } finally {
-                capture.stop();
+                events.stop();
             }
 
             // Nothing of the abandoned repairs reached the output: the newest row is still the
@@ -1374,10 +1370,10 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_FLUSH_RETRY_MAX, CAPTURE_FAULT_RETRY_MAX);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_FLUSH_RETRY_MAX_DURATION_MICROS, Micros.HOUR_MICROS);
         final CaptureStagingFault ff = new CaptureStagingFault();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         assertMemoryLeak(ff, () -> {
             createWideRangeView();
-            capture.start();
+            events.start();
             try {
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                     final LiveViewInstance instance = buildHistory(job);
@@ -1400,13 +1396,11 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
                     Assert.assertEquals(Numbers.LONG_NULL, instance.getFlushRetryStartUs());
                     Assert.assertTrue("the view must apply the late commit", instance.getLastProcessedSeqTxn() > processedBefore);
                 }
-                capture.drain();
-                capture.assertLoggedRE("E i\\.q\\.c\\.l\\.LiveViewRefreshJob live view refresh failed, window state recovered, retrying "
-                        + "\\[view=lv, retryCount=0, elapsedUs=\\d+, " + CAPTURE_FAULT_ERROR_RE);
-                capture.assertNotLogged("retrying [view=lv, retryCount=1");
-                capture.assertNotLogged("live view refresh budget exhausted");
+                events.assertLoggedRE(LiveViewEvent.REFRESH_FAILED_WINDOW_STATE_RECOVERED, LogLevel.ERROR, "\\[view=lv, retryCount=0, elapsedUs=\\d+, " + CAPTURE_FAULT_ERROR_RE);
+                events.assertNotLogged(LiveViewEvent.REFRESH_FAILED_WINDOW_STATE_RECOVERED, "[view=lv, retryCount=1");
+                events.assertNotLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_SEED_RESUME, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_REFUSED_RESTORE, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_FAILED_RESTORE);
             } finally {
-                capture.stop();
+                events.stop();
             }
 
             assertQuery("SELECT ts, sym, s FROM lv ORDER BY ts")
@@ -1816,8 +1810,8 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
         // head miss too, which the bound declines as well.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_MAX_CHAINED_BOUNDARIES, 0);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, FRONTIER_ROOT_CHECKPOINT_ROWS);
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(() -> {
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
@@ -1837,14 +1831,11 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
                 assertRestoredFromTimeline("lv");
                 assertFrontierRootRows(FRONTIER_ROOT_ROWS_AFTER_THE_LATE_ROW, false);
             });
-            capture.drain();
-            capture.assertLogged("live view O3 head miss declined the checkpoint splice, truncating instead "
-                    + "[view=lv, boundaries=1, max=0, outputLowTs=2026-01-02T09:00:00.000000Z]");
-            capture.assertLogged("live view O3 head miss declined the checkpoint splice, truncating instead "
-                    + "[view=lv, boundaries=1, max=0, outputLowTs=2026-01-02T09:10:00.000000Z]");
-            capture.assertNotLogged(" C i.q.c.l.");
+            events.assertLogged(LiveViewEvent.O3_HEAD_MISS_SPLICE_DECLINED, "[view=lv, boundaries=1, max=0, outputLowTs=2026-01-02T09:00:00.000000Z]");
+            events.assertLogged(LiveViewEvent.O3_HEAD_MISS_SPLICE_DECLINED, "[view=lv, boundaries=1, max=0, outputLowTs=2026-01-02T09:10:00.000000Z]");
+            events.assertNotLoggedAtLevel(LogLevel.CRITICAL);
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -1855,8 +1846,8 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
         // the next day.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_PER_SEGMENT_ENABLED, "false");
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, FRONTIER_ROOT_CHECKPOINT_ROWS);
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(() -> {
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
@@ -1907,10 +1898,9 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
                 assertRestoredFromTimeline("lv");
                 assertFrontierRootRows(rows, false);
             });
-            capture.drain();
-            capture.assertNotLogged(" C i.q.c.l.");
+            events.assertNotLoggedAtLevel(LogLevel.CRITICAL);
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -1920,8 +1910,8 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
         // re-versions the root counting the tie, and the closing seal, whose batch reaches back to T,
         // replaces it with the frontier's own root.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, FRONTIER_ROOT_CHECKPOINT_ROWS);
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(() -> {
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
@@ -1957,10 +1947,9 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
                 assertRestoredFromTimeline("lv");
                 assertFrontierRootRows(rows, false);
             });
-            capture.drain();
-            capture.assertNotLogged(" C i.q.c.l.");
+            events.assertNotLoggedAtLevel(LogLevel.CRITICAL);
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -1987,8 +1976,8 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
         // of c at 12:00 as well, so the head miss from T's day is the cheaper repair. The splice
         // re-versions the root at T and leaves the one below R as the seed sealed it.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, FRONTIER_ROOT_CHECKPOINT_ROWS);
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(() -> {
                 execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -2056,13 +2045,12 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
                 assertRestoredFromTimeline("lv");
                 assertFrontierRootRows(rows, false);
             });
-            capture.drain();
             // The late row's resume anchored on the root at T, checkpoint 1, not the one below it.
-            capture.assertLoggedRE("live view O3 resume replay completed \\[view=lv, advanceTo=\\d+, anchorCheckpointId=1, anchorMaxTs="
+            events.assertLoggedRE(LiveViewEvent.O3_RESUME_REPLAY_COMPLETED, "\\[view=lv, advanceTo=\\d+, anchorCheckpointId=1, anchorMaxTs="
                     + ts(FRONTIER_ROOT_TS) + ",");
-            capture.assertNotLogged(" C i.q.c.l.");
+            events.assertNotLoggedAtLevel(LogLevel.CRITICAL);
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -2073,8 +2061,8 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
         // empty ring, the base holding no row in [R - W, T].
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, FRONTIER_ROOT_CHECKPOINT_ROWS);
         final String rangeSum = "sum(x) OVER (PARTITION BY sym ORDER BY ts RANGE BETWEEN '1' HOUR PRECEDING AND CURRENT ROW) AS s";
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(() -> {
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
@@ -2110,10 +2098,9 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
                 assertRestoredFromTimeline("lv");
                 assertFrontierRootRows(FRONTIER_ROOT_ROWS_AFTER_THE_LATE_ROW, false);
             });
-            capture.drain();
-            capture.assertNotLogged(" C i.q.c.l.");
+            events.assertNotLoggedAtLevel(LogLevel.CRITICAL);
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -2124,8 +2111,8 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
         // re-versions the root at T, which sits above that frontier, so the frontier truncate drops it
         // and the seal puts the frontier's own root on the state derived there.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, FRONTIER_ROOT_CHECKPOINT_ROWS);
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(() -> {
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
@@ -2153,10 +2140,9 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
                 assertRestoredFromTimeline("lv");
                 assertFrontierRootRows(rows, false);
             });
-            capture.drain();
-            capture.assertNotLogged(" C i.q.c.l.");
+            events.assertNotLoggedAtLevel(LogLevel.CRITICAL);
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -2194,9 +2180,9 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
         // turn repeats the head miss, which re-versions the root.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, FRONTIER_ROOT_CHECKPOINT_ROWS);
         final CaptureStagingFault ff = new CaptureStagingFault();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         assertMemoryLeak(ff, () -> {
-            capture.start();
+            events.start();
             try {
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                     final LiveViewInstance instance = seedFrontierRoot(job, "TIMESTAMP", "", anchoredFrontierRootView(""), FRONTIER_ROOT_TIE);
@@ -2238,13 +2224,11 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
                     Assert.assertEquals("one charged turn", 1, instance.getRefreshFaultCount());
                 }
                 assertFrontierRootRows(FRONTIER_ROOT_ROWS_AFTER_THE_LATE_ROW, false);
-                capture.drain();
-                capture.assertLogged("live view restored its runtime from the checkpoint timeline [view=lv, cause=mid-drain refresh failure");
-                capture.assertLoggedRE("E i\\.q\\.c\\.l\\.LiveViewRefreshJob live view refresh failed, window state recovered, retrying "
-                        + "\\[view=lv, retryCount=0, elapsedUs=0, " + CAPTURE_FAULT_ERROR_RE);
-                capture.assertNotLogged(" C i.q.c.l.");
+                events.assertLogged(LiveViewEvent.RUNTIME_RESTORED, "[view=lv, cause=mid-drain refresh failure");
+                events.assertLoggedRE(LiveViewEvent.REFRESH_FAILED_WINDOW_STATE_RECOVERED, LogLevel.ERROR, "\\[view=lv, retryCount=0, elapsedUs=0, " + CAPTURE_FAULT_ERROR_RE);
+                events.assertNotLoggedAtLevel(LogLevel.CRITICAL);
             } finally {
-                capture.stop();
+                events.stop();
             }
         });
     }
@@ -5005,8 +4989,8 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
      */
     private void assertTheFilteredFrontierRootCountsItsTie(boolean isReplayedRowByRow) throws Exception {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, FRONTIER_ROOT_CHECKPOINT_ROWS);
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(() -> {
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
@@ -5057,10 +5041,9 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
                         "SELECT ts, sym, x, s FROM lv ORDER BY ts, sym"
                 );
             });
-            capture.drain();
-            capture.assertNotLogged(" C i.q.c.l.");
+            events.assertNotLoggedAtLevel(LogLevel.CRITICAL);
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -5084,8 +5067,8 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
     ) throws Exception {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, FRONTIER_ROOT_CHECKPOINT_ROWS);
         final boolean isNanos = "TIMESTAMP_NS".equals(timestampType);
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(() -> {
                 LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1);
@@ -5136,10 +5119,9 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
                 assertRestoredFromTimeline("lv");
                 assertFrontierRootRows(FRONTIER_ROOT_ROWS_AFTER_THE_LATE_ROW, isNanos);
             });
-            capture.drain();
-            capture.assertNotLogged(" C i.q.c.l.");
+            events.assertNotLoggedAtLevel(LogLevel.CRITICAL);
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -5157,8 +5139,8 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
         final String oracle = "SELECT ts, sym, x, rank() OVER (PARTITION BY sym, timestamp_floor('d', ts) ORDER BY ts) AS r, "
                 + "lag(x) OVER (PARTITION BY sym, timestamp_floor('d', ts) ORDER BY ts) AS l FROM base ORDER BY ts, sym";
         final String view = "SELECT ts, sym, x, r, l FROM lv ORDER BY ts, sym";
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(() -> {
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
@@ -5191,13 +5173,12 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
                 assertRestoredFromTimeline("lv");
                 assertSqlCursors(oracle, view);
             });
-            capture.drain();
             if (!isKept) {
-                capture.assertLogged(declineLog);
+                events.assertLogged(LiveViewEvent.O3_HEAD_MISS_SPLICE_DECLINED, declineLog);
             }
-            capture.assertNotLogged(" C i.q.c.l.");
+            events.assertNotLoggedAtLevel(LogLevel.CRITICAL);
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
