@@ -1361,14 +1361,21 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             if (currentDefinition == null) {
                 throw CairoException.nonCritical().put("could not find definition [view=").put(viewToken.getTableName()).put(']');
             }
+            final MatViewState state = engine.getMatViewStateStore().getViewState(viewToken);
             if (!info.isBaseTableChange() && !Chars.equalsIgnoreCase(info.getBaseTableName(), currentDefinition.getBaseTableName())) {
+                if (state != null) {
+                    state.recordSkippedColumnMappingDefinition(seqTxn);
+                }
                 LOG.info().$("skipping stale materialized view definition, its base table is no longer the view's [view=").$(viewToken)
                         .$(", seqTxn=").$(seqTxn)
                         .$(", eventBaseTable=").$safe(info.getBaseTableName())
                         .$(", baseTable=").$safe(currentDefinition.getBaseTableName())
                         .I$();
             } else {
-                writer.setMatViewSql(currentDefinition, Chars.toString(info.getBaseTableName()), Chars.toString(info.getMatViewSql()));
+                writer.setMatViewSql(currentDefinition, Chars.toString(info.getBaseTableName()), Chars.toString(info.getMatViewSql()), seqTxn);
+                if (state != null) {
+                    state.recordAppliedColumnMappingDefinition(seqTxn);
+                }
                 LOG.info().$("applied materialized view definition [view=").$(viewToken)
                         .$(", seqTxn=").$(seqTxn)
                         .$(", baseTable=").$safe(info.getBaseTableName())
@@ -1386,7 +1393,6 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             }
             // The refreshes that deferred on the event, and a FULL that parked on it, can run now. They are woken here,
             // before the rest of the batch, which can fail, or end without the batch end's redelivery.
-            final MatViewState state = engine.getMatViewStateStore().getViewState(viewToken);
             if (state != null) {
                 state.recordAppliedDefinitionSeqTxn(seqTxn);
                 // ends a boot claim on the event, see CairoEngine.loadMatViewUnappliedWal()

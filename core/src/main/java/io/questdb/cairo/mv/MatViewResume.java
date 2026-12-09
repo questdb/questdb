@@ -589,9 +589,11 @@ public final class MatViewResume {
             int viewNamePosition,
             MatViewSqlValidator validator
     ) throws SqlException {
-        viewState.setColumnMappingSummary(null);
+        final long definitionSeqTxn = viewDefinition.getSqlDefinitionSeqTxn();
+        final long structureVersion = viewMetadata.getMetadataVersion();
         validator.validate(viewDefinition, true, true, executionContext);
         if (!validator.isCompiled()) {
+            viewState.updateColumnMappingSummary(null, definitionSeqTxn, structureVersion);
             throw SqlException.$(viewNamePosition, "materialized view SQL does not compile, fix it with ALTER MATERIALIZED VIEW ... AS first [view=")
                     .put(viewToken.getTableName())
                     .put(", error=").put(validator.getError())
@@ -613,13 +615,18 @@ public final class MatViewResume {
                 );
             }
         } catch (CairoException e) {
+            viewState.updateColumnMappingSummary(null, definitionSeqTxn, structureVersion);
             // the mapping and cast checks, which read no table, fail with a mismatch only
             throw SqlException.$(viewNamePosition, "materialized view SQL does not match the view's columns, fix it with ALTER MATERIALIZED VIEW ... AS first [view=")
                     .put(viewToken.getTableName())
                     .put(", error=").put(e.getFlyweightMessage())
                     .put(']');
         }
-        viewState.setColumnMappingSummary(MatViewColumnMapping.summarize(queryMetadata, viewMetadata, isPositional));
+        viewState.updateColumnMappingSummary(
+                MatViewColumnMapping.summarize(queryMetadata, viewMetadata, isPositional),
+                definitionSeqTxn,
+                structureVersion
+        );
     }
 
     // The refusal of a statement that stops waiting for the view: its latch stayed busy past the statement timeout, or a

@@ -97,6 +97,9 @@ public class MatViewDefinition implements Mutable {
     private @Nullable TimeZoneRules rules;
     private long samplingInterval;
     private char samplingIntervalUnit;
+    // Not persisted. The view WAL sequencer txn of the MAT_VIEW_DEFINITION event that installed matViewSql,
+    // or -1 before any ALTER MATERIALIZED VIEW ... AS has applied in this process.
+    private long sqlDefinitionSeqTxn = -1;
     private @Nullable String timeZone;
     private @Nullable String timeZoneOffset;
     private int timerInterval;
@@ -205,6 +208,7 @@ public class MatViewDefinition implements Mutable {
         deferred = false;
         samplingInterval = 0;
         samplingIntervalUnit = 0;
+        sqlDefinitionSeqTxn = -1;
         passthrough = false;
         refreshLimitHoursOrMonths = 0;
         timerInterval = 0;
@@ -313,6 +317,10 @@ public class MatViewDefinition implements Mutable {
 
     public char getSamplingIntervalUnit() {
         return samplingIntervalUnit;
+    }
+
+    public long getSqlDefinitionSeqTxn() {
+        return sqlDefinitionSeqTxn;
     }
 
     public boolean isPassthrough() {
@@ -449,6 +457,7 @@ public class MatViewDefinition implements Mutable {
                 periodDelayUnit,
                 passthrough
         );
+        newDefinition.sqlDefinitionSeqTxn = this.sqlDefinitionSeqTxn;
         return newDefinition;
     }
 
@@ -486,6 +495,7 @@ public class MatViewDefinition implements Mutable {
                 periodDelayUnit,
                 passthrough
         );
+        newDefinition.sqlDefinitionSeqTxn = this.sqlDefinitionSeqTxn;
         return newDefinition;
     }
 
@@ -496,7 +506,7 @@ public class MatViewDefinition implements Mutable {
      * is the view's, which the statement requires of a new base, so the caller passes the view's own and never opens
      * the base table, which may be gone by then.
      */
-    public MatViewDefinition updateSql(@NotNull String baseTableName, @NotNull String matViewSql, int baseTableTimestampType) {
+    public MatViewDefinition updateSql(@NotNull String baseTableName, @NotNull String matViewSql, int baseTableTimestampType, long sqlDefinitionSeqTxn) {
         final MatViewDefinition newDefinition = new MatViewDefinition();
         newDefinition.init(
                 refreshType,
@@ -520,6 +530,7 @@ public class MatViewDefinition implements Mutable {
                 periodDelayUnit,
                 passthrough
         );
+        newDefinition.sqlDefinitionSeqTxn = sqlDefinitionSeqTxn;
         return newDefinition;
     }
 
@@ -547,6 +558,7 @@ public class MatViewDefinition implements Mutable {
                 periodDelayUnit,
                 passthrough
         );
+        newDefinition.sqlDefinitionSeqTxn = this.sqlDefinitionSeqTxn;
         return newDefinition;
     }
 
@@ -715,6 +727,7 @@ public class MatViewDefinition implements Mutable {
         // the names come from the SQL, parsed anew on first use
         this.bareSelectNames = null;
         this.baseTableName = baseTableName;
+        this.sqlDefinitionSeqTxn = -1;
         this.samplingInterval = samplingInterval;
         this.samplingIntervalUnit = samplingIntervalUnit;
         this.timeZone = timeZone;

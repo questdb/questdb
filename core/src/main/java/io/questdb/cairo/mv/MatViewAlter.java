@@ -33,8 +33,11 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.log.LogRecord;
+import io.questdb.std.Chars;
 import io.questdb.std.ObjHashSet;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * {@code ALTER MATERIALIZED VIEW v [WITH BASE b] AS (<select>)}, once the statement has validated the new SQL: it
@@ -96,7 +99,8 @@ public final class MatViewAlter {
             boolean isBaseTableChange,
             int baseTableId,
             long baseStructureVersion,
-            @NotNull MatViewColumnMapping.Summary columnMappingSummary
+            @NotNull MatViewColumnMapping.Summary columnMappingSummary,
+            long validatedStructureVersion
     ) throws SqlException {
         final MatViewStateStore stateStore = engine.getMatViewStateStore();
         final MatViewState viewState = stateStore.getViewState(viewToken);
@@ -106,8 +110,9 @@ public final class MatViewAlter {
         viewState.runAlterValidatedSeamForTesting();
 
         final long seqTxn;
+        final MatViewColumnMapping.Summary publishedSummary;
         if (isBaseTableChange) {
-            seqTxn = changeBaseTable(
+            final AlterResult result = changeBaseTable(
                     engine,
                     executionContext,
                     viewToken,
@@ -116,27 +121,38 @@ public final class MatViewAlter {
                     baseTableName,
                     matViewSql,
                     baseTableId,
-                    baseStructureVersion
+                    baseStructureVersion,
+                    columnMappingSummary,
+                    validatedStructureVersion
             );
+            seqTxn = result.seqTxn();
+            publishedSummary = result.publishedSummary();
         } else {
             try (WalWriter walWriter = engine.getWalWriter(viewToken)) {
                 seqTxn = MatViewCommitFence.appendMatViewDefinition(engine, walWriter, baseTableName, matViewSql, false, baseTableId, baseStructureVersion);
+                publishedSummary = publishAlterColumnMapping(
+                        viewState,
+                        walWriter,
+                        columnMappingSummary,
+                        validatedStructureVersion,
+                        seqTxn,
+                        baseTableName,
+                        false
+                );
             }
         }
-        // The mapping the validation built, for materialized_views() once the statement returns. It goes in only once
-        // the definition event is in the view's WAL, so that a statement refused on the way keeps the mapping of the
-        // view's SQL.
-        viewState.setColumnMappingSummary(columnMappingSummary);
         viewState.runDefinitionEventWrittenSeamForTesting();
         viewState.recordPendingDefinitionSeqTxn(seqTxn);
         viewState.alterSuccess(isBaseTableChange);
-        LOG.info().$("altered materialized view SQL [view=").$(viewToken)
+        final LogRecord log = LOG.info().$("altered materialized view SQL [view=").$(viewToken)
                 .$(", baseTable=").$safe(baseTableName)
                 .$(", baseTableChange=").$(isBaseTableChange)
-                .$(", seqTxn=").$(seqTxn)
-                .$(", unmappedViewColumns=").$safe(columnMappingSummary.getUnmappedViewColumns())
-                .$(", ignoredQueryColumns=").$safe(columnMappingSummary.getIgnoredQueryColumns())
-                .I$();
+                .$(", seqTxn=").$(seqTxn);
+        if (publishedSummary != null) {
+            log.$(", unmappedViewColumns=").$safe(publishedSummary.getUnmappedViewColumns())
+                    .$(", ignoredQueryColumns=").$safe(publishedSummary.getIgnoredQueryColumns());
+        }
+        log.I$();
     }
 
     /**
@@ -235,7 +251,7 @@ public final class MatViewAlter {
         }
     }
 
-    private static long changeBaseTable(
+    private static AlterResult changeBaseTable(
             CairoEngine engine,
             SqlExecutionContext executionContext,
             TableToken viewToken,
@@ -244,7 +260,9 @@ public final class MatViewAlter {
             String baseTableName,
             String matViewSql,
             int baseTableId,
-            long baseStructureVersion
+            long baseStructureVersion,
+            MatViewColumnMapping.Summary columnMappingSummary,
+            long validatedStructureVersion
     ) throws SqlException {
         if (viewState.isPendingFullRefresh()) {
             throw fullRefreshPending(viewToken, viewNamePosition);
@@ -281,7 +299,17 @@ public final class MatViewAlter {
                 if (hasRefreshed) {
                     viewState.markBacklogLost(MatViewBacklog.LOST_BASE_TABLE_CHANGED);
                 }
-                return MatViewCommitFence.appendMatViewDefinition(engine, walWriter, baseTableName, matViewSql, true, baseTableId, baseStructureVersion);
+                final long seqTxn = MatViewCommitFence.appendMatViewDefinition(engine, walWriter, baseTableName, matViewSql, true, baseTableId, baseStructureVersion);
+                final MatViewColumnMapping.Summary publishedSummary = publishAlterColumnMapping(
+                        viewState,
+                        walWriter,
+                        columnMappingSummary,
+                        validatedStructureVersion,
+                        seqTxn,
+                        baseTableName,
+                        true
+                );
+                return new AlterResult(seqTxn, publishedSummary);
             }
         } finally {
             // The release wakes the work that published its intent while the statement held the latch, as for RESUME.
@@ -293,6 +321,54 @@ public final class MatViewAlter {
                         .$(", ex=").$(th)
                         .I$();
             }
+        }
+    }
+
+    // Publishes the column mapping of a sequenced ALTER ... AS in the view's state, reconciling concurrent view
+    // ADD/DROP COLUMN changes against walWriter's post-sequence metadata and rejecting stale or skipped definitions.
+    private static @Nullable MatViewColumnMapping.Summary publishAlterColumnMapping(
+            MatViewState viewState,
+            WalWriter walWriter,
+            MatViewColumnMapping.Summary validatedSummary,
+            long validatedStructureVersion,
+            long seqTxn,
+            String baseTableName,
+            boolean isBaseTableChange
+    ) {
+        if (!isBaseTableChange && !Chars.equalsIgnoreCase(baseTableName, viewState.getViewDefinition().getBaseTableName())) {
+            return null;
+        }
+        viewState.runAlterDefinitionSequencedSeamForTesting();
+        long structureVersion = walWriter.getMetadata().getMetadataVersion();
+        MatViewColumnMapping.Summary summary = structureVersion == validatedStructureVersion
+                ? validatedSummary
+                : MatViewColumnMapping.resummarize(validatedSummary, walWriter.getMetadata());
+        while (true) {
+            final int status = viewState.publishAlterColumnMappingSummary(summary, seqTxn, structureVersion);
+            if (status == MatViewState.ALTER_MAPPING_PUBLISHED) {
+                return summary;
+            }
+            if (status == MatViewState.ALTER_MAPPING_SUPERSEDED) {
+                return null;
+            }
+            final long nextStructureVersion;
+            try {
+                walWriter.goActive();
+                nextStructureVersion = walWriter.getMetadata().getMetadataVersion();
+            } catch (Throwable th) {
+                LOG.info().$("could not refresh materialized view metadata after ALTER ... AS [view=").$(walWriter.getTableToken())
+                        .$(", seqTxn=").$(seqTxn)
+                        .$(", ex=").$(th)
+                        .I$();
+                viewState.clearColumnMappingSummaryForAlterFallback(seqTxn);
+                return null;
+            }
+            if (nextStructureVersion <= structureVersion) {
+                viewState.clearColumnMappingSummaryForAlterFallback(seqTxn);
+                return null;
+            }
+            structureVersion = nextStructureVersion;
+            summary = MatViewColumnMapping.resummarize(validatedSummary, walWriter.getMetadata());
         }
     }
 
@@ -331,5 +407,8 @@ public final class MatViewAlter {
         if (engine.isRoleSwitchWaitingForCurrentReadHold()) {
             throw MatViewResume.busy(viewToken, viewNamePosition);
         }
+    }
+
+    private record AlterResult(long seqTxn, @Nullable MatViewColumnMapping.Summary publishedSummary) {
     }
 }

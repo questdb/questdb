@@ -5550,9 +5550,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
      * The view's own designated timestamp type stands for the base table's, which the statement requires to match, so
      * the base table is never opened.
      */
-    public void setMatViewSql(@NotNull MatViewDefinition oldDefinition, @NotNull String baseTableName, @NotNull String matViewSql) {
+    public void setMatViewSql(@NotNull MatViewDefinition oldDefinition, @NotNull String baseTableName, @NotNull String matViewSql, long seqTxn) {
         assert tableToken.isMatView();
-        final MatViewDefinition newDefinition = oldDefinition.updateSql(baseTableName, matViewSql, metadata.getTimestampType());
+        final MatViewDefinition newDefinition = oldDefinition.updateSql(baseTableName, matViewSql, metadata.getTimestampType(), seqTxn);
         updateMatViewDefinition(newDefinition);
     }
 
@@ -5888,6 +5888,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             // suspension, see MatViewState.recordAppliedDefinitionSeqTxn().
             final MatViewState viewState = engine.getMatViewStateStore().getViewState(tableToken);
             if (viewState != null) {
+                viewState.recordSkippedColumnMappingDefinition(seqTxn);
                 viewState.recordAppliedDefinitionSeqTxn(seqTxn);
                 // a SET REFRESH LIMIT skipped here never applies, see MatViewState.isBackfillOpening()
                 viewState.recordWalAppliedSeqTxn(seqTxn);

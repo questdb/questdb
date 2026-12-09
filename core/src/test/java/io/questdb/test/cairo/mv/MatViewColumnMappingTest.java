@@ -1463,6 +1463,46 @@ public class MatViewColumnMappingTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testResummarize() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE v (ts TIMESTAMP, Price DOUBLE, gone INT, Extra INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("ALTER TABLE v DROP COLUMN gone");
+            try (
+                    RecordCursorFactory queryFactory = select("SELECT timestamp_sequence('2024-01-01', 3_600_000_000) AS ts, 1.0 AS price, 2 AS gone, 3 AS ignored_col FROM long_sequence(1)");
+                    TableWriter writer = getWriter("v")
+            ) {
+                final RecordMetadata viewMeta = writer.getMetadata();
+
+                // null summary -> null
+                Assert.assertNull(MatViewColumnMapping.resummarize(null, viewMeta));
+
+                // positional summary (queryColumnNames == null) -> null
+                Assert.assertNull(MatViewColumnMapping.resummarize(MatViewColumnMapping.Summary.EMPTY, viewMeta));
+
+                // name-mapped summary resummarized against live view metadata:
+                // - case-insensitive match: query 'price' matches view 'Price'
+                // - dropped-column negative-type slot 'gone' is ignored by view -> reported in ignoredQueryColumns
+                // - 'Extra' is unmapped view column, 'ignored_col' is ignored query column
+                final MatViewColumnMapping.Summary initial = MatViewColumnMapping.summarize(queryFactory.getMetadata(), viewMeta, null);
+                final MatViewColumnMapping.Summary resummarized = MatViewColumnMapping.resummarize(initial, viewMeta);
+                Assert.assertNotNull(resummarized);
+                Assert.assertEquals("Extra", resummarized.getUnmappedViewColumns());
+                Assert.assertEquals("gone,ignored_col", resummarized.getIgnoredQueryColumns());
+
+                // Exact match (empty unmapped and empty ignored)
+                try (RecordCursorFactory exactQuery = select("SELECT timestamp_sequence('2024-01-01', 3_600_000_000) AS ts, 1.0 AS PRICE, 2 AS extra FROM long_sequence(1)")) {
+                    final MatViewColumnMapping.Summary exactInitial = MatViewColumnMapping.summarize(exactQuery.getMetadata(), viewMeta, "pending_col");
+                    Assert.assertEquals("pending_col", exactInitial.getUnmappedViewColumns());
+                    final MatViewColumnMapping.Summary exactResummarized = MatViewColumnMapping.resummarize(exactInitial, viewMeta);
+                    Assert.assertNotNull(exactResummarized);
+                    Assert.assertEquals("", exactResummarized.getUnmappedViewColumns());
+                    Assert.assertEquals("", exactResummarized.getIgnoredQueryColumns());
+                }
+            }
+        });
+    }
+
     private void assertCopy(String viewDdl, String querySql, boolean isPositional, String expected, boolean isProjected) throws Exception {
         for (int copierType : COPIER_TYPES) {
             execute(viewDdl);

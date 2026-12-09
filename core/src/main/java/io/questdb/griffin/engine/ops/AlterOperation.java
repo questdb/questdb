@@ -37,7 +37,7 @@ import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.mv.MatViewColumnMapping;
 import io.questdb.cairo.mv.MatViewState;
-import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.vm.MemoryFCRImpl;
 import io.questdb.cairo.vm.api.MemoryA;
@@ -124,6 +124,8 @@ public class AlterOperation extends AbstractOperation implements Mutable {
     // The column mapping that a materialized view ADD COLUMN's check built from the view's SQL it compiled, null when
     // that SQL did not compile and for DROP COLUMN, see publishMatViewColumnMapping()
     private @Nullable MatViewColumnMapping.Summary compiledMatViewColumnMapping;
+    // The sqlDefinitionSeqTxn of the view definition that ADD COLUMN checked against, or -1
+    private long compiledMatViewDefinitionSeqTxn = -1;
     private MemoryFCRImpl deserializeMem;
     private boolean isExpiryPolicyChecked;
     // a materialized view ADD or DROP COLUMN, see withMatViewColumnChange()
@@ -282,6 +284,7 @@ public class AlterOperation extends AbstractOperation implements Mutable {
         alterOperation.isMatViewColumnChange = this.isMatViewColumnChange;
         // the summary is immutable, so the clone shares it
         alterOperation.compiledMatViewColumnMapping = this.compiledMatViewColumnMapping;
+        alterOperation.compiledMatViewDefinitionSeqTxn = this.compiledMatViewDefinitionSeqTxn;
         return alterOperation;
     }
 
@@ -473,7 +476,7 @@ public class AlterOperation extends AbstractOperation implements Mutable {
      *
      * @param viewMetadata the metadata of the view's WAL writer, before the writer applies the change to itself
      */
-    public void publishMatViewColumnMapping(RecordMetadata viewMetadata) {
+    public void publishMatViewColumnMapping(TableRecordMetadata viewMetadata) {
         if (!isMatViewColumnChange) {
             return;
         }
@@ -482,11 +485,22 @@ public class AlterOperation extends AbstractOperation implements Mutable {
             return;
         }
         final CharSequence columnName = getChangedColumnName(0);
-        viewState.setColumnMappingSummary(
-                command == ADD_COLUMN
-                        ? MatViewColumnMapping.summarizeWithViewColumn(compiledMatViewColumnMapping, viewMetadata, columnName)
-                        : MatViewColumnMapping.summarizeWithoutViewColumn(viewState.getColumnMappingSummary(), viewMetadata, columnName)
-        );
+        final long newStructureVersion = viewMetadata.getMetadataVersion() + 1;
+        if (command == ADD_COLUMN) {
+            viewState.updateColumnMappingSummaryOnAddColumn(
+                    compiledMatViewColumnMapping,
+                    compiledMatViewDefinitionSeqTxn,
+                    viewMetadata,
+                    columnName,
+                    newStructureVersion
+            );
+        } else {
+            viewState.updateColumnMappingSummaryOnDropColumn(
+                    viewMetadata,
+                    columnName,
+                    newStructureVersion
+            );
+        }
     }
 
     @Override
@@ -585,15 +599,17 @@ public class AlterOperation extends AbstractOperation implements Mutable {
 
     /**
      * Marks this ADD or DROP COLUMN as a materialized view's, whose column mapping the view's WAL writer publishes
-     * once the view's sequencer takes the change, see {@link #publishMatViewColumnMapping(RecordMetadata)}.
+     * once the view's sequencer takes the change, see {@link #publishMatViewColumnMapping(TableRecordMetadata)}.
      *
      * @param compiledColumnMapping for ADD COLUMN, the mapping that its check built from the view's SQL, null when
      *                              that SQL did not compile; null for DROP COLUMN
+     * @param definitionSeqTxn      the {@code sqlDefinitionSeqTxn} of the view definition checked by ADD COLUMN, or -1
      */
-    public void withMatViewColumnChange(@Nullable MatViewColumnMapping.Summary compiledColumnMapping) {
+    public void withMatViewColumnChange(@Nullable MatViewColumnMapping.Summary compiledColumnMapping, long definitionSeqTxn) {
         assert command == ADD_COLUMN || command == DROP_COLUMN;
         isMatViewColumnChange = true;
         compiledMatViewColumnMapping = compiledColumnMapping;
+        compiledMatViewDefinitionSeqTxn = definitionSeqTxn;
     }
 
     private void applyAddColumn(MetadataService svc) {
@@ -940,6 +956,7 @@ public class AlterOperation extends AbstractOperation implements Mutable {
         checkedExpiryPredicate = null;
         isMatViewColumnChange = false;
         compiledMatViewColumnMapping = null;
+        compiledMatViewDefinitionSeqTxn = -1;
     }
 
     private void doApply(MetadataService svc, boolean contextAllowsAnyStructureChanges) {

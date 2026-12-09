@@ -29,6 +29,7 @@ import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.file.AppendableBlock;
 import io.questdb.cairo.file.BlockFileWriter;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.griffin.RecordToRowCopier;
 import io.questdb.griffin.engine.groupby.TimestampSampler;
 import io.questdb.griffin.engine.table.SelectedRecord;
@@ -65,6 +66,9 @@ import static io.questdb.TelemetryEvent.*;
  * full refresh). It is distinct from the reader's durable invalidationReason.
  */
 public class MatViewState implements QuietCloseable {
+    public static final int ALTER_MAPPING_PUBLISHED = 0;
+    public static final int ALTER_MAPPING_RETRY_STRUCTURE = 1;
+    public static final int ALTER_MAPPING_SUPERSEDED = 2;
     // The base table id of a view state that carries none: a state that a previous version wrote, or a new view's
     // before its first refresh. A view with an unknown base id skips the base identity check.
     public static final int BASE_TABLE_ID_UNKNOWN = -1;
@@ -106,6 +110,8 @@ public class MatViewState implements QuietCloseable {
     static final int PENDING_TASK_RETRY_FULL_REFRESH = 1;
     static final int PENDING_TASK_RETRY_INCREMENTAL_REFRESH = 4;
     static final int PENDING_TASK_RETRY_INVALIDATION = 2;
+    private static final AtomicReferenceFieldUpdater<MatViewState, VersionedColumnMappingSummary> COLUMN_MAPPING_SUMMARY_UPDATER =
+            AtomicReferenceFieldUpdater.newUpdater(MatViewState.class, VersionedColumnMappingSummary.class, "columnMappingSummary");
     // Enables atomic ownership transfers of the pending-invalidation marker. A fresh marker object
     // identifies each reason publication, so a refresh can clear only the exact invalidation its
     // snapshot covered without erasing a newer publication carrying the same reason string.
@@ -256,10 +262,10 @@ public class MatViewState implements QuietCloseable {
     // by the load; read under the latch by the base identity check of every refresh except FULL.
     private volatile int baseTableId = BASE_TABLE_ID_UNKNOWN;
     // What the column mapping that the last compile of the view's SQL built leaves out, for materialized_views():
-    // null before the first such compile in this process and after one that failed. Refresh writes it under the
-    // latch, a view column change's WAL writer without it, and the catalogue reads it, so it is one volatile reference
-    // to an immutable summary. Kept in memory only.
-    private volatile MatViewColumnMapping.Summary columnMappingSummary;
+    // null before the first such compile in this process and after one that failed. Paired with the SQL definition
+    // seqTxn, the view sequencer column structure version, the monotonic WAL-apply applied/skipped definition
+    // waterlines, and compilation provenance, and updated exclusively via lock-free CAS. Kept in memory only.
+    private volatile VersionedColumnMappingSummary columnMappingSummary;
     // Set once the owner store tears this state down (e.g. a role demote frees
     // the discarded store). A refresh worker that holds the latch across the
     // teardown consults this in the *refreshSuccess* park methods: rather than
@@ -325,6 +331,8 @@ public class MatViewState implements QuietCloseable {
     private volatile long lastRefreshFrozenBoundaryFloor = Numbers.LONG_NULL;
     private volatile int lastRefreshFrozenBoundaryLimitHoursOrMonths;
     private volatile long lastRefreshStartTimestampUs = Numbers.LONG_NULL;
+    @TestOnly
+    private volatile Runnable onAlterDefinitionSequencedForTesting;
     @TestOnly
     private volatile Runnable onAlterValidatedForTesting;
     @TestOnly
@@ -443,6 +451,10 @@ public class MatViewState implements QuietCloseable {
     ) {
         this.viewDefinition = viewDefinition;
         this.telemetryFacade = telemetryFacade;
+        final long initialDefinitionSeqTxn = viewDefinition.getSqlDefinitionSeqTxn();
+        this.columnMappingSummary = initialDefinitionSeqTxn < 0
+                ? VersionedColumnMappingSummary.INITIAL
+                : new VersionedColumnMappingSummary(null, initialDefinitionSeqTxn, -1, initialDefinitionSeqTxn, -1, false);
     }
 
     public static void append(
@@ -1079,7 +1091,7 @@ public class MatViewState implements QuietCloseable {
      * check compiled, and DROP COLUMN takes the column out of the mapping of the last compile.
      */
     public @Nullable MatViewColumnMapping.Summary getColumnMappingSummary() {
-        return columnMappingSummary;
+        return columnMappingSummary.summary;
     }
 
     /**
@@ -2166,6 +2178,14 @@ public class MatViewState implements QuietCloseable {
         telemetryFacade.store(MAT_VIEW_RESUME, viewDefinition.getMatViewToken(), lastRefreshBaseTxn, mode, 0);
     }
 
+    void runAlterDefinitionSequencedSeamForTesting() {
+        final Runnable seam = onAlterDefinitionSequencedForTesting;
+        if (seam != null) {
+            onAlterDefinitionSequencedForTesting = null;
+            seam.run();
+        }
+    }
+
     void runAlterValidatedSeamForTesting() {
         final Runnable seam = onAlterValidatedForTesting;
         if (seam != null) {
@@ -2247,10 +2267,247 @@ public class MatViewState implements QuietCloseable {
         this.baseTableId = baseTableId;
     }
 
-    // Keeps the summary of a column mapping that a compile of the view's SQL built, or null after one that failed, see
-    // getColumnMappingSummary().
-    public void setColumnMappingSummary(@Nullable MatViewColumnMapping.Summary columnMappingSummary) {
-        this.columnMappingSummary = columnMappingSummary;
+    /**
+     * Clears the column mapping summary to unknown ({@code null}) when {@link MatViewAlter} cannot refresh its WAL
+     * writer metadata after a concurrent view column change. Applies the same superseded/skipped guard as
+     * {@link #publishAlterColumnMappingSummary} so a stale or already-compiled definition cannot overwrite newer state.
+     */
+    public void clearColumnMappingSummaryForAlterFallback(long definitionSeqTxn) {
+        while (true) {
+            final VersionedColumnMappingSummary cur = columnMappingSummary;
+            if (isSkippedDefinition(definitionSeqTxn, cur)
+                    || definitionSeqTxn < cur.definitionSeqTxn
+                    || (definitionSeqTxn == cur.definitionSeqTxn && cur.isCompiled)) {
+                return;
+            }
+            final VersionedColumnMappingSummary next = new VersionedColumnMappingSummary(
+                    null,
+                    definitionSeqTxn,
+                    cur.structureVersion,
+                    cur.appliedDefinitionSeqTxn,
+                    cur.skippedDefinitionSeqTxn,
+                    false
+            );
+            if (COLUMN_MAPPING_SUMMARY_UPDATER.compareAndSet(this, cur, next)) {
+                return;
+            }
+        }
+    }
+
+    /**
+     * Publishes the column mapping summary validated by {@code ALTER MATERIALIZED VIEW ... AS} for
+     * {@code definitionSeqTxn} at view column structure version {@code structureVersion}.
+     *
+     * @return {@link #ALTER_MAPPING_PUBLISHED} on CAS success, {@link #ALTER_MAPPING_RETRY_STRUCTURE} when a concurrent
+     * view column DDL advanced {@code structureVersion} past the caller's snapshot, or {@link #ALTER_MAPPING_SUPERSEDED}
+     * when {@code definitionSeqTxn} was skipped, superseded by a newer definition, or already compiled by a refresh.
+     */
+    public int publishAlterColumnMappingSummary(
+            @Nullable MatViewColumnMapping.Summary summary,
+            long definitionSeqTxn,
+            long structureVersion
+    ) {
+        while (true) {
+            final VersionedColumnMappingSummary cur = columnMappingSummary;
+            if (isSkippedDefinition(definitionSeqTxn, cur)
+                    || definitionSeqTxn < cur.definitionSeqTxn
+                    || (definitionSeqTxn == cur.definitionSeqTxn && cur.isCompiled)) {
+                return ALTER_MAPPING_SUPERSEDED;
+            }
+            if (structureVersion < cur.structureVersion) {
+                return ALTER_MAPPING_RETRY_STRUCTURE;
+            }
+            final VersionedColumnMappingSummary next = new VersionedColumnMappingSummary(
+                    summary,
+                    definitionSeqTxn,
+                    structureVersion,
+                    cur.appliedDefinitionSeqTxn,
+                    cur.skippedDefinitionSeqTxn,
+                    false
+            );
+            if (COLUMN_MAPPING_SUMMARY_UPDATER.compareAndSet(this, cur, next)) {
+                return ALTER_MAPPING_PUBLISHED;
+            }
+        }
+    }
+
+    /**
+     * Advances the monotonic applied-definition waterline when WAL apply installs a {@code MAT_VIEW_DEFINITION} event.
+     * Clears the summary when the stored summary belongs to an earlier definition so stale refreshes cannot clobber the
+     * newly applied SQL while an in-flight {@link MatViewAlter} or the next refresh can populate it.
+     */
+    public void recordAppliedColumnMappingDefinition(long appliedSeqTxn) {
+        while (true) {
+            final VersionedColumnMappingSummary cur = columnMappingSummary;
+            if (appliedSeqTxn <= cur.appliedDefinitionSeqTxn) {
+                return;
+            }
+            final VersionedColumnMappingSummary next;
+            if (cur.definitionSeqTxn < appliedSeqTxn) {
+                next = new VersionedColumnMappingSummary(
+                        null,
+                        appliedSeqTxn,
+                        cur.structureVersion,
+                        appliedSeqTxn,
+                        cur.skippedDefinitionSeqTxn,
+                        false
+                );
+            } else {
+                next = new VersionedColumnMappingSummary(
+                        cur.summary,
+                        cur.definitionSeqTxn,
+                        cur.structureVersion,
+                        appliedSeqTxn,
+                        cur.skippedDefinitionSeqTxn,
+                        cur.isCompiled
+                );
+            }
+            if (COLUMN_MAPPING_SUMMARY_UPDATER.compareAndSet(this, cur, next)) {
+                return;
+            }
+        }
+    }
+
+    /**
+     * Advances the monotonic skipped-definition waterline when WAL apply skips a stale {@code MAT_VIEW_DEFINITION}
+     * event or {@code RESUME WAL FROM TXN} skips unapplied view WAL transactions up to {@code skippedUpToSeqTxn}.
+     * Reverts the stored mapping to unknown ({@code null}) at {@code appliedDefinitionSeqTxn} if it belonged to a
+     * skipped definition, and rejects any paused {@link MatViewAlter} for a skipped {@code seqTxn}.
+     */
+    public void recordSkippedColumnMappingDefinition(long skippedUpToSeqTxn) {
+        while (true) {
+            final VersionedColumnMappingSummary cur = columnMappingSummary;
+            if (skippedUpToSeqTxn <= cur.skippedDefinitionSeqTxn) {
+                return;
+            }
+            final VersionedColumnMappingSummary next;
+            if (cur.definitionSeqTxn > cur.appliedDefinitionSeqTxn && cur.definitionSeqTxn <= skippedUpToSeqTxn) {
+                next = new VersionedColumnMappingSummary(
+                        null,
+                        cur.appliedDefinitionSeqTxn,
+                        cur.structureVersion,
+                        cur.appliedDefinitionSeqTxn,
+                        skippedUpToSeqTxn,
+                        false
+                );
+            } else {
+                next = new VersionedColumnMappingSummary(
+                        cur.summary,
+                        cur.definitionSeqTxn,
+                        cur.structureVersion,
+                        cur.appliedDefinitionSeqTxn,
+                        skippedUpToSeqTxn,
+                        cur.isCompiled
+                );
+            }
+            if (COLUMN_MAPPING_SUMMARY_UPDATER.compareAndSet(this, cur, next)) {
+                return;
+            }
+        }
+    }
+
+    /**
+     * Updates the column mapping summary from a refresh or {@code RESUME} compile (or non-transient compile/mapping
+     * failure with {@code summary == null}). Accepts via CAS only when both {@code definitionSeqTxn} and
+     * {@code structureVersion} are at least the stored versions and {@code definitionSeqTxn} has not been skipped.
+     */
+    public boolean updateColumnMappingSummary(
+            @Nullable MatViewColumnMapping.Summary summary,
+            long definitionSeqTxn,
+            long structureVersion
+    ) {
+        while (true) {
+            final VersionedColumnMappingSummary cur = columnMappingSummary;
+            if (definitionSeqTxn < cur.definitionSeqTxn
+                    || structureVersion < cur.structureVersion
+                    || isSkippedDefinition(definitionSeqTxn, cur)) {
+                return false;
+            }
+            final VersionedColumnMappingSummary next = new VersionedColumnMappingSummary(
+                    summary,
+                    definitionSeqTxn,
+                    structureVersion,
+                    cur.appliedDefinitionSeqTxn,
+                    cur.skippedDefinitionSeqTxn,
+                    true
+            );
+            if (COLUMN_MAPPING_SUMMARY_UPDATER.compareAndSet(this, cur, next)) {
+                return true;
+            }
+        }
+    }
+
+    /**
+     * Publishes the column mapping after the view's sequencer commits an {@code ADD COLUMN} at
+     * {@code newStructureVersion}. When a newer {@code ALTER ... AS} already updated the definition past
+     * {@code compiledDefinitionSeqTxn}, transforms that newer summary with the added column instead of overwriting it
+     * with the older compiled SQL.
+     */
+    public void updateColumnMappingSummaryOnAddColumn(
+            @Nullable MatViewColumnMapping.Summary compiledSummary,
+            long compiledDefinitionSeqTxn,
+            TableRecordMetadata viewMetadataBeforeAdd,
+            CharSequence addedColumnName,
+            long newStructureVersion
+    ) {
+        while (true) {
+            final VersionedColumnMappingSummary cur = columnMappingSummary;
+            if (newStructureVersion <= cur.structureVersion) {
+                return;
+            }
+            final VersionedColumnMappingSummary next;
+            if (cur.definitionSeqTxn > compiledDefinitionSeqTxn) {
+                next = new VersionedColumnMappingSummary(
+                        MatViewColumnMapping.summarizeWithViewColumn(cur.summary, viewMetadataBeforeAdd, addedColumnName),
+                        cur.definitionSeqTxn,
+                        newStructureVersion,
+                        cur.appliedDefinitionSeqTxn,
+                        cur.skippedDefinitionSeqTxn,
+                        cur.isCompiled
+                );
+            } else {
+                next = new VersionedColumnMappingSummary(
+                        MatViewColumnMapping.summarizeWithViewColumn(compiledSummary, viewMetadataBeforeAdd, addedColumnName),
+                        compiledDefinitionSeqTxn,
+                        newStructureVersion,
+                        cur.appliedDefinitionSeqTxn,
+                        cur.skippedDefinitionSeqTxn,
+                        true
+                );
+            }
+            if (COLUMN_MAPPING_SUMMARY_UPDATER.compareAndSet(this, cur, next)) {
+                return;
+            }
+        }
+    }
+
+    /**
+     * Publishes the column mapping after the view's sequencer commits a {@code DROP COLUMN} at
+     * {@code newStructureVersion}, removing {@code droppedColumnName} from the latest stored summary inside the CAS
+     * loop while preserving its definition version and compilation provenance.
+     */
+    public void updateColumnMappingSummaryOnDropColumn(
+            TableRecordMetadata viewMetadataBeforeDrop,
+            CharSequence droppedColumnName,
+            long newStructureVersion
+    ) {
+        while (true) {
+            final VersionedColumnMappingSummary cur = columnMappingSummary;
+            if (newStructureVersion <= cur.structureVersion) {
+                return;
+            }
+            final VersionedColumnMappingSummary next = new VersionedColumnMappingSummary(
+                    MatViewColumnMapping.summarizeWithoutViewColumn(cur.summary, viewMetadataBeforeDrop, droppedColumnName),
+                    cur.definitionSeqTxn,
+                    newStructureVersion,
+                    cur.appliedDefinitionSeqTxn,
+                    cur.skippedDefinitionSeqTxn,
+                    cur.isCompiled
+            );
+            if (COLUMN_MAPPING_SUMMARY_UPDATER.compareAndSet(this, cur, next)) {
+                return;
+            }
+        }
     }
 
     public void setLastPeriodHi(long lastPeriodHi) {
@@ -2360,6 +2617,16 @@ public class MatViewState implements QuietCloseable {
 
     public void setLastRefreshTimestampUs(long timestampUs) {
         this.lastRefreshFinishTimestampUs = timestampUs;
+    }
+
+    /**
+     * Test seam: runs once in ALTER MATERIALIZED VIEW ... AS after the statement sequenced its definition event
+     * and checked its base table name, right before the column mapping publication CAS loop. One-shot: the seam clears
+     * itself before firing.
+     */
+    @TestOnly
+    public void setOnAlterDefinitionSequencedForTesting(Runnable onAlterDefinitionSequencedForTesting) {
+        this.onAlterDefinitionSequencedForTesting = onAlterDefinitionSequencedForTesting;
     }
 
     /**
@@ -2662,6 +2929,10 @@ public class MatViewState implements QuietCloseable {
         }
     }
 
+    private static boolean isSkippedDefinition(long definitionSeqTxn, VersionedColumnMappingSummary cur) {
+        return definitionSeqTxn > cur.appliedDefinitionSeqTxn && definitionSeqTxn <= cur.skippedDefinitionSeqTxn;
+    }
+
     // A base column change that switches a bare select-list name of the view's SQL, see recordBareNameSwitch().
     static final class BareNameSwitch {
         final int baseTableId;
@@ -2721,6 +2992,34 @@ public class MatViewState implements QuietCloseable {
             this.invalidationBaseTxn = invalidationBaseTxn;
             this.isInvalidationForced = isInvalidationForced;
             this.reason = reason;
+        }
+    }
+
+    private static final class VersionedColumnMappingSummary {
+        static final VersionedColumnMappingSummary INITIAL =
+                new VersionedColumnMappingSummary(null, -1, -1, -1, -1, false);
+
+        final long appliedDefinitionSeqTxn;
+        final long definitionSeqTxn;
+        final boolean isCompiled;
+        final long skippedDefinitionSeqTxn;
+        final long structureVersion;
+        final @Nullable MatViewColumnMapping.Summary summary;
+
+        private VersionedColumnMappingSummary(
+                @Nullable MatViewColumnMapping.Summary summary,
+                long definitionSeqTxn,
+                long structureVersion,
+                long appliedDefinitionSeqTxn,
+                long skippedDefinitionSeqTxn,
+                boolean isCompiled
+        ) {
+            this.summary = summary;
+            this.definitionSeqTxn = definitionSeqTxn;
+            this.structureVersion = structureVersion;
+            this.appliedDefinitionSeqTxn = appliedDefinitionSeqTxn;
+            this.skippedDefinitionSeqTxn = skippedDefinitionSeqTxn;
+            this.isCompiled = isCompiled;
         }
     }
 }

@@ -1557,10 +1557,9 @@ public class MatViewColumnDdlTest extends AbstractCairoTest {
 
     @Test
     public void testMappingOfColumnChangeCompiledBeforeAlterAs() throws Exception {
-        // A view column change compiled before ALTER ... AS replaced the view's SQL executes after it. DROP COLUMN takes
-        // the column out of the mapping that the view's state holds when the change applies, the new SQL's. ADD COLUMN
-        // maps the SQL that its check compiled, the one before ALTER ... AS, as its cast check does; the next refresh
-        // maps the new SQL.
+        // A view column change compiled before ALTER ... AS replaced the view's SQL executes after it. Both DROP
+        // COLUMN and ADD COLUMN transform the mapping that the view's state holds for the newer ALTER ... AS
+        // definition instead of clobbering it with the older SQL that ADD COLUMN compiled before the ALTER.
         assertMemoryLeak(() -> {
             createBase();
             createView();
@@ -1593,7 +1592,7 @@ public class MatViewColumnDdlTest extends AbstractCairoTest {
                 execute("ALTER MATERIALIZED VIEW price_1h AS (" + HI_VIEW_SQL + ")");
                 assertMapping("price_1h", "", "hi");
                 executeCompiled(addColumn, sqlExecutionContext);
-                assertMapping("price_1h", "note", "");
+                assertMapping("price_1h", "note", "hi");
             }
             drainWalAndMatViewQueues();
             assertColumns("price_1h", VIEW_COLUMNS + "note\tINT\n");

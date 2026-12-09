@@ -2145,7 +2145,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     .$(", column=").$safe(columnName)
                     .$(", error=").$safe(matViewSqlValidator.getError())
                     .I$();
-            compiledQuery.getAlterOperation().withMatViewColumnChange(null);
+            compiledQuery.getAlterOperation().withMatViewColumnChange(null, viewDefinition.getSqlDefinitionSeqTxn());
             return;
         }
         final RecordMetadata queryMetadata = matViewSqlValidator.getQueryMetadata();
@@ -2161,7 +2161,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         .put(", to=").put(columnName).put(']');
             }
         }
-        compiledQuery.getAlterOperation().withMatViewColumnChange(MatViewColumnMapping.summarize(queryMetadata, viewMetadata, columnName));
+        compiledQuery.getAlterOperation().withMatViewColumnChange(
+                MatViewColumnMapping.summarize(queryMetadata, viewMetadata, columnName),
+                viewDefinition.getSqlDefinitionSeqTxn()
+        );
     }
 
     // ALTER MATERIALIZED VIEW v [WITH BASE b] AS (<select>): replaces the view's SQL and, with WITH BASE naming another
@@ -2282,7 +2285,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 isBaseTableChange,
                 baseTableToken.getTableId(),
                 baseStructureVersion,
-                columnMappingSummary
+                columnMappingSummary,
+                viewMetadata.getMetadataVersion()
         );
         compiledQuery.ofAlterView();
     }
@@ -2337,7 +2341,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         alterTableDropColumn(executionContext, matViewNamePosition, matViewToken, viewMetadata, true);
         final MatViewDefinition viewDefinition = awaitMatViewDefinition(executionContext, matViewToken, matViewNamePosition);
         validateMatViewColumnChange(executionContext, matViewNamePosition, viewDefinition, false);
-        compiledQuery.getAlterOperation().withMatViewColumnChange(null);
+        compiledQuery.getAlterOperation().withMatViewColumnChange(null, -1);
     }
 
     // With isMatView set, the statement adds one column, see MAT_VIEW_ONE_COLUMN_PER_STATEMENT.

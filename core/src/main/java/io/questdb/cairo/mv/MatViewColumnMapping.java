@@ -222,6 +222,18 @@ public final class MatViewColumnMapping {
     }
 
     /**
+     * Re-evaluates what the name mapping that {@code summary} describes leaves out against {@code viewMetadata}.
+     * Returns null when {@code summary} is null or describes a positional copy, which knows no query column names
+     * and whose validation is invalidated by a view schema change.
+     */
+    public static @Nullable Summary resummarize(@Nullable Summary summary, RecordMetadata viewMetadata) {
+        if (summary == null || summary.queryColumnNames == null) {
+            return null;
+        }
+        return summarize(summary.queryColumnNames, viewMetadata, null, null);
+    }
+
+    /**
      * Returns what the mapping from the query's columns to the view's leaves out, see {@link Summary}: nothing for a
      * positional copy, which fills every view column from the query column at its position.
      */

@@ -2490,7 +2490,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
 
     // Builds the copier from the query's columns to the view's: by position when the view's SQL relies on generated
     // column names, by name otherwise, see MatViewColumnMapping. The view's state keeps what the mapping leaves out,
-    // for materialized_views(); a mapping that fails leaves it unknown.
+    // for materialized_views(); a non-transient mapping failure leaves it unknown at the current (definition, structure)
+    // version without wiping a concurrent newer DDL.
     private RecordToRowCopier getRecordToRowCopier(
             MatViewState viewState,
             TableToken viewToken,
@@ -2498,21 +2499,39 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             RecordCursorFactory factory,
             BytecodeAssembler asm,
             boolean isPositional,
-            boolean hasTopLevelProjectionWildcard
+            boolean hasTopLevelProjectionWildcard,
+            long definitionSeqTxn
     ) {
-        viewState.setColumnMappingSummary(null);
-        if (isPositional) {
-            validateViewSchema(viewToken, factory.getMetadata(), walWriter.getMetadata(), hasTopLevelProjectionWildcard);
+        final long structureVersion = walWriter.getMetadata().getMetadataVersion();
+        try {
+            if (isPositional) {
+                validateViewSchema(viewToken, factory.getMetadata(), walWriter.getMetadata(), hasTopLevelProjectionWildcard);
+            }
+            final RecordToRowCopier copier = MatViewColumnMapping.newRecordToRowCopier(
+                    asm,
+                    factory.getMetadata(),
+                    walWriter.getMetadata(),
+                    isPositional,
+                    configuration
+            );
+            viewState.updateColumnMappingSummary(
+                    MatViewColumnMapping.summarize(factory.getMetadata(), walWriter.getMetadata(), isPositional),
+                    definitionSeqTxn,
+                    structureVersion
+            );
+            return copier;
+        } catch (Throwable th) {
+            if (!isTransientColumnMappingError(th)) {
+                viewState.updateColumnMappingSummary(null, definitionSeqTxn, structureVersion);
+            }
+            throw th;
         }
-        final RecordToRowCopier copier = MatViewColumnMapping.newRecordToRowCopier(
-                asm,
-                factory.getMetadata(),
-                walWriter.getMetadata(),
-                isPositional,
-                configuration
-        );
-        viewState.setColumnMappingSummary(MatViewColumnMapping.summarize(factory.getMetadata(), walWriter.getMetadata(), isPositional));
-        return copier;
+    }
+
+    private boolean isTransientColumnMappingError(Throwable th) {
+        return th instanceof OutOfMemoryError
+                || isRetriableRefreshError(th)
+                || th instanceof CairoException e && (e.isAuthorizationError() || (e.isInterruption() && engine.isClosing()));
     }
 
     private int preflightMaterialization(
@@ -2540,6 +2559,11 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             if (forceFreshFactory || (factory != null && cachedPolicyVersion != initialExpiryPolicyVersion)) {
                 factory = Misc.free(factory);
             }
+            if (factory != null
+                    && viewState.getColumnMappingSummary() == null
+                    && walWriter.getMetadata().getMetadataVersion() != copierMetadataVersion) {
+                factory = Misc.free(factory);
+            }
 
             if (factory == null) {
                 final String viewSql = viewDefinition.getMatViewSql();
@@ -2555,9 +2579,19 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                     try (SqlCompiler compiler = engine.getSqlCompiler()) {
                         refreshSqlExecutionContext.resetTopLevelProjectionWildcard();
                         refreshSqlExecutionContext.setViewSqlGeneratedColumnNames(true);
-                        // a compile that fails leaves the view's column mapping unknown
-                        viewState.setColumnMappingSummary(null);
-                        final CompiledQuery compiledQuery = compiler.compile(viewSql, refreshSqlExecutionContext);
+                        final CompiledQuery compiledQuery;
+                        try {
+                            compiledQuery = compiler.compile(viewSql, refreshSqlExecutionContext);
+                        } catch (CairoException e) {
+                            if (!isTransientColumnMappingError(e)) {
+                                viewState.updateColumnMappingSummary(
+                                        null,
+                                        viewDefinition.getSqlDefinitionSeqTxn(),
+                                        walWriter.getMetadata().getMetadataVersion()
+                                );
+                            }
+                            throw e;
+                        }
                         assert compiledQuery.getType() == CompiledQuery.SELECT;
                         factory = compiledQuery.getRecordCursorFactory();
                         final boolean isPositional = refreshSqlExecutionContext.hasViewSqlGeneratedColumnNames();
@@ -2569,7 +2603,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                                 factory,
                                 compiler.getAsm(),
                                 isPositional,
-                                refreshSqlExecutionContext.hasTopLevelProjectionWildcard()
+                                refreshSqlExecutionContext.hasTopLevelProjectionWildcard(),
+                                viewDefinition.getSqlDefinitionSeqTxn()
                         );
                         viewState.setRecordCopyPositional(isPositional);
                         copierMetadataVersion = walWriter.getMetadata().getMetadataVersion();
@@ -2581,6 +2616,16 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                     refreshSqlExecutionContext.setMemoryTracker(null);
                     memoryTracker.close();
                 }
+            } else if (viewState.getColumnMappingSummary() == null) {
+                viewState.updateColumnMappingSummary(
+                        MatViewColumnMapping.summarize(
+                                factory.getMetadata(),
+                                walWriter.getMetadata(),
+                                viewState.isRecordCopyPositional()
+                        ),
+                        viewDefinition.getSqlDefinitionSeqTxn(),
+                        copierMetadataVersion
+                );
             }
 
             final long finalExpiryPolicyVersion = engine.getMetadataCache().getExpiryPolicyVersion();
@@ -2638,6 +2683,11 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 deferRefreshSameKind(viewToken, refreshTask);
                 return PREFLIGHT_DEFERRED;
             }
+            viewState.updateColumnMappingSummary(
+                    null,
+                    viewDefinition.getSqlDefinitionSeqTxn(),
+                    walWriter.getMetadata().getMetadataVersion()
+            );
             if (e.isMaterializationExpiryConflict()) {
                 failRefresh(failureMode, viewDefinition, viewState, walWriter, previousRefreshStartTimestamp, e.getFlyweightMessage());
                 return PREFLIGHT_CONFLICT;
@@ -2949,6 +2999,13 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             }
             // The view metadata version the copier was built for.
             long copierMetadataVersion = walWriter.getMetadata().getMetadataVersion();
+            if (factory != null && viewState.getColumnMappingSummary() == null) {
+                viewState.updateColumnMappingSummary(
+                        MatViewColumnMapping.summarize(factory.getMetadata(), walWriter.getMetadata(), isPositional),
+                        viewDefinition.getSqlDefinitionSeqTxn(),
+                        copierMetadataVersion
+                );
+            }
 
             OUTER:
             for (int i = 0; i <= maxRetries; i++) {
@@ -2974,9 +3031,19 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                             LOG.info().$("compiling materialized view [view=").$(viewTableToken).$(", attempt=").$(i).I$();
                             refreshSqlExecutionContext.resetTopLevelProjectionWildcard();
                             refreshSqlExecutionContext.setViewSqlGeneratedColumnNames(true);
-                            // a compile that fails leaves the view's column mapping unknown
-                            viewState.setColumnMappingSummary(null);
-                            final CompiledQuery compiledQuery = compiler.compile(viewSql, refreshSqlExecutionContext);
+                            final CompiledQuery compiledQuery;
+                            try {
+                                compiledQuery = compiler.compile(viewSql, refreshSqlExecutionContext);
+                            } catch (CairoException e) {
+                                if (!isTransientColumnMappingError(e)) {
+                                    viewState.updateColumnMappingSummary(
+                                            null,
+                                            viewDefinition.getSqlDefinitionSeqTxn(),
+                                            walWriter.getMetadata().getMetadataVersion()
+                                    );
+                                }
+                                throw e;
+                            }
                             assert compiledQuery.getType() == CompiledQuery.SELECT;
                             factory = compiledQuery.getRecordCursorFactory();
                             expiryPolicyVersion = engine.getMetadataCache().getExpiryPolicyVersion();
@@ -2996,7 +3063,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                                     factory,
                                     compiler.getAsm(),
                                     isPositional,
-                                    refreshSqlExecutionContext.hasTopLevelProjectionWildcard()
+                                    refreshSqlExecutionContext.hasTopLevelProjectionWildcard(),
+                                    viewDefinition.getSqlDefinitionSeqTxn()
                             );
                             viewState.setRecordCopyPositional(isPositional);
                             copierMetadataVersion = walWriter.getMetadata().getMetadataVersion();
@@ -3006,6 +3074,11 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                                 // Let the interval loop roll back before the caller schedules a retry.
                                 throw e;
                             }
+                            viewState.updateColumnMappingSummary(
+                                    null,
+                                    viewDefinition.getSqlDefinitionSeqTxn(),
+                                    walWriter.getMetadata().getMetadataVersion()
+                            );
                             LOG.error().$("could not compile materialized view [view=").$(viewTableToken)
                                     .$(", sql=").$(viewSql)
                                     .$(", errorPos=").$(e.getPosition())
@@ -3087,7 +3160,14 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                                 viewState.recordCommitNanos(System.nanoTime() - commitStart);
                                 runBatchCommittedSeamForTesting();
                                 if (walWriter.getMetadata().getMetadataVersion() != copierMetadataVersion) {
-                                    copier = rebuildRecordToRowCopier(viewState, viewTableToken, walWriter, factory, isPositional);
+                                    copier = rebuildRecordToRowCopier(
+                                            viewState,
+                                            viewTableToken,
+                                            walWriter,
+                                            factory,
+                                            isPositional,
+                                            viewDefinition.getSqlDefinitionSeqTxn()
+                                    );
                                     copierMetadataVersion = walWriter.getMetadata().getMetadataVersion();
                                 }
                                 if (pendingScanRangeTsUnits > 0) {
@@ -3185,7 +3265,14 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                                     );
                                     runBatchCommittedSeamForTesting();
                                     if (walWriter.getMetadata().getMetadataVersion() != copierMetadataVersion) {
-                                        copier = rebuildRecordToRowCopier(viewState, viewTableToken, walWriter, factory, isPositional);
+                                        copier = rebuildRecordToRowCopier(
+                                                viewState,
+                                                viewTableToken,
+                                                walWriter,
+                                                factory,
+                                                isPositional,
+                                                viewDefinition.getSqlDefinitionSeqTxn()
+                                        );
                                         copierMetadataVersion = walWriter.getMetadata().getMetadataVersion();
                                     }
                                 }
@@ -4478,7 +4565,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             TableToken viewToken,
             WalWriter walWriter,
             RecordCursorFactory factory,
-            boolean isPositional
+            boolean isPositional,
+            long definitionSeqTxn
     ) {
         LOG.info().$("view schema changed during refresh, rebuilding record copier [view=").$(viewToken)
                 .$(", metadataVersion=").$(walWriter.getMetadata().getMetadataVersion())
@@ -4487,7 +4575,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             // The compile checked a top-level wildcard's column names against the view's; a view column never
             // moves, so only the column count of a positional copy needs the check again, and on a view that
             // dropped a column the names, which validateViewSchema() compares there whatever the wildcard.
-            return getRecordToRowCopier(viewState, viewToken, walWriter, factory, compiler.getAsm(), isPositional, false);
+            return getRecordToRowCopier(viewState, viewToken, walWriter, factory, compiler.getAsm(), isPositional, false, definitionSeqTxn);
         }
     }
 

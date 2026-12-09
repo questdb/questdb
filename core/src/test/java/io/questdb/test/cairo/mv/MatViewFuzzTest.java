@@ -1956,13 +1956,9 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
 
     // Asserts the column mapping that materialized_views() reports for the view, once a compile of the view's SQL in
     // this process built one: the view columns the SQL does not produce, in the view's order, and the SQL's columns the
-    // view lacks, in the SQL's order, nothing for a SQL that copies by position. Left out after RESUME WAL FROM TXN
-    // skipped the definition event of an ALTER ... AS, see MatViewFuzzOracle.isMappingOfSkippedDefinition(): a known
-    // limitation. A refresh that publishes the mapping of the view's columns from before a column change that another
-    // thread published meanwhile, a known limitation as well, does not happen here: the fuzz runs the view's column
-    // changes and its refreshes on one thread.
+    // view lacks, in the SQL's order, nothing for a SQL that copies by position.
     private static void assertOperationsFuzzMapping(MatViewFuzzOpGenerator generator, MatViewFuzzOracle oracle, CharSequence context) throws Exception {
-        if (opsViewState("mv").getColumnMappingSummary() == null || oracle.isMappingOfSkippedDefinition()) {
+        if (opsViewState("mv").getColumnMappingSummary() == null) {
             return;
         }
         final StringSink unmappedViewColumns = new StringSink();
@@ -3131,7 +3127,6 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             generator.onDefinitionSkipped();
             oracle.onSqlChanged(sqlColumnsBefore, generator.getSqlColumns());
             oracle.onPostAlterRowsUnchecked();
-            oracle.onDefinitionSkipped();
         } else {
             execute("ALTER MATERIALIZED VIEW mv RESUME WAL");
         }

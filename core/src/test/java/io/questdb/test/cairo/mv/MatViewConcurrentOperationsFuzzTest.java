@@ -149,7 +149,9 @@ public class MatViewConcurrentOperationsFuzzTest extends AbstractCairoTest {
     private static final String VIEW_COLUMNS = "ts, sym, price, qty";
     private static final String VIEW_SQL = "SELECT ts, sym, last(price) AS price, sum(qty) AS qty FROM base SAMPLE BY 1h";
     private static final String VIEW_SQL_BASE2 = "SELECT ts, sym, last(price) AS price, sum(qty) AS qty FROM base2 SAMPLE BY 1h";
+    private static final String VIEW_SQL_BASE2_EXTRA = "SELECT ts, sym, last(price) AS price, sum(qty) AS qty, avg(price) AS extra, count() AS ignored_cnt FROM base2 SAMPLE BY 1h";
     private static final String VIEW_SQL_MAX = "SELECT ts, sym, max(price) AS price, sum(qty) AS qty FROM base SAMPLE BY 1h";
+    private static final String VIEW_SQL_WITH_EXTRA = "SELECT ts, sym, last(price) AS price, sum(qty) AS qty, avg(price) AS extra, count() AS ignored_cnt FROM base SAMPLE BY 1h";
     // the two SQLs of the definition phase's view dv: the maximum and the minimum of x by the hour, which tell apart the
     // buckets of several rows
     private static final String DEFINITION_SQL_MAX = "SELECT ts, sym, max(x) AS x FROM dbase SAMPLE BY 1h";
@@ -186,6 +188,66 @@ public class MatViewConcurrentOperationsFuzzTest extends AbstractCairoTest {
         if (token != null) {
             Assert.assertFalse(tableName + " WAL is suspended", engine.getTableSequencerAPI().isSuspended(token));
         }
+    }
+
+    // Independent oracle check: compares materialized_views()'s unmapped_view_columns and ignored_query_columns
+    // against the active view SQL's output columns and the view's live TableReader metadata.
+    private void assertColumnMappingMatchesLiveSchema(String viewName, SqlExecutionContextImpl context, boolean requireNonNull) throws Exception {
+        final MatViewState state = viewState(viewName);
+        if (state.getColumnMappingSummary() == null) {
+            Assert.assertFalse("column mapping summary must be populated after refresh", requireNonNull);
+            return;
+        }
+        final String activeSql = state.getViewDefinition().getMatViewSql();
+        final String[] queryCols = (VIEW_SQL_WITH_EXTRA.equals(activeSql) || VIEW_SQL_BASE2_EXTRA.equals(activeSql))
+                ? new String[]{"ts", "sym", "price", "qty", "extra", "ignored_cnt"}
+                : new String[]{"ts", "sym", "price", "qty"};
+        final ObjList<String> liveViewCols = new ObjList<>();
+        try (TableReader reader = engine.getReader(viewName)) {
+            for (int i = 0, n = reader.getMetadata().getColumnCount(); i < n; i++) {
+                if (reader.getMetadata().getColumnType(i) > -1) {
+                    liveViewCols.add(reader.getMetadata().getColumnName(i));
+                }
+            }
+        }
+        final StringSink expectedUnmapped = new StringSink();
+        for (int i = 0, n = liveViewCols.size(); i < n; i++) {
+            final String vc = liveViewCols.getQuick(i);
+            boolean found = false;
+            for (String qc : queryCols) {
+                if (Chars.equalsIgnoreCase(vc, qc)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                if (expectedUnmapped.length() > 0) {
+                    expectedUnmapped.put(',');
+                }
+                expectedUnmapped.put(vc);
+            }
+        }
+        final StringSink expectedIgnored = new StringSink();
+        for (String qc : queryCols) {
+            boolean found = false;
+            for (int i = 0, n = liveViewCols.size(); i < n; i++) {
+                if (Chars.equalsIgnoreCase(qc, liveViewCols.getQuick(i))) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                if (expectedIgnored.length() > 0) {
+                    expectedIgnored.put(',');
+                }
+                expectedIgnored.put(qc);
+            }
+        }
+        assertQuery("SELECT unmapped_view_columns, ignored_query_columns FROM materialized_views() WHERE view_name = '" + viewName + "'")
+                .withContext(context)
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns("unmapped_view_columns\tignored_query_columns\n" + expectedUnmapped + '\t' + expectedIgnored + '\n');
     }
 
     // Waits until the WAL apply worker applied the base's committed transactions, or suspended the base.
@@ -521,8 +583,10 @@ public class MatViewConcurrentOperationsFuzzTest extends AbstractCairoTest {
             assertNotSuspended("base2");
             assertNotSuspended("mv");
             assertNotSuspended("twin");
+            assertColumnMappingMatchesLiveSchema("mv", context, false);
 
             assertViewMatchesTwin(rnd, context);
+            assertColumnMappingMatchesLiveSchema("mv", context, true);
             runDefinitionPhase(rnd, context);
 
             engine.execute("DROP MATERIALIZED VIEW mv", context);
@@ -709,13 +773,19 @@ public class MatViewConcurrentOperationsFuzzTest extends AbstractCairoTest {
         switch (rnd.nextInt(28)) {
             case 0, 1, 2 -> sql.put("REFRESH MATERIALIZED VIEW mv RESUME");
             case 3, 4 -> sql.put("REFRESH MATERIALIZED VIEW mv RESUME SKIP BACKLOG");
-            case 5, 6 ->
-                    sql.put("ALTER MATERIALIZED VIEW mv AS (").put(rnd.nextBoolean() ? VIEW_SQL : VIEW_SQL_MAX).put(')');
+            case 5, 6 -> sql.put("ALTER MATERIALIZED VIEW mv AS (").put(switch (rnd.nextInt(3)) {
+                case 0 -> VIEW_SQL;
+                case 1 -> VIEW_SQL_MAX;
+                default -> VIEW_SQL_WITH_EXTRA;
+            }).put(')');
             case 7, 8 -> {
-                if (rnd.nextBoolean()) {
-                    sql.put("ALTER MATERIALIZED VIEW mv WITH BASE base2 AS (").put(VIEW_SQL_BASE2).put(')');
-                } else {
-                    sql.put("ALTER MATERIALIZED VIEW mv WITH BASE base AS (").put(VIEW_SQL).put(')');
+                switch (rnd.nextInt(4)) {
+                    case 0 -> sql.put("ALTER MATERIALIZED VIEW mv WITH BASE base2 AS (").put(VIEW_SQL_BASE2).put(')');
+                    case 1 ->
+                            sql.put("ALTER MATERIALIZED VIEW mv WITH BASE base2 AS (").put(VIEW_SQL_BASE2_EXTRA).put(')');
+                    case 2 -> sql.put("ALTER MATERIALIZED VIEW mv WITH BASE base AS (").put(VIEW_SQL).put(')');
+                    default ->
+                            sql.put("ALTER MATERIALIZED VIEW mv WITH BASE base AS (").put(VIEW_SQL_WITH_EXTRA).put(')');
                 }
             }
             case 9 -> sql.put("REFRESH MATERIALIZED VIEW mv FULL");

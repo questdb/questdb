@@ -6,11 +6,14 @@ import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.file.AppendableBlock;
 import io.questdb.cairo.file.BlockFileReader;
 import io.questdb.cairo.file.BlockFileWriter;
+import io.questdb.cairo.mv.MatViewColumnMapping;
 import io.questdb.cairo.mv.MatViewDefinition;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.mv.MatViewStateReader;
 import io.questdb.cairo.mv.MatViewStateStore;
 import io.questdb.cairo.mv.NoOpMatViewStateStore;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.FilesFacade;
@@ -274,6 +277,262 @@ public class MatViewStateTest extends AbstractCairoTest {
             assertFalse(state.isBackfillOpening());
             state.recordPendingRefreshLimitSeqTxn(10);
             assertTrue(state.isBackfillOpening());
+        });
+    }
+
+    @Test
+    public void testColumnMappingSummaryCasTransitions() throws Exception {
+        assertMemoryLeak(() -> {
+            executeWithRewriteTimestamp("CREATE TABLE v (ts #TIMESTAMP, a INT, b INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken viewToken = engine.verifyTableName("v");
+            try (
+                    RecordCursorFactory q1 = select("SELECT timestamp_sequence('2024-01-01', 3_600_000_000) AS ts, 1 AS a, 2 AS b FROM long_sequence(1)");
+                    RecordCursorFactory q2 = select("SELECT timestamp_sequence('2024-01-01', 3_600_000_000) AS ts, 1 AS a, 2 AS b, 3 AS extra_q FROM long_sequence(1)");
+                    WalWriter walWriter = engine.getWalWriter(viewToken)
+            ) {
+                final TableRecordMetadata viewMeta = walWriter.getMetadata();
+                final MatViewColumnMapping.Summary s1 = MatViewColumnMapping.summarize(q1.getMetadata(), viewMeta, false);
+                final MatViewColumnMapping.Summary s2 = MatViewColumnMapping.summarize(q2.getMetadata(), viewMeta, false);
+
+                // 1. Initial state and all 9 (D, V) quadrants for updateColumnMappingSummary
+                final MatViewState state = new MatViewState(new MatViewDefinition(), null);
+                assertNull(state.getColumnMappingSummary());
+                // Boundary -1, 0
+                assertTrue(state.updateColumnMappingSummary(s1, -1, 0));
+                assertSame(s1, state.getColumnMappingSummary());
+                // Advance to (D=5, V=5)
+                assertTrue(state.updateColumnMappingSummary(s1, 5, 5));
+                assertSame(s1, state.getColumnMappingSummary());
+                // D < cur.D: rejected regardless of V (<, ==, >)
+                assertFalse(state.updateColumnMappingSummary(s2, 4, 4));
+                assertFalse(state.updateColumnMappingSummary(s2, 4, 5));
+                assertFalse(state.updateColumnMappingSummary(s2, 4, 6));
+                // D == cur.D, V < cur.V: rejected
+                assertFalse(state.updateColumnMappingSummary(s2, 5, 4));
+                // D > cur.D, V < cur.V: rejected
+                assertFalse(state.updateColumnMappingSummary(s2, 6, 4));
+                assertSame(s1, state.getColumnMappingSummary());
+                // D == cur.D, V == cur.V: accepted
+                assertTrue(state.updateColumnMappingSummary(s2, 5, 5));
+                assertSame(s2, state.getColumnMappingSummary());
+                // D == cur.D, V > cur.V: accepted
+                assertTrue(state.updateColumnMappingSummary(s1, 5, 6));
+                assertSame(s1, state.getColumnMappingSummary());
+                // D > cur.D, V == cur.V: accepted
+                assertTrue(state.updateColumnMappingSummary(s2, 6, 6));
+                assertSame(s2, state.getColumnMappingSummary());
+                // D > cur.D, V > cur.V: accepted (including Long.MAX_VALUE)
+                assertTrue(state.updateColumnMappingSummary(s1, Long.MAX_VALUE, Long.MAX_VALUE));
+                assertSame(s1, state.getColumnMappingSummary());
+
+                // 2. publishAlterColumnMappingSummary: PUBLISHED, RETRY_STRUCTURE, SUPERSEDED (older D, compiled D, skipped D)
+                final MatViewState alterState = new MatViewState(new MatViewDefinition(), null);
+                assertEquals(MatViewState.ALTER_MAPPING_PUBLISHED, alterState.publishAlterColumnMappingSummary(s1, 10, 1));
+                assertSame(s1, alterState.getColumnMappingSummary());
+                // Same D, not compiled, same V -> PUBLISHED
+                assertEquals(MatViewState.ALTER_MAPPING_PUBLISHED, alterState.publishAlterColumnMappingSummary(s2, 10, 1));
+                assertSame(s2, alterState.getColumnMappingSummary());
+                // Older D -> SUPERSEDED
+                assertEquals(MatViewState.ALTER_MAPPING_SUPERSEDED, alterState.publishAlterColumnMappingSummary(s1, 9, 2));
+                // Newer D, older V -> RETRY_STRUCTURE
+                assertEquals(MatViewState.ALTER_MAPPING_RETRY_STRUCTURE, alterState.publishAlterColumnMappingSummary(s1, 11, 0));
+                // Compile D=10 -> isCompiled=true -> delayed ALTER for D=10 is SUPERSEDED
+                assertTrue(alterState.updateColumnMappingSummary(s1, 10, 1));
+                assertEquals(MatViewState.ALTER_MAPPING_SUPERSEDED, alterState.publishAlterColumnMappingSummary(s2, 10, 1));
+                assertSame(s1, alterState.getColumnMappingSummary());
+
+                // 3. clearColumnMappingSummaryForAlterFallback: accepted vs superseded (older D, compiled D, skipped D)
+                alterState.clearColumnMappingSummaryForAlterFallback(10); // compiled D -> ignored
+                assertSame(s1, alterState.getColumnMappingSummary());
+                alterState.clearColumnMappingSummaryForAlterFallback(9); // older D -> ignored
+                assertSame(s1, alterState.getColumnMappingSummary());
+                alterState.clearColumnMappingSummaryForAlterFallback(11); // newer D -> clears to null
+                assertNull(alterState.getColumnMappingSummary());
+                // Same D, not compiled -> accepted and clears to null
+                assertEquals(MatViewState.ALTER_MAPPING_PUBLISHED, alterState.publishAlterColumnMappingSummary(s2, 12, 1));
+                assertSame(s2, alterState.getColumnMappingSummary());
+                alterState.clearColumnMappingSummaryForAlterFallback(12);
+                assertNull(alterState.getColumnMappingSummary());
+
+                // 4. recordAppliedColumnMappingDefinition: cur.D < applied vs cur.D >= applied vs duplicate applied
+                final MatViewState wfState = new MatViewState(new MatViewDefinition(), null);
+                assertTrue(wfState.updateColumnMappingSummary(s1, -1, 0));
+                // cur.D (-1) < applied (5) -> clears summary, advances D=5, applied=5, isCompiled=false
+                wfState.recordAppliedColumnMappingDefinition(5);
+                assertNull(wfState.getColumnMappingSummary());
+                // Duplicate / older applied (5, 4) -> no-op
+                assertEquals(MatViewState.ALTER_MAPPING_PUBLISHED, wfState.publishAlterColumnMappingSummary(s2, 5, 0));
+                wfState.recordAppliedColumnMappingDefinition(5);
+                wfState.recordAppliedColumnMappingDefinition(4);
+                assertSame(s2, wfState.getColumnMappingSummary());
+                // cur.D (8) >= applied (7) -> preserves summary and D=8 while advancing applied=7
+                assertEquals(MatViewState.ALTER_MAPPING_PUBLISHED, wfState.publishAlterColumnMappingSummary(s1, 8, 0));
+                wfState.recordAppliedColumnMappingDefinition(7);
+                assertSame(s1, wfState.getColumnMappingSummary());
+
+                // 5. recordSkippedColumnMappingDefinition: publish-before-skip AND skip-before-publish
+                // Publish-before-skip: cur.D=8 > applied=7 and 8 <= skipped=9 -> clears and reverts D=7
+                wfState.recordSkippedColumnMappingDefinition(9);
+                assertNull(wfState.getColumnMappingSummary());
+                // Duplicate/lower skipped (9, 8) -> no-op
+                wfState.recordSkippedColumnMappingDefinition(9);
+                wfState.recordSkippedColumnMappingDefinition(8);
+                // Late ALTER for skipped D=8 -> SUPERSEDED; fallback for skipped D=8 -> ignored
+                assertEquals(MatViewState.ALTER_MAPPING_SUPERSEDED, wfState.publishAlterColumnMappingSummary(s2, 8, 0));
+                wfState.clearColumnMappingSummaryForAlterFallback(8);
+                // Refresh for skipped D=8 -> rejected; refresh for applied D=7 -> accepted!
+                assertFalse(wfState.updateColumnMappingSummary(s2, 8, 0));
+                assertTrue(wfState.updateColumnMappingSummary(s2, 7, 0));
+                assertSame(s2, wfState.getColumnMappingSummary());
+                // Skip-before-publish: advance skipped to 12 while cur.D=7 (== applied) -> preserves s2
+                wfState.recordSkippedColumnMappingDefinition(12);
+                assertSame(s2, wfState.getColumnMappingSummary());
+                // Late ALTER for D=10 (7 < 10 <= 12) -> SUPERSEDED; D=13 (> 12) -> PUBLISHED
+                assertEquals(MatViewState.ALTER_MAPPING_SUPERSEDED, wfState.publishAlterColumnMappingSummary(s1, 10, 0));
+                assertSame(s2, wfState.getColumnMappingSummary());
+                assertEquals(MatViewState.ALTER_MAPPING_PUBLISHED, wfState.publishAlterColumnMappingSummary(s1, 15, 0));
+                assertSame(s1, wfState.getColumnMappingSummary());
+                // Skip up to 13 while cur.D=15 (> applied=7 and > 13) -> preserves s1 and advances skipped=13
+                wfState.recordSkippedColumnMappingDefinition(13);
+                assertSame(s1, wfState.getColumnMappingSummary());
+                assertEquals(MatViewState.ALTER_MAPPING_SUPERSEDED, wfState.publishAlterColumnMappingSummary(s2, 13, 0));
+
+                // 6. ADD COLUMN (normal, Cross Case A, stale V) and DROP COLUMN (normal, stale V)
+                final MatViewState ddlState = new MatViewState(new MatViewDefinition(), null);
+                assertTrue(ddlState.updateColumnMappingSummary(s1, 5, 1));
+                // Stale newStructureVersion <= cur.V -> ignored
+                ddlState.updateColumnMappingSummaryOnAddColumn(s1, 5, viewMeta, "y", 1);
+                assertSame(s1, ddlState.getColumnMappingSummary());
+                // Normal ADD COLUMN at V=2, D=5
+                ddlState.updateColumnMappingSummaryOnAddColumn(s1, 5, viewMeta, "y", 2);
+                assertNotNull(ddlState.getColumnMappingSummary());
+                assertEquals("y", ddlState.getColumnMappingSummary().getUnmappedViewColumns());
+                assertEquals("", ddlState.getColumnMappingSummary().getIgnoredQueryColumns());
+                // Cross Case A: ALTER ... AS advances D to 10 with s2 (has extra_q), then ADD COLUMN compiled at D=5 arrives at V=3
+                assertEquals(MatViewState.ALTER_MAPPING_PUBLISHED, ddlState.publishAlterColumnMappingSummary(s2, 10, 2));
+                ddlState.updateColumnMappingSummaryOnAddColumn(s1, 5, viewMeta, "z", 3);
+                assertNotNull(ddlState.getColumnMappingSummary());
+                assertEquals("z", ddlState.getColumnMappingSummary().getUnmappedViewColumns());
+                assertEquals("extra_q", ddlState.getColumnMappingSummary().getIgnoredQueryColumns());
+                // DROP COLUMN: stale V <= 3 ignored
+                ddlState.updateColumnMappingSummaryOnDropColumn(viewMeta, "b", 3);
+                assertEquals("extra_q", ddlState.getColumnMappingSummary().getIgnoredQueryColumns());
+                // DROP COLUMN at V=4 transforms cur.summary preserving D=10
+                ddlState.updateColumnMappingSummaryOnDropColumn(viewMeta, "b", 4);
+                assertEquals("", ddlState.getColumnMappingSummary().getUnmappedViewColumns());
+                assertEquals("b,extra_q", ddlState.getColumnMappingSummary().getIgnoredQueryColumns());
+
+                // 7. Promote rehydration constructor seeding from viewDefinition.getSqlDefinitionSeqTxn()
+                final MatViewDefinition def = new MatViewDefinition();
+                def.init(
+                        MatViewDefinition.REFRESH_TYPE_IMMEDIATE,
+                        false,
+                        timestampType.getTimestampType(),
+                        viewToken,
+                        "SELECT ts, a, b FROM v SAMPLE BY 1h",
+                        "v",
+                        1,
+                        'h',
+                        null,
+                        null,
+                        0,
+                        0,
+                        (char) 0,
+                        Numbers.LONG_NULL,
+                        null,
+                        0,
+                        (char) 0,
+                        0,
+                        (char) 0,
+                        false
+                );
+                final MatViewDefinition updatedDef = def.updateSql("v", "SELECT ts, a, b FROM v SAMPLE BY 1h", timestampType.getTimestampType(), 5);
+                assertEquals(5, updatedDef.getSqlDefinitionSeqTxn());
+                final MatViewState promoted = new MatViewState(updatedDef, null);
+                assertNull(promoted.getColumnMappingSummary());
+                // Skipping WAL transactions past 5 must NOT mark the already-applied definition 5 as skipped
+                promoted.recordSkippedColumnMappingDefinition(10);
+                assertTrue(promoted.updateColumnMappingSummary(s1, 5, 0));
+                assertSame(s1, promoted.getColumnMappingSummary());
+                // Older definition 4 is rejected; skipped definition 8 is rejected; newer definition 11 is accepted
+                assertFalse(promoted.updateColumnMappingSummary(s2, 4, 0));
+                assertFalse(promoted.updateColumnMappingSummary(s2, 8, 0));
+                assertTrue(promoted.updateColumnMappingSummary(s2, 11, 0));
+                assertSame(s2, promoted.getColumnMappingSummary());
+            }
+        });
+    }
+
+    @Test
+    public void testColumnMappingSummaryConcurrentCasContention() throws Exception {
+        assertMemoryLeak(() -> {
+            executeWithRewriteTimestamp("CREATE TABLE v_cas (ts #TIMESTAMP, a INT, b INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken viewToken = engine.verifyTableName("v_cas");
+            try (
+                    RecordCursorFactory q1 = select("SELECT timestamp_sequence('2024-01-01', 3_600_000_000) AS ts, 1 AS a, 2 AS b FROM long_sequence(1)");
+                    WalWriter walWriter = engine.getWalWriter(viewToken)
+            ) {
+                final TableRecordMetadata viewMeta = walWriter.getMetadata();
+                final MatViewColumnMapping.Summary s1 = MatViewColumnMapping.summarize(q1.getMetadata(), viewMeta, false);
+                final MatViewState state = new MatViewState(new MatViewDefinition(), null);
+
+                final int threadCount = 4;
+                final int iterations = 20_000;
+                final CyclicBarrier start = new CyclicBarrier(threadCount);
+                final AtomicReference<Throwable> failure = new AtomicReference<>();
+                final ObjList<Thread> threads = new ObjList<>();
+                for (int t = 0; t < threadCount; t++) {
+                    final int tid = t;
+                    final Thread thread = new Thread(() -> {
+                        try {
+                            start.await();
+                            for (int i = 1; i <= iterations; i++) {
+                                final long seq = (long) i * threadCount + tid;
+                                switch ((i + tid) % 7) {
+                                    case 0 -> state.updateColumnMappingSummary(s1, seq, seq);
+                                    case 1 -> state.publishAlterColumnMappingSummary(s1, seq + 1, seq);
+                                    case 2 -> state.clearColumnMappingSummaryForAlterFallback(seq + 1);
+                                    case 3 -> state.recordAppliedColumnMappingDefinition(seq);
+                                    case 4 -> state.recordSkippedColumnMappingDefinition(seq);
+                                    case 5 -> state.updateColumnMappingSummaryOnAddColumn(s1, seq, viewMeta, "y", seq + 1);
+                                    default -> state.updateColumnMappingSummaryOnDropColumn(viewMeta, "b", seq + 1);
+                                }
+                            }
+                        } catch (Throwable th) {
+                            failure.compareAndSet(null, th);
+                        }
+                    });
+                    threads.add(thread);
+                    thread.start();
+                }
+                for (int t = 0; t < threadCount; t++) {
+                    threads.getQuick(t).join();
+                }
+                assertNull(failure.get());
+                // Final advance at highest version succeeds cleanly
+                final long maxVersion = (long) (iterations + 2) * threadCount;
+                assertTrue(state.updateColumnMappingSummary(s1, maxVersion, maxVersion));
+                assertSame(s1, state.getColumnMappingSummary());
+            }
+        });
+    }
+
+    @Test
+    public void testMatViewDefinitionSqlDefinitionSeqTxnPreserved() throws Exception {
+        assertMemoryLeak(() -> {
+            final TableToken viewToken = createViewWithoutRefresh();
+            final MatViewDefinition baseDef = engine.getDependentViewGraph().getViewDefinition(viewToken);
+            assertNotNull(baseDef);
+            assertEquals(-1, baseDef.getSqlDefinitionSeqTxn());
+
+            final MatViewDefinition afterSql = baseDef.updateSql("base_price", baseDef.getMatViewSql(), timestampType.getTimestampType(), 42);
+            assertEquals(42, afterSql.getSqlDefinitionSeqTxn());
+            assertEquals(42, afterSql.updateRefreshLimit(24).getSqlDefinitionSeqTxn());
+            assertEquals(42, afterSql.updateRefreshParams(MatViewDefinition.REFRESH_TYPE_MANUAL, 0, (char) 0, Numbers.LONG_NULL, null, 0, (char) 0, 0, (char) 0).getSqlDefinitionSeqTxn());
+            assertEquals(42, afterSql.updateTimer(1, 'h', 0).getSqlDefinitionSeqTxn());
+
+            afterSql.clear();
+            assertEquals(-1, afterSql.getSqlDefinitionSeqTxn());
         });
     }
 
