@@ -40,6 +40,7 @@ import io.questdb.mp.WorkerPoolMode;
 import io.questdb.mp.WorkerPoolUtils;
 import io.questdb.mp.continuation.FiberTask;
 import io.questdb.mp.continuation.LaunchResult;
+import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
@@ -53,6 +54,7 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.Arrays;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -677,10 +679,26 @@ public class QueryFuzzTest extends AbstractCairoTest {
             addRow(digest, "k" + i, "1.5");
         }
         Assert.assertTrue(digest.getRowCapacity() > RowSetDigest.MAX_RETAINED_ROWS);
+        Assert.assertTrue(digest.getFpCapacity() > RowSetDigest.MAX_RETAINED_ROWS);
         Assert.assertEquals(RowSetDigest.MAX_RETAINED_ROWS + 1, digest.getRowCount());
+        CharSequence text = digest.getText();
         digest.clear();
         Assert.assertEquals(0, digest.getRowCount());
         Assert.assertTrue(digest.getRowCapacity() < RowSetDigest.MAX_RETAINED_ROWS);
+        Assert.assertTrue(digest.getFpCapacity() < RowSetDigest.MAX_RETAINED_ROWS);
+        Assert.assertNotSame(text, digest.getText());
+
+        // Rows of 3 chars: the text of every row fits the budget, and keeps its buffer.
+        digest.of(new boolean[]{false});
+        for (int i = 0; i <= RowSetDigest.MAX_RETAINED_ROWS; i++) {
+            addRow(digest, "a");
+        }
+        Assert.assertEquals(RowSetDigest.MAX_RETAINED_ROWS + 1, digest.getTextRowCount());
+        Assert.assertTrue(digest.getTextRowCapacity() > RowSetDigest.MAX_RETAINED_ROWS);
+        text = digest.getText();
+        digest.clear();
+        Assert.assertTrue(digest.getTextRowCapacity() < RowSetDigest.MAX_RETAINED_ROWS);
+        Assert.assertSame(text, digest.getText());
         // A small result keeps its arrays for the next one.
         digest.of(new boolean[]{false});
         addRow(digest, "a");
@@ -688,6 +706,69 @@ public class QueryFuzzTest extends AbstractCairoTest {
         addRow(digest, "b");
         Assert.assertEquals(1, digest.getRowCount());
         Assert.assertEquals("b\t\n", digest.toString());
+    }
+
+    @Test
+    public void testRowSetComparisonKeepsColumnPositions() {
+        for (boolean[] fpMask : new boolean[][]{{false, false}, {true, true}, {false, true}, {true, false}}) {
+            final String mask = Arrays.toString(fpMask);
+            Assert.assertTrue(mask, RowSetDigest.rowsetEquals(rows(fpMask, row("1", "2")), rows(fpMask, row("1", "2"))));
+            Assert.assertFalse(mask, RowSetDigest.rowsetEquals(rows(fpMask, row("1", "2")), rows(fpMask, row("2", "1"))));
+            Assert.assertFalse(mask, RowSetDigest.rowsetEqualsWithFpTolerance(
+                    rows(fpMask, row("1", "2")),
+                    rows(fpMask, row("2", "1")),
+                    fpMask
+            ));
+        }
+    }
+
+    @Test
+    public void testRowSetComparisonSortsOnlyRowsOutOfOrder() {
+        final boolean[] fpMask = {false, true};
+        RowSetDigest a = rows(fpMask, row("a", "1.5"), row("b", "2.5"));
+        RowSetDigest b = rows(fpMask, row("a", "1.5"), row("b", "2.5"));
+        Assert.assertTrue(RowSetDigest.rowsetEquals(a, b));
+        Assert.assertFalse(a.isSorted() || b.isSorted());
+        b = rows(fpMask, row("b", "2.5"), row("a", "1.5"));
+        Assert.assertTrue(RowSetDigest.rowsetEquals(a, b));
+        Assert.assertTrue(a.isSorted() && b.isSorted());
+    }
+
+    @Test
+    public void testRowSetDiffLeavesOutRowsWithinFpTolerance() {
+        final boolean[] fpMask = {false, true};
+        final RowSetDigest a = new RowSetDigest();
+        final RowSetDigest b = new RowSetDigest();
+        a.of(fpMask);
+        b.of(fpMask);
+        for (int i = 0; i < 10; i++) {
+            addRow(a, "k" + i, "1.0");
+            addRow(b, "k" + i, i == 5 ? "7.0" : "1.0000000000000002");
+        }
+        final StringSink diff = new StringSink();
+        RowSetDigest.appendDiff(diff, a, "A", b, "B", fpMask);
+        Assert.assertEquals("""
+                  rows only in A (1):
+                    k5\t1.0\t
+                  rows only in B (1):
+                    k5\t7.0\t
+                """, diff.toString());
+        // Compared exactly, every row differs.
+        diff.clear();
+        RowSetDigest.appendDiff(diff, a, "A", b, "B");
+        TestUtils.assertContains(diff, "rows only in A (10):");
+        TestUtils.assertContains(diff, "rows only in B (10):");
+        // A row more on one side.
+        addRow(b, "k10", "1.0");
+        diff.clear();
+        RowSetDigest.appendDiff(diff, a, "A", b, "B", fpMask);
+        Assert.assertEquals("""
+                  rows only in A (1):
+                    k5\t1.0\t
+                  rows only in B (2):
+                    k5\t7.0\t
+                    k10\t1.0\t
+                """, diff.toString());
     }
 
     @Test
@@ -1084,6 +1165,63 @@ public class QueryFuzzTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRunnerReleasesResultsOnEveryAxis() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ax_l AS (SELECT (x % 100)::INT k, x::DOUBLE v FROM long_sequence(1_000))");
+            execute("CREATE TABLE ax_r AS (SELECT x::INT k, (x % 10)::INT g, 'v' s FROM long_sequence(100))");
+            execute("CREATE TABLE ax_t AS (SELECT timestamp_sequence('2024-01-01', 360_000_000) ts, x::DOUBLE v, 'v' s FROM long_sequence(240)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE sh_l AS (SELECT * FROM ax_l)");
+            execute("CREATE TABLE sh_r AS (SELECT * FROM ax_r)");
+            execute("CREATE TABLE sh_t AS (SELECT * FROM ax_t) TIMESTAMP(ts) PARTITION BY DAY");
+            final ObjList<FuzzTable> tables = new ObjList<>();
+            for (String name : new String[]{"l", "r", "t"}) {
+                tables.add(new FuzzTable("ax_" + name, new ObjList<>(), null,
+                        FuzzTableFactory.ParquetMode.NONE, null, null,
+                        new FuzzTable("sh_" + name, new ObjList<>(), null)));
+            }
+            final ObjList<String> names = new ObjList<>();
+            names.add("b0");
+            final ObjList<String> values = new ObjList<>();
+            values.add("none");
+            final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext, true, true, true, true, staticOverrides, true, tables, null);
+
+            // 10 rows, compared on the JIT, shadow, fused, map page, reference and bind axes
+            final String joinSql = "SELECT r.g, sum(l.v) v FROM ax_l l JOIN ax_r r ON l.k = r.k ORDER BY r.g";
+            QueryRunner.Result result = runner.run(new GeneratedQuery(joinSql, true)
+                    .withShape(QueryShape.HASH_JOIN_GROUP_BY)
+                    .withReference(joinSql)
+                    .withBind("SELECT r.g, sum(l.v) v FROM ax_l l JOIN ax_r r ON l.k = r.k WHERE r.s != :b0 ORDER BY r.g", names, values));
+            Assert.assertFalse(String.valueOf(result.getFailure()), result.isFailed() || result.isSkipped());
+            Assert.assertEquals(1, runner.getFusedAxisSelected());
+            final LongList expected = new LongList();
+            expected.add(0);
+            // the JIT-on rows stay for the bind axis
+            expected.add(10);
+            expected.add(20);
+            // the fused-off rows stay for the map page axis
+            expected.add(20);
+            for (int i = 0; i < 2 * 12; i++) {
+                expected.add(30);
+            }
+            // reference, bind with JIT off and on
+            expected.add(20);
+            expected.add(20);
+            expected.add(20);
+            Assert.assertEquals(expected.toString(), runner.getRetainedRowsAtRuns().toString());
+
+            // 24 rows, compared on the JIT, shadow, map page, stream, reference, spelling and bind axes
+            final String sampleSql = "SELECT ts, sum(v) v FROM ax_t SAMPLE BY 1h";
+            result = runner.run(new GeneratedQuery(sampleSql, true)
+                    .withReference(sampleSql)
+                    .withSpelling("select ts, sum(v) v from ax_t sample by 1h")
+                    .withBind("SELECT ts, sum(v) v FROM ax_t WHERE s != :b0 SAMPLE BY 1h", names, values));
+            Assert.assertFalse(String.valueOf(result.getFailure()), result.isFailed() || result.isSkipped());
+            Assert.assertEquals(1, runner.getStreamAxisRuns());
+            Assert.assertEquals("[0,24,48,48,48,48,48,48,48]", runner.getRetainedRowsAtRuns().toString());
+        });
+    }
+
+    @Test
     public void testRunnerReleasesResultsOnceCompared() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE rel_primary AS (SELECT x, x::STRING s FROM long_sequence(1_000))");
@@ -1093,24 +1231,54 @@ public class QueryFuzzTest extends AbstractCairoTest {
                     FuzzTableFactory.ParquetMode.NONE, null, null,
                     new FuzzTable("rel_shadow", new ObjList<>(), null)));
             final String sql = "SELECT x, s FROM rel_primary WHERE x > 0";
+            final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext, true, true, false, false, null, true, tables, null);
 
-            // JIT, shadow: every run after the JIT-off pivot starts with the pivot alone.
-            QueryRunner runner = new QueryRunner(engine, sqlExecutionContext, true, true, false, false, null, true, tables, null);
+            // JIT and shadow: the shadow run starts with the JIT-off pivot alone.
             QueryRunner.Result result = runner.run(new GeneratedQuery(sql, true));
             Assert.assertFalse(String.valueOf(result.getFailure()), result.isFailed() || result.isSkipped());
-            Assert.assertEquals(1_000, runner.getPeakRetainedRows());
+            Assert.assertEquals("[0,1000,1000]", runner.getRetainedRowsAtRuns().toString());
 
             // JIT, shadow, spelling and bind: the JIT-on rows stay for the bind axis as well.
             final ObjList<String> names = new ObjList<>();
             names.add("b0");
             final ObjList<String> values = new ObjList<>();
             values.add("none");
-            runner = new QueryRunner(engine, sqlExecutionContext, true, true, false, false, null, true, tables, null);
             result = runner.run(new GeneratedQuery(sql, true)
                     .withSpelling(sql)
                     .withBind("SELECT x, s FROM rel_primary WHERE x > 0 AND s != :b0", names, values));
             Assert.assertFalse(String.valueOf(result.getFailure()), result.isFailed() || result.isSkipped());
-            Assert.assertEquals(2_000, runner.getPeakRetainedRows());
+            Assert.assertEquals("[0,1000,2000,2000,2000,2000]", runner.getRetainedRowsAtRuns().toString());
+        });
+    }
+
+    @Test
+    public void testRunnerReportsRowsOnlyOneSideReturned() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE div_primary AS (SELECT x, x::DOUBLE v, x::FLOAT4 f FROM long_sequence(1_000))");
+            execute("""
+                    CREATE TABLE div_shadow AS (
+                        SELECT
+                            x,
+                            CASE WHEN x = 500 THEN -1.0 ELSE x + x * 1e-13 END v,
+                            CASE WHEN x = 500 THEN x::FLOAT4 ELSE (x * 1.000001)::FLOAT4 END f
+                        FROM long_sequence(1_000)
+                    )""");
+            final ObjList<FuzzTable> tables = new ObjList<>();
+            tables.add(new FuzzTable("div_primary", new ObjList<>(), null,
+                    FuzzTableFactory.ParquetMode.NONE, null, null,
+                    new FuzzTable("div_shadow", new ObjList<>(), null)));
+            final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext, false, true, false, false, null, true, tables, null);
+            final QueryRunner.Result result = runner.run(new GeneratedQuery("SELECT x, v, f FROM div_primary", true));
+            Assert.assertTrue(result.isFailed());
+            // every shadow row drifts within the tolerance but one
+            TestUtils.assertContains(result.getFailure().getMessage(), """
+                    storage divergence:
+                      rows only in primary (1):
+                        500\t500.0\t500.0\t
+                      rows only in shadow  (1):
+                        500\t-1.0\t500.0\t
+                      primary: ok, 1000 rows:
+                    """);
         });
     }
 
@@ -1217,9 +1385,17 @@ public class QueryFuzzTest extends AbstractCairoTest {
 
     private static void addRow(RowSetDigest digest, String... cells) {
         for (String cell : cells) {
-            digest.addCell(cell);
+            digest.addCell(cell, fpValue(cell));
         }
         digest.endRow();
+    }
+
+    private static double fpValue(String cell) {
+        try {
+            return Double.parseDouble(cell);
+        } catch (NumberFormatException e) {
+            return Double.NaN;
+        }
     }
 
     // Whether two rows of tab-separated cells match with the floating-point tolerance, the columns

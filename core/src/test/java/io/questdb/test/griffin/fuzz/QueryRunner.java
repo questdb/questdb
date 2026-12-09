@@ -63,6 +63,7 @@ import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
 import io.questdb.std.Chars;
 import io.questdb.std.Files;
 import io.questdb.std.IntList;
+import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.NumericException;
 import io.questdb.std.Numbers;
@@ -276,6 +277,7 @@ public class QueryRunner {
     // Worker-thread name prefix of the query pool, used to scope a parallel FILE
     // fault to the query execution (test thread + query workers). See runFault.
     private final String queryWorkerNamePrefix;
+    private final LongList retainedRowsAtRuns = new LongList();
     private final RowSetDigest rowsA = new RowSetDigest();
     private final RowSetDigest rowsB = new RowSetDigest();
     private final RowSetDigest rowsC = new RowSetDigest();
@@ -289,7 +291,6 @@ public class QueryRunner {
     // Scratch rows for the toTop() re-iteration pass; compared against the
     // first pass to confirm the cursor reproduces its result set on rewind.
     private final RowSetDigest rowsToTop = new RowSetDigest();
-    private long peakRetainedRows;
     private final boolean shadowHasAnyParquet;
     private final String[] shadowReplacements;
     private final boolean verifyCursor;
@@ -426,10 +427,10 @@ public class QueryRunner {
     }
 
     /**
-     * The most rows that results of earlier runs of a query held when a run of it started.
+     * The rows that results of earlier runs of the last query held when each run of it started.
      */
-    long getPeakRetainedRows() {
-        return peakRetainedRows;
+    LongList getRetainedRowsAtRuns() {
+        return retainedRowsAtRuns;
     }
 
     /**
@@ -448,6 +449,7 @@ public class QueryRunner {
     }
 
     public Result run(GeneratedQuery query) {
+        retainedRowsAtRuns.clear();
         // A per-cursor self-consistency violation detected by any runOnce pass
         // surfaces as a CursorCheckException so it can short-circuit the
         // per-axis reconciliation in runQuery; catch it here and report it as a
@@ -1108,7 +1110,8 @@ public class QueryRunner {
      * pass and the {@link #checkToTop} re-iteration so both materialize identically.
      */
     private static int materialize(RecordCursor cursor, RecordMetadata metadata, int columnCount, RowSetDigest rows) {
-        rows.of(buildFpColumnMask(metadata, columnCount));
+        final boolean[] fpColumnMask = buildFpColumnMask(metadata, columnCount);
+        rows.of(fpColumnMask);
         Record record = cursor.getRecord();
         final StringSink cell = new StringSink();
         int rowsRead = 0;
@@ -1116,7 +1119,15 @@ public class QueryRunner {
             for (int i = 0; i < columnCount; i++) {
                 cell.clear();
                 CursorPrinter.printColumn(record, metadata, i, cell, false);
-                rows.addCell(cell);
+                final double value;
+                if (!fpColumnMask[i]) {
+                    value = Double.NaN;
+                } else if (metadata.getColumnType(i) == ColumnType.FLOAT) {
+                    value = record.getFloat(i);
+                } else {
+                    value = record.getDouble(i);
+                }
+                rows.addCell(cell, value);
             }
             rows.endRow();
             rowsRead++;
@@ -1518,7 +1529,7 @@ public class QueryRunner {
         final StringSink sink = new StringSink();
         sink.put(diffName).put(":\n");
         if (a.failure == null && b.failure == null) {
-            RowSetDigest.appendDiff(sink, rowsA, labelA, rowsB, labelB);
+            RowSetDigest.appendDiff(sink, rowsA, labelA, rowsB, labelB, intersectFpColumnMasks(a.fpColumnMask, b.fpColumnMask));
         }
         sink.put("  ").put(labelA).put(": ");
         renderOutcome(sink, a, rowsA);
@@ -1892,7 +1903,7 @@ public class QueryRunner {
 
     private Outcome runOnce(String sql, RowSetDigest rows, boolean usesParquet, boolean deterministic) {
         rows.clear();
-        peakRetainedRows = Math.max(peakRetainedRows, retainedRows());
+        retainedRowsAtRuns.add(retainedRows());
         // Set before the cursor opens, so that the catch below can place an overflow the run throws.
         boolean isLimitOverAsyncWindowJoin = false;
         try (

@@ -24,7 +24,6 @@
 
 package io.questdb.test.griffin.fuzz;
 
-import io.questdb.std.Chars;
 import io.questdb.std.Hash;
 import io.questdb.std.IntList;
 import io.questdb.std.str.CharSink;
@@ -50,6 +49,7 @@ final class RowSetDigest implements Sinkable {
     private static final int[] EMPTY_INTS = new int[0];
     private static final int INITIAL_CAPACITY = 16;
     private static final int MAX_RENDERED_DIFF_ROWS = 50;
+    private static final boolean[] NO_FP_COLUMNS = new boolean[0];
     private final int maxTextChars;
     private int cellIndex;
     private int fpColumnCount;
@@ -100,30 +100,18 @@ final class RowSetDigest implements Sinkable {
      * those the digests kept, and the position of the others.
      */
     static void appendDiff(StringSink sink, RowSetDigest a, String labelA, RowSetDigest b, String labelB) {
-        a.sortRows();
-        b.sortRows();
+        appendDiff(sink, a, labelA, b, labelB, NO_FP_COLUMNS);
+    }
+
+    /**
+     * Appends the rows of each of {@code a} and {@code b} that no row of the other matches, as
+     * {@link #rowsetEqualsWithFpTolerance} matches them: the text of those the digests kept, and the
+     * position of the others.
+     */
+    static void appendDiff(StringSink sink, RowSetDigest a, String labelA, RowSetDigest b, String labelB, boolean[] fpColumnMask) {
         final IntList onlyA = new IntList();
         final IntList onlyB = new IntList();
-        int p = 0;
-        int q = 0;
-        while (p < a.rowCount || q < b.rowCount) {
-            final int c;
-            if (p == a.rowCount) {
-                c = 1;
-            } else if (q == b.rowCount) {
-                c = -1;
-            } else {
-                c = compare(a.fullHi, a.fullLo, a.sortedOrder[p], b.fullHi, b.fullLo, b.sortedOrder[q]);
-            }
-            if (c < 0) {
-                onlyA.add(a.sortedOrder[p++]);
-            } else if (c > 0) {
-                onlyB.add(b.sortedOrder[q++]);
-            } else {
-                p++;
-                q++;
-            }
-        }
+        matchWithFpTolerance(a, b, fpColumnMask, onlyA, onlyB);
         a.appendRows(sink, labelA, onlyA);
         b.appendRows(sink, labelB, onlyB);
     }
@@ -162,6 +150,11 @@ final class RowSetDigest implements Sinkable {
         if (a.rowCount != b.rowCount) {
             return false;
         }
+        a.computeFullHashes();
+        b.computeFullHashes();
+        if (isEqualInRowOrder(a, b)) {
+            return true;
+        }
         a.sortRows();
         b.sortRows();
         for (int p = 0; p < a.rowCount; p++) {
@@ -181,48 +174,13 @@ final class RowSetDigest implements Sinkable {
      * FLOAT/DOUBLE, so a divergence in a column either side types as an integer is never absorbed.
      */
     static boolean rowsetEqualsWithFpTolerance(RowSetDigest a, RowSetDigest b, boolean[] fpColumnMask) {
-        final int n = a.rowCount;
-        if (n != b.rowCount) {
-            return false;
-        }
-        final IntList toleratedColumns = new IntList();
-        final boolean[] isTolerated = new boolean[fpColumnMask.length];
-        for (int c = 0; c < fpColumnMask.length; c++) {
-            if (fpColumnMask[c] && a.isFpColumn(c) && b.isFpColumn(c)) {
-                toleratedColumns.add(c);
-                isTolerated[c] = true;
-            }
-        }
-        final long[] keyHiA = new long[n];
-        final long[] keyLoA = new long[n];
-        final long[] keyHiB = new long[n];
-        final long[] keyLoB = new long[n];
-        a.computeKeys(isTolerated, keyHiA, keyLoA);
-        b.computeKeys(isTolerated, keyHiB, keyLoB);
-        // b's rows grouped by key, each group in b's order
-        final int[] order = identity(n);
-        sortByKey(order, new int[n], keyHiB, keyLoB, 0, n);
-        // next[p]: the first position at or after p whose row of b is still unmatched
-        final int[] next = identity(n + 1);
-        for (int i = 0; i < n; i++) {
-            int p = findUnmatched(next, lowerBound(order, keyHiB, keyLoB, keyHiA[i], keyLoA[i]));
-            boolean isMatched = false;
-            while (p < n && keyHiB[order[p]] == keyHiA[i] && keyLoB[order[p]] == keyLoA[i]) {
-                if (areFpCellsWithinTolerance(a, i, b, order[p], toleratedColumns)) {
-                    next[p] = p + 1;
-                    isMatched = true;
-                    break;
-                }
-                p = findUnmatched(next, p + 1);
-            }
-            if (!isMatched) {
-                return false;
-            }
-        }
-        return true;
+        return a.rowCount == b.rowCount && matchWithFpTolerance(a, b, fpColumnMask, null, null);
     }
 
-    void addCell(CharSequence cell) {
+    /**
+     * Adds the next cell of the row: its text and, when its column is FLOAT/DOUBLE, its value.
+     */
+    void addCell(CharSequence cell, double value) {
         final int column = cellIndex++;
         final long hi = hashHi(cell);
         final long lo = hashLo(cell);
@@ -240,7 +198,8 @@ final class RowSetDigest implements Sinkable {
             }
             fpHashesHi[i] = hi;
             fpHashesLo[i] = lo;
-            fpValues[i] = parseFinite(cell);
+            // a cell that is not a finite number matches by its text alone
+            fpValues[i] = Double.isFinite(value) ? value : Double.NaN;
         }
         // past the budget, the row's remaining cells would only be trimmed away
         if (textRowCount == rowCount && text.length() <= maxTextChars) {
@@ -311,16 +270,32 @@ final class RowSetDigest implements Sinkable {
         fullLo = null;
     }
 
-    int getRowCount() {
-        return rowCount;
+    int getFpCapacity() {
+        return fpValues.length;
     }
 
     int getRowCapacity() {
         return hashesHi.length;
     }
 
+    int getRowCount() {
+        return rowCount;
+    }
+
+    CharSequence getText() {
+        return text;
+    }
+
+    int getTextRowCapacity() {
+        return textRowEnds.length;
+    }
+
     int getTextRowCount() {
         return textRowCount;
+    }
+
+    boolean isSorted() {
+        return sortedOrder != null;
     }
 
     /**
@@ -361,19 +336,6 @@ final class RowSetDigest implements Sinkable {
         final StringSink sink = new StringSink();
         toSink(sink);
         return sink.toString();
-    }
-
-    private static boolean areFpCellsWithinTolerance(RowSetDigest a, int i, RowSetDigest b, int j, IntList columns) {
-        for (int t = 0, n = columns.size(); t < n; t++) {
-            final int column = columns.getQuick(t);
-            final double va = a.fpValues[i * a.fpColumnCount + a.fpSlots[column]];
-            final double vb = b.fpValues[j * b.fpColumnCount + b.fpSlots[column]];
-            // the key already matched a cell that is not a finite number by its text
-            if (!Double.isNaN(va) && !isWithinFpTolerance(va, vb)) {
-                return false;
-            }
-        }
-        return true;
     }
 
     private static int compare(long[] hiA, long[] loA, int i, long[] hiB, long[] loB, int j) {
@@ -420,6 +382,28 @@ final class RowSetDigest implements Sinkable {
         return a;
     }
 
+    private static boolean isEachFpCellWithinTolerance(RowSetDigest a, int i, RowSetDigest b, int j, IntList columns) {
+        for (int t = 0, n = columns.size(); t < n; t++) {
+            final int column = columns.getQuick(t);
+            final double va = a.fpValues[i * a.fpColumnCount + a.fpSlots[column]];
+            final double vb = b.fpValues[j * b.fpColumnCount + b.fpSlots[column]];
+            // the key already matched a cell that is not a finite number by its text
+            if (!Double.isNaN(va) && !isWithinFpTolerance(va, vb)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isEqualInRowOrder(RowSetDigest a, RowSetDigest b) {
+        for (int i = 0; i < a.rowCount; i++) {
+            if (a.fullHi[i] != b.fullHi[i] || a.fullLo[i] != b.fullLo[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static int lowerBound(int[] order, long[] hi, long[] lo, long keyHi, long keyLo) {
         int low = 0;
         int high = order.length;
@@ -436,6 +420,67 @@ final class RowSetDigest implements Sinkable {
         return low;
     }
 
+    // Pairs each row of a, in order, with the first unmatched row of b that matches it, and returns
+    // whether every row of a found a partner. With unmatchedA and unmatchedB it goes on past a row
+    // that finds none, and collects the rows of each side left without a partner.
+    private static boolean matchWithFpTolerance(
+            RowSetDigest a,
+            RowSetDigest b,
+            boolean[] fpColumnMask,
+            IntList unmatchedA,
+            IntList unmatchedB
+    ) {
+        final IntList toleratedColumns = new IntList();
+        final boolean[] isTolerated = new boolean[fpColumnMask.length];
+        for (int c = 0; c < fpColumnMask.length; c++) {
+            if (fpColumnMask[c] && a.isFpColumn(c) && b.isFpColumn(c)) {
+                toleratedColumns.add(c);
+                isTolerated[c] = true;
+            }
+        }
+        final int nA = a.rowCount;
+        final int nB = b.rowCount;
+        final long[] keyHiA = new long[nA];
+        final long[] keyLoA = new long[nA];
+        final long[] keyHiB = new long[nB];
+        final long[] keyLoB = new long[nB];
+        a.computeKeys(isTolerated, keyHiA, keyLoA);
+        b.computeKeys(isTolerated, keyHiB, keyLoB);
+        // b's rows grouped by key, each group in b's order
+        final int[] order = identity(nB);
+        sortByKey(order, new int[nB], keyHiB, keyLoB, 0, nB);
+        // next[p]: the first position at or after p whose row of b is still unmatched
+        final int[] next = identity(nB + 1);
+        boolean isEachMatched = true;
+        for (int i = 0; i < nA; i++) {
+            int p = findUnmatched(next, lowerBound(order, keyHiB, keyLoB, keyHiA[i], keyLoA[i]));
+            boolean isMatched = false;
+            while (p < nB && keyHiB[order[p]] == keyHiA[i] && keyLoB[order[p]] == keyLoA[i]) {
+                if (isEachFpCellWithinTolerance(a, i, b, order[p], toleratedColumns)) {
+                    next[p] = p + 1;
+                    isMatched = true;
+                    break;
+                }
+                p = findUnmatched(next, p + 1);
+            }
+            if (!isMatched) {
+                if (unmatchedA == null) {
+                    return false;
+                }
+                unmatchedA.add(i);
+                isEachMatched = false;
+            }
+        }
+        if (unmatchedB != null) {
+            for (int p = 0; p < nB; p++) {
+                if (next[p] == p) {
+                    unmatchedB.add(order[p]);
+                }
+            }
+        }
+        return isEachMatched;
+    }
+
     // A row's hash adds one term per cell, so a cell's term does not depend on which side typed its
     // column as FLOAT/DOUBLE and kept the cell apart.
     private static long mixHi(int column, long cellHash) {
@@ -444,20 +489,6 @@ final class RowSetDigest implements Sinkable {
 
     private static long mixLo(int column, long cellHash) {
         return Hash.hashLong64(cellHash ^ (column + 1) * 0xD6E8FEB86659FD93L);
-    }
-
-    // NaN when the cell is not a finite number: such a cell matches by its text alone.
-    private static double parseFinite(CharSequence cell) {
-        // the text of a NULL; parsing it would throw on every NULL row
-        if (cell.length() == 0 || Chars.equals(cell, "null")) {
-            return Double.NaN;
-        }
-        try {
-            final double value = Double.parseDouble(cell.toString());
-            return Double.isFinite(value) ? value : Double.NaN;
-        } catch (NumberFormatException e) {
-            return Double.NaN;
-        }
     }
 
     // Stable: rows with equal keys keep their order.
@@ -501,6 +532,29 @@ final class RowSetDigest implements Sinkable {
 
     // The key under which two rows can match with tolerance: the hash of every cell, except that a
     // tolerated cell holding a finite number counts only as a finite number.
+    private void computeFullHashes() {
+        if (fullHi != null) {
+            return;
+        }
+        if (fpColumnCount == 0) {
+            fullHi = hashesHi;
+            fullLo = hashesLo;
+        } else {
+            fullHi = new long[rowCount];
+            fullLo = new long[rowCount];
+            for (int i = 0; i < rowCount; i++) {
+                long hi = hashesHi[i];
+                long lo = hashesLo[i];
+                for (int slot = 0; slot < fpColumnCount; slot++) {
+                    hi += mixHi(fpColumns[slot], fpHashesHi[i * fpColumnCount + slot]);
+                    lo += mixLo(fpColumns[slot], fpHashesLo[i * fpColumnCount + slot]);
+                }
+                fullHi[i] = hi;
+                fullLo[i] = lo;
+            }
+        }
+    }
+
     private void computeKeys(boolean[] isTolerated, long[] keyHi, long[] keyLo) {
         for (int i = 0; i < rowCount; i++) {
             long hi = hashesHi[i];
@@ -529,23 +583,7 @@ final class RowSetDigest implements Sinkable {
         if (sortedOrder != null) {
             return;
         }
-        if (fpColumnCount == 0) {
-            fullHi = hashesHi;
-            fullLo = hashesLo;
-        } else {
-            fullHi = new long[rowCount];
-            fullLo = new long[rowCount];
-            for (int i = 0; i < rowCount; i++) {
-                long hi = hashesHi[i];
-                long lo = hashesLo[i];
-                for (int slot = 0; slot < fpColumnCount; slot++) {
-                    hi += mixHi(fpColumns[slot], fpHashesHi[i * fpColumnCount + slot]);
-                    lo += mixLo(fpColumns[slot], fpHashesLo[i * fpColumnCount + slot]);
-                }
-                fullHi[i] = hi;
-                fullLo[i] = lo;
-            }
-        }
+        computeFullHashes();
         sortedOrder = identity(rowCount);
         sortByKey(sortedOrder, new int[rowCount], fullHi, fullLo, 0, rowCount);
     }
