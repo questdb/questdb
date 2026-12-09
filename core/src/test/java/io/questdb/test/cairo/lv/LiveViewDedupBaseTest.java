@@ -25,6 +25,7 @@
 package io.questdb.test.cairo.lv;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.SqlJitMode;
@@ -3246,9 +3247,10 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
 
     @Test
     public void testZeroRowResumeWhosePrefixTruncateFailsPublishesNothing() throws Exception {
-        // The truncate ahead of the replacement commit fails and retires the timeline, so the
-        // resume holds no prefix: its zero-row replay publishes nothing, and the next row opens a
-        // fresh history.
+        // The truncate ahead of the replacement commit fails after its pre-commit repair marker
+        // became durable, so the resume holds no prefix and defers the retire until the
+        // replacement commit lands: its zero-row replay publishes nothing, the timeline retires
+        // after the commit, and the next row opens a fresh history.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_MAX_CHAINED_BOUNDARIES, 0);
         final LogCapture capture = new LogCapture();
@@ -3263,12 +3265,32 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                     hooks(job).setSimulateResumeHeadSealStart(() -> hasReachedThePublication.set(true));
                     job.setCheckpointTimelineTestFailureStage(LiveViewCheckpointTimelineStoreWriter.TEST_FAIL_AFTER_METADATA_PUBLISH);
                     capture.start();
-                    commitDeparture(job, "('2026-01-01T00:02:00.000000Z', 'a', -2.5)");
+                    execute("INSERT INTO base VALUES ('2026-01-01T00:02:00.000000Z', 'a', -2.5)");
+                    drainWalQueue();
+                    // The observer runs immediately ahead of every live view commit; the first
+                    // one the refresh makes is the replacement commit.
+                    final AtomicInteger commits = new AtomicInteger();
+                    final AtomicBoolean isTimelineOnDiskAtCommit = new AtomicBoolean();
+                    final AtomicBoolean isMarkerOnDiskAtCommit = new AtomicBoolean();
+                    CairoEngine.setRoleSwitchMintObserver(() -> {
+                        if (commits.getAndIncrement() == 0) {
+                            isTimelineOnDiskAtCommit.set(isDepartureTimelineOnDisk());
+                            isMarkerOnDiskAtCommit.set(isDepartureRepairMarkerOnDisk());
+                        }
+                    });
+                    try {
+                        driveRefreshToQuiescence(job);
+                    } finally {
+                        CairoEngine.setRoleSwitchMintObserver(null);
+                    }
                     capture.drain();
                     capture.stop();
                     job.setCheckpointTimelineTestFailureStage(0);
                     hooks(job).setSimulateResumeHeadSealStart(null);
-                    capture.assertLogged("could not preserve live view checkpoint timeline prefix, retiring [view=lv");
+                    capture.assertLogged("could not preserve live view checkpoint timeline prefix, deferring retire until commit [view=lv");
+                    Assert.assertTrue("the refresh reaches the replacement commit", commits.get() > 0);
+                    Assert.assertTrue("the timeline stands until the replacement commit", isTimelineOnDiskAtCommit.get());
+                    Assert.assertTrue("the marker guards the replacement commit", isMarkerOnDiskAtCommit.get());
                     Assert.assertFalse("a resume holding no prefix publishes nothing", hasReachedThePublication.get());
                     assertZeroRowResumeRetired(job, instance, resetsBefore, 0);
                     assertDepartureRows(CHAIN_DECLINED_DEPARTURE_ROWS);
@@ -4817,9 +4839,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
     }
 
     private void assertNoDepartureRepairMarker() {
-        try (Path dir = departureCheckpointsDir()) {
-            Assert.assertFalse("no repair marker stays", LiveViewCheckpointRepairMarker.exists(configuration.getFilesFacade(), dir));
-        }
+        Assert.assertFalse("no repair marker stays", isDepartureRepairMarkerOnDisk());
     }
 
     private void assertMatchesRecompute(String recomputeSql) throws Exception {
@@ -5871,10 +5891,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
     }
 
     private void assertNoDepartureTimeline() {
-        try (Path dir = departureCheckpointsDir(); Path timelinePath = new Path()) {
-            LiveViewCheckpointLayout.timelinePath(timelinePath, dir);
-            Assert.assertFalse("the view keeps no timeline", configuration.getFilesFacade().exists(timelinePath.$()));
-        }
+        Assert.assertFalse("the view keeps no timeline", isDepartureTimelineOnDisk());
     }
 
     /**
@@ -6157,6 +6174,19 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
         try (Path dir = departureCheckpointsDir(); LiveViewCheckpointMetaStore store = new LiveViewCheckpointMetaStore(configuration)) {
             store.of(dir);
             return store.getSuperblock().nextCheckpointId;
+        }
+    }
+
+    private boolean isDepartureRepairMarkerOnDisk() {
+        try (Path dir = departureCheckpointsDir()) {
+            return LiveViewCheckpointRepairMarker.exists(configuration.getFilesFacade(), dir);
+        }
+    }
+
+    private boolean isDepartureTimelineOnDisk() {
+        try (Path dir = departureCheckpointsDir(); Path timelinePath = new Path()) {
+            LiveViewCheckpointLayout.timelinePath(timelinePath, dir);
+            return configuration.getFilesFacade().exists(timelinePath.$());
         }
     }
 
