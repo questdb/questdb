@@ -209,6 +209,7 @@ bytes (still CRC-covered).
 | 0   | BLOOM_FILTERS          | none       | `4 + bloom_col_count * 4` bytes: `[u32 bloom_col_count][u32; bloom_col_count]` column indices (sorted ascending, unique) | `row_group_count * bloom_col_count * 4` bytes: inlined offsets (`>>3`) into `_pm`; `0` = absent                                                |
 | 1   | BLOOM_FILTERS_EXTERNAL | bit 0      | none (shares bit 0 header section)                                                                                       | entry width grows from 4 to 16 bytes: `[(u64 offset, u64 length); row_group_count * bloom_col_count]` into the parquet file; `(0, 0)` = absent |
 | 2   | SORTING_IS_DTS_ASC     | none       | none                                                                                                                     | none                                                                                                                                           |
+| 3   | SQUASH_TRACKER         | none       | 8 bytes: `i64` squash tracker value (set when ≠ -1)                                                                      | none                                                                                                                                           |
 
 Bit 0 is only set when at least one column has a bloom filter. Bit 1 cannot be set without bit 0; the reader rejects the
 file otherwise. Feature sections are ordered by bit position.
@@ -265,22 +266,24 @@ Entry `i` claims that the rows of row group `i` are in dedup key order within ea
   - A commit writes `-1` for every row group it writes when it does not deduplicate, and when its keys are not in
     column id order: WAL apply compares the keys in the order of the table's columns, and a change of a key's type
     moves the key to the end of them while it keeps its column id.
-  - In any other commit, a row group of O3 rows only is in key order, and so is a merge that adds a key to stored
-    rows, which sorts its rows. A merge that keeps the stored rows in their stored order writes the version only
-    when the designated timestamp is the only key, or when it reads a single row group that holds it.
+  - In any other commit, a row group of O3 rows only is in key order, and an unsorted dedup merge sorts its merge
+    index and claims the commit's version. A stored-order merge writes the version when the designated timestamp is
+    the only key, when its merged row groups already claim it with ordered boundaries, or (on a tail-append merge)
+    when a scan finds no unordered timestamps.
   - A rewrite that copies a row group's bytes keeps its entry. A copy that changes the schema (a column added,
     dropped or with a new type) or re-encodes the row group writes `-1`: a column it drops or reads as NULL may be
     a key of that version.
   - A conversion of a native partition writes the table's dedup version for every row group when the partition is
     plain and has the dedup sorted bit in `_txn`. Otherwise it checks the rows of each row group, and writes the
     version for a row group in key order and `-1` for any other.
-  - Delta base compaction writes every row group under the dedup version it captured.
-  - A start in adaptive downgrade commit mode writes no section, and drops it from every local parquet partition:
-    an older release reads the index row map after it from the wrong offset.
-- Key types: the claim is for the rows as a reader decodes them. A commit writes `-1` for every row group when a
-  key has a type whose values parquet does not give back with the bytes the commit sorted them by. `BINARY`,
-  `LONG128` and `ARRAY` keys make no claim. `FLOAT` and `DOUBLE` keys do: parquet stores every NaN as a NULL,
-  which decodes as one NaN, and WAL apply compares every NaN as that one NaN.
+  - Delta base compaction writes every row group under the dedup version it captured (whenever dedup is enabled).
+  - A start in adaptive downgrade commit mode writes no section, and drops it from writable, non-Delta local parquet
+    partitions of unlocked tables: an older release reads the index row map after it from the wrong offset.
+- Key types: the claim is for the rows as a reader decodes them. OSS writers write `-1` for every row group when a
+  key has a type whose values parquet does not give back with the bytes the commit sorted them by: `BINARY`,
+  `LONG128` and `ARRAY` keys make no claim (Delta base compaction does not filter these out). `FLOAT` and `DOUBLE`
+  keys do: parquet stores every NaN as a NULL, which decodes as one NaN, and WAL apply compares every NaN as that
+  one NaN.
 
 ### Index row map
 
@@ -313,7 +316,7 @@ The section is the last footer-flag section, immediately before the CRC.
 | offset | size | field                   | type | description                                                                                                         |
 | ------ | ---- | ----------------------- | ---- | ------------------------------------------------------------------------------------------------------------------- |
 | 0      | 8    | PARQUET_META_FILE_SIZE  | u64  | total committed `_pm` file size; patched last by the writer and acts as the MVCC commit signal (not covered by CRC) |
-| 8      | 8    | FEATURE_FLAGS           | u64  | reserved for future format extensions; currently always 0                                                           |
+| 8      | 8    | FEATURE_FLAGS           | u64  | bitmask of header feature flags (see "Defined feature flags" above)                                                 |
 | 16     | 4    | DESIGNATED_TIMESTAMP    | i32  | index of the designated timestamp in descriptors (or -1)                                                            |
 | 20     | 4    | SORTING_COLUMN_COUNT    | u32  |                                                                                                                     |
 | 24     | 4    | COLUMN_COUNT            | u32  |                                                                                                                     |
@@ -517,7 +520,7 @@ Bloom filter metadata is gated by feature flag bits 0 and 1 in the header.
 
 All indices must satisfy `index < COLUMN_COUNT`. The reader rejects the file otherwise.
 
-**Footer section** (bit 0, after row group entries, before CRC): dense `ROW_GROUP_COUNT * BLOOM_COL_COUNT` matrix,
+**Footer section** (bit 0, after row group entries, before footer-flag sections): dense `ROW_GROUP_COUNT * BLOOM_COL_COUNT` matrix,
 row-major. Entry `[rg_idx * BLOOM_COL_COUNT + pos]` where `pos` is the column's position in `BLOOM_FILTER_COLUMNS`.
 
 - **Inlined (bit 1 = 0)**: each entry is a `u32` — the absolute `_pm` offset right-shifted by 3. `0` = absent for that
@@ -549,7 +552,7 @@ row-major. Entry `[rg_idx * BLOOM_COL_COUNT + pos]` where `pos` is the column's 
 ### Scratchpad
 
 Opaque TLV section gated by footer flag bit 1 (`SCRATCHPAD`). Variable
-size, written after `SEQ_TXN` and before the CRC.
+size, written in footer-flag bit order after `SEQ_TXN`.
 
 | offset                         | size | field       | type | description                                |
 | ------------------------------ | ---- | ----------- | ---- | ------------------------------------------ |
@@ -603,7 +606,7 @@ offset 0. It is located via `FOOTER_LENGTH`: `CRC offset = footer_start + FOOTER
 | 32     | 8    | FOOTER_FEATURE_FLAGS         | u64  | per-footer feature flags; independent of the header's FEATURE_FLAGS                                                                                    |
 | 40     | ..   | ROW_GROUP_ENTRIES            |      | ROW_GROUP_COUNT * Row group entry (4B each)                                                                                                            |
 | ..     | ..   | HEADER_FLAG_FEATURE_SECTIONS |      | Header-flag-gated sections (currently: bloom filter offsets if `BLOOM_FILTERS` set), in bit order                                                      |
-| ..     | ..   | FOOTER_FLAG_FEATURE_SECTIONS |      | Footer-flag-gated sections in ascending bit order: fixed-size (SEQ_TXN, 8B) or variable-size with an on-disk length header (SCRATCHPAD). May be empty. |
+| ..     | ..   | FOOTER_FLAG_FEATURE_SECTIONS |      | Footer-flag-gated sections in ascending bit order (`SEQ_TXN`, `SCRATCHPAD`, `DEDUP_SORT_VERSION`, `INDEX_ROW_MAP`). May be empty.                      |
 | ..     | 4    | CHECKSUM                     | u32  | CRC32 over bytes `[8, this field)` — all content after `PARQUET_META_FILE_SIZE`                                                                        |
 | ..     | 4    | FOOTER_LENGTH                | u32  | total bytes from footer start through CHECKSUM (inclusive); NOT covered by CHECKSUM                                                                    |
 
@@ -712,17 +715,17 @@ In QuestDB, the `_txn` file is responsible to tell the reader which partitions e
 Concurrent access between the TxWriter and TxReader relies on A/B double-buffering to remove needs for locks.
 
 When adding a new row-group to a parquet partition, instead of rewriting the whole file, the row-group is appended to
-the file (after the existing footer) and a new footer is written afterwards. The header's `FOOTER_OFFSET` is patched
-last to point to the new footer. The new parquet file size is written to `_txn` field 3 so that readers can identify
-which footer matches their snapshot.
+the file (after the existing footer) and a new footer is written afterwards. The header's `PARQUET_META_FILE_SIZE` is
+patched last to commit the new footer. The new parquet file size is written to `_txn` field 3 so that readers can
+identify which footer matches their snapshot.
 
 Existing readers continue to see their committed data by walking the `PREV_PARQUET_META_FILE_SIZE` chain: each footer links to
 the previous one, and the reader selects the footer whose derived parquet file size matches the parquet file size from
 its `_txn` snapshot.
 
 As this file's purpose is to reflect the underlying parquet file, the same behavior is used to update the file. Whenever
-a new row-group is added to the original parquet file, it's also added to this file. A new footer (with CRC + trailer)is
-appended, the header's `FOOTER_OFFSET` is patched, and the parquet file size is updated in `_txn`.
+a new row-group is added to the original parquet file, it's also added to this file. A new footer (with CRC + trailer) is
+appended, the header's `PARQUET_META_FILE_SIZE` is patched, and the parquet file size is updated in `_txn`.
 
 ## Compaction
 
