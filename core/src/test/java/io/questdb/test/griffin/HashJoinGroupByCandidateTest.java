@@ -274,6 +274,69 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBuildOnFilterWithPostJoinAndInputWhere() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            // buildRows (2) > probeRows (1) so !isKeyCapacityPresized is true and isExpensiveBuildOnFilter() runs.
+            execute("INSERT INTO r (plant_id, reading_ts, energy_kwh) VALUES (1, '2020-01-01', 10)");
+            execute("INSERT INTO p (plant_id, country, installed_kwp) VALUES (1, 'ES', 5), (2, 'IT', 7)");
+
+            final String expensiveBuildOnWithCheapPostJoin =
+                    "SELECT r.plant_id, sum(r.energy_kwh) FROM r LEFT JOIN p "
+                            + "ON r.plant_id = p.plant_id AND lower(p.country) ~ 'x' "
+                            + "WHERE p.installed_kwp IS NULL";
+            final String expensiveBuildOnWithCheapInputWhere =
+                    "SELECT r.plant_id, sum(r.energy_kwh) FROM r LEFT JOIN (SELECT * FROM p WHERE installed_kwp > 0) p "
+                            + "ON r.plant_id = p.plant_id AND lower(p.country) ~ 'x'";
+            final String cheapBuildOnWithExpensivePostJoin =
+                    "SELECT r.plant_id, sum(r.energy_kwh) FROM r LEFT JOIN p "
+                            + "ON r.plant_id = p.plant_id AND p.installed_kwp + 1 > 0 "
+                            + "WHERE coalesce(p.country, 'x') ~ 'x'";
+            final String cheapBuildOnWithExpensiveInputWhere =
+                    "SELECT r.plant_id, sum(r.energy_kwh) FROM r LEFT JOIN (SELECT * FROM p WHERE lower(country) ~ 'x') p "
+                            + "ON r.plant_id = p.plant_id AND p.installed_kwp + 1 > 0";
+
+            // Subsequent post-join and input WHERE checkFilter() calls must not clear hasVarSizeBuildOnArgument.
+            assertCandidate(expensiveBuildOnWithCheapPostJoin, false);
+            assertCandidate(expensiveBuildOnWithCheapInputWhere, false);
+
+            // Subsequent post-join and input WHERE checkFilter() calls must not set hasVarSizeBuildOnArgument.
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                final HashJoinGroupByCandidate postJoinCandidate = candidate(compiler, cheapBuildOnWithExpensivePostJoin);
+                Assert.assertNotNull(postJoinCandidate);
+                Assert.assertNotNull(postJoinCandidate.getBuildOnFilter());
+                Assert.assertFalse(postJoinCandidate.isKeyCapacityPresized());
+                Assert.assertEquals("[1]", postJoinCandidate.getRequiredBuildColumns().toString());
+
+                final HashJoinGroupByCandidate inputWhereCandidate = candidate(compiler, cheapBuildOnWithExpensiveInputWhere);
+                Assert.assertNotNull(inputWhereCandidate);
+                Assert.assertNotNull(inputWhereCandidate.getBuildOnFilter());
+                Assert.assertFalse(inputWhereCandidate.isKeyCapacityPresized());
+                Assert.assertEquals(0, inputWhereCandidate.getRequiredBuildColumns().size());
+            }
+            assertCandidate(cheapBuildOnWithExpensivePostJoin, true);
+            assertCandidate(cheapBuildOnWithExpensiveInputWhere, true);
+
+            // Once probeRows >= buildRows, the first pair also qualifies, confirming that only the
+            // expensive build-on filter rejected them above.
+            execute("INSERT INTO r (plant_id, reading_ts, energy_kwh) VALUES (2, '2020-01-02', 20)");
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                final HashJoinGroupByCandidate postJoinCandidate = candidate(compiler, expensiveBuildOnWithCheapPostJoin);
+                Assert.assertNotNull(postJoinCandidate);
+                Assert.assertNotNull(postJoinCandidate.getBuildOnFilter());
+                Assert.assertTrue(postJoinCandidate.isKeyCapacityPresized());
+                Assert.assertEquals("[2]", postJoinCandidate.getRequiredBuildColumns().toString());
+
+                final HashJoinGroupByCandidate inputWhereCandidate = candidate(compiler, expensiveBuildOnWithCheapInputWhere);
+                Assert.assertNotNull(inputWhereCandidate);
+                Assert.assertNotNull(inputWhereCandidate.getBuildOnFilter());
+                Assert.assertTrue(inputWhereCandidate.isKeyCapacityPresized());
+                Assert.assertEquals(0, inputWhereCandidate.getRequiredBuildColumns().size());
+            }
+        });
+    }
+
+    @Test
     public void testCompiledArgumentContracts() throws Exception {
         assertMemoryLeak(() -> {
             try (Function aggregate = new SumDoubleGroupByFunction(new DoubleFunction() {

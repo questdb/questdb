@@ -2505,6 +2505,7 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
                     "vch_col ~ 'a'",
                     "abs(w + 1) > 0",
                     "coalesce(w + 1, 0, 1) > 0",
+                    "CASE WHEN 1 > 0 THEN 'aa' ELSE 'bb' END ~ 'a'",
             }) {
                 try (Function fn = parser.parseFunctionTrackingVarSizeArgument(expr(cheap), metadata, sqlExecutionContext)) {
                     assertNotNull(cheap, fn);
@@ -2513,13 +2514,14 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
             }
 
             // Expressions where a non-boolean operation consumes a column-derived var-size value
-            // across paramCount 1, 2, and >= 3.
+            // across paramCount 1, 2, and >= 3, including NODE_FLAG_HAS_COLUMN propagated through a boolean op.
             for (String expensive : new String[]{
                     "length(lower(s)) > 0",
                     "lower(s) ~ 'a'",
                     "concat('a', 'b', lower(s)) = 'aba'",
                     "CASE WHEN w > 0 THEN lower(s) ELSE 'b' END = 'a'",
                     "coalesce(length(lower(s)), 0, 1) > 0",
+                    "CASE WHEN w > 0 THEN 'aa' ELSE 'bb' END ~ 'a'",
             }) {
                 try (Function fn = parser.parseFunctionTrackingVarSizeArgument(expr(expensive), metadata, sqlExecutionContext)) {
                     assertNotNull(expensive, fn);
@@ -2786,7 +2788,63 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
                 assertTrue(nestedObservedHasVarSize[0]);
                 assertFalse(parser.hasVarSizeArgument());
 
-                // (7) Subsequent tracking and non-tracking parses still work cleanly.
+                // (7) Nested re-entrancy with non-empty nodeFlagsStack (nodeFlagsDepth > 0):
+                // PostOrderTreeTraversalAlgo visits rhs before lhs, so rhs pushes outer flags onto
+                // nodeFlagsStack before lhs triggers the nested parse.
+                for (int mode : new int[]{1, 2, 3}) {
+                    nestedMode[0] = mode;
+                    nestedObservedHasVarSize[0] = mode == 2;
+                    nestedCaughtFailure[0] = false;
+                    try (Function fn = parser.parseFunctionTrackingVarSizeArgument(
+                            binaryOp("and", cursorCallNode("test_accept_cursor"), binaryOp(">", unaryFn("length", unaryFn("lower", literalNode("s"))), constNode("0"))),
+                            metadata,
+                            sqlExecutionContext
+                    )) {
+                        assertNotNull(fn);
+                        if (mode == 1) {
+                            assertTrue(nestedObservedHasVarSize[0]);
+                        } else if (mode == 2) {
+                            assertFalse(nestedObservedHasVarSize[0]);
+                        } else {
+                            assertTrue(nestedCaughtFailure[0]);
+                        }
+                        assertTrue(parser.hasVarSizeArgument());
+                    }
+                }
+                for (int mode : new int[]{1, 3}) {
+                    nestedMode[0] = mode;
+                    nestedObservedHasVarSize[0] = false;
+                    nestedCaughtFailure[0] = false;
+                    try (Function fn = parser.parseFunctionTrackingVarSizeArgument(
+                            binaryOp("and", cursorCallNode("test_accept_cursor"), binaryOp(">", literalNode("w"), constNode("0"))),
+                            metadata,
+                            sqlExecutionContext
+                    )) {
+                        assertNotNull(fn);
+                        if (mode == 1) {
+                            assertTrue(nestedObservedHasVarSize[0]);
+                        } else {
+                            assertTrue(nestedCaughtFailure[0]);
+                        }
+                        assertFalse(parser.hasVarSizeArgument());
+                    }
+                }
+
+                // (8) Outer non-tracking parseFunction containing a nested tracking parse that sets
+                // hasVarSizeArgument = true: inner observes true, outer clears it back to false.
+                nestedMode[0] = 1;
+                nestedObservedHasVarSize[0] = false;
+                try (Function fn = parser.parseFunction(
+                        binaryOp("and", binaryOp(">", literalNode("w"), constNode("0")), cursorCallNode("test_accept_cursor")),
+                        metadata,
+                        sqlExecutionContext
+                )) {
+                    assertNotNull(fn);
+                    assertTrue(nestedObservedHasVarSize[0]);
+                    assertFalse(parser.hasVarSizeArgument());
+                }
+
+                // (9) Subsequent tracking and non-tracking parses still work cleanly.
                 try (Function fn = parser.parseFunctionTrackingVarSizeArgument(expr("length(lower(s)) > 0"), metadata, sqlExecutionContext)) {
                     assertNotNull(fn);
                     assertTrue(parser.hasVarSizeArgument());
