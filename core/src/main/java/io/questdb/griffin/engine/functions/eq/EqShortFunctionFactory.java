@@ -27,14 +27,34 @@ package io.questdb.griffin.engine.functions.eq;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public class EqShortFunctionFactory implements FunctionFactory {
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        if ((args.getQuick(0) instanceof ConstantExpression left && left.isNull())
+                || (args.getQuick(1) instanceof ConstantExpression right && right.isNull())) {
+            return bindContext.nextConstant().ofBoolean(false, position);
+        }
+        return null;
+    }
+
     @Override
     public String getSignature() {
         return "=(EE)";

@@ -30,6 +30,7 @@ import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -40,6 +41,7 @@ import io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.TernaryFunction;
 import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.std.Chars;
@@ -107,6 +109,38 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
             return TimestampFloorOffsetFunction.invert(io, timestampDriver, unit, stride, effectiveOffset);
         }
         return invertFloorFixedTz(io, timestampDriver, timestampDriver.getTimestampFloorWithOffsetMethod(unit), unit, stride, effectiveOffset, tzOffset, isReturnUtc());
+    }
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final CharSequence unitStr = ((ConstantExpression) args.getQuick(0)).getText();
+        final int unitPos = argPositions.getQuick(0);
+        CommonUtils.getStrideMultiple(unitStr, unitPos);
+        final char unit = CommonUtils.getStrideUnit(unitStr, unitPos);
+        validateUnit(unit, unitPos);
+        final TimestampDriver timestampDriver = ColumnType.getTimestampDriver(ColumnType.getImplicitTimestampType(args.getQuick(1).getDataType()));
+        final BoundExpression offsetArg = args.getQuick(3);
+        final int offsetPos = argPositions.getQuick(3);
+        if (offsetArg instanceof ConstantExpression offsetConst) {
+            constantOffset(offsetConst.getText(), offsetPos, timestampDriver);
+        }
+        final BoundExpression tzArg = args.getQuick(4);
+        final int tzPos = argPositions.getQuick(4);
+        if (tzArg instanceof ConstantExpression tzConst) {
+            constantZoneRules(tzConst.getText(), tzPos, timestampDriver);
+        } else if (!tzArg.isRuntimeConstant()) {
+            throw SqlException.$(tzPos, "const or runtime const expected");
+        }
+        if (!offsetArg.isConstantOrRuntimeConstant()) {
+            throw SqlException.$(offsetPos, "const or runtime const expected");
+        }
+        return null;
     }
 
     @Override

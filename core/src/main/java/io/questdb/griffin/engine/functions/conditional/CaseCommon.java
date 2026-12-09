@@ -36,13 +36,18 @@ import io.questdb.griffin.engine.functions.cast.*;
 import io.questdb.griffin.engine.functions.constants.ConstantFunction;
 import io.questdb.griffin.engine.functions.constants.Constants;
 import io.questdb.griffin.engine.functions.constants.NullConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.FiberLocal;
 import io.questdb.std.IntList;
 import io.questdb.std.LongIntHashMap;
 import io.questdb.std.LongObjHashMap;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
+import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
+import io.questdb.std.Uuid;
+import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.TestOnly;
 
@@ -57,6 +62,7 @@ public class CaseCommon {
     private static final ObjList<CaseFunctionConstructor> constructors = new ObjList<>(NULL + 1);
     private static final FiberLocal<IntList> tlArgPositions = new FiberLocal<>(IntList::new);
     private static final FiberLocal<ObjList<Function>> tlArgs = new FiberLocal<>(ObjList::new);
+    private static final FiberLocal<Uuid> tlUuid = new FiberLocal<>(Uuid::new);
     private static final LongIntHashMap typeEscalationMap = new LongIntHashMap();
 
     public static Function getCastFunction(
@@ -288,6 +294,61 @@ public class CaseCommon {
      */
     static int getFoldFailureIndex(long fold) {
         return Numbers.decodeHighInt(fold);
+    }
+
+    static void checkCaseConstructor(int position, int returnType) throws SqlException {
+        if (isNull(returnType) || isGeoHash(returnType) || ColumnType.isArray(returnType)) {
+            return;
+        }
+        getCaseFunctionConstructor(position, returnType);
+    }
+
+    static void validateBoundCast(BoundExpression arg, int argPosition, int toType) throws SqlException {
+        final int argType = arg.getDataType();
+        if (argType == toType || isNull(argType) || !(arg instanceof ConstantExpression constant)) {
+            return;
+        }
+        if (toType == IPv4) {
+            if (argType == STRING) {
+                final CharSequence value = constant.getText();
+                if (value != null && !value.isEmpty()) {
+                    try {
+                        Numbers.parseIPv4(value);
+                    } catch (NumericException e) {
+                        throw SqlException.$(argPosition, "invalid IPv4 constant");
+                    }
+                }
+            } else if (argType == VARCHAR) {
+                final Utf8Sequence value = constant.getVarcharValue();
+                if (value != null && value.size() > 0) {
+                    try {
+                        Numbers.parseIPv4(value);
+                    } catch (NumericException e) {
+                        throw SqlException.$(argPosition, "invalid IPv4 constant");
+                    }
+                }
+            }
+        } else if (toType == UUID) {
+            if (argType == STRING) {
+                final CharSequence value = constant.getText();
+                if (value != null && !value.isEmpty()) {
+                    try {
+                        tlUuid.get().of(value);
+                    } catch (NumericException e) {
+                        throw SqlException.$(argPosition, "invalid UUID constant");
+                    }
+                }
+            } else if (argType == VARCHAR) {
+                final Utf8Sequence value = constant.getVarcharValue();
+                if (value != null && value.size() > 0) {
+                    try {
+                        tlUuid.get().of(value);
+                    } catch (NumericException e) {
+                        throw SqlException.$(argPosition, "invalid UUID constant");
+                    }
+                }
+            }
+        }
     }
 
     static boolean hasCastFactory(int fromType, int toType) {

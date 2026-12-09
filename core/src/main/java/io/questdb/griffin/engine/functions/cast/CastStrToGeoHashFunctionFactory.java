@@ -29,15 +29,19 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.Constants;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.cairo.ColumnType.GEOLONG_MAX_BITS;
 
@@ -76,6 +80,24 @@ public class CastStrToGeoHashFunctionFactory implements FunctionFactory {
             // runtime parsing errors will result in NULL geohash
             throw SqlException.position(position).put("invalid GEOHASH");
         }
+    }
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (args.getQuick(0) instanceof ConstantExpression c) {
+            final int geoType = args.getQuick(1).getDataType();
+            final int bits = ColumnType.getGeoHashBits(geoType);
+            assert bits > 0 && bits < GEOLONG_MAX_BITS + 1;
+            final long hash = parseGeoHash(c.getText(), argPositions.getQuick(0), bits);
+            return bindContext.nextConstant().ofGeoHash(hash, geoType, position);
+        }
+        return null;
     }
 
     @Override

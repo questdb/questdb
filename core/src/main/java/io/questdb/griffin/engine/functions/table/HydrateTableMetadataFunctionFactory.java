@@ -33,12 +33,15 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.IntList;
@@ -46,6 +49,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Force re-hydrates the MetadataCache cache.
@@ -57,6 +61,46 @@ import org.jetbrains.annotations.NotNull;
 public class HydrateTableMetadataFunctionFactory implements FunctionFactory {
     private static final Log LOG = LogFactory.getLog(HydrateTableMetadataFunctionFactory.class);
     private static final String SIGNATURE = "hydrate_table_metadata(V)";
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final SqlExecutionContext executionContext = bindContext.getExecutionContext();
+        executionContext.getSecurityContext().authorizeSystemAdmin();
+        if (args == null || args.size() == 0) {
+            throw SqlException.$(position, "no arguments provided");
+        }
+        final CairoEngine engine = executionContext.getCairoEngine();
+        boolean hasValidTable = false;
+        if (args.size() == 1) {
+            final CharSequence tableName = getBoundTableName(args, argPositions, 0);
+            if (tableName.length() == 1 && tableName.charAt(0) == '*') {
+                ObjHashSet<TableToken> tableHashSet = new ObjHashSet<>();
+                engine.getTableTokens(tableHashSet, false);
+                hasValidTable = tableHashSet.size() > 0;
+            }
+        }
+        if (!hasValidTable) {
+            for (int i = 0, n = args.size(); i < n; i++) {
+                final CharSequence tableName = getBoundTableName(args, argPositions, i);
+                if (tableName.length() == 1 && tableName.charAt(0) == '*' && args.size() > 1) {
+                    throw SqlException.$(position, "cannot use wildcard alongside other table names");
+                }
+                if (engine.getTableTokenIfExists(tableName) != null) {
+                    hasValidTable = true;
+                }
+            }
+        }
+        if (!hasValidTable) {
+            throw SqlException.$(position, "no valid table names provided");
+        }
+        return null;
+    }
 
     @Override
     public int getResultType(IntList argTypes) {
@@ -128,6 +172,22 @@ public class HydrateTableMetadataFunctionFactory implements FunctionFactory {
         } else {
             throw SqlException.$(position, "no valid table names provided");
         }
+    }
+
+    private static CharSequence getBoundTableName(ObjList<BoundExpression> args, IntList argPositions, int index) throws SqlException {
+        final BoundExpression arg = args.getQuick(index);
+        final int type = arg.getDataType();
+        if (!(arg instanceof ConstantExpression constant)
+                || !(ColumnType.isSymbolOrStringOrVarchar(type) || ColumnType.isChar(type) || ColumnType.isNull(type))) {
+            throw SqlException.$(argPositions.getQuick(index), "STRING constant expected");
+        }
+        final CharSequence tableName = ColumnType.isChar(type)
+                ? (constant.getCharValue() == 0 ? null : constant.getChars())
+                : constant.getText();
+        if (tableName == null) {
+            throw SqlException.$(argPositions.getQuick(index), "table name cannot be NULL");
+        }
+        return tableName;
     }
 
     /**

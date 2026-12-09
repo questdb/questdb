@@ -25,12 +25,18 @@
 package io.questdb.griffin.engine.functions.groupby;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.GroupByFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Factory for the GROUPING(col) function. Accepts a single column argument
@@ -42,6 +48,41 @@ import io.questdb.std.ObjList;
  * at construction time with the actual grouping set layout.</p>
  */
 public class GroupingFunctionFactory implements FunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (args == null || args.size() == 0) {
+            throw SqlException.$(position, "GROUPING() requires exactly one column argument");
+        }
+        if (args.size() > 1) {
+            throw SqlException.$(position, "GROUPING() accepts a single column; use GROUPING_ID() for multiple columns");
+        }
+        return null;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.INT;
+    }
+
+    @Override
+    public int getSampleByFlags() {
+        return GroupByFunction.SAMPLE_BY_FILL_VALUE
+                | GroupByFunction.SAMPLE_BY_FILL_NONE
+                | GroupByFunction.SAMPLE_BY_FILL_NULL
+                | GroupByFunction.SAMPLE_BY_FILL_PREVIOUS;
+    }
+
+    @Override
+    public boolean ignoresArgParallelism() {
+        return true;
+    }
 
     @Override
     public String getSignature() {

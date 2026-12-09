@@ -28,6 +28,7 @@ import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypes;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
@@ -38,7 +39,12 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlUtil;
+import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.model.QueryModel;
+import io.questdb.griffin.model.WindowExpression;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimals;
@@ -57,6 +63,74 @@ public abstract class AbstractWindowFunctionFactory implements FunctionFactory {
         return true;
     }
 
+    // Validates the standard frame-based window shapes (count/avg/sum/ksum/stddev/var/corr/covar/min/max)
+    // and returns the window flags (MULTI_PASS for whole-partition / whole-result-set frames, 0 otherwise).
+    static int bindStandardFrameWindow(int position, WindowContext windowContext, boolean supportNullsDesc) throws SqlException {
+        windowContext.validate(position, supportNullsDesc);
+        if (windowContext.getRowsHi() < windowContext.getRowsLo()) {
+            return 0;
+        }
+        return bindStandardFrameWindowBody(position, windowContext);
+    }
+
+    // Validates framing mode, designated-timestamp RANGE requirements, and pass count after
+    // windowContext.validate(...) and the empty-frame (rowsHi < rowsLo) short-circuit have run.
+    static int bindStandardFrameWindowBody(int position, WindowContext windowContext) throws SqlException {
+        final int framingMode = windowContext.getFramingMode();
+        final long rowsLo = windowContext.getRowsLo();
+        final long rowsHi = windowContext.getRowsHi();
+        if (windowContext.getPartitionByRecord() != null) {
+            if (framingMode == WindowExpression.FRAMING_RANGE) {
+                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || rowsHi == Long.MAX_VALUE)) {
+                    return BoundExpression.MULTI_PASS;
+                }
+                if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
+                    return 0;
+                }
+                if (windowContext.isOrdered() && !windowContext.isOrderedByDesignatedTimestamp()) {
+                    throw SqlException.$(windowContext.getOrderByPos(), "RANGE is supported only for queries ordered by designated timestamp");
+                }
+                windowContext.getTimestampIndex();
+                return 0;
+            }
+            if (framingMode == WindowExpression.FRAMING_ROWS) {
+                if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                    return BoundExpression.MULTI_PASS;
+                }
+                return 0;
+            }
+        } else {
+            if (framingMode == WindowExpression.FRAMING_RANGE) {
+                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                    return BoundExpression.MULTI_PASS;
+                }
+                if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
+                    return 0;
+                }
+                if (windowContext.isOrdered() && !windowContext.isOrderedByDesignatedTimestamp()) {
+                    throw SqlException.$(windowContext.getOrderByPos(), "RANGE is supported only for queries ordered by designated timestamp");
+                }
+                windowContext.getTimestampIndex();
+                return 0;
+            }
+            if (framingMode == WindowExpression.FRAMING_ROWS) {
+                if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                    return BoundExpression.MULTI_PASS;
+                }
+                return 0;
+            }
+        }
+        throw SqlException.$(position, "function not implemented for given window parameters");
+    }
+
+    static void checkTimestampArg(String name, BoundExpression arg, int argPosition) throws SqlException {
+        final int argType = arg.getDataType();
+        if (ColumnType.tagOf(argType) == ColumnType.SYMBOL) {
+            throw SqlException.$(argPosition, "there is no matching window function `").put(name)
+                    .put("` with the argument type: ").put(ColumnType.nameOf(argType));
+        }
+    }
+
     // Reject SYMBOL arguments that the parser routes to these TIMESTAMP factories via implicit casting.
     // These functions preserve the argument's type for timestamp precision, so a SYMBOL argument
     // would produce a column that advertises SYMBOL but stores a long without a symbol table.
@@ -66,6 +140,85 @@ public abstract class AbstractWindowFunctionFactory implements FunctionFactory {
             throw SqlException.$(argPosition, "there is no matching window function `").put(name)
                     .put("` with the argument type: ").put(ColumnType.nameOf(arg.getType()));
         }
+    }
+
+    static double constantAsDouble(ConstantExpression constant) {
+        return switch (ColumnType.tagOf(constant.getDataType())) {
+            case ColumnType.BYTE -> constant.getByteValue();
+            case ColumnType.SHORT -> constant.getShortValue();
+            case ColumnType.INT -> Numbers.intToDouble(constant.getIntValue());
+            case ColumnType.LONG -> {
+                final long val = constant.getLongValue();
+                yield val != Numbers.LONG_NULL ? val : Double.NaN;
+            }
+            case ColumnType.FLOAT -> constant.getFloatValue();
+            case ColumnType.DOUBLE -> constant.getDoubleValue();
+            case ColumnType.NULL -> Double.NaN;
+            case ColumnType.CHAR -> castCharToNumber(constant.getCharValue(), ColumnType.DOUBLE);
+            case ColumnType.STRING, ColumnType.SYMBOL -> SqlUtil.implicitCastStrAsDouble(constant.getStrValue());
+            case ColumnType.VARCHAR -> SqlUtil.implicitCastVarcharAsDouble(constant.getVarcharValue());
+            default -> throw new UnsupportedOperationException();
+        };
+    }
+
+    static int constantAsInt(ConstantExpression constant) {
+        return switch (ColumnType.tagOf(constant.getDataType())) {
+            case ColumnType.BYTE -> constant.getByteValue();
+            case ColumnType.SHORT -> constant.getShortValue();
+            case ColumnType.INT -> constant.getIntValue();
+            case ColumnType.NULL -> Numbers.INT_NULL;
+            case ColumnType.CHAR -> castCharToNumber(constant.getCharValue(), ColumnType.INT);
+            case ColumnType.STRING, ColumnType.SYMBOL -> SqlUtil.implicitCastStrAsInt(constant.getStrValue());
+            case ColumnType.VARCHAR -> SqlUtil.implicitCastVarcharAsInt(constant.getVarcharValue());
+            default -> throw new UnsupportedOperationException();
+        };
+    }
+
+    static long constantAsLong(ConstantExpression constant) {
+        return switch (ColumnType.tagOf(constant.getDataType())) {
+            case ColumnType.BYTE -> constant.getByteValue();
+            case ColumnType.SHORT -> constant.getShortValue();
+            case ColumnType.INT -> Numbers.intToLong(constant.getIntValue());
+            case ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP -> constant.getLongValue();
+            case ColumnType.NULL -> Numbers.LONG_NULL;
+            case ColumnType.CHAR -> castCharToNumber(constant.getCharValue(), ColumnType.LONG);
+            case ColumnType.STRING, ColumnType.SYMBOL -> SqlUtil.implicitCastStrAsLong(constant.getStrValue());
+            case ColumnType.VARCHAR -> SqlUtil.implicitCastVarcharAsLong(constant.getVarcharValue());
+            default -> throw new UnsupportedOperationException();
+        };
+    }
+
+    static @Nullable CharSequence constantAsStr(ConstantExpression constant) {
+        return switch (ColumnType.tagOf(constant.getDataType())) {
+            case ColumnType.NULL -> null;
+            case ColumnType.CHAR -> constant.getCharValue() == 0 ? null : constant.getChars();
+            default -> constant.getText();
+        };
+    }
+
+    static boolean isNullConstant(BoundExpression expr) {
+        return expr instanceof ConstantExpression constant && constant.isNull();
+    }
+
+    // Mirrors coerceRuntimeConstantType for bound expressions: treats an UNDEFINED bind variable
+    // as targeting `type`, otherwise requires a constant or runtime-constant convertible to `type`.
+    static int validateRuntimeConstantType(BoundExpression arg, int type, CharSequence message, int pos) throws SqlException {
+        final int argType = arg.getDataType();
+        if (ColumnType.isUndefined(argType)) {
+            return type;
+        }
+        if (!arg.isConstantOrRuntimeConstant() || !ColumnType.isConvertibleFrom(argType, type)) {
+            throw SqlException.$(pos, message);
+        }
+        return argType;
+    }
+
+    private static byte castCharToNumber(char c, int toType) {
+        final int v = c - '0';
+        if (v > -1 && v < 10) {
+            return (byte) v;
+        }
+        throw ImplicitCastException.inconvertibleValue(c, ColumnType.CHAR, toType);
     }
 
     // Snapshots the partition key types. The code generator hands out a reusable buffer it clears and

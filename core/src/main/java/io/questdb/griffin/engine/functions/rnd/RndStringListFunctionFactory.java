@@ -29,11 +29,14 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.StrFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
@@ -41,8 +44,23 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.Transient;
 import io.questdb.std.str.Sinkable;
+import org.jetbrains.annotations.Nullable;
 
 public class RndStringListFunctionFactory implements FunctionFactory {
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (args != null) {
+            validateBoundConstants(args, argPositions);
+        }
+        return null;
+    }
+
     @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.STRING;
@@ -56,6 +74,11 @@ public class RndStringListFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return "rnd_str(V)";
+    }
+
+    @Override
+    public boolean isRandom() {
+        return true;
     }
 
     @Override
@@ -91,6 +114,19 @@ public class RndStringListFunctionFactory implements FunctionFactory {
                 }
                 if (typeTag == ColumnType.CHAR) {
                     symbols.add(String.valueOf(f.getChar(null)));
+                    continue;
+                }
+            }
+            throw SqlException.$(argPositions.getQuick(i), "STRING constant expected");
+        }
+    }
+
+    static void validateBoundConstants(ObjList<BoundExpression> args, IntList argPositions) throws SqlException {
+        for (int i = 0, n = args.size(); i < n; i++) {
+            final BoundExpression arg = args.getQuick(i);
+            if (arg instanceof ConstantExpression) {
+                final int typeTag = ColumnType.tagOf(arg.getDataType());
+                if (typeTag == ColumnType.STRING || typeTag == ColumnType.NULL || typeTag == ColumnType.CHAR) {
                     continue;
                 }
             }

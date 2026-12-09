@@ -28,10 +28,19 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 
 public class FirstNotNullLong256GroupByFunctionFactory implements FirstNotNullAggregate {
+    @Override
+    public int getSampleByFlags() {
+        return GroupByFunction.SAMPLE_BY_FILL_VALUE
+                | GroupByFunction.SAMPLE_BY_FILL_NONE
+                | GroupByFunction.SAMPLE_BY_FILL_NULL
+                | GroupByFunction.SAMPLE_BY_FILL_PREVIOUS;
+    }
+
     @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.LONG256;

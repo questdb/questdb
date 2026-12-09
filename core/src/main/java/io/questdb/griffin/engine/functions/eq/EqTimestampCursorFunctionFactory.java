@@ -33,6 +33,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -41,13 +42,44 @@ import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.ScalarSubQueryUtils;
 import io.questdb.griffin.model.ComparedInstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.CursorExpression;
+import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 import io.questdb.std.str.Utf8Sequence;
+import org.jetbrains.annotations.Nullable;
 
 public class EqTimestampCursorFunctionFactory implements FunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final OutputSchema output = ((CursorExpression) args.getQuick(1)).getPlan().getOutput();
+        if (output.getColumnCount() != 1) {
+            throw SqlException.$(argPositions.getQuick(1), "select must provide exactly one column");
+        }
+        final int arg0ColType = args.getQuick(0).getDataType();
+        final int metadataType = output.getColumnType(0);
+        if (ColumnType.tagOf(arg0ColType) != ColumnType.TIMESTAMP
+                && !(ColumnType.tagOf(arg0ColType) == ColumnType.NULL && ColumnType.isTimestamp(metadataType))) {
+            throw ScalarSubQueryUtils.unsupportedOperand(argPositions.getQuick(0), arg0ColType);
+        }
+        switch (ColumnType.tagOf(metadataType)) {
+            case ColumnType.TIMESTAMP, ColumnType.NULL, ColumnType.STRING, ColumnType.VARCHAR -> {
+                return null;
+            }
+            default -> throw SqlException.$(argPositions.getQuick(1), "cannot compare TIMESTAMP and ").put(ColumnType.nameOf(metadataType));
+        }
+    }
 
     @Override
     public String getSignature() {

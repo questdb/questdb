@@ -27,15 +27,30 @@ package io.questdb.griffin.engine.functions.date;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.datetime.DateLocale;
+import org.jetbrains.annotations.Nullable;
 
 public final class VarcharToNanoTimestampVCFunctionFactory extends ToTimestampVCFunctionFactory {
     private final static String NAME = "to_timestamp_ns";
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        validateBoundPattern(args, argPositions, ColumnType.TIMESTAMP_NANO);
+        return null;
+    }
 
     @Override
     public int getResultType(IntList argTypes) {

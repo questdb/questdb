@@ -47,6 +47,7 @@ import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.lv.LiveViewStatePageWriter;
 import io.questdb.cairo.vm.api.MemoryARW;
 import io.questdb.cairo.lv.LiveViewStatePageReader;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlException;
@@ -54,6 +55,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.griffin.model.WindowExpression;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimals;
@@ -121,6 +123,26 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
     private static final ArrayColumnTypes SUM_DECIMAL_NARROW_TYPES_LV;
 
     @Override
+    public int bindWindow(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        windowContext.validate(position, supportNullsDesc());
+        final int tag = ColumnType.tagOf(args.getQuick(0).getDataType());
+        if (!ColumnType.isDecimalType(tag)) {
+            throw SqlException.$(argPositions.getQuick(0), "sum is not yet implemented for ").put(ColumnType.nameOf(tag));
+        }
+        if (windowContext.getRowsHi() < windowContext.getRowsLo()) {
+            return 0;
+        }
+        return bindStandardFrameWindowBody(position, windowContext);
+    }
+
+    @Override
     public int getResultType(IntList argTypes) {
         final int argType = argTypes.getQuick(0);
         return ColumnType.tagOf(argType) == ColumnType.DECIMAL256 ? ColumnType.UNDEFINED : ResultTypes.decimalSum(argType);
@@ -134,6 +156,28 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
     @Override
     public boolean isFrameAggregate() {
         return true;
+    }
+
+    @Override
+    public int resolveResultType(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        final int argType = args.getQuick(0).getDataType();
+        final int tag = ColumnType.tagOf(argType);
+        if (!ColumnType.isDecimalType(tag)) {
+            return ColumnType.UNDEFINED;
+        }
+        if (tag == ColumnType.DECIMAL256) {
+            final WindowContext windowContext = bindContext.getExecutionContext().getWindowContext();
+            return !windowContext.isEmpty() && windowContext.getRowsHi() < windowContext.getRowsLo()
+                    ? ResultTypes.decimalSum(argType)
+                    : argType;
+        }
+        return ResultTypes.decimalSum(argType);
     }
 
     @Override

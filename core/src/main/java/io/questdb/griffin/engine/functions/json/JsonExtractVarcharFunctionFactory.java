@@ -27,14 +27,33 @@ package io.questdb.griffin.engine.functions.json;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public class JsonExtractVarcharFunctionFactory implements FunctionFactory {
     private static final String SIGNATURE = JsonExtractSupportingState.EXTRACT_FUNCTION_NAME + "(ØØ)";
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final BoundExpression path = args.getQuick(1);
+        if (path.getDataType() != ColumnType.UNDEFINED && !path.isConstantOrRuntimeConstant()) {
+            throw SqlException.$(argPositions.getQuick(1), "constant or bind variable expected");
+        }
+        return null;
+    }
 
     @Override
     public Constness getConstness() {

@@ -52,6 +52,11 @@ public class TableColumnsFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean isCursor() {
+        return true;
+    }
+
+    @Override
     public boolean isTableNameFunction() {
         return true;
     }

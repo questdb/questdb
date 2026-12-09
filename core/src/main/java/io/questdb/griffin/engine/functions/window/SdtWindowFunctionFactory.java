@@ -44,12 +44,15 @@ import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.cairo.sql.WindowSPI;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryARW;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.orderby.RecordComparatorCompiler;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.engine.window.WindowFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntList;
@@ -119,6 +122,41 @@ public class SdtWindowFunctionFactory extends AbstractWindowFunctionFactory {
         SDT_STATE_TYPES.add(ColumnType.LONG);   // pendingIndex
         SDT_STATE_TYPES.add(ColumnType.LONG);   // pendingTs
         SDT_STATE_TYPES.add(ColumnType.DOUBLE); // pendingValue
+    }
+
+    @Override
+    public int bindWindow(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        windowContext.validate(position, supportNullsDesc());
+
+        if (!windowContext.isOrdered()) {
+            throw SqlException.$(position, "sdt() requires ORDER BY");
+        }
+        if (windowContext.getOrderByScanDirection() == RecordCursorFactory.SCAN_DIRECTION_BACKWARD) {
+            throw SqlException.$(position, NAME).put("() requires ascending ORDER BY");
+        }
+        if (!windowContext.isDefaultFrame()) {
+            throw SqlException.$(position, "sdt() does not support framing; remove ROWS/RANGE clause");
+        }
+
+        final BoundExpression compdevArg = args.getQuick(2);
+        if (!compdevArg.isConstant()) {
+            throw SqlException.$(argPositions.getQuick(2), "constant expected");
+        }
+        final double compdev = constantAsDouble((ConstantExpression) compdevArg);
+        if (!(compdev >= 0) || !Numbers.isFinite(compdev)) {
+            throw SqlException.$(argPositions.getQuick(2), "compdev must be a non-negative finite constant");
+        }
+
+        return windowContext.getPartitionByRecord() != null
+                ? BoundExpression.MULTI_PASS
+                : BoundExpression.MULTI_PASS | BoundExpression.ROW_SELECTING;
     }
 
     @Override

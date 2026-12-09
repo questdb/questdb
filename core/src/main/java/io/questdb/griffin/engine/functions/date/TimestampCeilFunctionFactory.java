@@ -29,10 +29,12 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.TimestampPrecisionUse;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory;
@@ -47,8 +49,27 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.datetime.CommonUtils;
+import org.jetbrains.annotations.Nullable;
 
 public class TimestampCeilFunctionFactory implements FunctionFactory, MonotonicTimestampFunctionFactory {
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final ConstantExpression kindConst = (ConstantExpression) args.getQuick(0);
+        final char c = ColumnType.isChar(kindConst.getDataType())
+                ? kindConst.getCharValue()
+                : SqlUtil.implicitCastStrAsChar(kindConst.getText());
+        return switch (c) {
+            case 'd', 'M', 'y', 'w', 'h', 'm', 's', 'T', 'U', 'n' -> null;
+            default -> throw invalidUnit(c, argPositions.getQuick(0));
+        };
+    }
+
     @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.getImplicitTimestampType(argTypes.getQuick(1));

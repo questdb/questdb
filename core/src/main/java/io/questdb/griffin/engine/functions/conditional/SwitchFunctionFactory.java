@@ -27,6 +27,8 @@ package io.questdb.griffin.engine.functions.conditional;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.MillisTimestampDriver;
+import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.sql.Function;
@@ -35,16 +37,19 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.functions.IntFunction;
 import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.engine.functions.cast.CastStrToGeoHashFunctionFactory;
 import io.questdb.griffin.engine.functions.constants.ByteConstant;
 import io.questdb.griffin.engine.functions.constants.Constants;
 import io.questdb.griffin.engine.functions.constants.DateConstant;
@@ -54,26 +59,34 @@ import io.questdb.griffin.engine.functions.constants.ShortConstant;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.griffin.engine.functions.memoization.MemoizerFunction;
 import io.questdb.griffin.model.ComparedInstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.BinarySequence;
+import io.questdb.std.CharSequenceHashSet;
 import io.questdb.std.CharSequenceObjHashMap;
 import io.questdb.std.Chars;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.FiberLocal;
-import io.questdb.std.Interval;
 import io.questdb.std.IntList;
 import io.questdb.std.IntObjHashMap;
+import io.questdb.std.Interval;
 import io.questdb.std.Long256;
+import io.questdb.std.Long256Acceptor;
+import io.questdb.std.Long256FromCharSequenceDecoder;
+import io.questdb.std.LongHashSet;
 import io.questdb.std.LongList;
 import io.questdb.std.LongObjHashMap;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 public class SwitchFunctionFactory implements FunctionFactory {
     private static final IntMethod GET_BYTE = SwitchFunctionFactory::getByte;
@@ -82,7 +95,108 @@ public class SwitchFunctionFactory implements FunctionFactory {
     private static final IntMethod GET_INT = SwitchFunctionFactory::getInt;
     private static final LongMethod GET_LONG = SwitchFunctionFactory::getLong;
     private static final IntMethod GET_SHORT = SwitchFunctionFactory::getShort;
+    private static final Long256Acceptor NOOP_LONG256_ACCEPTOR = (l0, l1, l2, l3) -> {
+    };
+    private static final FiberLocal<ComparedInstant> tlComparedInstant = new FiberLocal<>(ComparedInstant::new);
+    private static final FiberLocal<DoubleKeyIndex> tlDoubleKeys = new FiberLocal<>(DoubleKeyIndex::new);
     private static final FiberLocal<StringSink> tlKeyError = new FiberLocal<>(StringSink::new);
+    private static final FiberLocal<IntList> tlKeyPositions = new FiberLocal<>(IntList::new);
+    private static final FiberLocal<LongHashSet> tlLongKeySet = new FiberLocal<>(() -> new LongHashSet(16, LongHashSet.DEFAULT_LOAD_FACTOR, -1L));
+    private static final FiberLocal<LongList> tlLongKeys = new FiberLocal<>(LongList::new);
+    private static final FiberLocal<ObjList<CharSequence>> tlStrKeyList = new FiberLocal<>(ObjList::new);
+    private static final FiberLocal<CharSequenceHashSet> tlStrKeySet = new FiberLocal<>(CharSequenceHashSet::new);
+    private static final FiberLocal<StringSink> tlStrKeySink = new FiberLocal<>(StringSink::new);
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (args == null || args.size() < 2) {
+            throw SqlException.$(position, "switch can be used with 2 or more arguments");
+        }
+        int n = args.size();
+        final IntList argTypes = bindContext.getScratchArgTypes();
+        argTypes.clear();
+        for (int i = 0; i < n; i++) {
+            argTypes.add(args.getQuick(i).getDataType());
+        }
+        final boolean isNullOperand = ColumnType.isNull(argTypes.getQuick(0));
+
+        final long fold = foldValueTypes(argTypes);
+        final long checkedFold = CaseCommon.checkBranchValueTypes(fold, argTypes, 2);
+        final int failureIndex = CaseCommon.getFoldFailureIndex(fold);
+        final boolean hasElse = n % 2 == 0;
+        if (hasElse) {
+            n--;
+            if (n == failureIndex) {
+                throw CaseCommon.foldError(fold, argTypes.getQuick(n), argPositions.getQuick(n), "CASE values cannot be bind variables");
+            }
+        }
+
+        final int keyType = keyTypeOfBound(args, n);
+        final int lookupType = ColumnType.tagOf(keyType) == ColumnType.FLOAT ? ColumnType.DOUBLE : keyType;
+        final boolean isOperandKnown = isNullOperand && n > 1;
+        final LongList longKeys = tlLongKeys.get();
+        final ObjList<CharSequence> strKeys = tlStrKeyList.get();
+        final IntList keyPositions = tlKeyPositions.get();
+        longKeys.clear();
+        strKeys.clear();
+        keyPositions.clear();
+
+        final int keyPosition = argPositions.getQuick(0);
+        for (int i = 1; i < n; i += 2) {
+            final BoundExpression arg = args.getQuick(i);
+            final int constantPosition = argPositions.getQuick(i);
+            if (!(arg instanceof ConstantExpression constant)) {
+                throw SqlException.$(constantPosition, "constant expected");
+            }
+            if (isOperandKnown) {
+                checkConvertibleKey(constant.getDataType(), keyType, constantPosition);
+            } else {
+                try {
+                    recordBoundKey(keyType, lookupType, constant, constantPosition, keyPosition, longKeys, strKeys, keyPositions);
+                } catch (SqlException | ImplicitCastException keyError) {
+                    if (!isMemoizableType(keyType)) {
+                        throw keyError;
+                    }
+                    final int keyErrorPosition = keyError.getPosition();
+                    final StringSink keyErrorMessage = tlKeyError.get();
+                    keyErrorMessage.clear();
+                    keyErrorMessage.put(keyError.getFlyweightMessage());
+                    validateBoundEqualityArm(keyType, constant, constantPosition, keyErrorPosition, keyErrorMessage, bindContext);
+                }
+            }
+
+            if (i + 1 == failureIndex) {
+                throw CaseCommon.foldError(fold, argTypes.getQuick(i + 1), argPositions.getQuick(i + 1), "CASE values cannot be bind variables");
+            }
+        }
+        final int checkFailureIndex = CaseCommon.getFoldFailureIndex(checkedFold);
+        if (checkFailureIndex >= 0) {
+            throw CaseCommon.foldError(checkedFold, argTypes.getQuick(checkFailureIndex), argPositions.getQuick(checkFailureIndex), "CASE values cannot be bind variables");
+        }
+        final int returnType = CaseCommon.getFoldCommonType(fold);
+
+        for (int i = 2; i < n; i += 2) {
+            CaseCommon.validateBoundCast(args.getQuick(i), argPositions.getQuick(i), returnType);
+        }
+        if (hasElse) {
+            CaseCommon.validateBoundCast(args.getQuick(n), argPositions.getQuick(n), returnType);
+        }
+
+        if (!isOperandKnown) {
+            checkDuplicateBranches(keyType, longKeys, strKeys, keyPositions);
+        }
+        if (ColumnType.isNull(returnType)) {
+            return bindContext.nextConstant().ofNull(position);
+        }
+        CaseCommon.checkCaseConstructor(position, returnType);
+        return null;
+    }
 
     @Override
     public int getResultType(IntList argTypes) {
@@ -250,6 +364,420 @@ public class SwitchFunctionFactory implements FunctionFactory {
             throw SqlException.$(sqlPos, "bind variable is not supported here, please use column instead");
         } else {
             throw SqlException.$(sqlPos, "CASE values cannot be bind variables");
+        }
+    }
+
+    @Override
+    public int resolvePreferredVariadicTypeBound(int sqlPos, int argPos, @Transient ObjList<BoundExpression> args) throws SqlException {
+        if (argPos == 0) {
+            throw SqlException.$(sqlPos, "bind variable is not supported here, please use column instead");
+        }
+        throw SqlException.$(sqlPos, "CASE values cannot be bind variables");
+    }
+
+    @Override
+    public int resolveResultType(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (args == null || args.size() < 2) {
+            throw SqlException.$(position, "switch can be used with 2 or more arguments");
+        }
+        final IntList argTypes = bindContext.getScratchArgTypes();
+        argTypes.clear();
+        for (int i = 0, n = args.size(); i < n; i++) {
+            argTypes.add(args.getQuick(i).getDataType());
+        }
+        final long fold = foldValueTypes(argTypes);
+        final long checkedFold = CaseCommon.checkBranchValueTypes(fold, argTypes, 2);
+        final int failureIndex = CaseCommon.getFoldFailureIndex(fold);
+        if (failureIndex >= 0) {
+            throw CaseCommon.foldError(fold, argTypes.getQuick(failureIndex), argPositions.getQuick(failureIndex), "CASE values cannot be bind variables");
+        }
+        final int checkFailureIndex = CaseCommon.getFoldFailureIndex(checkedFold);
+        if (checkFailureIndex >= 0) {
+            throw CaseCommon.foldError(checkedFold, argTypes.getQuick(checkFailureIndex), argPositions.getQuick(checkFailureIndex), "CASE values cannot be bind variables");
+        }
+        final int returnType = CaseCommon.getFoldCommonType(fold);
+        CaseCommon.checkCaseConstructor(position, returnType);
+        return CaseCommon.getCaseFunctionType(returnType);
+    }
+
+    private static void checkDuplicateBranches(
+            int keyType,
+            LongList longKeys,
+            ObjList<CharSequence> strKeys,
+            IntList keyPositions
+    ) throws SqlException {
+        switch (ColumnType.tagOf(keyType)) {
+            case ColumnType.CHAR, ColumnType.INT, ColumnType.IPv4, ColumnType.BYTE, ColumnType.SHORT,
+                 ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP -> {
+                final LongHashSet seen = tlLongKeySet.get();
+                seen.clear();
+                boolean hasMinusOne = false;
+                for (int i = 0, n = longKeys.size(); i < n; i++) {
+                    final long key = longKeys.getQuick(i);
+                    if (key == -1L) {
+                        if (hasMinusOne) {
+                            throw SqlException.$(keyPositions.getQuick(i), "duplicate branch");
+                        }
+                        hasMinusOne = true;
+                    } else if (!seen.add(key)) {
+                        throw SqlException.$(keyPositions.getQuick(i), "duplicate branch");
+                    }
+                }
+            }
+            case ColumnType.FLOAT, ColumnType.DOUBLE -> {
+                final DoubleKeyIndex keys = tlDoubleKeys.get();
+                keys.clear();
+                for (int i = 0, n = longKeys.size(); i < n; i++) {
+                    if (keys.add(Double.longBitsToDouble(longKeys.getQuick(i))) > -1) {
+                        throw SqlException.$(keyPositions.getQuick(i), "duplicate branch");
+                    }
+                }
+            }
+            case ColumnType.BOOLEAN -> {
+                final int count = longKeys.size();
+                if (count > 2) {
+                    throw SqlException.$(keyPositions.getQuick(2), "too many branches");
+                }
+                if (count == 2 && longKeys.getQuick(0) == longKeys.getQuick(1)) {
+                    throw SqlException.$(keyPositions.getQuick(1), "duplicate branch");
+                }
+            }
+            case ColumnType.STRING, ColumnType.VARCHAR, ColumnType.SYMBOL -> {
+                final CharSequenceHashSet seen = tlStrKeySet.get();
+                seen.clear();
+                for (int i = 0, n = strKeys.size(); i < n; i++) {
+                    if (!seen.add(strKeys.getQuick(i))) {
+                        throw SqlException.$(keyPositions.getQuick(i), "duplicate branch");
+                    }
+                }
+            }
+            default -> {
+                // Non-keyed types only reach here when all WHEN branches resolved as equality arms.
+            }
+        }
+    }
+
+    private static boolean isMemoizableType(int type) {
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.LONG, ColumnType.INT, ColumnType.TIMESTAMP, ColumnType.DOUBLE, ColumnType.SHORT,
+                 ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.CHAR, ColumnType.DATE, ColumnType.FLOAT,
+                 ColumnType.IPv4, ColumnType.UUID, ColumnType.LONG256,
+                 ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32,
+                 ColumnType.DECIMAL64, ColumnType.DECIMAL128, ColumnType.DECIMAL256,
+                 ColumnType.ARRAY, ColumnType.STRING, ColumnType.VARCHAR, ColumnType.VARCHAR_SLICE,
+                 ColumnType.SYMBOL,
+                 ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT, ColumnType.GEOLONG,
+                 ColumnType.BINARY, ColumnType.LONG128, ColumnType.INTERVAL -> true;
+            default -> false;
+        };
+    }
+
+    private static int keyTypeOfBound(ObjList<BoundExpression> args, int n) {
+        int type = args.getQuick(0).getDataType();
+        for (int i = 1; i < n && ColumnType.isNull(type); i += 2) {
+            type = args.getQuick(i).getDataType();
+        }
+        return type;
+    }
+
+    private static long readIntegralOrTemporalLong(ConstantExpression constant, int constantType) {
+        return switch (ColumnType.tagOf(constantType)) {
+            case ColumnType.NULL -> Numbers.LONG_NULL;
+            case ColumnType.BYTE -> constant.getByteValue();
+            case ColumnType.SHORT -> constant.getShortValue();
+            case ColumnType.INT -> Numbers.intToLong(constant.getIntValue());
+            default -> constant.getLongValue();
+        };
+    }
+
+    private static void recordBoundKey(
+            int keyType,
+            int lookupType,
+            ConstantExpression constant,
+            int constantPosition,
+            int keyPosition,
+            LongList longKeys,
+            ObjList<CharSequence> strKeys,
+            IntList keyPositions
+    ) throws SqlException {
+        final int constantType = constant.getDataType();
+        checkConvertibleKey(constantType, keyType, constantPosition);
+        if (!isKeyType(keyType)) {
+            throw SqlException.$(keyPosition, "type ")
+                    .put(ColumnType.nameOf(keyType))
+                    .put(" is not supported in 'switch' type of 'case' statement");
+        }
+        final short lookupTag = ColumnType.tagOf(lookupType);
+        final short constTag = ColumnType.tagOf(constantType);
+        if (lookupTag == ColumnType.BOOLEAN) {
+            if (!ColumnType.isNull(constantType)) {
+                longKeys.add(constant.getBooleanValue() ? 1L : 0L);
+                keyPositions.add(constantPosition);
+            }
+            return;
+        }
+        if (isIntegral(lookupTag) || isTemporal(lookupType)) {
+            if (ColumnType.isNull(constantType) || isIntegral(constTag) || isTemporal(constantType)) {
+                recordIntegralKey(lookupType, constantType, readIntegralOrTemporalLong(constant, constantType), constantPosition, longKeys, keyPositions);
+                return;
+            }
+            if (isTemporal(lookupType) && ColumnType.isVarcharOrString(constantType)) {
+                final CharSequence text = constant.getText();
+                final ComparedInstant instant = tlComparedInstant.get();
+                try {
+                    instant.ofText(ComparedInstant.getDriver(lookupType), text);
+                } catch (NumericException e) {
+                    throw ImplicitCastException.inconvertibleValue(text, constantType, lookupType).position(constantPosition);
+                }
+                recordIntegralKey(lookupType, instant.getType(), instant.getValue(), constantPosition, longKeys, keyPositions);
+                return;
+            }
+            if ((lookupTag == ColumnType.BYTE || lookupTag == ColumnType.SHORT) && isText(constantType)) {
+                if (constTag == ColumnType.CHAR ? constant.getCharValue() == 0 : constant.getText() == null) {
+                    return;
+                }
+            }
+            if (constTag == ColumnType.CHAR) {
+                final char c = constant.getCharValue();
+                final int v = c - '0';
+                if (v > -1 && v < 10) {
+                    longKeys.add(v);
+                    keyPositions.add(constantPosition);
+                    return;
+                }
+                throw ImplicitCastException.inconvertibleValue(c, ColumnType.CHAR, lookupType);
+            }
+            if (constTag == ColumnType.FLOAT && lookupTag == ColumnType.DATE) {
+                final float f = constant.getFloatValue();
+                longKeys.add(Numbers.isNull(f) || f > Long.MAX_VALUE || f < Long.MIN_VALUE ? Numbers.LONG_NULL : (long) f);
+                keyPositions.add(constantPosition);
+                return;
+            }
+            if (constTag == ColumnType.STRING || constTag == ColumnType.SYMBOL) {
+                final CharSequence text = constant.getText();
+                final long val = switch (lookupTag) {
+                    case ColumnType.BYTE -> SqlUtil.implicitCastStrAsByte(text);
+                    case ColumnType.SHORT -> SqlUtil.implicitCastStrAsShort(text);
+                    case ColumnType.INT -> SqlUtil.implicitCastStrAsInt(text);
+                    case ColumnType.LONG -> SqlUtil.implicitCastStrAsLong(text);
+                    case ColumnType.DATE -> MillisTimestampDriver.INSTANCE.implicitCast(text);
+                    case ColumnType.TIMESTAMP -> ColumnType.getTimestampDriver(lookupType).from(
+                            NanosTimestampDriver.INSTANCE.implicitCast(text, ColumnType.SYMBOL),
+                            ColumnType.TIMESTAMP_MICRO
+                    );
+                    default -> throw ImplicitCastException.inconvertibleValue(text, constantType, lookupType);
+                };
+                longKeys.add(val);
+                keyPositions.add(constantPosition);
+                return;
+            }
+            if (constTag == ColumnType.VARCHAR || constTag == ColumnType.VARCHAR_SLICE) {
+                final Utf8Sequence text = constant.getVarcharValue();
+                final long val = switch (lookupTag) {
+                    case ColumnType.BYTE -> SqlUtil.implicitCastVarcharAsByte(text);
+                    case ColumnType.SHORT -> SqlUtil.implicitCastVarcharAsShort(text);
+                    case ColumnType.INT -> SqlUtil.implicitCastVarcharAsInt(text);
+                    case ColumnType.LONG -> SqlUtil.implicitCastVarcharAsLong(text);
+                    default -> throw ImplicitCastException.inconvertibleValue(text, constantType, lookupType);
+                };
+                longKeys.add(val);
+                keyPositions.add(constantPosition);
+                return;
+            }
+            throw SqlException.inconvertibleTypes(constantPosition, constantType, ColumnType.nameOf(constantType), lookupType, ColumnType.nameOf(lookupType));
+        }
+        switch (lookupTag) {
+            case ColumnType.IPv4 -> {
+                final int ipv4 = switch (constTag) {
+                    case ColumnType.NULL -> Numbers.IPv4_NULL;
+                    case ColumnType.IPv4, ColumnType.INT -> constant.getIntValue();
+                    case ColumnType.VARCHAR, ColumnType.VARCHAR_SLICE -> {
+                        final Utf8Sequence value = constant.getVarcharValue();
+                        if (value == null || value.size() == 0) {
+                            yield Numbers.IPv4_NULL;
+                        }
+                        try {
+                            yield Numbers.parseIPv4(value);
+                        } catch (NumericException e) {
+                            throw SqlException.$(constantPosition, "invalid IPv4 constant");
+                        }
+                    }
+                    default -> {
+                        final CharSequence value = constant.getText();
+                        if (value == null || value.isEmpty()) {
+                            yield Numbers.IPv4_NULL;
+                        }
+                        try {
+                            yield Numbers.parseIPv4(value);
+                        } catch (NumericException e) {
+                            throw SqlException.$(constantPosition, "invalid IPv4 constant");
+                        }
+                    }
+                };
+                longKeys.add(ipv4);
+                keyPositions.add(constantPosition);
+            }
+            case ColumnType.CHAR -> {
+                final char c = switch (constTag) {
+                    case ColumnType.NULL -> 0;
+                    case ColumnType.CHAR -> constant.getCharValue();
+                    case ColumnType.BYTE -> (char) constant.getByteValue();
+                    case ColumnType.VARCHAR, ColumnType.VARCHAR_SLICE -> SqlUtil.implicitCastVarcharAsChar(constant.getVarcharValue());
+                    case ColumnType.SYMBOL -> {
+                        final CharSequence s = constant.getText();
+                        yield s == null || s.isEmpty() ? 0 : s.charAt(0);
+                    }
+                    default -> SqlUtil.implicitCastStrAsChar(constant.getText());
+                };
+                longKeys.add(c);
+                keyPositions.add(constantPosition);
+            }
+            case ColumnType.DOUBLE -> {
+                final double d = switch (constTag) {
+                    case ColumnType.NULL -> Double.NaN;
+                    case ColumnType.DOUBLE -> constant.getDoubleValue();
+                    case ColumnType.FLOAT -> constant.getFloatValue();
+                    case ColumnType.BYTE -> constant.getByteValue();
+                    case ColumnType.SHORT -> constant.getShortValue();
+                    case ColumnType.INT -> {
+                        final int v = constant.getIntValue();
+                        yield v == Numbers.INT_NULL ? Double.NaN : (double) v;
+                    }
+                    case ColumnType.LONG -> {
+                        final long v = constant.getLongValue();
+                        yield v == Numbers.LONG_NULL ? Double.NaN : (double) v;
+                    }
+                    case ColumnType.CHAR -> {
+                        final char c = constant.getCharValue();
+                        final int v = c - '0';
+                        if (v > -1 && v < 10) {
+                            yield v;
+                        }
+                        throw ImplicitCastException.inconvertibleValue(c, ColumnType.CHAR, ColumnType.DOUBLE);
+                    }
+                    case ColumnType.VARCHAR, ColumnType.VARCHAR_SLICE -> SqlUtil.implicitCastVarcharAsDouble(constant.getVarcharValue());
+                    default -> SqlUtil.implicitCastStrAsDouble(constant.getText());
+                };
+                longKeys.add(Double.doubleToRawLongBits(d));
+                keyPositions.add(constantPosition);
+            }
+            default -> {
+                final CharSequence s = switch (constTag) {
+                    case ColumnType.NULL -> null;
+                    case ColumnType.CHAR -> {
+                        final char c = constant.getCharValue();
+                        yield c == 0 ? null : String.valueOf(c);
+                    }
+                    case ColumnType.UUID -> {
+                        final StringSink sink = tlStrKeySink.get();
+                        sink.clear();
+                        yield SqlUtil.implicitCastUuidAsStr(constant.getLong128Lo(), constant.getLong128Hi(), sink)
+                                ? Chars.toString(sink)
+                                : null;
+                    }
+                    default -> constant.getText();
+                };
+                strKeys.add(s);
+                keyPositions.add(constantPosition);
+            }
+        }
+    }
+
+    private static void recordIntegralKey(
+            int lookupType,
+            int sourceType,
+            long value,
+            int constantPosition,
+            LongList longKeys,
+            IntList keyPositions
+    ) {
+        final short lookupTag = ColumnType.tagOf(lookupType);
+        if (value == Numbers.LONG_NULL) {
+            if (lookupTag == ColumnType.BYTE || lookupTag == ColumnType.SHORT) {
+                return;
+            }
+            longKeys.add(lookupTag == ColumnType.INT ? Numbers.INT_NULL : Numbers.LONG_NULL);
+            keyPositions.add(constantPosition);
+            return;
+        }
+        if (isTemporal(lookupType) && isTemporal(sourceType) && lookupType != sourceType) {
+            final TimestampDriver driver = ComparedInstant.getDriver(lookupType);
+            if (!driver.isExactFrom(value, sourceType)) {
+                return;
+            }
+            value = driver.ceilFrom(value, sourceType);
+        }
+        switch (lookupTag) {
+            case ColumnType.BYTE -> {
+                if (value >= Byte.MIN_VALUE && value <= Byte.MAX_VALUE) {
+                    longKeys.add((byte) value);
+                    keyPositions.add(constantPosition);
+                }
+            }
+            case ColumnType.SHORT -> {
+                if (value >= Short.MIN_VALUE && value <= Short.MAX_VALUE) {
+                    longKeys.add((short) value);
+                    keyPositions.add(constantPosition);
+                }
+            }
+            case ColumnType.INT -> {
+                if (value > Integer.MIN_VALUE && value <= Integer.MAX_VALUE) {
+                    longKeys.add((int) value);
+                    keyPositions.add(constantPosition);
+                }
+            }
+            default -> {
+                longKeys.add(value);
+                keyPositions.add(constantPosition);
+            }
+        }
+    }
+
+    private static void validateBoundEqualityArm(
+            int keyType,
+            ConstantExpression constant,
+            int constantPosition,
+            int keyErrorPosition,
+            StringSink keyErrorMessage,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final int constantType = constant.getDataType();
+        if (!bindContext.hasEqualityOverload(keyType, constantType)) {
+            throw SqlException.$(keyErrorPosition, keyErrorMessage);
+        }
+        if (isTemporal(keyType) && ColumnType.isVarcharOrString(constantType)) {
+            throw SqlException.$(keyErrorPosition, keyErrorMessage);
+        }
+        if (keyType == ColumnType.IPv4 && ColumnType.isVarcharOrString(constantType)) {
+            throw SqlException.$(keyErrorPosition, keyErrorMessage);
+        }
+        final short constTag = ColumnType.tagOf(constantType);
+        if (ColumnType.isGeoHash(keyType) && (ColumnType.isVarcharOrString(constantType) || constTag == ColumnType.CHAR)) {
+            final CharSequence str = constTag == ColumnType.CHAR
+                    ? (constant.getCharValue() != 0 ? constant.getChars() : null)
+                    : constant.getText();
+            try {
+                CastStrToGeoHashFunctionFactory.parseGeoHash(str, constantPosition, ColumnType.getGeoHashBits(keyType));
+            } catch (SqlException | ImplicitCastException e) {
+                throw SqlException.$(keyErrorPosition, keyErrorMessage);
+            }
+        } else if (keyType == ColumnType.LONG256 && (ColumnType.isVarcharOrString(constantType) || constTag == ColumnType.CHAR)) {
+            final CharSequence str = constTag == ColumnType.CHAR
+                    ? (constant.getCharValue() != 0 ? constant.getChars() : null)
+                    : constant.getText();
+            if (str != null) {
+                try {
+                    Long256FromCharSequenceDecoder.decode(str, 2, str.length(), NOOP_LONG256_ACCEPTOR);
+                } catch (ImplicitCastException e) {
+                    throw SqlException.$(keyErrorPosition, keyErrorMessage);
+                }
+            }
         }
     }
 

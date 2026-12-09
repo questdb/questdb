@@ -31,6 +31,7 @@ import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -47,12 +48,15 @@ import io.questdb.griffin.model.CompiledTickExpression;
 import io.questdb.griffin.model.DateExpressionEvaluator;
 import io.questdb.griffin.model.IntervalSearch;
 import io.questdb.griffin.model.IntervalUtils;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.FiberLocal;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 import io.questdb.std.Vect;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
@@ -76,6 +80,74 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
 
     private InTimestampTimestampFunctionFactory(boolean isLenient) {
         this.isLenient = isLenient;
+    }
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final int listKind = boundListKind(args, argPositions);
+        if (listKind != LIST_CONSTANT) {
+            return null;
+        }
+        final int keyType = args.getQuick(0).getDataType();
+        if (args.size() == 2 && args.getQuick(1) instanceof ConstantExpression c && c.getIntervalSearch() != null) {
+            final IntervalSearch search = c.getIntervalSearch();
+            if (search.getCompiledExpr() == null && search.getIntervals().size() == 0) {
+                return bindContext.nextConstant().ofBoolean(false, position);
+            }
+            return null;
+        }
+        if (IntervalSearch.isSingleIntervalText(args.size(), args.getQuick(1).getDataType())) {
+            final ConstantExpression rightExpr = (ConstantExpression) args.getQuick(1);
+            final CharSequence right = rightExpr.getText();
+            final int timestampType = ColumnType.getTimestampType(keyType);
+            if (right != null && containsDateVariable(right)) {
+                IntervalUtils.compileTickExpr(
+                        ColumnType.getTimestampDriver(timestampType),
+                        configuration,
+                        right,
+                        0,
+                        right.length(),
+                        argPositions.getQuick(1)
+                );
+                return null;
+            }
+            final LongList values = VETTED_VALUES.get();
+            values.clear();
+            IntervalUtils.parseTickExprAndIntersect(
+                    ColumnType.getTimestampDriver(timestampType),
+                    configuration,
+                    right,
+                    values,
+                    argPositions.getQuick(1),
+                    Misc.getThreadLocalSink()
+            );
+            if (values.size() == 0) {
+                return bindContext.nextConstant().ofBoolean(false, position);
+            }
+            return null;
+        }
+        final LongList values = VETTED_VALUES.get();
+        values.clear();
+        final TextElementReader reader = CONSTANT_TEXT_READER.get();
+        for (int i = 1, n = args.size(); i < n; i++) {
+            final ConstantExpression elem = (ConstantExpression) args.getQuick(i);
+            if (elem.getIntervalSearch() != null) {
+                continue;
+            }
+            switch (ColumnType.tagOf(elem.getDataType())) {
+                case ColumnType.STRING, ColumnType.SYMBOL, ColumnType.VARCHAR ->
+                        reader.read(keyType, configuration, elem.getText(), argPositions.getQuick(i), values);
+                default -> {
+                }
+            }
+        }
+        return null;
     }
 
     /**
@@ -293,6 +365,41 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
 
     private static boolean containsDateVariable(CharSequence seq) {
         return DateExpressionEvaluator.containsDateVariable(seq, 0, seq.length());
+    }
+
+    private static int boundListKind(ObjList<BoundExpression> args, IntList argPositions) throws SqlException {
+        if (args.size() == 2 && ColumnType.isInterval(args.getQuick(1).getDataType())) {
+            return LIST_INTERVAL;
+        }
+        boolean allConst = true;
+        boolean allRuntimeConst = true;
+        for (int i = 1, n = args.size(); i < n; i++) {
+            final BoundExpression arg = args.getQuick(i);
+            final int type = arg.getDataType();
+            switch (ColumnType.tagOf(type)) {
+                case ColumnType.NULL:
+                case ColumnType.DATE:
+                case ColumnType.TIMESTAMP:
+                case ColumnType.LONG:
+                case ColumnType.INT:
+                case ColumnType.STRING:
+                case ColumnType.SYMBOL:
+                case ColumnType.VARCHAR:
+                case ColumnType.UNDEFINED:
+                    break;
+                default:
+                    throw SqlException.position(argPositions.getQuick(i))
+                            .put("cannot compare TIMESTAMP with type ")
+                            .put(ColumnType.nameOf(type));
+            }
+            if (!(arg instanceof ConstantExpression)) {
+                allConst = false;
+                if (!arg.isRuntimeConstant()) {
+                    allRuntimeConst = false;
+                }
+            }
+        }
+        return allConst ? LIST_CONSTANT : allRuntimeConst ? LIST_RUNTIME_CONSTANT : LIST_VARIABLE;
     }
 
     /**

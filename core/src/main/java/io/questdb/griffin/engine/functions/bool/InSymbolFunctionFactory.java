@@ -31,6 +31,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -39,6 +40,7 @@ import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.CharSequenceHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
@@ -46,8 +48,46 @@ import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import io.questdb.std.str.StringSink;
+import org.jetbrains.annotations.Nullable;
 
 public class InSymbolFunctionFactory implements FunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final int n = args.size();
+        if (n == 1) {
+            return bindContext.nextConstant().ofBoolean(false, position);
+        }
+        for (int i = 1; i < n; i++) {
+            final BoundExpression arg = args.getQuick(i);
+            switch (ColumnType.tagOf(arg.getDataType())) {
+                case ColumnType.STRING:
+                case ColumnType.VARCHAR:
+                case ColumnType.UNDEFINED:
+                case ColumnType.SYMBOL:
+                case ColumnType.NULL:
+                case ColumnType.CHAR:
+                    break;
+                case ColumnType.BYTE:
+                case ColumnType.SHORT:
+                case ColumnType.INT:
+                case ColumnType.LONG:
+                    if (!arg.isConstant()) {
+                        throw SqlException.$(argPositions.getQuick(i), "STRING constant expected");
+                    }
+                    break;
+                default:
+                    throw SqlException.$(argPositions.getQuick(i), "STRING constant expected");
+            }
+        }
+        return null;
+    }
 
     @Override
     public int getResultType(IntList argTypes) {
@@ -67,6 +107,20 @@ public class InSymbolFunctionFactory implements FunctionFactory {
     public SymbolRead getSymbolRead(ObjList<Function> args) {
         for (int i = 1, n = args.size(); i < n; i++) {
             switch (ColumnType.tagOf(args.getQuick(i).getType())) {
+                case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG -> {
+                    return SymbolRead.NONE;
+                }
+                default -> {
+                }
+            }
+        }
+        return SymbolRead.KEY_OR_TEXT;
+    }
+
+    @Override
+    public SymbolRead getSymbolReadBound(@Transient ObjList<BoundExpression> args) {
+        for (int i = 1, n = args.size(); i < n; i++) {
+            switch (ColumnType.tagOf(args.getQuick(i).getDataType())) {
                 case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG -> {
                     return SymbolRead.NONE;
                 }

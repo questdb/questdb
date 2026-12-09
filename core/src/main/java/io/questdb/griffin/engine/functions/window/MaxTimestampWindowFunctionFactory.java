@@ -34,10 +34,13 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.cairo.vm.api.MemoryARW;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.window.MaxMinWindowFunctionFactoryHelper.TimestampComparator;
 import io.questdb.griffin.engine.window.WindowAccumulatorDescriptor;
+import io.questdb.griffin.engine.window.WindowContext;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 
@@ -53,6 +56,19 @@ public class MaxTimestampWindowFunctionFactory extends AbstractWindowFunctionFac
     public static final TimestampComparator GREATER_THAN = (a, b) -> a > b;
     public static final String NAME = "max";
     private static final String SIGNATURE = NAME + "(N)";
+
+    @Override
+    public int bindWindow(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        checkTimestampArg(NAME, args.getQuick(0), argPositions.getQuick(0));
+        return bindStandardFrameWindow(position, windowContext, supportNullsDesc());
+    }
 
     @Override
     public int getResultType(IntList argTypes) {

@@ -52,6 +52,11 @@ public class InformationSchemaQuestDBColumnsFunctionFactory implements FunctionF
     }
 
     @Override
+    public boolean isCursor() {
+        return true;
+    }
+
+    @Override
     public boolean isRuntimeConstant() {
         return true;
     }

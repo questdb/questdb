@@ -29,6 +29,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlException;
@@ -50,6 +51,7 @@ import io.questdb.griffin.engine.functions.decimal.Decimal256Function;
 import io.questdb.griffin.engine.functions.decimal.Decimal256LoaderFunctionFactory;
 import io.questdb.griffin.engine.functions.decimal.Decimal64Function;
 import io.questdb.griffin.engine.functions.decimal.Decimal64LoaderFunctionFactory;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimal64;
@@ -61,8 +63,42 @@ import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import io.questdb.std.str.StringSink;
+import org.jetbrains.annotations.Nullable;
 
 public class LeastNumericFunctionFactory implements FunctionFactory {
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (args == null || args.size() == 0) {
+            throw SqlException.$(position, "at least one argument is required by LEAST(V)");
+        }
+        final IntList argTypes = bindContext.getScratchArgTypes();
+        argTypes.clear();
+        for (int i = 0, n = args.size(); i < n; i++) {
+            final int type = args.getQuick(i).getDataType();
+            if (!ResultTypes.isNumericExtremeArgument(type)) {
+                throw SqlException.position(argPositions.getQuick(i)).put("unsupported type: ").put(ColumnType.nameOf(type));
+            }
+            argTypes.add(type);
+        }
+        final int type = getResultType(argTypes);
+        if (type == ColumnType.NULL) {
+            return bindContext.nextConstant().ofNull(position);
+        }
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.DOUBLE, ColumnType.FLOAT, ColumnType.TIMESTAMP, ColumnType.DATE,
+                 ColumnType.LONG, ColumnType.INT, ColumnType.SHORT, ColumnType.BYTE,
+                 ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64,
+                 ColumnType.DECIMAL128, ColumnType.DECIMAL256 -> null;
+            default -> throw SqlException.position(argPositions.getQuick(0)).put("unexpected argument types");
+        };
+    }
+
     @Override
     public int getResultType(IntList argTypes) {
         return ResultTypes.numericExtreme(argTypes);

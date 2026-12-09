@@ -33,11 +33,13 @@ import io.questdb.cairo.sql.ArrayFunction;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.constants.ArrayConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.DoubleList;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
@@ -339,6 +341,32 @@ public abstract class AbstractDoubleArrayElemFunction extends ArrayFunction impl
             }
         }
         final int type = ResultTypes.doubleArrayElementwise(ResultTypes.argTypes(args));
+        if (type == ColumnType.UNDEFINED) {
+            throw SqlException.$(position, "dimension mismatch");
+        }
+        return type;
+    }
+
+    static int validateBoundArgsAndResolveType(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            String funcName,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (args == null || args.size() < 2) {
+            throw SqlException.$(position, funcName + " requires at least 2 arguments");
+        }
+        final IntList argTypes = bindContext.getScratchArgTypes();
+        argTypes.clear();
+        for (int i = 0, n = args.size(); i < n; i++) {
+            final int t = args.getQuick(i).getDataType();
+            if (!ColumnType.isArray(t) || ColumnType.decodeArrayElementType(t) != ColumnType.DOUBLE) {
+                throw SqlException.$(argPositions.getQuick(i), "expected DOUBLE[] argument");
+            }
+            argTypes.add(t);
+        }
+        final int type = ResultTypes.doubleArrayElementwise(argTypes);
         if (type == ColumnType.UNDEFINED) {
             throw SqlException.$(position, "dimension mismatch");
         }

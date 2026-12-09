@@ -82,6 +82,11 @@ public class WalTransactionsFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean isCursor() {
+        return true;
+    }
+
+    @Override
     public boolean isRuntimeConstant() {
         return true;
     }

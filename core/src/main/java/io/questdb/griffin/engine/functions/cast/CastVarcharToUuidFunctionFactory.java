@@ -28,15 +28,43 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.UuidConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.*;
-import io.questdb.std.IntList;
 import io.questdb.std.str.Utf8Sequence;
+import org.jetbrains.annotations.Nullable;
 
 public class CastVarcharToUuidFunctionFactory implements FunctionFactory {
+    private static final FiberLocal<Uuid> tlUuid = new FiberLocal<>(Uuid::new);
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (args.getQuick(0) instanceof ConstantExpression c) {
+            final Utf8Sequence value = c.getVarcharValue();
+            if (value == null || value.size() == 0) {
+                return bindContext.nullConstant(ColumnType.UUID, position);
+            }
+            final Uuid uuid = tlUuid.get();
+            try {
+                uuid.of(value);
+            } catch (NumericException e) {
+                throw SqlException.$(argPositions.getQuick(0), "invalid UUID constant");
+            }
+            return bindContext.nextConstant().ofUuid(uuid.getLo(), uuid.getHi(), position);
+        }
+        return null;
+    }
 
     @Override
     public int getResultType(IntList argTypes) {

@@ -30,11 +30,14 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.SymbolFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.Chars;
 import io.questdb.std.DoubleList;
 import io.questdb.std.IntList;
@@ -43,10 +46,53 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.Transient;
 import io.questdb.std.str.Sinkable;
+import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.std.Vect.BIN_SEARCH_SCAN_UP;
 
 public class RndSymbolZipfFunctionFactory implements FunctionFactory {
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (args == null || args.size() < 2) {
+            throw SqlException.$(position, "expected at least 2 arguments: symbol list and alpha parameter");
+        }
+        final int symbolCount = args.size() - 1;
+        for (int i = 0; i < symbolCount; i++) {
+            final BoundExpression arg = args.getQuick(i);
+            if (!(arg instanceof ConstantExpression constant)) {
+                throw SqlException.$(argPositions.getQuick(i), "constant expected");
+            }
+            switch (constant.getDataType()) {
+                case ColumnType.STRING, ColumnType.CHAR, ColumnType.SYMBOL, ColumnType.VARCHAR -> {
+                    if (SharedRandom.asStr(constant) == null) {
+                        throw SqlException.$(argPositions.getQuick(i), "STRING constant expected");
+                    }
+                }
+                default -> throw SqlException.$(argPositions.getQuick(i), "non-null value expected");
+            }
+        }
+        final BoundExpression alphaExpr = args.getQuick(symbolCount);
+        if (!(alphaExpr instanceof ConstantExpression alphaConst)) {
+            throw SqlException.$(argPositions.getQuick(symbolCount), "constant alpha expected");
+        }
+        switch (alphaConst.getDataType()) {
+            case ColumnType.DOUBLE, ColumnType.FLOAT, ColumnType.INT, ColumnType.LONG, ColumnType.SHORT, ColumnType.BYTE -> {
+                final double alpha = SharedRandom.asDouble(alphaConst);
+                if (alpha <= 0 || Double.isNaN(alpha)) {
+                    throw SqlException.$(argPositions.getQuick(symbolCount), "alpha must be positive");
+                }
+                return null;
+            }
+            default -> throw SqlException.$(argPositions.getQuick(symbolCount), "double value alpha expected");
+        }
+    }
+
     @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.SYMBOL;
@@ -60,6 +106,11 @@ public class RndSymbolZipfFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return "rnd_symbol_zipf(V)";
+    }
+
+    @Override
+    public boolean isRandom() {
+        return true;
     }
 
     @Override

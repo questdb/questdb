@@ -29,12 +29,15 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.DecimalUtil;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.DecimalFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimal64;
@@ -43,6 +46,8 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 import java.math.RoundingMode;
 
@@ -82,6 +87,17 @@ public class RoundDecimalFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        return bindCall(position, args, bindContext);
+    }
+
+    @Override
     public String getSignature() {
         return "round(ΞI)";
     }
@@ -89,6 +105,69 @@ public class RoundDecimalFunctionFactory implements FunctionFactory {
     @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         return newInstance(position, args.getQuick(0), args.getQuick(1), RoundingMode.HALF_UP);
+    }
+
+    @Override
+    public int resolveResultType(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        return resolveResultType(args, RoundingMode.HALF_UP);
+    }
+
+    static @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            BindCallContext bindContext
+    ) {
+        final BoundExpression value = args.getQuick(0);
+        final int argType = value.getDataType();
+        if (ColumnType.isNull(argType)) {
+            return value;
+        }
+        final BoundExpression scaleArg = args.getQuick(1);
+        if (scaleArg instanceof ConstantExpression scaleConst) {
+            final int roundingScale = scaleConst.getDataType() == ColumnType.NULL
+                    ? Numbers.INT_NULL
+                    : scaleConst.getIntValue();
+            if (roundingScale == Numbers.INT_NULL) {
+                return bindContext.nullConstant(ColumnType.getDecimalType(1, 0), position);
+            }
+            if (roundingScale >= ColumnType.getDecimalScale(argType)) {
+                return value;
+            }
+        }
+        return null;
+    }
+
+    static @Nullable BoundExpression bindZeroScaleCall(ObjList<BoundExpression> args) {
+        final BoundExpression value = args.getQuick(0);
+        final int argType = value.getDataType();
+        if (ColumnType.isNull(argType) || 0 >= ColumnType.getDecimalScale(argType)) {
+            return value;
+        }
+        return null;
+    }
+
+    static int resolveResultType(ObjList<BoundExpression> args, RoundingMode roundingMode) {
+        final int argType = args.getQuick(0).getDataType();
+        if (ColumnType.isNull(argType)) {
+            return argType;
+        }
+        final BoundExpression scaleArg = args.getQuick(1);
+        if (scaleArg instanceof ConstantExpression scaleConst) {
+            final int roundingScale = scaleConst.getDataType() == ColumnType.NULL
+                    ? Numbers.INT_NULL
+                    : scaleConst.getIntValue();
+            if (roundingScale == Numbers.INT_NULL) {
+                return ColumnType.getDecimalType(1, 0);
+            }
+            return ResultTypes.decimalRounded(argType, roundingScale, roundingMode);
+        }
+        return ResultTypes.decimalRoundedAtRuntime(argType, roundingMode);
     }
 
     /**

@@ -27,14 +27,18 @@ package io.questdb.griffin.engine.functions.groupby;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.GroupByFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.Decimals;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public class AvgDecimalRescaleGroupByFunctionFactory implements AvgAggregate {
 
@@ -49,7 +53,10 @@ public class AvgDecimalRescaleGroupByFunctionFactory implements AvgAggregate {
      *                      rescaled precision is below 1 or above the maximum precision
      */
     public static int getRescaledType(int argType, Function scale, int scalePosition) throws SqlException {
-        final int targetScale = scale.getInt(null);
+        return getRescaledType(argType, scale.getInt(null), scalePosition);
+    }
+
+    public static int getRescaledType(int argType, int targetScale, int scalePosition) throws SqlException {
         if (targetScale < 0) {
             throw SqlException.$(scalePosition, "non-negative scale required: ").put(targetScale);
         }
@@ -78,6 +85,50 @@ public class AvgDecimalRescaleGroupByFunctionFactory implements AvgAggregate {
             case ColumnType.DECIMAL128 -> new AvgDecimal128Rescale256GroupByFunction(arg, position, targetType);
             default -> new AvgDecimal256Rescale256GroupByFunction(arg, position, targetType);
         };
+    }
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        getRescaledType(
+                args.getQuick(0).getDataType(),
+                ((ConstantExpression) args.getQuick(1)).getIntValue(),
+                argPositions.getQuick(1)
+        );
+        return null;
+    }
+
+    @Override
+    public int getGroupByFlags(@Transient ObjList<BoundExpression> args, BindCallContext bindContext) {
+        return BoundExpression.SCALAR_STATE | BoundExpression.SELF_CONTAINED_STATE;
+    }
+
+    @Override
+    public int getSampleByFlags() {
+        return GroupByFunction.SAMPLE_BY_FILL_VALUE
+                | GroupByFunction.SAMPLE_BY_FILL_NONE
+                | GroupByFunction.SAMPLE_BY_FILL_NULL
+                | GroupByFunction.SAMPLE_BY_FILL_PREVIOUS;
+    }
+
+    @Override
+    public int resolveResultType(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        return getRescaledType(
+                args.getQuick(0).getDataType(),
+                ((ConstantExpression) args.getQuick(1)).getIntValue(),
+                argPositions.getQuick(1)
+        );
     }
 
     @Override

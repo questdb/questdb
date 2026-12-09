@@ -29,16 +29,21 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Returns true if point (x, y) is within the bounding box defined by
@@ -58,6 +63,30 @@ import io.questdb.std.ObjList;
 public class WithinBoxFunctionFactory implements FunctionFactory {
     // Threshold for NaN detection: values with (bits & 0x7FFFFFFFFFFFFFFF) > this are NaN
     private static final long INF_BITS = 0x7FF0000000000000L;
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        if (args.getQuick(2) instanceof ConstantExpression minXExpr
+                && args.getQuick(3) instanceof ConstantExpression minYExpr
+                && args.getQuick(4) instanceof ConstantExpression maxXExpr
+                && args.getQuick(5) instanceof ConstantExpression maxYExpr) {
+            final double minX = GeoDistanceMetersFunctionFactory.asDouble(minXExpr);
+            final double minY = GeoDistanceMetersFunctionFactory.asDouble(minYExpr);
+            final double maxX = GeoDistanceMetersFunctionFactory.asDouble(maxXExpr);
+            final double maxY = GeoDistanceMetersFunctionFactory.asDouble(maxYExpr);
+            if (Numbers.isNull(minX) || Numbers.isNull(minY) || Numbers.isNull(maxX) || Numbers.isNull(maxY)
+                    || minX > maxX || minY > maxY) {
+                return bindContext.nextConstant().ofBoolean(false, position);
+            }
+        }
+        return null;
+    }
 
     @Override
     public Function newInstance(

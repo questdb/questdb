@@ -29,6 +29,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -36,6 +37,8 @@ import io.questdb.griffin.engine.functions.StrFunction;
 import io.questdb.griffin.engine.functions.TernaryFunction;
 import io.questdb.griffin.engine.functions.constants.CharConstant;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
@@ -46,6 +49,47 @@ import io.questdb.std.str.Utf16Sink;
 import org.jetbrains.annotations.Nullable;
 
 public class SplitPartCharFunctionFactory implements FunctionFactory {
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final BoundExpression delimiterArg = args.getQuick(1);
+        final BoundExpression indexArg = args.getQuick(2);
+        final int indexPosition = argPositions.getQuick(2);
+
+        if (delimiterArg instanceof ConstantExpression delimConst) {
+            if (delimConst.getCharValue() == 0) {
+                return bindContext.nullConstant(ColumnType.STRING, position);
+            }
+            if (indexArg instanceof ConstantExpression indexConst) {
+                final int index = indexConst.getIntValue();
+                if (index == Numbers.INT_NULL) {
+                    return bindContext.nullConstant(ColumnType.STRING, position);
+                }
+                if (index == 0) {
+                    throw SqlException.$(indexPosition, "field position must not be zero");
+                }
+            }
+            return null;
+        }
+        if (indexArg instanceof ConstantExpression indexConst) {
+            final int index = indexConst.getIntValue();
+            if (index == Numbers.INT_NULL) {
+                return bindContext.nullConstant(ColumnType.STRING, position);
+            }
+            if (index == 0) {
+                throw SqlException.$(indexPosition, "field position must not be zero");
+            }
+        } else if (!indexArg.isRuntimeConstant()) {
+            throw SqlException.$(indexPosition, "index must be a constant or runtime-constant");
+        }
+        return null;
+    }
+
     @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.STRING;

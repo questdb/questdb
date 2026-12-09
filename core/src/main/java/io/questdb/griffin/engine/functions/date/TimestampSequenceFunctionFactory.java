@@ -31,19 +31,38 @@ import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.TimestampFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 public class TimestampSequenceFunctionFactory implements FunctionFactory {
     private static final String NAME = "timestamp_sequence";
     private static final String SIGNATURE = NAME + "(NL)";
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        if (args.getQuick(0) instanceof ConstantExpression c
+                && MicrosTimestampDriver.INSTANCE.from(c.getLongValue(), c.getDataType()) == Numbers.LONG_NULL) {
+            return bindContext.nullConstant(ColumnType.TIMESTAMP_MICRO, position);
+        }
+        return null;
+    }
 
     @Override
     public int getResultType(IntList argTypes) {
@@ -58,6 +77,16 @@ public class TimestampSequenceFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return SIGNATURE;
+    }
+
+    @Override
+    public boolean isNonDeterministic() {
+        return true;
+    }
+
+    @Override
+    public boolean isStableWithinExecution() {
+        return false;
     }
 
     @Override
@@ -81,6 +110,11 @@ public class TimestampSequenceFunctionFactory implements FunctionFactory {
         } else {
             return new TimestampSequenceFunctionFactory.TimestampSequenceVariableFunction(NAME, args.getQuick(0), args.getQuick(1), timestampType);
         }
+    }
+
+    @Override
+    public boolean supportsRandomAccess() {
+        return false;
     }
 
     public static class TimestampSequenceFunction extends TimestampFunction {

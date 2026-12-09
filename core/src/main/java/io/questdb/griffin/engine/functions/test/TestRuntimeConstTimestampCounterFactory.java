@@ -28,12 +28,15 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.TimestampFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -52,13 +55,34 @@ public class TestRuntimeConstTimestampCounterFactory implements FunctionFactory 
     private static final String NAME = "test_rt_const_ts_counter";
 
     @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        return configuration.isDevModeEnabled() ? null : args.getQuick(0);
+    }
+
+    @Override
     public Constness getConstness() {
         return Constness.RUNTIME_CONSTANT;
     }
 
     @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.getTimestampType(argTypes.getQuick(0));
+    }
+
+    @Override
     public String getSignature() {
         return NAME + "(N)";
+    }
+
+    @Override
+    public boolean isRuntimeConstant() {
+        return true;
     }
 
     @Override

@@ -37,12 +37,15 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.WindowSPI;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.orderby.RecordComparatorCompiler;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.engine.window.WindowFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntList;
@@ -82,6 +85,18 @@ public class CadenceFunctionFactory extends AbstractWindowFunctionFactory {
     private static final String SIGNATURE = NAME + "(L)";
 
     @Override
+    public int bindWindow(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        return bindWindow0(position, args, argPositions, windowContext, false, supportNullsDesc());
+    }
+
+    @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.BOOLEAN;
     }
@@ -89,6 +104,11 @@ public class CadenceFunctionFactory extends AbstractWindowFunctionFactory {
     @Override
     public String getSignature() {
         return SIGNATURE;
+    }
+
+    @Override
+    public boolean isRowSelecting() {
+        return true;
     }
 
     @Override
@@ -100,6 +120,68 @@ public class CadenceFunctionFactory extends AbstractWindowFunctionFactory {
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
         return newInstance0(position, args, argPositions, configuration, sqlExecutionContext, false, supportNullsDesc());
+    }
+
+    // Shared by CadenceFunctionFactory (cadence(L)) and CadenceSeedFunctionFactory (cadence(LL)).
+    static int bindWindow0(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext,
+            boolean hasSeed,
+            boolean supportNullsDesc
+    ) throws SqlException {
+        windowContext.validate(position, supportNullsDesc);
+
+        if (!windowContext.isOrdered()) {
+            throw SqlException.$(position, "cadence() requires ORDER BY");
+        }
+
+        if (!windowContext.isDefaultFrame()) {
+            throw SqlException.$(position, "cadence() does not support framing; remove ROWS/RANGE clause");
+        }
+
+        if (windowContext.getPartitionByRecord() != null) {
+            throw SqlException.$(position, "cadence() does not support PARTITION BY");
+        }
+
+        final BoundExpression strideArg = args.getQuick(0);
+        final int stridePosition = argPositions.getQuick(0);
+        if (!strideArg.isConstantOrRuntimeConstant()) {
+            throw SqlException.$(stridePosition, "stride must be a constant or bind variable");
+        }
+        final int strideType = validateRuntimeConstantType(strideArg, ColumnType.LONG, "stride must be an integer", stridePosition);
+        final short strideTypeTag = ColumnType.tagOf(strideType);
+        if (strideTypeTag != ColumnType.INT && strideTypeTag != ColumnType.LONG
+                && strideTypeTag != ColumnType.SHORT && strideTypeTag != ColumnType.BYTE) {
+            throw SqlException.$(stridePosition, "integer expected for stride");
+        }
+        if (strideArg.isConstant()) {
+            validateStride(constantAsLong((ConstantExpression) strideArg), stridePosition);
+        }
+
+        if (hasSeed) {
+            final BoundExpression seedArg = args.getQuick(1);
+            final int seedPosition = argPositions.getQuick(1);
+            if (!isNullConstant(seedArg)) {
+                if (!seedArg.isConstantOrRuntimeConstant()) {
+                    throw SqlException.$(seedPosition, "seed must be a constant, bind variable, or NULL");
+                }
+                final int seedType = validateRuntimeConstantType(
+                        seedArg,
+                        ColumnType.LONG,
+                        "integer or NULL expected for seed",
+                        seedPosition
+                );
+                final short seedTypeTag = ColumnType.tagOf(seedType);
+                if (seedTypeTag != ColumnType.INT && seedTypeTag != ColumnType.LONG
+                        && seedTypeTag != ColumnType.SHORT && seedTypeTag != ColumnType.BYTE) {
+                    throw SqlException.$(seedPosition, "integer or NULL expected for seed");
+                }
+            }
+        }
+
+        return BoundExpression.MULTI_PASS | BoundExpression.ROW_SELECTING;
     }
 
     // Shared by CadenceFunctionFactory (cadence(L)) and CadenceSeedFunctionFactory (cadence(LL)).

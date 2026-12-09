@@ -29,6 +29,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -37,6 +38,8 @@ import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.ConstantFunction;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
@@ -44,9 +47,30 @@ import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.datetime.DateFormat;
 import io.questdb.std.datetime.DateLocale;
+import org.jetbrains.annotations.Nullable;
 
 public class ToTimestampVCFunctionFactory implements FunctionFactory {
     private static final String NAME = "to_timestamp";
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        validateBoundPattern(args, argPositions, ColumnType.TIMESTAMP_MICRO);
+        return null;
+    }
+
+    static void validateBoundPattern(ObjList<BoundExpression> args, IntList argPositions, int timestampType) throws SqlException {
+        final CharSequence pattern = ((ConstantExpression) args.getQuick(1)).getText();
+        if (pattern == null) {
+            throw SqlException.$(argPositions.getQuick(1), "pattern is required");
+        }
+        ColumnType.getTimestampDriver(timestampType).getTimestampDateFormatFactory().get(pattern);
+    }
 
     @Override
     public int getResultType(IntList argTypes) {

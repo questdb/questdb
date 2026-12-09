@@ -47,6 +47,7 @@ import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.lv.LiveViewStatePageWriter;
 import io.questdb.cairo.vm.api.MemoryARW;
 import io.questdb.cairo.lv.LiveViewStatePageReader;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -54,6 +55,8 @@ import io.questdb.griffin.engine.functions.groupby.AvgDecimalRescaleGroupByFunct
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.griffin.model.WindowExpression;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimals;
@@ -83,6 +86,28 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
     private static final String SIGNATURE = NAME + "(Ξi)";
 
     @Override
+    public int bindWindow(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        windowContext.validate(position, supportNullsDesc());
+        final int argType = args.getQuick(0).getDataType();
+        getRescaledType(argType, args.getQuick(1), argPositions.getQuick(1));
+        if (windowContext.getRowsHi() < windowContext.getRowsLo()) {
+            return 0;
+        }
+        final int tag = ColumnType.tagOf(argType);
+        if (!ColumnType.isDecimalType(tag)) {
+            throw SqlException.$(argPositions.getQuick(0), "avg(decimal, scale) is not yet implemented for ").put(ColumnType.nameOf(tag));
+        }
+        return bindStandardFrameWindowBody(position, windowContext);
+    }
+
+    @Override
     public String getSignature() {
         return SIGNATURE;
     }
@@ -90,6 +115,36 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
     @Override
     public boolean isFrameAggregate() {
         return true;
+    }
+
+    @Override
+    public int resolveResultType(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        return getRescaledType(args.getQuick(0).getDataType(), args.getQuick(1), argPositions.getQuick(1));
+    }
+
+    private static int getRescaledType(int argType, BoundExpression scale, int scalePosition) throws SqlException {
+        final int targetScale = constantAsInt((ConstantExpression) scale);
+        if (targetScale < 0) {
+            throw SqlException.$(scalePosition, "non-negative scale required: ").put(targetScale);
+        }
+        if (targetScale > Decimals.MAX_SCALE) {
+            throw SqlException.$(scalePosition, "scale exceeds maximum of ").put(Decimals.MAX_SCALE).put(": ").put(targetScale);
+        }
+        final int targetPrecision = ColumnType.getDecimalPrecision(argType) - ColumnType.getDecimalScale(argType) + targetScale;
+        if (targetPrecision < 1) {
+            throw SqlException.$(scalePosition, "rescaled decimal has invalid precision: ").put(targetPrecision);
+        }
+        if (targetPrecision > Decimals.MAX_PRECISION) {
+            throw SqlException.$(scalePosition, "rescaled decimal has precision that exceeds maximum of ").put(Decimals.MAX_PRECISION)
+                    .put(": ").put(targetPrecision);
+        }
+        return ColumnType.getDecimalType(targetPrecision, targetScale);
     }
 
     @Override

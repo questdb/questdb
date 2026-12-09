@@ -25,9 +25,11 @@
 package io.questdb.griffin.engine.functions.eq;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -35,6 +37,8 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.FiberLocal;
 import io.questdb.std.IntList;
 import io.questdb.std.Long256;
@@ -43,11 +47,36 @@ import io.questdb.std.Long256FromCharSequenceDecoder;
 import io.questdb.std.Long256Impl;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
 
 public class EqLong256StrFunctionFactory implements FunctionFactory {
     private static final FiberLocal<Long256ConstDecoder> DECODER = new FiberLocal<>(Long256ConstDecoder::new);
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final BoundExpression strExpr = args.getQuick(1);
+        if (strExpr instanceof ConstantExpression constant) {
+            final CharSequence value = ColumnType.tagOf(constant.getDataType()) == ColumnType.CHAR
+                    ? (constant.getCharValue() != 0 ? constant.getChars() : null)
+                    : constant.getText();
+            if (value != null) {
+                DECODER.get().decode(value);
+            }
+            return null;
+        }
+        if (strExpr.isRuntimeConstant()) {
+            return null;
+        }
+        throw SqlException.$(argPositions.getQuick(1), "STRING constant expected");
+    }
 
     @Override
     public String getSignature() {

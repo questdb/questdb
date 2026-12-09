@@ -25,22 +25,53 @@
 package io.questdb.griffin.engine.functions.lt;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.ComparisonFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public class LtIPv4StrFunctionFactory implements FunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final BoundExpression strExpr = args.getQuick(1);
+        if (strExpr instanceof ConstantExpression constant) {
+            switch (ColumnType.tagOf(constant.getDataType())) {
+                case ColumnType.NULL -> {
+                }
+                case ColumnType.VARCHAR -> SqlUtil.implicitCastStrAsIPv4(constant.getVarcharValue());
+                default -> SqlUtil.implicitCastStrAsIPv4(constant.getText());
+            }
+            return null;
+        }
+        if (strExpr.isRuntimeConstant()) {
+            return null;
+        }
+        throw SqlException.$(argPositions.getQuick(1), "STRING constant expected");
+    }
 
     @Override
     public String getSignature() {

@@ -29,11 +29,14 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.DecimalFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimals;
@@ -42,8 +45,22 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public class RndDecimalFunctionFactory implements FunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        validateAndResolveType(position, args, argPositions);
+        return null;
+    }
 
     @Override
     public Constness getConstness() {
@@ -53,6 +70,11 @@ public class RndDecimalFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return "rnd_decimal(iii)";
+    }
+
+    @Override
+    public boolean isRandom() {
+        return true;
     }
 
     @Override
@@ -85,6 +107,34 @@ public class RndDecimalFunctionFactory implements FunctionFactory {
             return result;
         }
 
+        throw SqlException.$(position, "invalid precision and scale: ").put(precision).put(", ").put(scale);
+    }
+
+    @Override
+    public int resolveResultType(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        return validateAndResolveType(position, args, argPositions);
+    }
+
+    private static int validateAndResolveType(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions
+    ) throws SqlException {
+        final int precision = SharedRandom.asInt((ConstantExpression) args.getQuick(0));
+        final int scale = SharedRandom.asInt((ConstantExpression) args.getQuick(1));
+        final int nullRate = SharedRandom.asInt((ConstantExpression) args.getQuick(2));
+        if (nullRate < 0) {
+            throw SqlException.$(argPositions.getQuick(2), "invalid NULL rate");
+        }
+        if (scale >= 0 && precision > 0 && precision >= scale && precision <= Decimals.MAX_PRECISION) {
+            return ColumnType.getDecimalType(precision, scale);
+        }
         throw SqlException.$(position, "invalid precision and scale: ").put(precision).put(", ").put(scale);
     }
 

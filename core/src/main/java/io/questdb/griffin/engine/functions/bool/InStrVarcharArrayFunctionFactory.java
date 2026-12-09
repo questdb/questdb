@@ -30,12 +30,14 @@ import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.CharSequenceHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
@@ -43,6 +45,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8s;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Handles "str IN $1" where $1 is a VARCHAR[] bind variable.
@@ -51,6 +54,20 @@ import io.questdb.std.str.Utf8s;
  * passed via the BIND message. There is no SQL literal syntax for VARCHAR arrays.
  */
 public class InStrVarcharArrayFunctionFactory implements FunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (!args.getQuick(1).isConstantOrRuntimeConstant()) {
+            throw SqlException.$(argPositions.getQuick(1), "constant or bind variable expected");
+        }
+        return null;
+    }
 
     @Override
     public int getResultType(IntList argTypes) {

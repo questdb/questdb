@@ -27,16 +27,38 @@ package io.questdb.griffin.engine.functions.table;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.SqlExecutionRequirements;
+import io.questdb.griffin.SqlUtil;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 public class WaitWalTableSeqTxnFunctionFactory implements FunctionFactory {
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (args.getQuick(0) instanceof ConstantExpression c && c.getText() == null) {
+            throw SqlException.$(argPositions.getQuick(0), "table name cannot be NULL");
+        }
+        final BoundExpression seqTxnArg = args.getQuick(1);
+        if (!seqTxnArg.isConstantOrRuntimeConstant()) {
+            throw SqlException.$(argPositions.getQuick(1), "seq_txn argument must be a constant or runtime constant");
+        }
+        return null;
+    }
+
     @Override
     public Constness getConstness() {
         return Constness.RUNTIME_CONSTANT;
@@ -60,6 +82,21 @@ public class WaitWalTableSeqTxnFunctionFactory implements FunctionFactory {
         // the guard unreachable. The table name stays lowercase 's' because newInstance() reads it
         // at compile time, so it genuinely must be a compile-time constant.
         return "wait_wal_table(sL)";
+    }
+
+    @Override
+    public boolean isNonDeterministic() {
+        return true;
+    }
+
+    @Override
+    public boolean isRuntimeConstant() {
+        return true;
+    }
+
+    @Override
+    public boolean isStableWithinExecution() {
+        return false;
     }
 
     @Override

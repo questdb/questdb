@@ -56,6 +56,11 @@ public class TestTableReferenceOutOfDateFunctionFactory implements FunctionFacto
     }
 
     @Override
+    public boolean isCursor() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,

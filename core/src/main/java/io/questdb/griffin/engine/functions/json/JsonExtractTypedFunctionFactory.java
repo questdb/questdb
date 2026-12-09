@@ -27,12 +27,17 @@ package io.questdb.griffin.engine.functions.json;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Hidden function that intrusively handles typed (i.e. non-VARCHAR) JSON extraction.
@@ -58,6 +63,22 @@ public class JsonExtractTypedFunctionFactory implements FunctionFactory {
             default:
                 return false;
         }
+    }
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final BoundExpression path = args.getQuick(1);
+        if (path.getDataType() != ColumnType.UNDEFINED && !path.isConstantOrRuntimeConstant()) {
+            throw SqlException.$(argPositions.getQuick(1), "constant or bind variable expected");
+        }
+        parseTargetType(position, args.getQuick(2));
+        return null;
     }
 
     @Override
@@ -111,6 +132,31 @@ public class JsonExtractTypedFunctionFactory implements FunctionFactory {
         };
         Misc.free(targetTypeFunc);
         return result;
+    }
+
+    @Override
+    public int resolveResultType(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final BoundExpression path = args.getQuick(1);
+        if (path.getDataType() != ColumnType.UNDEFINED && !path.isConstantOrRuntimeConstant()) {
+            throw SqlException.$(argPositions.getQuick(1), "constant or bind variable expected");
+        }
+        return parseTargetType(position, args.getQuick(2));
+    }
+
+    private static int parseTargetType(int position, BoundExpression targetTypeExpr) throws SqlException {
+        if (targetTypeExpr instanceof ConstantExpression constant) {
+            final int targetType = constant.getIntValue();
+            if (isIntrusivelyOptimized(ColumnType.tagOf(targetType))) {
+                return targetType;
+            }
+        }
+        throw SqlException.position(position).put("please use json_extract(json,path)::type semantic");
     }
 
     private static int parseTargetType(int position, Function targetTypeFn) throws SqlException {

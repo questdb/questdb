@@ -29,6 +29,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlException;
@@ -57,6 +58,7 @@ import io.questdb.griffin.engine.functions.decimal.Decimal256Function;
 import io.questdb.griffin.engine.functions.decimal.Decimal32Function;
 import io.questdb.griffin.engine.functions.decimal.Decimal64Function;
 import io.questdb.griffin.engine.functions.decimal.Decimal8Function;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimals;
@@ -71,10 +73,33 @@ import io.questdb.std.Transient;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.cairo.ColumnType.*;
 
 public class CoalesceFunctionFactory implements FunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final int returnType = validateAndResolveCommonType(position, args, argPositions, bindContext);
+        for (int i = 0, n = args.size(); i < n; i++) {
+            CaseCommon.validateBoundCast(args.getQuick(i), argPositions.getQuick(i), returnType);
+        }
+        checkSupportedType(position, returnType);
+        return switch (tagOf(returnType)) {
+            case BOOLEAN, SHORT, BYTE, CHAR -> {
+                final BoundExpression first = args.getQuick(0);
+                yield isNull(first.getDataType()) ? bindContext.nullConstant(returnType, position) : first;
+            }
+            default -> null;
+        };
+    }
 
     @Override
     public int getResultType(IntList argTypes) {
@@ -188,6 +213,63 @@ public class CoalesceFunctionFactory implements FunctionFactory {
     @Override
     public int resolvePreferredVariadicType(int sqlPos, int argPos, ObjList<Function> args) throws SqlException {
         throw SqlException.$(sqlPos, "coalesce cannot be used with bind variables");
+    }
+
+    @Override
+    public int resolvePreferredVariadicTypeBound(int sqlPos, int argPos, @Transient ObjList<BoundExpression> args) throws SqlException {
+        throw SqlException.$(sqlPos, "coalesce cannot be used with bind variables");
+    }
+
+    @Override
+    public int resolveResultType(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final int returnType = validateAndResolveCommonType(position, args, argPositions, bindContext);
+        checkSupportedType(position, returnType);
+        final int arg0Type = args.getQuick(0).getDataType();
+        return switch (tagOf(returnType)) {
+            case STRING, SYMBOL -> STRING;
+            case BOOLEAN, SHORT, BYTE, CHAR -> isNull(arg0Type) ? returnType : arg0Type;
+            default -> returnType;
+        };
+    }
+
+    private static void checkSupportedType(int position, int returnType) throws SqlException {
+        switch (tagOf(returnType)) {
+            case DOUBLE, DATE, TIMESTAMP, LONG, LONG256, INT, IPv4, FLOAT, STRING, SYMBOL, VARCHAR, UUID,
+                 GEOBYTE, GEOSHORT, GEOINT, GEOLONG, INTERVAL, BOOLEAN, SHORT, BYTE, CHAR,
+                 DECIMAL8, DECIMAL16, DECIMAL32, DECIMAL64, DECIMAL128, DECIMAL256 -> {
+            }
+            default -> throw SqlException.$(position, "coalesce cannot be used with ")
+                    .put(nameOf(returnType))
+                    .put(" data type");
+        }
+    }
+
+    private static int validateAndResolveCommonType(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (args == null || args.size() < 2) {
+            throw SqlException.$(position, "coalesce can be used with 2 or more arguments");
+        }
+        final IntList argTypes = bindContext.getScratchArgTypes();
+        argTypes.clear();
+        for (int i = 0, n = args.size(); i < n; i++) {
+            argTypes.add(args.getQuick(i).getDataType());
+        }
+        final long fold = checkValueTypes(foldValueTypes(argTypes), argTypes);
+        final int failureIndex = CaseCommon.getFoldFailureIndex(fold);
+        if (failureIndex >= 0) {
+            throw CaseCommon.foldError(fold, argTypes.getQuick(failureIndex), argPositions.getQuick(failureIndex), "coalesce cannot be used with bind variables");
+        }
+        return CaseCommon.getFoldCommonType(fold);
     }
 
     /**

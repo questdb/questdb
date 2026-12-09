@@ -41,12 +41,15 @@ import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.cairo.sql.WindowSPI;
 import io.questdb.cairo.lv.LiveViewStatePageWriter;
 import io.questdb.cairo.lv.LiveViewStatePageReader;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.engine.window.WindowFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
@@ -84,6 +87,55 @@ public class EmaDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
     private static final int MODE_ALPHA = 0;
     private static final int MODE_PERIOD = 1;
     private static final int MODE_TIME_WEIGHTED = 2;
+
+    @Override
+    public int bindWindow(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        windowContext.validate(position, supportNullsDesc());
+
+        if (!windowContext.isOrdered()) {
+            throw SqlException.$(position, "avg() requires ORDER BY");
+        }
+        if (!windowContext.isDefaultFrame()) {
+            throw SqlException.$(position, "avg() does not support framing; remove ROWS/RANGE clause");
+        }
+
+        final TimestampDriver timestampDriver = ColumnType.getTimestampDriver(windowContext.getTimestampType());
+        final BoundExpression kindArg = args.getQuick(1);
+        final BoundExpression paramArg = args.getQuick(2);
+
+        if (!kindArg.isConstant()) {
+            throw SqlException.$(argPositions.getQuick(1), "kind parameter must be a constant");
+        }
+        final CharSequence kind = constantAsStr((ConstantExpression) kindArg);
+        if (kind == null) {
+            throw SqlException.$(argPositions.getQuick(1), "kind parameter cannot be null");
+        }
+
+        if (!paramArg.isConstant()) {
+            throw SqlException.$(argPositions.getQuick(2), "parameter value must be a constant");
+        }
+        final double paramValue = constantAsDouble((ConstantExpression) paramArg);
+        if (!Numbers.isFinite(paramValue) || paramValue <= 0) {
+            throw SqlException.$(argPositions.getQuick(2), "parameter value must be a positive number");
+        }
+
+        if (SqlKeywords.isAlphaKeyword(kind)) {
+            if (paramValue > 1) {
+                throw SqlException.$(argPositions.getQuick(2), "alpha must be between 0 (exclusive) and 1 (inclusive)");
+            }
+        } else if (!SqlKeywords.isPeriodKeyword(kind)) {
+            parseTimeUnit(kind, paramValue, argPositions.getQuick(1), timestampDriver);
+            windowContext.getTimestampIndex();
+        }
+        return 0;
+    }
 
     @Override
     public int getResultType(IntList argTypes) {

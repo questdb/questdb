@@ -31,6 +31,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -41,12 +42,15 @@ import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.functions.eq.EqStrFunctionFactory;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -87,6 +91,17 @@ public abstract class AbstractLikeStrFunctionFactory implements FunctionFactory 
             return null;
         }
         return Chars.toString(sink);
+    }
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        return bindLikeCall(position, args, argPositions, bindContext);
     }
 
     @Override
@@ -188,6 +203,29 @@ public abstract class AbstractLikeStrFunctionFactory implements FunctionFactory 
 
         // bind variable
         return new BindLikeStrFunction(value, pattern, isCaseInsensitive());
+    }
+
+    static @Nullable BoundExpression bindLikeCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final BoundExpression pattern = args.getQuick(1);
+        if (pattern instanceof ConstantExpression constant) {
+            final CharSequence likeSeq = constant.getText();
+            if (likeSeq == null || likeSeq.isEmpty()) {
+                return bindContext.nextConstant().ofBoolean(false, position);
+            }
+            if (countChar(likeSeq, '\\') > 0) {
+                escapeSpecialChars(likeSeq, null);
+            }
+            return null;
+        }
+        if (pattern.isRuntimeConstant()) {
+            return null;
+        }
+        throw SqlException.$(argPositions.getQuick(1), "use constant or bind variable");
     }
 
     static int countChar(@NotNull CharSequence seq, char c) {

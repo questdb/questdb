@@ -55,6 +55,11 @@ public class RndUuidCCFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean isRandom() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         final Function result = new RndFunction(args.getQuick(0).getInt(null));
         Misc.freeObjList(args);

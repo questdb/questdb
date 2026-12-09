@@ -55,6 +55,7 @@ import io.questdb.griffin.engine.window.WindowAccumulatorProjection;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.griffin.model.WindowExpression;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
@@ -87,6 +88,48 @@ public class LastValueWindowFunctionFactoryHelper {
     public static final ArrayColumnTypes LAST_VALUE_PARTITION_ROWS_COLUMN_TYPES;
     public static final ArrayColumnTypes LAST_VALUE_PARTITION_ROWS_COLUMN_TYPES_LV;
     public static final String NAME = "last_value";
+
+    // Validates last_value framing and designated-timestamp requirements across all last_value
+    // factories, returning MULTI_PASS for whole-partition / whole-result-set shapes.
+    static int bindWindow(int position, WindowContext windowContext, boolean supportNullsDesc) throws SqlException {
+        windowContext.validate(position, supportNullsDesc);
+        if (windowContext.getRowsHi() < windowContext.getRowsLo()) {
+            return 0;
+        }
+        return bindWindowBody(position, windowContext);
+    }
+
+    static int bindWindowBody(int position, WindowContext windowContext) throws SqlException {
+        if (windowContext.isIgnoreNulls()) {
+            return AbstractWindowFunctionFactory.bindStandardFrameWindowBody(position, windowContext);
+        }
+        final int framingMode = windowContext.getFramingMode();
+        final long rowsLo = windowContext.getRowsLo();
+        final long rowsHi = windowContext.getRowsHi();
+        if (framingMode == WindowExpression.FRAMING_RANGE) {
+            if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || rowsHi == Long.MAX_VALUE)) {
+                return BoundExpression.MULTI_PASS;
+            }
+            if (rowsHi == 0) {
+                if (windowContext.isOrdered() && !windowContext.isOrderedByDesignatedTimestamp()) {
+                    throw SqlException.$(windowContext.getOrderByPos(), "RANGE is supported only for queries ordered by designated timestamp");
+                }
+                return 0;
+            }
+            if (windowContext.isOrdered() && !windowContext.isOrderedByDesignatedTimestamp()) {
+                throw SqlException.$(windowContext.getOrderByPos(), "RANGE is supported only for queries ordered by designated timestamp");
+            }
+            windowContext.getTimestampIndex();
+            return 0;
+        }
+        if (framingMode == WindowExpression.FRAMING_ROWS) {
+            if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                return BoundExpression.MULTI_PASS;
+            }
+            return 0;
+        }
+        throw SqlException.$(position, "function not implemented for given window parameters");
+    }
 
     static Function newInstance(
             int position,

@@ -29,20 +29,45 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.VarcharFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
+import io.questdb.std.Transient;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8Sink;
 import io.questdb.std.str.Utf8StringSink;
+import org.jetbrains.annotations.Nullable;
 
 public class RndVarcharFunctionFactory implements FunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final int lo = SharedRandom.asInt((ConstantExpression) args.getQuick(0));
+        final int hi = SharedRandom.asInt((ConstantExpression) args.getQuick(1));
+        final int nullRate = SharedRandom.asInt((ConstantExpression) args.getQuick(2));
+        if (nullRate < 0) {
+            throw SqlException.position(argPositions.getQuick(2)).put("null rate must be positive");
+        }
+        if ((lo < hi && lo > 0) || lo == hi) {
+            return null;
+        }
+        throw SqlException.position(position).put("invalid range");
+    }
 
     @Override
     public int getResultType(IntList argTypes) {
@@ -57,6 +82,11 @@ public class RndVarcharFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return "rnd_varchar(iii)";
+    }
+
+    @Override
+    public boolean isRandom() {
+        return true;
     }
 
     @Override

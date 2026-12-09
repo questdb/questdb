@@ -24,22 +24,24 @@
 
 package io.questdb.griffin.engine.functions;
 
-import org.jetbrains.annotations.TestOnly;
-
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
-
-import static io.questdb.griffin.FunctionFactoryDescriptor.replaceSignatureName;
-
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TemporalReading;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
+
+import static io.questdb.griffin.FunctionFactoryDescriptor.replaceSignatureName;
 
 public class NegatingFunctionFactory implements FunctionFactory {
     private final FunctionFactory delegate;
@@ -48,6 +50,31 @@ public class NegatingFunctionFactory implements FunctionFactory {
     public NegatingFunctionFactory(String name, FunctionFactory delegate) throws SqlException {
         this.signature = replaceSignatureName(name, delegate.getSignature());
         this.delegate = delegate;
+    }
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final BoundExpression simplified = delegate.bindCall(position, args, argPositions, configuration, bindContext);
+        if (simplified instanceof ConstantExpression constant && constant.getDataType() == ColumnType.BOOLEAN) {
+            return bindContext.nextConstant().ofBoolean(!constant.getBooleanValue(), position);
+        }
+        return simplified;
+    }
+
+    @Override
+    public Constness getConstness() {
+        return delegate.getConstness();
+    }
+
+    @Override
+    public int getExecutionRequirements() {
+        return delegate.getExecutionRequirements();
     }
 
     /**
@@ -100,6 +127,26 @@ public class NegatingFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean isNonDeterministic() {
+        return delegate.isNonDeterministic();
+    }
+
+    @Override
+    public boolean isRandom() {
+        return delegate.isRandom();
+    }
+
+    @Override
+    public boolean isRuntimeConstant() {
+        return delegate.isRuntimeConstant();
+    }
+
+    @Override
+    public boolean isStableWithinExecution() {
+        return delegate.isStableWithinExecution();
+    }
+
+    @Override
     public Function newInstance(
             int position,
             @Transient ObjList<Function> args,
@@ -120,7 +167,28 @@ public class NegatingFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public int resolveResultType(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        return ColumnType.BOOLEAN;
+    }
+
+    @Override
     public boolean supportImplicitCastCharToStr() {
         return delegate.supportImplicitCastCharToStr();
+    }
+
+    @Override
+    public boolean supportsParallelism() {
+        return delegate.supportsParallelism();
+    }
+
+    @Override
+    public boolean supportsRandomAccess() {
+        return delegate.supportsRandomAccess();
     }
 }

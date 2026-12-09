@@ -65,6 +65,16 @@ public class ViewsFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean isCursor() {
+        return true;
+    }
+
+
+    @Override
+    public boolean isRuntimeConstant() {
+        return true;
+    }
+    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,

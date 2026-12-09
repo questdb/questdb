@@ -30,11 +30,15 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.functions.SymbolFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.Chars;
 import io.questdb.std.DoubleList;
 import io.questdb.std.IntList;
@@ -42,10 +46,66 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.std.Vect.BIN_SEARCH_SCAN_UP;
 
 public class RndSymbolWeightedFunctionFactory implements FunctionFactory {
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (args == null || args.size() < 2) {
+            throw SqlException.$(position, "expected at least one symbol-weight pair");
+        }
+        if (args.size() % 2 != 0) {
+            throw SqlException.$(position, "expected even number of arguments (symbol-weight pairs)");
+        }
+        final int pairCount = args.size() / 2;
+        double totalWeight = 0.0;
+        for (int i = 0; i < pairCount; i++) {
+            final int symbolIdx = i * 2;
+            final int weightIdx = i * 2 + 1;
+
+            final BoundExpression symbolExpr = args.getQuick(symbolIdx);
+            if (!(symbolExpr instanceof ConstantExpression symbolConst)) {
+                throw SqlException.$(argPositions.getQuick(symbolIdx), "constant expected");
+            }
+            final int symbolType = symbolConst.getDataType();
+            final CharSequence symbolValue = ColumnType.isSymbolOrStringOrVarchar(symbolType) || ColumnType.isChar(symbolType)
+                    ? SharedRandom.asStr(symbolConst)
+                    : null;
+            if (symbolValue == null) {
+                throw SqlException.$(argPositions.getQuick(symbolIdx), "STRING constant expected");
+            }
+
+            final BoundExpression weightExpr = args.getQuick(weightIdx);
+            if (!(weightExpr instanceof ConstantExpression weightConst)) {
+                throw SqlException.$(argPositions.getQuick(weightIdx), "constant weight expected");
+            }
+            final double weight = switch (ColumnType.tagOf(weightConst.getDataType())) {
+                case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG, ColumnType.FLOAT,
+                     ColumnType.DOUBLE, ColumnType.NULL -> SharedRandom.asDouble(weightConst);
+                case ColumnType.CHAR -> SharedRandom.castCharToDouble(weightConst.getCharValue());
+                case ColumnType.STRING -> SqlUtil.implicitCastStrAsDouble(weightConst.getStrValue());
+                case ColumnType.VARCHAR -> SqlUtil.implicitCastVarcharAsDouble(weightConst.getVarcharValue());
+                default -> throw SqlException.$(argPositions.getQuick(weightIdx), "numeric weight expected");
+            };
+            if (weight < 0 || Double.isNaN(weight)) {
+                throw SqlException.$(argPositions.getQuick(weightIdx), "weight must be non-negative");
+            }
+            totalWeight += weight;
+        }
+        if (totalWeight == 0) {
+            throw SqlException.$(position, "total weight must be positive");
+        }
+        return null;
+    }
+
     @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.SYMBOL;
@@ -59,6 +119,11 @@ public class RndSymbolWeightedFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return "rnd_symbol_weighted(V)";
+    }
+
+    @Override
+    public boolean isRandom() {
+        return true;
     }
 
     @Override

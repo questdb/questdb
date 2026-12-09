@@ -37,12 +37,15 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.WindowSPI;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.orderby.RecordComparatorCompiler;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.engine.window.WindowFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntList;
@@ -69,6 +72,47 @@ public class UniformFunctionFactory extends AbstractWindowFunctionFactory {
     private static final String SIGNATURE = NAME + "(L)";
 
     @Override
+    public int bindWindow(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        windowContext.validate(position, supportNullsDesc());
+
+        if (!windowContext.isOrdered()) {
+            throw SqlException.$(position, "uniform() requires ORDER BY");
+        }
+
+        if (!windowContext.isDefaultFrame()) {
+            throw SqlException.$(position, "uniform() does not support framing; remove ROWS/RANGE clause");
+        }
+
+        if (windowContext.getPartitionByRecord() != null) {
+            throw SqlException.$(position, "uniform() does not support PARTITION BY");
+        }
+
+        final BoundExpression targetArg = args.getQuick(0);
+        final int targetPosition = argPositions.getQuick(0);
+        if (!targetArg.isConstantOrRuntimeConstant()) {
+            throw SqlException.$(targetPosition, "target must be a constant or bind variable");
+        }
+        final int targetType = validateRuntimeConstantType(targetArg, ColumnType.LONG, "target point count must be an integer", targetPosition);
+        final short targetTypeTag = ColumnType.tagOf(targetType);
+        if (targetTypeTag != ColumnType.INT && targetTypeTag != ColumnType.LONG
+                && targetTypeTag != ColumnType.SHORT && targetTypeTag != ColumnType.BYTE) {
+            throw SqlException.$(targetPosition, "integer expected for target point count");
+        }
+        if (targetArg.isConstant()) {
+            validateTarget(constantAsLong((ConstantExpression) targetArg), targetPosition);
+        }
+
+        return BoundExpression.MULTI_PASS | BoundExpression.ROW_SELECTING;
+    }
+
+    @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.BOOLEAN;
     }
@@ -76,6 +120,11 @@ public class UniformFunctionFactory extends AbstractWindowFunctionFactory {
     @Override
     public String getSignature() {
         return SIGNATURE;
+    }
+
+    @Override
+    public boolean isRowSelecting() {
+        return true;
     }
 
     @Override

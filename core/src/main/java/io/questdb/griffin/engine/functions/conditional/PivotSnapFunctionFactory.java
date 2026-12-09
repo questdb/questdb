@@ -29,15 +29,20 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.DoubleFunction;
 import io.questdb.griffin.engine.functions.FloatFunction;
 import io.questdb.griffin.engine.functions.MultiArgFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.std.FiberLocal;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * The FOR key of a PIVOT over a FLOAT or DOUBLE key, read as the first IN value that = finds equal to it, or as itself
@@ -51,6 +56,57 @@ import io.questdb.std.ObjList;
  * within an execution when it initialises, so either fails with the same error.
  */
 public class PivotSnapFunctionFactory implements FunctionFactory {
+    private static final FiberLocal<DoubleKeyIndex> tlIndex = new FiberLocal<>(DoubleKeyIndex::new);
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (args == null || args.size() < 2) {
+            throw SqlException.$(position, "__pivot_snap expects a key and IN values");
+        }
+        final int keyType = ColumnType.tagOf(args.getQuick(0).getDataType());
+        if (keyType != ColumnType.DOUBLE && keyType != ColumnType.FLOAT) {
+            throw SqlException.$(argPositions.getQuick(0), "FLOAT or DOUBLE key expected");
+        }
+        boolean isConstant = true;
+        for (int i = 1, n = args.size(); i < n; i++) {
+            final BoundExpression value = args.getQuick(i);
+            final int valueType = ColumnType.tagOf(value.getDataType());
+            if (valueType != ColumnType.DOUBLE && valueType != ColumnType.FLOAT) {
+                throw SqlException.$(argPositions.getQuick(i), "FLOAT or DOUBLE IN value expected");
+            }
+            if (!value.isConstantOrRuntimeConstant()) {
+                throw SqlException.$(argPositions.getQuick(i), "constant expected");
+            }
+            isConstant &= value.isConstant();
+        }
+        if (isConstant) {
+            final boolean isFloat = keyType == ColumnType.FLOAT;
+            final DoubleKeyIndex index = tlIndex.get();
+            index.clear();
+            for (int i = 1, n = args.size(); i < n; i++) {
+                final ConstantExpression c = (ConstantExpression) args.getQuick(i);
+                final double value = ColumnType.tagOf(c.getDataType()) == ColumnType.FLOAT
+                        ? c.getFloatValue()
+                        : c.getDoubleValue();
+                if (Numbers.isNull(value) || index.indexOf(value) > -1) {
+                    continue;
+                }
+                final int indistinct = index.indexOfIndistinct(value, isFloat);
+                if (indistinct > -1) {
+                    throw SqlException.$(argPositions.getQuick(i), "PIVOT IN values ").put(index.getKey(indistinct)).put(" and ").put(value)
+                            .put(" are too close to tell apart");
+                }
+                index.add(value);
+            }
+        }
+        return null;
+    }
 
     @Override
     public int getResultType(IntList argTypes) {
@@ -60,6 +116,25 @@ public class PivotSnapFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return "__pivot_snap(V)";
+    }
+
+    @Override
+    public int resolveResultType(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (args == null || args.size() < 2) {
+            throw SqlException.$(position, "__pivot_snap expects a key and IN values");
+        }
+        final int keyType = args.getQuick(0).getDataType();
+        final int keyTag = ColumnType.tagOf(keyType);
+        if (keyTag != ColumnType.DOUBLE && keyTag != ColumnType.FLOAT) {
+            throw SqlException.$(argPositions.getQuick(0), "FLOAT or DOUBLE key expected");
+        }
+        return keyType;
     }
 
     @Override

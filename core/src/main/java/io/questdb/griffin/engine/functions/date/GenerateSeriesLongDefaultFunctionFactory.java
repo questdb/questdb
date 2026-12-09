@@ -40,6 +40,11 @@ public class GenerateSeriesLongDefaultFunctionFactory implements FunctionFactory
         return "generate_series(LL)";
     }
 
+    @Override
+    public boolean isCursor() {
+        return true;
+    }
+
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) throws SqlException {
         return new CursorFunction(new GenerateSeriesLongRecordCursorFactory(args.getQuick(0), args.getQuick(1), LongConstant.ONE, argPositions));
     }

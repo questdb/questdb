@@ -47,12 +47,14 @@ import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.lv.LiveViewStatePageWriter;
 import io.questdb.cairo.vm.api.MemoryARW;
 import io.questdb.cairo.lv.LiveViewStatePageReader;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.griffin.model.WindowExpression;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimal64;
@@ -115,6 +117,26 @@ public class AvgDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
     private static final ArrayColumnTypes AVG_DECIMAL_NARROW_TYPES_LV;
     private static final String NAME = "avg";
     private static final String SIGNATURE = NAME + "(Ξ)";
+
+    @Override
+    public int bindWindow(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        windowContext.validate(position, supportNullsDesc());
+        if (windowContext.getRowsHi() < windowContext.getRowsLo()) {
+            return 0;
+        }
+        final int tag = ColumnType.tagOf(args.getQuick(0).getDataType());
+        if (!ColumnType.isDecimalType(tag)) {
+            throw SqlException.$(argPositions.getQuick(0), "avg is not yet implemented for ").put(ColumnType.nameOf(tag));
+        }
+        return bindStandardFrameWindowBody(position, windowContext);
+    }
 
     @Override
     public int getResultType(IntList argTypes) {

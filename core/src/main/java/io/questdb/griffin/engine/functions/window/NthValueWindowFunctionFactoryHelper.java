@@ -53,6 +53,8 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.griffin.model.WindowExpression;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
@@ -85,6 +87,95 @@ public class NthValueWindowFunctionFactoryHelper {
     private static final ArrayColumnTypes NTH_VALUE_OVER_PARTITION_ROWS_COLUMN_TYPES;
     private static final ArrayColumnTypes NTH_VALUE_OVER_PARTITION_ROWS_COLUMN_TYPES_LV;
     private static final ArrayColumnTypes NTH_VALUE_OVER_PARTITION_ROWS_UNBOUNDED_COLUMN_TYPES;
+
+    static int bindWindow(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext,
+            boolean supportNullsDesc
+    ) throws SqlException {
+        windowContext.validate(position, supportNullsDesc);
+        validateN(args.getQuick(1), argPositions.getQuick(1));
+        if (windowContext.getRowsHi() < windowContext.getRowsLo()) {
+            return 0;
+        }
+        return bindWindowBody(position, windowContext);
+    }
+
+    static int bindWindowBody(int position, WindowContext windowContext) throws SqlException {
+        final int framingMode = windowContext.getFramingMode();
+        final long rowsLo = windowContext.getRowsLo();
+        final long rowsHi = windowContext.getRowsHi();
+        if (framingMode == WindowExpression.FRAMING_ROWS) {
+            if (rowsLo != Long.MIN_VALUE && Math.abs(rowsLo) > Integer.MAX_VALUE) {
+                throw SqlException.$(windowContext.getRowsLoKindPos(), "frame start exceeds maximum supported size");
+            }
+            if (rowsHi != Long.MAX_VALUE && Math.abs(rowsHi) > Integer.MAX_VALUE) {
+                throw SqlException.$(windowContext.getRowsHiKindPos(), "frame end exceeds maximum supported size");
+            }
+        }
+
+        if (windowContext.getPartitionByRecord() != null) {
+            if (framingMode == WindowExpression.FRAMING_RANGE) {
+                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || rowsHi == Long.MAX_VALUE)) {
+                    return BoundExpression.MULTI_PASS;
+                }
+                if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
+                    return 0;
+                }
+                if (windowContext.isOrdered() && !windowContext.isOrderedByDesignatedTimestamp()) {
+                    throw SqlException.$(windowContext.getOrderByPos(), "RANGE is supported only for queries ordered by designated timestamp");
+                }
+                windowContext.getTimestampIndex();
+                return 0;
+            }
+            if (framingMode == WindowExpression.FRAMING_ROWS) {
+                if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                    return BoundExpression.MULTI_PASS;
+                }
+                return 0;
+            }
+        } else {
+            if (framingMode == WindowExpression.FRAMING_RANGE) {
+                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                    return BoundExpression.MULTI_PASS;
+                }
+                if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                    return BoundExpression.MULTI_PASS;
+                }
+                if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
+                    return 0;
+                }
+                if (windowContext.isOrdered() && !windowContext.isOrderedByDesignatedTimestamp()) {
+                    throw SqlException.$(windowContext.getOrderByPos(), "RANGE is supported only for queries ordered by designated timestamp");
+                }
+                windowContext.getTimestampIndex();
+                return 0;
+            }
+            if (framingMode == WindowExpression.FRAMING_ROWS) {
+                if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                    return BoundExpression.MULTI_PASS;
+                }
+                return 0;
+            }
+        }
+        throw SqlException.$(position, "function not implemented for given window parameters");
+    }
+
+    static void validateN(BoundExpression nArg, int nPosition) throws SqlException {
+        if (!nArg.isConstant()) {
+            throw SqlException.$(nPosition, "n must be a constant");
+        }
+        final ConstantExpression constant = (ConstantExpression) nArg;
+        final long nLong = AbstractWindowFunctionFactory.constantAsLong(constant);
+        if (constant.isNull() || nLong == Numbers.LONG_NULL || nLong == Numbers.INT_NULL) {
+            throw SqlException.$(nPosition, "n cannot be NULL");
+        }
+        if (nLong <= 0 || nLong > Integer.MAX_VALUE) {
+            throw SqlException.$(nPosition, "n must be a positive integer");
+        }
+    }
 
     static Function newInstance(
             int position,

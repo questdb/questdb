@@ -30,15 +30,20 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.DoubleFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Returns distance in meters between two lat/lon points using equirectangular projection.
@@ -61,6 +66,32 @@ import io.questdb.std.ObjList;
 public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
     // Approximate meters per degree of latitude (constant everywhere on Earth)
     private static final double METERS_PER_DEG = 111_320.0;
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (args.getQuick(0) instanceof ConstantExpression lat1Expr && args.getQuick(1) instanceof ConstantExpression lon1Expr) {
+            final double lat1 = asDouble(lat1Expr);
+            final double lon1 = asDouble(lon1Expr);
+            if (Numbers.isNull(lat1) || Numbers.isNull(lon1)) {
+                return bindContext.nextConstant().ofDouble(Double.NaN, position);
+            }
+            if (lat1 < -90.0 || lat1 > 90.0) {
+                throw SqlException.position(argPositions.getQuick(0))
+                        .put("latitude must be between -90 and 90 [value=").put(lat1).put(']');
+            }
+            if (lon1 < -180.0 || lon1 > 180.0) {
+                throw SqlException.position(argPositions.getQuick(1))
+                        .put("longitude must be between -180 and 180 [value=").put(lon1).put(']');
+            }
+        }
+        return null;
+    }
 
     @Override
     public int getResultType(IntList argTypes) {
@@ -130,6 +161,21 @@ public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
                 lat1Func, lon1Func, lat2Func, lon2Func,
                 lat1Pos, lon1Pos, lat2Pos, lon2Pos
         );
+    }
+
+    static double asDouble(ConstantExpression expr) {
+        return switch (ColumnType.tagOf(expr.getDataType())) {
+            case ColumnType.NULL -> Double.NaN;
+            case ColumnType.BYTE -> expr.getByteValue();
+            case ColumnType.SHORT -> expr.getShortValue();
+            case ColumnType.INT -> Numbers.intToDouble(expr.getIntValue());
+            case ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP -> {
+                final long v = expr.getLongValue();
+                yield v != Numbers.LONG_NULL ? v : Double.NaN;
+            }
+            case ColumnType.FLOAT -> expr.getFloatValue();
+            default -> expr.getDoubleValue();
+        };
     }
 
     // an argument the function reads once per execution, constant or runtime constant

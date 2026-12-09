@@ -28,12 +28,143 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.engine.functions.GroupByFunction;
+import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public interface FunctionFactory {
+    /**
+     * Validates bound arguments and optionally simplifies a call whose constant arguments determine
+     * the result (such as NULL propagation, boolean short-circuiting, or identity replacement).
+     * Must not mutate {@code args} or {@code argPositions}. Returns {@code null} to keep the call
+     * as a {@link io.questdb.griffin.plan.logical.FunctionExpression}, or returns a replacement
+     * {@link BoundExpression}.
+     */
+    default @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        return null;
+    }
+
+    /**
+     * Validates a window call against {@code windowContext} and its bound arguments without
+     * constructing a {@link io.questdb.griffin.engine.window.WindowFunction}, and returns the
+     * window-specific {@link BoundExpression} flags ({@link BoundExpression#MULTI_PASS},
+     * {@link BoundExpression#ROW_SELECTING}, {@link BoundExpression#STATIC_SYMBOL_TABLE},
+     * {@link BoundExpression#NO_PARALLELISM}).
+     */
+    default int bindWindow(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            WindowContext windowContext,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        return isRowSelecting() ? BoundExpression.ROW_SELECTING : 0;
+    }
+
+    /**
+     * Returns the {@link BoundExpression} aggregate capability flags for a group-by factory.
+     */
+    default int getGroupByFlags(
+            @Transient ObjList<BoundExpression> args,
+            BindCallContext bindContext
+    ) {
+        return BoundExpression.SCALAR_STATE | (supportsParallelism() ? 0 : BoundExpression.NO_PARALLELISM);
+    }
+
+    /**
+     * Returns the {@link GroupByFunction} SAMPLE BY FILL support bitmask for this group-by factory.
+     */
+    default int getSampleByFlags() {
+        return GroupByFunction.SAMPLE_BY_FILL_NONE;
+    }
+
+    /**
+     * Returns true when this group-by factory supports parallel execution regardless of whether
+     * its arguments report {@link BoundExpression#NO_PARALLELISM}.
+     */
+    default boolean ignoresArgParallelism() {
+        return false;
+    }
+
+    /**
+     * Returns true when the function built by this factory is non-deterministic.
+     */
+    default boolean isNonDeterministic() {
+        return isRandom();
+    }
+
+    /**
+     * Returns true when the function built by this factory returns random values.
+     */
+    default boolean isRandom() {
+        return false;
+    }
+
+    /**
+     * Returns true when the window function built by this factory selects rows via a boolean keep flag.
+     */
+    default boolean isRowSelecting() {
+        return false;
+    }
+
+    /**
+     * Returns true when the function built by this factory returns the same value for identical
+     * inputs within a single query execution.
+     */
+    default boolean isStableWithinExecution() {
+        return !isNonDeterministic() || isRuntimeConstant();
+    }
+
+    /**
+     * Resolves the result type of a call from its bound arguments (types and constant values)
+     * without constructing a {@link Function}. The default extracts argument types into
+     * {@code bindContext.getScratchArgTypes()} and delegates to {@link #getResultType(IntList)}.
+     */
+    default int resolveResultType(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (isCursor()) {
+            return ColumnType.CURSOR;
+        }
+        final IntList argTypes = bindContext.getScratchArgTypes();
+        argTypes.clear();
+        if (args != null) {
+            for (int i = 0, n = args.size(); i < n; i++) {
+                argTypes.add(args.getQuick(i).getDataType());
+            }
+        }
+        return getResultType(argTypes);
+    }
+
+    /**
+     * Returns true when the function built by this factory supports parallel execution (subject to
+     * SYMBOL return type and argument parallelism propagation).
+     */
+    default boolean supportsParallelism() {
+        return true;
+    }
+
+    /**
+     * Returns true when the function built by this factory supports random access to records.
+     */
+    default boolean supportsRandomAccess() {
+        return true;
+    }
     /**
      * The value the group by function the factory builds reports over a group of no rows. The planner reads it where
      * a rewrite loses the empty group: an outer row a decorrelated LATERAL matches no row of, an absent PIVOT cell,
@@ -187,6 +318,10 @@ public interface FunctionFactory {
      * the constness of the arguments are read.
      */
     default SymbolRead getSymbolRead(@Transient ObjList<Function> args) {
+        return SymbolRead.NONE;
+    }
+
+    default SymbolRead getSymbolReadBound(@Transient ObjList<BoundExpression> args) {
         return SymbolRead.NONE;
     }
 
@@ -550,6 +685,10 @@ public interface FunctionFactory {
      * @throws SqlException if a function cannot resolve preferred type
      */
     default int resolvePreferredVariadicType(int sqlPos, int argPos, ObjList<Function> args) throws SqlException {
+        return ColumnType.STRING;
+    }
+
+    default int resolvePreferredVariadicTypeBound(int sqlPos, int argPos, @Transient ObjList<BoundExpression> args) throws SqlException {
         return ColumnType.STRING;
     }
 

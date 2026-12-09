@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -39,19 +40,33 @@ import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.functions.eq.EqVarcharFunctionFactory;
 import io.questdb.griffin.engine.functions.str.StartsWithVarcharFunctionFactory;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.*;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.regex.Pattern;
 
+import static io.questdb.griffin.engine.functions.regex.AbstractLikeStrFunctionFactory.bindLikeCall;
 import static io.questdb.griffin.engine.functions.regex.AbstractLikeStrFunctionFactory.countChar;
 import static io.questdb.griffin.engine.functions.regex.AbstractLikeStrFunctionFactory.escapeSpecialChars;
 import static io.questdb.griffin.engine.functions.regex.AbstractLikeStrFunctionFactory.isMatchingPattern;
 import static io.questdb.griffin.engine.functions.regex.AbstractLikeStrFunctionFactory.isPatternDeferrable;
 
 public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        return bindLikeCall(position, args, argPositions, bindContext);
+    }
 
     @Override
     public PatternMatch getPatternMatch() {

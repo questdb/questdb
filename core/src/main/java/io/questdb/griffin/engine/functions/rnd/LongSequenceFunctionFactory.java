@@ -35,16 +35,20 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.CursorFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public class LongSequenceFunctionFactory implements FunctionFactory {
     private static final RecordMetadata METADATA;
@@ -54,8 +58,45 @@ public class LongSequenceFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (args != null) {
+            final int argCount = args.size();
+            final BoundExpression countExpr = args.getQuick(0);
+            final int countType = countExpr.getDataType();
+
+            if (argCount == 1 && ColumnType.isConvertibleFrom(countType, ColumnType.LONG)) {
+                if (countExpr instanceof ConstantExpression constant) {
+                    SharedRandom.validateConvertibleToLong(constant, position);
+                }
+                return null;
+            }
+
+            if (
+                    argCount > 2
+                            && ColumnType.isSameOrBuiltInWideningCast(countType, ColumnType.LONG)
+                            && ColumnType.isSameOrBuiltInWideningCast(args.getQuick(1).getDataType(), ColumnType.LONG)
+                            && ColumnType.isSameOrBuiltInWideningCast(args.getQuick(2).getDataType(), ColumnType.LONG)
+            ) {
+                return null;
+            }
+        }
+        throw SqlException.position(position).put("invalid arguments");
+    }
+
+    @Override
     public String getSignature() {
         return "long_sequence(v)";
+    }
+
+    @Override
+    public boolean isCursor() {
+        return true;
     }
 
     @Override

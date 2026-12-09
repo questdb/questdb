@@ -26,24 +26,63 @@ package io.questdb.griffin.engine.functions.str;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.StrFunction;
 import io.questdb.griffin.engine.functions.TernaryFunction;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf16Sink;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 public class ReplaceStrFunctionFactory implements FunctionFactory {
 
     private static final String SIGNATURE = "replace(SSS)";
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        if (args.getQuick(2) instanceof ConstantExpression withWhat && withWhat.isNull()) {
+            return bindContext.nullConstant(ColumnType.STRING, position);
+        }
+        if (args.getQuick(1) instanceof ConstantExpression term) {
+            final CharSequence termText = term.getText();
+            if (termText == null) {
+                return bindContext.nullConstant(ColumnType.STRING, position);
+            }
+            if (termText.isEmpty()) {
+                return args.getQuick(0);
+            }
+        }
+        if (args.getQuick(0) instanceof ConstantExpression value) {
+            final CharSequence valText = value.getText();
+            if (valText == null || valText.isEmpty()) {
+                return value;
+            }
+        }
+        return null;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.STRING;
+    }
 
     @Override
     public String getSignature() {

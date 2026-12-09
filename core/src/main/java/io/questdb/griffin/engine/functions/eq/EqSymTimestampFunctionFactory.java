@@ -31,17 +31,23 @@ import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.model.ComparedInstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.BitSet;
+import io.questdb.std.FiberLocal;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Equality operator between symbol and timestamp. Typically, it does not make sense
@@ -57,6 +63,7 @@ import io.questdb.std.ObjList;
 public class EqSymTimestampFunctionFactory implements FunctionFactory {
 
     public static final int BITSET_OPTIMISATION_THRESHOLD = 1048576;
+    private static final FiberLocal<ComparedInstant> TL_INSTANT = new FiberLocal<>(ComparedInstant::new);
     private final boolean isLenient;
 
     public EqSymTimestampFunctionFactory() {
@@ -65,6 +72,30 @@ public class EqSymTimestampFunctionFactory implements FunctionFactory {
 
     private EqSymTimestampFunctionFactory(boolean isLenient) {
         this.isLenient = isLenient;
+    }
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        if (!isLenient && args.getQuick(0) instanceof ConstantExpression symConst) {
+            final int operandType = args.getQuick(1).getDataType();
+            final TimestampDriver operandDriver = ComparedInstant.getDriver(operandType);
+            final CharSequence value = symConst.getText();
+            final ComparedInstant instant = TL_INSTANT.get();
+            try {
+                instant.ofText(operandDriver, value);
+                instant.getCeil(operandDriver);
+                instant.getFloor(operandDriver);
+            } catch (NumericException | ImplicitCastException e) {
+                throw ImplicitCastException.inconvertibleValue(value, ColumnType.SYMBOL, operandType);
+            }
+        }
+        return null;
     }
 
     /**

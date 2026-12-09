@@ -28,19 +28,47 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.ConstantFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public class EqStrCharFunctionFactory implements FunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        final BoundExpression strExpr = args.getQuick(0);
+        final BoundExpression charExpr = args.getQuick(1);
+        if (ColumnType.isNull(strExpr.getDataType()) || ColumnType.isNull(charExpr.getDataType())) {
+            return null;
+        }
+        if (strExpr instanceof ConstantExpression strConst && !(charExpr instanceof ConstantExpression)) {
+            final CharSequence str = ColumnType.tagOf(strConst.getDataType()) == ColumnType.CHAR
+                    ? (strConst.getCharValue() != 0 ? strConst.getChars() : null)
+                    : strConst.getText();
+            if (str != null && str.length() != 1) {
+                return bindContext.nextConstant().ofBoolean(false, position);
+            }
+        }
+        return null;
+    }
 
     @Override
     public String getSignature() {

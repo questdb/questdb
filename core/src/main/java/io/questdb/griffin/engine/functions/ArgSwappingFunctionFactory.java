@@ -26,13 +26,16 @@ package io.questdb.griffin.engine.functions;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TemporalReading;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.griffin.FunctionFactoryDescriptor.replaceSignatureNameAndSwapArgs;
@@ -44,6 +47,32 @@ public class ArgSwappingFunctionFactory implements FunctionFactory {
     public ArgSwappingFunctionFactory(String name, FunctionFactory delegate) throws SqlException {
         this.signature = replaceSignatureNameAndSwapArgs(name, delegate.getSignature());
         this.delegate = delegate;
+    }
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        swapBoundArgs(args, argPositions);
+        try {
+            return delegate.bindCall(position, args, argPositions, configuration, bindContext);
+        } finally {
+            swapBoundArgs(args, argPositions);
+        }
+    }
+
+    @Override
+    public Constness getConstness() {
+        return delegate.getConstness();
+    }
+
+    @Override
+    public int getExecutionRequirements() {
+        return delegate.getExecutionRequirements();
     }
 
     /**
@@ -104,8 +133,28 @@ public class ArgSwappingFunctionFactory implements FunctionFactory {
      * The call over swapped arguments is NULL wherever the delegate's call over them is.
      */
     @Override
+    public boolean isNonDeterministic() {
+        return delegate.isNonDeterministic();
+    }
+
+    @Override
     public boolean isNullPropagating() {
         return delegate.isNullPropagating();
+    }
+
+    @Override
+    public boolean isRandom() {
+        return delegate.isRandom();
+    }
+
+    @Override
+    public boolean isRuntimeConstant() {
+        return delegate.isRuntimeConstant();
+    }
+
+    @Override
+    public boolean isStableWithinExecution() {
+        return delegate.isStableWithinExecution();
     }
 
     @Override
@@ -121,8 +170,43 @@ public class ArgSwappingFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public int resolveResultType(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        swapBoundArgs(args, argPositions);
+        try {
+            return delegate.resolveResultType(position, args, argPositions, configuration, bindContext);
+        } finally {
+            swapBoundArgs(args, argPositions);
+        }
+    }
+
+    @Override
     public boolean supportImplicitCastCharToStr() {
         return delegate.supportImplicitCastCharToStr();
+    }
+
+    @Override
+    public boolean supportsParallelism() {
+        return delegate.supportsParallelism();
+    }
+
+    @Override
+    public boolean supportsRandomAccess() {
+        return delegate.supportsRandomAccess();
+    }
+
+    private static void swapBoundArgs(ObjList<BoundExpression> args, IntList argPositions) {
+        final BoundExpression tmpArg = args.getQuick(0);
+        args.setQuick(0, args.getQuick(1));
+        args.setQuick(1, tmpArg);
+        final int tmpPosition = argPositions.getQuick(0);
+        argPositions.setQuick(0, argPositions.getQuick(1));
+        argPositions.setQuick(1, tmpPosition);
     }
 
     private static void swapArgs(ObjList<Function> args, IntList argPositions) {

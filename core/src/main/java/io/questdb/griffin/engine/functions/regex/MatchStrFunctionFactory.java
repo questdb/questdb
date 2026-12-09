@@ -29,6 +29,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -37,14 +38,50 @@ import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.regex.Matcher;
 
 public class MatchStrFunctionFactory implements FunctionFactory {
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        return bindMatchCall(position, args, argPositions, bindContext);
+    }
+
+    static @Nullable BoundExpression bindMatchCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final BoundExpression pattern = args.getQuick(1);
+        final int patternPosition = argPositions.getQuick(1);
+        if (pattern instanceof ConstantExpression constant) {
+            final CharSequence regex = constant.getText();
+            if (regex == null) {
+                return bindContext.nextConstant().ofBoolean(false, position);
+            }
+            RegexUtils.createMatcher(regex, patternPosition);
+            return null;
+        }
+        if (pattern.isRuntimeConstant()) {
+            return null;
+        }
+        throw SqlException.$(patternPosition, "not implemented: dynamic pattern would be very slow to execute");
+    }
+
     @Override
     public PatternMatch getPatternMatch() {
         return PatternMatch.REGEX;

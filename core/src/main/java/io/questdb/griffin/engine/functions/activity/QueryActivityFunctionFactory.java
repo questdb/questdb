@@ -69,6 +69,11 @@ public class QueryActivityFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean isCursor() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         return new CursorFunction(new QueryActivityCursorFactory(METADATA, sqlExecutionContext));
     }

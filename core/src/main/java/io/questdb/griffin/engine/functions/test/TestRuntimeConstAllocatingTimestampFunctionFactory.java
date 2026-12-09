@@ -57,8 +57,18 @@ public class TestRuntimeConstAllocatingTimestampFunctionFactory implements Funct
     }
 
     @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.TIMESTAMP;
+    }
+
+    @Override
     public String getSignature() {
         return "alloc_ts(n)";
+    }
+
+    @Override
+    public boolean isRuntimeConstant() {
+        return true;
     }
 
     @Override

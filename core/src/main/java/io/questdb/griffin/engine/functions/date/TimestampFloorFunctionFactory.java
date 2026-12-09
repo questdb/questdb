@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -42,9 +43,24 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 public class TimestampFloorFunctionFactory implements FunctionFactory, MonotonicTimestampFunctionFactory {
     public static final String NAME = "timestamp_floor";
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final CharSequence str = ((ConstantExpression) args.getQuick(0)).getText();
+        final char c = stride(str) > 0 ? unit(str) : 1;
+        unitName(c, str, argPositions.getQuick(0));
+        return null;
+    }
 
     @Override
     public int getResultType(IntList argTypes) {

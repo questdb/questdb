@@ -33,6 +33,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -41,11 +42,16 @@ import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.ScalarSubQueryUtils;
 import io.questdb.griffin.engine.functions.TernaryFunction;
 import io.questdb.griffin.model.ComparedInstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.CursorExpression;
+import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 import io.questdb.std.str.Utf8Sequence;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Implements {@code between(NCC)}: a TIMESTAMP BETWEEN two scalar sub-query bounds. Also hosts
@@ -61,6 +67,18 @@ import io.questdb.std.str.Utf8Sequence;
  * reversed bounds normalize via min/max.
  */
 public class BetweenTimestampCursorFunctionFactory implements FunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        validateBoundDualCursor(args, argPositions);
+        return null;
+    }
 
     @Override
     public int getResultType(IntList argTypes) {
@@ -164,6 +182,35 @@ public class BetweenTimestampCursorFunctionFactory implements FunctionFactory {
         );
     }
 
+    static void validateBoundCursorHi(ObjList<BoundExpression> args, IntList argPositions) throws SqlException {
+        final int hiColumnType = assertComparableBoundCursorColumn(args.getQuick(2), argPositions.getQuick(2));
+        resolveLeftTimestampType(args.getQuick(0).getDataType(), argPositions.getQuick(0), hiColumnType, ColumnType.UNDEFINED);
+    }
+
+    static void validateBoundCursorLo(ObjList<BoundExpression> args, IntList argPositions) throws SqlException {
+        final int loColumnType = assertComparableBoundCursorColumn(args.getQuick(1), argPositions.getQuick(1));
+        resolveLeftTimestampType(args.getQuick(0).getDataType(), argPositions.getQuick(0), loColumnType, ColumnType.UNDEFINED);
+    }
+
+    static void validateBoundDualCursor(ObjList<BoundExpression> args, IntList argPositions) throws SqlException {
+        final int loColumnType = assertComparableBoundCursorColumn(args.getQuick(1), argPositions.getQuick(1));
+        final int hiColumnType = assertComparableBoundCursorColumn(args.getQuick(2), argPositions.getQuick(2));
+        resolveLeftTimestampType(args.getQuick(0).getDataType(), argPositions.getQuick(0), loColumnType, hiColumnType);
+    }
+
+    private static int assertComparableBoundCursorColumn(BoundExpression cursorExpr, int position) throws SqlException {
+        final OutputSchema output = ((CursorExpression) cursorExpr).getPlan().getOutput();
+        if (output.getColumnCount() != 1) {
+            throw SqlException.$(position, "select must provide exactly one column");
+        }
+        final int columnType = output.getColumnType(0);
+        return switch (ColumnType.tagOf(columnType)) {
+            case ColumnType.TIMESTAMP, ColumnType.NULL, ColumnType.STRING, ColumnType.VARCHAR -> columnType;
+            default ->
+                    throw SqlException.$(position, "cannot compare TIMESTAMP and ").put(ColumnType.nameOf(columnType));
+        };
+    }
+
     private static int assertComparableCursorColumn(RecordCursorFactory factory, int position) throws SqlException {
         final RecordMetadata metadata = ScalarSubQueryUtils.assertSingleColumn(factory, position);
         final int columnType = metadata.getColumnType(0);
@@ -180,7 +227,15 @@ public class BetweenTimestampCursorFunctionFactory implements FunctionFactory {
             int loCursorColumnType,
             int hiCursorColumnType
     ) throws SqlException {
-        final int argColType = arg.getType();
+        return resolveLeftTimestampType(arg.getType(), argPosition, loCursorColumnType, hiCursorColumnType);
+    }
+
+    private static int resolveLeftTimestampType(
+            int argColType,
+            int argPosition,
+            int loCursorColumnType,
+            int hiCursorColumnType
+    ) throws SqlException {
         switch (ColumnType.tagOf(argColType)) {
             case ColumnType.TIMESTAMP:
                 return ColumnType.getTimestampType(argColType);

@@ -31,20 +31,46 @@ import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.TimestampFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public class RndTimestampFunctionFactory implements FunctionFactory {
     private static final String NAME = "rnd_timestamp";
     private static final String SIGNATURE = NAME + "(nni)";
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final TimestampDriver driver = MicrosTimestampDriver.INSTANCE;
+        final long lo = SharedRandom.asTimestamp((ConstantExpression) args.getQuick(0), driver);
+        final long hi = SharedRandom.asTimestamp((ConstantExpression) args.getQuick(1), driver);
+        final int nanRate = SharedRandom.asInt((ConstantExpression) args.getQuick(2));
+        if (nanRate < 0) {
+            throw SqlException.$(argPositions.getQuick(2), "invalid NaN rate");
+        }
+        if (lo < hi) {
+            return null;
+        }
+        throw SqlException.$(position, "invalid range");
+    }
 
     @Override
     public int getResultType(IntList argTypes) {
@@ -59,6 +85,11 @@ public class RndTimestampFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return SIGNATURE;
+    }
+
+    @Override
+    public boolean isRandom() {
+        return true;
     }
 
     @Override

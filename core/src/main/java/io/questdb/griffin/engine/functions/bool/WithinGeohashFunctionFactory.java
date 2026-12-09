@@ -31,6 +31,7 @@ import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -39,12 +40,14 @@ import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 
 public class WithinGeohashFunctionFactory implements FunctionFactory {
@@ -61,6 +64,29 @@ public class WithinGeohashFunctionFactory implements FunctionFactory {
             default:
                 throw new UnsupportedOperationException();
         }
+    }
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        for (int i = 1, n = args.size(); i < n; i++) {
+            final int type = args.getQuick(i).getDataType();
+            final int funcType = ColumnType.tagOf(type);
+            if (!(funcType >= ColumnType.GEOBYTE && funcType <= ColumnType.GEOLONG) && type != ColumnType.UNDEFINED) {
+                throw SqlException.position(argPositions.getQuick(i))
+                        .put("cannot compare GEOHASH with type ")
+                        .put(ColumnType.nameOf(funcType));
+            }
+        }
+        if (ColumnType.isNull(args.getQuick(0).getDataType())) {
+            return bindContext.nextConstant().ofBoolean(false, position);
+        }
+        return null;
     }
 
     @Override

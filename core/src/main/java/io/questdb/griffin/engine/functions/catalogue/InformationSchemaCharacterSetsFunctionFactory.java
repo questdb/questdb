@@ -52,6 +52,11 @@ public class InformationSchemaCharacterSetsFunctionFactory implements FunctionFa
     }
 
     @Override
+    public boolean isCursor() {
+        return true;
+    }
+
+    @Override
     public boolean isRuntimeConstant() {
         return true;
     }

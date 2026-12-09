@@ -29,6 +29,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -37,12 +38,31 @@ import io.questdb.griffin.engine.functions.GeoByteFunction;
 import io.questdb.griffin.engine.functions.GeoIntFunction;
 import io.questdb.griffin.engine.functions.GeoLongFunction;
 import io.questdb.griffin.engine.functions.GeoShortFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public class RndGeoHashFunctionFactory implements FunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final int bits = SharedRandom.asInt((ConstantExpression) args.getQuick(0));
+        if (bits < 1 || bits > ColumnType.GEOLONG_MAX_BITS) {
+            throw SqlException.$(argPositions.getQuick(0), "precision must be in [1..60] range");
+        }
+        return null;
+    }
 
     @Override
     public Constness getConstness() {
@@ -52,6 +72,11 @@ public class RndGeoHashFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return "rnd_geohash(i)";
+    }
+
+    @Override
+    public boolean isRandom() {
+        return true;
     }
 
     @Override
@@ -81,6 +106,21 @@ public class RndGeoHashFunctionFactory implements FunctionFactory {
                 Misc.freeObjList(args);
                 return new RndLongFunction(type);
         }
+    }
+
+    @Override
+    public int resolveResultType(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final int bits = SharedRandom.asInt((ConstantExpression) args.getQuick(0));
+        if (bits < 1 || bits > ColumnType.GEOLONG_MAX_BITS) {
+            throw SqlException.$(argPositions.getQuick(0), "precision must be in [1..60] range");
+        }
+        return ColumnType.getGeoHashTypeWithBits(bits);
     }
 
     private static class RndByteFunction extends GeoByteFunction implements Function {

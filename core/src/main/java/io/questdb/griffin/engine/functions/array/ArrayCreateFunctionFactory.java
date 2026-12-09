@@ -35,6 +35,7 @@ import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.vm.api.MemoryA;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.ResultTypes;
@@ -43,16 +44,31 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.constants.ArrayConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.cairo.ColumnType.commonWideningType;
 import static io.questdb.cairo.ColumnType.decodeArrayElementType;
 
 public class ArrayCreateFunctionFactory implements FunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        validateBoundArgsAndResolveType(args, argPositions, bindContext);
+        return null;
+    }
 
     @Override
     public int getResultType(IntList argTypes) {
@@ -190,6 +206,117 @@ public class ArrayCreateFunctionFactory implements FunctionFactory {
     @Override
     public int resolvePreferredVariadicType(int sqlPos, int argPos, ObjList<Function> args) {
         return ColumnType.ARRAY;
+    }
+
+    @Override
+    public int resolvePreferredVariadicTypeBound(int sqlPos, int argPos, @Transient ObjList<BoundExpression> args) {
+        return ColumnType.ARRAY;
+    }
+
+    @Override
+    public int resolveResultType(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        return validateBoundArgsAndResolveType(args, argPositions, bindContext);
+    }
+
+    private static int functionArrayFlatLen(BoundExpression expr) {
+        if (expr instanceof FunctionExpression call
+                && call.getOverload() != null
+                && call.getOverload().getFactory() instanceof ArrayCreateFunctionFactory) {
+            final int n = call.getArgumentCount();
+            if (n == 0) {
+                return -1;
+            }
+            if (!ColumnType.isArray(call.argumentAt(0).getDataType())) {
+                return n;
+            }
+            final int childLen = functionArrayFlatLen(call.argumentAt(0));
+            if (childLen < 0) {
+                return -1;
+            }
+            for (int i = 1; i < n; i++) {
+                if (functionArrayFlatLen(call.argumentAt(i)) < 0) {
+                    return -1;
+                }
+            }
+            return n * childLen;
+        }
+        return -1;
+    }
+
+    private int validateBoundArgsAndResolveType(
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final int outerDimLen = args == null ? 0 : args.size();
+        if (outerDimLen == 0) {
+            return ColumnType.encodeArrayType(ColumnType.UNDEFINED, 1);
+        }
+        final int arg0Pos = argPositions.getQuick(0);
+        final int type0 = args.getQuick(0).getDataType();
+        final IntList argTypes = bindContext.getScratchArgTypes();
+        argTypes.clear();
+        for (int i = 0; i < outerDimLen; i++) {
+            argTypes.add(args.getQuick(i).getDataType());
+        }
+        if (!ColumnType.isArray(type0)) {
+            validateElemType(type0, arg0Pos);
+            for (int i = 1; i < outerDimLen; i++) {
+                final int typeI = args.getQuick(i).getDataType();
+                if (ColumnType.isArray(typeI)) {
+                    throw SqlException.$(argPositions.getQuick(i), "mixed array and non-array elements");
+                }
+                validateElemType(typeI, argPositions.getQuick(i));
+            }
+            final int resultType = getResultType(argTypes);
+            final short commonElemType = ColumnType.decodeArrayElementType(resultType);
+            if (!ColumnType.isSupportedArrayElementType(commonElemType)) {
+                throw SqlException.position(arg0Pos)
+                        .put("unsupported array element type [type=")
+                        .put(ColumnType.nameOf(commonElemType))
+                        .put(']');
+            }
+            return resultType;
+        }
+
+        SqlUtil.checkArrayDimensionsKnown(type0, arg0Pos);
+        final int nestedDims = ColumnType.decodeArrayDimensionality(type0);
+        for (int i = 1; i < outerDimLen; i++) {
+            final int typeI = args.getQuick(i).getDataType();
+            final int argPosI = argPositions.getQuick(i);
+            if (!ColumnType.isArray(typeI)) {
+                throw SqlException.$(argPosI, "mixed array and non-array elements");
+            }
+            SqlUtil.checkArrayDimensionsKnown(typeI, argPosI);
+            if (ColumnType.decodeArrayDimensionality(typeI) != nestedDims) {
+                throw SqlException.$(argPosI, "sub-arrays don't match in number of dimensions");
+            }
+        }
+
+        final int flatLen0 = functionArrayFlatLen(args.getQuick(0));
+        if (flatLen0 >= 0) {
+            boolean allFunctionArrays = true;
+            for (int i = 1; i < outerDimLen; i++) {
+                if (functionArrayFlatLen(args.getQuick(i)) < 0) {
+                    allFunctionArrays = false;
+                    break;
+                }
+            }
+            if (allFunctionArrays) {
+                for (int i = 1; i < outerDimLen; i++) {
+                    if (functionArrayFlatLen(args.getQuick(i)) != flatLen0) {
+                        throw SqlException.$(argPositions.getQuick(i), "element counts in sub-arrays don't match");
+                    }
+                }
+            }
+        }
+        return getResultType(argTypes);
     }
 
     /**

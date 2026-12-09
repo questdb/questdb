@@ -57,6 +57,11 @@ public class RndCharFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean isRandom() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,

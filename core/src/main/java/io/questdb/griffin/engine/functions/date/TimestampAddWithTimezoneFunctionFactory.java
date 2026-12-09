@@ -30,6 +30,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -51,8 +52,39 @@ import io.questdb.std.ObjList;
 import io.questdb.std.datetime.DateLocaleFactory;
 import io.questdb.std.datetime.FixedTimeZoneRule;
 import io.questdb.std.datetime.TimeZoneRules;
+import org.jetbrains.annotations.Nullable;
 
 public class TimestampAddWithTimezoneFunctionFactory implements FunctionFactory, MonotonicTimestampFunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (args.getQuick(0) instanceof ConstantExpression periodConst && args.getQuick(3) instanceof ConstantExpression tzConst) {
+            final int timestampType = ColumnType.getImplicitTimestampType(args.getQuick(2).getDataType());
+            final CharSequence timezone = tzConst.getText();
+            if (timezone == null) {
+                throw SqlException.$(argPositions.getQuick(3), "NULL timezone");
+            }
+            try {
+                ColumnType.getTimestampDriver(timestampType).getTimezoneRules(DateLocaleFactory.EN_LOCALE, timezone);
+            } catch (CairoException e) {
+                throw SqlException.position(argPositions.getQuick(3)).put(e.getFlyweightMessage());
+            }
+            final char period = periodConst.getCharValue();
+            if (ColumnType.getTimestampDriver(timestampType).getAddMethod(period) == null) {
+                throw SqlException.$(argPositions.getQuick(0), "invalid time period [unit=").put(period).put(']');
+            }
+            if (args.getQuick(1) instanceof ConstantExpression strideConst && strideConst.getIntValue() == Numbers.INT_NULL) {
+                throw SqlException.$(argPositions.getQuick(1), "`null` is not a valid stride");
+            }
+        }
+        return null;
+    }
 
     @Override
     public int getResultType(IntList argTypes) {

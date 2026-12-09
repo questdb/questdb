@@ -99,6 +99,18 @@ public final class ConstantExpression extends BoundExpression {
         return administrativeFact;
     }
 
+    public boolean getBooleanValue() {
+        return longValue != 0;
+    }
+
+    public byte getByteValue() {
+        return (byte) longValue;
+    }
+
+    public char getCharValue() {
+        return (char) longValue;
+    }
+
     /**
      * The characters of a STRING, SYMBOL, VARCHAR or CHAR constant: the text {@link #getText()} returns, or the one
      * character of a CHAR constant, which the constant puts into a sink it owns; null for a NULL text value or any
@@ -132,6 +144,10 @@ public final class ConstantExpression extends BoundExpression {
 
     public float getFloatValue() {
         return Float.intBitsToFloat((int) longValue);
+    }
+
+    public int getIntValue() {
+        return (int) longValue;
     }
 
     public long getIntervalHi() {
@@ -168,6 +184,10 @@ public final class ConstantExpression extends BoundExpression {
 
     public long getLongValue() {
         return longValue;
+    }
+
+    public short getShortValue() {
+        return (short) longValue;
     }
 
     /**
@@ -447,6 +467,49 @@ public final class ConstantExpression extends BoundExpression {
         configure(ColumnType.NULL, position, CONSTANT | STABLE_WITHIN_EXECUTION);
         longValue = 0;
         return this;
+    }
+
+    public ConstantExpression ofNullOfType(int type, int position) {
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.NULL -> ofNull(position);
+            case ColumnType.BOOLEAN -> ofBoolean(false, position);
+            case ColumnType.BYTE -> ofByte((byte) 0, position);
+            case ColumnType.SHORT -> ofShort((short) 0, position);
+            case ColumnType.CHAR -> ofChar((char) 0, position);
+            case ColumnType.INT -> ofInt(Numbers.INT_NULL, position);
+            case ColumnType.IPv4 -> ofIPv4(Numbers.IPv4_NULL, position);
+            case ColumnType.LONG -> ofLong(Numbers.LONG_NULL, position);
+            case ColumnType.DATE -> ofDate(Numbers.LONG_NULL, position);
+            case ColumnType.TIMESTAMP -> ofTimestamp(Numbers.LONG_NULL, type, position);
+            case ColumnType.FLOAT -> ofFloat(Float.NaN, position);
+            case ColumnType.DOUBLE -> ofDouble(Double.NaN, position);
+            case ColumnType.STRING -> ofString(null, position);
+            case ColumnType.SYMBOL -> ofSymbol(null, position);
+            case ColumnType.VARCHAR -> ofVarchar(null, position);
+            case ColumnType.BINARY -> ofBinaryNull(position);
+            case ColumnType.LONG128 -> ofLong128(Numbers.LONG_NULL, Numbers.LONG_NULL, position);
+            case ColumnType.UUID -> ofUuid(Numbers.LONG_NULL, Numbers.LONG_NULL, position);
+            case ColumnType.LONG256 -> ofLong256(Long256Impl.NULL_LONG256, position);
+            case ColumnType.GEOBYTE -> ofGeoHash(GeoHashes.BYTE_NULL, type, position);
+            case ColumnType.GEOSHORT -> ofGeoHash(GeoHashes.SHORT_NULL, type, position);
+            case ColumnType.GEOINT -> ofGeoHash(GeoHashes.INT_NULL, type, position);
+            case ColumnType.GEOLONG -> ofGeoHash(GeoHashes.NULL, type, position);
+            case ColumnType.DECIMAL8 -> ofDecimal(type, 0, 0, 0, Decimals.DECIMAL8_NULL, position);
+            case ColumnType.DECIMAL16 -> ofDecimal(type, 0, 0, 0, Decimals.DECIMAL16_NULL, position);
+            case ColumnType.DECIMAL32 -> ofDecimal(type, 0, 0, 0, Decimals.DECIMAL32_NULL, position);
+            case ColumnType.DECIMAL64 -> ofDecimal(type, 0, 0, 0, Decimals.DECIMAL64_NULL, position);
+            case ColumnType.DECIMAL128 -> ofDecimal(type, 0, 0, Decimals.DECIMAL128_HI_NULL, Decimals.DECIMAL128_LO_NULL, position);
+            case ColumnType.DECIMAL256 -> ofDecimal(
+                    type,
+                    Decimals.DECIMAL256_HH_NULL,
+                    Decimals.DECIMAL256_HL_NULL,
+                    Decimals.DECIMAL256_LH_NULL,
+                    Decimals.DECIMAL256_LL_NULL,
+                    position
+            );
+            case ColumnType.INTERVAL -> ofInterval(Numbers.LONG_NULL, Numbers.LONG_NULL, type, position);
+            default -> throw new IllegalStateException("unexpected null constant type: " + ColumnType.nameOf(type));
+        };
     }
 
     public ConstantExpression ofShort(short value, int position) {

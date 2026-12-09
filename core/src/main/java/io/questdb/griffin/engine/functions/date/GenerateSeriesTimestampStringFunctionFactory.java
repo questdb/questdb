@@ -41,6 +41,11 @@ public class GenerateSeriesTimestampStringFunctionFactory implements FunctionFac
         return "generate_series(NNS)";
     }
 
+    @Override
+    public boolean isCursor() {
+        return true;
+    }
+
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) throws SqlException {
         Function arg = args.getQuick(0);
         Function arg1 = args.getQuick(1);

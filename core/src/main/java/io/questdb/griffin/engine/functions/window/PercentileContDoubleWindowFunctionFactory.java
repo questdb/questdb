@@ -42,6 +42,7 @@ import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.cairo.sql.WindowSPI;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryARW;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -49,6 +50,7 @@ import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.griffin.model.WindowExpression;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.DoubleSort;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
@@ -65,6 +67,38 @@ public class PercentileContDoubleWindowFunctionFactory extends AbstractWindowFun
     private static final ArrayColumnTypes COLUMN_TYPES = new ArrayColumnTypes();
     private static final String NAME = "percentile_cont";
     private static final String SIGNATURE = NAME + "(DD)";
+
+    @Override
+    public int bindWindow(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final BoundExpression percentileArg = args.getQuick(1);
+        final int percentilePos = argPositions.getQuick(1);
+
+        if (!percentileArg.isConstant()) {
+            throw SqlException.$(percentilePos, "percentile argument must be a constant");
+        }
+
+        windowContext.validate(position, false);
+
+        if (windowContext.getRowsHi() < windowContext.getRowsLo()) {
+            return 0;
+        }
+        if (!windowContext.isDefaultFrame() || windowContext.isOrdered()) {
+            throw SqlException.$(position, name()).put(" window function only supports whole partition frames");
+        }
+        return BoundExpression.MULTI_PASS;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.DOUBLE;
+    }
 
     @Override
     public String getSignature() {

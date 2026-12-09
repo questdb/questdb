@@ -55,6 +55,7 @@ import io.questdb.griffin.engine.window.WindowAccumulatorProjection;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.griffin.model.WindowExpression;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
@@ -87,6 +88,62 @@ public class FirstValueWindowFunctionFactoryHelper {
     public static final ArrayColumnTypes FIRST_VALUE_OVER_PARTITION_RANGE_COLUMN_TYPES_LV;
     public static final ArrayColumnTypes FIRST_VALUE_OVER_PARTITION_ROWS_COLUMN_TYPES;
     public static final ArrayColumnTypes FIRST_VALUE_OVER_PARTITION_ROWS_COLUMN_TYPES_LV;
+
+    // Validates first_value framing and designated-timestamp requirements for Double, Long, Date,
+    // and Timestamp factories, returning MULTI_PASS only for IGNORE NULLS whole-partition /
+    // whole-result-set shapes.
+    static int bindWindow(int position, WindowContext windowContext, boolean supportNullsDesc) throws SqlException {
+        windowContext.validate(position, supportNullsDesc);
+        final long rowsLo = windowContext.getRowsLo();
+        final long rowsHi = windowContext.getRowsHi();
+        if (rowsHi < rowsLo) {
+            return 0;
+        }
+        final int framingMode = windowContext.getFramingMode();
+        final boolean ignoreNulls = windowContext.isIgnoreNulls();
+        if (windowContext.getPartitionByRecord() != null) {
+            if (framingMode == WindowExpression.FRAMING_RANGE) {
+                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || rowsHi == Long.MAX_VALUE)) {
+                    return ignoreNulls ? BoundExpression.MULTI_PASS : 0;
+                }
+                if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
+                    return 0;
+                }
+                if (windowContext.isOrdered() && !windowContext.isOrderedByDesignatedTimestamp()) {
+                    throw SqlException.$(windowContext.getOrderByPos(), "RANGE is supported only for queries ordered by designated timestamp");
+                }
+                windowContext.getTimestampIndex();
+                return 0;
+            }
+            if (framingMode == WindowExpression.FRAMING_ROWS) {
+                if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                    return ignoreNulls ? BoundExpression.MULTI_PASS : 0;
+                }
+                return 0;
+            }
+        } else {
+            if (framingMode == WindowExpression.FRAMING_RANGE) {
+                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                    return ignoreNulls ? BoundExpression.MULTI_PASS : 0;
+                }
+                if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
+                    return ignoreNulls ? BoundExpression.MULTI_PASS : 0;
+                }
+                if (windowContext.isOrdered() && !windowContext.isOrderedByDesignatedTimestamp()) {
+                    throw SqlException.$(windowContext.getOrderByPos(), "RANGE is supported only for queries ordered by designated timestamp");
+                }
+                windowContext.getTimestampIndex();
+                return 0;
+            }
+            if (framingMode == WindowExpression.FRAMING_ROWS) {
+                if (rowsLo == Long.MIN_VALUE && (rowsHi == 0 || rowsHi == Long.MAX_VALUE)) {
+                    return ignoreNulls ? BoundExpression.MULTI_PASS : 0;
+                }
+                return 0;
+            }
+        }
+        throw SqlException.$(position, "function not implemented for given window parameters");
+    }
 
     static Function newInstance(
             int position,

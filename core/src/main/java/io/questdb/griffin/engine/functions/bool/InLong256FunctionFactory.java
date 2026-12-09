@@ -29,6 +29,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -37,6 +38,9 @@ import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.cast.AbstractCastToLong256Function;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.std.FiberLocal;
 import io.questdb.std.IntList;
 import io.questdb.std.Long256HashSet;
 import io.questdb.std.Long256Impl;
@@ -44,8 +48,53 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public final class InLong256FunctionFactory implements FunctionFactory {
+    private static final FiberLocal<Long256Impl> PARSE_SINK = new FiberLocal<>(Long256Impl::new);
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final int n = args.size();
+        int constCount = 0;
+        for (int i = 1; i < n; i++) {
+            final BoundExpression arg = args.getQuick(i);
+            final int type = arg.getDataType();
+            switch (ColumnType.tagOf(type)) {
+                case ColumnType.NULL, ColumnType.LONG256, ColumnType.STRING, ColumnType.VARCHAR, ColumnType.SYMBOL,
+                     ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG, ColumnType.UNDEFINED -> {
+                }
+                default -> throw SqlException.position(argPositions.getQuick(i))
+                        .put("cannot compare LONG256 with type ").put(ColumnType.nameOf(type));
+            }
+            if (arg instanceof ConstantExpression) {
+                constCount++;
+            }
+        }
+        if (constCount == n - 1) {
+            final Long256Impl parsed = PARSE_SINK.get();
+            for (int i = 1; i < n; i++) {
+                final ConstantExpression constant = (ConstantExpression) args.getQuick(i);
+                switch (ColumnType.tagOf(constant.getDataType())) {
+                    case ColumnType.STRING, ColumnType.VARCHAR, ColumnType.SYMBOL -> {
+                        final CharSequence text = constant.getText();
+                        if (text != null && !Numbers.extractLong256(text, parsed)) {
+                            throw SqlException.$(argPositions.getQuick(i), "invalid LONG256 value [").put(text).put(']');
+                        }
+                    }
+                    default -> {
+                    }
+                }
+            }
+        }
+        return null;
+    }
 
     @Override
     public int getResultType(IntList argTypes) {

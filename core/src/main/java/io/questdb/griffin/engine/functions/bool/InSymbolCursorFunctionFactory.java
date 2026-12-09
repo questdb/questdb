@@ -33,6 +33,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -42,6 +43,9 @@ import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.functions.constants.NullConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.std.CharSequenceHashSet;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
@@ -49,9 +53,32 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import io.questdb.std.str.StringSink;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 public class InSymbolCursorFunctionFactory implements FunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final BoundExpression valueExpr = args.getQuick(0);
+        final BoundExpression cursorExpr = args.getQuick(1);
+        final int zeroColumnType = cursorExpr instanceof CursorExpression cursor
+                ? cursor.getPlan().getOutput().getColumnType(0)
+                : ColumnType.NULL;
+        validateCursorColumn(1, zeroColumnType, position);
+        if (ColumnType.isNull(zeroColumnType)
+                && valueExpr instanceof ConstantExpression valConst && valConst.isNull()
+                && cursorExpr.isConstant()) {
+            return bindContext.nextConstant().ofBoolean(true, position);
+        }
+        return null;
+    }
 
     @Override
     public int getResultType(IntList argTypes) {
@@ -65,6 +92,11 @@ public class InSymbolCursorFunctionFactory implements FunctionFactory {
 
     @Override
     public SymbolRead getSymbolRead(ObjList<Function> args) {
+        return SymbolRead.KEY_OR_TEXT;
+    }
+
+    @Override
+    public SymbolRead getSymbolReadBound(@Transient ObjList<BoundExpression> args) {
         return SymbolRead.KEY_OR_TEXT;
     }
 

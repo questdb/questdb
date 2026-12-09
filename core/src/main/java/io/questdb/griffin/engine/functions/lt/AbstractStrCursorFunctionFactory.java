@@ -30,16 +30,22 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.ScalarSubQueryUtils;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.CursorExpression;
+import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8s;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Shared cold-path implementation of the {@code string (= | < | >) (sub-query)} factories. A SYMBOL,
@@ -53,6 +59,40 @@ public abstract class AbstractStrCursorFunctionFactory implements FunctionFactor
 
     protected AbstractStrCursorFunctionFactory(FunctionFactory nullOperandFactory) {
         this.nullOperandFactory = nullOperandFactory;
+    }
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final OutputSchema output = ((CursorExpression) args.getQuick(1)).getPlan().getOutput();
+        if (output.getColumnCount() != 1) {
+            throw SqlException.$(argPositions.getQuick(1), "select must provide exactly one column");
+        }
+        final int cursorType = output.getColumnType(0);
+        final int cursorTag = ColumnType.tagOf(cursorType);
+        switch (cursorTag) {
+            case ColumnType.STRING, ColumnType.VARCHAR, ColumnType.SYMBOL, ColumnType.CHAR, ColumnType.NULL -> {
+                return null;
+            }
+            default -> {
+                final int leftType = args.getQuick(0).getDataType();
+                if (isIntegerText(leftType, cursorTag)) {
+                    return null;
+                }
+                if (ColumnType.isNull(leftType)) {
+                    return nullOperandFactory.bindCall(position, args, argPositions, configuration, bindContext);
+                }
+                throw SqlException.$(argPositions.getQuick(1), "cannot compare ")
+                        .put(ColumnType.nameOf(leftType))
+                        .put(" and ")
+                        .put(ColumnType.nameOf(cursorType));
+            }
+        }
     }
 
     @Override

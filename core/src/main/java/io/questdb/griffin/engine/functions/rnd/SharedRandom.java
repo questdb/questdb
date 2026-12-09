@@ -25,7 +25,15 @@
 package io.questdb.griffin.engine.functions.rnd;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.TimestampDriver;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlUtil;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.CarrierLocal;
+import io.questdb.std.Numbers;
 import io.questdb.std.Rnd;
 import org.jetbrains.annotations.NotNull;
 
@@ -54,5 +62,95 @@ public class SharedRandom {
             );
         }
         return rnd;
+    }
+
+    static long asDate(ConstantExpression expr) {
+        final int type = expr.getDataType();
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.NULL -> Numbers.LONG_NULL;
+            case ColumnType.TIMESTAMP -> ColumnType.getTimestampDriver(type).toDate(expr.getLongValue());
+            default -> expr.getLongValue();
+        };
+    }
+
+    static double asDouble(ConstantExpression expr) {
+        return switch (ColumnType.tagOf(expr.getDataType())) {
+            case ColumnType.NULL -> Double.NaN;
+            case ColumnType.BYTE -> expr.getByteValue();
+            case ColumnType.SHORT -> expr.getShortValue();
+            case ColumnType.INT -> Numbers.intToDouble(expr.getIntValue());
+            case ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP -> {
+                final long v = expr.getLongValue();
+                yield v != Numbers.LONG_NULL ? v : Double.NaN;
+            }
+            case ColumnType.FLOAT -> expr.getFloatValue();
+            default -> expr.getDoubleValue();
+        };
+    }
+
+    static int asInt(ConstantExpression expr) {
+        return switch (ColumnType.tagOf(expr.getDataType())) {
+            case ColumnType.NULL -> Numbers.INT_NULL;
+            case ColumnType.BYTE -> expr.getByteValue();
+            case ColumnType.SHORT -> expr.getShortValue();
+            default -> expr.getIntValue();
+        };
+    }
+
+    static long asLong(ConstantExpression expr) {
+        return switch (ColumnType.tagOf(expr.getDataType())) {
+            case ColumnType.NULL -> Numbers.LONG_NULL;
+            case ColumnType.BYTE -> expr.getByteValue();
+            case ColumnType.SHORT -> expr.getShortValue();
+            case ColumnType.INT -> Numbers.intToLong(expr.getIntValue());
+            default -> expr.getLongValue();
+        };
+    }
+
+    static CharSequence asStr(ConstantExpression expr) {
+        final int tag = ColumnType.tagOf(expr.getDataType());
+        if (tag == ColumnType.CHAR) {
+            return expr.getCharValue() != 0 ? expr.getChars() : null;
+        }
+        return expr.getText();
+    }
+
+    static long asTimestamp(ConstantExpression expr, TimestampDriver driver) {
+        final int type = expr.getDataType();
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.NULL -> Numbers.LONG_NULL;
+            case ColumnType.DATE -> driver.fromDate(expr.getLongValue());
+            case ColumnType.TIMESTAMP -> driver.from(expr.getLongValue(), type);
+            default -> driver.from(expr.getLongValue(), MicrosTimestampDriver.INSTANCE.getTimestampType());
+        };
+    }
+
+    static double castCharToDouble(char c) {
+        final int v = c - '0';
+        if (v > -1 && v < 10) {
+            return v;
+        }
+        throw ImplicitCastException.inconvertibleValue(c, ColumnType.CHAR, ColumnType.DOUBLE);
+    }
+
+    static void validateConvertibleToLong(ConstantExpression expr, int position) throws SqlException {
+        final int type = expr.getDataType();
+        switch (ColumnType.tagOf(type)) {
+            case ColumnType.NULL, ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT,
+                 ColumnType.INT, ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP,
+                 ColumnType.IPv4 -> {
+            }
+            case ColumnType.CHAR -> {
+                final char c = expr.getCharValue();
+                final int v = c - '0';
+                if (v < 0 || v >= 10) {
+                    throw ImplicitCastException.inconvertibleValue(c, ColumnType.CHAR, ColumnType.LONG);
+                }
+            }
+            case ColumnType.STRING, ColumnType.SYMBOL -> SqlUtil.implicitCastStrAsLong(expr.getText());
+            case ColumnType.VARCHAR -> SqlUtil.implicitCastVarcharAsLong(expr.getVarcharValue());
+            default -> throw SqlException.position(position).put("argument type ")
+                    .put(ColumnType.nameOf(type)).put(" is not supported");
+        }
     }
 }

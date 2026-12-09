@@ -25,19 +25,50 @@
 package io.questdb.griffin.engine.functions.cast;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.Constants;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 public class CastNullTypeFunctionFactory implements FunctionFactory {
     @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (args == null || args.size() != 2) {
+            throw SqlException.$(position, "cast accepts 2 arguments");
+        }
+        final int targetType = args.getQuick(1).getDataType();
+        if (ColumnType.isArray(targetType)
+                || targetType == ColumnType.REGCLASS
+                || targetType == ColumnType.REGPROCEDURE
+                || targetType == ColumnType.ARRAY_STRING
+                || targetType == ColumnType.UNDEFINED) {
+            return null;
+        }
+        return bindContext.nullConstant(targetType, position);
+    }
+
+    @Override
     public Constness getConstness() {
         return Constness.CONSTANT;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return argTypes.size() == 2 ? argTypes.getQuick(1) : ColumnType.UNDEFINED;
     }
 
     @Override
@@ -53,5 +84,19 @@ public class CastNullTypeFunctionFactory implements FunctionFactory {
             return nullConstant;
         }
         throw SqlException.$(position, "cast accepts 2 arguments");
+    }
+
+    @Override
+    public int resolveResultType(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (args == null || args.size() != 2) {
+            throw SqlException.$(position, "cast accepts 2 arguments");
+        }
+        return args.getQuick(1).getDataType();
     }
 }

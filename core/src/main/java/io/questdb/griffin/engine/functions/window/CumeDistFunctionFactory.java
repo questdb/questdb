@@ -45,6 +45,7 @@ import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.cairo.sql.WindowSPI;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryARW;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -55,6 +56,7 @@ import io.questdb.griffin.engine.orderby.SortKeyEncoder;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.griffin.model.WindowExpression;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.IntList;
@@ -80,6 +82,30 @@ public class CumeDistFunctionFactory extends AbstractWindowFunctionFactory {
     // count, deferredStartOffset, deferredSize, deferredCapacity. See the static initializer below.
     private static final ArrayColumnTypes CUME_DIST_COLUMN_TYPES;
     private static final String SIGNATURE = NAME + "()";
+
+    @Override
+    public int bindWindow(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (windowContext.isEmpty()) {
+            throw SqlException.emptyWindowContext(position);
+        }
+        if (windowContext.getNullsDescPos() > 0) {
+            throw SqlException.$(windowContext.getNullsDescPos(), "RESPECT/IGNORE NULLS is not supported for current window function");
+        }
+        if (windowContext.getExclusionKind() != WindowExpression.EXCLUDE_NO_OTHERS) {
+            throw SqlException.$(windowContext.getExclusionKindPos(), "cume_dist() does not support EXCLUDE clause");
+        }
+        if (!windowContext.isDefaultFrame()) {
+            throw SqlException.$(windowContext.getRowsLoKindPos(), "cume_dist() does not support framing; remove the frame clause");
+        }
+        return windowContext.isOrdered() ? BoundExpression.MULTI_PASS : 0;
+    }
 
     @Override
     public int getResultType(IntList argTypes) {

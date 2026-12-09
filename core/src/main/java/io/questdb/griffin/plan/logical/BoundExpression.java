@@ -143,6 +143,18 @@ public abstract sealed class BoundExpression implements Mutable
         return position;
     }
 
+    public boolean isConstant() {
+        return (functionFlags & CONSTANT) != 0;
+    }
+
+    public boolean isConstantOrRuntimeConstant() {
+        return (functionFlags & (CONSTANT | RUNTIME_CONSTANT)) != 0;
+    }
+
+    public boolean isRuntimeConstant() {
+        return (functionFlags & RUNTIME_CONSTANT) != 0;
+    }
+
     /**
      * Visits the expression and then, unless the visitor skips them, the arguments of a call, depth first; returns
      * false when the visitor stops the walk.

@@ -29,6 +29,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -36,10 +37,15 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.AbstractGeoHashFunction;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.constants.Constants;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
+import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public class GeoHashFromCoordinatesFunctionFactory implements FunctionFactory {
 
@@ -47,8 +53,67 @@ public class GeoHashFromCoordinatesFunctionFactory implements FunctionFactory {
     private static final String SIGNATURE = SYMBOL + "(DDi)";
 
     @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final ConstantExpression bitsArg = (ConstantExpression) args.getQuick(2);
+        final int bits = bitsArg.getDataType() == ColumnType.NULL ? Numbers.INT_NULL : bitsArg.getIntValue();
+        if (bits < 1 || bits > ColumnType.GEOLONG_MAX_BITS) {
+            throw SqlException.$(argPositions.getQuick(2), "precision must be in [1..60] range");
+        }
+        if (args.getQuick(0) instanceof ConstantExpression lonArg && args.getQuick(1) instanceof ConstantExpression latArg) {
+            final double lon = asDouble(lonArg);
+            if (lon < -180.0 || lon > 180.0) {
+                throw SqlException.$(argPositions.getQuick(0), "longitude must be in [-180.0..180.0] range");
+            }
+            final double lat = asDouble(latArg);
+            if (lat < -90.0 || lat > 90.0) {
+                throw SqlException.$(argPositions.getQuick(1), "latitude must be in [-90.0..90.0] range");
+            }
+            final int type = ColumnType.getGeoHashTypeWithBits(bits);
+            return bindContext.nextConstant().ofGeoHash(GeoHashes.fromCoordinatesDegUnsafe(lat, lon, bits), type, position);
+        }
+        return null;
+    }
+
+    @Override
     public String getSignature() {
         return SIGNATURE;
+    }
+
+    @Override
+    public int resolveResultType(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final ConstantExpression bitsArg = (ConstantExpression) args.getQuick(2);
+        final int bits = bitsArg.getDataType() == ColumnType.NULL ? Numbers.INT_NULL : bitsArg.getIntValue();
+        if (bits < 1 || bits > ColumnType.GEOLONG_MAX_BITS) {
+            throw SqlException.$(argPositions.getQuick(2), "precision must be in [1..60] range");
+        }
+        return ColumnType.getGeoHashTypeWithBits(bits);
+    }
+
+    private static double asDouble(ConstantExpression expr) {
+        return switch (ColumnType.tagOf(expr.getDataType())) {
+            case ColumnType.NULL -> Double.NaN;
+            case ColumnType.BYTE -> expr.getByteValue();
+            case ColumnType.SHORT -> expr.getShortValue();
+            case ColumnType.INT -> Numbers.intToDouble(expr.getIntValue());
+            case ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP -> {
+                final long v = expr.getLongValue();
+                yield v != Numbers.LONG_NULL ? v : Double.NaN;
+            }
+            case ColumnType.FLOAT -> expr.getFloatValue();
+            default -> expr.getDoubleValue();
+        };
     }
 
     @Override

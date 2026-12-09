@@ -32,19 +32,38 @@ import io.questdb.cairo.sql.ArrayFunction;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.NullConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public class RndDoubleArrayFunctionFactory implements FunctionFactory {
     private static final int MAX_DIM_LEN = 16;
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final int nDims = validateBoundArgs(args, argPositions);
+        if (nDims == 0) {
+            return bindContext.nullConstant(ColumnType.NULL, position);
+        }
+        return null;
+    }
 
     @Override
     public Constness getConstness() {
@@ -54,6 +73,11 @@ public class RndDoubleArrayFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return "rnd_double_array(lv)";
+    }
+
+    @Override
+    public boolean isRandom() {
+        return true;
     }
 
     @Override
@@ -68,6 +92,71 @@ public class RndDoubleArrayFunctionFactory implements FunctionFactory {
         final Function function = newFunction(position, args, argPositions, configuration);
         Misc.freeObjList(args);
         return function;
+    }
+
+    @Override
+    public int resolveResultType(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final int nDims = validateBoundArgs(args, argPositions);
+        return nDims == 0 ? ColumnType.NULL : ColumnType.encodeArrayType(ColumnType.DOUBLE, nDims);
+    }
+
+    private static int validateAndGetBoundArg(
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            int argIndex,
+            String argName
+    ) throws SqlException {
+        final BoundExpression arg = args.getQuick(argIndex);
+        final int argPosition = argPositions.getQuick(argIndex);
+        if (!ColumnType.isSameOrBuiltInWideningCast(arg.getDataType(), ColumnType.LONG)) {
+            throw SqlException.$(argPosition, argName).put(" must be an integer");
+        }
+        final long valueLong = SharedRandom.asLong((ConstantExpression) arg);
+        if (valueLong < 0 || valueLong > Integer.MAX_VALUE) {
+            throw SqlException.$(argPosition, "invalid ").put(argName).put(" [").put(argName)
+                    .put('=').put(valueLong).put(']');
+        }
+        return (int) valueLong;
+    }
+
+    private static int validateBoundArgs(ObjList<BoundExpression> args, IntList argPositions) throws SqlException {
+        final int nDims = validateAndGetBoundArg(args, argPositions, 0, "nDims");
+        if (nDims > ColumnType.ARRAY_NDIMS_LIMIT) {
+            throw SqlException.$(argPositions.getQuick(0), "maximum for nDims is ").put(ColumnType.ARRAY_NDIMS_LIMIT)
+                    .put(" [nDims=").put(nDims).put(']');
+        }
+        if (nDims == 0 || args.size() == 1) {
+            return nDims;
+        }
+        validateAndGetBoundArg(args, argPositions, 1, "nanRate");
+        if (args.size() == 2) {
+            return nDims;
+        }
+        final int maxDimLen = validateAndGetBoundArg(args, argPositions, 2, "maxDimLength");
+        if (args.size() == 3) {
+            if (maxDimLen <= 0) {
+                throw SqlException.$(argPositions.getQuick(2), "maxDimLength must be a positive integer [maxDimLength=").put(maxDimLen).put(']');
+            }
+            return nDims;
+        }
+        if (args.size() < nDims + 3) {
+            throw SqlException.$(argPositions.getQuick(args.size() - 1), "not enough dim lengths [nDims=").put(nDims)
+                    .put(", nDimLengths=").put(args.size() - 3).put(']');
+        }
+        if (args.size() > nDims + 3) {
+            throw SqlException.$(argPositions.getQuick(nDims + 3), "too many dim lengths [nDims=").put(nDims)
+                    .put(", nDimLengths=").put(args.size() - 3).put(']');
+        }
+        for (int i = 3, n = args.size(); i < n; i++) {
+            validateAndGetBoundArg(args, argPositions, i, "dimLength");
+        }
+        return nDims;
     }
 
     private static Function newFunction(

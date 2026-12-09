@@ -29,6 +29,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
@@ -37,15 +38,53 @@ import io.questdb.griffin.engine.functions.LongFunction;
 import io.questdb.griffin.engine.functions.TernaryFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.LongConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 public class TimestampDiffFunctionFactory implements FunctionFactory {
     @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        if (args.getQuick(0) instanceof ConstantExpression periodConst) {
+            final int timestampType = ColumnType.getImplicitTimestampType(args.getQuick(1).getDataType(), args.getQuick(2).getDataType());
+            final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
+            if (driver.getTimestampDiffMethod(periodConst.getCharValue()) == null) {
+                return bindContext.nullConstant(timestampType, position);
+            }
+        }
+        return null;
+    }
+
+    @Override
     public String getSignature() {
         return "datediff(ANN)";
+    }
+
+    @Override
+    public int resolveResultType(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        if (args.getQuick(0) instanceof ConstantExpression periodConst) {
+            final int timestampType = ColumnType.getImplicitTimestampType(args.getQuick(1).getDataType(), args.getQuick(2).getDataType());
+            if (ColumnType.getTimestampDriver(timestampType).getTimestampDiffMethod(periodConst.getCharValue()) == null) {
+                return timestampType;
+            }
+        }
+        return ColumnType.LONG;
     }
 
     @Override

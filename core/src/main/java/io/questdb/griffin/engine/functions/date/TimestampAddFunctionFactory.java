@@ -30,6 +30,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -50,6 +51,7 @@ import io.questdb.std.Interval;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.datetime.CommonUtils;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Factory for the dateadd function: dateadd(char period, int stride, timestamp).
@@ -63,6 +65,24 @@ import io.questdb.std.datetime.CommonUtils;
  * underlying table.</p>
  */
 public class TimestampAddFunctionFactory implements FunctionFactory, MonotonicTimestampFunctionFactory, TimestampOffsetFunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (args.getQuick(0) instanceof ConstantExpression periodConst) {
+            final int timestampType = ColumnType.getImplicitTimestampType(args.getQuick(2).getDataType());
+            addMethod(periodConst.getCharValue(), timestampType, argPositions.getQuick(0));
+            if (args.getQuick(1) instanceof ConstantExpression strideConst && strideConst.getIntValue() == Numbers.INT_NULL) {
+                throw SqlException.$(argPositions.getQuick(1), "`null` is not a valid stride");
+            }
+        }
+        return null;
+    }
 
     @Override
     public int getResultType(IntList argTypes) {

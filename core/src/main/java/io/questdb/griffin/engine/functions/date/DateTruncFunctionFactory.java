@@ -27,6 +27,7 @@ package io.questdb.griffin.engine.functions.date;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -40,8 +41,26 @@ import io.questdb.std.IntList;
 import io.questdb.std.Interval;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 public class DateTruncFunctionFactory implements FunctionFactory, MonotonicTimestampFunctionFactory {
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final String unit = unit(((ConstantExpression) args.getQuick(0)).getText(), argPositions.getQuick(0));
+        final BoundExpression innerArg = args.getQuick(1);
+        final int timestampType = ColumnType.getImplicitTimestampType(innerArg.getDataType());
+        if (isIdentity(unit, timestampType)) {
+            return innerArg;
+        }
+        return null;
+    }
+
     @Override
     public int getResultType(IntList argTypes) {
         final int type = argTypes.getQuick(1);
@@ -96,6 +115,20 @@ public class DateTruncFunctionFactory implements FunctionFactory, MonotonicTimes
         final String unit = unit(arguments.constant(call.argumentAt(0)).getStrA(null), call.argumentAt(0).getPosition());
         final int type = call.getDataType();
         return isIdentity(unit, type) || TimestampFloorFunctions.preservesFloorOrder(call.argumentAt(1).getDataType(), type, unit);
+    }
+
+    @Override
+    public int resolveResultType(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final String unit = unit(((ConstantExpression) args.getQuick(0)).getText(), argPositions.getQuick(0));
+        final int argType = args.getQuick(1).getDataType();
+        final int timestampType = ColumnType.getImplicitTimestampType(argType);
+        return isIdentity(unit, timestampType) ? argType : timestampType;
     }
 
     private static boolean isIdentity(String unit, int timestampType) {

@@ -44,12 +44,14 @@ import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.cairo.sql.WindowSPI;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryARW;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.engine.window.WindowFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.DoubleSort;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
@@ -65,6 +67,38 @@ public class MultiPercentileContDoubleWindowFunctionFactory extends AbstractWind
     private static final ArrayColumnTypes COLUMN_TYPES = new ArrayColumnTypes();
     private static final String NAME = "percentile_cont";
     private static final String SIGNATURE = NAME + "(DD[])";
+
+    @Override
+    public int bindWindow(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final BoundExpression percentilesArg = args.getQuick(1);
+        final int percentilesPos = argPositions.getQuick(1);
+
+        if (!percentilesArg.isConstant()) {
+            throw SqlException.$(percentilesPos, "percentile argument must be a constant");
+        }
+        if (ColumnType.decodeWeakArrayDimensionality(percentilesArg.getDataType()) > 1) {
+            throw SqlException.$(percentilesPos, "array is not one-dimensional");
+        }
+
+        windowContext.validate(position, false);
+
+        if (!windowContext.isDefaultFrame() || windowContext.isOrdered()) {
+            throw SqlException.$(position, name()).put(" window function only supports whole partition frames");
+        }
+        return BoundExpression.MULTI_PASS;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.encodeArrayType(ColumnType.DOUBLE, 1);
+    }
 
     @Override
     public String getSignature() {

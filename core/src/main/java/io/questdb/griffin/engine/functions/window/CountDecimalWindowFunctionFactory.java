@@ -27,8 +27,11 @@ package io.questdb.griffin.engine.functions.window;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.window.WindowContext;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimals;
@@ -45,6 +48,18 @@ public class CountDecimalWindowFunctionFactory extends AbstractWindowFunctionFac
             (arg, record) -> arg.getDecimal64(record) != Decimals.DECIMAL64_NULL;
     private static final CountFunctionFactoryHelper.IsRecordNotNull DECIMAL8_NOT_NULL =
             (arg, record) -> arg.getDecimal8(record) != Decimals.DECIMAL8_NULL;
+
+    @Override
+    public int bindWindow(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        return bindStandardFrameWindow(position, windowContext, supportNullsDesc());
+    }
 
     @Override
     public int getResultType(IntList argTypes) {

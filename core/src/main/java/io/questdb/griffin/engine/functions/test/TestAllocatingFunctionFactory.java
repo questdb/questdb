@@ -28,18 +28,22 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.LongFunction;
 import io.questdb.griffin.engine.functions.constants.LongConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Always returns 42 long value. Allocates the given number of bytes in native memory
@@ -47,6 +51,24 @@ import io.questdb.std.Unsafe;
  */
 public class TestAllocatingFunctionFactory implements FunctionFactory {
     private static final long MAX_BYTES = Numbers.SIZE_1MB;
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (configuration.isDevModeEnabled()) {
+            final long bytes = ((ConstantExpression) args.getQuick(0)).getLongValue();
+            if (bytes > MAX_BYTES) {
+                throw SqlException.$(argPositions.getQuick(0), "too much to allocate: ").put(bytes);
+            }
+            return null;
+        }
+        return bindContext.nextConstant().ofLong(0, position);
+    }
 
     @Override
     public Constness getConstness() {

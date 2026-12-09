@@ -28,11 +28,14 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.table.LttbAlgorithm;
 import io.questdb.griffin.engine.window.WindowContext;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTracker;
@@ -73,6 +76,18 @@ public class LttbFunctionFactory extends AbstractWindowFunctionFactory {
     private static final String SIGNATURE = NAME + "(NDL)";
 
     @Override
+    public int bindWindow(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        return bindWindow0(position, args, argPositions, windowContext, false, supportNullsDesc());
+    }
+
+    @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.BOOLEAN;
     }
@@ -80,6 +95,11 @@ public class LttbFunctionFactory extends AbstractWindowFunctionFactory {
     @Override
     public String getSignature() {
         return SIGNATURE;
+    }
+
+    @Override
+    public boolean isRowSelecting() {
+        return true;
     }
 
     @Override
@@ -91,6 +111,23 @@ public class LttbFunctionFactory extends AbstractWindowFunctionFactory {
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
         return newInstance0(position, args, argPositions, configuration, sqlExecutionContext, false, supportNullsDesc());
+    }
+
+    // Shared by LttbFunctionFactory (lttb(NDL)) and LttbGapFunctionFactory (lttb(NDLs)).
+    static int bindWindow0(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext,
+            boolean hasGap,
+            boolean supportNullsDesc
+    ) throws SqlException {
+        BucketSelectWindowFunction.validateBindWindow(position, args, argPositions, windowContext, NAME, supportNullsDesc);
+        if (hasGap) {
+            final CharSequence interval = constantAsStr((ConstantExpression) args.getQuick(3));
+            parseGapThreshold(interval, argPositions.getQuick(3), ColumnType.getTimestampType(args.getQuick(0).getDataType()));
+        }
+        return BoundExpression.MULTI_PASS | BoundExpression.ROW_SELECTING;
     }
 
     // Shared by LttbFunctionFactory (lttb(NDl)) and LttbGapFunctionFactory (lttb(NDls)).

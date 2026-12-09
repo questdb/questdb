@@ -29,6 +29,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -38,13 +39,69 @@ import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.functions.constants.Constants;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.cairo.GeoHashes.getGeoLong;
 
 public class EqGeoHashGeoHashFunctionFactory implements FunctionFactory {
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final BoundExpression arg0 = args.getQuick(0);
+        final BoundExpression arg1 = args.getQuick(1);
+        int type1p = arg0.getDataType();
+        int type2p = arg1.getDataType();
+
+        if (ColumnType.isNull(type1p) && ColumnType.isNull(type2p)) {
+            return bindContext.nextConstant().ofBoolean(true, position);
+        }
+        if (ColumnType.isNull(type1p)) {
+            type1p = type2p;
+        }
+        if (ColumnType.isNull(type2p)) {
+            type2p = type1p;
+        }
+
+        if (arg0 instanceof ConstantExpression c0 && arg1 instanceof ConstantExpression c1) {
+            final boolean isNull0 = c0.isNull();
+            final boolean isNull1 = c1.isNull();
+            if (isNull0 && isNull1) {
+                return bindContext.nextConstant().ofBoolean(true, position);
+            }
+            if (isNull0 || isNull1 || type1p != type2p) {
+                return bindContext.nextConstant().ofBoolean(false, position);
+            }
+            return bindContext.nextConstant().ofBoolean(c0.getLongValue() == c1.getLongValue(), position);
+        }
+        if (arg0 instanceof ConstantExpression c0) {
+            if (!c0.isNull() && type1p != type2p) {
+                return bindContext.nextConstant().ofBoolean(false, position);
+            }
+            return null;
+        }
+        if (arg1 instanceof ConstantExpression c1) {
+            if (!c1.isNull() && type1p != type2p) {
+                return bindContext.nextConstant().ofBoolean(false, position);
+            }
+            return null;
+        }
+        if (type1p != type2p) {
+            return bindContext.nextConstant().ofBoolean(false, position);
+        }
+        return null;
+    }
+
     @Override
     public String getSignature() {
         return "=(GG)";

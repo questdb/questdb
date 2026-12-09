@@ -47,12 +47,14 @@ import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.lv.LiveViewStatePageWriter;
 import io.questdb.cairo.vm.api.MemoryARW;
 import io.questdb.cairo.lv.LiveViewStatePageReader;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.griffin.model.WindowExpression;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimals;
@@ -100,6 +102,66 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
     // FirstNotNull subclass (uses slots 0-3); values live in the native ring.
     private static final ArrayColumnTypes FIRST_VALUE_OVER_PARTITION_ROWS_TYPES_LV;
     private static final String SIGNATURE = NAME + "(Ξ)";
+
+    @Override
+    public int bindWindow(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        windowContext.validate(position, supportNullsDesc());
+        final long rowsLo = windowContext.getRowsLo();
+        final long rowsHi = windowContext.getRowsHi();
+        if (rowsHi < rowsLo) {
+            return 0;
+        }
+        final int framingMode = windowContext.getFramingMode();
+        if (windowContext.isIgnoreNulls()) {
+            if (windowContext.getPartitionByRecord() != null) {
+                if (framingMode == WindowExpression.FRAMING_RANGE) {
+                    if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || rowsHi == Long.MAX_VALUE)) {
+                        return BoundExpression.MULTI_PASS;
+                    }
+                    if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
+                        return 0;
+                    }
+                    if (windowContext.isOrdered() && !windowContext.isOrderedByDesignatedTimestamp()) {
+                        throw SqlException.$(windowContext.getOrderByPos(), "RANGE is supported only for queries ordered by designated timestamp");
+                    }
+                    windowContext.getTimestampIndex();
+                    return 0;
+                }
+                if (framingMode == WindowExpression.FRAMING_ROWS) {
+                    if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                        return BoundExpression.MULTI_PASS;
+                    }
+                    return 0;
+                }
+            } else {
+                if (framingMode == WindowExpression.FRAMING_RANGE) {
+                    if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                        return BoundExpression.MULTI_PASS;
+                    }
+                    if (windowContext.isOrdered() && !windowContext.isOrderedByDesignatedTimestamp()) {
+                        throw SqlException.$(windowContext.getOrderByPos(), "RANGE is supported only for queries ordered by designated timestamp");
+                    }
+                    windowContext.getTimestampIndex();
+                    return 0;
+                }
+                if (framingMode == WindowExpression.FRAMING_ROWS) {
+                    if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                        return BoundExpression.MULTI_PASS;
+                    }
+                    return 0;
+                }
+            }
+            throw SqlException.$(position, "function not implemented for given window parameters");
+        }
+        return FirstValueWindowFunctionFactoryHelper.bindWindow(position, windowContext, supportNullsDesc());
+    }
 
     @Override
     public int getResultType(IntList argTypes) {

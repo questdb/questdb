@@ -29,17 +29,47 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.StrFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public class RndStrRndListFunctionFactory implements FunctionFactory {
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final int count = SharedRandom.asInt((ConstantExpression) args.getQuick(0));
+        final int lo = SharedRandom.asInt((ConstantExpression) args.getQuick(1));
+        final int hi = SharedRandom.asInt((ConstantExpression) args.getQuick(2));
+        final int nullRate = SharedRandom.asInt((ConstantExpression) args.getQuick(3));
+        if (count < 1) {
+            throw SqlException.$(argPositions.getQuick(0), "invalid string count");
+        }
+        if (lo > hi || lo < 1) {
+            throw SqlException.$(position, "invalid range");
+        }
+        if (nullRate < 0) {
+            throw SqlException.position(argPositions.getQuick(3)).put("null rate must be positive");
+        }
+        RndStringMemory.validateMemoryLimit(getSignature(), count, hi, argPositions.getQuick(0), configuration);
+        return null;
+    }
+
     @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.STRING;
@@ -53,6 +83,11 @@ public class RndStrRndListFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return "rnd_str(iiii)";
+    }
+
+    @Override
+    public boolean isRandom() {
+        return true;
     }
 
     @Override

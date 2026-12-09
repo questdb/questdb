@@ -30,17 +30,41 @@ import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.TimestampFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
+import org.jetbrains.annotations.Nullable;
 
 public class TimestampShuffleFunctionFactory implements FunctionFactory {
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        final ConstantExpression arg0 = (ConstantExpression) args.getQuick(0);
+        final ConstantExpression arg1 = (ConstantExpression) args.getQuick(1);
+        final int timestampType = ColumnType.getImplicitTimestampType(arg0.getDataType(), arg1.getDataType());
+        final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
+        final long start = driver.from(arg0.getLongValue(), ColumnType.getTimestampType(arg0.getDataType()));
+        final long end = driver.from(arg1.getLongValue(), ColumnType.getTimestampType(arg1.getDataType()));
+        if (start == Numbers.LONG_NULL || end == Numbers.LONG_NULL) {
+            return bindContext.nullConstant(timestampType, position);
+        }
+        return null;
+    }
+
     @Override
     public Constness getConstness() {
         return Constness.ROW;

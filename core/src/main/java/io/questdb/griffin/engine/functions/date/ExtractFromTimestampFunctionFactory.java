@@ -29,6 +29,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -39,13 +40,27 @@ import io.questdb.griffin.engine.functions.LongFunction;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Interval;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 public class ExtractFromTimestampFunctionFactory implements FunctionFactory, MonotonicTimestampFunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        resolvePartResultType(((ConstantExpression) args.getQuick(0)).getText(), argPositions.getQuick(0));
+        return null;
+    }
 
     @Override
     public String getSignature() {
@@ -85,6 +100,47 @@ public class ExtractFromTimestampFunctionFactory implements FunctionFactory, Mon
     @Override
     public boolean preservesTimestampOrder(FunctionExpression call, ConstantArguments arguments) {
         return getTimestampArgumentIndex(call, arguments) >= 0;
+    }
+
+    @Override
+    public int resolveResultType(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        return resolvePartResultType(((ConstantExpression) args.getQuick(0)).getText(), argPositions.getQuick(0));
+    }
+
+    private static int resolvePartResultType(CharSequence part, int partPos) throws SqlException {
+        if (part == null) {
+            throw SqlException.$(partPos, "part cannot be NULL");
+        }
+        if (SqlKeywords.isEpochKeyword(part)) {
+            return ColumnType.LONG;
+        }
+        if (SqlKeywords.isCenturyKeyword(part)
+                || SqlKeywords.isDayKeyword(part)
+                || SqlKeywords.isDecadeKeyword(part)
+                || SqlKeywords.isDowKeyword(part)
+                || SqlKeywords.isDoyKeyword(part)
+                || SqlKeywords.isHourKeyword(part)
+                || SqlKeywords.isIsoDowKeyword(part)
+                || SqlKeywords.isIsoYearKeyword(part)
+                || SqlKeywords.isMicrosecondsKeyword(part)
+                || SqlKeywords.isMillenniumKeyword(part)
+                || SqlKeywords.isNanosecondsKeyword(part)
+                || SqlKeywords.isMillisecondsKeyword(part)
+                || SqlKeywords.isMinuteKeyword(part)
+                || SqlKeywords.isMonthKeyword(part)
+                || SqlKeywords.isQuarterKeyword(part)
+                || SqlKeywords.isSecondKeyword(part)
+                || SqlKeywords.isWeekKeyword(part)
+                || SqlKeywords.isYearKeyword(part)) {
+            return ColumnType.INT;
+        }
+        throw SqlException.position(partPos).put("unsupported part '").put(part).put('\'');
     }
 
     private static Function newExtractFunction(ObjList<Function> args, IntList argPositions) throws SqlException {

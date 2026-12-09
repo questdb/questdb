@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -35,6 +36,8 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.StrFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.FiberLocal;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
@@ -50,6 +53,22 @@ import org.jetbrains.annotations.Nullable;
 public class ToStrDateFunctionFactory implements FunctionFactory {
 
     private static final FiberLocal<StringSink> tlSink = new FiberLocal<>(StringSink::new);
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final CharSequence format = ((ConstantExpression) args.getQuick(1)).getText();
+        if (format == null) {
+            throw SqlException.$(argPositions.getQuick(1), "format must not be null");
+        }
+        DateFormatFactory.INSTANCE.get(format);
+        return null;
+    }
 
     @Override
     public int getResultType(IntList argTypes) {

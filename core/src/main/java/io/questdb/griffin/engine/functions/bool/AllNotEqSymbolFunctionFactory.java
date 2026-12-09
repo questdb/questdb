@@ -41,10 +41,12 @@ import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.CharSequenceHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 
 public class AllNotEqSymbolFunctionFactory implements FunctionFactory {
 
@@ -60,6 +62,11 @@ public class AllNotEqSymbolFunctionFactory implements FunctionFactory {
 
     @Override
     public SymbolRead getSymbolRead(ObjList<Function> args) {
+        return SymbolRead.KEY_OR_TEXT;
+    }
+
+    @Override
+    public SymbolRead getSymbolReadBound(@Transient ObjList<BoundExpression> args) {
         return SymbolRead.KEY_OR_TEXT;
     }
 

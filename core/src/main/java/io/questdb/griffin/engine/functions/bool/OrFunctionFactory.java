@@ -27,6 +27,7 @@ package io.questdb.griffin.engine.functions.bool;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.ResultTypes;
@@ -34,11 +35,34 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public class OrFunctionFactory implements FunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        final BoundExpression left = args.getQuick(0);
+        final BoundExpression right = args.getQuick(1);
+        if (left instanceof ConstantExpression leftConst) {
+            return leftConst.getBooleanValue() ? bindContext.nextConstant().ofBoolean(true, position) : right;
+        }
+        if (right instanceof ConstantExpression rightConst) {
+            return rightConst.getBooleanValue() ? bindContext.nextConstant().ofBoolean(true, position) : left;
+        }
+        return null;
+    }
 
     @Override
     public int getResultType(IntList argTypes) {

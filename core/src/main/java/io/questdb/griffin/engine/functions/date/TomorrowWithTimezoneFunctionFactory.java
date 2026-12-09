@@ -28,10 +28,12 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Interval;
 import io.questdb.std.ObjList;
@@ -51,6 +53,16 @@ public class TomorrowWithTimezoneFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean isNonDeterministic() {
+        return true;
+    }
+
+    @Override
+    public boolean isStableWithinExecution() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,
@@ -63,6 +75,17 @@ public class TomorrowWithTimezoneFunctionFactory implements FunctionFactory {
             return new RuntimeConstFunc(sqlExecutionContext.getIntervalFunctionType(), tzFunc);
         }
         return new Func(sqlExecutionContext.getIntervalFunctionType(), tzFunc);
+    }
+
+    @Override
+    public int resolveResultType(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        return bindContext.getExecutionContext().getIntervalFunctionType();
     }
 
     private static class Func extends AbstractDayIntervalWithTimezoneFunction {
