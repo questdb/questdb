@@ -31,6 +31,8 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.bytes.ByteSequence;
 import io.questdb.std.bytes.DirectByteSink;
 import io.questdb.std.bytes.NativeByteSink;
+import io.questdb.test.tools.LimitedMemoryTracker;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Test;
@@ -169,6 +171,50 @@ public class DirectByteSinkTest {
             Assert.assertEquals((byte) 'd', sink.byteAt(3));
             Assert.assertEquals(512, sink.allocatedCapacity());
         }
+    }
+
+    @Test
+    public void testMemoryTrackerTracksInflateGrowBorrowAndDeflate() {
+        final long memUsed0 = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_BYTE_SINK);
+        try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(128)) {
+            try (DirectByteSink sink = new DirectByteSink(32, MemoryTag.NATIVE_DIRECT_BYTE_SINK, true)) {
+                sink.setMemoryTracker(tracker);
+                Assert.assertEquals(0, tracker.getUsed());
+
+                sink.reopen();
+                Assert.assertEquals(32, sink.allocatedCapacity());
+                Assert.assertEquals(32, tracker.getUsed());
+
+                sink.ensureCapacity(64);
+                Assert.assertEquals(64, sink.allocatedCapacity());
+                Assert.assertEquals(64, tracker.getUsed());
+
+                // Growth beyond the 128-byte limit throws before C realloc and leaves trackedBytes intact.
+                try {
+                    sink.ensureCapacity(200);
+                    Assert.fail("expected query memory limit exceeded");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                }
+                Assert.assertEquals(64, sink.allocatedCapacity());
+                Assert.assertEquals(64, tracker.getUsed());
+
+                // Native C++ growth through borrowDirectByteSink() past the limit throws on close()
+                // without underflowing tracker.release() when the sink closes.
+                try (NativeByteSink borrowed = sink.borrowDirectByteSink()) {
+                    DirectByteSink.implBook(borrowed.ptr(), 400);
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                }
+                Assert.assertEquals(64, tracker.getUsed());
+
+                sink.close();
+                Assert.assertEquals(0, tracker.getUsed());
+                sink.setMemoryTracker(null);
+            }
+            Assert.assertEquals(0, tracker.getUsed());
+        }
+        Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_BYTE_SINK) - memUsed0);
     }
 
     @Test

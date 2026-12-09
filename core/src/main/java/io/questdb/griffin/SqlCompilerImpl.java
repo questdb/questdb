@@ -187,6 +187,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     // execution and every session, so the cleanup job may reclaim under it. Any other operator or
     // function leaves the policy FILTER_ONLY: that costs disk, while the read filter keeps results correct.
     private static final LowerCaseCharSequenceHashSet EXPIRY_ROW_ONLY_FUNCTIONS = new LowerCaseCharSequenceHashSet();
+    private static final int MAX_RETAINED_EXPRESSION_NODES = 16_384;
     private static final Log LOG = LogFactory.getLog(SqlCompilerImpl.class);
     // Raised from two places: once on the parsed model, where it has to win over the more general
     // cross-table rejection, and once on the optimised one, for the joins the optimiser itself
@@ -225,6 +226,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     // by compileMatViewQuery(); see captureMatViewWildcards().
     private final IntList matViewWildcards = new IntList();
     private final int maxRecompileAttempts;
+    private final int maxRetainedExpressionNodes;
     private final MemoryMARW mem = Vm.getCMARWInstance();
     private final MessageBus messageBus;
     // the columns the other reads of a view scan, see collectOtherReadDependencies()
@@ -270,6 +272,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             this.engine = engine;
             this.configuration = engine.getConfiguration();
             this.maxRecompileAttempts = configuration.getMaxSqlRecompileAttempts();
+            this.maxRetainedExpressionNodes = Math.max(MAX_RETAINED_EXPRESSION_NODES, configuration.getSqlExpressionPoolCapacity());
             this.queryBuilder = new QueryBuilder(this);
             this.ff = configuration.getFilesFacade();
             this.messageBus = engine.getMessageBus();
@@ -544,13 +547,23 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         lexer.of(sqlText);
         isSingleQueryMode = true;
 
-        compileInner(executionContext, sqlText, true);
+        try {
+            compileInner(executionContext, sqlText, true);
+        } catch (Throwable th) {
+            trimOversizedSqlNodePool();
+            throw th;
+        }
 
         // Verify all input was consumed — reject trailing content.
         // Skip in validation-only mode: handlers may return early without consuming all tokens.
         if (!executionContext.isValidationOnly()) {
             CharSequence tok = SqlUtil.fetchNext(lexer);
             if (tok != null && !isSemicolon(tok)) {
+                Misc.free(compiledQuery.getRecordCursorFactory());
+                Misc.free(compiledQuery.getOperation());
+                compiledQuery.closeAllButSelect();
+                compiledQuery.clear();
+                trimOversizedSqlNodePool();
                 throw SqlException.unexpectedToken(lexer.lastTokenPosition(), tok);
             }
         }
@@ -615,7 +628,12 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     // lexer.restart() rewinds to. A retry, in generateSelectWithRetries() or below,
                     // must re-parse this statement, not the batch's first one.
                     lexer.of(batchText, position, batchText.length());
-                    compileInner(executionContext, sqlText, true);
+                    try {
+                        compileInner(executionContext, sqlText, true);
+                    } catch (Throwable th) {
+                        trimOversizedSqlNodePool();
+                        throw th;
+                    }
 
                     // consume residual text, such as semicolon
                     goToQueryEnd();
@@ -772,7 +790,12 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     public ExecutionModel generateExecutionModel(CharSequence sqlText, SqlExecutionContext executionContext) throws SqlException {
         clear();
         lexer.of(sqlText);
-        return compileExecutionModel(executionContext, false, null, null);
+        try {
+            return compileExecutionModel(executionContext, false, null, null);
+        } catch (Throwable th) {
+            trimOversizedSqlNodePool();
+            throw th;
+        }
     }
 
     @Override
@@ -823,7 +846,12 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     ) throws SqlException {
         clear();
         lexer.of(viewSql);
-        return compileExecutionModel(executionContext, false, viewSql, dependencies);
+        try {
+            return compileExecutionModel(executionContext, false, viewSql, dependencies);
+        } catch (Throwable th) {
+            trimOversizedSqlNodePool();
+            throw th;
+        }
     }
 
     @Override
@@ -864,6 +892,21 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         return engine;
     }
 
+    @TestOnly
+    public int getForwardRefOuterJoinCacheCapacityForTesting() {
+        return optimiser.getForwardRefOuterJoinCacheCapacityForTesting();
+    }
+
+    @TestOnly
+    public long getForwardRefOuterJoinChecksForTesting() {
+        return optimiser.getForwardRefOuterJoinChecksForTesting();
+    }
+
+    @TestOnly
+    public long getFromModelLinkReadsForTesting() {
+        return optimiser.getFromModelLinkReadsForTesting();
+    }
+
     public FunctionFactoryCache getFunctionFactoryCache() {
         return functionParser.getFunctionFactoryCache();
     }
@@ -877,6 +920,136 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     @TestOnly
     public long getViewDependencyVisitCountForTesting() {
         return viewWildcardSources.getVisitCount();
+    }
+
+    @TestOnly
+    public int getIntHashSetPoolPosForTesting() {
+        return optimiser.getIntHashSetPoolPosForTesting();
+    }
+
+    @TestOnly
+    public long getJoinModelNameIndexBuildsForTesting() {
+        return optimiser.getJoinModelNameIndexBuildsForTesting();
+    }
+
+    @TestOnly
+    public int getJoinModelNameIndexCapacityForTesting() {
+        return optimiser.getJoinModelNameIndexCapacityForTesting();
+    }
+
+    @TestOnly
+    public long getJoinModelNameScansForTesting() {
+        return optimiser.getJoinModelNameScansForTesting();
+    }
+
+    @TestOnly
+    public long getKeyMoveEdgeReadsForTesting() {
+        return optimiser.getKeyMoveEdgeReadsForTesting();
+    }
+
+    @TestOnly
+    public int getLateralEquatedColumnCapacityForTesting() {
+        return optimiser.getLateralEquatedColumnCapacityForTesting();
+    }
+
+    @TestOnly
+    public long getLateralEquatedColumnScansForTesting() {
+        return optimiser.getLateralEquatedColumnScansForTesting();
+    }
+
+    @TestOnly
+    public long getNullProbeAstVisitsForTesting() {
+        return optimiser.getNullProbeAstVisitsForTesting();
+    }
+
+    @TestOnly
+    public int getNullProbeColumnIndexCapacityForTesting() {
+        return optimiser.getNullProbeColumnIndexCapacityForTesting();
+    }
+
+    @TestOnly
+    public long getNullProbeFunctionParsesForTesting() {
+        return optimiser.getNullProbeFunctionParsesForTesting();
+    }
+
+    @TestOnly
+    public long getNullRejectionChecksForTesting() {
+        return optimiser.getNullRejectionChecksForTesting();
+    }
+
+    @TestOnly
+    public long getNullRejectionConjunctScansForTesting() {
+        return optimiser.getNullRejectionConjunctScansForTesting();
+    }
+
+    @TestOnly
+    public int getNullRejectionScratchCapacityForTesting() {
+        return optimiser.getNullRejectionScratchCapacityForTesting();
+    }
+
+    @TestOnly
+    public long getOrderingEdgeApplicationsForTesting() {
+        return optimiser.getOrderingEdgeApplicationsForTesting();
+    }
+
+    @TestOnly
+    public int getOrderingEdgeCapacityForTesting() {
+        return optimiser.getOrderingEdgeCapacityForTesting();
+    }
+
+    @TestOnly
+    public int getOrderingEdgeListSizeForTesting() {
+        return optimiser.getOrderingEdgeListSizeForTesting();
+    }
+
+    @TestOnly
+    public long getOuterJoinExpressionConstraintStepsForTesting() {
+        return optimiser.getOuterJoinExpressionConstraintStepsForTesting();
+    }
+
+    @TestOnly
+    public int getOuterJoinExpressionScratchCapacityForTesting() {
+        return optimiser.getOuterJoinExpressionScratchCapacityForTesting();
+    }
+
+    @TestOnly
+    public long getOuterJoinPinCountForTesting() {
+        return optimiser.getOuterJoinPinCountForTesting();
+    }
+
+    @TestOnly
+    public int getOuterJoinPinWordCountForTesting() {
+        return optimiser.getOuterJoinPinWordCountForTesting();
+    }
+
+    @TestOnly
+    public long getScanFilterCopyResidualWalkVisitsForTesting() {
+        return codeGenerator.getScanFilterCopyResidualWalkVisitsForTesting();
+    }
+
+    @TestOnly
+    public long getScanFilterScratchCapacityForTesting() {
+        return codeGenerator.getScanFilterScratchCapacityForTesting();
+    }
+
+    @TestOnly
+    public int getScratchReferenceCountForTesting() {
+        return optimiser.getScratchReferenceCountForTesting() + codeGenerator.getScratchReferenceCountForTesting();
+    }
+
+    @TestOnly
+    public int getSqlNodePoolCapacityForTesting() {
+        return sqlNodePool.getCapacity();
+    }
+
+    @TestOnly
+    public int getSqlNodePoolPosForTesting() {
+        return sqlNodePool.getPos();
+    }
+
+    @TestOnly
+    public long getSwapJoinOrderCallsForTesting() {
+        return optimiser.getSwapJoinOrderCallsForTesting();
     }
 
     @TestOnly
@@ -938,6 +1111,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         // stays refused here exactly as it is for any other bare expression.
         parser.setAnchorAllowed(false);
         return parser.expr(lexer, (IQueryModel) null, this);
+    }
+
+    @TestOnly
+    public void setMaxSubQueryCompilesForTesting(int limit) {
+        codeGenerator.setMaxSubQueryCompilesForTesting(limit);
     }
 
     @TestOnly
@@ -3209,7 +3387,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         // view and the next next() silently nulls the field. Running here covers every retry site,
         // which all funnel through this method.
         freeUntransferredTableNameFunctions();
-        sqlNodePool.clear();
+        if (sqlNodePool.getCapacity() > maxRetainedExpressionNodes) {
+            sqlNodePool.resetCapacity();
+        } else {
+            sqlNodePool.clear();
+        }
         characterStore.clear();
         queryColumnPool.clear();
         queryModelPool.clear();
@@ -7687,6 +7869,12 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             }
         }
         return token;
+    }
+
+    private void trimOversizedSqlNodePool() {
+        if (sqlNodePool.getCapacity() > maxRetainedExpressionNodes) {
+            sqlNodePool.resetCapacity();
+        }
     }
 
     private void validateAndOptimiseInsertAsSelect(SqlExecutionContext executionContext, InsertModel model) throws SqlException {

@@ -24,12 +24,23 @@
 
 package io.questdb.griffin.engine.functions.cast;
 
-import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 
 public interface CastFunction extends UnaryFunction {
     @Override
-    default int getComplexity() {
-        return Function.addComplexity(COMPLEXITY_CAST, getArg().getComplexity());
+    default int getOwnComplexity() {
+        final int argTag = ColumnType.tagOf(getArg().getType());
+        final int resTag = ColumnType.tagOf(getType());
+        // String parsing (STRING/VARCHAR -> *) and variable-length formatting/allocation (* -> STRING/VARCHAR/BINARY/ARRAY,
+        // excluding O(1) SYMBOL -> STRING/VARCHAR lookups) do per-row parsing or sink writes, unlike fixed-width casts.
+        final boolean isVarLenParseOrFormat =
+                argTag == ColumnType.STRING
+                        || argTag == ColumnType.VARCHAR
+                        || resTag == ColumnType.BINARY
+                        || ColumnType.isArray(resTag)
+                        || ((resTag == ColumnType.STRING || resTag == ColumnType.VARCHAR)
+                        && argTag != ColumnType.SYMBOL);
+        return isVarLenParseOrFormat ? COMPLEXITY_STRING_OP : COMPLEXITY_CAST;
     }
 }

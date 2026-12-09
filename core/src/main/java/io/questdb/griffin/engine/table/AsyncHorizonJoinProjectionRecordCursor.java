@@ -34,6 +34,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.cairo.sql.async.AdaptiveDispatchLimit;
 import io.questdb.cairo.sql.async.PageFrameReduceTask;
 import io.questdb.cairo.sql.async.PageFrameSequence;
 import io.questdb.griffin.SqlException;
@@ -59,7 +60,8 @@ import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
  */
 class AsyncHorizonJoinProjectionRecordCursor implements NoRandomAccessRecordCursor {
     private static final Log LOG = LogFactory.getLog(AsyncHorizonJoinProjectionRecordCursor.class);
-    private final int defaultDispatchLimit;
+    // Sizes the in-flight page frame tasks of a read that the reader may stop early.
+    private final AdaptiveDispatchLimit dispatchLimit;
     private final boolean isMasterFiltered;
     // Positioned on the output rows; reads the collected task's frame memory.
     private final PageFrameMemoryRecord masterRecord;
@@ -86,7 +88,6 @@ class AsyncHorizonJoinProjectionRecordCursor implements NoRandomAccessRecordCurs
     private long chunkHi;
     private long chunkLo;
     private long cursor = -1;
-    private int dispatchLimit;
     private SqlExecutionContext executionContext;
     // Filtered row indexes of the current frame, followed by the slave row ids of its first rows.
     private DirectLongList filteredRows;
@@ -97,6 +98,7 @@ class AsyncHorizonJoinProjectionRecordCursor implements NoRandomAccessRecordCurs
     private PageFrameSequence<AsyncHorizonJoinProjectionAtom> frameSequence;
     private long frameTimestampAddress;
     private boolean isAllFramesActive;
+    private boolean isExhausted;
     private boolean isOpen;
     private boolean isSlaveTimeFrameCacheBuilt;
     private long masterTimestamp;
@@ -112,7 +114,8 @@ class AsyncHorizonJoinProjectionRecordCursor implements NoRandomAccessRecordCurs
             int @NotNull [] columnSources,
             int @NotNull [] columnIndexes,
             boolean isMasterFiltered,
-            int defaultDispatchLimit
+            int defaultDispatchLimit,
+            int workerCount
     ) {
         this.slaveFactories = slaveFactories;
         this.slaveCount = slaveFactories.size();
@@ -122,7 +125,7 @@ class AsyncHorizonJoinProjectionRecordCursor implements NoRandomAccessRecordCurs
         this.masterTimestampIndex = masterTimestampIndex;
         this.maxTaskRows = maxTaskRows;
         this.isMasterFiltered = isMasterFiltered;
-        this.defaultDispatchLimit = defaultDispatchLimit;
+        this.dispatchLimit = new AdaptiveDispatchLimit(defaultDispatchLimit, workerCount);
         this.matchedSlaveRecords = new ObjList<>(slaveCount);
         matchedSlaveRecords.setPos(slaveCount);
         this.nullSlaveRecords = new ObjList<>(slaveCount);
@@ -191,6 +194,7 @@ class AsyncHorizonJoinProjectionRecordCursor implements NoRandomAccessRecordCurs
     @Override
     public void close() {
         if (isOpen) {
+            Throwable cleanupFailure = null;
             try {
                 if (frameSequence != null) {
                     LOG.debug()
@@ -212,29 +216,32 @@ class AsyncHorizonJoinProjectionRecordCursor implements NoRandomAccessRecordCurs
                     // Clears the atom, which releases the time frame cursors bound to the states below.
                     frameSequence.reset();
                 }
+            } catch (Throwable th) {
+                cleanupFailure = th;
             } finally {
                 // Free the shared resources only after the workers have finished.
-                Misc.freeObjList(slaveFrameCursors);
-                Misc.freeObjListAndKeepObjects(slaveTimeFrameStates);
-                Misc.free(tailSlots);
+                cleanupFailure = Misc.freeObjListBestEffort(cleanupFailure, slaveFrameCursors);
+                cleanupFailure = Misc.freeObjListAndKeepObjectsBestEffort(cleanupFailure, slaveTimeFrameStates);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, tailSlots);
                 // The records cache symbol tables and array buffers. close() ends in clear(), so
                 // they stay reusable when the factory reopens this cursor.
-                Misc.free(masterRecord);
-                Misc.free(matchRecord);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, masterRecord);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, matchRecord);
                 frameSequence = null;
                 isOpen = false;
             }
+            CairoException.rethrowCleanupFailure(cleanupFailure);
         }
     }
 
     @Override
     public void expectLimitedIteration() {
-        // Only the limited light sorts call this, and only over a random-access base, which this
-        // cursor is not, so no plan reaches it. A LIMIT over this factory compiles to
-        // LimitRecordCursorFactory, whose cursor does not call it: dispatch stays unlimited, and
-        // close() cancels the tasks that the reader leaves unstarted. The override caps the
-        // in-flight tasks for a parent that announces a limited read.
-        dispatchLimit = defaultDispatchLimit;
+        // LimitRecordCursorFactory calls this for a LIMIT that reads the first rows of this cursor.
+        // The limited light sorts call it only over a random-access base, which this cursor is not.
+        // Without the call, dispatch stays unlimited, and close() cancels the tasks that the reader
+        // leaves unstarted. With it, the in-flight tasks start at the configured dispatch limit and
+        // grow while the parent keeps reading.
+        dispatchLimit.expectLimitedRead();
     }
 
     @Override
@@ -297,6 +304,9 @@ class AsyncHorizonJoinProjectionRecordCursor implements NoRandomAccessRecordCurs
             if (!isAllFramesActive) {
                 throw buildInterruptionException();
             }
+            if (frameLimit > -1 && frameIndex == frameLimit) {
+                isExhausted = true;
+            }
             return false;
         }
     }
@@ -325,10 +335,24 @@ class AsyncHorizonJoinProjectionRecordCursor implements NoRandomAccessRecordCurs
     }
 
     @Override
+    public void skipRows(Counter rowCount, long maxRowsAfterSkip) {
+        // The bound sizes the in-flight tasks of a limited read; the rows are skipped one by one.
+        dispatchLimit.onSkip(remainingFrameRows(), rowCount.get(), maxRowsAfterSkip);
+        NoRandomAccessRecordCursor.super.skipRows(rowCount, maxRowsAfterSkip);
+    }
+
+    @Override
     public void toTop() {
         collectCursor(false);
+        if (frameLimit > -1) {
+            // Workers skip the published tasks they have not started; the frame sequence resets
+            // the cancellation once they finish the started ones.
+            frameSequence.cancel(SqlExecutionCircuitBreaker.STATE_OK);
+        }
         frameSequence.toTop();
         frameSequence.getAtom().toTop();
+        dispatchLimit.toTop(isExhausted);
+        isExhausted = false;
         // Keep frameLimit: the frame sequence prepares for dispatch only once.
         frameIndex = -1;
         frameRowCount = 0;
@@ -407,7 +431,13 @@ class AsyncHorizonJoinProjectionRecordCursor implements NoRandomAccessRecordCurs
         prepareForDispatchConditionally();
         try {
             do {
-                cursor = frameSequence.next(dispatchLimit, isCountOnly);
+                cursor = frameSequence.next(
+                        dispatchLimit.get(
+                                frameSequence.getTaskCount(),
+                                frameSequence.getUpcomingAverageFrameRowCount(dispatchLimit.getInitialLimit())
+                        ),
+                        isCountOnly
+                );
                 if (cursor > -1) {
                     final PageFrameReduceTask task = frameSequence.getTask(cursor);
                     LOG.debug()
@@ -427,7 +457,9 @@ class AsyncHorizonJoinProjectionRecordCursor implements NoRandomAccessRecordCurs
                     frameRowCount = task.getFilteredRowCount();
                     rowPosition = 0;
                     offsetPosition = 0;
+                    final long scannedFrameRows = frameSequence.getFrameRowCount(frameIndex);
                     if (frameRowCount > 0 && frameSequence.isActive()) {
+                        dispatchLimit.onFrameCollected(frameRowCount * offsetCount, scannedFrameRows);
                         if (!isCountOnly) {
                             final PageFrameMemory frameMemory = task.getFrameMemory();
                             masterRecord.init(frameMemory);
@@ -444,6 +476,7 @@ class AsyncHorizonJoinProjectionRecordCursor implements NoRandomAccessRecordCurs
                     } else {
                         // Force reset the frame size if the frame sequence was cancelled or failed.
                         frameRowCount = 0;
+                        dispatchLimit.onFrameCollected(0, scannedFrameRows);
                         collectCursor(false);
                     }
                 } else if (cursor == -2) {
@@ -510,6 +543,15 @@ class AsyncHorizonJoinProjectionRecordCursor implements NoRandomAccessRecordCurs
         return rowPosition < frameRowCount ? (frameRowCount - rowPosition) * offsetCount - offsetPosition : 0;
     }
 
+    int getDispatchLimit() {
+        return frameSequence != null
+                ? dispatchLimit.get(
+                AdaptiveDispatchLimit.UNKNOWN_TASK_COUNT,
+                frameSequence.getUpcomingAverageFrameRowCount(dispatchLimit.getInitialLimit())
+        )
+                : dispatchLimit.get();
+    }
+
     void of(PageFrameSequence<AsyncHorizonJoinProjectionAtom> frameSequence, SqlExecutionContext executionContext) throws SqlException {
         // Assign before anything can throw so that close() can reset the sequence.
         this.frameSequence = frameSequence;
@@ -526,8 +568,9 @@ class AsyncHorizonJoinProjectionRecordCursor implements NoRandomAccessRecordCurs
         chunkHi = 0;
         filteredRows = null;
         isAllFramesActive = true;
+        isExhausted = false;
         isSlaveTimeFrameCacheBuilt = false;
-        dispatchLimit = Integer.MAX_VALUE;
+        dispatchLimit.of(Long.MAX_VALUE);
         for (int s = 0; s < slaveCount; s++) {
             final TablePageFrameCursor slaveFrameCursor = (TablePageFrameCursor) slaveFactories.getQuick(s).getPageFrameCursor(executionContext, ORDER_ASC);
             slaveFrameCursors.setQuick(s, slaveFrameCursor);

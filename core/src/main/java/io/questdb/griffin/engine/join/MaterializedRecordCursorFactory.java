@@ -75,23 +75,49 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
             boolean hasJoinBudget,
             boolean isCopiedInBatches
     ) {
+        this(configuration, base, recordSink, isStrict, hasJoinBudget, isCopiedInBatches, null);
+    }
+
+    public MaterializedRecordCursorFactory(
+            CairoConfiguration configuration,
+            RecordCursorFactory base,
+            RecordSink recordSink,
+            boolean isStrict,
+            boolean hasJoinBudget,
+            boolean isCopiedInBatches,
+            @Nullable OuterJoinNullCheck capturedOuterJoinCheck
+    ) {
         super(base.getMetadata());
+        assert isStrict || capturedOuterJoinCheck == null;
         this.base = base;
         this.isStrict = isStrict;
-        RecordArray rows = null;
+        CachedRecordArray rows = null;
+        CacheMemory nullExtendedIndexes = null;
         try {
             // The copy grows from the light join's value page, so a small base costs little memory.
             final long pageSize = configuration.getSqlHashJoinValuePageSize();
             final long maxBytes = hasJoinBudget ? Numbers.ceilPow2(pageSize) * configuration.getSqlHashJoinValueMaxPages() : Long.MAX_VALUE;
+            final long initialPageSize = Math.min(configuration.getSqlHashJoinLightValuePageSize(), pageSize);
             rows = new CachedRecordArray(
                     base.getMetadata(),
                     recordSink,
-                    Math.min(configuration.getSqlHashJoinLightValuePageSize(), pageSize),
+                    initialPageSize,
                     maxBytes,
                     isStrict
             );
-            cursor = isStrict ? new MaterializedRecordCursor(rows, maxBytes, isCopiedInBatches) : new LaxRecordCursor(rows);
+            if (capturedOuterJoinCheck != null) {
+                nullExtendedIndexes = new CacheMemory(
+                        Math.max(initialPageSize >> 4, Long.BYTES),
+                        maxBytes,
+                        true,
+                        rows.offsets
+                );
+            }
+            cursor = isStrict
+                    ? new MaterializedRecordCursor(rows, maxBytes, isCopiedInBatches, capturedOuterJoinCheck, nullExtendedIndexes)
+                    : new LaxRecordCursor(rows);
         } catch (Throwable th) {
+            Misc.free(nullExtendedIndexes, th);
             Misc.free(rows, th);
             Misc.free(this, th);
             throw th;
@@ -118,6 +144,10 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
     @Override
     public int getScanDirection() {
         return base.getScanDirection();
+    }
+
+    public boolean hasCapturedOuterJoinCheck() {
+        return cursor instanceof MaterializedRecordCursor materialized && materialized.capturedOuterJoinCheck != null;
     }
 
     @Override
@@ -153,6 +183,12 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
         return base.usesIndex();
     }
 
+    int maxNullExtendedOuterJoinIndex() {
+        return cursor instanceof MaterializedRecordCursor materialized
+                ? materialized.maxNullExtendedOuterJoinIndex()
+                : -1;
+    }
+
     @Override
     protected void _close() {
         final RecordCursorFactory base = this.base;
@@ -172,27 +208,33 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
 
     /**
      * Memory that grows as {@link MemoryCARWImpl} does and fails with a {@link CacheLimitException} when it and its
-     * sibling would together exceed {@code maxBytes}, or, unless strict, when memory runs out.
+     * sibling buffers would together exceed {@code maxBytes}, or, unless strict, when memory runs out.
      */
     private static class CacheMemory extends MemoryCARWImpl {
         private final boolean isStrict;
         private final CacheLimitException limitExceeded = new CacheLimitException();
         private final long maxBytes;
-        private CacheMemory sibling;
+        private CacheMemory nextSibling;
 
         private CacheMemory(long pageSize, long maxBytes, boolean isStrict, @Nullable CacheMemory sibling) {
             super(pageSize, Integer.MAX_VALUE, MemoryTag.NATIVE_RECORD_CHAIN);
             this.maxBytes = maxBytes;
             this.isStrict = isStrict;
             if (sibling != null) {
-                this.sibling = sibling;
-                sibling.sibling = this;
+                this.nextSibling = sibling.nextSibling;
+                sibling.nextSibling = this;
+            } else {
+                this.nextSibling = this;
             }
         }
 
         @Override
         protected long reallocateMemory(long currentBaseAddress, long currentSize, long newSize) {
-            if (newSize + sibling.size() > maxBytes) {
+            long totalSize = newSize;
+            for (CacheMemory s = nextSibling; s != this; s = s.nextSibling) {
+                totalSize += s.size();
+            }
+            if (totalSize > maxBytes) {
                 // The allocator retries an exact page count before giving up its speculative doubling.
                 throw limitExceeded;
             }
@@ -208,12 +250,15 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
     }
 
     private static class CachedRecordArray extends RecordArray {
+        private final CacheMemory offsets;
+
         private CachedRecordArray(ColumnTypes columnTypes, RecordSink recordSink, long pageSize, long maxBytes, boolean isStrict) {
             this(columnTypes, recordSink, new CacheMemory(Math.max(pageSize >> 4, Long.BYTES), maxBytes, isStrict, null), pageSize, maxBytes, isStrict);
         }
 
         private CachedRecordArray(ColumnTypes columnTypes, RecordSink recordSink, CacheMemory offsets, long pageSize, long maxBytes, boolean isStrict) {
             super(columnTypes, recordSink, new CacheMemory(pageSize, maxBytes, isStrict, offsets), offsets);
+            this.offsets = offsets;
         }
     }
 
@@ -476,17 +521,27 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
      */
     private static class MaterializedRecordCursor implements DelegatingRecordCursor {
         private static final int COPY_BATCH_ROWS = 256;
+        private final @Nullable OuterJoinNullCheck capturedOuterJoinCheck;
         private final boolean isCopiedInBatches;
         private final long maxBytes;
+        private final @Nullable CacheMemory nullExtendedIndexes;
         private final RecordArray rows;
         private RecordCursor baseCursor;
         private Record baseRecord;
         private boolean isBaseExhausted;
 
-        private MaterializedRecordCursor(RecordArray rows, long maxBytes, boolean isCopiedInBatches) {
+        private MaterializedRecordCursor(
+                RecordArray rows,
+                long maxBytes,
+                boolean isCopiedInBatches,
+                @Nullable OuterJoinNullCheck capturedOuterJoinCheck,
+                @Nullable CacheMemory nullExtendedIndexes
+        ) {
             this.rows = rows;
             this.maxBytes = maxBytes;
             this.isCopiedInBatches = isCopiedInBatches;
+            this.capturedOuterJoinCheck = capturedOuterJoinCheck;
+            this.nullExtendedIndexes = nullExtendedIndexes;
         }
 
         @Override
@@ -508,6 +563,7 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
             baseRecord = null;
             Throwable failure = Misc.freeBestEffort(null, baseCursor);
             failure = Misc.freeBestEffort(failure, rows);
+            failure = Misc.freeBestEffort(failure, nullExtendedIndexes);
             CairoException.rethrowCleanupFailure(failure);
         }
 
@@ -541,6 +597,12 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
             rows.clear();
             rows.setMemoryTracker(executionContext.getMemoryTracker());
             rows.setSymbolTableResolver(baseCursor);
+            if (nullExtendedIndexes != null) {
+                nullExtendedIndexes.close();
+                nullExtendedIndexes.setMemoryTracker(executionContext.getMemoryTracker());
+                assert capturedOuterJoinCheck != null;
+                capturedOuterJoinCheck.of();
+            }
             baseRecord = baseCursor.getRecord();
             isBaseExhausted = false;
             this.baseCursor = baseCursor;
@@ -578,7 +640,11 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
                 isBaseExhausted = true;
                 return false;
             }
+            final int nullExtendedIndex = capturedOuterJoinCheck != null ? capturedOuterJoinCheck.maxNullExtendedIndex() : -1;
             try {
+                if (nullExtendedIndexes != null) {
+                    nullExtendedIndexes.putInt(nullExtendedIndex);
+                }
                 rows.put(baseRecord);
             } catch (CacheLimitException e) {
                 throw LimitOverflowException.instance()
@@ -602,6 +668,17 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
             final boolean hasRow = rows.hasNext();
             assert hasRow;
             return true;
+        }
+
+        int maxNullExtendedOuterJoinIndex() {
+            if (nullExtendedIndexes == null) {
+                return -1;
+            }
+            final long rowIndex = rows.getNextRecordIndex() - 1;
+            final long offset = rowIndex << 2;
+            return rowIndex >= 0 && offset < nullExtendedIndexes.getAppendOffset()
+                    ? nullExtendedIndexes.getInt(offset)
+                    : -1;
         }
     }
 }

@@ -38,6 +38,7 @@ import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapKey;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.map.OrderedMap;
+import io.questdb.cairo.map.Unordered8Map;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
@@ -211,14 +212,14 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
             // that the probe translates into the build's domain, so it stays a SYMBOL key.
             assertKeys("ka.sym=kb.sym", "16=16:SYMBOL", true);
             assertKeys("ka.i=kb.i AND ka.sym=kb.sym", "16=16:SYMBOL 0=0:INT", false);
-            assertKeys("ka.str=kb.vc AND ka.ts=kb.tn", "9=10:TIMESTAMP_NS 17=18:VARCHAR", false);
+            assertKeys("ka.str=kb.vc AND ka.ts=kb.tn", "9=10:TIMESTAMP 17=18:VARCHAR", false);
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 HashJoinGroupByCandidate candidate = candidate(compiler,
                         "SELECT count(*) FROM ka LEFT JOIN kb ON ka.str=kb.vc AND ka.ts=kb.tn");
                 Assert.assertNotNull(candidate);
                 HashJoinGroupByKeys keys = candidate.getKeys();
                 Assert.assertTrue(keys.isProbeTimestampAsNanos(0));
-                Assert.assertFalse(keys.isBuildTimestampAsNanos(0));
+                Assert.assertTrue(keys.isBuildTimestampAsNanos(0));
                 Assert.assertTrue(keys.isProbeStringAsVarchar(1));
                 Assert.assertFalse(keys.isBuildStringAsVarchar(1));
             }
@@ -263,8 +264,8 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
             assertKeys("ka.dt=kb.dt", "8=8:DATE", false);
             assertKeys("ka.ts=kb.ts", "9=9:TIMESTAMP", false);
             assertKeys("ka.tn=kb.tn", "10=10:TIMESTAMP_NS", false);
-            assertKeys("ka.ts=kb.tn", "9=10:TIMESTAMP_NS", false);
-            assertKeys("ka.tn=kb.ts", "10=9:TIMESTAMP_NS", false);
+            assertKeys("ka.ts=kb.tn", "9=10:TIMESTAMP", false);
+            assertKeys("ka.tn=kb.ts", "10=9:TIMESTAMP", false);
             assertKeys("ka.ip=kb.ip", "11=11:IPv4", false);
             assertKeys("ka.u=kb.u", "12=12:UUID", false);
             assertKeys("ka.l256=kb.l256", "13=13:LONG256", false);
@@ -301,6 +302,12 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
             assertCandidate("select p.country, sum(r.energy_kwh) from r left join p on r.plant_id=p.plant_id and p.country in ('ES','IT')", true);
             assertCandidate("select p.country, sum(r.energy_kwh) from r left join p on r.plant_id=p.plant_id and r.energy_kwh > 0", false);
             assertCandidate("select p.country, sum(r.energy_kwh) from r full join p on r.plant_id=p.plant_id", false);
+            // Implied-key outer joins absorb a WHERE equality into JoinContext and must reject fused GROUP BY.
+            assertCandidate("select count() from r left join p on p.installed_kwp > 0 where r.plant_id=p.plant_id", false);
+            assertCandidate("select r.plant_id, count() from r left join p on p.installed_kwp > 0 where r.plant_id=p.plant_id group by r.plant_id", false);
+            assertCandidate("select r.plant_id, count() from p right join r on p.installed_kwp > 0 where p.plant_id=r.plant_id group by r.plant_id", false);
+            assertCandidate("select r.plant_id, count() from r left join p on true where r.plant_id=p.plant_id group by r.plant_id", false);
+            assertCandidate("select r.plant_id, count() from p right join r on p.installed_kwp > 0 where p.plant_id=r.plant_id and p.installed_kwp > 1 group by r.plant_id", false);
         });
     }
 
@@ -499,9 +506,21 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
             // The map stores the reconciled type of each key, in the join context's order.
             assertKeySinkLayout("ka.l=kb.l", "LONG");
             assertKeySinkLayout("ka.i=kb.i AND ka.l=kb.l", "LONG,INT");
-            assertKeySinkLayout("ka.str=kb.vc AND ka.ts=kb.tn", "TIMESTAMP_NS,VARCHAR");
+            assertKeySinkLayout("ka.ts=kb.tn", "TIMESTAMP");
+            assertKeySinkLayout("ka.tn=kb.ts", "TIMESTAMP");
+            assertKeySinkLayout("ka.str=kb.vc AND ka.ts=kb.tn", "TIMESTAMP,VARCHAR");
             assertKeySinkLayout("ka.i=kb.i AND ka.sym=kb.sym", "SYMBOL,INT");
             assertKeySinkLayout("ka.g=kb.g AND ka.dec=kb.dec AND ka.u=kb.u", "UUID,DECIMAL(10,2),GEOHASH(8c)");
+            // Single-key mixed TIMESTAMP/TIMESTAMP_NS stays 8-byte and qualifies for Unordered8Map.
+            for (String on : new String[]{"ka.ts=kb.tn", "ka.tn=kb.ts"}) {
+                try (SqlCompiler compiler = engine.getSqlCompiler();
+                     RecordCursorFactory probeFactory = select("SELECT * FROM ka");
+                     RecordCursorFactory buildFactory = select("SELECT * FROM kb");
+                     HashJoinGroupByMetadata metadata = keyMetadata(compiler, on, probeFactory, buildFactory, probeFactory, buildFactory)) {
+                    Assert.assertEquals(on, 1, metadata.getKeyTypes().getColumnCount());
+                    Assert.assertTrue(on, Unordered8Map.isSupportedKeyType(metadata.getKeyTypes().getColumnType(0)));
+                }
+            }
             // The INT layout reads its key off the record and stages nothing, so it has no sinks.
             for (String on : new String[]{"ka.i=kb.i", "ka.sym=kb.sym"}) {
                 try (SqlCompiler compiler = engine.getSqlCompiler();

@@ -36,7 +36,11 @@ import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordFanOut;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.cairo.sql.TailWindowCursor;
+import io.questdb.cairo.sql.TailWindowSource;
 import io.questdb.cairo.sql.async.PageFrameReduceTask;
 import io.questdb.cairo.sql.async.PageFrameReduceTaskFactory;
 import io.questdb.cairo.sql.async.PageFrameReducer;
@@ -61,21 +65,30 @@ import java.io.Closeable;
 
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.*;
 
-public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactory {
+public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactory implements TailWindowSource {
     @TestOnly
     private static volatile Runnable constructorFailureHookForTesting;
-    private static final PageFrameReducer REDUCER = AsyncFilteredRecordCursorFactory::filter;
-    private RecordCursorFactory base;
-    private AsyncFilteredRecordCursor cursor;
-    private Function filter;
+    private static final PageFrameReducer REDUCER = AsyncFilteredRecordCursorFactory::reduce;
+    private final CairoConfiguration configuration;
     private final ExpressionNode filterExpr;
-    private PageFrameSequence<AsyncFilterAtom> frameSequence;
-    private Function limitLoFunction;
     private final int limitLoPos;
     private final int maxNegativeLimit;
-    private AsyncFilteredNegativeLimitRecordCursor negativeLimitCursor;
     private final int workerCount;
+    private RecordCursorFactory base;
+    private AsyncFilteredRecordCursor cursor;
+    // counts the rows above the scan for a fan-out limit, see setFanOut()
+    private RecordFanOut fanOut;
+    // the negative LIMIT of the rows above the scan, see setFanOutLimit()
+    private Function fanOutLimitFunction;
+    private Function filter;
+    private PageFrameSequence<AsyncFilterAtom> frameSequence;
+    private boolean isTailWindowArmed;
+    private Function limitLoFunction;
+    private AsyncFilteredNegativeLimitRecordCursor negativeLimitCursor;
     private DirectLongList negativeLimitRows;
+    private AsyncTailWindowRecordCursor openedTailWindowCursor;
+    private AsyncTailWindowRecordCursor tailWindowCursor;
+    private long tailWindowNeed;
 
     public AsyncFilteredRecordCursorFactory(
             @NotNull CairoEngine engine,
@@ -98,6 +111,7 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
             constructorFailureHook.run();
         }
         assert !(base instanceof AsyncFilteredRecordCursorFactory);
+        this.configuration = configuration;
         this.base = base;
         this.filter = filter;
         this.filterExpr = filterExpr;
@@ -120,8 +134,8 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
         final int maxNegativeLimit;
         boolean isPerWorkerFiltersOwned = true;
         try {
-            cursor = new AsyncFilteredRecordCursor(configuration, filter, base.getScanDirection());
-            negativeLimitCursor = new AsyncFilteredNegativeLimitRecordCursor(configuration, base.getScanDirection());
+            cursor = new AsyncFilteredRecordCursor(configuration, filter, base.getScanDirection(), workerCount);
+            negativeLimitCursor = new AsyncFilteredNegativeLimitRecordCursor(configuration, base.getScanDirection(), workerCount);
             final int columnCount = base.getMetadata().getColumnCount();
             final IntList columnTypes = new IntList(columnCount);
             for (int i = 0; i < columnCount; i++) {
@@ -169,8 +183,28 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
     }
 
     @Override
+    public void armTailWindow(long need) {
+        this.isTailWindowArmed = true;
+        this.tailWindowNeed = need;
+        this.openedTailWindowCursor = null;
+    }
+
+    @Override
     public void changePageFrameSizes(int minRows, int maxRows) {
         base.changePageFrameSizes(minRows, maxRows);
+    }
+
+    @Override
+    public @Nullable TailWindowCursor consumeOpenedTailWindowCursor() {
+        final TailWindowCursor opened = this.openedTailWindowCursor;
+        this.openedTailWindowCursor = null;
+        return opened;
+    }
+
+    @Override
+    public void disarmTailWindow() {
+        this.isTailWindowArmed = false;
+        this.tailWindowNeed = 0;
     }
 
     @Override
@@ -193,8 +227,21 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
         // Consult the breaker at open, so a scan over an empty table still observes cancellation.
         executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+        // Only the read of a fan-out limit counts the rows above the scan, see AsyncFilterFanOut. A read that
+        // failed to open left its limit behind, as it cleared no state, so every read sets its own.
+        final AsyncFilterAtom atom = frameSequence.getAtom();
+        atom.setFanOutRowLimit(0);
         long rowsRemaining;
         int baseOrder = base.getScanDirection() == SCAN_DIRECTION_BACKWARD ? ORDER_DESC : ORDER_ASC;
+        if (isTailWindowArmed) {
+            assert limitLoFunction == null && fanOutLimitFunction == null;
+            // Allocate tailWindowCursor before execute() so an OOM cannot leave frameSequence open
+            // and leak its TableReader.
+            final AsyncTailWindowRecordCursor twCursor = getTailWindowCursor();
+            twCursor.of(execute(executionContext, null, reverse(baseOrder)), tailWindowNeed);
+            openedTailWindowCursor = twCursor;
+            return twCursor;
+        }
         final int order;
         if (limitLoFunction != null) {
             limitLoFunction.init(frameSequence.getSymbolTableSource(), executionContext);
@@ -216,6 +263,17 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
                 rowsRemaining = -rowsRemaining;
             }
         } else {
+            if (fanOut != null) {
+                final long fanOutRowLimit = getFanOutRowLimit(fanOutLimitFunction, frameSequence.getSymbolTableSource(), executionContext, maxNegativeLimit);
+                if (fanOutRowLimit > 0) {
+                    // Allocate negativeLimitRows before execute() so an OOM cannot leave frameSequence open
+                    // and leak its TableReader or worker fan-out buffers.
+                    final DirectLongList rows = getNegativeLimitRows();
+                    atom.setFanOutRowLimit(fanOutRowLimit);
+                    negativeLimitCursor.of(execute(executionContext, null, reverse(baseOrder)), fanOutRowLimit, rows, fanOut);
+                    return negativeLimitCursor;
+                }
+            }
             rowsRemaining = Long.MAX_VALUE;
             order = baseOrder;
         }
@@ -227,15 +285,56 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
             if (rowsRemaining < 0 || rowsRemaining > maxNegativeLimit) {
                 throw SqlException.position(limitLoPos).put("absolute LIMIT value is too large, maximum allowed value: ").put(maxNegativeLimit);
             }
-            if (negativeLimitRows == null) {
-                negativeLimitRows = new DirectLongList(maxNegativeLimit, MemoryTag.NATIVE_OFFLOAD);
-            }
-            negativeLimitCursor.of(execute(executionContext, null, order), rowsRemaining, negativeLimitRows);
+            // Allocate negativeLimitRows before execute() so an OOM cannot leave frameSequence open.
+            final DirectLongList rows = getNegativeLimitRows();
+            negativeLimitCursor.of(execute(executionContext, null, order), rowsRemaining, rows, null);
             return negativeLimitCursor;
         }
 
         cursor.of(execute(executionContext, null, order), rowsRemaining);
         return cursor;
+    }
+
+    /**
+     * Returns the number of page frame tasks that the open cursor may keep in flight when it
+     * fetches its next frame.
+     */
+    @TestOnly
+    public int getDispatchLimit() {
+        return cursor.getDispatchLimit();
+    }
+
+    /**
+     * Returns the number of page frame tasks that the open negative LIMIT cursor may keep in flight when it
+     * fetches its next frame.
+     */
+    @TestOnly
+    public int getNegativeLimitDispatchLimit() {
+        return negativeLimitCursor.getDispatchLimit();
+    }
+
+    /**
+     * Returns the page frames that the open cursor dispatches, once it has fetched its first frame.
+     */
+    @TestOnly
+    public int getFrameCount() {
+        return frameSequence.getFrameCount();
+    }
+
+    /**
+     * Returns the number of page frame tasks dispatched by the open cursor.
+     */
+    @TestOnly
+    public int getDispatchedTaskCount() {
+        return frameSequence.getDispatchedTaskCount();
+    }
+
+    /**
+     * Returns the rows of the given page frame of the open cursor, once it has fetched its first frame.
+     */
+    @TestOnly
+    public long getFrameRowCount(int frameIndex) {
+        return frameSequence.getFrameRowCount(frameIndex);
     }
 
     @Override
@@ -271,7 +370,20 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
 
     @Override
     public void halfClose() {
-        halfClose(frameSequence, cursor, negativeLimitCursor);
+        // A parent that steals the filter drops this factory. supportsFilterStealing() rules out the LIMIT,
+        // and no parent that steals takes the filter of the first table of a level with UNNEST, the only one
+        // with a fan-out limit, see SqlCodeGenerator.attachUnnestFanOut().
+        assert fanOutLimitFunction == null;
+        Throwable failure = halfCloseBestEffort(null, frameSequence, cursor, negativeLimitCursor);
+        failure = freeRecordsBestEffort(failure, tailWindowCursor);
+        CairoException.rethrowCleanupFailure(failure);
+    }
+
+    /**
+     * Returns true when the factory holds a fan-out limit that waits for its fan-out, see setFanOutLimit().
+     */
+    public boolean hasFanOutLimit() {
+        return fanOutLimitFunction != null;
     }
 
     @Override
@@ -282,6 +394,22 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
     @Override
     public boolean implementsLimit() {
         return limitLoFunction != null;
+    }
+
+    /**
+     * Makes the page frames of a read that a parent may stop early, as a LIMIT above announces with
+     * RecordCursor#expectLimitedIteration(), start at cairo.sql.page.frame.ramp.start.rows rows and
+     * ramp up to their regular size, see PageFrameCursor#rampUpFrameSizes(int). SqlCodeGenerator
+     * calls it for the scan ahead of a RIGHT or FULL join, which takes no LIMIT of its own.
+     * <p>
+     * Skipped when the base produces metadata-only covering-index page frames
+     * ({@code !base.producesMaterializedPageFrames()}): those cursors do not ramp frame sizes and
+     * require all frames to be listed and their posting readers frozen before decode starts.
+     */
+    public void rampUpLimitedReads() {
+        if (base.producesMaterializedPageFrames()) {
+            cursor.rampUpLimitedReads();
+        }
     }
 
     @Override
@@ -297,9 +425,37 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
         return true;
     }
 
+    /**
+     * Hands over the rows above the scan that the fan-out limit counts, see setFanOutLimit(), and a copy of
+     * them for each worker, which the atom takes over: the workers count the rows of their frames with them,
+     * see AsyncFilterFanOut. Without copies, the query thread counts the rows of the frames that it collects.
+     */
+    public void setFanOut(RecordFanOut fanOut, @Nullable AsyncFilterFanOut workerFanOut) {
+        assert fanOutLimitFunction != null;
+        this.fanOut = fanOut;
+        setWorkerFanOut(frameSequence.getAtom(), workerFanOut, base);
+    }
+
+    /**
+     * Takes over the LIMIT of the rows above the scan, for a factory without a LIMIT of its own. Once
+     * setFanOut() hands over the rows above, a negative LIMIT makes the scan collect its last rows until they
+     * return the LIMIT rows above, see AsyncFilteredNegativeLimitRecordCursor, and the Limit above takes the
+     * last rows of those. Without a fan-out, or with a NULL, a positive, or a negative LIMIT beyond
+     * cairo.sql.max.negative.limit, the scan reads every row.
+     */
+    public void setFanOutLimit(@Nullable Function fanOutLimitFunction) {
+        assert limitLoFunction == null || fanOutLimitFunction == null;
+        this.fanOutLimitFunction = fanOutLimitFunction;
+    }
+
     @Override
     public boolean supportsFilterStealing() {
         return limitLoFunction == null;
+    }
+
+    @Override
+    public boolean supportsTailWindow() {
+        return limitLoFunction == null && fanOutLimitFunction == null && base.supportsReversePageFrameCursor();
     }
 
     @Override
@@ -337,6 +493,11 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
         } else {
             rowsRemaining = Long.MAX_VALUE;
             order = baseOrder;
+            final long fanOutRowLimit = getFanOutRowLimitForPlan(fanOut, fanOutLimitFunction, frameSequence.getSymbolTableSource(), sink, maxNegativeLimit);
+            if (fanOutRowLimit > 0) {
+                sink.attr("fan-out limit").val(fanOutRowLimit);
+                order = reverse(baseOrder);
+            }
         }
         if (rowsRemaining != Long.MAX_VALUE) {
             sink.attr("limit").val(rowsRemaining);
@@ -360,6 +521,48 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
     @TestOnly
     public static void setConstructorFailureHookForTesting(@Nullable Runnable hook) {
         constructorFailureHookForTesting = hook;
+    }
+
+    // Returns the rows above the scan that a negative fan-out limit asks for, or 0 when the scan reads every
+    // row: a NULL or a positive LIMIT, which the Limit above stops through the factories above, or a negative
+    // one beyond cairo.sql.max.negative.limit, the size of the buffer of the rows the scan keeps.
+    static long getFanOutRowLimit(
+            Function fanOutLimitFunction,
+            SymbolTableSource symbolTableSource,
+            SqlExecutionContext executionContext,
+            int maxNegativeLimit
+    ) throws SqlException {
+        fanOutLimitFunction.init(symbolTableSource, executionContext);
+        final long limit = fanOutLimitFunction.getLong(null);
+        return limit < 0 && limit != Numbers.LONG_NULL && limit >= -maxNegativeLimit ? -limit : 0;
+    }
+
+    // getFanOutRowLimit() for the plan, which shows no fan-out limit for a LIMIT that does not evaluate yet,
+    // such as an unset bind variable
+    static long getFanOutRowLimitForPlan(
+            @Nullable RecordFanOut fanOut,
+            Function fanOutLimitFunction,
+            SymbolTableSource symbolTableSource,
+            PlanSink sink,
+            int maxNegativeLimit
+    ) {
+        if (fanOut == null) {
+            return 0;
+        }
+        try {
+            return getFanOutRowLimit(fanOutLimitFunction, symbolTableSource, sink.getExecutionContext(), maxNegativeLimit);
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    // Hands the copies that the workers count the rows above the scan with over to the atom, with the order of the
+    // scan, see setFanOut()
+    static void setWorkerFanOut(AsyncFilterAtom atom, @Nullable AsyncFilterFanOut workerFanOut, RecordCursorFactory base) {
+        if (workerFanOut != null) {
+            workerFanOut.setDescendingOrder(base.getScanDirection() == SCAN_DIRECTION_BACKWARD);
+        }
+        atom.setFanOut(workerFanOut);
     }
 
     private static void filter(
@@ -436,6 +639,25 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
         CairoException.rethrowCleanupFailure(halfCloseBestEffort(null, frameSequence, cursor, negativeLimitCursor));
     }
 
+    private static Throwable freeRecordsBestEffort(
+            Throwable cleanupFailure,
+            @Nullable RecordFreer recordFreer
+    ) {
+        if (recordFreer != null) {
+            try {
+                recordFreer.freeRecords();
+            } catch (Throwable th) {
+                if (cleanupFailure == null) {
+                    return th;
+                }
+                if (cleanupFailure != th) {
+                    cleanupFailure.addSuppressed(th);
+                }
+            }
+        }
+        return cleanupFailure;
+    }
+
     private static Throwable halfCloseBestEffort(
             Throwable cleanupFailure,
             @Nullable Closeable frameSequence,
@@ -443,29 +665,23 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
             @Nullable RecordFreer negativeLimitCursor
     ) {
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, frameSequence);
-        if (cursor != null) {
-            try {
-                cursor.freeRecords();
-            } catch (Throwable th) {
-                if (cleanupFailure == null) {
-                    cleanupFailure = th;
-                } else if (cleanupFailure != th) {
-                    cleanupFailure.addSuppressed(th);
-                }
-            }
-        }
-        if (negativeLimitCursor != null) {
-            try {
-                negativeLimitCursor.freeRecords();
-            } catch (Throwable th) {
-                if (cleanupFailure == null) {
-                    cleanupFailure = th;
-                } else if (cleanupFailure != th) {
-                    cleanupFailure.addSuppressed(th);
-                }
-            }
-        }
+        cleanupFailure = freeRecordsBestEffort(cleanupFailure, cursor);
+        cleanupFailure = freeRecordsBestEffort(cleanupFailure, negativeLimitCursor);
         return cleanupFailure;
+    }
+
+    // Filters the frame, then counts the rows above the scan for the rows that the filter kept, when the read
+    // counts them, see AsyncFilterFanOut.
+    private static void reduce(
+            int workerId,
+            @NotNull PageFrameMemoryRecord record,
+            @NotNull PageFrameReduceTask task,
+            @NotNull SqlExecutionCircuitBreaker circuitBreaker,
+            @Nullable PageFrameSequence<?> stealingFrameSequence
+    ) {
+        filter(workerId, record, task, circuitBreaker, stealingFrameSequence);
+        final boolean owner = stealingFrameSequence != null && stealingFrameSequence == task.getFrameSequence();
+        task.getFrameSequence(AsyncFilterAtom.class).getAtom().countFanOut(workerId, owner, record, task, circuitBreaker);
     }
 
     /**
@@ -491,17 +707,39 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
         this.negativeLimitCursor = null;
         final DirectLongList negativeLimitRows = this.negativeLimitRows;
         this.negativeLimitRows = null;
+        final AsyncTailWindowRecordCursor tailWindowCursor = this.tailWindowCursor;
+        this.tailWindowCursor = null;
+        this.openedTailWindowCursor = null;
         // The generator hands the LIMIT advice function over on construction and keeps no
         // reference, so this factory is its only owner. Nothing freed it before, which leaked
         // any LIMIT bound holding native memory on every successful compile.
         final Function limitLoFunction = this.limitLoFunction;
         this.limitLoFunction = null;
+        final Function fanOutLimitFunction = this.fanOutLimitFunction;
+        this.fanOutLimitFunction = null;
+        fanOut = null;
 
         Throwable cleanupFailure = Misc.freeBestEffort(null, base);
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, negativeLimitRows);
         cleanupFailure = halfCloseBestEffort(cleanupFailure, frameSequence, cursor, negativeLimitCursor);
+        cleanupFailure = freeRecordsBestEffort(cleanupFailure, tailWindowCursor);
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, filter);
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, limitLoFunction);
+        cleanupFailure = Misc.freeBestEffort(cleanupFailure, fanOutLimitFunction);
         CairoException.rethrowCleanupFailure(cleanupFailure);
+    }
+
+    private DirectLongList getNegativeLimitRows() {
+        if (negativeLimitRows == null) {
+            negativeLimitRows = new DirectLongList(maxNegativeLimit, MemoryTag.NATIVE_OFFLOAD);
+        }
+        return negativeLimitRows;
+    }
+
+    private AsyncTailWindowRecordCursor getTailWindowCursor() {
+        if (tailWindowCursor == null) {
+            tailWindowCursor = new AsyncTailWindowRecordCursor(configuration, base.getScanDirection(), workerCount);
+        }
+        return tailWindowCursor;
     }
 }

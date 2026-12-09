@@ -33,13 +33,18 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TimestampDriver;
+import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.vm.api.MemoryCR;
 import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RowCursor;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.Misc;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.CreateTableTestUtils;
 import io.questdb.test.tools.TestUtils;
@@ -176,6 +181,126 @@ public class TableReaderReloadTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testReloadLeavesColumnMemoryOfClosedPartitionInPlace() throws Exception {
+        // Dropping c moves every column after it one slot left. The reload does not touch the closed
+        // partition; each column reopens in the memory left in its new slot and opens its index
+        // readers lazily on lookup.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, c INT, a INT, v VARCHAR, s SYMBOL INDEX TYPE POSTING) " +
+                    "TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO t VALUES ('2024-01-01T12:00:00', 1, 2, 'abc', 'x'), ('2024-01-02T12:00:00', 3, 4, 'def', 'y')");
+            try (TableReader reader = newOffPoolReader(configuration, "t")) {
+                final int c = reader.getMetadata().getColumnIndex("c");
+                final int a = reader.getMetadata().getColumnIndex("a");
+                final int v = reader.getMetadata().getColumnIndex("v");
+                final int s = reader.getMetadata().getColumnIndex("s");
+                reader.openPartition(0);
+                final int base = reader.getColumnBase(0);
+                final MemoryCR cData = reader.getColumn(TableReader.getPrimaryColumnIndex(base, c));
+                final MemoryCR aData = reader.getColumn(TableReader.getPrimaryColumnIndex(base, a));
+                final MemoryCR vData = reader.getColumn(TableReader.getPrimaryColumnIndex(base, v));
+                final MemoryCR vAux = reader.getColumn(TableReader.getPrimaryColumnIndex(base, v) + 1);
+                final IndexReader sBwd = reader.getIndexReader(0, s, IndexReader.DIR_BACKWARD);
+                final IndexReader sFwd = reader.getIndexReader(0, s, IndexReader.DIR_FORWARD);
+                reader.closePartitionByIndex(0);
+
+                execute("ALTER TABLE t DROP COLUMN c");
+                Assert.assertTrue(reader.reload());
+
+                // the reload moves none of the closed partition's column memory
+                Assert.assertSame(cData, reader.getColumn(TableReader.getPrimaryColumnIndex(base, c)));
+                Assert.assertSame(aData, reader.getColumn(TableReader.getPrimaryColumnIndex(base, a)));
+                Assert.assertSame(vData, reader.getColumn(TableReader.getPrimaryColumnIndex(base, v)));
+                Assert.assertSame(vAux, reader.getColumn(TableReader.getPrimaryColumnIndex(base, v) + 1));
+
+                // a maps its file into c's memory, v its data vector into a's, and s into v's data vector;
+                // reopening the partition does not eagerly open index readers
+                reader.openPartition(0);
+                Assert.assertSame(cData, reader.getColumn(TableReader.getPrimaryColumnIndex(base, a - 1)));
+                Assert.assertSame(aData, reader.getColumn(TableReader.getPrimaryColumnIndex(base, v - 1)));
+                Assert.assertSame(vData, reader.getColumn(TableReader.getPrimaryColumnIndex(base, s - 1)));
+                Assert.assertFalse(sBwd.isOpen());
+                Assert.assertFalse(sFwd.isOpen());
+                TestUtils.assertReader(
+                        """
+                                ts\ta\tv\ts
+                                2024-01-01T12:00:00.000000Z\t2\tabc\tx
+                                2024-01-02T12:00:00.000000Z\t4\tdef\ty
+                                """,
+                        reader,
+                        sink
+                );
+                Assert.assertEquals("0", indexRowIds(reader, 0, s - 1, IndexReader.DIR_BACKWARD));
+                Assert.assertEquals("0", indexRowIds(reader, 0, s - 1, IndexReader.DIR_FORWARD));
+            }
+        });
+    }
+
+    @Test
+    public void testReloadReplacesStandInIndexReaderOncePartitionHasColumn() throws Exception {
+        // b comes after the data, so the first partition lacks it and its index lookups go through stand-in readers
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, a SYMBOL INDEX TYPE POSTING) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO t VALUES ('2024-01-01T12:00:00', 'x'), ('2024-01-02T12:00:00', 'x')");
+            execute("ALTER TABLE t ADD COLUMN b SYMBOL INDEX TYPE BITMAP");
+            try (TableReader reader = newOffPoolReader(configuration, "t")) {
+                final int b = reader.getMetadata().getColumnIndex("b");
+                reader.openPartition(0);
+                final IndexReader standInBwd = reader.getIndexReader(0, b, IndexReader.DIR_BACKWARD);
+                final IndexReader standInFwd = reader.getIndexReader(0, b, IndexReader.DIR_FORWARD);
+                // every row of the partition reads NULL in b, through the same stand-ins on each lookup
+                Assert.assertEquals("0", indexRowIds(reader, 0, b, IndexReader.DIR_BACKWARD, null));
+                Assert.assertEquals("0", indexRowIds(reader, 0, b, IndexReader.DIR_FORWARD, null));
+                Assert.assertSame(standInBwd, reader.getIndexReader(0, b, IndexReader.DIR_BACKWARD));
+                Assert.assertSame(standInFwd, reader.getIndexReader(0, b, IndexReader.DIR_FORWARD));
+
+                // the row before the partition's only row rewrites the partition, which has b from then on
+                execute("INSERT INTO t VALUES ('2024-01-01T06:00:00', 'y', 'x')");
+                Assert.assertTrue(reader.reload());
+                reader.openPartition(0);
+
+                Assert.assertNotSame(standInBwd, reader.getIndexReader(0, b, IndexReader.DIR_BACKWARD));
+                Assert.assertNotSame(standInFwd, reader.getIndexReader(0, b, IndexReader.DIR_FORWARD));
+                Assert.assertEquals("0", indexRowIds(reader, 0, b, IndexReader.DIR_BACKWARD));
+                Assert.assertEquals("0", indexRowIds(reader, 0, b, IndexReader.DIR_FORWARD));
+                Assert.assertEquals("1", indexRowIds(reader, 0, b, IndexReader.DIR_BACKWARD, null));
+                Assert.assertEquals("1", indexRowIds(reader, 0, b, IndexReader.DIR_FORWARD, null));
+            }
+        });
+    }
+
+    @Test
+    public void testReloadReusesIndexReadersOfOpenPartitionOnAppend() throws Exception {
+        // Growing the active open partition in-place (reloadColumnFiles) keeps and reuses its index readers.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, a SYMBOL INDEX TYPE POSTING, b SYMBOL INDEX TYPE BITMAP) " +
+                    "TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO t VALUES ('2024-01-01T12:00:00', 'x', 'x')");
+            try (TableReader reader = newOffPoolReader(configuration, "t")) {
+                final int a = reader.getMetadata().getColumnIndex("a");
+                final int b = reader.getMetadata().getColumnIndex("b");
+                reader.openPartition(0);
+                final IndexReader aBwd = reader.getIndexReader(0, a, IndexReader.DIR_BACKWARD);
+                final IndexReader aFwd = reader.getIndexReader(0, a, IndexReader.DIR_FORWARD);
+                final IndexReader bBwd = reader.getIndexReader(0, b, IndexReader.DIR_BACKWARD);
+                final IndexReader bFwd = reader.getIndexReader(0, b, IndexReader.DIR_FORWARD);
+
+                execute("INSERT INTO t VALUES ('2024-01-01T13:00:00', 'x', 'x')");
+                Assert.assertTrue(reader.reload());
+
+                Assert.assertSame(aBwd, reader.getIndexReader(0, a, IndexReader.DIR_BACKWARD));
+                Assert.assertSame(aFwd, reader.getIndexReader(0, a, IndexReader.DIR_FORWARD));
+                Assert.assertSame(bBwd, reader.getIndexReader(0, b, IndexReader.DIR_BACKWARD));
+                Assert.assertSame(bFwd, reader.getIndexReader(0, b, IndexReader.DIR_FORWARD));
+                Assert.assertEquals("1 0", indexRowIds(reader, 0, a, IndexReader.DIR_BACKWARD));
+                Assert.assertEquals("0 1", indexRowIds(reader, 0, a, IndexReader.DIR_FORWARD));
+                Assert.assertEquals("1 0", indexRowIds(reader, 0, b, IndexReader.DIR_BACKWARD));
+                Assert.assertEquals("0 1", indexRowIds(reader, 0, b, IndexReader.DIR_FORWARD));
+            }
+        });
+    }
+
+    @Test
     public void testReloadTruncateByDay() {
         testReloadAfterTruncate(PartitionBy.DAY, 3000000000L, false);
     }
@@ -243,6 +368,30 @@ public class TableReaderReloadTest extends AbstractCairoTest {
         } catch (InterruptedException e) {
             throw new AssertionError(e);
         }
+    }
+
+    private static String indexRowIds(TableReader reader, int partitionIndex, int columnIndex, int direction) {
+        return indexRowIds(reader, partitionIndex, columnIndex, direction, "x");
+    }
+
+    // the row ids of the partition that the column's index finds for the symbol, null for NULL
+    private static String indexRowIds(TableReader reader, int partitionIndex, int columnIndex, int direction, String symbol) {
+        final int key = TableUtils.toIndexKey(reader.getSymbolMapReader(columnIndex).keyOf(symbol));
+        final StringSink rowIds = new StringSink();
+        // bounded by the partition's last row: a stand-in reader answers NULL with every row id up to the bound
+        final long maxRowId = reader.getPartitionRowCount(partitionIndex) - 1;
+        final RowCursor cursor = reader.getIndexReader(partitionIndex, columnIndex, direction).getCursor(key, 0, maxRowId);
+        try {
+            while (cursor.hasNext()) {
+                if (rowIds.length() > 0) {
+                    rowIds.put(' ');
+                }
+                rowIds.put(cursor.next());
+            }
+        } finally {
+            Misc.free(cursor);
+        }
+        return rowIds.toString();
     }
 
     private static long readColumnVersionFileVersion(TableToken token) {

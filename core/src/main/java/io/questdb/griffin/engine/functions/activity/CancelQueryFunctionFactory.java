@@ -35,8 +35,8 @@ import io.questdb.griffin.QueryRegistry;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.IntList;
-import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class CancelQueryFunctionFactory implements FunctionFactory {
@@ -62,7 +62,7 @@ public class CancelQueryFunctionFactory implements FunctionFactory {
         return new Func(sqlExecutionContext.getCairoEngine().getQueryRegistry(), args.getQuick(0), position);
     }
 
-    private static class Func extends BooleanFunction {
+    private static class Func extends BooleanFunction implements UnaryFunction {
         private final int position;
         private final Function queryIdFunc;
         private final QueryRegistry queryRegistry;
@@ -75,8 +75,8 @@ public class CancelQueryFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public void close() {
-            Misc.free(queryIdFunc);
+        public Function getArg() {
+            return queryIdFunc;
         }
 
         @Override
@@ -95,8 +95,33 @@ public class CancelQueryFunctionFactory implements FunctionFactory {
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
-            super.init(symbolTableSource, executionContext);
+            UnaryFunction.super.init(symbolTableSource, executionContext);
             this.executionContext = executionContext;
+        }
+
+        @Override
+        public boolean isConstant() {
+            return false;
+        }
+
+        @Override
+        public boolean isEquivalentTo(Function other) {
+            return this == other;
+        }
+
+        @Override
+        public boolean isRuntimeConstant() {
+            return false;
+        }
+
+        @Override
+        public boolean isStableWithinExecution() {
+            return false;
+        }
+
+        @Override
+        public boolean isThreadSafe() {
+            return false;
         }
 
         @Override

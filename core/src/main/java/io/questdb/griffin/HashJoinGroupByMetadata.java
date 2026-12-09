@@ -41,6 +41,7 @@ import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.QueryColumn;
 import io.questdb.std.BitSet;
 import io.questdb.std.BytecodeAssembler;
+import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -112,6 +113,19 @@ public final class HashJoinGroupByMetadata implements Closeable {
             IntList probeBaseColumns,
             RecordMetadata buildMetadata,
             IntList buildBaseColumns
+    ) throws SqlException {
+        this(configuration, asm, candidate, probeMetadata, probeBaseColumns, buildMetadata, buildBaseColumns, null);
+    }
+
+    public HashJoinGroupByMetadata(
+            CairoConfiguration configuration,
+            BytecodeAssembler asm,
+            HashJoinGroupByCandidate candidate,
+            RecordMetadata probeMetadata,
+            IntList probeBaseColumns,
+            RecordMetadata buildMetadata,
+            IntList buildBaseColumns,
+            @Nullable IntHashSet elidedPostJoinOriginIds
     ) throws SqlException {
         if (probeBaseColumns.size() != probeMetadata.getColumnCount()
                 || buildBaseColumns.size() != buildMetadata.getColumnCount()) {
@@ -189,13 +203,46 @@ public final class HashJoinGroupByMetadata implements Closeable {
             buildKeySinkClass = RecordSinkFactory.getInstanceClass(configuration, asm, buildMetadata,
                     buildKeyFilter, null, null, buildKeySymbolAsString, buildKeyStringAsVarchar, buildKeyTimestampAsNanos);
         }
-        joinedMetadata = new JoinRecordMetadata(configuration,
-                probeColumnCount + candidate.getRequiredBuildColumns().size());
+        final ObjList<ExpressionNode> candidatePostJoinFilters = candidate.getResolvedPostJoinFilters();
+        final ObjList<ExpressionNode> activePostJoinFilters;
+        if (elidedPostJoinOriginIds != null && candidatePostJoinFilters.size() > 0) {
+            activePostJoinFilters = new ObjList<>(candidatePostJoinFilters.size());
+            for (int i = 0, n = candidatePostJoinFilters.size(); i < n; i++) {
+                final ExpressionNode f = candidatePostJoinFilters.getQuick(i);
+                if (f.scanFilterOriginId > 0 && elidedPostJoinOriginIds.contains(f.scanFilterOriginId)) {
+                    continue;
+                }
+                activePostJoinFilters.add(f);
+            }
+        } else {
+            activePostJoinFilters = candidatePostJoinFilters;
+        }
+        final RecordMetadata resolved = candidate.getResolvedMetadata();
+        final IntList required;
+        if (activePostJoinFilters.size() < candidatePostJoinFilters.size()) {
+            final IntHashSet usedBuildBaseColumns = new IntHashSet();
+            for (int i = 0, n = candidate.getResolvedColumns().size(); i < n; i++) {
+                collectReferencedBuildColumns(candidate.getResolvedColumns().getQuick(i).getAst(), candidate, resolved, usedBuildBaseColumns);
+            }
+            for (int i = 0, n = activePostJoinFilters.size(); i < n; i++) {
+                collectReferencedBuildColumns(activePostJoinFilters.getQuick(i), candidate, resolved, usedBuildBaseColumns);
+            }
+            final IntList candidateRequired = candidate.getRequiredBuildColumns();
+            required = new IntList(usedBuildBaseColumns.size());
+            for (int i = 0, n = candidateRequired.size(); i < n; i++) {
+                final int baseCol = candidateRequired.getQuick(i);
+                if (usedBuildBaseColumns.contains(baseCol)) {
+                    required.add(baseCol);
+                }
+            }
+        } else {
+            required = candidate.getRequiredBuildColumns();
+        }
+        joinedMetadata = new JoinRecordMetadata(configuration, probeColumnCount + required.size());
         try {
             for (int i = 0; i < probeColumnCount; i++) {
                 joinedMetadata.add(candidate.getProbeModel().getName(), copyColumn(probeMetadata, i, probeMetadata.isSymbolTableStatic(i)));
             }
-            IntList required = candidate.getRequiredBuildColumns();
             for (int i = 0; i < required.size(); i++) {
                 int column = requireColumn(buildBaseColumns, required.getQuick(i));
                 buildColumns.add(column);
@@ -210,7 +257,6 @@ public final class HashJoinGroupByMetadata implements Closeable {
                 joinedMetadata.add(candidate.getBuildModel().getName(), metadata);
             }
             IntList resolvedToJoined = new IntList();
-            RecordMetadata resolved = candidate.getResolvedMetadata();
             for (int i = 0; i < resolved.getColumnCount(); i++) {
                 int baseColumn = candidate.getBaseColumnIndex(i);
                 boolean isBuildColumn = candidate.isBuildColumn(i);
@@ -231,8 +277,8 @@ public final class HashJoinGroupByMetadata implements Closeable {
                 columns.add(QueryColumn.FACTORY.newInstance().of(column.getAlias(),
                         remap(column.getAst(), resolved, resolvedToJoined, joinedMetadata)));
             }
-            for (int i = 0; i < candidate.getResolvedPostJoinFilters().size(); i++) {
-                ExpressionNode filter = remap(candidate.getResolvedPostJoinFilters().getQuick(i), resolved, resolvedToJoined, joinedMetadata);
+            for (int i = 0; i < activePostJoinFilters.size(); i++) {
+                ExpressionNode filter = remap(activePostJoinFilters.getQuick(i), resolved, resolvedToJoined, joinedMetadata);
                 if (postJoinFilter == null) {
                     postJoinFilter = filter;
                 } else {
@@ -418,6 +464,28 @@ public final class HashJoinGroupByMetadata implements Closeable {
                 symbolAsString, stringAsVarchar, timestampAsNanos);
     }
 
+    private static void collectReferencedBuildColumns(
+            @Nullable ExpressionNode node,
+            HashJoinGroupByCandidate candidate,
+            RecordMetadata resolved,
+            IntHashSet out
+    ) {
+        if (node == null) {
+            return;
+        }
+        if (node.type == ExpressionNode.LITERAL) {
+            final int index = resolved.getColumnIndexQuiet(node.token);
+            if (index >= 0 && candidate.isBuildColumn(index)) {
+                out.add(candidate.getBaseColumnIndex(index));
+            }
+        }
+        collectReferencedBuildColumns(node.lhs, candidate, resolved, out);
+        collectReferencedBuildColumns(node.rhs, candidate, resolved, out);
+        for (int i = 0, n = node.args.size(); i < n; i++) {
+            collectReferencedBuildColumns(node.args.getQuick(i), candidate, resolved, out);
+        }
+    }
+
     private static TableColumnMetadata copyColumn(RecordMetadata metadata, int column, boolean isSymbolTableStatic) {
         final TableColumnMetadata copy = new TableColumnMetadata(metadata.getColumnName(column), metadata.getColumnType(column),
                 IndexType.NONE, 0, isSymbolTableStatic, null);
@@ -444,6 +512,7 @@ public final class HashJoinGroupByMetadata implements Closeable {
         }
         ExpressionNode copy = ExpressionNode.FACTORY.newInstance().of(node.type, token, node.precedence, node.position);
         copy.paramCount = node.paramCount;
+        copy.isJoinKeyEquality = node.isJoinKeyEquality;
         copy.lhs = remap(node.lhs, resolved, indexes, target);
         copy.rhs = remap(node.rhs, resolved, indexes, target);
         for (int i = 0; i < node.args.size(); i++) {

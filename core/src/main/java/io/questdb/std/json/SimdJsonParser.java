@@ -24,19 +24,37 @@
 
 package io.questdb.std.json;
 
+import io.questdb.cairo.Reopenable;
+import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Os;
 import io.questdb.std.QuietCloseable;
+import io.questdb.std.Unsafe;
 import io.questdb.std.bytes.NativeByteSink;
 import io.questdb.std.str.DirectUtf8Sequence;
 import io.questdb.std.str.DirectUtf8Sink;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
-public class SimdJsonParser implements QuietCloseable {
+import java.util.concurrent.atomic.AtomicLong;
+
+public class SimdJsonParser implements QuietCloseable, Reopenable {
     public static final int SIMDJSON_PADDING;
+    private static final AtomicLong OPEN_COUNT = new AtomicLong();
+    private static final AtomicLong TOTAL_OPEN_COUNT = new AtomicLong();
     private long impl;
+    private @Nullable MemoryTracker memoryTracker;
+    private long trackedBytes;
 
     public SimdJsonParser() {
-        impl = create();
+        this(false);
+    }
+
+    public SimdJsonParser(boolean keepClosed) {
+        if (!keepClosed) {
+            openImpl();
+        }
     }
 
     /**
@@ -49,6 +67,58 @@ public class SimdJsonParser implements QuietCloseable {
         try (NativeByteSink destSink = dest.borrowDirectByteSink()) {
             convertJsonPathToPointer(path.ptr(), path.size(), destSink.ptr());
         }
+    }
+
+    @TestOnly
+    public static long getOpenCount() {
+        return OPEN_COUNT.get();
+    }
+
+    @TestOnly
+    public static long getTotalOpenCount() {
+        return TOTAL_OPEN_COUNT.get();
+    }
+
+    @Override
+    public void close() {
+        if (impl != 0) {
+            destroy(impl);
+            impl = 0;
+            OPEN_COUNT.decrementAndGet();
+        }
+        if (trackedBytes > 0) {
+            final long toRelease = trackedBytes;
+            trackedBytes = 0;
+            Unsafe.releaseMem(toRelease, memoryTracker);
+        }
+    }
+
+    /**
+     * Counts the elements of a root JSON array without extracting any column values or
+     * allocating an extraction results buffer.
+     *
+     * @return element count, or 0 for empty or invalid JSON arrays
+     */
+    public int countArrayElements(
+            DirectUtf8Sequence json,
+            SimdJsonResult result
+    ) {
+        assert json.tailPadding() >= SIMDJSON_PADDING;
+        prepareForDocument(json.size());
+        final int len = queryAndExtractArray0(
+                impl,
+                json.ptr(),
+                json.size(),
+                json.tailPadding(),
+                json.isAscii(),
+                result.ptr(),
+                0,
+                0,
+                0,
+                0,
+                0
+        );
+        return len < 0 ? -len : 0;
     }
 
     /**
@@ -76,7 +146,8 @@ public class SimdJsonParser implements QuietCloseable {
             long stringSinkPtr
     ) {
         assert json.tailPadding() >= SIMDJSON_PADDING;
-        extractAllArrayElements(
+        prepareForDocument(json.size());
+        extractAllArrayElements0(
                 impl,
                 json.ptr(),
                 json.size(),
@@ -89,14 +160,6 @@ public class SimdJsonParser implements QuietCloseable {
                 elementCount,
                 stringSinkPtr
         );
-    }
-
-    @Override
-    public void close() {
-        if (impl != 0) {
-            destroy(impl);
-            impl = 0;
-        }
     }
 
     /**
@@ -118,7 +181,8 @@ public class SimdJsonParser implements QuietCloseable {
             long stringSinkPtr
     ) {
         assert json.tailPadding() >= SIMDJSON_PADDING;
-        return queryAndExtractArray(
+        prepareForDocument(json.size());
+        return queryAndExtractArray0(
                 impl,
                 json.ptr(),
                 json.size(),
@@ -139,7 +203,8 @@ public class SimdJsonParser implements QuietCloseable {
             SimdJsonResult result
     ) {
         assert json.tailPadding() >= SIMDJSON_PADDING;
-        return queryPointerBoolean(
+        prepareForDocument(json.size());
+        return queryPointerBoolean0(
                 impl,
                 json.ptr(),
                 json.size(),
@@ -156,7 +221,8 @@ public class SimdJsonParser implements QuietCloseable {
             SimdJsonResult result
     ) {
         assert json.tailPadding() >= SIMDJSON_PADDING;
-        return queryPointerDouble(
+        prepareForDocument(json.size());
+        return queryPointerDouble0(
                 impl,
                 json.ptr(),
                 json.size(),
@@ -173,7 +239,8 @@ public class SimdJsonParser implements QuietCloseable {
             SimdJsonResult result
     ) {
         assert json.tailPadding() >= SIMDJSON_PADDING;
-        return queryPointerInt(
+        prepareForDocument(json.size());
+        return queryPointerInt0(
                 impl,
                 json.ptr(),
                 json.size(),
@@ -190,7 +257,8 @@ public class SimdJsonParser implements QuietCloseable {
             SimdJsonResult result
     ) {
         assert json.tailPadding() >= SIMDJSON_PADDING;
-        return queryPointerLong(
+        prepareForDocument(json.size());
+        return queryPointerLong0(
                 impl,
                 json.ptr(),
                 json.size(),
@@ -207,7 +275,8 @@ public class SimdJsonParser implements QuietCloseable {
             SimdJsonResult result
     ) {
         assert json.tailPadding() >= SIMDJSON_PADDING;
-        return queryPointerShort(
+        prepareForDocument(json.size());
+        return queryPointerShort0(
                 impl,
                 json.ptr(),
                 json.size(),
@@ -226,9 +295,10 @@ public class SimdJsonParser implements QuietCloseable {
             int maxSize
     ) {
         assert json.tailPadding() >= SIMDJSON_PADDING;
+        prepareForDocument(json.size());
         final long nativeByteSinkPtr = dest.borrowDirectByteSink().ptr();
         assert dest.capacity() - dest.size() >= maxSize;  // Without this guarantee we'd need to close `NativeByteSink.close`.
-        queryPointerUtf8(
+        queryPointerUtf80(
                 impl,
                 json.ptr(),
                 json.size(),
@@ -267,7 +337,8 @@ public class SimdJsonParser implements QuietCloseable {
     ) {
         assert json.tailPadding() >= SIMDJSON_PADDING;
         assert dest.capacity() - dest.size() >= maxSize;  // Without this guarantee we'd need to close `NativeByteSink.close`.
-        return queryPointerValue(
+        prepareForDocument(json.size());
+        return queryPointerValue0(
                 impl,
                 json.ptr(),
                 json.size(),
@@ -280,6 +351,49 @@ public class SimdJsonParser implements QuietCloseable {
         );
     }
 
+    @Override
+    public void reopen() {
+        if (impl == 0) {
+            openImpl();
+        }
+    }
+
+    public void setMemoryTracker(@Nullable MemoryTracker tracker) {
+        assert trackedBytes == 0 || tracker == memoryTracker : "SimdJsonParser still holds tracked bytes=" + trackedBytes;
+        this.memoryTracker = tracker;
+    }
+
+    private void openImpl() {
+        impl = create();
+        OPEN_COUNT.incrementAndGet();
+        TOTAL_OPEN_COUNT.incrementAndGet();
+    }
+
+    private void prepareForDocument(int jsonSize) {
+        if (memoryTracker != null) {
+            // simdjson::ondemand::parser retains internal buffers sized to the largest parsed
+            // document (uint32_t structural_indexes[len] + uint8_t string_buf[len + padding])
+            // until destroy(). Reserve growth against the per-query tracker before entering C++.
+            final long needed = 5L * jsonSize + SIMDJSON_PADDING;
+            if (needed > trackedBytes) {
+                Unsafe.reserveMem(needed - trackedBytes, MemoryTag.NATIVE_DEFAULT, memoryTracker);
+                trackedBytes = needed;
+            }
+        }
+        if (impl == 0) {
+            openImpl();
+        }
+    }
+
+    // On macOS/aarch64, HotSpot compiles no native wrapper for a native method that passes an argument
+    // narrower than 64 bits, such as an int or a boolean, on the stack: past the eight registers that JNIEnv,
+    // the class and the first six arguments take. Every call of such a method goes through the interpreter's
+    // native entry, which costs several times the parse of a small document. JSON UNNEST and json_extract()
+    // call these natives once per row, so every argument after the sixth is a long, see
+    // SimdJsonParserTest#testNativeArgumentsFitCompiledWrapper().
+    // Each stack-argument native uses a 0 suffix and binds through a JNI signature-mangled export in json.cpp
+    // (with no short-name alias) so any stale native library fails fast with UnsatisfiedLinkError on every
+    // platform instead of silently misreading packed Darwin AAPCS64 stack slots.
     private static native void convertJsonPathToPointer(
             long pathPtr,
             long pathLen,
@@ -290,7 +404,7 @@ public class SimdJsonParser implements QuietCloseable {
 
     private static native void destroy(long impl);
 
-    private static native void extractAllArrayElements(
+    private static native void extractAllArrayElements0(
             long impl,
             long jsonPtr,
             long jsonLen,
@@ -299,14 +413,14 @@ public class SimdJsonParser implements QuietCloseable {
             boolean isObjectArray,
             long descsPtr,
             long resultsPtr,
-            int columnCount,
-            int elementCount,
+            long columnCount,
+            long elementCount,
             long stringSinkPtr
     );
 
     private native static int getSimdJsonPadding();
 
-    private static native int queryAndExtractArray(
+    private static native int queryAndExtractArray0(
             long impl,
             long jsonPtr,
             long jsonLen,
@@ -315,12 +429,12 @@ public class SimdJsonParser implements QuietCloseable {
             long resultPtr,
             long descsPtr,
             long resultsPtr,
-            int columnCount,
-            int resultsCapacity,
+            long columnCount,
+            long resultsCapacity,
             long stringSinkPtr
     );
 
-    private static native boolean queryPointerBoolean(
+    private static native boolean queryPointerBoolean0(
             long impl,
             long jsonPtr,
             long jsonLen,
@@ -330,7 +444,7 @@ public class SimdJsonParser implements QuietCloseable {
             long resultPtr
     );
 
-    private static native double queryPointerDouble(
+    private static native double queryPointerDouble0(
             long impl,
             long jsonPtr,
             long jsonLen,
@@ -340,7 +454,7 @@ public class SimdJsonParser implements QuietCloseable {
             long resultPtr
     );
 
-    private static native int queryPointerInt(
+    private static native int queryPointerInt0(
             long impl,
             long jsonPtr,
             long jsonLen,
@@ -350,7 +464,7 @@ public class SimdJsonParser implements QuietCloseable {
             long resultPtr
     );
 
-    private static native long queryPointerLong(
+    private static native long queryPointerLong0(
             long impl,
             long jsonPtr,
             long jsonLen,
@@ -360,7 +474,7 @@ public class SimdJsonParser implements QuietCloseable {
             long resultPtr
     );
 
-    private static native short queryPointerShort(
+    private static native short queryPointerShort0(
             long impl,
             long jsonPtr,
             long jsonLen,
@@ -370,7 +484,7 @@ public class SimdJsonParser implements QuietCloseable {
             long resultPtr
     );
 
-    private static native void queryPointerUtf8(
+    private static native void queryPointerUtf80(
             long impl,
             long jsonPtr,
             long jsonLen,
@@ -380,10 +494,10 @@ public class SimdJsonParser implements QuietCloseable {
             long pointerLen,
             long resultPtr,
             long destPtr,
-            int maxSize
+            long maxSize
     );
 
-    private static native long queryPointerValue(
+    private static native long queryPointerValue0(
             long impl,
             long jsonPtr,
             long jsonLen,
@@ -392,7 +506,7 @@ public class SimdJsonParser implements QuietCloseable {
             long pointerLen,
             long resultPtr,
             long destPtr,
-            int maxSize
+            long maxSize
     );
 
     static {

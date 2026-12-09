@@ -533,8 +533,9 @@ public class WindowJoinFastRecordCursorFactory extends AbstractRecordCursorFacto
 
         @Override
         public void close() {
-            Misc.free(slaveData);
-            Misc.free(slaveSymbolLookupMap);
+            Throwable failure = Misc.freeBestEffort(null, slaveData);
+            failure = Misc.freeBestEffort(failure, slaveSymbolLookupMap);
+            CairoException.rethrowCleanupFailure(failure);
         }
 
         abstract void of(
@@ -671,17 +672,27 @@ public class WindowJoinFastRecordCursorFactory extends AbstractRecordCursorFacto
 
         @Override
         public void close() {
-            super.close();
+            Throwable failure = null;
+            try {
+                super.close();
+            } catch (Throwable th) {
+                failure = th;
+            }
             if (isOpen) {
                 isOpen = false;
-                Misc.free(allocator);
-                Misc.clearObjList(groupByFunctions);
-                masterCursor = Misc.free(masterCursor);
-                slaveCursor = Misc.free(slaveCursor);
-                Misc.free(slaveAllocator);
+                final RecordCursor master = masterCursor;
+                masterCursor = null;
+                final TimeFrameCursor slave = slaveCursor;
+                slaveCursor = null;
+                failure = Misc.freeBestEffort(failure, allocator);
+                failure = Misc.clearObjListBestEffort(failure, groupByFunctions);
+                failure = Misc.freeBestEffort(failure, master);
+                failure = Misc.freeBestEffort(failure, slave);
+                failure = Misc.freeBestEffort(failure, slaveAllocator);
                 slaveTimestamps.resetPtr();
                 slaveRowIds.resetPtr();
             }
+            CairoException.rethrowCleanupFailure(failure);
         }
 
         @Override
@@ -978,18 +989,28 @@ public class WindowJoinFastRecordCursorFactory extends AbstractRecordCursorFacto
 
         @Override
         public void close() {
-            super.close();
-            Misc.free(prevailingCache);
+            Throwable failure = null;
+            try {
+                super.close();
+            } catch (Throwable th) {
+                failure = th;
+            }
+            failure = Misc.freeBestEffort(failure, prevailingCache);
             if (isOpen) {
                 isOpen = false;
-                Misc.free(allocator);
-                Misc.free(slaveAllocator);
-                Misc.clearObjList(groupByFunctions);
-                masterCursor = Misc.free(masterCursor);
-                slaveCursor = Misc.free(slaveCursor);
+                final RecordCursor master = masterCursor;
+                masterCursor = null;
+                final TimeFrameCursor slave = slaveCursor;
+                slaveCursor = null;
+                failure = Misc.freeBestEffort(failure, allocator);
+                failure = Misc.freeBestEffort(failure, slaveAllocator);
+                failure = Misc.clearObjListBestEffort(failure, groupByFunctions);
+                failure = Misc.freeBestEffort(failure, master);
+                failure = Misc.freeBestEffort(failure, slave);
                 timestamps.resetPtr();
                 columnSink.resetPtr();
             }
+            CairoException.rethrowCleanupFailure(failure);
         }
 
         @Override
@@ -1522,8 +1543,14 @@ public class WindowJoinFastRecordCursorFactory extends AbstractRecordCursorFacto
 
         @Override
         public void close() {
-            super.close();
-            Misc.free(prevailingCache);
+            Throwable failure = null;
+            try {
+                super.close();
+            } catch (Throwable th) {
+                failure = th;
+            }
+            failure = Misc.freeBestEffort(failure, prevailingCache);
+            CairoException.rethrowCleanupFailure(failure);
         }
 
         @Override

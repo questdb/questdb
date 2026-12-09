@@ -40,6 +40,28 @@ Use `ObjList<T>` instead of `T[]` object arrays. `ObjList` is QuestDB's
 standard resizable list and integrates with `Misc.freeObjList()` /
 `Misc.freeObjListIfCloseable()` for resource cleanup.
 
+**Code must work identically with `-ea` and `-da`.** Never put side effects
+inside `assert`, and never rely on `assert` for input validation, bounds checks,
+error handling, or control flow — under `-da`, assertions do not run. Conversely,
+every `assert` condition must hold on all valid paths so `-ea` never trips on
+legitimate execution.
+
+**Avoid editing widely-used utility methods.** Never assume a truncated grep
+shows all callers; check the full call-site count first. When changing behavior
+for a specific caller or edge case, make the change at the call site (or add a
+new helper/overload) instead of altering a shared utility's contract. If the
+utility method itself is genuinely buggy, inspect every call site without
+truncation to confirm none depend on the old behavior, and run tests covering
+all affected call sites.
+
+**Keep all production code high-performance, not just per-row paths.** Do not
+write avoidable `O(N^2)` algorithms, multi-pass traversals where a single pass
+works, or avoidable allocations (temporary collections, `String` copies,
+boxing, capturing lambdas) anywhere in production code — including SQL
+compilation, parsing, DDL, metadata, storage, and protocol layers. Reuse
+existing buffers/sinks (`StringSink`, `CharSink`, `ObjList`, pools) and
+`io.questdb.std` data structures wherever practical.
+
 ### QuestDB's SQL dialect
 
 - QuestDB supports multidimensional arrays (e.g., `DOUBLE[]`, `DOUBLE[][]`).

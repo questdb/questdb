@@ -34,6 +34,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.StrFunction;
@@ -47,7 +48,8 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.Sinkable;
 import io.questdb.std.str.StringSink;
-import io.questdb.std.str.Utf16Sink;
+import io.questdb.std.str.Utf8Sequence;
+import org.jetbrains.annotations.NotNull;
 
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
 
@@ -82,15 +84,49 @@ public class TouchTableFunctionFactory implements FunctionFactory {
         private static final Log LOG = LogFactory.getLog(TouchTableFunc.class);
 
         private final Function arg;
-        private final StringSink sinkA = new StringSink();
-        private final StringSink sinkB = new StringSink();
-        private long dataPages = 0;
-        private long indexKeyPages = 0;
-        private long indexValuePages = 0;
+        private final StringSink result = new StringSink();
+        // Exposes result as a stateless ASCII UTF-8 view so getVarcharA()/getVarcharB()
+        // never allocate a second sink or touch StrFunction's utf8SinkA/utf8SinkB.
+        private final Utf8Sequence utf8Result = new Utf8Sequence() {
+            @Override
+            public @NotNull CharSequence asAsciiCharSequence() {
+                return result;
+            }
+
+            @Override
+            public byte byteAt(int index) {
+                return (byte) result.charAt(index);
+            }
+
+            @Override
+            public boolean isAscii() {
+                return true;
+            }
+
+            @Override
+            public int size() {
+                return result.length();
+            }
+
+            @Override
+            public @NotNull String toString() {
+                return result.toString();
+            }
+        };
+        private boolean isStateInherited;
+        private boolean isStateShared;
+        private boolean isTouched;
         private SqlExecutionContext sqlExecutionContext;
 
         public TouchTableFunc(Function arg) {
             this.arg = arg;
+            arg.markShareableWithWorkers();
+        }
+
+        @Override
+        public void cursorClosed() {
+            sqlExecutionContext = null;
+            UnaryFunction.super.cursorClosed();
         }
 
         @Override
@@ -105,43 +141,94 @@ public class TouchTableFunctionFactory implements FunctionFactory {
 
         @Override
         public CharSequence getStrA(Record rec) {
-            sinkA.clear();
-            getStr(sinkA);
-            return sinkA;
+            ensureTouched();
+            return result;
         }
 
         @Override
         public CharSequence getStrB(Record rec) {
-            sinkB.clear();
-            getStr(sinkB);
-            return sinkB;
+            ensureTouched();
+            return result;
+        }
+
+        @Override
+        public int getStrLen(Record rec) {
+            ensureTouched();
+            return result.length();
+        }
+
+        @Override
+        public Utf8Sequence getVarcharA(Record rec) {
+            ensureTouched();
+            return utf8Result;
+        }
+
+        @Override
+        public Utf8Sequence getVarcharB(Record rec) {
+            ensureTouched();
+            return utf8Result;
+        }
+
+        @Override
+        public int getVarcharSize(Record rec) {
+            ensureTouched();
+            return result.length();
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
-            arg.init(symbolTableSource, executionContext);
-            this.sqlExecutionContext = executionContext;
+            UnaryFunction.super.init(symbolTableSource, executionContext);
+            if (isStateInherited) {
+                return;
+            }
+            sqlExecutionContext = executionContext;
+            isTouched = false;
+            isStateShared = false;
         }
 
         @Override
         public boolean isThreadSafe() {
+            // Single-threaded queries evaluate touchTable() lazily on the first row read.
+            // Parallel operators clone this function (borrowing arg's factory) and call
+            // offerStateTo() on the owner thread before workers start, materializing the
+            // summary once and copying it into each worker's frozen result sink.
             return false;
         }
 
-        private void clearCounters() {
-            dataPages = 0;
-            indexKeyPages = 0;
-            indexValuePages = 0;
+        @Override
+        public void offerStateTo(Function that) {
+            if (that instanceof TouchTableFunc thatF) {
+                // Shared consumers can receive offerStateTo() before openOwner() runs init(),
+                // leaving sqlExecutionContext null; ExplainPlanFactory opens the base cursor with
+                // a negative intervalPlanGeneration to prepare plans without reading rows. Skip
+                // touching in both cases while still marking the clone state-inherited.
+                if (sqlExecutionContext != null && sqlExecutionContext.getIntervalPlanGeneration() >= 0) {
+                    ensureTouched();
+                    thatF.result.clear();
+                    thatF.result.put(result);
+                    thatF.isTouched = true;
+                } else {
+                    thatF.isTouched = false;
+                }
+                thatF.isStateInherited = this.isStateShared = true;
+            }
+            UnaryFunction.super.offerStateTo(that);
         }
 
-        private void getStr(Utf16Sink utf16Sink) {
-            touchTable();
-            utf16Sink.put("{\"data_pages\": ")
-                    .put(dataPages)
-                    .put(", \"index_key_pages\":")
-                    .put(indexKeyPages)
-                    .put(", \"index_values_pages\": ")
-                    .put(indexValuePages).put("}");
+        @Override
+        public void toPlan(PlanSink sink) {
+            UnaryFunction.super.toPlan(sink);
+            if (isStateShared) {
+                sink.val(" [state-shared]");
+            }
+        }
+
+        private void ensureTouched() {
+            if (!isTouched) {
+                assert sqlExecutionContext != null;
+                touchTable(sqlExecutionContext);
+                isTouched = true;
+            }
         }
 
         private long touchMemory(long pageSize, long baseAddress, long memorySize) {
@@ -159,14 +246,16 @@ public class TouchTableFunctionFactory implements FunctionFactory {
             return pageCount;
         }
 
-        private void touchTable() {
-            clearCounters();
+        private void touchTable(SqlExecutionContext executionContext) {
+            long dataPages = 0;
+            long indexKeyPages = 0;
+            long indexValuePages = 0;
             final long pageSize = Files.PAGE_SIZE;
             // factory belongs to the function, do not close
             final RecordCursorFactory recordCursorFactory = arg.getRecordCursorFactory();
-            try (PageFrameCursor pageFrameCursor = recordCursorFactory.getPageFrameCursor(sqlExecutionContext, ORDER_ASC)) {
+            try (PageFrameCursor pageFrameCursor = recordCursorFactory.getPageFrameCursor(executionContext, ORDER_ASC)) {
                 PageFrame frame;
-                RecordMetadata metadata = recordCursorFactory.getMetadata();
+                final RecordMetadata metadata = recordCursorFactory.getMetadata();
                 while ((frame = pageFrameCursor.next()) != null) {
                     for (int columnIndex = 0, sz = metadata.getColumnCount(); columnIndex < sz; columnIndex++) {
 
@@ -191,6 +280,14 @@ public class TouchTableFunctionFactory implements FunctionFactory {
                 // do not propagate
                 LOG.error().$("cannot acquire page frame cursor: ").$((Sinkable) e).$();
             }
+            result.clear();
+            result.put("{\"data_pages\": ")
+                    .put(dataPages)
+                    .put(", \"index_key_pages\":")
+                    .put(indexKeyPages)
+                    .put(", \"index_values_pages\": ")
+                    .put(indexValuePages)
+                    .put('}');
         }
     }
 }

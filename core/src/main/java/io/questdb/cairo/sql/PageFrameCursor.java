@@ -172,6 +172,40 @@ public interface PageFrameCursor extends QuietCloseable, SymbolTableSource {
     PageFrame next(long skipTarget);
 
     /**
+     * Makes the page frames of the walks from the top ramp up to their regular size, for a reader
+     * that may stop after its first rows: the first frame holds at most {@code firstFrameRowCount}
+     * rows, and every frame after it at most the rows of the frames before it divided by the shared
+     * query worker count, until frames reach the size that they take without the ramp-up. A reader
+     * that stops early then waits only for small frames, while the frames of a long read grow
+     * geometrically to their regular size. A frame never holds more rows than it would without the
+     * ramp-up. The ramp-up does not resize the frames of Parquet partitions or the sub-frames that
+     * materialize a Delta partition window with late rows, but their rows count among the rows
+     * before. Opening the cursor again drops the ramp-up. Cursors that cannot split their frames
+     * ignore the call.
+     *
+     * @param firstFrameRowCount the rows of the first frame, greater than zero
+     */
+    default void rampUpFrameSizes(int firstFrameRowCount) {
+        // no-op by default
+    }
+
+    /**
+     * Same as {@link #rampUpFrameSizes(int)}, and when {@code isParquetPrefixCapped} is {@code true}
+     * also caps the leading Parquet row group's first frame to the remaining {@code firstFrameRowCount}
+     * prefix budget (only when the remaining rows in that row group exceed twice the budget, leaving
+     * the rest of the row group and every following row group uncut). Callers that pull a lazy local
+     * prefix before parallel dispatch (such as {@code AsyncFilteredRecordCursor#nextLocal}) opt in so
+     * a single large Parquet row group does not execute serially on one thread, while eager-dispatch
+     * callers (such as {@code AsyncTailWindowRecordCursor}) leave it {@code false}.
+     *
+     * @param firstFrameRowCount    the rows of the first frame, greater than zero
+     * @param isParquetPrefixCapped whether to cap the leading Parquet row group to the prefix budget
+     */
+    default void rampUpFrameSizes(int firstFrameRowCount, boolean isParquetPrefixCapped) {
+        rampUpFrameSizes(firstFrameRowCount);
+    }
+
+    /**
      * Tells the cursor that the caller holds no pointer into the memory of any frame
      * {@link #next(long)} has returned so far, the most recent one included, and never
      * reads those frames again. A cursor that materializes frames into native memory it

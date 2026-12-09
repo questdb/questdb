@@ -910,9 +910,11 @@ public class CachedWindowLightRecordCursorFactory extends AbstractRecordCursorFa
             recordB.of(baseCursor.getRecordB(), narrowChain.getRecordB(), -1);
             lightSpi.of(baseCursor);
             Function.init(allFunctions, this, executionContext, null);
-            final long expectedRows = baseCursor.size();
-            for (int i = 0; i < orderedGroupCount; i++) {
-                sortBuffers.getQuick(i).of(this, expectedRows);
+            if (orderedGroupCount > 0) {
+                final long expectedRows = baseCursor.size();
+                for (int i = 0; i < orderedGroupCount; i++) {
+                    sortBuffers.getQuick(i).of(this, expectedRows);
+                }
             }
         }
 

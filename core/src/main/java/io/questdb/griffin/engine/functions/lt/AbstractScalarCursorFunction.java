@@ -66,6 +66,7 @@ public abstract class AbstractScalarCursorFunction extends NegatableBooleanFunct
         this.leftFunc = leftFunc;
         this.rightFunc = rightFunc;
         this.rightPos = rightPos;
+        rightFunc.markShareableWithWorkers();
     }
 
     @Override

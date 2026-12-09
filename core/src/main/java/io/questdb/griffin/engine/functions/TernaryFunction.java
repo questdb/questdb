@@ -32,6 +32,13 @@ import io.questdb.griffin.SqlExecutionContext;
 
 public interface TernaryFunction extends Function {
 
+    default int childrenComplexity() {
+        return Function.addComplexity(
+                getLeft().getComplexity(),
+                Function.addComplexity(getCenter().getComplexity(), getRight().getComplexity())
+        );
+    }
+
     @Override
     default void close() {
         getLeft().close();
@@ -50,10 +57,12 @@ public interface TernaryFunction extends Function {
 
     @Override
     default int getComplexity() {
-        return Function.addComplexity(
-                getLeft().getComplexity(),
-                Function.addComplexity(getCenter().getComplexity(), getRight().getComplexity())
-        );
+        return Function.addComplexity(getOwnComplexity(), childrenComplexity());
+    }
+
+    @Override
+    default int getOwnComplexity() {
+        return UnaryFunction.defaultCompositeOwnComplexity(this);
     }
 
     Function getLeft();
@@ -77,7 +86,8 @@ public interface TernaryFunction extends Function {
         if (other == this) {
             return true;
         }
-        if (other instanceof TernaryFunction that) {
+        if (other != null && getClass() == other.getClass()) {
+            final TernaryFunction that = (TernaryFunction) other;
             return getLeft().isEquivalentTo(that.getLeft())
                     && getCenter().isEquivalentTo(that.getCenter())
                     && getRight().isEquivalentTo(that.getRight());
@@ -107,15 +117,22 @@ public interface TernaryFunction extends Function {
 
     @Override
     default boolean isRuntimeConstant() {
-        boolean arc = getLeft().isRuntimeConstant();
-        boolean brc = getCenter().isRuntimeConstant();
-        boolean crc = getRight().isRuntimeConstant();
-
-        boolean ac = getLeft().isConstant();
-        boolean bc = getCenter().isConstant();
-        boolean cc = getRight().isConstant();
-
-        return (ac || arc) && (bc || brc) && (cc || crc) && (arc || brc || crc);
+        final Function r = getRight();
+        final boolean rrc = r.isRuntimeConstant();
+        if (!rrc && !r.isConstant()) {
+            return false;
+        }
+        final Function c = getCenter();
+        final boolean crc = c.isRuntimeConstant();
+        if (!crc && !c.isConstant()) {
+            return false;
+        }
+        final Function l = getLeft();
+        final boolean lrc = l.isRuntimeConstant();
+        if (lrc) {
+            return true;
+        }
+        return (rrc || crc) && l.isConstant();
     }
 
     @Override

@@ -72,6 +72,12 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
     private long fileSize = 0;
     private long filterBufEnd;
     private boolean isFilterListPrepared;
+    private boolean isParquetPrefixCapped;
+    private boolean isReenteringRowGroup;
+    private int rampFirstFrameRowCount;
+    private long rampRowCount;
+    private int reenterRowGroupLo;
+    private int reenterRowGroupSize;
     private long rowCount;
     private int rowGroupCount;
 
@@ -149,6 +155,17 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
 
     @Override
     public @Nullable PageFrame next(long skipTarget) {
+        if (isReenteringRowGroup) {
+            final int rowGroupLo = reenterRowGroupLo;
+            final int rowGroupHi = reenterRowGroupSize;
+            isReenteringRowGroup = false;
+            frame.rowGroupLo = rowGroupLo;
+            frame.rowGroupHi = rowGroupHi;
+            frame.partitionLo = frame.partitionHi;
+            frame.partitionHi = frame.partitionLo + (rowGroupHi - rowGroupLo);
+            rampRowCount += rowGroupHi - rowGroupLo;
+            return frame;
+        }
         while (true) {
             final int rowGroupIndex = ++frame.rowGroupIndex;
             if (rowGroupIndex >= rowGroupCount) {
@@ -165,9 +182,22 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
                 continue;
             }
 
-            frame.rowGroupSize = decoder.metadata().getRowGroupSize(rowGroupIndex);
+            final int rgSize = decoder.metadata().getRowGroupSize(rowGroupIndex);
+            int rowGroupHi = rgSize;
+            if (isParquetPrefixCapped && rampFirstFrameRowCount > 0 && rampRowCount < rampFirstFrameRowCount) {
+                final long localBudget = rampFirstFrameRowCount - rampRowCount;
+                if (rgSize > localBudget * 2L) {
+                    rowGroupHi = (int) localBudget;
+                    isReenteringRowGroup = true;
+                    reenterRowGroupLo = rowGroupHi;
+                    reenterRowGroupSize = rgSize;
+                }
+            }
+            frame.rowGroupLo = 0;
+            frame.rowGroupHi = rowGroupHi;
             frame.partitionLo = frame.partitionHi;
-            frame.partitionHi = frame.partitionHi + frame.rowGroupSize;
+            frame.partitionHi = frame.partitionLo + rowGroupHi;
+            rampRowCount += rowGroupHi;
             return frame;
         }
     }
@@ -205,7 +235,21 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
             }
         }
 
+        this.rampFirstFrameRowCount = 0;
+        this.isParquetPrefixCapped = false;
         toTop();
+    }
+
+    @Override
+    public void rampUpFrameSizes(int firstFrameRowCount) {
+        rampUpFrameSizes(firstFrameRowCount, false);
+    }
+
+    @Override
+    public void rampUpFrameSizes(int firstFrameRowCount, boolean isParquetPrefixCapped) {
+        assert firstFrameRowCount > 0;
+        this.rampFirstFrameRowCount = firstFrameRowCount;
+        this.isParquetPrefixCapped = isParquetPrefixCapped;
     }
 
     @Override
@@ -220,19 +264,25 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
 
     @Override
     public void toTop() {
+        rampRowCount = 0;
+        isReenteringRowGroup = false;
+        reenterRowGroupLo = 0;
+        reenterRowGroupSize = 0;
         frame.clear();
     }
 
     private class ReadParquetPageFrame implements PageFrame, Mutable {
         private long partitionHi;
         private long partitionLo;
+        private int rowGroupHi;
         private int rowGroupIndex;
-        private int rowGroupSize;
+        private int rowGroupLo;
 
         @Override
         public void clear() {
             rowGroupIndex = -1;
-            rowGroupSize = 0;
+            rowGroupLo = 0;
+            rowGroupHi = 0;
             partitionLo = 0;
             partitionHi = 0;
         }
@@ -284,12 +334,12 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
 
         @Override
         public int getParquetRowGroupHi() {
-            return rowGroupSize;
+            return rowGroupHi;
         }
 
         @Override
         public int getParquetRowGroupLo() {
-            return 0;
+            return rowGroupLo;
         }
 
         @Override

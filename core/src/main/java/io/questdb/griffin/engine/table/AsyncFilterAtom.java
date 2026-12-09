@@ -32,6 +32,7 @@ import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StatefulAtom;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.cairo.sql.async.PageFrameReduceTask;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.Plannable;
 import io.questdb.griffin.SqlException;
@@ -65,6 +66,9 @@ public class AsyncFilterAtom implements StatefulAtom, PerWorkerLockOwner, Planna
     private final ObjList<SelectivityStats> perWorkerSelectivityStats;
     private final boolean preTouchEnabled;
     private final double preTouchThreshold;
+    // counts the rows above the scan on the thread that filters a frame, see setFanOut()
+    private AsyncFilterFanOut fanOut;
+    private boolean isFiltersInitialized;
     private IntHashSet lateMatSkipColumnIndexes;
     // Per-query native memory tracker captured from SqlExecutionContext on init.
     // Null when no per-query limit applies. Workers and operator code feed it to
@@ -104,12 +108,59 @@ public class AsyncFilterAtom implements StatefulAtom, PerWorkerLockOwner, Planna
         Misc.clearObjList(perWorkerSelectivityStats);
         memoryTracker = null;
         lateMatSkipColumnIndexes = null;
+        Throwable failure = null;
+        if (isFiltersInitialized) {
+            isFiltersInitialized = false;
+            failure = AsyncFilterUtils.cursorClosedBestEffort(failure, filter);
+            failure = AsyncFilterUtils.cursorClosedBestEffort(failure, perWorkerFilters);
+        }
+        if (fanOut != null) {
+            try {
+                fanOut.clear();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
+        }
+        CairoException.rethrowCleanupFailure(failure);
+    }
+
+    /**
+     * Releases worker fan-out runtime buffers and resets the fan-out row limit to 0.
+     * Callers must invoke this only when {@link #hasFanOut()} is true and all in-flight reducer
+     * tasks have finished.
+     */
+    public void clearFanOut() {
+        assert fanOut != null;
+        fanOut.clear();
     }
 
     @Override
     public void close() {
-        final Throwable cleanupFailure = Misc.freeObjListBestEffort(null, perWorkerFilters);
+        isFiltersInitialized = false;
+        Throwable cleanupFailure = Misc.freeObjListBestEffort(null, perWorkerFilters);
+        cleanupFailure = Misc.freeBestEffort(cleanupFailure, fanOut);
         CairoException.rethrowCleanupFailure(cleanupFailure);
+    }
+
+    /**
+     * Counts the rows above the scan for the rows of the frame that the filter kept, when the read counts them,
+     * see AsyncFilterFanOut.countRows().
+     */
+    public void countFanOut(
+            int workerId,
+            boolean owner,
+            PageFrameMemoryRecord record,
+            PageFrameReduceTask task,
+            SqlExecutionCircuitBreaker circuitBreaker
+    ) {
+        if (fanOut != null) {
+            fanOut.countRows(workerId, owner, record, task, circuitBreaker);
+        }
+    }
+
+    @TestOnly
+    public @Nullable AsyncFilterFanOut getFanOut() {
+        return fanOut;
     }
 
     public Function getFilter(int filterId) {
@@ -145,18 +196,39 @@ public class AsyncFilterAtom implements StatefulAtom, PerWorkerLockOwner, Planna
         return perWorkerSelectivityStats.getQuick(slotId);
     }
 
+    /**
+     * Returns true when the threads that filter the frames count the rows above the scan, for a read that sets
+     * a fan-out row limit, see setFanOutRowLimit() and AsyncFilterFanOut.
+     */
+    public boolean hasFanOut() {
+        return fanOut != null;
+    }
+
     @Override
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
         memoryTracker = executionContext.getMemoryTracker();
-        filter.init(symbolTableSource, executionContext);
-        if (perWorkerFilters != null) {
-            final boolean current = executionContext.getCloneSymbolTables();
-            executionContext.setCloneSymbolTables(true);
-            try {
-                Function.init(perWorkerFilters, symbolTableSource, executionContext, filter);
-            } finally {
-                executionContext.setCloneSymbolTables(current);
+        isFiltersInitialized = true;
+        try {
+            filter.init(symbolTableSource, executionContext);
+            if (perWorkerFilters != null) {
+                final boolean current = executionContext.getCloneSymbolTables();
+                executionContext.setCloneSymbolTables(true);
+                try {
+                    Function.init(perWorkerFilters, symbolTableSource, executionContext, filter);
+                } finally {
+                    executionContext.setCloneSymbolTables(current);
+                }
             }
+            if (fanOut != null) {
+                fanOut.init(symbolTableSource, executionContext);
+            }
+        } catch (Throwable th) {
+            try {
+                clear();
+            } catch (Throwable cleanupTh) {
+                Misc.foldCleanupFailure(th, cleanupTh);
+            }
+            throw th;
         }
     }
 
@@ -274,6 +346,34 @@ public class AsyncFilterAtom implements StatefulAtom, PerWorkerLockOwner, Planna
     public void releaseFilter(int filterId) {
         if (perWorkerLocks != null) {
             perWorkerLocks.releaseSlot(filterId);
+        }
+    }
+
+    /**
+     * Takes over the counter of the rows above the scan, at compile time, see AsyncFilterFanOut.
+     */
+    public void setFanOut(@Nullable AsyncFilterFanOut fanOut) {
+        assert this.fanOut == null;
+        this.fanOut = fanOut;
+    }
+
+    /**
+     * Updates how many fan-out rows the owner still needs from frames not yet collected, see
+     * {@link AsyncFilterFanOut#setRemainingRowLimit(long)}. Callers must invoke this only when
+     * {@link #hasFanOut()} is true.
+     */
+    public void setFanOutRemainingRowLimit(long remaining) {
+        assert fanOut != null;
+        fanOut.setRemainingRowLimit(remaining);
+    }
+
+    /**
+     * Sets the rows above the scan that the next read collects, 0 for a read that counts none, see
+     * AsyncFilterFanOut.setRowLimit().
+     */
+    public void setFanOutRowLimit(long rowLimit) {
+        if (fanOut != null) {
+            fanOut.setRowLimit(rowLimit);
         }
     }
 

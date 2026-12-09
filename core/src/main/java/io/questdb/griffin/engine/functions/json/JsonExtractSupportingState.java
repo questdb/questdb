@@ -24,7 +24,11 @@
 
 package io.questdb.griffin.engine.functions.json;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionResource;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.json.SimdJsonParser;
@@ -42,17 +46,22 @@ import org.jetbrains.annotations.Nullable;
  * * Create a UTF-8 input buffer with sufficient padding where needed.
  * * Cache a UTF-8 result - sometimes as intermediate for TIMESTAMP, DATE or IPV4 parsing.
  * * Cache a UTF-16 result.
+ * <p>
+ * Registers with the active {@link io.questdb.griffin.SqlExecutionResources} on {@link #init(SqlExecutionContext)}
+ * so execution end deflates buffers and detaches the per-query {@link MemoryTracker} even when the enclosing
+ * operator does not invoke {@link Function#cursorClosed()}.
  */
-public class JsonExtractSupportingState implements QuietCloseable {
+public class JsonExtractSupportingState extends SqlExecutionResource implements QuietCloseable {
     public static final String EXTRACT_FUNCTION_NAME = "json_extract";
     // Only set for VARCHAR extraction to provide string backwards compatibility.
     public @Nullable StringSink destUtf16Sink;
     // Only set for types that require UTF-8 storage: VARCHAR, TIMESTAMP, DATE or IPV4 parsing.
     public @Nullable DirectUtf8Sink destUtf8Sink;
     public DirectUtf8Sequence jsonSeq = null;
-    public SimdJsonParser parser = new SimdJsonParser();
-    public SimdJsonResult simdJsonResult = new SimdJsonResult();
+    public SimdJsonParser parser = new SimdJsonParser(true);
+    public SimdJsonResult simdJsonResult = new SimdJsonResult(true);
     private DirectUtf8Sink jsonSink = null;
+    private @Nullable MemoryTracker memoryTracker;
 
     JsonExtractSupportingState(@Nullable DirectUtf8Sink destUtf8Sink, boolean useUtf6Sink) {
         this.destUtf8Sink = destUtf8Sink;
@@ -73,18 +82,56 @@ public class JsonExtractSupportingState implements QuietCloseable {
     }
 
     @Override
+    public void clear() {
+        deflate();
+    }
+
+    @Override
     public void close() {
-        parser = Misc.free(parser);
-        jsonSink = Misc.free(jsonSink);
-        simdJsonResult = Misc.free(simdJsonResult);
-        destUtf8Sink = Misc.free(destUtf8Sink);
+        jsonSeq = null;
+        final SimdJsonParser parserToFree = parser;
+        parser = null;
+        final DirectUtf8Sink jsonSinkToFree = jsonSink;
+        jsonSink = null;
+        final SimdJsonResult resultToFree = simdJsonResult;
+        simdJsonResult = null;
+        final DirectUtf8Sink destSinkToFree = destUtf8Sink;
+        destUtf8Sink = null;
+        Throwable failure = Misc.freeBestEffort(null, parserToFree);
+        failure = Misc.freeBestEffort(failure, jsonSinkToFree);
+        failure = Misc.freeBestEffort(failure, resultToFree);
+        failure = Misc.freeBestEffort(failure, destSinkToFree);
+        memoryTracker = null;
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     public void deflate() {
-        Misc.free(destUtf8Sink);
+        jsonSeq = null;
+        Throwable failure = Misc.freeBestEffort(null, destUtf8Sink);
+        final DirectUtf8Sink jsonSinkToFree = jsonSink;
+        jsonSink = null;
+        failure = Misc.freeBestEffort(failure, jsonSinkToFree);
+        failure = Misc.freeBestEffort(failure, parser);
+        failure = Misc.freeBestEffort(failure, simdJsonResult);
+        setMemoryTracker(null);
+        CairoException.rethrowCleanupFailure(failure);
+    }
+
+    public void init(SqlExecutionContext executionContext) {
+        // Charge the query's tracker only when the execution owns cleanup and deflates this state
+        // before closing the tracker. Keep warm buffers intact when re-initialized within the same
+        // tracked execution (for example, inside a LATERAL loop over an operator without cursorClosed()).
+        final MemoryTracker nextTracker = registerWith(executionContext)
+                ? executionContext.getMemoryTracker()
+                : null;
+        if (nextTracker != memoryTracker) {
+            deflate();
+            setMemoryTracker(nextTracker);
+        }
     }
 
     public DirectUtf8Sequence initPaddedJson(@NotNull Utf8Sequence json) {
+        simdJsonResult.reopen();
         if (json.tailPadding() >= SimdJsonParser.SIMDJSON_PADDING) {
             jsonSeq = (DirectUtf8Sequence) json;
         } else {
@@ -93,20 +140,43 @@ public class JsonExtractSupportingState implements QuietCloseable {
         return jsonSeq;
     }
 
-    public void reopen() {
-        if (destUtf8Sink != null) {
-            destUtf8Sink.reopen();
-        }
+    public DirectUtf8Sink prepareDestUtf8Sink(int requiredCapacity) {
+        assert destUtf8Sink != null;
+        destUtf8Sink.reopen();
+        destUtf8Sink.reserve(requiredCapacity);
+        return destUtf8Sink;
     }
 
     private void initPaddedJsonSlow(@NotNull Utf8Sequence json) {
         if (jsonSink == null) {
-            jsonSink = new DirectUtf8Sink(json.size() + SimdJsonParser.SIMDJSON_PADDING);
+            @SuppressWarnings("resource") final DirectUtf8Sink sink = new DirectUtf8Sink(
+                    (long) json.size() + SimdJsonParser.SIMDJSON_PADDING,
+                    false
+            );
+            sink.setMemoryTracker(memoryTracker);
+            try {
+                sink.reopen();
+            } catch (Throwable th) {
+                Misc.free(sink);
+                throw th;
+            }
+            jsonSink = sink;
         } else {
             jsonSink.clear();
-            jsonSink.reserve(json.size() + SimdJsonParser.SIMDJSON_PADDING);
+            jsonSink.reserve((long) json.size() + SimdJsonParser.SIMDJSON_PADDING);
         }
         jsonSink.put(json);
         jsonSeq = jsonSink;
+    }
+
+    private void setMemoryTracker(@Nullable MemoryTracker tracker) {
+        assert jsonSink == null;
+        this.memoryTracker = tracker;
+        if (parser != null) {
+            parser.setMemoryTracker(tracker);
+        }
+        if (destUtf8Sink != null) {
+            destUtf8Sink.setMemoryTracker(tracker);
+        }
     }
 }

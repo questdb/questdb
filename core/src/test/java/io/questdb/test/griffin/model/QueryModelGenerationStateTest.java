@@ -232,6 +232,90 @@ public class QueryModelGenerationStateTest {
     }
 
     @Test
+    public void testSnapshotCapturesAndRestoresNestedSubQueriesLatestByAndLimitMarkers() {
+        Assert.assertNull(QueryModelGenerationState.Snapshot.captureModel(null));
+        Assert.assertNull(QueryModelGenerationState.Snapshot.captureSubQueries(null));
+        Assert.assertNull(QueryModelGenerationState.Snapshot.captureSubQueries(node("plain")));
+
+        QueryModel sub = model();
+        QueryModel inner = model();
+        QueryModel unionBranch = model();
+        ExpressionNode limit = node("1");
+        ExpressionNode innerLimit = node("2");
+        sub.setLimit(limit, null);
+        sub.setLimitAdvice(limit, null);
+        sub.setUnionModel(unionBranch);
+        sub.addLatestBy(node("sym"));
+        sub.setPostJoinWhereClause(node("post"));
+        sub.setBackupWhereClause(node("backup"));
+
+        ExpressionNode innerQuery = node("inner_query");
+        innerQuery.queryModel = inner;
+        ExpressionNode subWhere = node("and");
+        subWhere.lhs = node("v > 10");
+        subWhere.rhs = innerQuery;
+        subWhere.paramCount = 2;
+        sub.setWhereClause(subWhere);
+
+        inner.setWhereClause(node("inner_where"));
+        inner.addLatestBy(node("inner_latest"));
+        inner.setLimit(innerLimit, null);
+        unionBranch.setWhereClause(node("union_where"));
+        unionBranch.addLatestBy(node("union_latest"));
+
+        // Host the sub-query inside an n-ary ExpressionNode.args slot (e.g. BETWEEN).
+        ExpressionNode subQueryNode = node("sub_query");
+        subQueryNode.queryModel = sub;
+        ExpressionNode between = node("between");
+        between.args.add(node("ts"));
+        between.args.add(subQueryNode);
+        between.args.add(node("hi"));
+        between.paramCount = 3;
+
+        QueryModelGenerationState.Snapshot snapshot = QueryModelGenerationState.Snapshot.captureSubQueries(between);
+        Assert.assertNotNull(snapshot);
+
+        // Simulate destructive codegen mutations across sub, inner, and unionBranch.
+        sub.setWhereClause(null);
+        sub.setBackupWhereClause(node("clobbered"));
+        sub.setPostJoinWhereClause(null);
+        sub.getLatestBy().clear();
+        sub.setSkipped(true);
+        limit.implemented = true;
+
+        inner.setWhereClause(null);
+        inner.getLatestBy().clear();
+        innerLimit.implemented = true;
+
+        unionBranch.setWhereClause(null);
+        unionBranch.getLatestBy().clear();
+
+        ObjectPool<ExpressionNode> pool = pool();
+        snapshot.restore(pool);
+
+        Assert.assertEquals("and", sub.getWhereClause().token);
+        Assert.assertEquals("v > 10", sub.getWhereClause().lhs.token);
+        Assert.assertSame(inner, sub.getWhereClause().rhs.queryModel);
+        Assert.assertEquals("backup", sub.getBackupWhereClause().token);
+        Assert.assertEquals("post", sub.getPostJoinWhereClause().token);
+        Assert.assertEquals(1, sub.getLatestBy().size());
+        Assert.assertEquals("sym", sub.getLatestBy().getQuick(0).token);
+        Assert.assertFalse(sub.isSkipped());
+        Assert.assertFalse(limit.implemented);
+        Assert.assertSame(limit, sub.getLimitLo());
+        Assert.assertSame(limit, sub.getLimitAdviceLo());
+
+        Assert.assertEquals("inner_where", inner.getWhereClause().token);
+        Assert.assertEquals(1, inner.getLatestBy().size());
+        Assert.assertEquals("inner_latest", inner.getLatestBy().getQuick(0).token);
+        Assert.assertFalse(innerLimit.implemented);
+
+        Assert.assertEquals("union_where", unionBranch.getWhereClause().token);
+        Assert.assertEquals(1, unionBranch.getLatestBy().size());
+        Assert.assertEquals("union_latest", unionBranch.getLatestBy().getQuick(0).token);
+    }
+
+    @Test
     public void testUnionBranchRestoresNestedUnionsWithoutTouchingFollowingBranch() {
         QueryModel parent = model();
         QueryModel branch = model();

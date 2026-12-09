@@ -135,6 +135,11 @@ public class SplitPartFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_GEO;
+        }
+
+        @Override
         public final Function getLeft() {
             return strFunc;
         }

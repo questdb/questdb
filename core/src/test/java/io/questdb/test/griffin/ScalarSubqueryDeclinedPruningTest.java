@@ -177,6 +177,45 @@ public class ScalarSubqueryDeclinedPruningTest extends AbstractCairoTest {
         });
     }
 
+    // Declining a bound that carries LATEST ON + LIMIT 1 (e.g. non-deterministic predicate or
+    // stability guard combined with symbol-pattern bailout) must restore LATEST ON and LIMIT
+    // markers in addition to WHERE.
+    @Test
+    public void testDeclinedPruningKeepsSubQueryLatestOnAndLimit() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_idx (i INT, sym SYMBOL INDEX, tag SYMBOL, ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t_idx VALUES " +
+                    "(1, 'S1', 'T1', '2020-06-01T00:00:00.000000Z', '2020-06-01T00:00:00.000000Z'), " +
+                    "(2, 'S2', 'T2', '2020-06-02T00:00:00.000000Z', '2020-06-02T00:00:00.000000Z'), " +
+                    "(3, 'S3', 'T3', '2020-06-03T00:00:00.000000Z', '2020-06-03T00:00:00.000000Z'), " +
+                    "(4, 'S4', 'T4', '2020-06-04T00:00:00.000000Z', '2020-06-04T00:00:00.000000Z')");
+
+            execute("CREATE TABLE b_lat (k SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO b_lat VALUES " +
+                    "('K1', 20, '2020-06-01T00:00:00.000000Z'), " +
+                    "('K2', 5,  '2020-06-01T12:00:00.000000Z'), " +
+                    "('K1', 20, '2020-06-02T12:00:00.000000Z')");
+
+            // Unstable bound declined without parking: LATEST ON + WHERE + LIMIT 1 must survive.
+            assertQuery("SELECT i, ts FROM t_idx WHERE ts2 > (SELECT ts FROM b_lat WHERE v > 10 AND rnd_long() >= -9223372036854775807L LATEST ON ts PARTITION BY k LIMIT 1)")
+                    .timestamp("ts")
+                    .returns(EXPECTED_TWO_ROWS);
+            assertQuery("SELECT i, ts FROM t_idx WHERE ts > (SELECT ts FROM b_lat WHERE v > 10 AND rnd_long() >= -9223372036854775807L LATEST ON ts PARTITION BY k LIMIT 1)")
+                    .timestamp("ts")
+                    .returns(EXPECTED_TWO_ROWS);
+
+            // Multi-row ORDER BY ... LIMIT 1 parked by WhereClauseParser, consumed and freed by
+            // tryGenerateSymbolPatternIndex() bailout (due to non-thread-safe tag != 'NONE'), then
+            // recompiled by generateFilter0(): LIMIT 1 must still be intact instead of throwing
+            // "scalar sub-query returned more than one row".
+            execute("CREATE TABLE b_ord (lo TIMESTAMP)");
+            execute("INSERT INTO b_ord VALUES ('2020-06-01T00:00:00.000000Z'), ('2020-06-02T12:00:00.000000Z')");
+            assertQuery("SELECT i, ts FROM t_idx WHERE sym LIKE 'S%' AND tag != 'NONE' AND dateadd('h', 1, ts) >= (SELECT lo FROM b_ord ORDER BY lo DESC LIMIT 1)")
+                    .timestamp("ts")
+                    .returns(EXPECTED_TWO_ROWS);
+        });
+    }
+
     // The stability guard: ORDER BY ... LIMIT 1 over an indexed symbol lookup is not provably stable
     // within one execution, so pruning is declined and the predicate stays a residual filter. The
     // residual must still see the sub-query's own WHERE (sym = 'X').

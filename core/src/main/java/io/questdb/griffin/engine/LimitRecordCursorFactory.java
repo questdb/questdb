@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine;
 
 import io.questdb.cairo.AbstractRecordCursorFactory;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
@@ -32,6 +33,9 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.cairo.sql.TailWindowCursor;
+import io.questdb.cairo.sql.TailWindowSource;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -43,6 +47,7 @@ import org.jetbrains.annotations.Nullable;
 public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
     private final RecordCursorFactory base;
     private final LimitRecordCursor cursor;
+    private final @Nullable TailWindowDriver tailWindowDriver;
 
     public LimitRecordCursorFactory(
             RecordCursorFactory base,
@@ -50,9 +55,23 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             @Nullable Function hiFunction,
             int argPos
     ) {
+        this(base, loFunction, hiFunction, argPos, null, 0);
+    }
+
+    public LimitRecordCursorFactory(
+            RecordCursorFactory base,
+            Function loFunction,
+            @Nullable Function hiFunction,
+            int argPos,
+            @Nullable TailWindowSource tailWindowSource,
+            int maxNegativeLimit
+    ) {
         super(base.getMetadata());
         this.base = base;
         this.cursor = new LimitRecordCursor(loFunction, hiFunction, argPos);
+        this.tailWindowDriver = tailWindowSource != null && maxNegativeLimit > 0
+                ? new TailWindowDriver(tailWindowSource, maxNegativeLimit)
+                : null;
     }
 
     public static long resolveLo(long lo, long hi, int position) throws SqlException {
@@ -72,12 +91,53 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
 
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
-        final RecordCursor baseCursor = base.getCursor(executionContext);
+        if (tailWindowDriver == null) {
+            final RecordCursor baseCursor = base.getCursor(executionContext);
+            try {
+                cursor.of(baseCursor, executionContext);
+                return cursor;
+            } catch (Throwable th) {
+                cursor.close();
+                throw th;
+            }
+        }
+
+        // LIMIT expressions are parsed against EmptyRecordMetadata, so evaluate them before
+        // opening base to decide whether to arm the underlying TailWindowSource.
+        cursor.initLimitFunctions(null, executionContext);
+        final boolean useTailWindow = tailWindowDriver.shouldUseTailWindow(cursor.lo, cursor.hi);
+        final long need = useTailWindow ? -cursor.lo : 0;
+
+        RecordCursor baseCursor = null;
+        boolean adopted = false;
         try {
-            cursor.of(baseCursor, executionContext);
+            TailWindowCursor anchorCursor = null;
+            if (useTailWindow) {
+                tailWindowDriver.armSource(need);
+                try {
+                    baseCursor = base.getCursor(executionContext);
+                } finally {
+                    tailWindowDriver.disarmSource();
+                }
+                anchorCursor = tailWindowDriver.consumeOpenedAnchor();
+                if (anchorCursor == null) {
+                    // A false gate above the anchor returned an empty cursor without opening it,
+                    // or HashJoinLight swapped sides and cancelled tail-windowing.
+                    tailWindowDriver.reset();
+                }
+            } else {
+                baseCursor = base.getCursor(executionContext);
+            }
+            adopted = true;
+            cursor.ofResolved(baseCursor, executionContext, anchorCursor != null ? tailWindowDriver : null);
             return cursor;
         } catch (Throwable th) {
-            cursor.close();
+            if (adopted) {
+                Misc.free(cursor, th);
+            } else {
+                Misc.free(baseCursor, th);
+                tailWindowDriver.reset();
+            }
             throw th;
         }
     }
@@ -175,6 +235,9 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
                 }
             }
         }
+        if (isCursorOpen && cursor.isTailWindowActive()) {
+            sink.attr("tail-window").val(true);
+        }
         sink.child(base);
     }
 
@@ -190,7 +253,13 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
 
     @Override
     protected void _close() {
-        base.close();
+        // The factory adopts the LIMIT functions, see SqlCodeGenerator.generateLimit(), and a LIMIT
+        // expression can own native memory, as an ARRAY constant does.
+        Throwable failure = Misc.freeBestEffort(null, base);
+        failure = Misc.freeBestEffort(failure, tailWindowDriver);
+        failure = Misc.freeBestEffort(failure, cursor.leftFunction);
+        failure = Misc.freeBestEffort(failure, cursor.rightFunction);
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     private static class LimitRecordCursor implements RecordCursor {
@@ -198,6 +267,7 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
         private final RecordCursor.Counter counter = new Counter();
         private final Function leftFunction;
         private final Function rightFunction;
+        private @Nullable TailWindowDriver activeTailWindowDriver;
         private RecordCursor base;
         private long baseRowsToSkip;
         private long baseRowsToTake;
@@ -232,7 +302,17 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
 
         @Override
         public void close() {
-            base = Misc.free(base);
+            final RecordCursor baseToClose = this.base;
+            this.base = null;
+            final TailWindowDriver driver = this.activeTailWindowDriver;
+            this.activeTailWindowDriver = null;
+            try {
+                Misc.free(baseToClose);
+            } finally {
+                if (driver != null) {
+                    driver.reset();
+                }
+            }
         }
 
         @Override
@@ -342,12 +422,16 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
 
         private void ensureBoundsResolved() {
             if (!areBoundsResolved()) {
-                // If baseSize was cheap to get, bounds would already have been sorted out in of().
-                // Now it's time to use the heavy-handed approach to getting baseSize.
-                base.toTop();
-                base.calculateSize(circuitBreaker, counter);
-                baseSize = counter.get();
-                counter.clear();
+                if (activeTailWindowDriver != null) {
+                    baseSize = activeTailWindowDriver.discoverTail(base, circuitBreaker);
+                } else {
+                    // If baseSize was cheap to get, bounds would already have been sorted out in of().
+                    // Now it's time to use the heavy-handed approach to getting baseSize.
+                    base.toTop();
+                    base.calculateSize(circuitBreaker, counter);
+                    baseSize = counter.get();
+                    counter.clear();
+                }
                 // If both LIMIT args were non-negative, we would have resolved the bounds without
                 // needing to know baseSize. Since we're here, one of the args must be negative.
                 resolveBoundsFromNegativeArgs();
@@ -418,13 +502,10 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             }
         }
 
-        void of(RecordCursor base, SqlExecutionContext executionContext) throws SqlException {
-            this.base = base;
-            this.circuitBreaker = executionContext.getCircuitBreaker();
-
-            leftFunction.init(base, executionContext);
+        void initLimitFunctions(@Nullable SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            leftFunction.init(symbolTableSource, executionContext);
             if (rightFunction != null) {
-                rightFunction.init(base, executionContext);
+                rightFunction.init(symbolTableSource, executionContext);
             }
             long leftArg = leftFunction.getLong(null);
             if (rightFunction == null) {
@@ -444,14 +525,42 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
                     lo = l;
                 }
             }
+        }
 
+        boolean isTailWindowActive() {
+            return activeTailWindowDriver != null;
+        }
+
+        void of(RecordCursor base, SqlExecutionContext executionContext) throws SqlException {
+            this.base = base;
+            initLimitFunctions(base, executionContext);
+            ofResolved(base, executionContext, null);
+        }
+
+        void ofResolved(
+                RecordCursor base,
+                SqlExecutionContext executionContext,
+                @Nullable TailWindowDriver activeTailWindowDriver
+        ) {
+            this.base = base;
+            this.circuitBreaker = executionContext.getCircuitBreaker();
+            this.activeTailWindowDriver = activeTailWindowDriver;
             baseSize = -1;
             size = -1;
             baseRowsToSkip = -1;
             baseRowsToTake = -1;
             remaining = -1;
             counter.clear();
-            resolveBoundsCheap();
+            if (activeTailWindowDriver == null) {
+                resolveBoundsCheap();
+                // A LIMIT that reads the first rows of the base lets the parallel cursors below, such as
+                // the async filter that a join reads its master through, size the page frame tasks that
+                // they dispatch ahead of the reader to the rows it reads: toTop() announces them with
+                // skipRows(). A negative bound reads the base to its end, and LIMIT 0 reads nothing.
+                if (lo >= 0 && hi > lo) {
+                    base.expectLimitedIteration();
+                }
+            }
         }
     }
 }

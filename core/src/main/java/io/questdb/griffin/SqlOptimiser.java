@@ -44,9 +44,13 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.griffin.engine.functions.BinaryFunction;
+import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.catalogue.AllTablesFunctionFactory;
 import io.questdb.griffin.engine.functions.catalogue.ShowDateStyleCursorFactory;
 import io.questdb.griffin.engine.functions.catalogue.ShowDefaultTransactionReadOnlyCursorFactory;
@@ -61,10 +65,12 @@ import io.questdb.griffin.engine.functions.catalogue.ShowTransactionIsolationLev
 import io.questdb.griffin.engine.functions.constants.CharConstant;
 import io.questdb.griffin.engine.functions.date.TimestampFloorFromOffsetUtcFunctionFactory;
 import io.questdb.griffin.engine.functions.date.ToUTCTimestampFunctionFactory;
+import io.questdb.griffin.engine.functions.eq.EqTimestampKeyFunctionFactory;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.griffin.engine.join.NullRecordFactory;
 import io.questdb.griffin.engine.table.ShowColumnsRecordCursorFactory;
 import io.questdb.griffin.engine.table.ShowPartitionsRecordCursorFactory;
+import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.HorizonJoinContext;
 import io.questdb.griffin.model.IQueryModel;
@@ -78,16 +84,19 @@ import io.questdb.griffin.model.WindowJoinContext;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.BoolList;
+import io.questdb.std.ByteList;
 import io.questdb.std.CharSequenceHashSet;
 import io.questdb.std.CharSequenceIntHashMap;
 import io.questdb.std.CharSequenceObjHashMap;
 import io.questdb.std.Chars;
 import io.questdb.std.Decimals;
 import io.questdb.std.IntHashSet;
+import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.IntLongHashMap;
 import io.questdb.std.IntObjHashMap;
 import io.questdb.std.IntSortedList;
+import io.questdb.std.LongList;
 import io.questdb.std.LowerCaseAsciiCharSequenceHashSet;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.LowerCaseCharSequenceIntHashMap;
@@ -97,8 +106,10 @@ import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjHashSet;
+import io.questdb.std.ObjIntHashMap;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjObjHashMap;
+import io.questdb.std.ObjStack;
 import io.questdb.std.ObjectPool;
 import io.questdb.std.Transient;
 import io.questdb.std.Uuid;
@@ -133,9 +144,32 @@ public class SqlOptimiser implements Mutable {
     public static final int REWRITE_STATUS_USE_WINDOW_JOIN_MODE = 128;
     public static final int REWRITE_STATUS_USE_WINDOW_MODEL = 2;
     static final String LATERAL_COUNT_MARKER_PREFIX = "__qdb_count_marker__";
+    static final String NULL_REJECTING_PROBE_COLUMN = "__qdb_null_probe";
+    // The capacity of the maps of the memo of resolveComputedQueryColumnType(), see clearComputedColumnTypes()
+    private static final int COMPUTED_COLUMN_TYPES_CAPACITY = 16;
+    // states of a join model in deferralStates, see isDeferredJoinModel
+    private static final int DEFERRAL_NONE = 0;
+    private static final int DEFERRAL_PENDING = 1;
+    private static final int DEFERRAL_RAN = 2;
     // stands for the outputs of a column of a projection that every read of the view needs, see
     // addSameModelReaderOrigins()
     private static final IntHashSet EVERY_OUTPUT = new IntHashSet();
+    // Retained capacity threshold above which clear() shrinks forwardRefOuterJoins back to initial capacity
+    private static final int FORWARD_REF_CACHE_MAX_RETAINED_CAPACITY = 256;
+    // Tri-state entries of forwardRefOuterJoins, see attachImpliedOuterJoinKeys()
+    private static final byte FORWARD_REF_FALSE = 1;
+    private static final byte FORWARD_REF_TRUE = 2;
+    private static final byte FORWARD_REF_UNCHECKED = 0;
+    private static final int JOIN_KEY_ENCODING_REJECTED = -2;
+    private static final int JOIN_KEY_ENCODING_UNKNOWN = -1;
+    // Tri-state entries of nullRejectionJoinStates, see isMasterNullingJoinNullRejected()
+    private static final byte JOIN_NULL_REJECTION_NOT_REJECTED = 1;
+    private static final byte JOIN_NULL_REJECTION_REJECTED = 2;
+    private static final byte JOIN_NULL_REJECTION_UNCHECKED = 0;
+    // Retained capacity of the per-level join-model column-name index, see JoinModelNameIndex
+    private static final int JOIN_MODEL_NAME_INDEX_CAPACITY = 128;
+    // Minimum unqualified model probes before lazily building JoinModelNameIndex
+    private static final int JOIN_MODEL_NAME_INDEX_MIN_BUILD_COST = 64;
     private static final int JOIN_OP_AND = 2;
     private static final int JOIN_OP_EQUAL = 1;
     private static final int JOIN_OP_OR = 3;
@@ -173,6 +207,8 @@ public class SqlOptimiser implements Mutable {
                     | REWRITE_STATUS_USE_WINDOW_MODEL;
     private static final Log LOG = LogFactory.getLog(SqlOptimiser.class);
     private static final String LONG_MAX_VALUE_STR = "" + Long.MAX_VALUE;
+    // Recursion cap for resolveComputedQueryColumnType() to fail closed on pathological nesting
+    private static final int MAX_COMPUTED_COLUMN_TYPE_DEPTH = 128;
     // Maximum depth of nested window functions (e.g., sum(sum(row_number() OVER ()) OVER ()) OVER () is 3 levels)
     private static final int MAX_WINDOW_FUNCTION_NESTING_DEPTH = 8;
     private static final int NOT_OP_AND = 2;
@@ -184,7 +220,51 @@ public class SqlOptimiser implements Mutable {
     private static final int NOT_OP_NOT = 1;
     private static final int NOT_OP_NOT_EQ = 9;
     private static final int NOT_OP_OR = 3;
-    private static final String NULL_REJECTING_PROBE_COLUMN = "__qdb_null_probe";
+    // The probe column of isFalseOnNullRecord() holds the NULL of its type, which reads no symbol table
+    private static final SymbolTableSource NULL_REJECTING_PROBE_SYMBOL_TABLES = new SymbolTableSource() {
+        @Override
+        public SymbolTable getSymbolTable(int columnIndex) {
+            return null;
+        }
+
+        @Override
+        public SymbolTable newSymbolTable(int columnIndex) {
+            return null;
+        }
+    };
+    // Column count threshold above which clearNullProbeMetadata() and clearNullProbeColumns() replace their
+    // scratch maps instead of clearing them
+    private static final int NULL_PROBE_METADATA_CAPACITY = 16;
+    // States of the conjuncts in nullRejectionConjunctNodes and nullRejectionStateByNode, see isNullRejectedAfter()
+    private static final int NULL_REJECTION_NOT_REJECTING = 1;
+    private static final int NULL_REJECTION_REJECTING_CHEAP = 2;
+    private static final int NULL_REJECTION_REJECTING_EXPENSIVE = 3;
+    // Retained capacity threshold above which clear() shrinks null-rejection scratch lists
+    private static final int NULL_REJECTION_SCRATCH_MAX_RETAINED_CAPACITY = 256;
+    private static final int NULL_REJECTION_BITS_MAX_RETAINED_CAPACITY = NULL_REJECTION_SCRATCH_MAX_RETAINED_CAPACITY >>> 6;
+    // Capacity of nullRejectionStateByNode, see clearNullRejectionStateByNode()
+    private static final int NULL_REJECTION_STATE_MAP_CAPACITY = 16;
+    private static final int NULL_REJECTION_UNCHECKED = 0;
+    // 4-state outcome of evaluateOnNullRecord() / evaluateOnNullRow(): FALSE rejects the NULL row,
+    // TRUE keeps it, ERROR failed to parse/evaluate or returned non-boolean on the NULL row (neither TRUE
+    // nor ERROR may be overturned by hasNullOnNullRowOperand()), UNKNOWN could not evaluate the whole
+    // conjunct (bind variable, runtime constant, or column outside columnTypes).
+    private static final int NULL_ROW_ERROR = 3;
+    private static final int NULL_ROW_FALSE = 2;
+    private static final int NULL_ROW_TRUE = 1;
+    private static final int NULL_ROW_UNKNOWN = 0;
+    // Bottom-up AST classification tags for walkPredicateAst() (0..4, 3 bits per tag in probeWalkMeta)
+    private static final int PROBE_BIND_VAR = 2;
+    private static final int PROBE_FAILED = 0;
+    private static final int PROBE_HAS_LITERAL = 4;
+    private static final int PROBE_NONTRIVIAL_CONST = 3;
+    private static final int PROBE_TRIVIAL_CONST = 1;
+    // Frame layout for iterative walkPredicateAst() in probeWalkMeta: (childIdx, flags, constMark)
+    private static final int PROBE_WALK_FRAME_STRIDE = 3;
+    private static final int PROBE_WALK_HAS_LITERAL_BIT = 1 << 6;
+    private static final int PROBE_WALK_MAX_RETAINED_META_CAPACITY = 64 * PROBE_WALK_FRAME_STRIDE;
+    private static final int PROBE_WALK_RES_MASK = 7;
+    private static final int PROBE_WALK_RHS_SHIFT = 3;
     // marks a column of a projection whose readers of the nested model reachedNestedReaders() is collecting
     private static final IntHashSet REACHED_NESTED_READERS_PENDING = new IntHashSet();
     // these are bit flags
@@ -192,6 +272,8 @@ public class SqlOptimiser implements Mutable {
     private static final int SAMPLE_BY_REWRITE_WRAP_ADD_TIMESTAMP_COPIES = 2;
 
     private static final int SAMPLE_BY_REWRITE_WRAP_REMOVE_TIMESTAMP = 1;
+    // The capacity of the maps of the memo of getSetOperationColumnType(), see clearSetOperationColumnTypes()
+    private static final int SET_OPERATION_COLUMN_TYPES_CAPACITY = 16;
     // The aggregates whose state keeps its size whatever rows they read, see hasFixedSizeState().
     private static final LowerCaseAsciiCharSequenceHashSet fixedSizeStateGroupByFunctions = new LowerCaseAsciiCharSequenceHashSet();
     private static final IntHashSet flexColumnModelTypes = new IntHashSet();
@@ -221,9 +303,44 @@ public class SqlOptimiser implements Mutable {
     private final CharSequenceObjHashMap<ExpressionNode> constNameToNode = new CharSequenceObjHashMap<>();
     private final CharSequenceObjHashMap<CharSequence> constNameToToken = new CharSequenceObjHashMap<>();
     private final ObjectPool<JoinContext> contextPool;
+    // Scratch state of doReorderTables, see isDeferredJoinModel: by join model index, 1 when a model with a
+    // higher priority than the deferred model ran or is next since the deferred model can run, the priority
+    // that ends the run of the deferred model (see crossCommutingJoinRunEnd, or -1 until computed) and its
+    // DEFERRAL_* state, and the deferred models that can run
+    private final IntList deferralOverdue = new IntList();
+    private final IntList deferralRunEnds = new IntList();
+    private final IntList deferralStates = new IntList();
+    private final IntList deferredModels = new IntList();
+    // (parent, child) model index pairs. analyseEquals and addFilterOrEmitJoin turn an INNER key of child
+    // that reads parent into a filter, and constrainDeferredInnerKeyParents restores the ordering edge
+    // the key would have given. swapJoinOrder0 reverses a pair when it moves the clauses between the two
+    // models, as it would have moved the key, and applyModelOnOrderingConstraints applies the pairs.
+    private final IntList deferredInnerKeyEdges = new IntList();
+    // Filter nodes that addFilterOrEmitJoin() emitted in place of an INNER-derived join key across a
+    // barrier or master-nulling join when the key pair itself is valid for hash-join execution, see
+    // isDerivedOuterJoinKeyEligible(). attachImpliedOuterJoinKeys() uses this provenance to promote
+    // INNER-derived keys (such as DOUBLE, FLOAT, or mixed SYMBOL/STRING/VARCHAR and
+    // TIMESTAMP/TIMESTAMP_NS pairs) while keeping user-written WHERE equalities gated by
+    // isFilterEqualToKeyMatch().
+    private final ObjList<ExpressionNode> deferredInnerKeyNodes = new ObjList<>();
     private final ObjectPool<SqlExecutionRequirements> deferredRequirementsPool = new ObjectPool<>(SqlExecutionRequirements::new, 4);
     private final IntHashSet deletedContexts = new IntHashSet();
     private final ObjectPool<ExpressionNode> expressionNodePool;
+    // Per-call lazy tri-state memo of forward-referencing outer joins for attachImpliedOuterJoinKeys()
+    // and constrainJoinsAfterReorderedNullingJoins().
+    private final ByteList forwardRefOuterJoins = new ByteList();
+    // Scratch state of runFromModelFirst: the models that model 0 waits for, and by join model index the
+    // position at which it places them, or -1.
+    private final IntList fromModelAncestorRanks = new IntList();
+    private final IntHashSet fromModelAncestors = new IntHashSet();
+    // Scratch state of runFromModelFirst, by join model index: the first link of the list of the models
+    // that a key or a deferred edge links to the model, or -1, and true once it places one of them.
+    private final IntList fromModelLinkHeads = new IntList();
+    private final BoolList fromModelLinkedToPlaced = new BoolList();
+    // (linked model index, next link) pairs of the lists that fromModelLinkHeads starts; -1 ends a list
+    private final IntList fromModelLinks = new IntList();
+    // Scratch state of runFromModelFirst: the models in the order it places them.
+    private final IntList fromModelPlacement = new IntList();
     private final FunctionParser functionParser;
     private final ObjectPool<WindowExpression> windowExpressionPool;
     // list of group-by-model-level expressions with prefixes
@@ -246,23 +363,113 @@ public class SqlOptimiser implements Mutable {
     private final ObjectPool<IntHashSet> intHashSetPool = new ObjectPool<>(IntHashSet::new, 16);
     private final ObjList<JoinContext> joinClausesSwap1 = new ObjList<>();
     private final ObjList<JoinContext> joinClausesSwap2 = new ObjList<>();
+    // Scratch state of constrainRightAndFullJoinsAfterPrefix, by join model index: the highest index of
+    // the models that the ON clause reads, or -1, and the first link of the list of the models whose
+    // ON clause reads the model, or -1.
+    private final IntList joinModelMaxRefs = new IntList();
+    // Per-level adaptive index mapping unqualified column names to the smallest two join-model
+    // indexes that expose them, shared by OuterJoinOnNameQualifier, JoinModelReferenceCollector,
+    // and validateColumnAndGetModelIndex() during immutable join-level passes.
+    private final JoinModelNameIndex joinModelNameIndex = new JoinModelNameIndex();
+    // Join model index -> priority: doReorderTables runs the model with the lowest priority among the models
+    // it can run next. Empty while the priority is the written order, see prioritiseTimeSeriesJoinsAhead.
+    private final IntList joinModelPriorities = new IntList();
+    private final IntList joinModelReaderHeads = new IntList();
+    // (reader model index, next link) pairs of the lists that joinModelReaderHeads starts; -1 ends a list
+    private final IntList joinModelReaderLinks = new IntList();
+    private final JoinModelReferenceCollector joinModelReferenceCollector = new JoinModelReferenceCollector(joinModelNameIndex);
+    // Scratch state of doReorderTables, by join model index: the number of deferred models that have not run
+    // yet that the ON clause of the model reads, see canRunBeforeDeferredModels
+    private final IntList joinModelUnrunDeferredReads = new IntList();
+    // priority -> join model index, the inverse of joinModelPriorities
+    private final IntList joinModelsByPriority = new IntList();
     private final ObjectPool<LowerCaseCharSequenceObjHashMap<IntHashSet>> keptWholeOriginMapPool = new ObjectPool<>(LowerCaseCharSequenceObjHashMap::new, 16);
     // the sets of outputs recordKeptWholeOrigins() makes for a column of its own, see KeptWholeOrigins
     private final ObjectPool<KeptWholeOrigins> keptWholeOriginsPool = new ObjectPool<>(KeptWholeOrigins::new, 16);
     // the sets the propagation in kept-whole mode fills, see nextKeptWholeSet(): a pool of its own, of which no other
     // code keeps a set, so that releaseKeptWholeMemory() frees them
     private final ObjectPool<IntHashSet> keptWholeSetPool = new ObjectPool<>(IntHashSet::new, 16);
+    // Scratch state of resolveConflictingKeys: pairs of the positions of a key that gives way and of the
+    // key that stays.
+    private final IntList keyConflicts = new IntList();
+    // isJoinedAfter answers of the current reorderTables pass, keyed by from * n + to: 1 when "from" is
+    // joined after "to", 0 when it is not. Only a key move in swapJoinOrder0 changes the graph that
+    // isJoinedAfter walks, so a move clears the answers. applyModelOnOrderingConstraints adds no edge to
+    // that graph: it copies the edges of tempIntList and deferredInnerKeyEdges into the join contexts and
+    // puts the consumer edges of outerJoinOrderingEdges in force, all of which isJoinedAfter already reads.
+    private final IntIntHashMap keyMoveAnswers = new IntIntHashMap();
+    // The ordering edges of tempIntList by child model, which reorderTables indexes before its loop:
+    // keyMoveEdgeHeads holds, by model index, the number of the last edge into the model, or -1, and
+    // keyMoveEdgeLinks, by edge number, the number of the previous edge into the same model, or -1.
+    private final IntList keyMoveEdgeHeads = new IntList();
+    private final IntList keyMoveEdgeLinks = new IntList();
+    // Scratch state of isJoinedAfter: the tables still to visit and the tables already queued.
+    private final IntList keyMoveStack = new IntList();
+    private final IntHashSet keyMoveVisited = new IntHashSet();
+    // Scratch state of runFromModelFirst, by join model index: for each key of the join context that it
+    // builds, the model whose join the key belonged to before, or a negative number for a derived key.
+    private final ObjList<IntList> keyOrigins = new ObjList<>();
     private final LowerCaseCharSequenceIntHashMap lateralCountCarrierRefCounts = new LowerCaseCharSequenceIntHashMap(8, 0.4, 0);
     private final LowerCaseCharSequenceObjHashMap<ExpressionNode> lateralCountTemplateMap = new LowerCaseCharSequenceObjHashMap<>();
     private final LateralJoinRewriter lateralJoinRewriter;
+    // Equalities that addFilterOrEmitJoin derives from join keys between two columns of a table that
+    // carries LATEST ON. assignFilters places them like the other equalities that join keys imply, and
+    // gives them to the table with addImpliedTableFilter, so that they do not change the rows that LATEST
+    // ON picks.
+    private final ObjList<ExpressionNode> latestByImpliedEqualities = new ObjList<>();
+    // Scratch state of constrainRightAndFullJoinsAfterPrefix: the pinned LEFT joins whose ordering edges to
+    // the later models that their ON clause reads it has recorded.
+    private final IntHashSet leftJoinsWithRecordedReads = new IntHashSet();
     private final LiteralCheckingVisitor literalCheckingVisitor = new LiteralCheckingVisitor();
     private final LiteralCollector literalCollector = new LiteralCollector();
     private final IntHashSet literalCollectorAIndexes = new IntHashSet();
     private final IntHashSet literalCollectorBIndexes = new IntHashSet();
     private final ObjList<CharSequence> literalCollectorBNames = new ObjList<>();
     private final LiteralRewritingVisitor literalRewritingVisitor = new LiteralRewritingVisitor();
+    // Models without a join context that addFilterOrEmitJoin would emit an implied key onto, had it not
+    // turned the key into a filter.
+    private final IntList loneDeferredEmittedKeySlaves = new IntList();
+    // (parent, slave) model index pairs of the emitted clauses that processEmittedJoinClauses attaches
+    // to a model without a join context. linkLoneEmittedClauses links them.
+    private final IntList loneEmittedClauseEdges = new IntList();
     private final int maxRecursion;
     private final AtomicInteger nonAggSelectCount = new AtomicInteger(0);
+    // Model indexes of the master-nulling joins of a level that addNullExtensionFilters() considered.
+    private final IntHashSet nullExtensionCheckedJoins = new IntHashSet();
+    // Probe column names by index (cached across calls) and per-probe column types.
+    private final ObjList<String> nullProbeColumnNames = new ObjList<>();
+    private final IntList nullProbeColumnTypes = new IntList();
+    // Model indexes of the ASOF and LT joins whose unmatched master rows a WHERE conjunct drops, see
+    // collectNullRejectedJoins().
+    private final IntHashSet nullRejectedJoinIndexes = new IntHashSet();
+    private final ArrayDeque<ExpressionNode> nullRejectedJoinStack = new ArrayDeque<>();
+    // Outer joins that addFilterOrEmitJoin keyed on an implied equality, because isNullExtensionRejected()
+    // found that later conjuncts drop the rows they NULL-extend.
+    private final IntHashSet nullRejectedKeyedOuterJoins = new IntHashSet();
+    // The models whose NULL row the conjunct that collectNullRejectionCandidates() last read may reject,
+    // and the NULL_REJECTION_* state of each.
+    private final IntList nullRejectionCandidateModels = new IntList();
+    private final IntList nullRejectionCandidateStates = new IntList();
+    // Unchecked WHERE and INNER ON conjuncts of the level that may reject the NULL row of a model.
+    // collectNullRejectionConjuncts() records each conjunct and the position after which it filters;
+    // CHEAP rejectors fold directly into nullRejectionMaxPosByModel without populating these lists.
+    private final ObjList<ExpressionNode> nullRejectionConjunctNodes = new ObjList<>();
+    private final IntList nullRejectionConjunctPositions = new IntList();
+    // Per-level null-rejection index that ensureNullRejectionIndexBuilt() populates lazily:
+    // - nullRejectionJoinStates[i]: tri-state (UNCHECKED / NOT_REJECTED / REJECTED) for master-nulling join i
+    // - nullRejectionMaxPosByModel[m]: maximum position of an already-known-rejecting conjunct on model m, or -1
+    // - nullRejectionNextCheck[i]: DSU skip pointer to the next master-nulling join >= i not yet confirmed REJECTED (or n)
+    // - nullRejectionPrefixMaxBit[1..n]: 1-indexed max-Fenwick tree over nullRejectionMaxPosByModel (only when unchecked conjuncts exist)
+    // - nullRejectionUncheckedHeads/Tails[m] + Next[u] + ModelBits: per-model FIFO lists of UNCHECKED conjuncts
+    //   in monotonically non-increasing position order, plus bitset of models with a non-empty unchecked list
+    private final ByteList nullRejectionJoinStates = new ByteList();
+    private final IntList nullRejectionMaxPosByModel = new IntList();
+    private final IntList nullRejectionNextCheck = new IntList();
+    private final IntList nullRejectionPrefixMaxBit = new IntList();
+    private final IntList nullRejectionUncheckedHeads = new IntList();
+    private final LongList nullRejectionUncheckedModelBits = new LongList(NULL_REJECTION_BITS_MAX_RETAINED_CAPACITY);
+    private final IntList nullRejectionUncheckedNext = new IntList();
+    private final IntList nullRejectionUncheckedTails = new IntList();
     // Per-level master-nulling-join anchors filled by precomputeNullingJoinAnchors for O(1) lookups.
     // By exec position: model index of the last master-nulling join strictly after it, or -1.
     private final IntList nullingAnchorByExecPos = new IntList();
@@ -270,8 +477,28 @@ public class SqlOptimiser implements Mutable {
     private final IntList nullingAnchorByModelPos = new IntList();
     // Inverse permutation of getOrderedJoinModels(): model index -> execution-order position.
     private final IntList nullingExecPosByModel = new IntList();
+    // The non-equi RIGHT/FULL joins of the current level whose prefix recordNullingJoinPrefix pins, see
+    // isDeferredJoinModel.
+    private final IntHashSet nullingPrefixBoundaries = new IntHashSet();
     private final ObjList<ExpressionNode> orderByAdvice = new ObjList<>();
     private final IntSortedList orderingStack = new IntSortedList();
+    // (parent, outer join) model index pairs. addFilterOrEmitJoin moves an equality between two ON
+    // keys of an outer join into its outer join expression. The expression reads the parent, which
+    // loses the context edge of the dropped key.
+    private final IntList outerJoinExpressionParents = new IntList();
+    // Scratch bitsets of constrainOuterJoinsAfterExpressionParents(), each O(N/64) longs:
+    // context-free RIGHT/FULL boundaries on the level, ancestors visited/pending in the current
+    // BFS, and pending partial-pin ordinal masks per 64-boundary block of outerJoinOrderingEdges.
+    private final LongList outerJoinExprCrossBoundaryWords = new LongList();
+    private final LongList outerJoinExprExpandWords = new LongList();
+    private final LongList outerJoinExprPartialBlockMasks = new LongList();
+    private final LongList outerJoinExprVisitedWords = new LongList();
+    private final OuterJoinOnNameQualifier outerJoinOnNameQualifier = new OuterJoinOnNameQualifier();
+    // The ordering edges that the RIGHT/FULL joins of the level that optimiseJoins orders add: the pins of
+    // their prefixes and the edges from a non-equi one to the joins that consume its rows, each stored once.
+    // The join contexts and dependencies hold every other ordering edge. The ordering graph is the union of
+    // the two, which hasOrderingParents and the other ordering-graph readers read.
+    private final OuterJoinOrderingEdges outerJoinOrderingEdges = new OuterJoinOrderingEdges();
     private final Path path;
     // Shared with SqlParser (wired by SqlCompilerImpl): for each table, the metadata version the parser read an
     // EXPIRE ROWS policy at while a policy change was in flight. enumerateColumns rejects the compile when the
@@ -282,10 +509,41 @@ public class SqlOptimiser implements Mutable {
     private final LowerCaseCharSequenceIntHashMap pivotAliasSequenceMap = new LowerCaseCharSequenceIntHashMap();
     private final IntHashSet postFilterRemoved = new IntHashSet();
     private final ObjList<IntHashSet> postFilterTableRefs = new ObjList<>();
+    // Scratch stack holding non-trivial literal-free arguments of multi-arg nodes during bottom-up AST walks
+    private final ObjList<ExpressionNode> probeConstNodes = new ObjList<>();
+    // Scratch stacks for iterative walkPredicateAst() and renameNullProbeLiterals()
+    private final IntList probeWalkMeta = new IntList();
+    private final ObjStack<ExpressionNode> probeWalkNodes = new ObjStack<>();
     private final ObjectPool<QueryColumn> queryColumnPool;
     private final ObjectPool<QueryModel> queryModelPool;
     // Reusable hash set for collecting referenced column aliases during pass-through optimization
     private final LowerCaseCharSequenceHashSet referencedAliasesSet = new LowerCaseCharSequenceHashSet();
+    // Scratch state of runFromModelFirst: the join contexts it builds, by join model index.
+    private final ObjList<JoinContext> rootedJoinContexts = new ObjList<>();
+    // reorderTables saves the join contexts, the join types and the deferred key edges of the iteration
+    // it keeps.
+    private final IntList savedDeferredInnerKeyEdges = new IntList();
+    private final ObjList<JoinContext> savedJoinContexts = new ObjList<>();
+    private final IntList savedJoinTypes = new IntList();
+    // The WHERE conjuncts of a level, by index, that read one table, filter after a master-nulling join
+    // that NULL-extends the table and are stable within an execution; for each table of scanFilteredTables,
+    // the chosen null-rejecting conjunct index (preferring cheap bare-column <, >, BETWEEN over general
+    // expressions); the tables of the level that one of those conjuncts drops the NULL row of at compile
+    // time (scanFilteredTables); and the tables whose conjuncts depend on a bind variable or runtime
+    // constant so null-rejection is decided once per execution (conditionalScanFilteredTables).
+    // See addScanFilterCopyCandidate.
+    private final IntHashSet conditionalScanFilteredTables = new IntHashSet();
+    private final IntHashSet scanFilterCheapNullRejectors = new IntHashSet();
+    private final IntHashSet scanFilterCopyCandidates = new IntHashSet();
+    private final IntIntHashMap scanFilterNullRejectorByTable = new IntIntHashMap(8, 0.5, -1);
+    private final IntHashSet scanFilteredTables = new IntHashSet();
+    private final ObjStack<Function> scanFilterComplexityStack = new ObjStack<>();
+    // Whether the most recent Function parsed by evaluateOnNullRecord() is expensive for a DIRECT
+    // scan-filter copy (false when no function was parsed).
+    private boolean lastNullProbeExpensive;
+    // Monotonic per-optimise() counter linking scan-filter copies (ExpressionNode.scanFilterCopyId)
+    // to their post-join origins (ExpressionNode.scanFilterOriginId).
+    private int nextScanFilterCopyId;
     private final ArrayDeque<ExpressionNode> sqlNodeStack = new ArrayDeque<>();
     // Second stack, separate from sqlNodeStack because some operations
     // call methods that clear and reuse sqlNodeStack.
@@ -305,6 +563,8 @@ public class SqlOptimiser implements Mutable {
     // takes over.
     private final ObjList<IQueryModel> tableFactoryModelsInFlight = new ObjList<>();
     private final FlyweightCharSequence tableLookupSequence = new FlyweightCharSequence();
+    private final ParentJoinModelsColumnTypes parentJoinModelsColumnTypes = new ParentJoinModelsColumnTypes();
+    private final TableNullRowColumnTypes tableNullRowColumnTypes = new TableNullRowColumnTypes();
     private final IntHashSet tablesSoFar = new IntHashSet();
     private final LowerCaseCharSequenceObjHashMap<CharSequence> tempAliasRewriteMap = new LowerCaseCharSequenceObjHashMap<>();
     private final BoolList tempBoolList = new BoolList();
@@ -323,6 +583,12 @@ public class SqlOptimiser implements Mutable {
     private final ObjHashSet<IQueryModel> tempSampleByFillModels = new ObjHashSet<>();
     // the top-down columns of the first branch of a set operation by their position, see addSameModelOutputPositions()
     private final ObjList<QueryColumn> tempTopDownColumns = new ObjList<>();
+    // INNER predicates that read a time-series join last, with no master-nulling join written between that
+    // join and the predicate's INNER join, and their (time-series join, INNER join) model index pairs.
+    // constrainTimeSeriesJoinsAhead keeps such a predicate at its INNER join when the time-series join runs
+    // ahead of an earlier master-nulling join, which then executes between the two.
+    private final IntList timeSeriesModelOnPredicateIndexes = new IntList();
+    private final ObjList<ExpressionNode> timeSeriesModelOnPredicates = new ObjList<>();
     private final StringSink tmpStringSink = new StringSink();
     private final PostOrderTreeTraversalAlgo traversalAlgo;
     private final ObjList<CharSequence> trivialExpressionCandidates = new ObjList<>();
@@ -336,8 +602,38 @@ public class SqlOptimiser implements Mutable {
     // the query's own text that it reads as a call to a zero-argument function; see setBareNoArgCallSink().
     private ObjList<String> bareNoArgCallNames;
     private IntList bareNoArgCallPositions;
+    // Per-type-query memo for resolveComputedQueryColumnType(): maps individual computed columns
+    // (VIRTUAL / GROUP_BY / WINDOW / WINDOW_JOIN / HORIZON_JOIN) to their resolved type (including -1),
+    // kept separate from computedUnionColumnTypes so a union head model and its first operand never collide.
+    private ObjObjHashMap<QueryColumn, IQueryModel> computedColumnTypeModels = new ObjObjHashMap<>(COMPUTED_COLUMN_TYPES_CAPACITY);
+    // Number of functionParser.parseFunction() calls made by parseComputedColumnType() over the life
+    // of the optimiser. clear() keeps it, so tests read the delta around a compile.
+    private long computedColumnTypeParses;
+    private ObjIntHashMap<QueryColumn> computedColumnTypes = new ObjIntHashMap<>(COMPUTED_COLUMN_TYPES_CAPACITY, 0.5, -1);
+    private ObjObjHashMap<QueryColumn, IQueryModel> computedUnionColumnTypeModels = new ObjObjHashMap<>(COMPUTED_COLUMN_TYPES_CAPACITY);
+    private ObjIntHashMap<QueryColumn> computedUnionColumnTypes = new ObjIntHashMap<>(COMPUTED_COLUMN_TYPES_CAPACITY, 0.5, -1);
     private int defaultAliasCount = 0;
+    // the origin that resolveConflictingKeys gives the next key it derives, see keyOrigins
+    private int derivedKeyOrigin;
     private ObjList<JoinContext> emittedJoinClauses;
+    // Number of non-null ON clauses inspected by isForwardReferencingOuterJoin() over the life of the
+    // optimiser. clear() keeps it, so tests read the delta around a compile.
+    private long forwardRefOuterJoinChecks;
+    // The number of links, see fromModelLinkHeads, that runFromModelFirst has added and followed over the
+    // life of the optimiser; it adds each link once and follows it when it places the model of the list.
+    // clear() keeps it, so tests read the delta around a compile.
+    private long fromModelLinkReads;
+    // True when joinModelMaxRefs, joinModelReaderHeads and joinModelReaderLinks hold what every ON clause of
+    // the level that optimiseJoins orders reads: constrainRightAndFullJoinsAfterPrefix resolved them all.
+    private boolean hasJoinModelReaders;
+    // True when, on a level with a non-equi RIGHT/FULL join, linkLoneEmittedClauses linked an emitted
+    // clause that no other edge links, or addFilterOrEmitJoin replaced such a clause with a filter.
+    // Left unlinked, the clause leaves doReorderTables unable to order the level, so optimiseJoins
+    // checks the order it gets with validateNonEquiNullingJoinOrder.
+    private boolean hasLinkedLoneEmittedClause;
+    // True when swapJoinOrder0 has moved join keys between join contexts in the current pass of
+    // reorderTables, see there.
+    private boolean hasMovedJoinKeys;
     // Index of the SUBSAMPLE mirror scope currently reserving names; 0 outside a wrapper walk.
     private int subsampleNameScopeDepth;
     // True when the current join level contains a non-equi RIGHT/FULL OUTER join that
@@ -346,6 +642,9 @@ public class SqlOptimiser implements Mutable {
     // see the reorder, so analyseEquals defers single-table WHERE predicates to the exec-order-aware
     // assignFilters instead of pushing them down eagerly. Filled by precomputeHasNonEquiNullingJoin.
     private boolean hasNonEquiNullingJoin;
+    // True when collectNullRejectionConjuncts() recorded at least one CHEAP or UNCHECKED candidate
+    // with filter position > modelIndex on the current join level.
+    private boolean hasNullRejectionCandidate;
     // True when moveWhereInsideSubQueries has pushed down at least one and_offset wrapper, so
     // rebuildStrandedAndOffsets may find one in a post-join filter.
     private boolean hasOptimiserAndOffsets;
@@ -355,6 +654,10 @@ public class SqlOptimiser implements Mutable {
     // True while emitKeptWholeProjection() collects the join models the columns of a projection reach, which
     // addTopDownColumn() then records rather than gives a column.
     private boolean isKeptWholeDryRun;
+    // True once ensureNullRejectionIndexBuilt() built nullRejectionPrefixMaxBit for the current join level.
+    private boolean isNullRejectionBitBuilt;
+    // True once ensureNullRejectionIndexBuilt() built nullRejectionJoinStates and nullRejectionNextCheck.
+    private boolean isNullRejectionIndexBuilt;
     // True when the execution-order anchors are valid (ordered join models are a full permutation).
     private boolean isNullingExecOrderValid;
     // True once optimiseOrderBy() has dropped the ORDER BY of a model outside the sub-queries of expressions, see
@@ -366,6 +669,10 @@ public class SqlOptimiser implements Mutable {
     // True while the columns of a query propagate in kept-whole mode, see setSubQueryKeptWhole(), and, set by
     // the caller, until optimise() starts.
     private boolean isSubQueryKeptWhole;
+    // True while resolveComputedQueryColumnType() answers a deep type query, see there
+    private boolean isTypingComputedColumn;
+    // True while getSetOperationColumnType() answers a type query, see there
+    private boolean isTypingSetOperationColumn;
     // Whether the optimiser optimises a sub-query nested in a PIVOT IN subquery that derives an ordinary
     // view's metadata, see optimiseExpressionModels()
     private boolean isViewMetadataCheckDeferred;
@@ -407,6 +714,52 @@ public class SqlOptimiser implements Mutable {
     private IntHashSet keptWholeWithheldJoins = new IntHashSet();
     // the entries the propagation in kept-whole mode has added to its sets, see takeKeptWholeWork()
     private long keptWholeWork;
+    // The number of ordering edges that pushKeyMoveParents has read over the life of the optimiser, the
+    // indexed ones of tempIntList, see keyMoveEdgeHeads, and the ones of outerJoinOrderingEdges; the index
+    // and keyMoveAnswers bound it. clear() keeps it, so tests read the delta around a compile.
+    private long keyMoveEdgeReads;
+    // Operand type recorded by evaluateOnNullRecord() when rejectCharOperand is true (nullOnNullRowType()).
+    private int lastNullProbeOperandType = ColumnType.UNDEFINED;
+    // Highest join model index (> 0) that blocks promoting an outer key on an earlier non-LEFT join
+    // (any join type outside INNER/CROSS/LEFT/RIGHT/FULL), or -1. precomputeNullingJoinAnchors() computes this.
+    private int lastOuterKeyBlockerIndex = -1;
+    // Highest join model index (> 0) with JOIN_SPLICE, or -1. precomputeNullingJoinAnchors() computes this.
+    private int lastSpliceJoinIndex = -1;
+    // Cached result of the most recent column-free expression parsed by checkStableColumnFreeExpression(),
+    // reused by isSafeInequalityOther() in addScanFilterCopyCandidate() to avoid reparsing the RHS.
+    private ExpressionNode lastStableConstNode;
+    private boolean lastStableConstThrowing;
+    private int lastStableConstType = ColumnType.UNDEFINED;
+    // Number of AST nodes visited by walkPredicateAst() over the life
+    // of the optimiser. clear() keeps it, so tests read the delta around a compile.
+    private long nullProbeAstVisits;
+    // True while the fused stability/probe walk in walkPredicateAst() has resolved every literal
+    // and folded every maximal literal-free subtree to a compile-time constant.
+    private boolean nullProbeCollectable;
+    // Maps each distinct literal token in the current null-row probe to its index in nullProbeColumnTypes;
+    // clearNullProbeColumns() resets and shrinks it.
+    private LowerCaseCharSequenceIntHashMap nullProbeColumnIndexes = new LowerCaseCharSequenceIntHashMap(NULL_PROBE_METADATA_CAPACITY);
+    // True when isStableColumnPredicate() saw a bind variable or stable non-constant expression
+    // (e.g. now()), so null-rejection may hold at runtime even when compile-time probing cannot prove it.
+    private boolean nullProbeHasRuntimeValue;
+    // Number of functionParser.parseFunction() calls made by null-rejection and stability probes over the life
+    // of the optimiser. clear() keeps it, so tests read the delta around a compile.
+    private long nullProbeFunctionParses;
+    // Reusable metadata scratch for evaluateOnNullRecord(), see clearNullProbeMetadata().
+    private GenericRecordMetadata nullProbeMetadata = new GenericRecordMetadata();
+    // The number of NULL checks, function parses, that collectNullRejectedJoins() and isNullRejectedAfter()
+    // have run over the life of the optimiser. clear() keeps it, so tests read the delta around a compile.
+    private long nullRejectionChecks;
+    // The number of null-rejection conjunct / index scan steps performed over the life of the optimiser.
+    // clear() keeps it, so tests read the delta around a compile.
+    private long nullRejectionConjunctScans;
+    // The execution context of the level whose join conditions optimiseJoins processes, for the NULL
+    // checks of isNullRejectedAfter().
+    private SqlExecutionContext nullRejectionContext;
+    // Per-level memo of WHERE conjunct null-rejection states computed by isNullRejectedAfter() and reused
+    // by addScanFilterCopyCandidate() in assignFilters(). Keyed by ExpressionNode identity and cleared at
+    // the end of assignFilters() before any pass mutates AST tokens in-place.
+    private ObjIntHashMap<ExpressionNode> nullRejectionStateByNode = new ObjIntHashMap<>(NULL_REJECTION_STATE_MAP_CAPACITY, 0.5, NULL_REJECTION_UNCHECKED);
     private OperatorExpression opAnd;
     private OperatorExpression opGeq;
     private OperatorExpression opLt;
@@ -416,6 +769,14 @@ public class SqlOptimiser implements Mutable {
     // True while optimise() runs on a sub-query that belongs to the SQL of a regular view inlined into the
     // query, rather than to the query's own text; see optimiseExpressionModels().
     private boolean optimisingViewText;
+    // The number of ordering edges in force at each ordering pass that applyModelOnOrderingConstraints
+    // prepares, summed over the life of the optimiser: the edges it applies from tempIntList and
+    // deferredInnerKeyEdges, and the edges of outerJoinOrderingEdges that doReorderTables counts from
+    // getParentCount() on the pass. clear() keeps it, so tests read the delta around a compile.
+    private long orderingEdgeApplications;
+    // The number of ancestor-BFS and pre-scan steps executed by constrainOuterJoinsAfterExpressionParents()
+    // over the life of the optimiser. clear() keeps it, so tests read the delta around a compile.
+    private long outerJoinExpressionConstraintSteps;
     // While set, preparePivotForSelectSubquery() records the values each PIVOT IN sub-query returns.
     private SqlUtil.ViewCompileRecord pivotInValueRecorder;
     // While set, preparePivotForSelectSubquery() takes the values of the PIVOT IN sub-queries from it, in the
@@ -424,8 +785,27 @@ public class SqlOptimiser implements Mutable {
     // The nested model emitKeptWholeProjection() emits a projection to, and null otherwise. addTopDownColumn()
     // gives no column of the projection to its join models in keptWholeWithheldJoins.
     private IQueryModel projectionJoinHolder;
+    // The number of getSetOperationColumnType() calls, memo hits included, over the life of the optimiser. It
+    // counts on entry, before any work. clear() keeps it, so tests read the delta around a type query or a compile.
+    private long setOperationColumnTypeCalls;
+    // The memo of the type query in progress, see getSetOperationColumnType(): the set operation that a call typed
+    // each column in, and the type that it gave the column. Each computed column of a level reads several columns
+    // of the set operation below, which the other columns of the level read too: without the memo, each read
+    // would type those columns, and every level below them, again, and the work would grow exponentially with the
+    // number of levels.
+    private ObjObjHashMap<QueryColumn, IQueryModel> setOperationColumnTypeModels = new ObjObjHashMap<>(SET_OPERATION_COLUMN_TYPES_CAPACITY);
+    private ObjIntHashMap<QueryColumn> setOperationColumnTypes = new ObjIntHashMap<>(SET_OPERATION_COLUMN_TYPES_CAPACITY, 0.5, -1);
+    // The number of swapJoinOrder() invocations over the life of the optimiser. clear() keeps it.
+    private long swapJoinOrderCalls;
     private CharSequence tempColumnAlias;
     private IQueryModel tempQueryModel;
+    // The number of getVirtualColumnType() calls, each of which parses one expression at most, over the life of
+    // the optimiser. It counts on entry, before any work. clear() keeps it, so tests read the delta around a type
+    // query or a compile.
+    private long virtualColumnTypeCalls;
+    // The execution context of the query that optimise() optimises, which getVirtualColumnType() parses
+    // expressions with, or null outside optimise()
+    private SqlExecutionContext virtualColumnTypeContext;
 
     public SqlOptimiser(
             CairoConfiguration configuration,
@@ -451,6 +831,7 @@ public class SqlOptimiser implements Mutable {
         this.path = path;
         this.maxRecursion = configuration.getSqlWindowMaxRecursion();
         this.lateralJoinRewriter = new LateralJoinRewriter(
+                this,
                 characterStore,
                 pivotAliasMap,
                 pivotAliasSequenceMap,
@@ -583,7 +964,9 @@ public class SqlOptimiser implements Mutable {
         isNullingExecOrderValid = false;
         isOrderByCleared = false;
         isOrderByKept = false;
+        isTypingComputedColumn = false;
         isViewMetadataCheckDeferred = false;
+        clearComputedColumnTypes();
         // optimise() drops the state and the containers of each propagation in kept-whole mode as it ends it, see
         // endKeptWholePropagation(), so a statement finds no propagation to end and nothing of one to clear
         assert keptWholeNeededBy == null : "propagation in kept-whole mode not ended";
@@ -596,6 +979,14 @@ public class SqlOptimiser implements Mutable {
         nullingAnchorByExecPos.clear();
         nullingAnchorByModelPos.clear();
         nullingExecPosByModel.clear();
+        nullingPrefixBoundaries.clear();
+        clearNullProbeColumns();
+        clearNullProbeMetadata();
+        clearProbeWalkScratch();
+        clearNullRejectionScratch();
+        clearNullRejectionStateByNode();
+        lastOuterKeyBlockerIndex = -1;
+        lastSpliceJoinIndex = -1;
         expressionNodePool.clear();
         characterStore.clear();
         tablesSoFar.clear();
@@ -605,6 +996,8 @@ public class SqlOptimiser implements Mutable {
         tableFactoriesInFlight.clear();
         tableFactoryDeferredRequirementsInFlight.clear();
         tableFactoryModelsInFlight.clear();
+        deferredInnerKeyEdges.clear();
+        deferredInnerKeyNodes.clear();
         deferredRequirementsPool.clear();
         groupByAliases.clear();
         groupByNodes.clear();
@@ -619,9 +1012,19 @@ public class SqlOptimiser implements Mutable {
         innerWindowModels.clear();
         lateralCountCarrierRefCounts.clear();
         lateralCountTemplateMap.clear();
+        latestByImpliedEqualities.clear();
+        scanFilterComplexityStack.clear();
+        if (scanFilterComplexityStack.getCapacity() > ObjStack.DEFAULT_INITIAL_CAPACITY) {
+            scanFilterComplexityStack.resetCapacity();
+        }
         tempColumnAlias = null;
         tempQueryModel = null;
         tempIntHashSet.clear();
+        if (forwardRefOuterJoins.capacity() > FORWARD_REF_CACHE_MAX_RETAINED_CAPACITY) {
+            forwardRefOuterJoins.restoreInitialCapacity();
+        } else {
+            forwardRefOuterJoins.clear();
+        }
         tempBoolList.clear();
         tempColumns.clear();
         tempColumns2.clear();
@@ -632,9 +1035,30 @@ public class SqlOptimiser implements Mutable {
         for (int i = 0, n = subsampleNameScopes.size(); i < n; i++) {
             subsampleNameScopes.getQuick(i).clear();
         }
+        timeSeriesModelOnPredicates.clear();
+        timeSeriesModelOnPredicateIndexes.clear();
         tmpStringSink.clear();
         clearWindowFunctionHashMap();
         lateralJoinRewriter.clear();
+        outerJoinExprCrossBoundaryWords.clear();
+        outerJoinExprExpandWords.clear();
+        outerJoinExprPartialBlockMasks.clear();
+        outerJoinExprVisitedWords.clear();
+        outerJoinOrderingEdges.clear();
+        // the scratch state of the last statement references pooled join contexts, sets and models
+        savedJoinContexts.clear();
+        rootedJoinContexts.clear();
+        postFilterTableRefs.clear();
+        joinModelNameIndex.clear();
+        joinModelReferenceCollector.clear();
+        literalCollector.clear();
+        outerJoinOnNameQualifier.clear();
+        parentJoinModelsColumnTypes.clear();
+        tableNullRowColumnTypes.clear();
+        lastStableConstNode = null;
+        lastStableConstType = ColumnType.UNDEFINED;
+        lastStableConstThrowing = false;
+        lastNullProbeOperandType = ColumnType.UNDEFINED;
     }
 
     public void clearConstNameMaps() {
@@ -645,8 +1069,214 @@ public class SqlOptimiser implements Mutable {
         tempIntList.clear();
     }
 
+    @TestOnly
+    public int getComputedColumnTypeModelsCapacityForTesting() {
+        return computedColumnTypeModels.capacity();
+    }
+
+    @TestOnly
+    public long getComputedColumnTypeParsesForTesting() {
+        return computedColumnTypeParses;
+    }
+
+    @TestOnly
+    public int getComputedColumnTypesCapacityForTesting() {
+        return computedColumnTypes.capacity();
+    }
+
+    @TestOnly
+    public int getComputedUnionColumnTypeModelsCapacityForTesting() {
+        return computedUnionColumnTypeModels.capacity();
+    }
+
+    @TestOnly
+    public int getComputedUnionColumnTypesCapacityForTesting() {
+        return computedUnionColumnTypes.capacity();
+    }
+
+    @TestOnly
+    public int getForwardRefOuterJoinCacheCapacityForTesting() {
+        return forwardRefOuterJoins.capacity();
+    }
+
+    @TestOnly
+    public long getForwardRefOuterJoinChecksForTesting() {
+        return forwardRefOuterJoinChecks;
+    }
+
+    @TestOnly
+    public long getFromModelLinkReadsForTesting() {
+        return fromModelLinkReads;
+    }
+
     public FunctionFactoryCache getFunctionFactoryCache() {
         return functionParser.getFunctionFactoryCache();
+    }
+
+    @TestOnly
+    public int getIntHashSetPoolPosForTesting() {
+        return intHashSetPool.getPos();
+    }
+
+    @TestOnly
+    public long getJoinModelNameIndexBuildsForTesting() {
+        return joinModelNameIndex.getBuildCount();
+    }
+
+    @TestOnly
+    public int getJoinModelNameIndexCapacityForTesting() {
+        return joinModelNameIndex.getCapacity();
+    }
+
+    @TestOnly
+    public long getJoinModelNameScansForTesting() {
+        return joinModelNameIndex.getModelScanCount();
+    }
+
+    @TestOnly
+    public long getKeyMoveEdgeReadsForTesting() {
+        return keyMoveEdgeReads;
+    }
+
+    @TestOnly
+    public int getLateralEquatedColumnCapacityForTesting() {
+        return lateralJoinRewriter.getEquatedColumnCapacityForTesting();
+    }
+
+    @TestOnly
+    public long getLateralEquatedColumnScansForTesting() {
+        return lateralJoinRewriter.getEquatedColumnScansForTesting();
+    }
+
+    @TestOnly
+    public long getNullProbeAstVisitsForTesting() {
+        return nullProbeAstVisits;
+    }
+
+    @TestOnly
+    public int getNullProbeColumnIndexCapacityForTesting() {
+        return nullProbeColumnIndexes.getKeyCount() + nullProbeColumnTypes.capacity();
+    }
+
+    @TestOnly
+    public long getNullProbeFunctionParsesForTesting() {
+        return nullProbeFunctionParses;
+    }
+
+    @TestOnly
+    public long getNullRejectionChecksForTesting() {
+        return nullRejectionChecks;
+    }
+
+    @TestOnly
+    public long getNullRejectionConjunctScansForTesting() {
+        return nullRejectionConjunctScans;
+    }
+
+    @TestOnly
+    public int getNullRejectionScratchCapacityForTesting() {
+        return nullRejectionConjunctPositions.capacity()
+                + nullRejectionJoinStates.capacity()
+                + nullRejectionMaxPosByModel.capacity()
+                + nullRejectionNextCheck.capacity()
+                + nullRejectionPrefixMaxBit.capacity()
+                + nullRejectionUncheckedHeads.capacity()
+                + nullRejectionUncheckedModelBits.capacity()
+                + nullRejectionUncheckedNext.capacity()
+                + nullRejectionUncheckedTails.capacity();
+    }
+
+    @TestOnly
+    public long getOrderingEdgeApplicationsForTesting() {
+        return orderingEdgeApplications;
+    }
+
+    // the capacity of the buffers that hold the ordering edges, in elements
+    @TestOnly
+    public int getOrderingEdgeCapacityForTesting() {
+        return outerJoinOrderingEdges.getBufferCapacity() + tempIntList.capacity() + keyMoveEdgeLinks.capacity();
+    }
+
+    // the number of the ordering edges of tempIntList that reorderTables indexed on the last level it ordered
+    @TestOnly
+    public int getOrderingEdgeListSizeForTesting() {
+        return keyMoveEdgeLinks.size();
+    }
+
+    @TestOnly
+    public long getOuterJoinExpressionConstraintStepsForTesting() {
+        return outerJoinExpressionConstraintSteps;
+    }
+
+    @TestOnly
+    public int getOuterJoinExpressionScratchCapacityForTesting() {
+        return outerJoinExprCrossBoundaryWords.capacity()
+                + outerJoinExprExpandWords.capacity()
+                + outerJoinExprPartialBlockMasks.capacity()
+                + outerJoinExprVisitedWords.capacity();
+    }
+
+    // the number of prefix pins of the last level that optimiseJoins ordered
+    @TestOnly
+    public long getOuterJoinPinCountForTesting() {
+        return outerJoinOrderingEdges.getPinCount();
+    }
+
+    // the number of words of the pins of the last level that optimiseJoins ordered that leave some prefix
+    // models unpinned
+    @TestOnly
+    public int getOuterJoinPinWordCountForTesting() {
+        return outerJoinOrderingEdges.getPartialPinWordCount();
+    }
+
+    // the number of references to pooled objects that the scratch state of the last statement holds
+    @TestOnly
+    public int getScratchReferenceCountForTesting() {
+        return countNonNull(savedJoinContexts) + countNonNull(rootedJoinContexts) + countNonNull(postFilterTableRefs)
+                + joinModelNameIndex.getReferenceCount() + joinModelReferenceCollector.getReferenceCount()
+                + literalCollector.getReferenceCount() + outerJoinOnNameQualifier.getReferenceCount()
+                + parentJoinModelsColumnTypes.getReferenceCount() + tableNullRowColumnTypes.getReferenceCount()
+                + countNonNull(probeConstNodes) + probeWalkNodes.size()
+                + nullProbeColumnIndexes.size()
+                + nullRejectionConjunctNodes.size()
+                + lateralJoinRewriter.getEquatedColumnReferenceCountForTesting()
+                + (lastStableConstNode != null ? 1 : 0);
+    }
+
+    @TestOnly
+    public long getSetOperationColumnTypeCallsForTesting() {
+        return setOperationColumnTypeCalls;
+    }
+
+    @TestOnly
+    public int getSetOperationColumnTypeForTesting(IQueryModel model, int columnIndex, SqlExecutionContext executionContext) {
+        final SqlExecutionContext previousContext = virtualColumnTypeContext;
+        virtualColumnTypeContext = executionContext;
+        try {
+            return getSetOperationColumnType(model, model.getColumns().getQuick(columnIndex));
+        } finally {
+            virtualColumnTypeContext = previousContext;
+        }
+    }
+
+    @TestOnly
+    public int getSetOperationColumnTypeModelsCapacityForTesting() {
+        return setOperationColumnTypeModels.capacity();
+    }
+
+    @TestOnly
+    public int getSetOperationColumnTypesCapacityForTesting() {
+        return setOperationColumnTypes.capacity();
+    }
+
+    @TestOnly
+    public long getSwapJoinOrderCallsForTesting() {
+        return swapJoinOrderCalls;
+    }
+
+    @TestOnly
+    public long getVirtualColumnTypeCallsForTesting() {
+        return virtualColumnTypeCalls;
     }
 
     public boolean hasOrderedGroupByFunc(ExpressionNode node) {
@@ -709,16 +1339,9 @@ public class SqlOptimiser implements Mutable {
                 CharSequence token = orderBy.getQuick(i).token;
                 // Positional (ORDER BY 5): the projection column's name. Out-of-range or
                 // non-numeric falls through to the name lookup below.
-                final char first = token.charAt(0);
-                if (first >= '0' && first <= '9') {
-                    try {
-                        final int position = Numbers.parseInt(token);
-                        if (position >= 1 && position <= columnCount) {
-                            token = projection.getQuick(position - 1).getName();
-                        }
-                    } catch (NumericException ignore) {
-                        // not a position; fall through to the name lookup
-                    }
+                final int position = parseOrderByPosition(token);
+                if (position >= 1 && position <= columnCount) {
+                    token = projection.getQuick(position - 1).getName();
                 }
                 // Qualified (ORDER BY t.x): the bare name. Single join model (see caller), so the
                 // strip is unambiguous.
@@ -797,6 +1420,16 @@ public class SqlOptimiser implements Mutable {
             node.rhs = filter;
             return node;
         }
+    }
+
+    private static int countNonNull(ObjList<?> list) {
+        int count = 0;
+        for (int i = 0, n = list.size(); i < n; i++) {
+            if (list.getQuick(i) != null) {
+                count++;
+            }
+        }
+        return count;
     }
 
     private static void extractAndTerms(ExpressionNode node, ObjList<ExpressionNode> terms) {
@@ -897,6 +1530,37 @@ public class SqlOptimiser implements Mutable {
         return tableFactory;
     }
 
+    // Returns the key type that SqlCodeGenerator.processJoinContext gives the key a = b on columns of the
+    // given types, JOIN_KEY_ENCODING_UNKNOWN when a type is unknown, or JOIN_KEY_ENCODING_REJECTED when
+    // processJoinContext rejects the key whatever the other keys of its join are.
+    private static int getJoinKeyEncoding(int aType, int bType) {
+        if (aType < 0 || bType < 0) {
+            return JOIN_KEY_ENCODING_UNKNOWN;
+        }
+        if (aType != bType
+                && !(ColumnType.isSymbolOrStringOrVarchar(aType) && ColumnType.isSymbolOrStringOrVarchar(bType))
+                && !(ColumnType.isTimestamp(aType) && ColumnType.isTimestamp(bType))) {
+            return JOIN_KEY_ENCODING_REJECTED;
+        }
+        if (ColumnType.isVarchar(aType) || ColumnType.isVarchar(bType)) {
+            return ColumnType.VARCHAR;
+        }
+        if (ColumnType.isSymbolOrString(aType) || ColumnType.isSymbolOrString(bType)) {
+            return ColumnType.STRING;
+        }
+        if (aType != bType) {
+            return ColumnType.TIMESTAMP_NANO;
+        }
+        return aType;
+    }
+
+    private static QueryColumn getModelColumn(IQueryModel model, CharSequence columnName) {
+        final int dot = Chars.indexOfLastUnquoted(columnName, '.');
+        return dot > -1
+                ? model.getAliasToColumnMap().get(columnName, dot + 1, columnName.length())
+                : model.getAliasToColumnMap().get(columnName);
+    }
+
     // The SHOW statements that list objects or read their metadata, like the functions that declare
     // SqlExecutionRequirements.DISCLOSES_OBJECTS do. Returns null for one that lists no objects.
     private static @Nullable String getObjectDisclosingStatement(int showKind) {
@@ -911,6 +1575,64 @@ public class SqlOptimiser implements Mutable {
             case IQueryModel.SHOW_CREATE_DATABASE -> "SHOW CREATE DATABASE";
             default -> null;
         };
+    }
+
+    // SqlCodeGenerator.getUnionCastType(), or -1 for arrays of unknown dimensionality, which code generation
+    // rejects as well.
+    private static int getUnionCastTypeOrUnknown(int typeA, int typeB) {
+        try {
+            return SqlCodeGenerator.getUnionCastType(typeA, typeB);
+        } catch (SqlException e) {
+            return -1;
+        }
+    }
+
+    private static boolean hasJoinBarrier(IQueryModel parent) {
+        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+        for (int i = 1, n = joinModels.size(); i < n; i++) {
+            if (joinBarriers.contains(joinModels.getQuick(i).getJoinType())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasJoinKey(JoinContext context, int modelIndex) {
+        for (int i = 0, n = context.aIndexes.size(); i < n; i++) {
+            if (context.aIndexes.getQuick(i) == modelIndex || context.bIndexes.getQuick(i) == modelIndex) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Returns true when a join that LateralJoinRewriter inserted for the outer references of a LATERAL
+    // sub-query precedes a RIGHT/FULL join that the rewriter did not check. It keeps an outer-ref join
+    // ahead of the RIGHT/FULL joins of a level that joins a correlated sub-query, but checks neither that
+    // those joins keep their unmatched rows nor the ON clause from which it removes the clone of the
+    // sub-query. Pinned, the tables written before such a join would run the rewritten model as written,
+    // which may return wrong rows where the unpinned plan fails, so the level gets no ordering
+    // constraints, and validateRightAndFullJoinPrefixOrder() rejects a plan that runs one of those tables
+    // after the join. The rewriter checks the RIGHT/FULL joins after an outer-ref join that it keeps
+    // ahead because an ON clause reads the outer row, see IQueryModel.isOuterRefJoinChecked(), and their
+    // order as written is exact.
+    private static boolean hasUncheckedLateralOuterRefBeforeRightOrFullJoin(IQueryModel parent) {
+        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+        boolean hasOuterRef = false;
+        for (int i = 1, n = joinModels.size(); i < n; i++) {
+            final IQueryModel m = joinModels.getQuick(i);
+            final int joinType = m.getJoinType();
+            if (hasOuterRef && (joinType == IQueryModel.JOIN_RIGHT_OUTER
+                    || joinType == IQueryModel.JOIN_FULL_OUTER
+                    || joinType == IQueryModel.JOIN_CROSS_RIGHT
+                    || joinType == IQueryModel.JOIN_CROSS_FULL)) {
+                return true;
+            }
+            if (isLateralOuterRefJoin(m) && !m.isOuterRefJoinChecked()) {
+                hasOuterRef = true;
+            }
+        }
+        return false;
     }
 
     private static boolean hasLinearFill(ObjList<ExpressionNode> fill) {
@@ -935,6 +1657,26 @@ public class SqlOptimiser implements Mutable {
         }
         for (int i = 0, n = node.args.size(); i < n; i++) {
             if (hasLiteralRef(node.args.getQuick(i), name, dot)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Returns true when a master-nulling join sits strictly between the two model indexes in model order.
+    private static boolean hasMasterNullingJoinBetween(IQueryModel parent, int loIndex, int hiIndex) {
+        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+        for (int i = loIndex + 1; i < hiIndex; i++) {
+            if (isMasterNullingJoinType(joinModels.getQuick(i).getJoinType())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasModelAfter(IntHashSet indexes, int modelIndex) {
+        for (int i = 0, n = indexes.size(); i < n; i++) {
+            if (indexes.get(i) > modelIndex) {
                 return true;
             }
         }
@@ -973,6 +1715,42 @@ public class SqlOptimiser implements Mutable {
         return baseModel.getFillStride() != null && hasNonNoneFill(baseModel.getFillValues());
     }
 
+    // Returns true when every join-context parent of model precedes boundaryIndex or is in
+    // timeSeriesJoinsAhead.
+    private static boolean hasOnlyParentsAheadOf(IQueryModel model, int boundaryIndex, IntHashSet timeSeriesJoinsAhead) {
+        final JoinContext context = model.getJoinContext();
+        if (context != null) {
+            for (int i = 0, n = context.parents.size(); i < n; i++) {
+                final int parentIndex = context.parents.get(i);
+                if (parentIndex >= boundaryIndex && timeSeriesJoinsAhead.excludes(parentIndex)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // Returns true when the level holds a SPLICE join, which pairs each row with the prevailing row of the
+    // other side, so a filter on the scan of a table changes which of its rows prevails.
+    private static boolean hasSpliceJoin(ObjList<IQueryModel> joinModels) {
+        for (int i = 1, n = joinModels.size(); i < n; i++) {
+            if (joinModels.getQuick(i).getJoinType() == IQueryModel.JOIN_SPLICE) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Returns true when a join of the level reads the designated timestamp of its master.
+    private static boolean hasTimeSeriesJoin(ObjList<IQueryModel> joinModels) {
+        for (int i = 1, n = joinModels.size(); i < n; i++) {
+            if (joinsRequiringTimestamp[joinModels.getQuick(i).getJoinType()]) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // Returns true when every leaf in the expression tree is a literal constant
     // (no function calls, bind variables, or column references). Used to decide
     // whether a constWhereClause can be evaluated at compile time by the code
@@ -988,19 +1766,78 @@ public class SqlOptimiser implements Mutable {
         };
     }
 
-    private static boolean hasTimeSeriesJoin(IQueryModel model) {
-        final ObjList<IQueryModel> joinModels = model.getJoinModels();
-        for (int i = 1, n = joinModels.size(); i < n; i++) {
-            switch (joinModels.getQuick(i).getJoinType()) {
-                case IQueryModel.JOIN_ASOF:
-                case IQueryModel.JOIN_LT:
-                case IQueryModel.JOIN_SPLICE:
-                case IQueryModel.JOIN_WINDOW:
-                case IQueryModel.JOIN_HORIZON:
-                    return true;
+    // keyConflicts holds pairs of (key that gives way, key that stays), see resolveConflictingKeys
+    private static boolean isGivingWay(IntList keyConflicts, int k) {
+        for (int c = 0, n = keyConflicts.size(); c < n; c += 2) {
+            if (keyConflicts.getQuick(c) == k) {
+                return true;
             }
         }
         return false;
+    }
+
+    // Returns true when the INNER join of the later of the two models has the key ai.an = bi.bn, and no
+    // master-nulling join runs between that join and the join at hiIndex, so every row the join at
+    // hiIndex reads already satisfies the equality.
+    private static boolean isInnerJoinKey(IQueryModel parent, int ai, CharSequence an, int bi, CharSequence bn, int hiIndex) {
+        final int keyedIndex = Math.max(ai, bi);
+        if (ai == bi || keyedIndex >= hiIndex) {
+            return false;
+        }
+        final IQueryModel keyed = parent.getJoinModels().getQuick(keyedIndex);
+        final JoinContext jc = keyed.getJoinContext();
+        if (keyed.getJoinType() != IQueryModel.JOIN_INNER || jc == null
+                || hasMasterNullingJoinBetween(parent, keyedIndex, hiIndex)) {
+            return false;
+        }
+        for (int i = 0, n = jc.aIndexes.size(); i < n; i++) {
+            final int kai = jc.aIndexes.getQuick(i);
+            final CharSequence kan = jc.aNames.getQuick(i);
+            final int kbi = jc.bIndexes.getQuick(i);
+            final CharSequence kbn = jc.bNames.getQuick(i);
+            if ((kai == ai && Chars.equals(kan, an) && kbi == bi && Chars.equals(kbn, bn))
+                    || (kai == bi && Chars.equals(kan, bn) && kbi == ai && Chars.equals(kbn, an))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isKnownNonTimestamp(int type) {
+        return type >= 0 && !ColumnType.isTimestamp(type) && type != ColumnType.NULL;
+    }
+
+    // Returns true for the join that LateralJoinRewriter.terminateHere() inserts for the outer references
+    // of a LATERAL sub-query. Its ON holds the sub-query's correlated WHERE conjuncts.
+    private static boolean isLateralOuterRefJoin(IQueryModel joinModel) {
+        return joinModel.getAlias() != null && Chars.startsWith(joinModel.getAlias().token, LateralJoinRewriter.OUTER_REF_PREFIX);
+    }
+
+    // Returns true when the literal, with or without its table prefix, names a PARTITION BY column of the
+    // LATEST ON of the table model. PARTITION BY names the columns of the table without a prefix.
+    private static boolean isLatestByColumn(IQueryModel tableModel, CharSequence literal) {
+        final int columnLo = Chars.indexOfLastUnquoted(literal, '.') + 1;
+        final ObjList<ExpressionNode> latestBy = tableModel.getLatestBy();
+        for (int i = 0, n = latestBy.size(); i < n; i++) {
+            if (Chars.equalsIgnoreCase(latestBy.getQuick(i).token, literal, columnLo, literal.length())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Returns true when the predicate reads PARTITION BY columns of the LATEST ON of the table model only.
+    // A predicate that join keys imply compares a key column, which its left operand names, with another key
+    // column, or with an expression that reads no column: analyseEquals() takes a constant for a key column
+    // only from an equality whose other side reads no column.
+    private static boolean isLatestByPartitionFilter(IQueryModel tableModel, ExpressionNode node) {
+        assert node.paramCount == 2 && node.lhs.type == LITERAL;
+        return isLatestByColumn(tableModel, node.lhs.token)
+                && (node.rhs.type != LITERAL || isLatestByColumn(tableModel, node.rhs.token));
+    }
+
+    private static boolean isLeftJoin(int joinType) {
+        return joinType == IQueryModel.JOIN_LEFT_OUTER || joinType == IQueryModel.JOIN_CROSS_LEFT;
     }
 
     /**
@@ -1021,19 +1858,13 @@ public class SqlOptimiser implements Mutable {
                 || joinType == IQueryModel.JOIN_CROSS_FULL;
     }
 
-    /**
-     * Returns true for a join whose result depends on which master rows arrive NULL-extended: INNER
-     * and CROSS drop or multiply them, RIGHT and FULL OUTER drop the unmatched ones. Such a join
-     * cannot run before an earlier non-equi RIGHT/FULL OUTER join, see
-     * {@code constrainJoinsAfterReorderedNullingJoins}. A CROSS join counts only when a later join
-     * depends on it: doReorderTables otherwise appends it after the outer join already.
-     */
-    private static boolean isNullingJoinConsumer(IQueryModel model) {
-        final int joinType = model.getJoinType();
-        return joinType == IQueryModel.JOIN_INNER
-                || joinType == IQueryModel.JOIN_RIGHT_OUTER
-                || joinType == IQueryModel.JOIN_FULL_OUTER
-                || (joinType == IQueryModel.JOIN_CROSS && model.getDependencies().size() > 0);
+    static boolean isNumericWideningThrowTarget(int columnType) {
+        final short tag = ColumnType.tagOf(columnType);
+        return tag == ColumnType.INT
+                || tag == ColumnType.LONG
+                || tag == ColumnType.FLOAT
+                || tag == ColumnType.DOUBLE
+                || ColumnType.isDecimal(columnType);
     }
 
     private static boolean isOrderedByDesignatedTimestamp(IQueryModel model) {
@@ -1107,6 +1938,62 @@ public class SqlOptimiser implements Mutable {
                 && nested.getAliasToColumnMap().get(countDistinctExpr.rhs.token).getColumnType() == ColumnType.SYMBOL;
     }
 
+    static boolean isNumericOrLong256ThrowTarget(int columnType) {
+        return isNumericWideningThrowTarget(columnType) || ColumnType.tagOf(columnType) == ColumnType.LONG256;
+    }
+
+    static boolean isStringConstantToken(@Nullable CharSequence token) {
+        if (Chars.isQuoted(token)) {
+            return true;
+        }
+        final int len = token != null ? token.length() : 0;
+        return len > 2 && token.charAt(0) == 'E' && token.charAt(1) == '\'' && token.charAt(len - 1) == '\'';
+    }
+
+    // True when node is a typed bind variable whose runtime conversion in < or > against colType can
+    // throw ImplicitCastException (for example CHAR, STRING, VARCHAR, or SYMBOL bound against a
+    // numeric/temporal/IPv4/LONG256 column, or TIMESTAMP bound against TIMESTAMP_NS). An unbound $n
+    // (bind == null) is inferred by FunctionParser directly from colType and cannot throw in Lt*.
+    static boolean isThrowingInequalityBindVariable(
+            ExpressionNode node,
+            int colType,
+            @Nullable SqlExecutionContext sqlExecutionContext
+    ) {
+        if (node == null || node.type != BIND_VARIABLE || sqlExecutionContext == null) {
+            return false;
+        }
+        final Function bind = SqlUtil.getBindVariableFunction(sqlExecutionContext.getBindVariableService(), node.token);
+        return bind != null && isThrowingInequalityOtherType(colType, bind.getType());
+    }
+
+    // True when comparing a nullable operand of colType (NULL on the NULL row) with an opposite
+    // operand of otherType via < or > can widen otherType through a throwing conversion:
+    // CHAR -> non-string/non-char (throws on '\0' and non-digits), STRING/VARCHAR/SYMBOL ->
+    // numeric/temporal/IPv4/LONG256 (throws on inconvertible values), or TIMESTAMP (micro) ->
+    // TIMESTAMP_NS (throws outside [1677, 2262]). Fails closed when either type is unknown.
+    static boolean isThrowingInequalityOtherType(int colType, int otherType) {
+        if (otherType <= ColumnType.UNDEFINED) {
+            return true;
+        }
+        if (ColumnType.isChar(otherType)) {
+            return colType <= ColumnType.UNDEFINED
+                    || (!ColumnType.isChar(colType) && !ColumnType.isSymbolOrStringOrVarchar(colType));
+        }
+        if (ColumnType.isSymbolOrStringOrVarchar(otherType)) {
+            if (colType <= ColumnType.UNDEFINED) {
+                return true;
+            }
+            final short colTag = ColumnType.tagOf(colType);
+            return isNumericOrLong256ThrowTarget(colType)
+                    || colTag == ColumnType.BYTE
+                    || colTag == ColumnType.SHORT
+                    || ColumnType.isTimestamp(colType)
+                    || colTag == ColumnType.DATE
+                    || colTag == ColumnType.IPv4;
+        }
+        return ColumnType.isTimestampNano(colType) && ColumnType.isTimestampMicro(otherType);
+    }
+
     /**
      * Checks if the token is a time function that returns the current time.
      * These functions cannot be pushed through dateadd transformations because
@@ -1120,6 +2007,39 @@ public class SqlOptimiser implements Mutable {
                 || isCurrentTimestampKeyword(token);
     }
 
+    // Returns true when the join at modelIndex is a time-series join that a RIGHT/FULL join precedes, so
+    // constrainRightAndFullJoinsAfterPrefix may run it ahead of that join.
+    private static boolean isTimeSeriesJoinAfterRightOrFullJoin(ObjList<IQueryModel> joinModels, int modelIndex) {
+        if (!isTimeSeriesJoinAheadCandidate(joinModels.getQuick(modelIndex).getJoinType())) {
+            return false;
+        }
+        for (int i = 1; i < modelIndex; i++) {
+            final int joinType = joinModels.getQuick(i).getJoinType();
+            if (joinType == IQueryModel.JOIN_RIGHT_OUTER
+                    || joinType == IQueryModel.JOIN_FULL_OUTER
+                    || joinType == IQueryModel.JOIN_CROSS_RIGHT
+                    || joinType == IQueryModel.JOIN_CROSS_FULL) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Returns true for a time-series join that collectTimeSeriesJoinsAhead may run ahead of a non-equi
+    // RIGHT/FULL join: every one but SPLICE.
+    private static boolean isTimeSeriesJoinAheadCandidate(int joinType) {
+        return joinsRequiringTimestamp[joinType] && joinType != IQueryModel.JOIN_SPLICE;
+    }
+
+    // BOOLEAN, BYTE, SHORT and CHAR have no dedicated NULL sentinel (ColumnType.isNoNullSentinelFixedType):
+    // a RIGHT or FULL join puts false, 0, or '\0' in the rows that it NULL-extends. BOOLEAN, BYTE and SHORT
+    // compare as ordinary values; CHAR's '\0' throws ImplicitCastException when implicitly widened to a
+    // numeric type in < or >. None of them may take the bare-column null-rejection fast path without
+    // evaluateOnNullRecord().
+    static boolean isTypeWithoutNull(int columnType) {
+        return ColumnType.isNoNullSentinelFixedType(columnType);
+    }
+
     /**
      * Returns true when a WHERE predicate that reads only the table of a join model with this join
      * type may filter that table before the join, as far as the table's own join goes: every join
@@ -1130,9 +2050,33 @@ public class SqlOptimiser implements Mutable {
      * predicate on that side stays after the join. An inner-join ON conjunct keeps its own routing.
      * The caller still keeps the predicate above a later join that NULL-extends the table; see
      * {@link #masterNullingJoinIndexInOrder}.
+     * <p>
+     * The right side of a RIGHT OUTER join that reads a shared cursor keeps the predicate after the
+     * join, see {@link #readsSharedCursor}: a LATERAL rewrite carries the outer row through such a
+     * side, and the predicate would filter it over a cursor whose primary the join opens later.
      */
-    private static boolean isWherePushableBelowJoin(int joinType, ExpressionNode node) {
-        return joinBarriers.excludes(joinType) || (joinType == IQueryModel.JOIN_RIGHT_OUTER && !node.innerPredicate);
+    private static boolean isWherePushableBelowJoin(IQueryModel joinModel, ExpressionNode node) {
+        final int joinType = joinModel.getJoinType();
+        return joinBarriers.excludes(joinType)
+                || (joinType == IQueryModel.JOIN_RIGHT_OUTER && !node.innerPredicate && !readsSharedCursor(joinModel));
+    }
+
+    // Returns the last model before boundaryIndex that the ON clause of the prefix model may read while
+    // the prefix stays pinned. An INNER/CROSS join reads any prefix model. A LEFT join reads the run of
+    // INNER/CROSS joins that directly follows it, which behave as if written before it. Other barrier
+    // joins read no later model.
+    private static int lastPrefixIndexReadableBy(ObjList<IQueryModel> joinModels, int prefixIndex, int boundaryIndex) {
+        final int joinType = joinModels.getQuick(prefixIndex).getJoinType();
+        if (joinBarriers.excludes(joinType)) {
+            return boundaryIndex - 1;
+        }
+        int lastIndex = prefixIndex;
+        if (isLeftJoin(joinType)) {
+            while (lastIndex + 1 < boundaryIndex && joinBarriers.excludes(joinModels.getQuick(lastIndex + 1).getJoinType())) {
+                lastIndex++;
+            }
+        }
+        return lastIndex;
     }
 
     private static void linkDependencies(IQueryModel model, int parent, int child) {
@@ -1420,6 +2364,27 @@ public class SqlOptimiser implements Mutable {
         if ((nestedModel.getOrderBy().size() == 0 || isOrderedByDesignatedTimestamp(nestedModel)) && !rowCountChanges) {
             nestedModel.setLimitAdvice(model.getLimitLo(), model.getLimitHi());
         }
+    }
+
+    // Returns true when the model reads a shared cursor, see QueryModelWrapper, anywhere in its sub-tree. A
+    // shared cursor reads the state of its primary cursor, which builds that state, symbol tables included,
+    // when it opens. A hash join opens its slave before its master, so a filter in the slave can initialise
+    // over a shared cursor whose primary, in the master, is not open yet.
+    private static boolean readsSharedCursor(@Nullable IQueryModel model) {
+        if (model == null) {
+            return false;
+        }
+        if (model instanceof QueryModelWrapper) {
+            return true;
+        }
+        final ObjList<IQueryModel> joinModels = model.getJoinModels();
+        // join model 0 is the model itself
+        for (int i = 1, n = joinModels.size(); i < n; i++) {
+            if (readsSharedCursor(joinModels.getQuick(i))) {
+                return true;
+            }
+        }
+        return readsSharedCursor(model.getNestedModel()) || readsSharedCursor(model.getUnionModel());
     }
 
     // The order optimiseOrderBy() requires of a model, given the order its parent requires of it.
@@ -1753,32 +2718,252 @@ public class SqlOptimiser implements Mutable {
         return qc;
     }
 
-    private void addFilterOrEmitJoin(IQueryModel parent, int idx, int ai, CharSequence an, ExpressionNode ao, int bi, CharSequence bn, ExpressionNode bo) {
+    // Adds the key a = b, on the column aName of the model at aIndex and the column bName of the model at
+    // bIndex, to the join context of the model at aIndex, unless the context has the key already.
+    private void addDerivedJoinKey(
+            IQueryModel parent,
+            int aIndex,
+            CharSequence aName,
+            ExpressionNode aNode,
+            int bIndex,
+            CharSequence bName,
+            ExpressionNode bNode,
+            int origin
+    ) {
+        final IQueryModel model = parent.getJoinModels().getQuick(aIndex);
+        JoinContext jc = model.getJoinContext();
+        if (jc == null) {
+            jc = contextPool.next();
+            jc.slaveIndex = aIndex;
+            model.setContext(jc);
+        }
+        for (int k = 0, n = jc.aIndexes.size(); k < n; k++) {
+            final int ai = jc.aIndexes.getQuick(k);
+            final int bi = jc.bIndexes.getQuick(k);
+            final boolean isSameKey = ai == aIndex && bi == bIndex
+                    && Chars.equalsIgnoreCase(jc.aNames.getQuick(k), aName) && Chars.equalsIgnoreCase(jc.bNames.getQuick(k), bName);
+            final boolean isSwappedKey = ai == bIndex && bi == aIndex
+                    && Chars.equalsIgnoreCase(jc.aNames.getQuick(k), bName) && Chars.equalsIgnoreCase(jc.bNames.getQuick(k), aName);
+            if (isSameKey || isSwappedKey) {
+                return;
+            }
+        }
+        jc.aIndexes.add(aIndex);
+        jc.aNames.add(aName);
+        jc.aNodes.add(ExpressionNode.deepClone(expressionNodePool, aNode));
+        jc.bIndexes.add(bIndex);
+        jc.bNames.add(bName);
+        jc.bNodes.add(ExpressionNode.deepClone(expressionNodePool, bNode));
+        jc.parents.add(bIndex);
+        keyOrigins.getQuick(aIndex).add(origin);
+        linkDependencies(parent, bIndex, aIndex);
+        model.setJoinType(IQueryModel.JOIN_INNER);
+    }
+
+    private void addFilterOrEmitJoin(
+            IQueryModel parent,
+            int idx,
+            int ai,
+            CharSequence an,
+            ExpressionNode ao,
+            int bi,
+            CharSequence bn,
+            ExpressionNode bo,
+            int contextSlaveIndex,
+            boolean isEmittedClause
+    ) {
         if (ai == bi && Chars.equals(an, bn)) {
             deletedContexts.add(idx);
             return;
         }
 
+        // The implied equality ao = bo holds only for rows that match the join. An INNER join
+        // drops the other rows anyway, so the equality may filter any table. A barrier join that
+        // preserves its master side keeps unmatched master rows, so the equality may only filter
+        // the slave, and only when the join does not preserve slave rows. That reasoning covers
+        // two keys of the barrier join's own ON clause. An emitted clause is an INNER-derived fact,
+        // which must filter rather than decide matching, so its merge keeps the INNER rewrite below.
+        final IQueryModel contextModel = parent.getJoinModels().getQuick(contextSlaveIndex);
+        final int joinType = contextModel.getJoinType();
+        final int maxMasterIndex = Math.max(ai, bi);
+        // A RIGHT JOIN drops unmatched master rows, so an implied equality between master columns
+        // gates them like an INNER join key, provided the keyed model comes first or joins by INNER
+        // or CROSS join, and no master-nulling join runs between it and the RIGHT JOIN. Between two
+        // master tables the equality becomes an INNER join key, and within one master table it
+        // filters that table.
+        final boolean isRightJoinMasterKey = joinType == IQueryModel.JOIN_RIGHT_OUTER
+                && maxMasterIndex < contextSlaveIndex
+                && joinBarriers.excludes(parent.getJoinModels().getQuick(maxMasterIndex).getJoinType())
+                && !hasMasterNullingJoinBetween(parent, maxMasterIndex, contextSlaveIndex);
+        // A WHERE conjunct that drops the unmatched master rows of an ASOF or LT join leaves the rows of
+        // an INNER join, so an implied equality between two columns of one master table may filter that
+        // table, as the keys of an INNER join do. The table must not be a slave itself, no master-nulling
+        // join may run between it and the join, and the filter must keep the rows that the keys match:
+        // a = b does for two columns of one type, see isFilterEqualToKeyMatch(), and a TIMESTAMP and a
+        // TIMESTAMP_NS column get a filter that compares them as their keys do, see
+        // makeTimestampKeyEquality().
+        final boolean isNullRejectedMasterKey = (joinType == IQueryModel.JOIN_ASOF || joinType == IQueryModel.JOIN_LT)
+                && ai == bi
+                && ai < contextSlaveIndex
+                && nullRejectedJoinIndexes.contains(contextSlaveIndex)
+                && joinBarriers.excludes(parent.getJoinModels().getQuick(ai).getJoinType())
+                && !hasMasterNullingJoinBetween(parent, ai, contextSlaveIndex)
+                && (isFilterEqualToKeyMatch(parent.getJoinModels().getQuick(ai), an, bn)
+                || isTimestampPrecisionPair(parent.getJoinModels().getQuick(ai), an, bn));
+        // The same WHERE conjunct lets an implied equality between columns of two master tables key the
+        // INNER or CROSS join of the later table, as the keys of an INNER join do. That key compares the
+        // columns as the keys of the ASOF or LT join do, whatever their types. Unless an INNER join key
+        // enforces the equality already, see below, the ASOF or LT join then keeps one key pair.
+        final boolean isNullRejectedMasterJoinKey = (joinType == IQueryModel.JOIN_ASOF || joinType == IQueryModel.JOIN_LT)
+                && ai != bi
+                && nullRejectedJoinIndexes.contains(contextSlaveIndex)
+                && joinBarriers.excludes(parent.getJoinModels().getQuick(maxMasterIndex).getJoinType())
+                && !isInnerJoinKey(parent, ai, an, bi, bn, contextSlaveIndex);
+        // The later table joins before the ASOF or LT join, as its join type is no barrier, and
+        // collectNullRejectedJoins() collects no join of a level that holds a master-nulling join.
+        assert !isNullRejectedMasterJoinKey
+                || (maxMasterIndex < contextSlaveIndex && !hasMasterNullingJoinBetween(parent, Math.min(ai, bi), contextSlaveIndex));
+        // An outer join that got an implied key because later conjuncts drop the rows it NULL-extends
+        // matches like an INNER join, see isNullExtensionRejected(). The equalities that a merge into its
+        // context implies hold only because of that, so they follow the INNER join rules, which check
+        // the joins they would key.
+        final boolean isInnerContext = joinBarriers.excludes(joinType)
+                || (isEmittedClause && nullRejectedKeyedOuterJoins.contains(contextSlaveIndex));
+        if (!isEmittedClause
+                && joinBarriers.contains(joinType)
+                && !isRightJoinMasterKey
+                && !isNullRejectedMasterKey
+                && !isNullRejectedMasterJoinKey) {
+            final boolean isSlaveOnly = ai == bi && ai == contextSlaveIndex;
+            final boolean isSlavePreserved = joinType != IQueryModel.JOIN_LEFT_OUTER
+                    && joinType != IQueryModel.JOIN_ASOF
+                    && joinType != IQueryModel.JOIN_LT
+                    && joinType != IQueryModel.JOIN_HORIZON;
+            // A slave-only equality of these joins filters the slave below. HORIZON takes the filter as
+            // its right-hand filter, as it does an explicit right-hand ON conjunct, and keeps one key pair.
+            if (!isSlaveOnly || isSlavePreserved) {
+                // an earlier INNER join key that already enforces the equality makes it redundant
+                final boolean isInnerJoinKey = isInnerJoinKey(parent, ai, an, bi, bn, contextSlaveIndex);
+                if (joinType == IQueryModel.JOIN_LEFT_OUTER
+                        || joinType == IQueryModel.JOIN_RIGHT_OUTER
+                        || joinType == IQueryModel.JOIN_FULL_OUTER
+                        || (isInnerJoinKey && (joinType == IQueryModel.JOIN_ASOF
+                        || joinType == IQueryModel.JOIN_LT
+                        || joinType == IQueryModel.JOIN_SPLICE))) {
+                    if (!isInnerJoinKey) {
+                        // A RIGHT or FULL JOIN keeps both key pairs when the key match of ao and bo equals
+                        // the filter ao = bo, so its rows stay the same. Its hash join then probes on both
+                        // keys, and a row that fails the equality misses the map. As an outer join filter,
+                        // the equality would run once per entry of the hash chain of each such row. A LEFT
+                        // JOIN keeps one key, because a key of two columns forgoes the specialized maps of a
+                        // one-column key, and its cursor evaluates a filter on master columns once per row.
+                        final IQueryModel aModel = parent.getJoinModels().getQuick(ai);
+                        final IQueryModel bModel = parent.getJoinModels().getQuick(bi);
+                        if (joinType != IQueryModel.JOIN_LEFT_OUTER
+                                && isFilterEqualToKeyMatch(aModel, an, bModel, bn)) {
+                            return;
+                        }
+                        // Outer joins match on the extra equality without dropping preserved rows. The join
+                        // context keeps ao and bo as keys, and the filter push-down rewrites its nodes in
+                        // place, so the outer join expression gets its own copies.
+                        final ExpressionNode node = makeJoinKeyEquality(aModel, an, ao, bModel, bn, bo);
+                        contextModel.setOuterJoinExpressionClause(concatFilters(configuration.getCairoSqlLegacyOperatorPrecedence(), expressionNodePool, contextModel.getOuterJoinExpressionClause(), node));
+                    }
+                    // mergeContexts drops the parent of the deleted key, and a later merge rebuilds
+                    // the context from its keys, so constrainOuterJoinsAfterExpressionParents
+                    // restores the edge once every context is final
+                    if (ai < contextSlaveIndex) {
+                        outerJoinExpressionParents.add(ai);
+                        outerJoinExpressionParents.add(contextSlaveIndex);
+                    }
+                    if (bi < contextSlaveIndex) {
+                        outerJoinExpressionParents.add(bi);
+                        outerJoinExpressionParents.add(contextSlaveIndex);
+                    }
+                    deletedContexts.add(idx);
+                }
+                // ASOF, LT, SPLICE and HORIZON joins reject outer join expressions, so they keep
+                // both key pairs unless an INNER join key makes the equality redundant. HORIZON
+                // keeps both pairs even then.
+                return;
+            }
+        }
+
         if (ai == bi) {
             // (same table)
-            OperatorExpression eqOp = OperatorExpression.chooseRegistry(configuration.getCairoSqlLegacyOperatorPrecedence()).getOperatorDefinition("=");
-            ExpressionNode node = expressionNodePool.next().of(OPERATION, eqOp.operator.token, eqOp.precedence, 0);
-            node.paramCount = 2;
-            node.lhs = ao;
-            node.rhs = bo;
-            addWhereNode(parent, ai, node);
+            // the join context keeps ao and bo as keys, and the filter push-down rewrites
+            // its nodes in place, so the filter gets its own copies
+            final IQueryModel keyedModel = parent.getJoinModels().getQuick(ai);
+            final ExpressionNode node = makeJoinKeyEquality(keyedModel, an, ao, keyedModel, bn, bo);
+            if (ai < contextSlaveIndex && isInnerContext) {
+                // The equality holds for the rows that the INNER join of the context matches. Place it
+                // like an ON conjunct of that join: at the table, unless a master-nulling join executes
+                // between the table and the INNER join. An emitted clause merged here comes from a later
+                // INNER join, or from two master keys of a later RIGHT JOIN, with no master-nulling join
+                // in between, so the context's join stands for it.
+                node.innerPredicate = true;
+                parent.addParsedWhereNode(node, true);
+                addModelOnPredicateBehindNullingJoin(parent, node, ai, contextSlaveIndex);
+                addLatestByImpliedEquality(keyedModel, node);
+            } else if (isRightJoinMasterKey && !isEmittedClause) {
+                // The equality comes from two keys of the RIGHT JOIN's own ON clause, because an emitted
+                // clause merged into a RIGHT JOIN takes the INNER branch above. A master row that fails
+                // the equality matches no slave row, so the RIGHT JOIN drops it anyway. As an inner
+                // predicate the equality filters the table before the RIGHT JOIN, and
+                // moveWhereInsideSubQueries keeps it below the RIGHT JOIN on model 0 too, where it holds
+                // a WHERE conjunct above the RIGHT JOIN.
+                node.innerPredicate = true;
+                parent.addParsedWhereNode(node, true);
+                addLatestByImpliedEquality(keyedModel, node);
+            } else {
+                // a master table gets here only from an ASOF or LT join, see isNullRejectedMasterKey
+                addImpliedTableFilter(keyedModel, node);
+            }
         } else {
             // (different tables)
-            JoinContext jc = contextPool.next();
-            jc.aIndexes.add(ai);
-            jc.aNames.add(an);
-            jc.aNodes.add(ao);
-            jc.bIndexes.add(bi);
-            jc.bNames.add(bn);
-            jc.bNodes.add(bo);
-            jc.slaveIndex = Math.max(ai, bi);
-            jc.parents.add(Math.min(ai, bi));
-            emittedJoinClauses.add(jc);
+            final int emittedSlaveIndex = Math.max(ai, bi);
+            final int emittedSlaveJoinType = parent.getJoinModels().getQuick(emittedSlaveIndex).getJoinType();
+            if (isInnerContext && emittedSlaveIndex < contextSlaveIndex
+                    && (joinBarriers.contains(emittedSlaveJoinType)
+                    || hasMasterNullingJoinBetween(parent, emittedSlaveIndex, contextSlaveIndex))) {
+                final IQueryModel aModel = parent.getJoinModels().getQuick(ai);
+                final IQueryModel bModel = parent.getJoinModels().getQuick(bi);
+                final boolean isDerivedKeyEligible = isDerivedOuterJoinKeyEligible(aModel, an, bModel, bn);
+                if (isDerivedKeyEligible
+                        && isNullExtensionRejected(parent, emittedSlaveIndex, contextSlaveIndex)) {
+                    // Later conjuncts drop every row that the key changes, and both source keys of the
+                    // INNER join already compare by hash-key equality, so the key keeps the result of
+                    // the INNER join, and the earlier join hashes on it.
+                    if (joinBarriers.contains(emittedSlaveJoinType)) {
+                        nullRejectedKeyedOuterJoins.add(emittedSlaveIndex);
+                    }
+                    emitJoinClause(ai, an, ao, bi, bn, bo);
+                    deletedContexts.add(idx);
+                    return;
+                }
+                // The implied equality holds for the rows that the INNER join of the context matches. As a
+                // key of the earlier join it would decide the matching of an outer join or run below a
+                // master-nulling join, so it filters like an ON conjunct of the INNER join instead.
+                // Mixed TIMESTAMP/TIMESTAMP_NS pairs keep key-equality semantics so out-of-range TIMESTAMPs
+                // do not fail with ImplicitCastException if the predicate stays a filter.
+                final ExpressionNode node = makeJoinKeyEquality(aModel, an, ao, bModel, bn, bo);
+                parent.addParsedWhereNode(node, true);
+                if (isDerivedKeyEligible) {
+                    deferredInnerKeyNodes.add(node);
+                }
+                addModelOnPredicateBehindNullingJoin(parent, node, emittedSlaveIndex, contextSlaveIndex);
+                // keep the ordering edge the emitted key would have given
+                deferredInnerKeyEdges.add(Math.min(ai, bi));
+                deferredInnerKeyEdges.add(emittedSlaveIndex);
+                final JoinContext emittedSlaveContext = parent.getJoinModels().getQuick(emittedSlaveIndex).getJoinContext();
+                if (emittedSlaveContext == null || emittedSlaveContext.slaveIndex == -1) {
+                    // the emitted key would sit on this model with no edge that links it
+                    loneDeferredEmittedKeySlaves.add(emittedSlaveIndex);
+                }
+                deletedContexts.add(idx);
+                return;
+            }
+            emitJoinClause(ai, an, ao, bi, bn, bo);
         }
 
         deletedContexts.add(idx);
@@ -1823,13 +3008,36 @@ public class SqlOptimiser implements Mutable {
         distinctModel.addBottomUpColumn(innerColumn);
     }
 
-    private void addJoinContext(IQueryModel parent, JoinContext context) {
+    // Filters the table of the join model with a predicate that join keys imply, rather than one that the
+    // query writes for the table: an equality of two columns, or a constant that a key carries over from
+    // another table. LATEST ON applies the "where" clause of its table before it picks the latest rows, so
+    // the predicate there would make LATEST ON pick an older row that passes it, and the post-join filter
+    // of the table filters the rows that LATEST ON picked instead. A predicate that reads PARTITION BY
+    // columns only keeps or drops whole partitions, so LATEST ON picks the same rows either way, and in the
+    // "where" clause it lets LATEST ON look up only the partitions that it keeps.
+    private void addImpliedTableFilter(IQueryModel tableModel, ExpressionNode node) {
+        if (tableModel.getLatestBy().size() > 0 && !isLatestByPartitionFilter(tableModel, node)) {
+            addPostJoinWhereClause(tableModel, node);
+        } else {
+            addWhereNode(tableModel, node);
+        }
+    }
+
+    private void addJoinContext(IQueryModel parent, JoinContext context, boolean isEmittedClause) {
         IQueryModel jm = parent.getJoinModels().getQuick(context.slaveIndex);
         JoinContext other = jm.getJoinContext();
         if (other == null || other.slaveIndex == -1) {
             jm.setContext(context);
         } else {
-            jm.setContext(mergeContexts(parent, other, context));
+            jm.setContext(mergeContexts(parent, other, context, isEmittedClause));
+        }
+    }
+
+    // Records an equality that join keys imply between two columns of the table of the keyed model, when
+    // that table carries LATEST ON, so that assignFilters gives it to the table with addImpliedTableFilter.
+    private void addLatestByImpliedEquality(IQueryModel keyedModel, ExpressionNode node) {
+        if (keyedModel.getLatestBy().size() > 0) {
+            latestByImpliedEqualities.add(node);
         }
     }
 
@@ -1953,7 +3161,11 @@ public class SqlOptimiser implements Mutable {
             if (addAlias || removeAlias) {
                 CharacterStoreEntry entry = characterStore.newEntry();
                 if (addAlias) {
-                    CharSequence alias = baseModel.getModelAliasIndexes().keys().get(modelIndex);
+                    // The name of the join model, which code generation gives its columns, see
+                    // SqlCodeGenerator.createJoinMetadata(). The order of the keys of the alias map need not
+                    // follow the join models: the LATERAL rewrite inserts join models ahead of others.
+                    final CharSequence alias = baseModel.getJoinModels().getQuick(modelIndex).getName();
+                    assert alias != null && baseModel.getModelAliasIndex(alias, 0, alias.length()) == modelIndex;
                     entry.put(alias).put('.').put(col);
                 } else {
                     entry.put(col, dot + 1, col.length());
@@ -1967,17 +3179,35 @@ public class SqlOptimiser implements Mutable {
 
     private void addModelOnPredicate(ExpressionNode node, int sourceIndex, int joinIndex) {
         assert joinIndex >= 0;
+        // tempIntList holds the (source, join) pairs of tempExprs, then the ordering edges it records.
+        // constrainTimeSeriesJoinsAhead adds predicates after some edges, so the pair goes in front of them.
+        final int pairIndex = 2 * tempExprs.size();
         tempExprs.add(node);
-        tempIntList.add(sourceIndex);
-        tempIntList.add(joinIndex);
+        tempIntList.insert(pairIndex, sourceIndex);
+        tempIntList.insert(pairIndex + 1, joinIndex);
     }
 
-    private void addModelOnPredicateFromCollectedIndexes(ExpressionNode node, int joinIndex) {
+    // Keeps an INNER predicate at its INNER join at joinIndex when a master-nulling join is written between
+    // that join and the model at sourceIndex, which the predicate reads last. When that model is a
+    // time-series join that may run ahead of an earlier RIGHT/FULL join, constrainTimeSeriesJoinsAhead
+    // decides once constrainRightAndFullJoinsAfterPrefix has ordered the join.
+    private void addModelOnPredicateBehindNullingJoin(IQueryModel parent, ExpressionNode node, int sourceIndex, int joinIndex) {
+        if (hasMasterNullingJoinBetween(parent, sourceIndex, joinIndex)) {
+            addModelOnPredicate(node, sourceIndex, joinIndex);
+        } else if (isTimeSeriesJoinAfterRightOrFullJoin(parent.getJoinModels(), sourceIndex)) {
+            timeSeriesModelOnPredicates.add(node);
+            timeSeriesModelOnPredicateIndexes.add(sourceIndex);
+            timeSeriesModelOnPredicateIndexes.add(joinIndex);
+        }
+    }
+
+    private void addModelOnPredicateFromCollectedIndexes(IQueryModel parent, ExpressionNode node, int joinIndex) {
         int sourceIndex = -1;
         final int aSize = literalCollectorAIndexes.size();
         if (aSize == 1) {
             sourceIndex = literalCollectorAIndexes.get(0);
         } else if (aSize > 1) {
+            addMultiModelOnPredicateFromCollectedIndexes(parent, node, joinIndex);
             return;
         }
 
@@ -1985,10 +3215,12 @@ public class SqlOptimiser implements Mutable {
         if (bSize == 1) {
             final int bIndex = literalCollectorBIndexes.get(0);
             if (sourceIndex > -1 && sourceIndex != bIndex) {
+                addMultiModelOnPredicateFromCollectedIndexes(parent, node, joinIndex);
                 return;
             }
             sourceIndex = bIndex;
         } else if (bSize > 1) {
+            addMultiModelOnPredicateFromCollectedIndexes(parent, node, joinIndex);
             return;
         }
 
@@ -2004,18 +3236,105 @@ public class SqlOptimiser implements Mutable {
         traversalAlgo.traverse(node, literalCollector.to(tempIntHashSet));
         if (tempIntHashSet.size() == 1) {
             addModelOnPredicate(node, tempIntHashSet.get(0), joinIndex);
+        } else if (tempIntHashSet.size() > 1) {
+            addMultiModelOnPredicateBehindNullingJoin(parent, node, tempIntHashSet, joinIndex);
+        }
+    }
+
+    // Records an INNER ON conjunct that reads several models, all joined before its INNER join, when a
+    // master-nulling join sits between the last of them and that INNER join. assignFilters then keeps
+    // the conjunct at the INNER join whenever a nulling join executes between them.
+    private void addMultiModelOnPredicateBehindNullingJoin(IQueryModel parent, ExpressionNode node, IntHashSet refs, int joinIndex) {
+        int minIndex = Integer.MAX_VALUE;
+        int maxIndex = -1;
+        for (int i = 0, n = refs.size(); i < n; i++) {
+            final int ref = refs.get(i);
+            minIndex = Math.min(minIndex, ref);
+            maxIndex = Math.max(maxIndex, ref);
+        }
+        if (minIndex < maxIndex && maxIndex < joinIndex) {
+            addModelOnPredicateBehindNullingJoin(parent, node, maxIndex, joinIndex);
+        }
+    }
+
+    private void addMultiModelOnPredicateFromCollectedIndexes(IQueryModel parent, ExpressionNode node, int joinIndex) {
+        tempIntHashSet.clear();
+        tempIntHashSet.addAll(literalCollectorAIndexes);
+        tempIntHashSet.addAll(literalCollectorBIndexes);
+        addMultiModelOnPredicateBehindNullingJoin(parent, node, tempIntHashSet, joinIndex);
+    }
+
+    // Gives a copy of the WHERE conjunct, which reads only the table at tableIndex and is false on the NULL
+    // row of the table, to the post-join filter of each master-nulling join that executes after the table
+    // and before the join at anchorIndex, the last one, which filters by the conjunct itself, when a later
+    // join matches rows on a table that the master-nulling join NULL-extends, see isNullExtensionMatched().
+    // Once copies of the conjuncts filter the scan of the table, the master-nulling join finds no match for
+    // more of its right rows, and NULL-extends the table in each of them. The later join matches all those
+    // rows on NULL, as NULL = NULL holds: "ta a RIGHT JOIN tb b ON a.id = b.k RIGHT JOIN td d ON a.x = d.k
+    // WHERE a.x > 999000" joined each NULL key of td with every tb row. The copy drops these rows where the
+    // join makes them, and changes no result: the table reads NULL or a rejected value in a row that the
+    // copy drops, in every row that the row leads to, and in every row that a later master-nulling join
+    // NULL-extends instead, and the conjunct drops them all after the anchor. The other master-nulling joins
+    // get no copy: the later joins return no more rows for a row that such a join NULL-extends than for the
+    // rows of the table that the copies on the scan dropped. One copy per join suffices, as the join
+    // NULL-extends all the tables before it at once.
+    private void addConditionalNullExtensionFilters(IQueryModel parent, int tableIndex, int anchorIndex, ExpressionNode node) throws SqlException {
+        assert isNullingExecOrderValid;
+        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+        final IntList ordered = parent.getOrderedJoinModels();
+        for (int p = nullingExecPosByModel.getQuick(tableIndex) + 1, n = nullingExecPosByModel.getQuick(anchorIndex); p < n; p++) {
+            final int joinIndex = ordered.getQuick(p);
+            final IQueryModel joinModel = joinModels.getQuick(joinIndex);
+            if (isMasterNullingJoinType(joinModel.getJoinType())
+                    && nullExtensionCheckedJoins.excludes(joinIndex)
+                    && isNullExtensionMatched(parent, p, n)) {
+                final ExpressionNode clone = ExpressionNode.deepClone(expressionNodePool, node);
+                clone.scanFilterCopyKind = ExpressionNode.SCAN_FILTER_COPY_NONE;
+                addConditionalPostJoinFilter(joinModel, clone);
+            }
+        }
+    }
+
+    private void addConditionalPostJoinFilter(IQueryModel model, ExpressionNode node) {
+        model.setConditionalPostJoinFilter(concatFilters(configuration.getCairoSqlLegacyOperatorPrecedence(), expressionNodePool, model.getConditionalPostJoinFilter(), node));
+    }
+
+    private void addConditionalScanFilter(IQueryModel model, ExpressionNode node) {
+        model.setConditionalScanFilter(concatFilters(configuration.getCairoSqlLegacyOperatorPrecedence(), expressionNodePool, model.getConditionalScanFilter(), node));
+    }
+
+    private void addNullExtensionFilters(IQueryModel parent, int tableIndex, int anchorIndex, ExpressionNode node) throws SqlException {
+        // the callers run after reorderTables(), which orders every model of the level
+        assert isNullingExecOrderValid;
+        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+        final IntList ordered = parent.getOrderedJoinModels();
+        final int tableExecPos = nullingExecPosByModel.getQuick(tableIndex);
+        final int anchorExecPos = nullingExecPosByModel.getQuick(anchorIndex);
+        for (int p = tableExecPos + 1; p <= anchorExecPos; p++) {
+            final int joinIndex = ordered.getQuick(p);
+            final IQueryModel joinModel = joinModels.getQuick(joinIndex);
+            if (isMasterNullingJoinType(joinModel.getJoinType())) {
+                joinModel.setMasterNullRejected(true);
+                if (p < anchorExecPos
+                        && nullExtensionCheckedJoins.add(joinIndex)
+                        && isNullExtensionMatched(parent, p, anchorExecPos)) {
+                    joinModel.setConditionalPostJoinFilter(null);
+                    final ExpressionNode clone = ExpressionNode.deepClone(expressionNodePool, node);
+                    clone.isNullExtensionFilter = true;
+                    clone.scanFilterOriginId = 0;
+                    clone.scanFilterOriginExecPos = tableExecPos;
+                    clone.scanFilterCopyKind = ExpressionNode.SCAN_FILTER_COPY_NONE;
+                    clone.scanFilterCopyId = 0;
+                    addPostJoinWhereClause(joinModel, clone);
+                }
+            }
         }
     }
 
     private void addOrderingConstraint(IQueryModel parent, int parentIndex, int childIndex) {
-        assert parentIndex < childIndex;
-        final IQueryModel childModel = parent.getJoinModels().getQuick(childIndex);
-        JoinContext childContext = childModel.getJoinContext();
-        if (childContext == null) {
-            childModel.setContext(childContext = contextPool.next());
-            childContext.slaveIndex = childIndex;
-        }
-        childContext.parents.add(parentIndex);
+        assert parentIndex != childIndex;
+        ensureOrderingContext(parent, childIndex);
+        parent.getJoinModels().getQuick(childIndex).getJoinContext().parents.add(parentIndex);
         linkDependencies(parent, parentIndex, childIndex);
     }
 
@@ -2163,6 +3482,20 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
+    private boolean addNullProbeColumn(ExpressionNode node, NullRowColumnTypes columnTypes) {
+        final int keyIndex = nullProbeColumnIndexes.keyIndex(node.token);
+        if (keyIndex < 0) {
+            return true;
+        }
+        final int columnType = columnTypes.getColumnType(node);
+        if (columnType < 0) {
+            return false;
+        }
+        nullProbeColumnIndexes.putAt(keyIndex, node.token, nullProbeColumnTypes.size());
+        nullProbeColumnTypes.add(columnType);
+        return true;
+    }
+
     // Adds a value a PIVOT IN sub-query returned, as the token a plan of the value uses, to the values of its
     // FOR column.
     private void addPivotInValue(PivotForColumn pivotForColumn, CharSequence token, int position) {
@@ -2300,6 +3633,17 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
+    // Queues a model that has no join-context parent left to run: a deferred model, see isDeferredJoinModel,
+    // goes to deferredModels and any other model to orderingStack.
+    private void addRunnableModel(int index) {
+        if (deferralStates.getQuick(index) == DEFERRAL_PENDING) {
+            deferredModels.add(index);
+            deferralOverdue.setQuick(index, 0);
+        } else {
+            orderingStack.add(getJoinModelPriority(index));
+        }
+    }
+
     // Adds to the positions every branch of the set operation whose first branch is model keeps, see
     // propagateTopDownColumns0(), the positions of the outputs that the columns at those positions read of their own
     // SELECT in any branch, such as that of a1 for a2 in SELECT i + 1 a1, a1 + 1 a2, and gives the first branch its
@@ -2396,6 +3740,73 @@ public class SqlOptimiser implements Mutable {
             if (readerOrigins != null) {
                 keptWholeColumnOrigins.setQuick(i, readerOrigins == EVERY_OUTPUT ? null : readerOrigins);
             }
+        }
+    }
+
+    // Decides whether the WHERE conjunct at index, which reads only the table at tableIndex and filters
+    // after the master-nulling join that NULL-extends the table, may also filter the table before that
+    // join: it records the conjunct in scanFilterCopyCandidates when it is stable within an execution,
+    // and the table in scanFilteredTables when the conjunct is also false on the NULL row of the table.
+    // One null-rejecting conjunct per table goes to scanFilterNullRejectorByTable, preferring a cheap
+    // conjunct (!SqlCodeGenerator.isExpensiveDirectScanFilter) over an earlier expensive one such as
+    // md5(s) IS NOT NULL or concat(s, s) > '', see addNullExtensionFilters. A SPLICE join on the
+    // level allows no copy, see hasSpliceJoin.
+    private void addScanFilterCopyCandidate(
+            IQueryModel parent,
+            int index,
+            int tableIndex,
+            ExpressionNode node,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        if (hasSpliceJoin(parent.getJoinModels())) {
+            return;
+        }
+        if (!scanFilterCheapNullRejectors.excludes(tableIndex)) {
+            if (isStableColumnPredicate(node, null, sqlExecutionContext)) {
+                scanFilterCopyCandidates.add(index);
+            }
+            lastStableConstNode = null;
+            return;
+        }
+        final IQueryModel tableModel = parent.getJoinModels().getQuick(tableIndex);
+        int cachedState = NULL_REJECTION_UNCHECKED;
+        if (nullRejectionStateByNode.size() > 0) {
+            cachedState = nullRejectionStateByNode.get(node);
+        }
+        if (cachedState == NULL_REJECTION_UNCHECKED && hasNullRejectingOperand(tableModel, node, sqlExecutionContext)) {
+            cachedState = NULL_REJECTION_REJECTING_CHEAP;
+        }
+        if (cachedState != NULL_REJECTION_UNCHECKED) {
+            if (!isStableColumnPredicate(node, null, sqlExecutionContext)) {
+                lastStableConstNode = null;
+                return;
+            }
+            lastStableConstNode = null;
+            scanFilterCopyCandidates.add(index);
+            if (cachedState >= NULL_REJECTION_REJECTING_CHEAP) {
+                recordScanFilterNullRejector(tableIndex, index, cachedState == NULL_REJECTION_REJECTING_CHEAP);
+            } else if (nullProbeHasRuntimeValue) {
+                conditionalScanFilteredTables.add(tableIndex);
+            }
+            return;
+        }
+        final NullRowColumnTypes columnTypes = tableNullRowColumnTypes.of(tableModel);
+        if (!isStableColumnPredicate(node, columnTypes, sqlExecutionContext)) {
+            lastStableConstNode = null;
+            return;
+        }
+        scanFilterCopyCandidates.add(index);
+        lastNullProbeExpensive = false;
+        final int eval = nullProbeCollectable
+                ? evaluateCollectedNullRow(node, sqlExecutionContext)
+                : NULL_ROW_UNKNOWN;
+        final boolean isRejecting = eval == NULL_ROW_FALSE
+                || (eval == NULL_ROW_UNKNOWN && hasNullOnNullRowOperand(node, columnTypes, null, sqlExecutionContext));
+        lastStableConstNode = null;
+        if (isRejecting) {
+            recordScanFilterNullRejector(tableIndex, index, !lastNullProbeExpensive);
+        } else if (nullProbeHasRuntimeValue) {
+            conditionalScanFilteredTables.add(tableIndex);
         }
     }
 
@@ -2554,7 +3965,7 @@ public class SqlOptimiser implements Mutable {
             // here (rather than at the const registration in analyseEquals) also covers join chains
             // where the const is registered against a non-SPLICE nulling join but a separate SPLICE
             // join in the same level shares the key.
-            if (joinModel.getJoinType() == IQueryModel.JOIN_SPLICE) {
+            if (joinModel.getJoinType() == IQueryModel.JOIN_SPLICE || joinModel.isImpliedKeyOuterJoin()) {
                 continue;
             }
             JoinContext jc = joinModel.getJoinContext();
@@ -2568,6 +3979,16 @@ public class SqlOptimiser implements Mutable {
                     if (provenance != CharSequenceIntHashMap.NO_ENTRY_VALUE) {
                         final ExpressionNode constNode = constNameToNode.get(tmpStringSink);
                         final CharSequence token = constNameToToken.get(tmpStringSink);
+                        final IQueryModel sourceModel = joinModels.getQuick(sourceIndex);
+                        final IQueryModel targetModel = joinModels.getQuick(jc.slaveIndex);
+                        if (joinOps.get(token) == JOIN_OP_EQUAL
+                                && mayBeTimestampPrecisionMismatch(sourceModel, name, targetModel, jc.aNames.getQuick(k))) {
+                            // Never clone a constant filter across a TIMESTAMP / TIMESTAMP_NS boundary:
+                            // numeric epoch literals and INT8 binds shift by 1000x, uncast sub-us ISO
+                            // strings truncate under JIT on TIMESTAMP only, and typed/out-of-range
+                            // constants throw ImplicitCastException in both directions.
+                            continue;
+                        }
                         final boolean isTransitiveFilterSafe;
                         if (isNullingExecOrderValid) {
                             final int boundaryModelIndex = nullingAnchorByExecPos.getQuick(nullingExecPosByModel.getQuick(sourceIndex));
@@ -2596,13 +4017,81 @@ public class SqlOptimiser implements Mutable {
                         OperatorExpression op = OperatorExpression.chooseRegistry(configuration.getCairoSqlLegacyOperatorPrecedence())
                                 .getOperatorDefinition(token);
                         ExpressionNode node = expressionNodePool.next().of(OPERATION, op.operator.token, op.precedence, 0);
-                        node.lhs = jc.aNodes.getQuick(k);
-                        node.rhs = constNode;
+                        // moveWhereInsideSubQueries() renames the columns of a filter that it moves into a
+                        // sub-query in place, so the filter reads copies: the join context shares its
+                        // nodes with the ON clauses, which another join context may read too
+                        node.lhs = ExpressionNode.deepClone(expressionNodePool, jc.aNodes.getQuick(k));
+                        node.rhs = ExpressionNode.deepClone(expressionNodePool, constNode);
                         node.paramCount = 2;
-                        addWhereNode(model, jc.slaveIndex, node);
+                        // reorderTables may run model 0, which can carry LATEST ON, as the slave of a join
+                        addImpliedTableFilter(joinModels.getQuick(jc.slaveIndex), node);
                     }
                 }
             }
+        }
+    }
+
+    // Adds the column of each name that the expression of a column of the virtual model reads to the metadata, with
+    // the type of the column of the nested model of that name, which the code generator reads it from, see
+    // PriorityMetadata. Returns false when the type of the expression is unknown: a name has no known type, or names
+    // no column of the nested model, but one of the projection, or a node is one that the function parser must not
+    // parse here, such as a sub-query, which it would compile, or a bind variable, whose type it may assign.
+    private boolean addVirtualColumnInputTypes(IQueryModel model, ExpressionNode node, GenericRecordMetadata metadata) {
+        return addVirtualColumnInputTypes(model, node, metadata, false, 0);
+    }
+
+    private boolean addVirtualColumnInputTypes(
+            IQueryModel model,
+            ExpressionNode node,
+            GenericRecordMetadata metadata,
+            boolean resolveComputed,
+            int depth
+    ) {
+        switch (node.type) {
+            case CONSTANT:
+                return true;
+            case MEMBER_ACCESS:
+                return resolveComputed;
+            case LITERAL: {
+                final CharSequence token = node.token;
+                if (metadata.getColumnIndexQuiet(token) > -1) {
+                    return true;
+                }
+                final IQueryModel nested = model.getNestedModel();
+                if (nested == null) {
+                    return false;
+                }
+                final int type;
+                if (resolveComputed) {
+                    type = resolveNestedColumnType(nested, token, depth);
+                } else {
+                    final QueryColumn input = nested.getAliasToColumnMap().get(token);
+                    if (input == null) {
+                        return false;
+                    }
+                    type = nested.getUnionModel() != null
+                            ? getSetOperationColumnType(nested, input)
+                            : getQueryColumnType(nested, input);
+                }
+                if (type < 0) {
+                    return false;
+                }
+                // the type of the result of a function does not depend on whether a SYMBOL column has a static
+                // symbol table, only its implementation does
+                metadata.add(new TableColumnMetadata(Chars.toString(token), type, IndexType.NONE, 0, false, null));
+                return true;
+            }
+            case FUNCTION:
+            case OPERATION:
+                for (int i = 0, n = node.args.size(); i < n; i++) {
+                    if (!addVirtualColumnInputTypes(model, node.args.getQuick(i), metadata, resolveComputed, depth)) {
+                        return false;
+                    }
+                }
+                return (node.lhs == null || addVirtualColumnInputTypes(model, node.lhs, metadata, resolveComputed, depth))
+                        && (node.rhs == null || addVirtualColumnInputTypes(model, node.rhs, metadata, resolveComputed, depth));
+            default:
+                return false;
         }
     }
 
@@ -2737,7 +4226,7 @@ public class SqlOptimiser implements Mutable {
                         } else {
                             addWhereNode(parent, jc.slaveIndex, node);
                         }
-                        addJoinContext(parent, jc);
+                        addJoinContext(parent, jc, false);
 
                         registerTransitiveFilterFact(
                                 cs,
@@ -2792,7 +4281,7 @@ public class SqlOptimiser implements Mutable {
                                 // own join, below the nulling join, and leak.
                                 parent.addParsedWhereNode(node, innerPredicate);
                             } else if (jc.slaveIndex != joinIndex &&
-                                    !isWherePushableBelowJoin(parent.getJoinModels().get(jc.slaveIndex).getJoinType(), node)) {
+                                    !isWherePushableBelowJoin(parent.getJoinModels().get(jc.slaveIndex), node)) {
                                 // we can't push anything into another barrier join, see isWherePushableBelowJoin()
                                 addPostJoinWhereClause(parent.getJoinModels().getQuick(jc.slaveIndex), node);
                             } else {
@@ -2839,11 +4328,32 @@ public class SqlOptimiser implements Mutable {
                             // it, that branch would anchor at the higher table's own join, below the
                             // nulling join, and leak.
                             parent.addParsedWhereNode(node, innerPredicate);
+                        } else if (jc.slaveIndex < joinIndex && hasMasterNullingJoinBetween(parent, jc.slaveIndex, joinIndex)) {
+                            // An INNER ON conjunct over tables joined before a master-nulling join that
+                            // precedes its INNER join: a key or post-join filter of the earlier join
+                            // would run below the nulling join. assignFilters places it in execution order.
+                            parent.addParsedWhereNode(node, innerPredicate);
+                            if (joinBarriers.excludes(parent.getJoinModels().getQuick(jc.slaveIndex).getJoinType())) {
+                                // keep the ordering edge the key would have given
+                                deferredInnerKeyEdges.add(Math.min(lhi, rhi));
+                                deferredInnerKeyEdges.add(jc.slaveIndex);
+                            }
                         } else if (jc.slaveIndex != joinIndex && joinBarriers.contains(parent.getJoinModels().get(jc.slaveIndex).getJoinType())) {
-                            //we can't push anything into another left/right join
-                            addPostJoinWhereClause(parent.getJoinModels().getQuick(jc.slaveIndex), node);
+                            if (innerPredicate && joinIndex < jc.slaveIndex && !isLateralOuterRefJoin(joinModel)) {
+                                // An ON conjunct the query writes on an earlier join that reads this later
+                                // barrier join's slave is a forward reference with no defined meaning. Keep it
+                                // on that join, which fails to compile unless the other table runs before it.
+                                // The LATERAL outer-ref join is not written in the query: its ON holds the
+                                // sub-query's correlated WHERE conjuncts, which read the slave after its join.
+                                addPostJoinWhereClause(parent.getJoinModels().getQuick(jc.slaveIndex), node);
+                            } else {
+                                // We can't push anything into another outer or time-series join. The other table
+                                // has no ordering edge to that join, so doReorderTables may run it later;
+                                // assignFilters anchors the predicate where both tables have joined.
+                                parent.addParsedWhereNode(node, innerPredicate);
+                            }
                         } else {
-                            addJoinContext(parent, jc);
+                            addJoinContext(parent, jc, false);
                             // lhi == rhi returned above, so we are guaranteed to have two
                             // distinct tables here.
                             linkDependencies(parent, Math.min(lhi, rhi), Math.max(lhi, rhi));
@@ -2868,7 +4378,7 @@ public class SqlOptimiser implements Mutable {
                         } else {
                             addWhereNode(parent, lhi, node);
                         }
-                        addJoinContext(parent, jc);
+                        addJoinContext(parent, jc, false);
 
                         registerTransitiveFilterFact(
                                 cs,
@@ -2942,15 +4452,36 @@ public class SqlOptimiser implements Mutable {
     }
 
     private void applyModelOnOrderingConstraints(IQueryModel parent) {
-        for (int i = 2 * tempExprs.size(), n = tempIntList.size(); i < n; i += 2) {
+        final int edgeBase = 2 * tempExprs.size();
+        for (int i = edgeBase, n = tempIntList.size(); i < n; i += 2) {
             addOrderingConstraint(parent, tempIntList.getQuick(i), tempIntList.getQuick(i + 1));
         }
+        // swapJoinOrder0 may have reversed some of these edges together with the keys they stand for
+        for (int i = 0, n = deferredInnerKeyEdges.size(); i < n; i += 2) {
+            addOrderingConstraint(parent, deferredInnerKeyEdges.getQuick(i), deferredInnerKeyEdges.getQuick(i + 1));
+        }
+        // constrainJoinsAfterReorderedNullingJoins records the consumer edges without applying them, so that a
+        // CROSS consumer can still take over a join key from a later model; a consumer without a join context
+        // gets one here
+        outerJoinOrderingEdges.putConsumerEdgesInForce();
+        for (int i = 1, n = parent.getJoinModels().size(); i < n; i++) {
+            if (outerJoinOrderingEdges.hasParents(i, false)) {
+                ensureOrderingContext(parent, i);
+            }
+        }
+        orderingEdgeApplications += (tempIntList.size() - edgeBase + deferredInnerKeyEdges.size()) / 2;
     }
 
-    private void assignFilters(IQueryModel parent) throws SqlException {
+    private void assignFilters(IQueryModel parent, SqlExecutionContext sqlExecutionContext) throws SqlException {
         tablesSoFar.clear();
         postFilterRemoved.clear();
         postFilterTableRefs.clear();
+        scanFilterCheapNullRejectors.clear();
+        scanFilterCopyCandidates.clear();
+        scanFilterNullRejectorByTable.clear();
+        scanFilteredTables.clear();
+        conditionalScanFilteredTables.clear();
+        nullExtensionCheckedJoins.clear();
         final IntList modelOnJoinIndexes = tempCrossIndexes;
         modelOnJoinIndexes.clear();
         // refresh the per-level anchors now that reorderTables has populated the execution order
@@ -2965,9 +4496,19 @@ public class SqlOptimiser implements Mutable {
             IntHashSet indexes = intHashSetPool.next();
             literalCollector.resetCounts();
             traversalAlgo.traverse(filterNode, literalCollector.to(indexes));
-            modelOnJoinIndexes.add(modelOnJoinIndexAfterNullingBoundary(filterNode));
+            final int modelOnJoinIndex = modelOnJoinIndexAfterNullingBoundary(filterNode, indexes);
+            modelOnJoinIndexes.add(modelOnJoinIndex);
             postFilterTableRefs.add(indexes);
+            // the conjuncts that the loop below holds above a master-nulling join, see the rs == 1 branch
+            if (modelOnJoinIndex < 0
+                    && indexes.size() == 1
+                    && !filterNode.innerPredicate
+                    && joinBarriers.excludes(parent.getJoinModels().getQuick(indexes.get(0)).getJoinType())
+                    && masterNullingJoinIndexInOrder(indexes.get(0)) >= 0) {
+                addScanFilterCopyCandidate(parent, i, indexes.get(0), filterNode, sqlExecutionContext);
+            }
         }
+        clearNullRejectionStateByNode();
 
         IntList ordered = parent.getOrderedJoinModels();
         // match table references to a set of table in join order
@@ -2995,20 +4536,53 @@ public class SqlOptimiser implements Mutable {
                     postFilterRemoved.add(k);
                     parent.setConstWhereClause(concatFilters(configuration.getCairoSqlLegacyOperatorPrecedence(), expressionNodePool, parent.getConstWhereClause(), node));
                 } else if (rs == 1 && // single table reference, and the table's own join lets it filter the table
-                        isWherePushableBelowJoin(parent.getJoinModels().getQuick(refs.get(0)).getJoinType(), node)) {
+                        isWherePushableBelowJoin(parent.getJoinModels().getQuick(refs.get(0)), node)) {
                     // Only a WHERE predicate is held back from a master-nulling join; an inner-join ON
                     // conjunct gates that inner join, which runs first, so it pushes down as usual.
                     final int nullingJoinIndex = node.innerPredicate ? -1 : masterNullingJoinIndexInOrder(refs.get(0));
                     if (nullingJoinIndex < 0) {
                         // get single table reference out of the way right away
                         // we don't have to wait until "our" table comes along
-                        addWhereNode(parent, refs.get(0), node);
+                        if (isLatestByImpliedEquality(node)) {
+                            // unlike a predicate that the query writes for the table, the equality must not
+                            // change the rows that LATEST ON picks
+                            addImpliedTableFilter(parent.getJoinModels().getQuick(refs.get(0)), node);
+                        } else {
+                            addWhereNode(parent, refs.get(0), node);
+                        }
                     } else {
                         // the table sits on the master side of a downstream master-nulling join
                         // (SPLICE/FULL/RIGHT OUTER or its homogenized CROSS variant), which
                         // NULL-extends it; keep the predicate as a post-join filter so NULL-master
                         // rows are removed rather than pushing it into the sub-query
                         addPostJoinWhereClause(parent.getJoinModels().getQuick(nullingJoinIndex), node);
+                        final int tableIndex = refs.get(0);
+                        if (scanFilterCopyCandidates.contains(k)) {
+                            if (scanFilteredTables.contains(tableIndex)) {
+                                final IQueryModel tableModel = parent.getJoinModels().getQuick(tableIndex);
+                                final byte copyKind = scanFilterCopyKind(parent, tableIndex, nullingJoinIndex);
+                                final ExpressionNode copy = copyConjunctBeforeNullingJoin(
+                                        node,
+                                        copyKind,
+                                        nullingExecPosByModel.getQuick(tableIndex)
+                                );
+                                if (tableModel.getLatestBy().size() > 0) {
+                                    // the post-join filter of the table filters the rows that LATEST ON picked
+                                    addPostJoinWhereClause(tableModel, copy);
+                                } else {
+                                    addWhereNode(tableModel, copy);
+                                }
+                                if (scanFilterNullRejectorByTable.get(tableIndex) == k) {
+                                    addNullExtensionFilters(parent, tableIndex, nullingJoinIndex, node);
+                                }
+                            } else if (conditionalScanFilteredTables.contains(tableIndex)) {
+                                final IQueryModel tableModel = parent.getJoinModels().getQuick(tableIndex);
+                                final byte copyKind = scanFilterCopyKind(parent, tableIndex, nullingJoinIndex);
+                                final ExpressionNode copy = copyConjunctBeforeNullingJoin(node, copyKind, -1);
+                                addConditionalScanFilter(tableModel, copy);
+                                addConditionalNullExtensionFilters(parent, tableIndex, nullingJoinIndex, node);
+                            }
+                        }
                     }
                     postFilterRemoved.add(k);
                 } else {
@@ -3129,6 +4703,360 @@ public class SqlOptimiser implements Mutable {
         return model;
     }
 
+    private boolean hasSafeDownstreamJoinsForOuterKey(ObjList<IQueryModel> joinModels, int slaveIndex) {
+        final int slaveJoinType = joinModels.getQuick(slaveIndex).getJoinType();
+        return slaveJoinType == IQueryModel.JOIN_LEFT_OUTER
+                ? slaveIndex >= lastSpliceJoinIndex
+                : slaveIndex >= lastOuterKeyBlockerIndex;
+    }
+
+    private static boolean isKeylessOuterJoinCandidate(IQueryModel model) {
+        final int joinType = model.getJoinType();
+        if (joinType != IQueryModel.JOIN_LEFT_OUTER
+                && joinType != IQueryModel.JOIN_RIGHT_OUTER
+                && joinType != IQueryModel.JOIN_FULL_OUTER) {
+            return false;
+        }
+        if (model.getOuterJoinExpressionClause() == null) {
+            return false;
+        }
+        final JoinContext jc = model.getJoinContext();
+        return jc == null || jc.isEmpty() || model.isImpliedKeyOuterJoin();
+    }
+
+    private boolean areInterveningMasterNullingJoinsRejected(IQueryModel parent, int slaveIndex, int originIndex) {
+        if (originIndex <= slaveIndex + 1 || nullingAnchorByModelPos.getQuick(slaveIndex) < 0) {
+            return true;
+        }
+        ensureNullRejectionIndexBuilt(parent);
+        int i = findNextNullRejectionCheck(slaveIndex + 1);
+        while (i < originIndex) {
+            if (!isMasterNullingJoinNullRejected(parent, i)) {
+                return false;
+            }
+            final int next = findNextNullRejectionCheck(i + 1);
+            nullRejectionNextCheck.setQuick(i, next);
+            i = next;
+        }
+        return true;
+    }
+
+    // Promotes plain cross-table equalities in parsedWhere onto otherwise-keyless LEFT, RIGHT, and FULL
+    // outer joins as implied hash join keys. Unlike written ON keys, implied keys do not decide NULL
+    // extension: the hash outer join cursor matches pairs on those keys and emits a NULL-extended row
+    // only when that row satisfies the implied keys and the written ON clause finds no match on the
+    // opposite side. Runs after processEmittedJoinClauses() so mergeContexts() never merges an implied
+    // key with written keys or emits table filters ahead of a master-nulling join.
+    private void attachImpliedOuterJoinKeys(IQueryModel parent) throws SqlException {
+        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+        final int n = joinModels.size();
+        boolean hasCandidate = false;
+        for (int i = 1; i < n; i++) {
+            if (isKeylessOuterJoinCandidate(joinModels.getQuick(i))) {
+                hasCandidate = true;
+                break;
+            }
+        }
+        if (!hasCandidate) {
+            return;
+        }
+
+        final ObjList<ExpressionNode> parsedWhere = parent.getParsedWhere();
+        final int whereCount = parsedWhere.size();
+        if (whereCount == 0) {
+            return;
+        }
+
+        assert tempIntList.size() == 2 * tempExprs.size();
+
+        boolean hasLateralOuterRef = false;
+        for (int i = 0; i < n; i++) {
+            if (isLateralOuterRefJoin(joinModels.getQuick(i))) {
+                hasLateralOuterRef = true;
+                break;
+            }
+        }
+
+        final IntHashSet onRefs = intHashSetPool.next();
+        boolean hasForwardRefCache = false;
+        boolean promotedAny = false;
+        int kept = 0;
+        for (int w = 0; w < whereCount; w++) {
+            final ExpressionNode node = parsedWhere.getQuick(w);
+            final boolean isDeferredInnerKey = isDeferredInnerKeyNode(node);
+            final boolean isEqOp = node.type == OPERATION
+                    && node.paramCount == 2
+                    && node.token != null
+                    && joinOps.get(node.token) == JOIN_OP_EQUAL;
+            final boolean isTimestampKeyEq = isDeferredInnerKey
+                    && node.type == FUNCTION
+                    && node.paramCount == 2
+                    && node.token != null
+                    && Chars.equals(node.token, EqTimestampKeyFunctionFactory.NAME);
+            if ((!isEqOp && !isTimestampKeyEq)
+                    || node.lhs == null || node.lhs.type != LITERAL
+                    || node.rhs == null || node.rhs.type != LITERAL) {
+                parsedWhere.setQuick(kept++, node);
+                continue;
+            }
+
+            traverseNamesAndIndices(parent, node);
+            if (literalCollectorAIndexes.size() != 1
+                    || literalCollectorBIndexes.size() != 1
+                    || literalCollector.functionCount > 0) {
+                parsedWhere.setQuick(kept++, node);
+                continue;
+            }
+
+            final int lhi = literalCollectorAIndexes.get(0);
+            final int rhi = literalCollectorBIndexes.get(0);
+            if (lhi == rhi) {
+                parsedWhere.setQuick(kept++, node);
+                continue;
+            }
+
+            final int masterIdx;
+            final int slaveIdx;
+            final CharSequence masterName;
+            final CharSequence slaveName;
+            final ExpressionNode masterNode;
+            final ExpressionNode slaveNode;
+            if (lhi < rhi) {
+                masterIdx = lhi;
+                slaveIdx = rhi;
+                masterName = literalCollectorANames.getQuick(0);
+                slaveName = literalCollectorBNames.getQuick(0);
+                masterNode = node.lhs;
+                slaveNode = node.rhs;
+            } else {
+                masterIdx = rhi;
+                slaveIdx = lhi;
+                masterName = literalCollectorBNames.getQuick(0);
+                slaveName = literalCollectorANames.getQuick(0);
+                masterNode = node.rhs;
+                slaveNode = node.lhs;
+            }
+
+            final IQueryModel masterModel = joinModels.getQuick(masterIdx);
+            final IQueryModel slaveModel = joinModels.getQuick(slaveIdx);
+            final boolean isKeyEligible = isDeferredInnerKey
+                    ? isDerivedOuterJoinKeyEligible(masterModel, masterName, slaveModel, slaveName)
+                    : isFilterEqualToKeyMatch(masterModel, masterName, slaveModel, slaveName);
+            if (!isKeylessOuterJoinCandidate(slaveModel)
+                    || !isKeyEligible
+                    || !hasSafeDownstreamJoinsForOuterKey(joinModels, slaveIdx)) {
+                parsedWhere.setQuick(kept++, node);
+                continue;
+            }
+
+            // Avoid shared-column key aliasing when attaching more than one implied key to the same join.
+            JoinContext jc = slaveModel.getJoinContext();
+            if (jc != null && !jc.isEmpty()) {
+                boolean hasSharedColumn = false;
+                for (int k = 0, kc = jc.aNames.size(); k < kc; k++) {
+                    if (Chars.equals(jc.aNames.getQuick(k), slaveName)
+                            || (jc.bIndexes.getQuick(k) == masterIdx && Chars.equals(jc.bNames.getQuick(k), masterName))) {
+                        hasSharedColumn = true;
+                        break;
+                    }
+                }
+                if (hasSharedColumn) {
+                    parsedWhere.setQuick(kept++, node);
+                    continue;
+                }
+            }
+
+            if (hasForwardRefCache && forwardRefOuterJoins.getQuick(slaveIdx) == FORWARD_REF_TRUE) {
+                parsedWhere.setQuick(kept++, node);
+                continue;
+            }
+
+            int tempExprIdx = -1;
+            for (int t = 0, tn = tempExprs.size(); t < tn; t++) {
+                if (tempExprs.getQuick(t) == node) {
+                    tempExprIdx = t;
+                    break;
+                }
+            }
+            final int originIndex;
+            if (tempExprIdx >= 0) {
+                originIndex = tempIntList.getQuick(2 * tempExprIdx + 1);
+            } else if (!node.innerPredicate || hasLateralOuterRef) {
+                originIndex = n;
+            } else {
+                // addModelOnPredicateBehindNullingJoin() omitted node from tempExprs only when no
+                // master-nulling join sits between slaveIdx and node's INNER join origin.
+                originIndex = slaveIdx + 1;
+            }
+
+            onRefs.clear();
+            if (!areInterveningMasterNullingJoinsRejected(parent, slaveIdx, originIndex)
+                    || !collectReferencedJoinModels(parent, slaveModel.getOuterJoinExpressionClause(), onRefs)) {
+                parsedWhere.setQuick(kept++, node);
+                continue;
+            }
+
+            boolean hasForwardRef = false;
+            for (int r = 0, rn = onRefs.size(); r < rn; r++) {
+                if (onRefs.get(r) > slaveIdx) {
+                    hasForwardRef = true;
+                    if (!hasForwardRefCache) {
+                        forwardRefOuterJoins.setAll(n, FORWARD_REF_UNCHECKED);
+                        hasForwardRefCache = true;
+                    }
+                    forwardRefOuterJoins.setQuick(slaveIdx, FORWARD_REF_TRUE);
+                    break;
+                }
+            }
+            if (!hasForwardRef) {
+                final boolean isLeft = slaveModel.getJoinType() == IQueryModel.JOIN_LEFT_OUTER;
+                for (int p = 1; p < slaveIdx; p++) {
+                    final IQueryModel prior = joinModels.getQuick(p);
+                    if (prior.getOuterJoinExpressionClause() != null
+                            && (prior.getDependencies().contains(slaveIdx)
+                            || onRefs.contains(p)
+                            || (isLeft && isMasterNullingJoinType(prior.getJoinType())))) {
+                        if (!hasForwardRefCache) {
+                            forwardRefOuterJoins.setAll(n, FORWARD_REF_UNCHECKED);
+                            hasForwardRefCache = true;
+                        }
+                        byte state = forwardRefOuterJoins.getQuick(p);
+                        if (state == FORWARD_REF_UNCHECKED) {
+                            state = isForwardReferencingOuterJoin(parent, p) ? FORWARD_REF_TRUE : FORWARD_REF_FALSE;
+                            forwardRefOuterJoins.setQuick(p, state);
+                        }
+                        if (state == FORWARD_REF_TRUE) {
+                            hasForwardRef = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (hasForwardRef) {
+                parsedWhere.setQuick(kept++, node);
+                continue;
+            }
+
+            if (jc == null) {
+                jc = contextPool.next();
+                jc.slaveIndex = slaveIdx;
+                slaveModel.setContext(jc);
+            }
+            jc.aIndexes.add(slaveIdx);
+            jc.aNames.add(slaveName);
+            jc.aNodes.add(slaveNode);
+            jc.bIndexes.add(masterIdx);
+            jc.bNames.add(masterName);
+            jc.bNodes.add(masterNode);
+            jc.parents.add(masterIdx);
+            linkDependencies(parent, masterIdx, slaveIdx);
+            slaveModel.setImpliedKeyOuterJoin(true);
+            promotedAny = true;
+
+            if (tempExprIdx >= 0) {
+                final int last = tempExprs.size() - 1;
+                if (tempExprIdx != last) {
+                    tempExprs.setQuick(tempExprIdx, tempExprs.getQuick(last));
+                    tempIntList.setQuick(2 * tempExprIdx, tempIntList.getQuick(2 * last));
+                    tempIntList.setQuick(2 * tempExprIdx + 1, tempIntList.getQuick(2 * last + 1));
+                }
+                tempExprs.setPos(last);
+                tempIntList.setPos(2 * last);
+            }
+        }
+
+        if (!promotedAny) {
+            return;
+        }
+        parsedWhere.setPos(kept);
+
+        // Clean promoted models from deferred edge lists now that their JoinContext carries the edges.
+        int keptEdges = 0;
+        for (int i = 0, en = deferredInnerKeyEdges.size(); i < en; i += 2) {
+            final int p = deferredInnerKeyEdges.getQuick(i);
+            final int c = deferredInnerKeyEdges.getQuick(i + 1);
+            if (joinModels.getQuick(c).isImpliedKeyOuterJoin()
+                    && joinModels.getQuick(c).getJoinContext().parents.contains(p)) {
+                continue;
+            }
+            deferredInnerKeyEdges.setQuick(keptEdges++, p);
+            deferredInnerKeyEdges.setQuick(keptEdges++, c);
+        }
+        deferredInnerKeyEdges.setPos(keptEdges);
+
+        int keptLone = 0;
+        for (int i = 0, ln = loneDeferredEmittedKeySlaves.size(); i < ln; i++) {
+            final int idx = loneDeferredEmittedKeySlaves.getQuick(i);
+            if (!joinModels.getQuick(idx).isImpliedKeyOuterJoin()) {
+                loneDeferredEmittedKeySlaves.setQuick(keptLone++, idx);
+            }
+        }
+        loneDeferredEmittedKeySlaves.setPos(keptLone);
+
+        // Record ordering constraints for every promoted outer join so doReorderTables() keeps
+        // every earlier dependency (e.g. from addOuterJoinExpression()), every table its ON filter
+        // reads, and (for LEFT joins) every earlier RIGHT/FULL/SPLICE join ahead of it, and so its
+        // inCount matches every incoming dependency edge. Keep the (master-nulling -> implied-key LEFT)
+        // edges in outerJoinOrderingEdges so they stay O(N/64) instead of materializing quadratic
+        // explicit edges into tempIntList, JoinContext.parents and QueryModel.dependencies.
+        for (int p = 0; p < n; p++) {
+            final IQueryModel prior = joinModels.getQuick(p);
+            final IntHashSet deps = prior.getDependencies();
+            final boolean isPriorMasterNulling = isMasterNullingJoinType(prior.getJoinType());
+            for (int d = 0, dn = deps.size(); d < dn; d++) {
+                final int child = deps.get(d);
+                if (child > p) {
+                    final IQueryModel m = joinModels.getQuick(child);
+                    if (m.isImpliedKeyOuterJoin()
+                            && !(isPriorMasterNulling && m.getJoinType() == IQueryModel.JOIN_LEFT_OUTER)
+                            && m.getJoinContext().parents.excludes(p)) {
+                        recordOrderingConstraint(parent, p, child);
+                    }
+                }
+            }
+        }
+        int lastImpliedKeyLeft = -1;
+        for (int i = 1; i < n; i++) {
+            final IQueryModel m = joinModels.getQuick(i);
+            if (m.isImpliedKeyOuterJoin()) {
+                onRefs.clear();
+                final boolean resolved = collectReferencedJoinModels(parent, m.getOuterJoinExpressionClause(), onRefs);
+                assert resolved;
+                final JoinContext jc = m.getJoinContext();
+                final boolean isLeft = m.getJoinType() == IQueryModel.JOIN_LEFT_OUTER;
+                if (isLeft) {
+                    lastImpliedKeyLeft = i;
+                }
+                for (int r = 0, rn = onRefs.size(); r < rn; r++) {
+                    final int p = onRefs.get(r);
+                    if (p < i
+                            && jc.parents.excludes(p)
+                            && !(isLeft && isMasterNullingJoinType(joinModels.getQuick(p).getJoinType()))) {
+                        recordOrderingConstraint(parent, p, i);
+                    }
+                }
+            }
+        }
+        if (lastImpliedKeyLeft > 1) {
+            assert !isMasterNullingJoinType(joinModels.getQuick(0).getJoinType());
+            boolean hasMasterNullingBeforeLeft = false;
+            for (int p = 1; p < lastImpliedKeyLeft; p++) {
+                if (isMasterNullingJoinType(joinModels.getQuick(p).getJoinType())) {
+                    outerJoinOrderingEdges.addMasterNullingJoin(p);
+                    hasMasterNullingBeforeLeft = true;
+                }
+            }
+            if (hasMasterNullingBeforeLeft) {
+                for (int i = 1; i <= lastImpliedKeyLeft; i++) {
+                    final IQueryModel m = joinModels.getQuick(i);
+                    if (m.isImpliedKeyOuterJoin() && m.getJoinType() == IQueryModel.JOIN_LEFT_OUTER) {
+                        outerJoinOrderingEdges.addImpliedKeyLeftJoin(i);
+                    }
+                }
+            }
+        }
+    }
+
     // pushing predicates to sample by model is only allowed for sample by fill none align to calendar and expressions on non-timestamp columns
     // pushing for other fill options or sample by first observation could alter a result
     @SuppressWarnings("BooleanMethodIsAlwaysInverted")
@@ -3153,6 +5081,21 @@ public class SqlOptimiser implements Mutable {
         }
 
         return true;
+    }
+
+    // Returns true when the model at modelIndex returns the same rows whether the deferred models that have
+    // not run yet run before or after it: an INNER or CROSS join, or a LEFT, ASOF or LT join whose ON clause
+    // reads none of these models. An INNER join key that reads a deferred model makes the INNER join wait
+    // for it, and assignFilters runs the other INNER conjuncts after both models. A LEFT, ASOF or LT join
+    // keeps every row of its master, and a CROSS or LEFT join keeps the designated timestamp of its master,
+    // so either order pairs the same rows.
+    private boolean canRunBeforeDeferredModels(ObjList<IQueryModel> joinModels, int modelIndex) {
+        final int joinType = joinModels.getQuick(modelIndex).getJoinType();
+        if (joinType == IQueryModel.JOIN_INNER || joinType == IQueryModel.JOIN_CROSS) {
+            return true;
+        }
+        return (isLeftJoin(joinType) || joinType == IQueryModel.JOIN_ASOF || joinType == IQueryModel.JOIN_LT)
+                && hasJoinModelReaders && joinModelUnrunDeferredReads.getQuick(modelIndex) == 0;
     }
 
     private QueryColumn chaseLateralOrigin(IQueryModel joinModel, QueryColumn column) {
@@ -3407,6 +5350,113 @@ public class SqlOptimiser implements Mutable {
         return null;
     }
 
+    // Empties the memos of resolveComputedQueryColumnType() at the end of a deep type query,
+    // replacing maps that grew past their initial capacity (matching clearSetOperationColumnTypes()).
+    private void clearComputedColumnTypes() {
+        final int size = computedColumnTypes.size();
+        if (size >= COMPUTED_COLUMN_TYPES_CAPACITY) {
+            computedColumnTypeModels = new ObjObjHashMap<>(COMPUTED_COLUMN_TYPES_CAPACITY);
+            computedColumnTypes = new ObjIntHashMap<>(COMPUTED_COLUMN_TYPES_CAPACITY, 0.5, -1);
+        } else if (size > 0) {
+            computedColumnTypeModels.clear();
+            computedColumnTypes.clear();
+        }
+        final int unionSize = computedUnionColumnTypes.size();
+        if (unionSize >= COMPUTED_COLUMN_TYPES_CAPACITY) {
+            computedUnionColumnTypeModels = new ObjObjHashMap<>(COMPUTED_COLUMN_TYPES_CAPACITY);
+            computedUnionColumnTypes = new ObjIntHashMap<>(COMPUTED_COLUMN_TYPES_CAPACITY, 0.5, -1);
+        } else if (unionSize > 0) {
+            computedUnionColumnTypeModels.clear();
+            computedUnionColumnTypes.clear();
+        }
+    }
+
+    // Empties nullProbeColumnIndexes and nullProbeColumnTypes, replacing oversized backing buffers
+    // so pooled compilers do not retain wide-predicate arrays across queries.
+    private void clearNullProbeColumns() {
+        if (nullProbeColumnIndexes.getKeyCount() > NULL_PROBE_METADATA_CAPACITY * 2) {
+            nullProbeColumnIndexes = new LowerCaseCharSequenceIntHashMap(NULL_PROBE_METADATA_CAPACITY);
+        } else if (nullProbeColumnIndexes.size() > 0) {
+            nullProbeColumnIndexes.clear();
+        }
+        if (nullProbeColumnTypes.capacity() > NULL_PROBE_METADATA_CAPACITY) {
+            nullProbeColumnTypes.restoreInitialCapacity();
+        } else {
+            nullProbeColumnTypes.clear();
+        }
+    }
+
+    // Empties nullProbeMetadata and replaces it when a wide predicate grew it past the initial capacity,
+    // so pooled compilers do not keep oversized maps across queries.
+    private void clearNullProbeMetadata() {
+        if (nullProbeMetadata.getColumnCount() >= NULL_PROBE_METADATA_CAPACITY) {
+            nullProbeMetadata = new GenericRecordMetadata();
+        } else {
+            nullProbeMetadata.clear();
+        }
+    }
+
+    private static void clearOrShrinkNullRejectionBuffer(IntList list) {
+        if (list.capacity() > NULL_REJECTION_SCRATCH_MAX_RETAINED_CAPACITY) {
+            list.restoreInitialCapacity();
+        } else {
+            list.clear();
+        }
+    }
+
+    private void clearNullRejectionScratch() {
+        hasNullRejectionCandidate = false;
+        isNullRejectionIndexBuilt = false;
+        isNullRejectionBitBuilt = false;
+        nullRejectedKeyedOuterJoins.clear();
+        nullRejectionCandidateModels.clear();
+        nullRejectionCandidateStates.clear();
+        nullRejectionConjunctNodes.clear();
+        clearOrShrinkNullRejectionBuffer(nullRejectionConjunctPositions);
+        clearOrShrinkNullRejectionBuffer(nullRejectionMaxPosByModel);
+        clearOrShrinkNullRejectionBuffer(nullRejectionNextCheck);
+        clearOrShrinkNullRejectionBuffer(nullRejectionPrefixMaxBit);
+        clearOrShrinkNullRejectionBuffer(nullRejectionUncheckedHeads);
+        clearOrShrinkNullRejectionBuffer(nullRejectionUncheckedNext);
+        clearOrShrinkNullRejectionBuffer(nullRejectionUncheckedTails);
+        if (nullRejectionJoinStates.capacity() > NULL_REJECTION_SCRATCH_MAX_RETAINED_CAPACITY) {
+            nullRejectionJoinStates.restoreInitialCapacity();
+        } else {
+            nullRejectionJoinStates.clear();
+        }
+        if (nullRejectionUncheckedModelBits.capacity() > NULL_REJECTION_BITS_MAX_RETAINED_CAPACITY) {
+            nullRejectionUncheckedModelBits.restoreInitialCapacity();
+        } else {
+            nullRejectionUncheckedModelBits.clear();
+        }
+    }
+
+    // Empties the per-level null-rejection memo and replaces it when it grew past the initial capacity,
+    // matching clearSetOperationColumnTypes().
+    private void clearNullRejectionStateByNode() {
+        final int size = nullRejectionStateByNode.size();
+        if (size >= NULL_REJECTION_STATE_MAP_CAPACITY) {
+            nullRejectionStateByNode = new ObjIntHashMap<>(NULL_REJECTION_STATE_MAP_CAPACITY, 0.5, NULL_REJECTION_UNCHECKED);
+        } else if (size > 0) {
+            nullRejectionStateByNode.clear();
+        }
+    }
+
+    // Empties the memo of getSetOperationColumnType() at the end of a type query. clear() fills the whole key
+    // array, and rehash() never shrinks it, so the maps that a type query may have grown are replaced: every type
+    // query starts with the initial arrays, and empties them at a cost that its own pairs bound, not those of the
+    // type queries before it. A map does not rehash before it holds SET_OPERATION_COLUMN_TYPES_CAPACITY keys.
+    private void clearSetOperationColumnTypes() {
+        final int size = setOperationColumnTypes.size();
+        if (size >= SET_OPERATION_COLUMN_TYPES_CAPACITY) {
+            setOperationColumnTypeModels = new ObjObjHashMap<>(SET_OPERATION_COLUMN_TYPES_CAPACITY);
+            setOperationColumnTypes = new ObjIntHashMap<>(SET_OPERATION_COLUMN_TYPES_CAPACITY, 0.5, -1);
+        } else if (size > 0) {
+            setOperationColumnTypeModels.clear();
+            setOperationColumnTypes.clear();
+        }
+    }
+
     /**
      * Clears the window function hash map and resets the column list pool.
      */
@@ -3560,6 +5610,8 @@ public class SqlOptimiser implements Mutable {
                     || m.getLimitLo() != null
                     || m.getLimitHi() != null
                     || m.getOrderBy().size() > 0
+                    || m.getConditionalScanFilter() != null
+                    || m.getConditionalPostJoinFilter() != null
                     || m.hasSharedRefs()) {
                 return null;
             }
@@ -3600,6 +5652,17 @@ public class SqlOptimiser implements Mutable {
             }
         }
         return null;
+    }
+
+    // Returns true when a join model links the given model as a dependency.
+    private boolean hasDependencyOn(IQueryModel parent, int modelIndex) {
+        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+        for (int i = 0, n = joinModels.size(); i < n; i++) {
+            if (isOrderingDependent(joinModels, i, modelIndex)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // True if any column reference in the tree is qualified with a table/alias prefix, like `x.v`
@@ -3716,6 +5779,8 @@ public class SqlOptimiser implements Mutable {
                         && nested != null
                         && nested.getSelectModelType() == IQueryModel.SELECT_MODEL_CHOOSE
                         && nested.getBottomUpColumns().size() <= model.getBottomUpColumns().size()
+                        && nested.getConditionalScanFilter() == null
+                        && nested.getConditionalPostJoinFilter() == null
                         && !nested.hasSharedRefs()
         ) {
             IQueryModel nn = nested.getNestedModel();
@@ -3744,6 +5809,289 @@ public class SqlOptimiser implements Mutable {
         // it's only a duplicate if its being applied to a different model.
         if (parent != model) {
             throw SqlException.position(alias.position).put("Duplicate table or alias: ").put(alias.token);
+        }
+    }
+
+    // Gives each distinct literal of the node a probe column of evaluateOnNullRow(), of the type of the
+    // column that the literal names, in a single bottom-up O(AST) pass. Returns true when the node reads
+    // at least one column, every literal names a column that columnTypes knows, and every maximal part of
+    // the node that reads no column folds to a constant.
+    private boolean collectNullProbeColumns(
+            ExpressionNode node,
+            NullRowColumnTypes columnTypes,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        probeConstNodes.clear();
+        return walkPredicateAst(node, columnTypes, false, sqlExecutionContext) == PROBE_HAS_LITERAL;
+    }
+
+    // Collects the ASOF and LT joins whose unmatched master rows a top-level WHERE conjunct drops: the
+    // conjunct is false on the NULL row of the join's slave, see collectNullRejectionCandidates(). The
+    // joins of a model with a master-nulling join are skipped, because such a join could null-extend the
+    // master rows of the ASOF or LT join.
+    private void collectNullRejectedJoins(IQueryModel parent, ExpressionNode where, SqlExecutionContext sqlExecutionContext) {
+        nullRejectedJoinIndexes.clear();
+        if (where == null) {
+            return;
+        }
+        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+        boolean hasAsOfOrLtJoin = false;
+        for (int i = 1, n = joinModels.size(); i < n; i++) {
+            final int joinType = joinModels.getQuick(i).getJoinType();
+            if (isMasterNullingJoinType(joinType)) {
+                return;
+            }
+            hasAsOfOrLtJoin |= joinType == IQueryModel.JOIN_ASOF || joinType == IQueryModel.JOIN_LT;
+        }
+        if (!hasAsOfOrLtJoin) {
+            return;
+        }
+        nullRejectedJoinStack.clear();
+        nullRejectedJoinStack.push(where);
+        while (!nullRejectedJoinStack.isEmpty()) {
+            final ExpressionNode node = nullRejectedJoinStack.pop();
+            if (node.token != null && joinOps.get(node.token) == JOIN_OP_AND) {
+                if (node.rhs != null) {
+                    nullRejectedJoinStack.push(node.rhs);
+                }
+                if (node.lhs != null) {
+                    nullRejectedJoinStack.push(node.lhs);
+                }
+                continue;
+            }
+            collectNullRejectionCandidates(parent, node, sqlExecutionContext);
+            for (int i = 0, n = nullRejectionCandidateModels.size(); i < n; i++) {
+                final int modelIndex = nullRejectionCandidateModels.getQuick(i);
+                final int joinType = joinModels.getQuick(modelIndex).getJoinType();
+                if (joinType != IQueryModel.JOIN_ASOF && joinType != IQueryModel.JOIN_LT) {
+                    continue;
+                }
+                if (nullRejectedJoinIndexes.contains(modelIndex)) {
+                    continue;
+                }
+                if (nullRejectionCandidateStates.getQuick(i) == NULL_REJECTION_UNCHECKED) {
+                    nullRejectionChecks++;
+                    if (!isNullRejectingColumnPredicate(joinModels.getQuick(modelIndex), node, sqlExecutionContext)) {
+                        continue;
+                    }
+                }
+                nullRejectedJoinIndexes.add(modelIndex);
+            }
+        }
+    }
+
+    // Adds the model of the operand to the candidates of collectNullRejectionCandidates() when the
+    // operand is a bare column whose type has NULL and the other operand (for < or >) cannot widen
+    // through a throwing conversion on a non-NULL row of another table.
+    private void collectNullRejectingOperand(
+            IQueryModel parent,
+            ExpressionNode operand,
+            @Nullable ExpressionNode other,
+            SqlExecutionContext sqlExecutionContext
+    ) throws SqlException {
+        if (operand.type != LITERAL) {
+            return;
+        }
+        final int modelIndex = validateColumnAndGetModelIndex(
+                parent,
+                null,
+                operand.token,
+                Chars.indexOfLastUnquoted(operand.token, '.'),
+                operand.position,
+                false
+        );
+        final IQueryModel operandModel = parent.getJoinModels().getQuick(modelIndex);
+        final int colType = getQueryColumnType(operandModel, getModelColumn(operandModel, operand.token));
+        if (colType < 0 || isTypeWithoutNull(colType)) {
+            return;
+        }
+        if (other != null && !isSafeInequalityOther(
+                other,
+                colType,
+                tableNullRowColumnTypes.of(operandModel),
+                parentJoinModelsColumnTypes.of(parent),
+                sqlExecutionContext
+        )) {
+            return;
+        }
+        nullRejectionCandidateModels.add(modelIndex);
+        nullRejectionCandidateStates.add(NULL_REJECTION_REJECTING_CHEAP);
+    }
+
+    // Collects into nullRejectionCandidateModels the models whose NULL row the conjunct may reject. A
+    // conjunct that reads the columns of one model is a candidate of that model: in the
+    // NULL_REJECTION_REJECTING_CHEAP state when hasNullRejectingOperand() decides it, which needs no function
+    // parse, and in the NULL_REJECTION_UNCHECKED state otherwise, in which isNullRejectingColumnPredicate()
+    // decides it, only when a caller asks. A conjunct that reads several models is false on the NULL row of
+    // one of them only through an operand that a NULL makes false whatever the other operands read, by the
+    // rules of isNullRejectingColumnPredicate(): a bare column on either side of < or >, and the bare value
+    // of BETWEEN. When the column type has NULL, such an operand rejects the NULL row of its model, and the
+    // model is a candidate in the NULL_REJECTION_REJECTING_CHEAP state. Each operand is checked against its own
+    // model: isNullRejectingColumnPredicate() reads every operand as a column of the one model that it is
+    // given. A conjunct that names an invalid column has no candidate, and processJoinConditions() reports
+    // the column.
+    private void collectNullRejectionCandidates(IQueryModel parent, ExpressionNode node, SqlExecutionContext sqlExecutionContext) {
+        nullRejectionCandidateModels.clear();
+        nullRejectionCandidateStates.clear();
+        try {
+            tempIntHashSet.clear();
+            literalCollector.withModel(parent);
+            literalCollector.resetCounts();
+            traversalAlgo.traverse(node, literalCollector.to(tempIntHashSet));
+            if (tempIntHashSet.size() == 1) {
+                final int modelIndex = tempIntHashSet.get(0);
+                nullRejectionCandidateModels.add(modelIndex);
+                nullRejectionCandidateStates.add(hasNullRejectingOperand(parent.getJoinModels().getQuick(modelIndex), node, sqlExecutionContext)
+                        ? NULL_REJECTION_REJECTING_CHEAP
+                        : NULL_REJECTION_UNCHECKED);
+            } else if (tempIntHashSet.size() > 1) {
+                if (node.type == OPERATION && node.paramCount == 2 && (Chars.equals(node.token, '<') || Chars.equals(node.token, '>'))) {
+                    collectNullRejectingOperand(parent, node.lhs, node.rhs, sqlExecutionContext);
+                    collectNullRejectingOperand(parent, node.rhs, node.lhs, sqlExecutionContext);
+                } else if (SqlKeywords.isBetweenKeyword(node.token)) {
+                    // the parser gives BETWEEN its value and both bounds
+                    assert node.type == SET_OPERATION && node.paramCount == 3;
+                    collectNullRejectingOperand(parent, node.args.getLast(), null, sqlExecutionContext);
+                }
+            }
+        } catch (SqlException ignored) {
+            nullRejectionCandidateModels.clear();
+            nullRejectionCandidateStates.clear();
+        }
+    }
+
+    // Collects the WHERE and INNER ON conjuncts of the level that may reject the NULL row of a model, see
+    // collectNullRejectionCandidates(), for isNullExtensionRejected() and attachImpliedOuterJoinKeys().
+    // CHEAP rejectors fold directly into nullRejectionMaxPosByModel; UNCHECKED conjuncts link into per-model
+    // FIFO lists in monotonically non-increasing filter-position order so lazy probing visits each at most once.
+    private void collectNullRejectionConjuncts(IQueryModel parent, ExpressionNode where, SqlExecutionContext sqlExecutionContext) {
+        nullRejectionConjunctNodes.clear();
+        nullRejectionConjunctPositions.clear();
+        nullRejectionUncheckedNext.clear();
+        hasNullRejectionCandidate = false;
+        isNullRejectionIndexBuilt = false;
+        isNullRejectionBitBuilt = false;
+        clearNullRejectionStateByNode();
+        nullRejectedKeyedOuterJoins.clear();
+        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+        final int n = joinModels.size();
+        boolean hasOuterJoin = false;
+        boolean hasInnerJoinAfterOuterJoin = false;
+        boolean hasNullingJoinAfterOuterJoin = false;
+        for (int i = 1; i < n && !hasInnerJoinAfterOuterJoin; i++) {
+            final int joinType = joinModels.getQuick(i).getJoinType();
+            hasInnerJoinAfterOuterJoin = hasOuterJoin && (joinType == IQueryModel.JOIN_INNER || joinType == IQueryModel.JOIN_CROSS);
+            hasNullingJoinAfterOuterJoin |= hasOuterJoin && isMasterNullingJoinType(joinType);
+            hasOuterJoin |= joinType == IQueryModel.JOIN_LEFT_OUTER
+                    || joinType == IQueryModel.JOIN_RIGHT_OUTER
+                    || joinType == IQueryModel.JOIN_FULL_OUTER;
+        }
+        if (!hasInnerJoinAfterOuterJoin && !(hasNullingJoinAfterOuterJoin && where != null)) {
+            return;
+        }
+        collectNullRejectionConjuncts(parent, where, Integer.MAX_VALUE, n, sqlExecutionContext);
+        for (int i = n - 1; i >= 1; i--) {
+            final IQueryModel joinModel = joinModels.getQuick(i);
+            if (joinModel.getJoinType() == IQueryModel.JOIN_INNER) {
+                collectNullRejectionConjuncts(parent, joinModel.getJoinCriteria(), i, n, sqlExecutionContext);
+            }
+        }
+    }
+
+    // Adds to models each LEFT join without join keys that may run after the RIGHT and FULL joins with join
+    // keys written after it, where doReorderTables appends it as master does. Every join written after it
+    // must be an INNER, CROSS or LEFT join, or a RIGHT or FULL join with join keys, and no ON clause may read
+    // it: such a join returns the same rows with the LEFT join before or after it, except for a row in which
+    // a RIGHT or FULL join NULL-extends every model written before it. Run first, the LEFT join never sees
+    // that row, which the outer join returns once with NULL in the LEFT join's columns. Run after it, the LEFT
+    // join would evaluate its ON clause for the row, which may be true, as NULL >= NULL is, so
+    // SqlCodeGenerator gives it an OuterJoinNullCheck that returns the row once with NULL in its columns.
+    // Requires the reader lists of recordJoinModelRefs.
+    private void collectKeylessLeftJoinsMovableAfterOuterJoins(IQueryModel parent, IntHashSet models) {
+        models.clear();
+        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+        final int n = joinModels.size();
+        int lastNonCommutingIndex = 0;
+        for (int i = 1; i < n; i++) {
+            final int joinType = joinModels.getQuick(i).getJoinType();
+            if (joinType != IQueryModel.JOIN_INNER && joinType != IQueryModel.JOIN_CROSS
+                    && joinType != IQueryModel.JOIN_LEFT_OUTER && joinType != IQueryModel.JOIN_CROSS_LEFT
+                    && joinType != IQueryModel.JOIN_RIGHT_OUTER && joinType != IQueryModel.JOIN_FULL_OUTER) {
+                lastNonCommutingIndex = i;
+            }
+        }
+        for (int index = Math.max(lastNonCommutingIndex, 1); index < n; index++) {
+            final IQueryModel model = joinModels.getQuick(index);
+            if (model.getJoinType() != IQueryModel.JOIN_CROSS_LEFT
+                    || (model.getJoinContext() != null && !model.getJoinContext().isEmpty())
+                    || joinModelMaxRefs.getQuick(index) > index
+                    || isReadByOtherModel(index)) {
+                continue;
+            }
+            models.add(index);
+        }
+    }
+
+    private void collectNullRejectionConjuncts(
+            IQueryModel parent,
+            ExpressionNode filter,
+            int position,
+            int joinCount,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        if (filter == null) {
+            return;
+        }
+        nullRejectedJoinStack.clear();
+        nullRejectedJoinStack.push(filter);
+        while (!nullRejectedJoinStack.isEmpty()) {
+            final ExpressionNode node = nullRejectedJoinStack.pop();
+            if (node.token != null && joinOps.get(node.token) == JOIN_OP_AND) {
+                if (node.rhs != null) {
+                    nullRejectedJoinStack.push(node.rhs);
+                }
+                if (node.lhs != null) {
+                    nullRejectedJoinStack.push(node.lhs);
+                }
+                continue;
+            }
+            collectNullRejectionCandidates(parent, node, sqlExecutionContext);
+            for (int i = 0, n = nullRejectionCandidateModels.size(); i < n; i++) {
+                final int modelIndex = nullRejectionCandidateModels.getQuick(i);
+                if (position <= modelIndex) {
+                    continue;
+                }
+                if (!hasNullRejectionCandidate) {
+                    nullRejectionMaxPosByModel.setAll(joinCount, -1);
+                    hasNullRejectionCandidate = true;
+                }
+                final int state = nullRejectionCandidateStates.getQuick(i);
+                if (state >= NULL_REJECTION_REJECTING_CHEAP) {
+                    if (position > nullRejectionMaxPosByModel.getQuick(modelIndex)) {
+                        nullRejectionMaxPosByModel.setQuick(modelIndex, position);
+                    }
+                } else if (nullRejectionMaxPosByModel.getQuick(modelIndex) < position) {
+                    if (nullRejectionConjunctNodes.size() == 0) {
+                        nullRejectionUncheckedHeads.setAll(joinCount, -1);
+                        nullRejectionUncheckedTails.setAll(joinCount, -1);
+                        nullRejectionUncheckedModelBits.setAll((joinCount + 63) >>> 6, 0L);
+                    }
+                    final int idx = nullRejectionConjunctNodes.size();
+                    nullRejectionConjunctNodes.add(node);
+                    nullRejectionConjunctPositions.add(position);
+                    nullRejectionUncheckedNext.add(-1);
+                    final int tail = nullRejectionUncheckedTails.getQuick(modelIndex);
+                    if (tail < 0) {
+                        nullRejectionUncheckedHeads.setQuick(modelIndex, idx);
+                        final int word = modelIndex >>> 6;
+                        nullRejectionUncheckedModelBits.setQuick(word, nullRejectionUncheckedModelBits.getQuick(word) | (1L << modelIndex));
+                    } else {
+                        assert position <= nullRejectionConjunctPositions.getQuick(tail);
+                        nullRejectionUncheckedNext.setQuick(tail, idx);
+                    }
+                    nullRejectionUncheckedTails.setQuick(modelIndex, idx);
+                }
+            }
         }
     }
 
@@ -3832,6 +6180,13 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
+    // Collects the join models that the literals of node read. Returns false when a literal does not
+    // resolve to exactly one join model, so the caller cannot tell which models node reads.
+    private boolean collectReferencedJoinModels(IQueryModel parent, ExpressionNode node, IntHashSet indexes) throws SqlException {
+        traversalAlgo.traverse(node, joinModelReferenceCollector.of(parent, indexes));
+        return joinModelReferenceCollector.isResolved;
+    }
+
     // Adds the columns of the model the expression reads to the top-down columns of the model. In kept-whole mode, a
     // column it adds serves the outputs of the view the column being emitted serves. A column the model has already
     // gets them, and so do the columns it reads in turn, as the projection of the model is emitted to its nested
@@ -3860,6 +6215,63 @@ public class SqlOptimiser implements Mutable {
                 collectSameModelProjectionColumns(node.args.getQuick(i), model);
             }
         }
+    }
+
+    // The counterpart of the pre-pass in assignFilters for the WHERE conjuncts that moveWhereInsideSubQueries
+    // places on the level after its join pass, see addScanFilterCopyCandidate
+    private void collectScanFilterCopyCandidates(
+            IQueryModel model,
+            ObjList<ExpressionNode> nodes,
+            SqlExecutionContext sqlExecutionContext
+    ) throws SqlException {
+        scanFilterCheapNullRejectors.clear();
+        scanFilterCopyCandidates.clear();
+        scanFilterNullRejectorByTable.clear();
+        scanFilteredTables.clear();
+        conditionalScanFilteredTables.clear();
+        nullExtensionCheckedJoins.clear();
+        for (int i = 0, n = nodes.size(); i < n; i++) {
+            final ExpressionNode node = nodes.getQuick(i);
+            if (node.innerPredicate) {
+                continue;
+            }
+            literalCollectorAIndexes.clear();
+            literalCollectorANames.clear();
+            literalCollector.withModel(model);
+            literalCollector.resetCounts();
+            traversalAlgo.traverse(node, literalCollector.lhs());
+            if (literalCollectorAIndexes.size() != 1) {
+                continue;
+            }
+            final int tableIndex = literalCollectorAIndexes.get(0);
+            if ((tableIndex == 0 || joinBarriers.excludes(model.getJoinModels().getQuick(tableIndex).getJoinType()))
+                    && masterNullingJoinIndexInOrder(tableIndex) >= 0) {
+                addScanFilterCopyCandidate(model, i, tableIndex, node, sqlExecutionContext);
+            }
+        }
+    }
+
+    // Collects the time-series joins after the non-equi RIGHT/FULL OUTER join at boundaryIndex that
+    // read only models written before it or time-series joins that it already collected. The
+    // nested-loop outer join drops the designated timestamp, so such a join executes before it.
+    // Returns false when a later time-series join reads another model after the outer join, or is a
+    // SPLICE join: SPLICE emits slave rows without a master row, so it commutes neither with the
+    // outer join nor with an INNER join written between the outer join and the SPLICE.
+    private boolean collectTimeSeriesJoinsAhead(ObjList<IQueryModel> joinModels, int boundaryIndex, IntHashSet timeSeriesJoinsAhead) {
+        for (int laterIndex = boundaryIndex + 1, n = joinModels.size(); laterIndex < n; laterIndex++) {
+            final IQueryModel laterModel = joinModels.getQuick(laterIndex);
+            if (joinsRequiringTimestamp[laterModel.getJoinType()]) {
+                // a time-series join is neither a RIGHT/FULL join nor a consumer of one, so its join context
+                // holds every ordering parent it has
+                assert !outerJoinOrderingEdges.hasParents(laterIndex, true);
+                if (laterModel.getJoinType() == IQueryModel.JOIN_SPLICE
+                        || !hasOnlyParentsAheadOf(laterModel, boundaryIndex, timeSeriesJoinsAhead)) {
+                    return false;
+                }
+                timeSeriesJoinsAhead.add(laterIndex);
+            }
+        }
+        return true;
     }
 
     // Collects the outputs of the view a read that names one of them alone gives the join model at index of
@@ -4046,61 +6458,488 @@ public class SqlOptimiser implements Mutable {
         return true;
     }
 
+    // Restores the ordering edges of the INNER keys that analyseEquals and addFilterOrEmitJoin turned into
+    // filters, so the join order stays as it was with the keys.
+    private void constrainDeferredInnerKeyParents(IQueryModel parent) {
+        // An implied key on a model without a join context, with no other edge that links the model,
+        // leaves doReorderTables unable to order the level. The filter that replaces the key keeps such
+        // a level to the same check as a lone emitted clause that linkLoneEmittedClauses links.
+        for (int i = 0, n = loneDeferredEmittedKeySlaves.size(); i < n; i++) {
+            if (!hasDependencyOn(parent, loneDeferredEmittedKeySlaves.getQuick(i))) {
+                hasLinkedLoneEmittedClause |= hasNonEquiNullingJoin;
+            }
+        }
+        // applyModelOnOrderingConstraints re-applies these edges from deferredInnerKeyEdges, not from
+        // tempIntList, so that a key move in swapJoinOrder0 can reverse them
+        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+        for (int i = 0, n = deferredInnerKeyEdges.size(); i < n; i += 2) {
+            final int childIndex = deferredInnerKeyEdges.getQuick(i + 1);
+            // constrainTimeSeriesJoinsAhead applies an edge into a time-series join once
+            // constrainRightAndFullJoinsAfterPrefix has decided whether the join runs ahead of an outer join
+            if (!isTimeSeriesJoinAheadCandidate(joinModels.getQuick(childIndex).getJoinType())) {
+                addOrderingConstraint(parent, deferredInnerKeyEdges.getQuick(i), childIndex);
+            }
+        }
+    }
+
     private void constrainJoinsAfterReorderedNullingJoins(IQueryModel parent) throws SqlException {
         final ObjList<IQueryModel> joinModels = parent.getJoinModels();
-        tempIntHashSet.clear();
+        final int n = joinModels.size();
         // A later INNER, CROSS, RIGHT or FULL OUTER join consumes the non-equi outer join's output,
         // whatever its own ON clause references, so it must execute after the outer join.
         // doReorderTables appends the context-free CROSS_RIGHT/CROSS_FULL after every model it can
         // order, so without this edge the later join runs first and the outer join NULL-extends its
         // rows instead of letting the later join drop or multiply them. LEFT OUTER, ASOF and LT joins
-        // keep every master row either way and stay unconstrained, as does SPLICE.
-        for (int boundaryIndex = 1, n = joinModels.size(); boundaryIndex < n; boundaryIndex++) {
+        // keep every master row either way and stay unconstrained, as does SPLICE. A LEFT join does read
+        // the NULL-extended rows, but gets no edge: doReorderTables runs it after an outer join that waits
+        // for its prefix, as long as every model the outer join waits for has a lower priority, see
+        // prioritiseTimeSeriesJoinsAhead.
+        // outerJoinOrderingEdges records an edge from every outer join it accepts to every later consumer,
+        // without applying them: reorderTables applies them after clause stealing, so a CROSS consumer
+        // can still take over a join key from a later model. The pins that this loop records go into
+        // earlier models only, so whether a later model consumes the outer join's rows does not change
+        // while it runs, and the consumers are the same for every outer join.
+        boolean hasNonEquiBoundary = false;
+        for (int boundaryIndex = 1; boundaryIndex < n; boundaryIndex++) {
             final int joinType = joinModels.getQuick(boundaryIndex).getJoinType();
-            if (joinType != IQueryModel.JOIN_CROSS_RIGHT && joinType != IQueryModel.JOIN_CROSS_FULL) {
-                continue;
-            }
-            boolean isChecked = false;
-            for (int laterIndex = boundaryIndex + 1; laterIndex < n; laterIndex++) {
-                if (!isNullingJoinConsumer(joinModels.getQuick(laterIndex))) {
-                    continue;
-                }
-                // An ON clause that references a later model needs that model joined first, and
-                // the outer join then NULL-extends it by design; keep such a join's current order.
-                if (!isChecked) {
-                    if (isForwardReferencingOuterJoin(parent, boundaryIndex)) {
-                        break;
+            if (joinType == IQueryModel.JOIN_CROSS_RIGHT || joinType == IQueryModel.JOIN_CROSS_FULL) {
+                hasNonEquiBoundary = true;
+                for (int i = 1; i < n; i++) {
+                    if (isNullingJoinConsumer(joinModels, i)) {
+                        outerJoinOrderingEdges.addNullingJoinConsumer(i);
                     }
-                    isChecked = true;
                 }
-                recordNullingJoinPrefix(parent, boundaryIndex);
-                // Record the edge without applying it: reorderTables applies it after clause
-                // stealing, so a CROSS consumer can still take over a join key from a later model.
-                tempIntList.add(boundaryIndex);
-                tempIntList.add(laterIndex);
+                break;
+            }
+        }
+        if (!hasNonEquiBoundary) {
+            return;
+        }
+
+        final int predicateCount = tempExprs.size();
+        boolean hasForwardRefCache = false;
+        for (int boundaryIndex = 1; boundaryIndex < n; boundaryIndex++) {
+            final int joinType = joinModels.getQuick(boundaryIndex).getJoinType();
+            // An ON clause that references a later model needs that model joined first, and
+            // the outer join then NULL-extends it by design; keep such a join's current order.
+            if ((joinType == IQueryModel.JOIN_CROSS_RIGHT || joinType == IQueryModel.JOIN_CROSS_FULL)
+                    && outerJoinOrderingEdges.hasNullingJoinConsumerAfter(boundaryIndex)) {
+                final boolean isForwardRef = isForwardReferencingOuterJoin(parent, boundaryIndex);
+                if (predicateCount > 0) {
+                    if (!hasForwardRefCache) {
+                        forwardRefOuterJoins.setAll(n, FORWARD_REF_UNCHECKED);
+                        hasForwardRefCache = true;
+                    }
+                    forwardRefOuterJoins.setQuick(boundaryIndex, isForwardRef ? FORWARD_REF_TRUE : FORWARD_REF_FALSE);
+                }
+                if (!isForwardRef) {
+                    recordNullingJoinPrefix(parent, boundaryIndex);
+                    outerJoinOrderingEdges.addNullingJoinBoundary(boundaryIndex);
+                }
             }
         }
 
-        for (int i = 0, n = tempExprs.size(); i < n; i++) {
+        if (predicateCount == 0) {
+            return;
+        }
+
+        int maxOrigin = 0;
+        for (int i = 0; i < predicateCount; i++) {
+            final int originIndex = tempIntList.getQuick(2 * i + 1);
+            if (originIndex > maxOrigin) {
+                maxOrigin = originIndex;
+            }
+        }
+        if (maxOrigin <= 1) {
+            return;
+        }
+
+        int firstPredicateBoundary = -1;
+        for (int boundaryIndex = 1; boundaryIndex < maxOrigin; boundaryIndex++) {
+            final IQueryModel boundaryModel = joinModels.getQuick(boundaryIndex);
+            final int joinType = boundaryModel.getJoinType();
+            if (joinType != IQueryModel.JOIN_CROSS_RIGHT && joinType != IQueryModel.JOIN_CROSS_FULL) {
+                continue;
+            }
+            byte state = hasForwardRefCache ? forwardRefOuterJoins.getQuick(boundaryIndex) : FORWARD_REF_UNCHECKED;
+            if (state == FORWARD_REF_UNCHECKED) {
+                // an ON clause that references a later model keeps the outer join's current order;
+                // collectReferencedJoinModels avoids throwing on unresolved/ambiguous names that the loop
+                // above never probed because no consumer followed this boundary
+                final ExpressionNode boundaryOnClause = boundaryModel.getOuterJoinExpressionClause();
+                boolean isForwardRef = false;
+                if (boundaryOnClause != null) {
+                    tempIntHashSet.clear();
+                    isForwardRef = collectReferencedJoinModels(parent, boundaryOnClause, tempIntHashSet)
+                            && hasModelAfter(tempIntHashSet, boundaryIndex);
+                }
+                state = isForwardRef ? FORWARD_REF_TRUE : FORWARD_REF_FALSE;
+            }
+            if (state == FORWARD_REF_TRUE) {
+                continue;
+            }
+
+            // Keep every prefix model before the boundary, regardless of which model the
+            // later INNER-ON predicate references.
+            recordNullingJoinPrefix(parent, boundaryIndex);
+            outerJoinOrderingEdges.addNullingJoinBoundary(boundaryIndex);
+            if (firstPredicateBoundary == -1) {
+                firstPredicateBoundary = boundaryIndex;
+            }
+        }
+        if (firstPredicateBoundary == -1) {
+            return;
+        }
+
+        // When the source belongs to the prefix, the boundary must execute before the
+        // logical INNER origin so assignFilters keeps the gate at that origin. When the
+        // source follows the boundary, only keep the source after it; source pushdown is
+        // then safe because it cannot alter the outer join's already-established match set.
+        // A time-series join that runs ahead of the boundary has a lower priority and belongs
+        // to the prefix. Keep the edges in OuterJoinOrderingEdges (in-force immediately) so
+        // many non-equi outer joins mixed with filtered INNER joins stay O(N/64) instead of
+        // materializing quadratic entries into intHashSetPool, tempIntList, keyMoveEdgeLinks,
+        // JoinContext.parents and QueryModel.dependencies.
+        final boolean isPrioritised = joinModelsByPriority.size() > 0;
+        final int firstBoundaryPriority = getJoinModelPriority(firstPredicateBoundary);
+        for (int i = 0; i < predicateCount; i++) {
             final int sourceIndex = tempIntList.getQuick(2 * i);
             final int originIndex = tempIntList.getQuick(2 * i + 1);
-            for (int boundaryIndex = 1; boundaryIndex < originIndex; boundaryIndex++) {
-                final IQueryModel boundaryModel = joinModels.getQuick(boundaryIndex);
-                final int joinType = boundaryModel.getJoinType();
-                if (joinType != IQueryModel.JOIN_CROSS_RIGHT && joinType != IQueryModel.JOIN_CROSS_FULL) {
+            if (originIndex <= firstPredicateBoundary) {
+                continue;
+            }
+            if (getJoinModelPriority(sourceIndex) <= firstBoundaryPriority) {
+                outerJoinOrderingEdges.addInForceNullingConsumer(originIndex);
+                ensureOrderingContext(parent, originIndex);
+                continue;
+            }
+            if (!isPrioritised) {
+                if (sourceIndex == originIndex) {
+                    outerJoinOrderingEdges.addInForceNullingConsumer(originIndex);
+                    ensureOrderingContext(parent, originIndex);
                     continue;
                 }
+                if (sourceIndex < originIndex) {
+                    outerJoinOrderingEdges.addInForceNullingConsumer(sourceIndex);
+                    ensureOrderingContext(parent, sourceIndex);
+                    if (outerJoinOrderingEdges.hasNullingBoundaryInRange(sourceIndex, originIndex)) {
+                        outerJoinOrderingEdges.addInForceNullingConsumer(originIndex);
+                        ensureOrderingContext(parent, originIndex);
+                    }
+                    continue;
+                }
+                if (!outerJoinOrderingEdges.hasNullingBoundaryInRange(originIndex, sourceIndex)) {
+                    outerJoinOrderingEdges.addInForceNullingConsumer(sourceIndex);
+                    ensureOrderingContext(parent, sourceIndex);
+                    continue;
+                }
+            }
+            for (int b = outerJoinOrderingEdges.nextNullingBoundary(firstPredicateBoundary);
+                 b != -1 && b < originIndex;
+                 b = outerJoinOrderingEdges.nextNullingBoundary(b + 1)) {
+                final int constrainedIndex = getJoinModelPriority(sourceIndex) <= getJoinModelPriority(b) ? originIndex : sourceIndex;
+                if (!isOrderingParent(joinModels, constrainedIndex, b)) {
+                    recordOrderingConstraint(parent, b, constrainedIndex);
+                }
+            }
+        }
+    }
 
-                // Keep every prefix model before the boundary, regardless of which model the
-                // later INNER-ON predicate references.
-                recordNullingJoinPrefix(parent, boundaryIndex);
+    // Restores the ordering edges that addFilterOrEmitJoin dropped with the keys it moved into outer
+    // join expressions: every model an expression reads executes before its outer join. The edges of
+    // an outer join are skipped when a context-free RIGHT/FULL join before it would not stay an
+    // ancestor of it, because the models the edges pull into the ordering graph could then run before
+    // that join. They are also skipped when a context-free RIGHT/FULL join after the outer join would
+    // run after a later model, because the restored edges then turn the error of a misordered join
+    // into its wrong rows. The outer join then keeps its order. An expression parent that has neither
+    // context parents nor dependencies still gets its edge back in the first case: doReorderTables would
+    // append it after the outer join, so the edge cannot pull it ahead of a model it would otherwise follow.
+    // That holds only while every context-free RIGHT/FULL join from the boundary on keeps its whole prefix
+    // as context parents; a forward reference can leave one unpinned, and the edge then skips as well.
+    private void constrainOuterJoinsAfterExpressionParents(IQueryModel parent) throws SqlException {
+        if (outerJoinExpressionParents.size() == 0 || hasUncheckedLateralOuterRefBeforeRightOrFullJoin(parent)) {
+            return;
+        }
+        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+        final int modelCount = joinModels.size();
+        final int wordCount = (modelCount + 63) >>> 6;
+        int firstCrossBoundary = -1;
+        for (int b = 1; b < modelCount; b++) {
+            final int joinType = joinModels.getQuick(b).getJoinType();
+            if (joinType == IQueryModel.JOIN_CROSS_RIGHT || joinType == IQueryModel.JOIN_CROSS_FULL) {
+                if (firstCrossBoundary == -1) {
+                    firstCrossBoundary = b;
+                    outerJoinExprCrossBoundaryWords.setPos(wordCount);
+                    outerJoinExprCrossBoundaryWords.fill(0, wordCount, 0L);
+                }
+                final int w = b >>> 6;
+                outerJoinExprCrossBoundaryWords.setQuick(w, outerJoinExprCrossBoundaryWords.getQuick(w) | (1L << b));
+            }
+        }
+        if (firstCrossBoundary == -1) {
+            for (int i = 0, n = outerJoinExpressionParents.size(); i < n; i += 2) {
+                recordOrderingConstraint(parent, outerJoinExpressionParents.getQuick(i), outerJoinExpressionParents.getQuick(i + 1));
+            }
+            return;
+        }
 
-                // When the source belongs to the prefix, the boundary must execute before the
-                // logical INNER origin so assignFilters keeps the gate at that origin. When the
-                // source follows the boundary, only keep the source after it; source pushdown is
-                // then safe because it cannot alter the outer join's already-established match set.
-                final int constrainedIndex = sourceIndex <= boundaryIndex ? originIndex : sourceIndex;
-                recordOrderingConstraint(parent, boundaryIndex, constrainedIndex);
+        // Precompute the highest unordered JOIN_CROSS_RIGHT/JOIN_CROSS_FULL strictly before the
+        // rightmost ordered model (hasRightOrFullJoinAppendedPastOrderedModel(fromIndex) holds iff
+        // fromIndex <= lastUnorderedCrossBoundary). outerJoinExpressionParents is appended in
+        // non-decreasing childIndex order (analyseEquals merges into a barrier context only when
+        // jc.slaveIndex == joinIndex), and mutations in the loop below only add edges (p -> childIndex)
+        // with p < childIndex, so ordered-model status at indices > childIndex never changes.
+        int exprCursor = outerJoinExpressionParents.size() - 1;
+        int rightmostOrdered = -1;
+        for (int k = modelCount - 1; k >= firstCrossBoundary; k--) {
+            outerJoinExpressionConstraintSteps++;
+            while (exprCursor >= 1 && outerJoinExpressionParents.getQuick(exprCursor) > k) {
+                exprCursor -= 2;
+            }
+            if ((exprCursor >= 1 && outerJoinExpressionParents.getQuick(exprCursor) == k)
+                    || hasOrderingParents(joinModels, k)
+                    || hasOrderingDependents(joinModels, k)) {
+                rightmostOrdered = k;
+                break;
+            }
+        }
+        int lastUnorderedCrossBoundary = -1;
+        for (int b = rightmostOrdered - 1; b >= firstCrossBoundary; b--) {
+            outerJoinExpressionConstraintSteps++;
+            final int joinType = joinModels.getQuick(b).getJoinType();
+            if (joinType != IQueryModel.JOIN_CROSS_RIGHT && joinType != IQueryModel.JOIN_CROSS_FULL) {
+                continue;
+            }
+            while (exprCursor >= 1 && outerJoinExpressionParents.getQuick(exprCursor) > b) {
+                exprCursor -= 2;
+            }
+            if ((exprCursor < 1 || outerJoinExpressionParents.getQuick(exprCursor) != b)
+                    && !hasOrderingParents(joinModels, b)
+                    && !hasOrderingDependents(joinModels, b)) {
+                lastUnorderedCrossBoundary = b;
+                break;
+            }
+        }
+
+        // Lazily computed highest JOIN_CROSS_RIGHT/JOIN_CROSS_FULL whose prefix is not fully pinned,
+        // or -1 if all are pinned. Loop mutations only touch equi outer joins, so this is invariant.
+        int lastUnpinnedCrossBoundary = Integer.MIN_VALUE;
+
+        final IntHashSet refs = intHashSetPool.next();
+        int prevChildIndex = -1;
+        for (int i = 0, n = outerJoinExpressionParents.size(); i < n; i += 2) {
+            final int childIndex = outerJoinExpressionParents.getQuick(i + 1);
+            if (i > 0 && outerJoinExpressionParents.getQuick(i - 1) == childIndex) {
+                continue;
+            }
+            assert childIndex > prevChildIndex;
+            prevChildIndex = childIndex;
+            int end = i + 2;
+            for (; end < n && outerJoinExpressionParents.getQuick(end + 1) == childIndex; end += 2) {
+                // advance past this childIndex's contiguous parent run
+            }
+            int unorderedBoundaryIndex = -1;
+            if (childIndex > firstCrossBoundary && !outerJoinOrderingEdges.isWholePrefixPinned(childIndex)) {
+                unorderedBoundaryIndex = findFirstUnorderedCrossBoundary(joinModels, wordCount, childIndex, i, end, firstCrossBoundary);
+            }
+            if (unorderedBoundaryIndex == -1) {
+                if (childIndex < lastUnorderedCrossBoundary) {
+                    continue;
+                }
+                for (int j = i; j < end; j += 2) {
+                    recordOrderingConstraint(parent, outerJoinExpressionParents.getQuick(j), childIndex);
+                }
+            } else if (unorderedBoundaryIndex == childIndex - 1 && isOrderableRoot(parent, unorderedBoundaryIndex, refs)) {
+                // the dependency that addOuterJoinExpression adds: the boundary right before the
+                // outer join becomes an ordering root, which keeps it ahead of the outer join
+                linkDependencies(parent, unorderedBoundaryIndex, childIndex);
+            } else {
+                if (lastUnpinnedCrossBoundary == Integer.MIN_VALUE) {
+                    lastUnpinnedCrossBoundary = findLastUnpinnedCrossBoundary(joinModels, firstCrossBoundary);
+                }
+                if (unorderedBoundaryIndex > lastUnpinnedCrossBoundary) {
+                    // doReorderTables appends a model with no context parents and no dependencies after
+                    // every ordered model, so the outer join would read it before it is joined. Restore
+                    // the edge of such a parent only: the other parents keep their order.
+                    for (int j = i; j < end; j += 2) {
+                        final int expressionParentIndex = outerJoinExpressionParents.getQuick(j);
+                        if (!hasOrderingParents(joinModels, expressionParentIndex) && !hasOrderingDependents(joinModels, expressionParentIndex)) {
+                            recordOrderingConstraint(parent, expressionParentIndex, childIndex);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // A RIGHT/FULL OUTER join takes its complete logical prefix as its master, so every model before
+    // it must execute first. doReorderTables would otherwise append a context-free prefix model after
+    // the outer join, or run a non-equi one, which it appends last only while nothing links it, ahead
+    // of its prefix. A prefix model keeps its order when its ON clause may read a model that cannot
+    // run before it: the outer join or a later model for an INNER/CROSS join, a later model outside
+    // the run of INNER/CROSS joins that directly follows a LEFT join, or a model of that run that
+    // reads the LEFT join back, or any later model for another outer or time-series join. A pinned
+    // LEFT join runs after the models of that run its ON clause reads. A non-equi outer join has no
+    // join key that keeps it after the prefix models it reads, so it keeps its order unless this
+    // method pins every prefix model, its ON clause reads no later model, and every later time-series
+    // join can run ahead of it. The level keeps its order when an ON clause anywhere on it has a name
+    // that does not resolve to one model: SqlCodeGenerator resolves that name against the models that
+    // execute before its join, and a pin can move a second holder of the name ahead.
+    // qualifyOuterJoinOnNamesSharedWithLaterModels qualifies an outer join's name that one model in
+    // scope and a later model share, so such a name is either a forward reference or shared by
+    // several models in scope.
+    private void constrainRightAndFullJoinsAfterPrefix(IQueryModel parent) throws SqlException {
+        if (hasUncheckedLateralOuterRefBeforeRightOrFullJoin(parent)) {
+            return;
+        }
+        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+        final int n = joinModels.size();
+        final IntHashSet refs = intHashSetPool.next();
+        // Resolve each ON clause once: the models a clause reads do not change while this method runs,
+        // and an unqualified name scans every model of the level, so resolving the prefix again for
+        // every boundary made the method cubic in the number of joins.
+        joinModelMaxRefs.setAll(n, -1);
+        joinModelReaderHeads.setAll(n, -1);
+        joinModelReaderLinks.clear();
+        for (int i = 1; i < n; i++) {
+            refs.clear();
+            if (!collectReferencedJoinModels(parent, joinModels.getQuick(i).getJoinCriteria(), refs)) {
+                return;
+            }
+            recordJoinModelRefs(i, refs);
+        }
+        hasJoinModelReaders = true;
+        final IntHashSet movableLeftJoins = intHashSetPool.next();
+        collectKeylessLeftJoinsMovableAfterOuterJoins(parent, movableLeftJoins);
+        leftJoinsWithRecordedReads.clear();
+        boolean isModel0Recorded = false;
+        final IntHashSet unpinned = intHashSetPool.next();
+        final IntHashSet timeSeriesJoinsAhead = intHashSetPool.next();
+        final IntHashSet laterReaders = intHashSetPool.next();
+        for (int boundaryIndex = 1; boundaryIndex < n; boundaryIndex++) {
+            final IQueryModel boundaryModel = joinModels.getQuick(boundaryIndex);
+            final int joinType = boundaryModel.getJoinType();
+            timeSeriesJoinsAhead.clear();
+            final boolean isNonEqui = joinType == IQueryModel.JOIN_CROSS_RIGHT || joinType == IQueryModel.JOIN_CROSS_FULL;
+            if (isNonEqui) {
+                if (joinModelMaxRefs.getQuick(boundaryIndex) > boundaryIndex || !collectTimeSeriesJoinsAhead(joinModels, boundaryIndex, timeSeriesJoinsAhead)) {
+                    continue;
+                }
+            } else if (joinType != IQueryModel.JOIN_RIGHT_OUTER && joinType != IQueryModel.JOIN_FULL_OUTER) {
+                continue;
+            }
+            if (!isModel0Recorded) {
+                // the level check above skips model 0 and does not require its names to resolve
+                refs.clear();
+                collectReferencedJoinModels(parent, joinModels.getQuick(0).getJoinCriteria(), refs);
+                recordJoinModelRefs(0, refs);
+                isModel0Recorded = true;
+            }
+            unpinned.clear();
+            for (int prefixIndex = 0; prefixIndex < boundaryIndex; prefixIndex++) {
+                final int lastReadableIndex = lastPrefixIndexReadableBy(joinModels, prefixIndex, boundaryIndex);
+                if (joinModelMaxRefs.getQuick(prefixIndex) > lastReadableIndex
+                        || (isLeftJoin(joinModels.getQuick(prefixIndex).getJoinType()) && isReadByLaterModelItReads(prefixIndex, laterReaders))) {
+                    unpinned.add(prefixIndex);
+                } else if (!isNonEqui && !boundaryModel.isImpliedKeyOuterJoin() && movableLeftJoins.contains(prefixIndex)) {
+                    // runs after the outer join, where doReorderTables appends it as master does, see
+                    // collectKeylessLeftJoinsMovableAfterOuterJoins. Implied-key outer joins keep
+                    // movable LEFT joins pinned ahead because a correlated ON may materialize master.
+                    unpinned.add(prefixIndex);
+                    joinModels.getQuick(prefixIndex).setMovableAfterOuterJoins(true);
+                }
+            }
+            // A prefix model that reads an unpinned model must stay unpinned too: it cannot run before
+            // the model it reads, and that model may run after the outer join. unpinned keeps insertion
+            // order, so it is also the queue of the models whose readers are still to visit.
+            for (int i = 0; i < unpinned.size(); i++) {
+                for (int link = joinModelReaderHeads.getQuick(unpinned.get(i)); link != -1; link = joinModelReaderLinks.getQuick(link + 1)) {
+                    final int readerIndex = joinModelReaderLinks.getQuick(link);
+                    if (readerIndex < boundaryIndex) {
+                        unpinned.add(readerIndex);
+                    }
+                }
+            }
+            // a non-equi outer join could run before an unpinned prefix model that its ON clause reads
+            if (isNonEqui && unpinned.size() > 0) {
+                continue;
+            }
+            if (outerJoinOrderingEdges.pinPrefix(boundaryIndex, unpinned)) {
+                ensureOrderingContext(parent, boundaryIndex);
+                for (int prefixIndex = 0; prefixIndex < boundaryIndex; prefixIndex++) {
+                    final int maxRefIndex = joinModelMaxRefs.getQuick(prefixIndex);
+                    // the edges of a pinned LEFT join do not depend on the boundary, so the first boundary
+                    // that pins it records them
+                    if (unpinned.excludes(prefixIndex)
+                            && maxRefIndex > prefixIndex
+                            && isLeftJoin(joinModels.getQuick(prefixIndex).getJoinType())
+                            && leftJoinsWithRecordedReads.add(prefixIndex)) {
+                        // the INNER/CROSS models after a LEFT join that its ON clause reads execute before it
+                        for (int refIndex = prefixIndex + 1; refIndex <= maxRefIndex; refIndex++) {
+                            if (isJoinModelReadBy(refIndex, prefixIndex)) {
+                                recordOrderingConstraint(parent, refIndex, prefixIndex);
+                            }
+                        }
+                        // doReorderTables counts every dependency against the parents, so the models
+                        // that addOuterJoinExpression links to the LEFT join become parents as well
+                        for (int i = 0; i < prefixIndex; i++) {
+                            if (isOrderingDependent(joinModels, i, prefixIndex)) {
+                                recordOrderingConstraint(parent, i, prefixIndex);
+                            }
+                        }
+                    }
+                }
+            }
+            // A time-series join other than SPLICE that reads only the prefix commutes with the outer
+            // join and needs the prefix's designated timestamp. Like constrainJoinsAfterReorderedNullingJoins,
+            // this method records the edge without applying it: reorderTables applies it after clause
+            // stealing.
+            for (int i = 0, m = timeSeriesJoinsAhead.size(); i < m; i++) {
+                tempIntList.add(timeSeriesJoinsAhead.get(i));
+                tempIntList.add(boundaryIndex);
+            }
+            if (timeSeriesJoinsAhead.size() > 0 && joinModelsByPriority.size() == 0) {
+                prioritiseTimeSeriesJoinsAhead(n, boundaryIndex, timeSeriesJoinsAhead);
+            }
+        }
+    }
+
+    // Completes the ordering of the time-series joins once constrainRightAndFullJoinsAfterPrefix has decided
+    // which of them run ahead of a non-equi RIGHT/FULL join. A deferred edge into such a join stands for a
+    // key that addFilterOrEmitJoin turned into a filter, and assignFilters places the filter after both of
+    // its models, so constrainDeferredInnerKeyParents leaves these edges out of that decision. This method
+    // applies them, except an edge from a model with a higher priority, which would keep the time-series
+    // join behind a model it runs ahead of. A predicate of timeSeriesModelOnPredicates whose time-series
+    // join now runs ahead of a master-nulling join that comes before its INNER join stays at that INNER
+    // join, like a predicate that a master-nulling join is written in front of.
+    private void constrainTimeSeriesJoinsAhead(IQueryModel parent) {
+        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+        int keptSize = 0;
+        for (int i = 0, n = deferredInnerKeyEdges.size(); i < n; i += 2) {
+            final int parentIndex = deferredInnerKeyEdges.getQuick(i);
+            final int childIndex = deferredInnerKeyEdges.getQuick(i + 1);
+            if (isTimeSeriesJoinAheadCandidate(joinModels.getQuick(childIndex).getJoinType())) {
+                if (getJoinModelPriority(parentIndex) > getJoinModelPriority(childIndex)) {
+                    continue;
+                }
+                addOrderingConstraint(parent, parentIndex, childIndex);
+            }
+            deferredInnerKeyEdges.setQuick(keptSize++, parentIndex);
+            deferredInnerKeyEdges.setQuick(keptSize++, childIndex);
+        }
+        deferredInnerKeyEdges.setPos(keptSize);
+
+        if (joinModelsByPriority.size() == 0) {
+            return;
+        }
+        for (int i = 0, n = timeSeriesModelOnPredicates.size(); i < n; i++) {
+            final int sourceIndex = timeSeriesModelOnPredicateIndexes.getQuick(2 * i);
+            final int joinIndex = timeSeriesModelOnPredicateIndexes.getQuick(2 * i + 1);
+            for (int priority = joinModelPriorities.getQuick(sourceIndex) + 1, hi = joinModelPriorities.getQuick(joinIndex); priority < hi; priority++) {
+                if (isMasterNullingJoinType(joinModels.getQuick(joinModelsByPriority.getQuick(priority)).getJoinType())) {
+                    addModelOnPredicate(timeSeriesModelOnPredicates.getQuick(i), sourceIndex, joinIndex);
+                    break;
+                }
             }
         }
     }
@@ -4181,12 +7020,76 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
+    // Returns a copy of a WHERE conjunct of a table for the table to filter before the master-nulling join
+    // that NULL-extends it. The post-join filter of that join keeps the conjunct, which drops the rows that
+    // the join NULL-extends. When another conjunct of the table drops the NULL row of the table, see
+    // addScanFilterCopyCandidate, the copy changes no row: each row that it removes either leaves the result
+    // anyway or turns into a NULL-extended row, which the other conjunct drops. When the table carries
+    // LATEST ON itself, the copy has to filter the rows that LATEST ON picked: on the scan below LATEST ON,
+    // it would let LATEST ON pick an older row that passes the conjunct.
+    // When the conjunct is already a scan-filter copy from an enclosing level, keep the stricter kind.
+    private ExpressionNode copyConjunctBeforeNullingJoin(ExpressionNode node, byte copyKind, int tableExecPos) {
+        final int copyId;
+        if (tableExecPos >= 0) {
+            copyId = ++nextScanFilterCopyId;
+            node.scanFilterOriginId = copyId;
+            node.scanFilterOriginExecPos = tableExecPos;
+        } else {
+            copyId = 0;
+        }
+        final ExpressionNode copy = ExpressionNode.deepClone(expressionNodePool, node);
+        copy.innerPredicate = true;
+        copy.scanFilterCopyKind = node.scanFilterCopyKind == ExpressionNode.SCAN_FILTER_COPY_NONE
+                ? copyKind
+                : (byte) Math.min(node.scanFilterCopyKind, copyKind);
+        copy.scanFilterCopyId = copyId;
+        copy.scanFilterOriginId = 0;
+        copy.scanFilterOriginExecPos = -1;
+        copy.isNullExtensionFilter = false;
+        return copy;
+    }
+
+    // Classifies how the table at tableIndex is consumed ahead of its outermost master-nulling join at
+    // anchorIndex, so SqlCodeGenerator can drop redundant per-row scan-filter copies that would regress
+    // performance while preserving access paths (intervals, indexes) and copies that save O(|other|) work:
+    // - RESCANNED: a JOIN_CROSS_RIGHT (NestedLoopRightJoin) follows tableIndex, rewinding the entire
+    //   master per right row, so any per-row scan filter would run once per right row.
+    // - AMPLIFIED: scanned once, then fed into an unkeyed multiplying join (CROSS, non-equi LEFT,
+    //   UNNEST or LATERAL) before anchorIndex, so even an expensive scan filter avoids O(|other|) work.
+    // - DIRECT: scanned once (or a JOIN_CROSS slave before a hash RIGHT/FULL join) with no downstream
+    //   amplification, so cheap scan filters stay while expensive ones (regex, md5/sha, json, geo) stay
+    //   post-join only.
+    private byte scanFilterCopyKind(IQueryModel parent, int tableIndex, int anchorIndex) {
+        assert isNullingExecOrderValid;
+        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+        final IntList ordered = parent.getOrderedJoinModels();
+        final int tablePos = nullingExecPosByModel.getQuick(tableIndex);
+        final int anchorPos = nullingExecPosByModel.getQuick(anchorIndex);
+        boolean isAmplified = false;
+        for (int p = tablePos + 1; p <= anchorPos; p++) {
+            final int joinType = joinModels.getQuick(ordered.getQuick(p)).getJoinType();
+            if (joinType == IQueryModel.JOIN_CROSS_RIGHT) {
+                return ExpressionNode.SCAN_FILTER_COPY_RESCANNED;
+            }
+            if (p < anchorPos && (joinType == IQueryModel.JOIN_CROSS
+                    || joinType == IQueryModel.JOIN_CROSS_LEFT
+                    || joinType == JOIN_UNNEST
+                    || joinType == IQueryModel.JOIN_LATERAL_INNER
+                    || joinType == IQueryModel.JOIN_LATERAL_LEFT
+                    || joinType == IQueryModel.JOIN_LATERAL_CROSS)) {
+                isAmplified = true;
+            }
+        }
+        return isAmplified ? ExpressionNode.SCAN_FILTER_COPY_AMPLIFIED : ExpressionNode.SCAN_FILTER_COPY_DIRECT;
+    }
+
     private void copyTableScan(IQueryModel from, IQueryModel to) {
         to.setTableNameExpr(from.getTableNameExpr());
         to.setMetadataVersion(from.getMetadataVersion());
         to.setModelType(from.getModelType());
         to.setTimestamp(from.getTimestamp());
         to.setWhereClause(from.getWhereClause());
+        to.setConditionalScanFilter(from.getConditionalScanFilter());
         to.copyColumnsFrom(from, queryColumnPool, expressionNodePool);
     }
 
@@ -4281,6 +7184,14 @@ public class SqlOptimiser implements Mutable {
                     m.setContext(jc = contextPool.next());
                     jc.parents.add(0);
                     jc.slaveIndex = i;
+                }
+                if (m.getJoinType() == IQueryModel.JOIN_WINDOW) {
+                    // A WINDOW join aggregates over the complete output of the joins written before
+                    // it, and the last WINDOW join in execution order produces the query's
+                    // projection. Keep every earlier join ahead of it.
+                    for (int j = 1; j < i; j++) {
+                        addOrderingConstraint(parent, j, i);
+                    }
                 }
             }
         }
@@ -4648,6 +7559,23 @@ public class SqlOptimiser implements Mutable {
             }
         }
         return false;
+    }
+
+    // Returns the priority of the first model after the given priority, in priority order, that is not an
+    // INNER, CROSS, LEFT, ASOF or LT join, or the number of join models when there is no such model. A
+    // keyless CROSS or LEFT join commutes with these joins unless their ON clause reads it, see
+    // canRunBeforeDeferredModels. The time-series joins that prioritiseTimeSeriesJoinsAhead runs ahead of
+    // a non-equi RIGHT/FULL join come before that join in priority order, and read only its prefix.
+    private int crossCommutingJoinRunEnd(ObjList<IQueryModel> joinModels, int priority, boolean isPrioritised) {
+        int p = priority + 1;
+        for (int n = joinModels.size(); p < n; p++) {
+            final int joinType = joinModels.getQuick(isPrioritised ? joinModelsByPriority.getQuick(p) : p).getJoinType();
+            if (joinType != IQueryModel.JOIN_INNER && joinType != IQueryModel.JOIN_CROSS && !isLeftJoin(joinType)
+                    && joinType != IQueryModel.JOIN_ASOF && joinType != IQueryModel.JOIN_LT) {
+                break;
+            }
+        }
+        return p;
     }
 
     /**
@@ -5028,30 +7956,54 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
-    private int doReorderTables(IQueryModel parent, IntList ordered) {
+    // Orders the join models of the level into ordered and returns the cost of the order, or
+    // Integer.MAX_VALUE when the ordering edges leave a model out. With isDeferring, it defers the models
+    // that isDeferredJoinModel accepts. The cost does not depend on the order, so reorderTables compares
+    // the candidate roots without deferring and defers only the order it keeps. With isCountingOuterEdges,
+    // it adds the edges of outerJoinOrderingEdges to orderingEdgeApplications from the parent counts it
+    // already computes for inCount.
+    private int doReorderTables(IQueryModel parent, IntList ordered, boolean isDeferring, boolean isCountingOuterEdges) {
         tempCrossIndexes.clear();
         ordered.clear();
         this.orderingStack.clear();
         ObjList<IQueryModel> joinModels = parent.getJoinModels();
+        final int n = joinModels.size();
+        // orderingStack holds the priorities of the models, see joinModelPriorities
+        final boolean isPrioritised = joinModelsByPriority.size() > 0;
+        prepareDeferredModels(parent, isDeferring);
 
         int cost = 0;
+        long outerEdgeCount = 0;
 
-        for (int i = 0, n = joinModels.size(); i < n; i++) {
-            IQueryModel q = joinModels.getQuick(i);
-            if (q.getJoinContext() == null || q.getJoinContext().parents.size() == 0) {
-                if (q.getDependencies().size() > 0) {
-                    orderingStack.add(i);
+        for (int i = 0; i < n; i++) {
+            if (!hasOrderingParents(joinModels, i)) {
+                if (hasOrderingDependents(joinModels, i)) {
+                    addRunnableModel(i);
                 } else {
                     tempCrossIndexes.add(i);
                 }
             } else {
-                q.getJoinContext().inCount = q.getJoinContext().parents.size();
+                final int outerParents = outerJoinOrderingEdges.getParentCount(i);
+                outerEdgeCount += outerParents;
+                joinModels.getQuick(i).getJoinContext().inCount = getOrderingParentCount(joinModels, i, outerParents);
             }
         }
+        if (isCountingOuterEdges) {
+            orderingEdgeApplications += outerEdgeCount;
+        }
 
-        while (orderingStack.notEmpty()) {
-            // remove a node n from orderingStack
-            int index = orderingStack.poll();
+        while (true) {
+            final int index = nextModelToRun(joinModels, isPrioritised);
+            if (index == -1) {
+                break;
+            }
+            final int priority = getJoinModelPriority(index);
+            for (int i = 0, k = deferredModels.size(); i < k; i++) {
+                final int deferredIndex = deferredModels.getQuick(i);
+                if (getJoinModelPriority(deferredIndex) < priority) {
+                    deferralOverdue.setQuick(deferredIndex, 1);
+                }
+            }
 
             ordered.add(index);
 
@@ -5070,13 +8022,21 @@ public class SqlOptimiser implements Mutable {
                 int depIndex = dependencies.get(i);
                 JoinContext jc = joinModels.getQuick(depIndex).getJoinContext();
                 if (jc != null && --jc.inCount == 0) {
-                    orderingStack.add(depIndex);
+                    addRunnableModel(depIndex);
+                }
+            }
+            // the edges of outerJoinOrderingEdges, each once: getOrderingParentCount counts a parent that
+            // both hold once
+            outerJoinOrderingEdges.ofDependents(index);
+            for (int depIndex = outerJoinOrderingEdges.nextDependent(); depIndex != -1; depIndex = outerJoinOrderingEdges.nextDependent()) {
+                if (dependencies.excludes(depIndex) && --joinModels.getQuick(depIndex).getJoinContext().inCount == 0) {
+                    addRunnableModel(depIndex);
                 }
             }
         }
 
         //Check to see if all edges are removed
-        for (int i = 0, n = joinModels.size(); i < n; i++) {
+        for (int i = 0; i < n; i++) {
             IQueryModel m = joinModels.getQuick(i);
             if (m.getJoinContext() != null && m.getJoinContext().inCount > 0) {
                 return Integer.MAX_VALUE;
@@ -5084,7 +8044,7 @@ public class SqlOptimiser implements Mutable {
         }
 
         // add pure crosses at the end of ordered table list
-        for (int i = 0, n = tempCrossIndexes.size(); i < n; i++) {
+        for (int i = 0, k = tempCrossIndexes.size(); i < k; i++) {
             ordered.add(tempCrossIndexes.getQuick(i));
         }
 
@@ -5407,6 +8367,20 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
+    // Emits the implied key ao = bo onto the later of its two models, for processEmittedJoinClauses.
+    private void emitJoinClause(int ai, CharSequence an, ExpressionNode ao, int bi, CharSequence bn, ExpressionNode bo) {
+        JoinContext jc = contextPool.next();
+        jc.aIndexes.add(ai);
+        jc.aNames.add(an);
+        jc.aNodes.add(ao);
+        jc.bIndexes.add(bi);
+        jc.bNames.add(bn);
+        jc.bNodes.add(bo);
+        jc.slaveIndex = Math.max(ai, bi);
+        jc.parents.add(Math.min(ai, bi));
+        emittedJoinClauses.add(jc);
+    }
+
     // Emits the projection of a model to its nested model while the columns of a read of a view propagate in
     // kept-whole mode, see setSubQueryKeptWhole(). A read of the view that names only outputs whose columns do not
     // need a sub-query only the projection gives columns, see SqlUtil.isProjectionFedSubQuery(), gives that
@@ -5724,6 +8698,17 @@ public class SqlOptimiser implements Mutable {
         return qc;
     }
 
+    // Gives the model at childIndex a join context when it has none, for the ordering parents that the context
+    // counts down in doReorderTables.
+    private void ensureOrderingContext(IQueryModel parent, int childIndex) {
+        final IQueryModel childModel = parent.getJoinModels().getQuick(childIndex);
+        if (childModel.getJoinContext() == null) {
+            final JoinContext childContext = contextPool.next();
+            childContext.slaveIndex = childIndex;
+            childModel.setContext(childContext);
+        }
+    }
+
     private void enumerateColumns(IQueryModel model, TableRecordMetadata metadata) throws SqlException {
         final long boundMetadataVersion = metadata.getMetadataVersion();
         // If the parser chose an EXPIRE ROWS keep-filter for this table from a metadata version that a racing
@@ -5879,6 +8864,15 @@ public class SqlOptimiser implements Mutable {
                 }
             }
 
+            ExpressionNode conditionalScanFilter = m.getConditionalScanFilter();
+            if (conditionalScanFilter != null) {
+                if (conditionalScanFilter.type == LITERAL) {
+                    m.setConditionalScanFilter(columnPrefixEraser.rewrite(conditionalScanFilter));
+                } else {
+                    traversalAlgo.traverse(conditionalScanFilter, columnPrefixEraser);
+                }
+            }
+
             IQueryModel nested = m.getNestedModel();
             if (nested != null) {
                 eraseColumnPrefixInWhereClauses(nested);
@@ -5887,6 +8881,30 @@ public class SqlOptimiser implements Mutable {
             nested = m.getUnionModel();
             if (nested != null) {
                 eraseColumnPrefixInWhereClauses(nested);
+            }
+        }
+
+        // generateJoins() applies the post-join filter of the first model in the join order to that
+        // model's own factory, before any join. That factory names its columns without the table
+        // alias, so erase the prefix there as well, as for the "where" clauses above.
+        final IntList ordered = model.getOrderedJoinModels();
+        if (joinModels.size() > 1 && ordered.size() > 0) {
+            final IQueryModel first = joinModels.getQuick(ordered.getQuick(0));
+            final ExpressionNode postJoinWhere = first.getPostJoinWhereClause();
+            if (postJoinWhere != null) {
+                if (postJoinWhere.type == LITERAL) {
+                    first.setPostJoinWhereClause(columnPrefixEraser.rewrite(postJoinWhere));
+                } else {
+                    traversalAlgo.traverse(postJoinWhere, columnPrefixEraser);
+                }
+            }
+            final ExpressionNode conditionalPostJoin = first.getConditionalPostJoinFilter();
+            if (conditionalPostJoin != null) {
+                if (conditionalPostJoin.type == LITERAL) {
+                    first.setConditionalPostJoinFilter(columnPrefixEraser.rewrite(conditionalPostJoin));
+                } else {
+                    traversalAlgo.traverse(conditionalPostJoin, columnPrefixEraser);
+                }
             }
         }
     }
@@ -6106,6 +9124,172 @@ public class SqlOptimiser implements Mutable {
         return null;
     }
 
+    // Returns the lowest JOIN_CROSS_RIGHT/JOIN_CROSS_FULL index in [firstCrossBoundary, childIndex)
+    // that is not an ancestor of childIndex (including its candidate expression parents in
+    // outerJoinExpressionParents[exprStart..exprEnd)), or -1 when every such boundary is an ancestor.
+    // Uses a descending word-parallel bitset BFS with watermarks across all four dense edge families
+    // of outerJoinOrderingEdges plus 64-way block-batched partial-pin expansion, while always
+    // following explicit jc.parents (which may contain backward-index edges).
+    private int findFirstUnorderedCrossBoundary(
+            ObjList<IQueryModel> joinModels,
+            int wordCount,
+            int childIndex,
+            int exprStart,
+            int exprEnd,
+            int firstCrossBoundary
+    ) {
+        outerJoinExprVisitedWords.setPos(wordCount);
+        outerJoinExprVisitedWords.fill(0, wordCount, 0L);
+        outerJoinExprExpandWords.setPos(wordCount);
+        outerJoinExprExpandWords.fill(0, wordCount, 0L);
+
+        final int partialBlockCount = outerJoinOrderingEdges.getPartialBlockCount();
+        if (partialBlockCount > 0) {
+            outerJoinExprPartialBlockMasks.setPos(partialBlockCount);
+            outerJoinExprPartialBlockMasks.fill(0, partialBlockCount, 0L);
+        }
+
+        final int childWord = childIndex >>> 6;
+        final long childBit = 1L << childIndex;
+        outerJoinExprVisitedWords.setQuick(childWord, childBit);
+        outerJoinExprExpandWords.setQuick(childWord, childBit);
+        int w = childWord;
+        for (int j = exprStart; j < exprEnd; j += 2) {
+            final int p = outerJoinExpressionParents.getQuick(j);
+            final int pw = p >>> 6;
+            final long pm = 1L << p;
+            outerJoinExprVisitedWords.setQuick(pw, outerJoinExprVisitedWords.getQuick(pw) | pm);
+            outerJoinExprExpandWords.setQuick(pw, outerJoinExprExpandWords.getQuick(pw) | pm);
+            if (pw > w) {
+                w = pw;
+            }
+        }
+
+        final boolean hasOuterEdges = outerJoinOrderingEdges.hasEdges();
+        int maxWholePrefix = 0;
+        int maxInForceConsumer = 0;
+        int maxImpliedKeyLeft = 0;
+        int dirtyPartialBlockMax = -1;
+
+        while (true) {
+            // Phase 1: drain pending nodes in descending index order so dense prefix rules trigger
+            // at their highest index first and cover all lower nodes of the same rule in one pass.
+            while (w >= 0) {
+                final long word = outerJoinExprExpandWords.getQuick(w);
+                if (word == 0) {
+                    w--;
+                    continue;
+                }
+                final int bit = 63 - Long.numberOfLeadingZeros(word);
+                outerJoinExprExpandWords.setQuick(w, word & ~(1L << bit));
+                final int node = (w << 6) + bit;
+                outerJoinExpressionConstraintSteps++;
+
+                final JoinContext jc = joinModels.getQuick(node).getJoinContext();
+                if (jc != null) {
+                    for (int k = 0, ks = jc.parents.size(); k < ks; k++) {
+                        final int p = jc.parents.get(k);
+                        final int pw = p >>> 6;
+                        final long pm = 1L << p;
+                        final long prev = outerJoinExprVisitedWords.getQuick(pw);
+                        if ((prev & pm) == 0) {
+                            outerJoinExprVisitedWords.setQuick(pw, prev | pm);
+                            outerJoinExprExpandWords.setQuick(pw, outerJoinExprExpandWords.getQuick(pw) | pm);
+                            if (pw > w) {
+                                w = pw;
+                            }
+                        }
+                    }
+                }
+
+                if (hasOuterEdges && node > maxWholePrefix) {
+                    if (outerJoinOrderingEdges.isWholePrefixPinned(node)) {
+                        OuterJoinOrderingEdges.setBitsInRange(
+                                maxWholePrefix,
+                                node,
+                                outerJoinExprVisitedWords,
+                                outerJoinExprExpandWords
+                        );
+                        maxWholePrefix = node;
+                        if (firstMissingCrossBoundary(firstCrossBoundary, childIndex) == -1) {
+                            return -1;
+                        }
+                    } else {
+                        if (partialBlockCount > 0) {
+                            final int ord = outerJoinOrderingEdges.getPartialOrdinal(node);
+                            if (ord != -1) {
+                                final int blk = ord >>> 6;
+                                outerJoinExprPartialBlockMasks.setQuick(
+                                        blk,
+                                        outerJoinExprPartialBlockMasks.getQuick(blk) | (1L << ord)
+                                );
+                                if (blk > dirtyPartialBlockMax) {
+                                    dirtyPartialBlockMax = blk;
+                                }
+                            }
+                        }
+                        if (node > maxInForceConsumer
+                                && outerJoinOrderingEdges.orInForceConsumerParents(
+                                node,
+                                Math.max(maxInForceConsumer, maxWholePrefix),
+                                outerJoinExprVisitedWords,
+                                outerJoinExprExpandWords
+                        )) {
+                            maxInForceConsumer = node;
+                            if (firstMissingCrossBoundary(firstCrossBoundary, childIndex) == -1) {
+                                return -1;
+                            }
+                        }
+                        if (node > maxImpliedKeyLeft
+                                && outerJoinOrderingEdges.orImpliedKeyLeftParents(
+                                node,
+                                Math.max(maxImpliedKeyLeft, maxWholePrefix),
+                                outerJoinExprVisitedWords,
+                                outerJoinExprExpandWords
+                        )) {
+                            maxImpliedKeyLeft = node;
+                            if (firstMissingCrossBoundary(firstCrossBoundary, childIndex) == -1) {
+                                return -1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Phase 2: all non-partial edges are drained; exit if every boundary < childIndex is covered.
+            final int missing = firstMissingCrossBoundary(firstCrossBoundary, childIndex);
+            if (missing == -1) {
+                return -1;
+            }
+
+            int updatedWord = -1;
+            while (dirtyPartialBlockMax >= 0) {
+                final long mask = outerJoinExprPartialBlockMasks.getQuick(dirtyPartialBlockMax);
+                if (mask == 0) {
+                    dirtyPartialBlockMax--;
+                    continue;
+                }
+                outerJoinExprPartialBlockMasks.setQuick(dirtyPartialBlockMax, 0L);
+                outerJoinExpressionConstraintSteps++;
+                updatedWord = outerJoinOrderingEdges.orPartialBlockParents(
+                        dirtyPartialBlockMax,
+                        mask,
+                        maxWholePrefix,
+                        outerJoinExprVisitedWords,
+                        outerJoinExprExpandWords
+                );
+                dirtyPartialBlockMax--;
+                if (updatedWord != -1) {
+                    break;
+                }
+            }
+            if (updatedWord == -1) {
+                return missing;
+            }
+            w = updatedWord;
+        }
+    }
+
     private int findInnerWindowModelOwnerIdx(ObjList<IQueryModel> innerWindowModels, CharSequence token) {
         for (int i = 0, n = innerWindowModels.size(); i < n; i++) {
             if (!innerWindowModels.getQuick(i).getAliasToColumnMap().excludes(token)) {
@@ -6183,6 +9367,30 @@ public class SqlOptimiser implements Mutable {
                     }
                 }
                 node = sqlNodeStack.isEmpty() ? null : sqlNodeStack.poll();
+            }
+        }
+        return -1;
+    }
+
+    // Returns the highest JOIN_CROSS_RIGHT/JOIN_CROSS_FULL index >= firstCrossBoundary that does not
+    // have every model before it as an ordering parent, or -1 if every such boundary has its full prefix pinned.
+    private int findLastUnpinnedCrossBoundary(ObjList<IQueryModel> joinModels, int firstCrossBoundary) {
+        for (int b = joinModels.size() - 1; b >= firstCrossBoundary; b--) {
+            final IQueryModel boundaryModel = joinModels.getQuick(b);
+            final int joinType = boundaryModel.getJoinType();
+            if (joinType != IQueryModel.JOIN_CROSS_RIGHT && joinType != IQueryModel.JOIN_CROSS_FULL) {
+                continue;
+            }
+            if (boundaryModel.getJoinContext() == null) {
+                return b;
+            }
+            if (outerJoinOrderingEdges.isWholePrefixPinned(b)) {
+                continue;
+            }
+            for (int prefixIndex = 0; prefixIndex < b; prefixIndex++) {
+                if (!isOrderingParent(joinModels, b, prefixIndex)) {
+                    return b;
+                }
             }
         }
         return -1;
@@ -6533,6 +9741,24 @@ public class SqlOptimiser implements Mutable {
         return -1;
     }
 
+    private int firstMissingCrossBoundary(int firstCrossBoundary, int childIndex) {
+        final int startWord = firstCrossBoundary >>> 6;
+        final int endWord = (childIndex - 1) >>> 6;
+        for (int w = startWord; w <= endWord; w++) {
+            long missing = outerJoinExprCrossBoundaryWords.getQuick(w) & ~outerJoinExprVisitedWords.getQuick(w);
+            if (w == startWord) {
+                missing &= (-1L << firstCrossBoundary);
+            }
+            if (w == endWord && (childIndex & 63) != 0) {
+                missing &= (1L << childIndex) - 1;
+            }
+            if (missing != 0) {
+                return (w << 6) + Long.numberOfTrailingZeros(missing);
+            }
+        }
+        return -1;
+    }
+
     private void fixTimestampAndCollectMissingTokens(
             ExpressionNode node,
             CharSequence timestampColumn,
@@ -6572,6 +9798,82 @@ public class SqlOptimiser implements Mutable {
                 node = null;
             }
         }
+    }
+
+    // Resolves the type of a computed column (VIRTUAL, GROUP_BY/SAMPLE BY, WINDOW, WINDOW_JOIN,
+    // HORIZON_JOIN, or constant-in-CHOOSE/NONE) during a scoped resolveComputedQueryColumnType()
+    // query, memoising each (column, model) pair (including -1) so diamond DAGs stay linear.
+    private int getComputedColumnType(IQueryModel model, QueryColumn column, int depth) {
+        if (depth > MAX_COMPUTED_COLUMN_TYPE_DEPTH) {
+            return -1;
+        }
+        final SqlExecutionContext executionContext = virtualColumnTypeContext;
+        if (executionContext == null) {
+            return -1;
+        }
+        final int selectModelType = model.getSelectModelType();
+        final boolean isWindowColumn;
+        switch (selectModelType) {
+            case SELECT_MODEL_VIRTUAL:
+            case SELECT_MODEL_GROUP_BY:
+            case SELECT_MODEL_WINDOW_JOIN:
+            case SELECT_MODEL_HORIZON_JOIN:
+                isWindowColumn = false;
+                break;
+            case SELECT_MODEL_WINDOW:
+                isWindowColumn = column.isWindowExpression();
+                if (isWindowColumn && ((WindowExpression) column).getPendingSubsample() != null) {
+                    return -1;
+                }
+                break;
+            case SELECT_MODEL_CHOOSE:
+            case SELECT_MODEL_NONE:
+                if (column.getAst().type != CONSTANT) {
+                    return -1;
+                }
+                isWindowColumn = false;
+                break;
+            default:
+                return -1;
+        }
+        if (computedColumnTypeModels.get(column) == model) {
+            return computedColumnTypes.get(column);
+        }
+        final int type = parseComputedColumnType(model, column, isWindowColumn, executionContext, depth);
+        computedColumnTypeModels.put(column, model);
+        computedColumnTypes.put(column, type);
+        return type;
+    }
+
+    // Widens a set-operation column during a scoped resolveComputedQueryColumnType() query, memoising
+    // in computedUnionColumnTypes (separate from computedColumnTypes so a union head and its first
+    // operand never collide on the same (column, model) pair).
+    private int getComputedSetOperationColumnType(IQueryModel model, QueryColumn column, int depth) {
+        if (depth > MAX_COMPUTED_COLUMN_TYPE_DEPTH) {
+            return -1;
+        }
+        if (computedUnionColumnTypeModels.get(column) == model) {
+            return computedUnionColumnTypes.get(column);
+        }
+        final int type = widenSetOperationColumnType(model, column, true, depth);
+        computedUnionColumnTypeModels.put(column, model);
+        computedUnionColumnTypes.put(column, type);
+        return type;
+    }
+
+    // Returns the key type of key k of the join context, see getJoinKeyEncoding(int, int).
+    private int getJoinKeyEncoding(IQueryModel parent, JoinContext jc, int k) {
+        final IQueryModel aModel = parent.getJoinModels().getQuick(jc.aIndexes.getQuick(k));
+        final IQueryModel bModel = parent.getJoinModels().getQuick(jc.bIndexes.getQuick(k));
+        return getJoinKeyEncoding(
+                getQueryColumnType(aModel, getModelColumn(aModel, jc.aNames.getQuick(k))),
+                getQueryColumnType(bModel, getModelColumn(bModel, jc.bNames.getQuick(k)))
+        );
+    }
+
+    // Returns the priority of the join model with the given index on the current level, see joinModelPriorities.
+    private int getJoinModelPriority(int modelIndex) {
+        return joinModelPriorities.size() > 0 ? joinModelPriorities.getQuick(modelIndex) : modelIndex;
     }
 
     private Function getLoFunction(ExpressionNode limit, SqlExecutionContext executionContext) throws SqlException {
@@ -6637,6 +9939,20 @@ public class SqlOptimiser implements Mutable {
             return model.getOrderByDirectionAdvice();
         }
         return orderByDirection;
+    }
+
+    // Returns the number of the ordering parents of the model at childIndex, counting once a parent that both
+    // its join context and outerJoinOrderingEdges hold. A model with ordering parents has a join context, see
+    // ensureOrderingContext.
+    private int getOrderingParentCount(ObjList<IQueryModel> joinModels, int childIndex, int outerParentCount) {
+        final IntHashSet parents = joinModels.getQuick(childIndex).getJoinContext().parents;
+        int count = outerParentCount + parents.size();
+        for (int i = 0, n = parents.size(); i < n; i++) {
+            if (outerJoinOrderingEdges.isEdge(parents.get(i), childIndex, false)) {
+                count--;
+            }
+        }
+        return count;
     }
 
     private QueryColumn getQueryColumn(IQueryModel model, CharSequence columnName, int dot) {
@@ -6755,22 +10071,140 @@ public class SqlOptimiser implements Mutable {
         return null;
     }
 
+    // Returns the type of the column of the model, following a column that reads a column of the nested
+    // model down to the column that has a type, or -1 when the type is unknown. A qualified name, such as
+    // b.v of SELECT b.v FROM a JOIN b, reads the column of the table that its prefix names: the first table
+    // a may hold a column v of another type.
     private int getQueryColumnType(IQueryModel model, QueryColumn column) {
         while (column != null && column.getColumnType() < 0) {
             final ExpressionNode ast = column.getAst();
-            model = model.getNestedModel();
-            if (ast == null || ast.type != LITERAL || model == null) {
+            if (ast == null || ast.type != LITERAL) {
                 return -1;
             }
-            column = findOutputColumn(model, ast.token);
+            model = model.getNestedModel();
+            if (model == null) {
+                return -1;
+            }
+            column = model.getAliasToColumnMap().get(ast.token);
             if (column == null) {
+                final int dot = Chars.indexOfLastUnquoted(ast.token, '.');
+                if (dot > -1) {
+                    final int index = model.getModelAliasIndex(ast.token, 0, dot);
+                    if (index > -1) {
+                        model = model.getJoinModels().getQuick(index);
+                        column = model.getAliasToColumnMap().get(ast.token, dot + 1, ast.token.length());
+                    }
+                }
+            }
+            if (column == null) {
+                // a projection maps the names that it reads, qualified or not, to its own
                 final CharSequence alias = model.getColumnNameToAliasMap().get(ast.token);
                 if (alias != null) {
                     column = model.getAliasToColumnMap().get(alias);
                 }
             }
+            if (column != null && model.getUnionModel() != null) {
+                return getSetOperationColumnType(model, column);
+            }
         }
         return column != null ? column.getColumnType() : -1;
+    }
+
+    // Walks LITERAL references down to a typed column or resolves computed expressions recursively
+    // (VIRTUAL / GROUP_BY / SAMPLE BY / WINDOW / WINDOW_JOIN / HORIZON_JOIN / set operations)
+    // within an active resolveComputedQueryColumnType() memo scope.
+    private int getQueryColumnTypeComputed(IQueryModel model, QueryColumn column, int depth) {
+        if (depth > MAX_COMPUTED_COLUMN_TYPE_DEPTH) {
+            return -1;
+        }
+        while (column != null && column.getColumnType() < 0) {
+            final ExpressionNode ast = column.getAst();
+            if (ast == null) {
+                return -1;
+            }
+            if (ast.type != LITERAL) {
+                return getComputedColumnType(model, column, depth + 1);
+            }
+            model = model.getNestedModel();
+            if (model == null) {
+                return -1;
+            }
+            column = model.getAliasToColumnMap().get(ast.token);
+            if (column == null) {
+                final int dot = Chars.indexOfLastUnquoted(ast.token, '.');
+                if (dot > -1) {
+                    final int index = model.getModelAliasIndex(ast.token, 0, dot);
+                    if (index > -1) {
+                        model = model.getJoinModels().getQuick(index);
+                        column = model.getAliasToColumnMap().get(ast.token, dot + 1, ast.token.length());
+                    }
+                }
+            }
+            if (column == null) {
+                // a projection maps the names that it reads, qualified or not, to its own
+                final CharSequence alias = model.getColumnNameToAliasMap().get(ast.token);
+                if (alias != null) {
+                    column = model.getAliasToColumnMap().get(alias);
+                }
+            }
+            if (column != null && model.getUnionModel() != null) {
+                return getComputedSetOperationColumnType(model, column, depth + 1);
+            }
+        }
+        return column != null ? column.getColumnType() : -1;
+    }
+
+    private JoinContext getRootedJoinContext(ObjList<JoinContext> rooted, int index) {
+        JoinContext jc = rooted.getQuick(index);
+        if (jc == null) {
+            jc = contextPool.next();
+            jc.slaveIndex = index;
+            rooted.setQuick(index, jc);
+        }
+        return jc;
+    }
+
+    // Returns the type that SqlCodeGenerator.generateSetFactory() gives the column of the set operation, or -1
+    // when the type of an operand is unknown or the generator decides it by other columns. The generator folds
+    // the operands from the left, matching columns by position, and each step widens the running type with
+    // getUnionCastType() when the operand type differs. A UNION or UNION ALL step also widens SYMBOL with SYMBOL,
+    // to STRING, and a column that is SYMBOL in every operand of a run of such steps becomes SYMBOL again when the
+    // run ends. An EXCEPT or INTERSECT step widens SYMBOL with SYMBOL only when another column of its operands
+    // differs, which leaves the type unknown, unless every operand is SYMBOL: the column is then SYMBOL or
+    // STRING, which compare with constants and encode join keys alike.
+    // SqlOptimiserTest.testSetOperationColumnTypeMatchesCodeGenerator() checks the result against the generator.
+    // A type query, a call from any other method, reads each pair of a set operation below it once: the calls
+    // that it makes keep the type of each pair in the memo, which the type query empties when it ends. The
+    // optimiser changes the models between type queries, and the next compile takes the same pooled columns and
+    // models again, so no entry outlives the type query.
+    private int getSetOperationColumnType(IQueryModel model, QueryColumn column) {
+        setOperationColumnTypeCalls++;
+        if (!isTypingSetOperationColumn) {
+            isTypingSetOperationColumn = true;
+            try {
+                // the calls that it makes type the models below it, so nothing reads this pair again
+                return widenSetOperationColumnType(model, column);
+            } finally {
+                isTypingSetOperationColumn = false;
+                clearSetOperationColumnTypes();
+            }
+        }
+        if (setOperationColumnTypeModels.get(column) == model) {
+            return setOperationColumnTypes.get(column);
+        }
+        final int type = widenSetOperationColumnType(model, column);
+        setOperationColumnTypeModels.put(column, model);
+        setOperationColumnTypes.put(column, type);
+        return type;
+    }
+
+    // Returns the type of the column of an operand of a set operation: the type of the column that it reads, see
+    // getQueryColumnType(), or the type of the expression that it computes, see getVirtualColumnType()
+    private int getSetOperationOperandColumnType(IQueryModel operand, QueryColumn column) {
+        if (column.getAst().type != LITERAL) {
+            return getVirtualColumnType(operand, column);
+        }
+        return getQueryColumnType(operand, column);
     }
 
     // The type of the column of the FROM clause of a model, source, that a column name names, resolved through the
@@ -6854,6 +10288,35 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
+    // Returns the type that SqlCodeGenerator.generateSelectVirtualWithSubQuery() gives the column that the virtual
+    // model computes, or -1 when it is unknown. The function parser types the expression as the code generator does,
+    // over the types of the columns of the nested model that it reads, see addVirtualColumnInputTypes(). A type that
+    // the code generator changes after it parses the expression, that of a bind variable the client left to it or of
+    // a cursor, which it rejects, is unknown.
+    private int getVirtualColumnType(IQueryModel model, QueryColumn column) {
+        virtualColumnTypeCalls++;
+        final SqlExecutionContext executionContext = virtualColumnTypeContext;
+        if (executionContext == null || model.getSelectModelType() != SELECT_MODEL_VIRTUAL) {
+            return -1;
+        }
+        // the optimiser gives a projection without FROM the FROM long_sequence(1)
+        assert model.getNestedModel() != null;
+        final GenericRecordMetadata metadata = new GenericRecordMetadata();
+        if (!addVirtualColumnInputTypes(model, column.getAst(), metadata)) {
+            return -1;
+        }
+        Function function = null;
+        try {
+            function = functionParser.parseFunction(column.getAst(), metadata, executionContext);
+            final int type = function.getType();
+            return type == ColumnType.CURSOR || ColumnType.isUndefined(type) ? -1 : type;
+        } catch (CairoException | ImplicitCastException | SqlException | UnsupportedOperationException e) {
+            return -1;
+        } finally {
+            Misc.free(function);
+        }
+    }
+
     // The guard decides at execution time whether the compensated row stands: a LIMIT
     // known only per execution (a bind variable), or a body filter lifted into the
     // guard to judge the compensated value. Emit the decision as SQL:
@@ -6883,6 +10346,13 @@ public class SqlOptimiser implements Mutable {
         return ast.type != FUNCTION
                 || !functionParser.getFunctionFactoryCache().isGroupBy(ast.token)
                 || fixedSizeStateGroupByFunctions.contains(ast.token);
+    }
+
+    // Returns false when node reads no column of the level, as a constant or a bind variable does, and true
+    // when it reads one or a name that does not resolve to exactly one join model.
+    private boolean hasJoinModelReference(IQueryModel parent, ExpressionNode node) throws SqlException {
+        tempIntHashSet.clear();
+        return !collectReferencedJoinModels(parent, node, tempIntHashSet) || tempIntHashSet.size() > 0;
     }
 
     private boolean hasLateralCountCompensatedRef(ExpressionNode node, IQueryModel translatingModel, IQueryModel baseModel) {
@@ -6925,6 +10395,56 @@ public class SqlOptimiser implements Mutable {
         return true;
     }
 
+    // Returns true when the conjunct, which reads only columns of the table, is < or > with a bare nullable
+    // column of the table on one side and a safe non-throwing other operand (see isNullableColumnWithSafeOther),
+    // or BETWEEN with a bare nullable column of the table as its value: a NULL operand makes the conjunct false
+    // without risking an ImplicitCastException from eager evaluation of the other operand. The rules of
+    // isNullRejectingColumnPredicate() that need no function parse.
+    private boolean hasNullRejectingOperand(
+            IQueryModel tableModel,
+            ExpressionNode node,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        if (node.type == OPERATION && node.paramCount == 2 && (Chars.equals(node.token, '<') || Chars.equals(node.token, '>'))) {
+            return isNullableColumnWithSafeOther(tableModel, node.lhs, node.rhs, sqlExecutionContext)
+                    || isNullableColumnWithSafeOther(tableModel, node.rhs, node.lhs, sqlExecutionContext);
+        }
+        // a BOOLEAN column named "between" is a LITERAL
+        if (node.type == SET_OPERATION && SqlKeywords.isBetweenKeyword(node.token)) {
+            // the parser gives BETWEEN its value and both bounds
+            assert node.paramCount == 3;
+            return isNullableColumn(tableModel, node.args.getLast());
+        }
+        return false;
+    }
+
+    // Returns true when the conjunct is < or > with an operand, or BETWEEN with a value, that is NULL on the
+    // NULL row, see nullOnNullRowType(): < > and BETWEEN are false for a NULL operand when the other operand
+    // cannot throw ImplicitCastException from eager evaluation or implicit widening (see isSafeInequalityOther).
+    // It extends the rule of hasNullRejectingOperand() from a bare column to an expression of the columns of
+    // the NULL row, such as a.x + a.y > $1, at the cost of a function parse.
+    private boolean hasNullOnNullRowOperand(
+            ExpressionNode node,
+            NullRowColumnTypes columnTypes,
+            @Nullable NullRowColumnTypes otherColumnTypes,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        if (node.type == OPERATION && node.paramCount == 2 && (Chars.equals(node.token, '<') || Chars.equals(node.token, '>'))) {
+            final int lhsType = nullOnNullRowType(node.lhs, columnTypes, sqlExecutionContext);
+            if (lhsType >= 0 && isSafeInequalityOther(node.rhs, lhsType, columnTypes, otherColumnTypes, sqlExecutionContext)) {
+                return true;
+            }
+            final int rhsType = nullOnNullRowType(node.rhs, columnTypes, sqlExecutionContext);
+            return rhsType >= 0 && isSafeInequalityOther(node.lhs, rhsType, columnTypes, otherColumnTypes, sqlExecutionContext);
+        }
+        if (node.type == SET_OPERATION && SqlKeywords.isBetweenKeyword(node.token)) {
+            // the parser gives BETWEEN its value and both bounds
+            assert node.paramCount == 3;
+            return nullOnNullRowType(node.args.getLast(), columnTypes, sqlExecutionContext) >= 0;
+        }
+        return false;
+    }
+
     // Whether the model, or a model it reads, is a SAMPLE BY whose FILL fills its empty buckets. Code generation fills
     // the empty buckets of a SAMPLE BY with the fill values of the aggregates the query keeps of it, see
     // SqlCodeGenerator.generateSampleBy(), and keeps none of a list of fill values when the query keeps no aggregate,
@@ -6957,6 +10477,136 @@ public class SqlOptimiser implements Mutable {
             }
         }
         return false;
+    }
+
+    // Collects every column literal referenced by other (from either the NULL-extended side or another
+    // table in scope) into nullProbeColumnIndexes/Types. Returns false on subqueries, unresolved columns,
+    // or shadowed tokens with conflicting types across scopes.
+    private boolean collectOtherProbeColumns(
+            ExpressionNode root,
+            NullRowColumnTypes nullRowColumnTypes,
+            @Nullable NullRowColumnTypes otherColumnTypes
+    ) {
+        sqlNodeStack.clear();
+        ExpressionNode node = root;
+        while (node != null) {
+            if (node.type == ExpressionNode.QUERY) {
+                sqlNodeStack.clear();
+                return false;
+            }
+            if (node.type == LITERAL) {
+                int colType = nullRowColumnTypes.getColumnType(node);
+                if (colType < 0 && otherColumnTypes != null) {
+                    colType = otherColumnTypes.getColumnType(node);
+                }
+                if (colType < 0) {
+                    sqlNodeStack.clear();
+                    return false;
+                }
+                final int existing = nullProbeColumnIndex(node.token);
+                if (existing > -1) {
+                    if (nullProbeColumnTypes.getQuick(existing) != colType) {
+                        sqlNodeStack.clear();
+                        return false;
+                    }
+                } else {
+                    nullProbeColumnIndexes.put(node.token, nullProbeColumnTypes.size());
+                    nullProbeColumnTypes.add(colType);
+                }
+            } else {
+                if (node.lhs != null) {
+                    sqlNodeStack.push(node.lhs);
+                }
+                if (node.rhs != null) {
+                    sqlNodeStack.push(node.rhs);
+                }
+                for (int i = 0, n = node.args.size(); i < n; i++) {
+                    sqlNodeStack.push(node.args.getQuick(i));
+                }
+            }
+            node = sqlNodeStack.poll();
+        }
+        return true;
+    }
+
+    // True when other (the opposite operand of < or > against a NULL-on-NULL-row operand of lhsType)
+    // cannot throw ImplicitCastException during eager evaluation or implicit widening to lhsType.
+    // Fast-paths CONSTANT, BIND_VARIABLE, LITERAL, and a literal-free expression already parsed by
+    // checkStableColumnFreeExpression() with zero extra function parses; parses any other compound
+    // expression once through FunctionParser to inspect its exact type and hasThrowingConversion().
+    private boolean isSafeInequalityOther(
+            ExpressionNode other,
+            int lhsType,
+            NullRowColumnTypes nullRowColumnTypes,
+            @Nullable NullRowColumnTypes otherColumnTypes,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        if (other == null) {
+            return false;
+        }
+        if (other.type == ExpressionNode.QUERY) {
+            // Scalar sub-query comparisons (<(IC), <(LC), <(DC), <(NC)) validate and read the scalar
+            // once in init() rather than casting per row in getBool().
+            return true;
+        }
+        if (other.type == CONSTANT) {
+            return !(isStringConstantToken(other.token)
+                    && (lhsType <= ColumnType.UNDEFINED || isNumericOrLong256ThrowTarget(lhsType)));
+        }
+        if (other.type == BIND_VARIABLE) {
+            return !isThrowingInequalityBindVariable(other, lhsType, sqlExecutionContext);
+        }
+        if (other.type == LITERAL) {
+            final int sameType = nullRowColumnTypes.getColumnType(other);
+            if (sameType >= 0) {
+                // Same NULL-extended side: also NULL on the NULL row, so only CHAR ('\0') throws.
+                return !ColumnType.isChar(sameType);
+            }
+            if (otherColumnTypes != null) {
+                final int otherType = otherColumnTypes.getColumnType(other);
+                return otherType >= 0 && !isThrowingInequalityOtherType(lhsType, otherType);
+            }
+            return false;
+        }
+        if (other == lastStableConstNode) {
+            return !lastStableConstThrowing && !isThrowingInequalityOtherType(lhsType, lastStableConstType);
+        }
+        clearNullProbeColumns();
+        if (!collectOtherProbeColumns(other, nullRowColumnTypes, otherColumnTypes)) {
+            return false;
+        }
+        Function function = null;
+        try {
+            final ExpressionNode clone = ExpressionNode.deepClone(expressionNodePool, other);
+            final RecordMetadata metadata;
+            if (nullProbeColumnTypes.size() > 0) {
+                renameNullProbeLiterals(clone);
+                metadata = nullProbeColumnsMetadata();
+            } else {
+                metadata = EmptyRecordMetadata.INSTANCE;
+            }
+            nullProbeFunctionParses++;
+            function = functionParser.parseFunction(clone, metadata, sqlExecutionContext);
+            return function != null
+                    && !functionParser.hasThrowingConversion()
+                    && !isThrowingInequalityOtherType(lhsType, function.getType());
+        } catch (CairoException | ImplicitCastException | SqlException | UnsupportedOperationException ignored) {
+            return false;
+        } finally {
+            Misc.free(function);
+        }
+    }
+
+    // The readers of the ordering graph, hasOrderingDependents, hasOrderingParents, getOrderingParentCount,
+    // isOrderingDependent and isOrderingParent, read both of its parts: the join contexts and dependencies, and
+    // outerJoinOrderingEdges, whose consumer edges count once in force.
+    private boolean hasOrderingDependents(ObjList<IQueryModel> joinModels, int parentIndex) {
+        return joinModels.getQuick(parentIndex).getDependencies().size() > 0 || outerJoinOrderingEdges.hasDependents(parentIndex);
+    }
+
+    private boolean hasOrderingParents(ObjList<IQueryModel> joinModels, int childIndex) {
+        final JoinContext jc = joinModels.getQuick(childIndex).getJoinContext();
+        return (jc != null && jc.parents.size() > 0) || outerJoinOrderingEdges.hasParents(childIndex, false);
     }
 
     private boolean hasUnsupportedFunctionOrOperationInEquals(
@@ -7030,7 +10680,7 @@ public class SqlOptimiser implements Mutable {
             JoinContext c = m.getJoinContext();
 
             if (m.getJoinType() == IQueryModel.JOIN_CROSS) {
-                if (c != null && c.parents.size() > 0) {
+                if (hasOrderingParents(joinModels, i)) {
                     m.setJoinType(IQueryModel.JOIN_INNER);
                 }
             } else if (m.getJoinType() == IQueryModel.JOIN_LEFT_OUTER &&
@@ -7048,10 +10698,22 @@ public class SqlOptimiser implements Mutable {
             } else if (m.getJoinType() != IQueryModel.JOIN_ASOF &&
                     m.getJoinType() != IQueryModel.JOIN_SPLICE &&
                     m.getJoinType() != JOIN_UNNEST &&
-                    (c == null || c.parents.size() == 0)
+                    !hasOrderingParents(joinModels, i)
             ) {
                 m.setJoinType(IQueryModel.JOIN_CROSS);
             }
+        }
+    }
+
+    // Indexes the ordering edges of tempIntList by child model, see keyMoveEdgeHeads. pushKeyMoveParents
+    // then reads the edges into one model instead of scanning every edge of the level.
+    private void indexKeyMoveEdges(int modelCount) {
+        keyMoveEdgeHeads.setAll(modelCount, -1);
+        keyMoveEdgeLinks.clear();
+        for (int i = 2 * tempExprs.size(), edge = 0, n = tempIntList.size(); i < n; i += 2, edge++) {
+            final int childIndex = tempIntList.getQuick(i + 1);
+            keyMoveEdgeLinks.add(keyMoveEdgeHeads.getQuick(childIndex));
+            keyMoveEdgeHeads.setQuick(childIndex, edge);
         }
     }
 
@@ -7158,6 +10820,91 @@ public class SqlOptimiser implements Mutable {
             return false;
         }
         return false;
+    }
+
+    private boolean isDeferredInnerKeyEdge(int parentIndex, int childIndex) {
+        for (int i = 0, n = deferredInnerKeyEdges.size(); i < n; i += 2) {
+            if (deferredInnerKeyEdges.getQuick(i) == parentIndex && deferredInnerKeyEdges.getQuick(i + 1) == childIndex) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isDeferredInnerKeyNode(ExpressionNode node) {
+        for (int i = 0, n = deferredInnerKeyNodes.size(); i < n; i++) {
+            if (deferredInnerKeyNodes.getQuick(i) == node) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Returns true when an equality derived from two hash-join keys of a later INNER join can key an
+    // earlier outer join directly (when NULL-extended rows are rejected) or as an implied key. Unlike
+    // isFilterEqualToKeyMatch(), both source conjuncts already compare by hash-key equality, so
+    // DOUBLE, FLOAT, and mixed SYMBOL/STRING/VARCHAR and TIMESTAMP/TIMESTAMP_NS pairs stay eligible
+    // as long as SqlCodeGenerator.processJoinContext() accepts the pair and
+    // HashOuterJoinFilteredLightRecordCursorFactory.isNullKey() handles the master column's type.
+    private boolean isDerivedOuterJoinKeyEligible(IQueryModel aModel, CharSequence aName, IQueryModel bModel, CharSequence bName) {
+        final int aType = getQueryColumnType(aModel, getModelColumn(aModel, aName));
+        final int bType = getQueryColumnType(bModel, getModelColumn(bModel, bName));
+        final int encoding = getJoinKeyEncoding(aType, bType);
+        if (encoding < 0) {
+            return false;
+        }
+        return switch (ColumnType.tagOf(encoding)) {
+            case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.INT,
+                 ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.FLOAT, ColumnType.DOUBLE,
+                 ColumnType.SYMBOL, ColumnType.STRING, ColumnType.VARCHAR, ColumnType.UUID, ColumnType.IPv4,
+                 ColumnType.LONG128, ColumnType.LONG256, ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT,
+                 ColumnType.GEOLONG, ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32,
+                 ColumnType.DECIMAL64, ColumnType.DECIMAL128, ColumnType.DECIMAL256 -> true;
+            default -> false;
+        };
+    }
+
+    // Returns true for a CROSS or LEFT join without join keys, or for the model that the query selects
+    // from when it has none, whose every dependency is a later RIGHT or FULL join that counts it as a
+    // parent. constrainRightAndFullJoinsAfterPrefix and recordNullingJoinPrefix give it these edges to keep
+    // it ahead of the outer join, and they make a CROSS join that an outer join's prefix holds a consumer
+    // of an earlier non-equi RIGHT/FULL join, see isNullingJoinConsumer. Without these edges,
+    // doReorderTables would append the model after every keyed join, so it defers the model: the model runs
+    // after the joins next to it that return the same rows either way, see canRunBeforeDeferredModels. The
+    // first model to run gives the joins their designated timestamp, so the model that the query selects
+    // from defers only on a level without a join that reads the designated timestamp of its master, see
+    // prepareDeferredModels. A LEFT join that collectKeylessLeftJoinsMovableAfterOuterJoins accepts gets no
+    // edge from a RIGHT or FULL join with join keys, and runs after it instead.
+    // A model that recordNullingJoinPrefix pins does not defer: the order that master gives such a prefix
+    // runs the model at its written position. Running it after the keyed joins instead is faster when a
+    // keyed join drops most rows and slower when one multiplies them, and the optimiser does not know
+    // which. SqlCodeGenerator lets the CROSS or LEFT join skip the rows that the INNER hash join right
+    // after it cannot match, see JoinKeyFilter, which saves most of what the later position saves.
+    private boolean isDeferredJoinModel(ObjList<IQueryModel> joinModels, int index, boolean isFromModelDeferrable) {
+        final IQueryModel model = joinModels.getQuick(index);
+        final int joinType = model.getJoinType();
+        if (index == 0 ? !isFromModelDeferrable : joinType != IQueryModel.JOIN_CROSS && joinType != IQueryModel.JOIN_CROSS_LEFT) {
+            return false;
+        }
+        if (model.getJoinContext() != null && !model.getJoinContext().isEmpty()) {
+            return false;
+        }
+        if (!hasOrderingDependents(joinModels, index)) {
+            return false;
+        }
+        final IntHashSet dependencies = model.getDependencies();
+        for (int i = 0, n = dependencies.size(); i < n; i++) {
+            if (!isPinningDependent(joinModels, index, dependencies.get(i))) {
+                return false;
+            }
+        }
+        outerJoinOrderingEdges.ofDependents(index);
+        for (int dependentIndex = outerJoinOrderingEdges.nextDependent(); dependentIndex != -1; dependentIndex = outerJoinOrderingEdges.nextDependent()) {
+            if (!isPinningDependent(joinModels, index, dependentIndex)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -7306,12 +11053,71 @@ public class SqlOptimiser implements Mutable {
         return true;
     }
 
+    // Evaluates conjunct against the NULL row using the probe columns already collected into
+    // nullProbeColumnIndexes and nullProbeColumnTypes, see evaluateOnNullRecord(). Returns NULL_ROW_FALSE
+    // when the conjunct rejects the NULL row, NULL_ROW_TRUE when it keeps it, or NULL_ROW_UNKNOWN when
+    // parsing or evaluation fails.
+    private int evaluateCollectedNullRow(
+            ExpressionNode conjunct,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        assert nullProbeColumnTypes.size() > 0;
+        final ExpressionNode probe = ExpressionNode.deepClone(expressionNodePool, conjunct);
+        renameNullProbeLiterals(probe);
+        return evaluateOnNullRecord(functionParser, probe, nullProbeColumnsMetadata(), sqlExecutionContext);
+    }
+
+    // Evaluates conjunct on the NULL row when it reads at least one column of columnTypes and every
+    // maximal part that reads no column folds to a constant: returns NULL_ROW_FALSE when the conjunct is
+    // false on the NULL record of the column types, NULL_ROW_TRUE when it is true there, or
+    // NULL_ROW_UNKNOWN when collection, folding, parsing, or evaluation cannot decide. Each distinct
+    // literal reads a probe column of its own type, so multi-column conjuncts such as a.x + a.y > 5
+    // parse to the same functions as the original conjunct; bind variables and execution-varying
+    // functions do not fold, so the answer holds for every execution of the plan.
+    private int evaluateOnNullRow(
+            ExpressionNode conjunct,
+            NullRowColumnTypes columnTypes,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        clearNullProbeColumns();
+        if (!collectNullProbeColumns(conjunct, columnTypes, sqlExecutionContext)) {
+            return NULL_ROW_UNKNOWN;
+        }
+        return evaluateCollectedNullRow(conjunct, sqlExecutionContext);
+    }
+
+    // Returns true when the filter a = b on two columns of the model keeps exactly the rows whose a and b
+    // encode the same as join keys. That holds for two columns of one type whose equal values have equal
+    // bytes, with NULL equal to NULL. FLOAT and DOUBLE fail it: 0.0 = -0.0 holds, yet the keys differ.
+    private boolean isFilterEqualToKeyMatch(IQueryModel model, CharSequence aName, CharSequence bName) {
+        return isFilterEqualToKeyMatch(model, aName, model, bName);
+    }
+
+    // The same test for column aName of aModel and column bName of bModel.
+    private boolean isFilterEqualToKeyMatch(IQueryModel aModel, CharSequence aName, IQueryModel bModel, CharSequence bName) {
+        final int aType = getQueryColumnType(aModel, getModelColumn(aModel, aName));
+        final int bType = getQueryColumnType(bModel, getModelColumn(bModel, bName));
+        if (aType < 0 || aType != bType) {
+            return false;
+        }
+        return switch (ColumnType.tagOf(aType)) {
+            case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.INT,
+                 ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.SYMBOL, ColumnType.STRING,
+                 ColumnType.VARCHAR, ColumnType.UUID, ColumnType.IPv4, ColumnType.LONG128, ColumnType.LONG256,
+                 ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT, ColumnType.GEOLONG,
+                 ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64,
+                 ColumnType.DECIMAL128, ColumnType.DECIMAL256 -> true;
+            default -> false;
+        };
+    }
+
     private boolean isFoldableConstantExpression(ExpressionNode node, SqlExecutionContext sqlExecutionContext) {
-        if (!isEffectivelyConstantExpression(node)) {
+        if (node.type == BIND_VARIABLE || !isEffectivelyConstantExpression(node)) {
             return false;
         }
         Function function = null;
         try {
+            nullProbeFunctionParses++;
             function = functionParser.parseFunction(
                     ExpressionNode.deepClone(expressionNodePool, node),
                     EmptyRecordMetadata.INSTANCE,
@@ -7336,16 +11142,12 @@ public class SqlOptimiser implements Mutable {
         if (onClause == null) {
             return false;
         }
-        final IntHashSet refs = intHashSetPool.next();
+        forwardRefOuterJoinChecks++;
+        tempIntHashSet.clear();
         literalCollector.withModel(parent);
         literalCollector.resetCounts();
-        traversalAlgo.traverse(onClause, literalCollector.to(refs));
-        for (int i = 0, n = refs.size(); i < n; i++) {
-            if (refs.get(i) > boundaryIndex) {
-                return true;
-            }
-        }
-        return false;
+        traversalAlgo.traverse(onClause, literalCollector.to(tempIntHashSet));
+        return hasModelAfter(tempIntHashSet, boundaryIndex);
     }
 
     // Whether the column is a key of a model that groups its rows: a column of a SELECT that groups other than an
@@ -7430,6 +11232,44 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
+    // Returns true when the ON clause of the join model at readerIndex reads the join model at modelIndex,
+    // as the reader lists of recordJoinModelRefs record it.
+    private boolean isJoinModelReadBy(int modelIndex, int readerIndex) {
+        for (int link = joinModelReaderHeads.getQuick(modelIndex); link != -1; link = joinModelReaderLinks.getQuick(link + 1)) {
+            if (joinModelReaderLinks.getQuick(link) == readerIndex) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Returns true when "from" must follow "to" through a table other than "to" itself. Moving the keys
+    // that "from" shares with "to" onto "to" makes "to" follow "from", so the two tables would wait for
+    // each other and doReorderTables could not order the level.
+    private boolean isJoinedAfter(IQueryModel parent, int from, int to) {
+        // reorderTables asks again for every CROSS join of the level, see keyMoveAnswers
+        final int key = from * parent.getJoinModels().size() + to;
+        final int answer = keyMoveAnswers.get(key);
+        if (answer != -1) {
+            return answer == 1;
+        }
+        keyMoveVisited.clear();
+        keyMoveStack.clear();
+        boolean isAfter = false;
+        pushKeyMoveParents(parent, from, to);
+        while (keyMoveStack.size() > 0) {
+            final int index = keyMoveStack.getLast();
+            if (index == to) {
+                isAfter = true;
+                break;
+            }
+            keyMoveStack.setPos(keyMoveStack.size() - 1);
+            pushKeyMoveParents(parent, index, -1);
+        }
+        keyMoveAnswers.put(key, isAfter ? 1 : 0);
+        return isAfter;
+    }
+
     // whether the propagation in kept-whole mode has reached the limit of its work, see takeKeptWholeWork()
     private boolean isKeptWholeWorkExhausted() {
         return keptWholeWork >= KEPT_WHOLE_WORK_LIMIT;
@@ -7460,6 +11300,17 @@ public class SqlOptimiser implements Mutable {
             }
         }
         return true;
+    }
+
+    // assignFilters reads the very nodes that addFilterOrEmitJoin added to the parsed "where" clause, so the
+    // check compares references: a conjunct that the query wrote may read the same as a derived one.
+    private boolean isLatestByImpliedEquality(ExpressionNode node) {
+        for (int i = 0, n = latestByImpliedEqualities.size(); i < n; i++) {
+            if (latestByImpliedEqualities.getQuick(i) == node) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean isLatestKeyEquality(
@@ -7511,6 +11362,7 @@ public class SqlOptimiser implements Mutable {
                 || model.getUnionModel() != null || model.getTableNameFunction() != null
                 || model.isDistinct() || model.getSampleBy() != null || model.getGroupBy().size() > 0
                 || model.getConstWhereClause() != null || model.getPostJoinWhereClause() != null
+                || model.getConditionalScanFilter() != null || model.getConditionalPostJoinFilter() != null
                 || model.getParsedWhere().size() > 0 || (!hasOuterFilter && model.getWhereClause() != null)
                 || (!hasOuterOrder && (model.getOrderBy().size() > 0 || model.getLimitLo() != null || model.getLimitHi() != null))) {
             return false;
@@ -7623,11 +11475,450 @@ public class SqlOptimiser implements Mutable {
         return false;
     }
 
-    private boolean isNullRejectingJoinConstant(
+    // Returns true when later conjuncts drop every row that the implied key of an INNER join at
+    // contextSlaveIndex would change as a key of the join at slaveIndex. The key drops the rows that fail
+    // it, which the INNER join drops anyway, and so NULL-extends the rows that they matched: in the outer
+    // join at slaveIndex, and in each RIGHT or FULL join between the two joins. A conjunct that filters
+    // after such a join, and is false when a column that the join NULL-extends is NULL, drops these rows,
+    // and with them every row that the key changes.
+    // The joins after slaveIndex must not pair a row that the key changes with another row: a SPLICE join
+    // could pair a row that the key NULL-extends with a row that the query returns, instead of the row it
+    // pairs that row with now. SqlCodeGenerator rejects a SPLICE join whose master is a join, so this rule
+    // shows in the optimised model only. Unless the keyed join is a LEFT join, every later join must be an
+    // INNER, CROSS or outer join: a time-series join written after a non-equi RIGHT or FULL join runs ahead
+    // of it, see constrainTimeSeriesJoinsAhead(), but not ahead of a keyed one, after which it has no
+    // designated timestamp. A LEFT join keeps the designated timestamp of its master, keyed or not.
+    private boolean isNullExtensionRejected(IQueryModel parent, int slaveIndex, int contextSlaveIndex) {
+        if (!hasNullRejectionCandidate) {
+            return false;
+        }
+        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+        final int slaveJoinType = joinModels.getQuick(slaveIndex).getJoinType();
+        if (!hasSafeDownstreamJoinsForOuterKey(joinModels, slaveIndex)) {
+            return false;
+        }
+        switch (slaveJoinType) {
+            case IQueryModel.JOIN_INNER, IQueryModel.JOIN_CROSS -> {
+                // the key drops rows ahead of the master-nulling joins that the loop below checks
+            }
+            case IQueryModel.JOIN_LEFT_OUTER -> {
+                if (!isModelNullRejectedAfter(parent, slaveIndex)) {
+                    return false;
+                }
+            }
+            case IQueryModel.JOIN_RIGHT_OUTER -> {
+                if (!isMasterNullingJoinNullRejected(parent, slaveIndex)) {
+                    return false;
+                }
+            }
+            case IQueryModel.JOIN_FULL_OUTER -> {
+                if (!isModelNullRejectedAfter(parent, slaveIndex)
+                        || !isMasterNullingJoinNullRejected(parent, slaveIndex)) {
+                    return false;
+                }
+            }
+            default -> {
+                // a key of an ASOF, LT or SPLICE join changes which row the join matches
+                return false;
+            }
+        }
+        return areInterveningMasterNullingJoinsRejected(parent, slaveIndex, contextSlaveIndex);
+    }
+
+    // Returns true when a join that executes after the master-nulling join at execution position nullingExecPos,
+    // up to the one at anchorExecPos, matches rows on a column of a table that executes before the
+    // master-nulling join, through a join key or the outer join expression of the join. The master-nulling
+    // join NULL-extends such a table, and the join matches each row that it NULL-extends with every row whose
+    // key is NULL. A join that matches on later tables alone finds for such a row the rows that it finds for
+    // each row of the table that a filter of its scan dropped. The filters after the joins only drop rows.
+    private boolean isNullExtensionMatched(IQueryModel parent, int nullingExecPos, int anchorExecPos) throws SqlException {
+        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+        final IntList ordered = parent.getOrderedJoinModels();
+        for (int p = nullingExecPos + 1; p <= anchorExecPos; p++) {
+            final IQueryModel joinModel = joinModels.getQuick(ordered.getQuick(p));
+            final JoinContext context = joinModel.getJoinContext();
+            if (context != null) {
+                for (int i = 0, n = context.aIndexes.size(); i < n; i++) {
+                    if (nullingExecPosByModel.getQuick(context.aIndexes.getQuick(i)) < nullingExecPos
+                            || nullingExecPosByModel.getQuick(context.bIndexes.getQuick(i)) < nullingExecPos) {
+                        return true;
+                    }
+                }
+            }
+            final ExpressionNode outerJoinExpression = joinModel.getOuterJoinExpressionClause();
+            if (outerJoinExpression != null) {
+                tempIntHashSet.clear();
+                final boolean isResolved = collectReferencedJoinModels(parent, outerJoinExpression, tempIntHashSet);
+                // processJoinConditions() resolved every name of the expression to one model of the level
+                assert isResolved;
+                for (int i = 0, n = tempIntHashSet.size(); i < n; i++) {
+                    if (nullingExecPosByModel.getQuick(tempIntHashSet.get(i)) < nullingExecPos) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    // Returns the ColumnType of the expression (>= 0, or UNDEFINED if folded) when it reads a column,
+    // every literal of it names a column of the NULL row of a type that columnTypes knows, every largest
+    // part of it that reads no column folds to a constant, and the expression is NULL on the NULL row
+    // ("expression != null" is false on the NULL record, and not a CHAR/no-null-sentinel fixed type);
+    // returns -1 otherwise. Bare nullable columns resolve without a function parse.
+    private int nullOnNullRowType(
+            ExpressionNode node,
+            NullRowColumnTypes columnTypes,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        if (node == null) {
+            return -1;
+        }
+        if (node.type == LITERAL) {
+            final int colType = columnTypes.getColumnType(node);
+            return colType >= 0 && !isTypeWithoutNull(colType) ? colType : -1;
+        }
+        clearNullProbeColumns();
+        if (!collectNullProbeColumns(node, columnTypes, sqlExecutionContext)) {
+            return -1;
+        }
+        assert nullProbeColumnTypes.size() > 0;
+        final ExpressionNode probe = expressionNodePool.next().of(OPERATION, "!=", 0, node.position);
+        probe.paramCount = 2;
+        probe.lhs = ExpressionNode.deepClone(expressionNodePool, node);
+        probe.rhs = expressionNodePool.next().of(CONSTANT, "null", 0, node.position);
+        renameNullProbeLiterals(probe.lhs);
+        return evaluateOnNullRecord(functionParser, probe, nullProbeColumnsMetadata(), sqlExecutionContext, true) == NULL_ROW_FALSE
+                ? lastNullProbeOperandType
+                : -1;
+    }
+
+    private void clearUncheckedModelBit(int modelIndex) {
+        final int word = modelIndex >>> 6;
+        nullRejectionUncheckedModelBits.setQuick(word, nullRejectionUncheckedModelBits.getQuick(word) & ~(1L << modelIndex));
+    }
+
+    // Lazily builds nullRejectionJoinStates, nullRejectionNextCheck, and (when UNCHECKED conjuncts exist)
+    // the 1-indexed max-Fenwick tree nullRejectionPrefixMaxBit in O(n) without running any function parse.
+    private void ensureNullRejectionIndexBuilt(IQueryModel parent) {
+        if (isNullRejectionIndexBuilt) {
+            return;
+        }
+        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+        final int n = joinModels.size();
+        nullRejectionNextCheck.setPos(n + 1);
+        nullRejectionNextCheck.setQuick(n, n);
+        if (!hasNullRejectionCandidate) {
+            nullRejectionJoinStates.setAll(n, JOIN_NULL_REJECTION_NOT_REJECTED);
+            for (int i = n - 1; i >= 0; i--) {
+                nullRejectionConjunctScans++;
+                if (i > 0 && isMasterNullingJoinType(joinModels.getQuick(i).getJoinType())) {
+                    nullRejectionNextCheck.setQuick(i, i);
+                } else {
+                    nullRejectionNextCheck.setQuick(i, nullRejectionNextCheck.getQuick(i + 1));
+                }
+            }
+            isNullRejectionIndexBuilt = true;
+            return;
+        }
+
+        final boolean hasUnchecked = nullRejectionConjunctNodes.size() > 0;
+        nullRejectionJoinStates.setAll(n, JOIN_NULL_REJECTION_UNCHECKED);
+        int runningMax = -1;
+        for (int i = 0; i < n; i++) {
+            nullRejectionConjunctScans++;
+            if (i > 0 && isMasterNullingJoinType(joinModels.getQuick(i).getJoinType())) {
+                if (runningMax > i) {
+                    nullRejectionJoinStates.setQuick(i, JOIN_NULL_REJECTION_REJECTED);
+                } else if (!hasUnchecked) {
+                    nullRejectionJoinStates.setQuick(i, JOIN_NULL_REJECTION_NOT_REJECTED);
+                }
+            }
+            final int maxPos = nullRejectionMaxPosByModel.getQuick(i);
+            if (maxPos > runningMax) {
+                runningMax = maxPos;
+            }
+        }
+
+        for (int i = n - 1; i >= 0; i--) {
+            nullRejectionConjunctScans++;
+            if (i > 0
+                    && isMasterNullingJoinType(joinModels.getQuick(i).getJoinType())
+                    && nullRejectionJoinStates.getQuick(i) != JOIN_NULL_REJECTION_REJECTED) {
+                nullRejectionNextCheck.setQuick(i, i);
+            } else {
+                nullRejectionNextCheck.setQuick(i, nullRejectionNextCheck.getQuick(i + 1));
+            }
+        }
+
+        if (hasUnchecked) {
+            nullRejectionPrefixMaxBit.setPos(n + 1);
+            nullRejectionPrefixMaxBit.setQuick(0, -1);
+            for (int m = 0; m < n; m++) {
+                nullRejectionPrefixMaxBit.setQuick(m + 1, nullRejectionMaxPosByModel.getQuick(m));
+            }
+            for (int i = 1; i <= n; i++) {
+                nullRejectionConjunctScans++;
+                final int p = i + (i & -i);
+                if (p <= n) {
+                    final int cur = nullRejectionPrefixMaxBit.getQuick(i);
+                    if (cur > nullRejectionPrefixMaxBit.getQuick(p)) {
+                        nullRejectionPrefixMaxBit.setQuick(p, cur);
+                    }
+                }
+            }
+            isNullRejectionBitBuilt = true;
+        }
+        isNullRejectionIndexBuilt = true;
+    }
+
+    private int findNextNullRejectionCheck(int index) {
+        int root = index;
+        while (true) {
+            nullRejectionConjunctScans++;
+            final int next = nullRejectionNextCheck.getQuick(root);
+            if (next == root) {
+                break;
+            }
+            root = next;
+        }
+        while (index != root) {
+            final int next = nullRejectionNextCheck.getQuick(index);
+            nullRejectionNextCheck.setQuick(index, root);
+            index = next;
+        }
+        return root;
+    }
+
+    private int getNullRejectionPrefixMaxPos(int hiIndex) {
+        assert isNullRejectionBitBuilt;
+        int max = -1;
+        for (int idx = hiIndex + 1; idx > 0; idx -= idx & -idx) {
+            nullRejectionConjunctScans++;
+            final int v = nullRejectionPrefixMaxBit.getQuick(idx);
+            if (v > max) {
+                max = v;
+            }
+        }
+        return max;
+    }
+
+    // Returns true when a conjunct from collectNullRejectionConjuncts() filters after master-nulling join
+    // joinIndex and rejects the NULL row of a model in 0 .. joinIndex - 1. Memoizes the per-join outcome so
+    // each joinIndex runs at most once, probing UNCHECKED conjuncts lazily only when no known rejector covers it.
+    private boolean isMasterNullingJoinNullRejected(IQueryModel parent, int joinIndex) {
+        assert isMasterNullingJoinType(parent.getJoinModels().getQuick(joinIndex).getJoinType());
+        ensureNullRejectionIndexBuilt(parent);
+        final byte cached = nullRejectionJoinStates.getQuick(joinIndex);
+        if (cached != JOIN_NULL_REJECTION_UNCHECKED) {
+            return cached == JOIN_NULL_REJECTION_REJECTED;
+        }
+        if (getNullRejectionPrefixMaxPos(joinIndex - 1) > joinIndex) {
+            nullRejectionJoinStates.setQuick(joinIndex, JOIN_NULL_REJECTION_REJECTED);
+            return true;
+        }
+        final int hiWord = (joinIndex - 1) >>> 6;
+        // bits 0 .. ((joinIndex - 1) & 63)
+        final long hiWordMask = -1L >>> -joinIndex;
+        for (int w = 0; w <= hiWord; w++) {
+            long word = nullRejectionUncheckedModelBits.getQuick(w);
+            if (w == hiWord) {
+                word &= hiWordMask;
+            }
+            while (word != 0L) {
+                final int modelIndex = (w << 6) + Long.numberOfTrailingZeros(word);
+                nullRejectionConjunctScans++;
+                if (probeUncheckedNullRejectionForModel(parent, modelIndex, joinIndex)) {
+                    nullRejectionJoinStates.setQuick(joinIndex, JOIN_NULL_REJECTION_REJECTED);
+                    return true;
+                }
+                word &= word - 1;
+            }
+        }
+        nullRejectionJoinStates.setQuick(joinIndex, JOIN_NULL_REJECTION_NOT_REJECTED);
+        return false;
+    }
+
+    // Returns true when a conjunct from collectNullRejectionConjuncts() filters after modelIndex and rejects
+    // the NULL row of modelIndex itself (for LEFT and FULL OUTER slave sides).
+    private boolean isModelNullRejectedAfter(IQueryModel parent, int modelIndex) {
+        if (nullRejectionMaxPosByModel.getQuick(modelIndex) > modelIndex) {
+            return true;
+        }
+        if (nullRejectionConjunctNodes.size() == 0) {
+            return false;
+        }
+        return probeUncheckedNullRejectionForModel(parent, modelIndex, modelIndex);
+    }
+
+    // Pops and probes UNCHECKED conjuncts on modelIndex with filter position > position until one rejects
+    // or the monotonically non-increasing list drops to <= position.
+    private boolean probeUncheckedNullRejectionForModel(IQueryModel parent, int modelIndex, int position) {
+        final int n = parent.getJoinModels().size();
+        final IQueryModel tableModel = parent.getJoinModels().getQuick(modelIndex);
+        int cur = nullRejectionUncheckedHeads.getQuick(modelIndex);
+        while (cur >= 0) {
+            final int conjunctPos = nullRejectionConjunctPositions.getQuick(cur);
+            if (conjunctPos <= position) {
+                break;
+            }
+            nullRejectionConjunctScans++;
+            final int next = nullRejectionUncheckedNext.getQuick(cur);
+            nullRejectionUncheckedHeads.setQuick(modelIndex, next);
+            if (next < 0) {
+                clearUncheckedModelBit(modelIndex);
+            }
+
+            nullRejectionChecks++;
+            lastNullProbeExpensive = false;
+            final ExpressionNode conjunctNode = nullRejectionConjunctNodes.getQuick(cur);
+            final boolean isRejecting = isNullRejectingColumnPredicate(
+                    tableModel,
+                    conjunctNode,
+                    nullRejectionContext
+            );
+            final int state = !isRejecting
+                    ? NULL_REJECTION_NOT_REJECTING
+                    : (!lastNullProbeExpensive
+                       ? NULL_REJECTION_REJECTING_CHEAP
+                       : NULL_REJECTION_REJECTING_EXPENSIVE);
+            if (conjunctPos == Integer.MAX_VALUE) {
+                nullRejectionStateByNode.put(conjunctNode, state);
+            }
+            if (isRejecting) {
+                updateNullRejectionMaxPos(modelIndex, conjunctPos, n);
+                if (conjunctPos == Integer.MAX_VALUE) {
+                    nullRejectionUncheckedHeads.setQuick(modelIndex, -1);
+                    clearUncheckedModelBit(modelIndex);
+                }
+                return true;
+            }
+            cur = next;
+        }
+        return false;
+    }
+
+    private void updateNullRejectionMaxPos(int modelIndex, int position, int n) {
+        assert position > nullRejectionMaxPosByModel.getQuick(modelIndex);
+        nullRejectionMaxPosByModel.setQuick(modelIndex, position);
+        if (isNullRejectionBitBuilt) {
+            for (int idx = modelIndex + 1; idx <= n; idx += idx & -idx) {
+                nullRejectionConjunctScans++;
+                if (position > nullRejectionPrefixMaxBit.getQuick(idx)) {
+                    nullRejectionPrefixMaxBit.setQuick(idx, position);
+                }
+            }
+        }
+    }
+
+    // Returns true when the node is a column of the table whose type has NULL
+    private boolean isNullableColumn(IQueryModel tableModel, ExpressionNode node) {
+        if (node.type != LITERAL) {
+            return false;
+        }
+        final int columnType = getQueryColumnType(tableModel, getModelColumn(tableModel, node.token));
+        return columnType >= 0 && !isTypeWithoutNull(columnType);
+    }
+
+    // Returns true when col is a bare nullable column of tableModel and other cannot widen CHAR (or a
+    // quoted string / throwing bind variable against a numeric/temporal column) to throw
+    // ImplicitCastException on the NULL row; compound expressions (such as a.s::char) delegate to
+    // evaluateOnNullRecord().
+    private boolean isNullableColumnWithSafeOther(
+            IQueryModel tableModel,
+            ExpressionNode col,
+            ExpressionNode other,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        if (col == null || col.type != LITERAL || other == null) {
+            return false;
+        }
+        final int colType = getQueryColumnType(tableModel, getModelColumn(tableModel, col.token));
+        if (colType < 0 || isTypeWithoutNull(colType)) {
+            return false;
+        }
+        if (other.type == CONSTANT) {
+            return !(isStringConstantToken(other.token) && isNumericOrLong256ThrowTarget(colType));
+        }
+        if (other.type == BIND_VARIABLE) {
+            return !isThrowingInequalityBindVariable(other, colType, sqlExecutionContext);
+        }
+        if (other.type == LITERAL) {
+            final int otherType = getQueryColumnType(tableModel, getModelColumn(tableModel, other.token));
+            return otherType >= 0 && !ColumnType.isChar(otherType);
+        }
+        return false;
+    }
+
+    /**
+     * Returns true for a join whose result depends on which master rows arrive NULL-extended: INNER
+     * and CROSS drop or multiply them, RIGHT and FULL OUTER drop the unmatched ones. Such a join
+     * cannot run before an earlier non-equi RIGHT/FULL OUTER join, see
+     * {@code constrainJoinsAfterReorderedNullingJoins}. A CROSS join counts only when a later join
+     * depends on it: doReorderTables otherwise appends it after the outer join already.
+     */
+    private boolean isNullingJoinConsumer(ObjList<IQueryModel> joinModels, int index) {
+        final int joinType = joinModels.getQuick(index).getJoinType();
+        return joinType == IQueryModel.JOIN_INNER
+                || joinType == IQueryModel.JOIN_RIGHT_OUTER
+                || joinType == IQueryModel.JOIN_FULL_OUTER
+                || (joinType == IQueryModel.JOIN_CROSS && hasOrderingDependents(joinModels, index));
+    }
+
+    // Returns true when the conjunct rejects the NULL row of columnTypes, either because the whole conjunct
+    // evaluates to false on the NULL record (evaluateOnNullRow() == NULL_ROW_FALSE), or because it could not
+    // be evaluated as a whole (NULL_ROW_UNKNOWN) and is < > or BETWEEN with an operand that is NULL on the
+    // NULL row (hasNullOnNullRowOperand()). When evaluateOnNullRow() returns NULL_ROW_TRUE, the whole conjunct
+    // already evaluated to true on the NULL row, so it cannot reject the NULL row and operand probing is skipped.
+    // LateralJoinRewriter calls this for the columns of the tables of a LATERAL body.
+    boolean isNullRejectingPredicate(
+            ExpressionNode node,
+            NullRowColumnTypes columnTypes,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        return isNullRejectingPredicate(node, columnTypes, null, sqlExecutionContext);
+    }
+
+    boolean isNullRejectingPredicate(
+            ExpressionNode node,
+            NullRowColumnTypes columnTypes,
+            @Nullable NullRowColumnTypes otherColumnTypes,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        final int eval = evaluateOnNullRow(node, columnTypes, sqlExecutionContext);
+        return eval == NULL_ROW_FALSE
+                || (eval == NULL_ROW_UNKNOWN && hasNullOnNullRowOperand(node, columnTypes, otherColumnTypes, sqlExecutionContext));
+    }
+
+    // Returns true when the conjunct, which reads only columns of the table, is false on the NULL row of the
+    // table, whatever the values of its bind variables and in every execution. That holds for < and > with a
+    // bare column of the table on one side, and for BETWEEN with a bare column as its value, when the column
+    // type has NULL: they are false for a NULL operand, whatever the other operands hold, while = <= and >=
+    // hold when both operands are NULL. It also holds for a conjunct that reads one or more columns of the
+    // table, of known types, whose other parts fold to constants, when the conjunct evaluates to false on
+    // the NULL row of the table, see evaluateOnNullRow(), and for < > and BETWEEN with an operand of such
+    // columns that is NULL on the NULL row, see hasNullOnNullRowOperand(). A part that varies between rows
+    // or executions does not fold.
+    private boolean isNullRejectingColumnPredicate(
+            IQueryModel tableModel,
+            ExpressionNode node,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        return hasNullRejectingOperand(tableModel, node, sqlExecutionContext)
+                || isNullRejectingPredicate(node, tableNullRowColumnTypes.of(tableModel), sqlExecutionContext);
+    }
+
+    // Returns true when the comparison of the column with the compile-time constant, in the given operand
+    // order, is false for the NULL record of the column type, so it drops every row whose column is NULL.
+    // The NULL record keeps the NULL semantics of the type: a BOOLEAN, BYTE or SHORT column has no NULL,
+    // so a comparison that its NULL record passes never qualifies.
+    private boolean isNullRejectingComparison(
             ObjList<IQueryModel> joinModels,
             int modelIndex,
             CharSequence columnName,
+            CharSequence operator,
             ExpressionNode constNode,
+            boolean isColumnLhs,
             SqlExecutionContext sqlExecutionContext
     ) {
         // Runtime constants may become NULL in another cached-plan execution, so require compile-time folding.
@@ -7635,25 +11926,10 @@ public class SqlOptimiser implements Mutable {
             return false;
         }
         final IQueryModel model = joinModels.getQuick(modelIndex);
-        final int dot = Chars.indexOfLastUnquoted(columnName, '.');
-        final QueryColumn column = dot > -1
-                ? model.getAliasToColumnMap().get(columnName, dot + 1, columnName.length())
-                : model.getAliasToColumnMap().get(columnName);
-        final int columnType = getQueryColumnType(model, column);
+        final int columnType = getQueryColumnType(model, getModelColumn(model, columnName));
         if (columnType < 0) {
             return false;
         }
-
-        // Evaluate the pushed equality on an outer join's NULL record to preserve type-specific NULL semantics.
-        final GenericRecordMetadata metadata = new GenericRecordMetadata();
-        metadata.add(new TableColumnMetadata(
-                NULL_REJECTING_PROBE_COLUMN,
-                columnType,
-                IndexType.NONE,
-                0,
-                false,
-                null
-        ));
 
         final ExpressionNode columnNode = expressionNodePool.next().of(
                 LITERAL,
@@ -7661,23 +11937,105 @@ public class SqlOptimiser implements Mutable {
                 0,
                 constNode.position
         );
-        final ExpressionNode equalityNode = expressionNodePool.next().of(OPERATION, "=", 0, constNode.position);
-        equalityNode.lhs = columnNode;
-        equalityNode.rhs = ExpressionNode.deepClone(expressionNodePool, constNode);
-        equalityNode.paramCount = 2;
+        final ExpressionNode comparisonNode = expressionNodePool.next().of(OPERATION, operator, 0, constNode.position);
+        final ExpressionNode constCopy = ExpressionNode.deepClone(expressionNodePool, constNode);
+        comparisonNode.lhs = isColumnLhs ? columnNode : constCopy;
+        comparisonNode.rhs = isColumnLhs ? constCopy : columnNode;
+        comparisonNode.paramCount = 2;
+        return evaluateOnNullRecord(functionParser, comparisonNode, nullProbeMetadata(columnType), sqlExecutionContext) == NULL_ROW_FALSE;
+    }
 
-        Function function = null;
-        Record nullRecord = null;
-        try {
-            nullRecord = NullRecordFactory.getInstance(metadata);
-            function = functionParser.parseFunction(equalityNode, metadata, sqlExecutionContext);
-            return function != null && !function.getBool(nullRecord);
-        } catch (CairoException | ImplicitCastException | SqlException | UnsupportedOperationException ignored) {
+    private boolean isNullRejectingJoinConstant(
+            ObjList<IQueryModel> joinModels,
+            int modelIndex,
+            CharSequence columnName,
+            ExpressionNode constNode,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        // Evaluate the pushed equality on an outer join's NULL record to preserve type-specific NULL semantics.
+        return isNullRejectingComparison(joinModels, modelIndex, columnName, "=", constNode, true, sqlExecutionContext);
+    }
+
+    // Returns true when every model the ON clause of the context-free join at index reads precedes it
+    // and is part of the ordering graph, so doReorderTables cannot append it after that join.
+    private boolean isOrderableRoot(IQueryModel parent, int index, IntHashSet refs) throws SqlException {
+        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+        refs.clear();
+        if (!collectReferencedJoinModels(parent, joinModels.getQuick(index).getJoinCriteria(), refs)) {
             return false;
-        } finally {
-            Misc.free(function);
-            Misc.freeIfCloseable(nullRecord);
         }
+        for (int i = 0, n = refs.size(); i < n; i++) {
+            final int refIndex = refs.get(i);
+            if (refIndex == index) {
+                continue;
+            }
+            if (refIndex > index) {
+                return false;
+            }
+            if (!hasOrderingParents(joinModels, refIndex) && !hasOrderingDependents(joinModels, refIndex)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean isOrderingDependent(ObjList<IQueryModel> joinModels, int parentIndex, int childIndex) {
+        return joinModels.getQuick(parentIndex).getDependencies().contains(childIndex) || outerJoinOrderingEdges.isEdge(parentIndex, childIndex, false);
+    }
+
+    private boolean isOrderingParent(ObjList<IQueryModel> joinModels, int childIndex, int parentIndex) {
+        final JoinContext jc = joinModels.getQuick(childIndex).getJoinContext();
+        return (jc != null && jc.parents.contains(parentIndex)) || outerJoinOrderingEdges.isEdge(parentIndex, childIndex, false);
+    }
+
+    // Returns true when the dependent of the model at index is a RIGHT or FULL join after it that counts the
+    // model as an ordering parent and whose prefix recordNullingJoinPrefix does not pin, see isDeferredJoinModel.
+    private boolean isPinningDependent(ObjList<IQueryModel> joinModels, int index, int dependentIndex) {
+        final int dependentJoinType = joinModels.getQuick(dependentIndex).getJoinType();
+        return dependentIndex >= index
+                && nullingPrefixBoundaries.excludes(dependentIndex)
+                && (dependentJoinType == IQueryModel.JOIN_RIGHT_OUTER || dependentJoinType == IQueryModel.JOIN_FULL_OUTER
+                || dependentJoinType == IQueryModel.JOIN_CROSS_RIGHT || dependentJoinType == IQueryModel.JOIN_CROSS_FULL)
+                && isOrderingParent(joinModels, dependentIndex, index);
+    }
+
+    // Returns true when a later model that the ON clause of the model at modelIndex reads, directly or
+    // through other later models, reads that model back: neither can execute first. The walk follows
+    // the reader lists of recordJoinModelRefs back from the model, through the later models that read
+    // it, until it reaches a later model that the model reads. laterReaders is scratch space.
+    private boolean isReadByLaterModelItReads(int modelIndex, IntHashSet laterReaders) {
+        if (joinModelMaxRefs.getQuick(modelIndex) <= modelIndex) {
+            // the ON clause reads no later model
+            return false;
+        }
+        laterReaders.clear();
+        laterReaders.add(modelIndex);
+        // laterReaders keeps insertion order, so it is also the queue of the models whose readers are
+        // still to visit. It starts with the model itself, whose reads of its own columns do not count.
+        for (int i = 0; i < laterReaders.size(); i++) {
+            final int readIndex = laterReaders.get(i);
+            for (int link = joinModelReaderHeads.getQuick(readIndex); link != -1; link = joinModelReaderLinks.getQuick(link + 1)) {
+                final int readerIndex = joinModelReaderLinks.getQuick(link);
+                if (readerIndex > modelIndex) {
+                    laterReaders.add(readerIndex);
+                } else if (readerIndex == modelIndex && i > 0) {
+                    // the model reads readIndex, a later model that reads the model
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Returns true when the ON clause of a model other than the one at modelIndex reads it, see
+    // recordJoinModelRefs.
+    private boolean isReadByOtherModel(int modelIndex) {
+        for (int link = joinModelReaderHeads.getQuick(modelIndex); link != -1; link = joinModelReaderLinks.getQuick(link + 1)) {
+            if (joinModelReaderLinks.getQuick(link) != modelIndex) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean isRepeatableGroupingSetsPredicate(ExpressionNode node) {
@@ -7728,6 +12086,254 @@ public class SqlOptimiser implements Mutable {
                 && !joinModels.getQuick(index).getAliasToColumnMap().excludes(literal, dot + 1, literal.length());
     }
 
+    // Returns true when the single-table conjunct holds no sub-query and every maximal part of it that reads
+    // no column has a value that stays the same within an execution, see Function.isStableWithinExecution():
+    // a constant, a bind variable or now(), but not rnd_int() or systimestamp(). The scan of a table and
+    // the post-join filter then evaluate a copy of the conjunct to the same value. When probeColumnTypes is
+    // non-null, simultaneously collects probe columns into nullProbeColumnIndexes/Types and tracks in
+    // nullProbeCollectable whether every literal resolved and every maximal literal-free subtree folded.
+    private boolean isStableColumnPredicate(
+            ExpressionNode node,
+            @Nullable NullRowColumnTypes probeColumnTypes,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        probeConstNodes.clear();
+        nullProbeHasRuntimeValue = false;
+        lastStableConstNode = null;
+        if (probeColumnTypes != null) {
+            clearNullProbeColumns();
+            nullProbeCollectable = true;
+        }
+        final int res = walkPredicateAst(node, probeColumnTypes, true, sqlExecutionContext);
+        assert res == PROBE_FAILED || res == PROBE_HAS_LITERAL;
+        return res == PROBE_HAS_LITERAL;
+    }
+
+    // Walks a predicate AST once bottom-up iteratively in O(AST) time and O(1) JVM stack, classifying
+    // each subtree as failing, constant, bind-variable, or column-bearing. When requireStable is true,
+    // rejects any unstable maximal literal-free subtree; when probeColumnTypes is non-null, collects
+    // distinct column tokens/types into nullProbeColumnIndexes/Types and checks that every maximal
+    // literal-free subtree folds to a compile-time constant (aborting immediately when !requireStable,
+    // or clearing nullProbeCollectable when requireStable so stability analysis finishes for the rest
+    // of the predicate).
+    private int walkPredicateAst(
+            ExpressionNode root,
+            @Nullable NullRowColumnTypes probeColumnTypes,
+            boolean requireStable,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        final int rootLeaf = classifyProbeLeaf(root, probeColumnTypes, requireStable);
+        if (rootLeaf >= 0) {
+            return rootLeaf;
+        }
+        final boolean checkFoldable = probeColumnTypes != null;
+        probeWalkNodes.clear();
+        probeWalkMeta.clear();
+        probeConstNodes.clear();
+        probeWalkNodes.push(root);
+        probeWalkMeta.add(0); // childIdx: 0 = lhs, 1 = rhs, 2.. = args[childIdx - 2]
+        probeWalkMeta.add(0); // flags: lhsRes (0..2) | rhsRes (3..5) | hasLiteral (6)
+        probeWalkMeta.add(0); // constMark in probeConstNodes
+        try {
+            while (probeWalkNodes.notEmpty()) {
+                final int top = probeWalkNodes.size() - 1;
+                final int metaBase = top * PROBE_WALK_FRAME_STRIDE;
+                final ExpressionNode cur = probeWalkNodes.peek();
+                final int childIdx = probeWalkMeta.getQuick(metaBase);
+                final int argCount = cur.args.size();
+
+                if (childIdx < 2 + argCount) {
+                    final ExpressionNode child = childIdx == 0
+                            ? cur.lhs
+                            : childIdx == 1
+                              ? cur.rhs
+                              : cur.args.getQuick(childIdx - 2);
+                    probeWalkMeta.setQuick(metaBase, childIdx + 1);
+                    final int leafRes = classifyProbeLeaf(child, probeColumnTypes, requireStable);
+                    if (leafRes == PROBE_FAILED) {
+                        return PROBE_FAILED;
+                    }
+                    if (leafRes >= 0) {
+                        recordProbeChildResult(metaBase, childIdx, child, leafRes);
+                    } else {
+                        probeWalkNodes.push(child);
+                        probeWalkMeta.add(0);
+                        probeWalkMeta.add(0);
+                        probeWalkMeta.add(probeConstNodes.size());
+                    }
+                    continue;
+                }
+
+                // All children of cur have been classified; finalize cur bottom-up.
+                final int flags = probeWalkMeta.getQuick(metaBase + 1);
+                final int constMark = probeWalkMeta.getQuick(metaBase + 2);
+                final int curRes;
+                if ((flags & PROBE_WALK_HAS_LITERAL_BIT) == 0) {
+                    rewindProbeConstNodes(constMark);
+                    curRes = PROBE_NONTRIVIAL_CONST;
+                } else {
+                    final int lhsRes = flags & PROBE_WALK_RES_MASK;
+                    final int rhsRes = (flags >>> PROBE_WALK_RHS_SHIFT) & PROBE_WALK_RES_MASK;
+                    if (!checkMaximalConstChild(cur.lhs, lhsRes, requireStable, checkFoldable, sqlExecutionContext)
+                            || !checkMaximalConstChild(cur.rhs, rhsRes, requireStable, checkFoldable, sqlExecutionContext)) {
+                        return PROBE_FAILED;
+                    }
+                    for (int i = constMark, hi = probeConstNodes.size(); i < hi; i++) {
+                        final ExpressionNode arg = probeConstNodes.getQuick(i);
+                        final int argRes = arg.type == BIND_VARIABLE ? PROBE_BIND_VAR : PROBE_NONTRIVIAL_CONST;
+                        if (!checkMaximalConstChild(arg, argRes, requireStable, checkFoldable, sqlExecutionContext)) {
+                            return PROBE_FAILED;
+                        }
+                    }
+                    rewindProbeConstNodes(constMark);
+                    curRes = PROBE_HAS_LITERAL;
+                }
+
+                probeWalkNodes.pop();
+                probeWalkMeta.setPos(metaBase);
+                if (top == 0) {
+                    return curRes;
+                }
+                final int parentMetaBase = (top - 1) * PROBE_WALK_FRAME_STRIDE;
+                final int parentChildIdx = probeWalkMeta.getQuick(parentMetaBase) - 1;
+                recordProbeChildResult(parentMetaBase, parentChildIdx, cur, curRes);
+            }
+            return PROBE_FAILED;
+        } finally {
+            clearProbeWalkScratch();
+        }
+    }
+
+    private int classifyProbeLeaf(
+            ExpressionNode node,
+            @Nullable NullRowColumnTypes probeColumnTypes,
+            boolean requireStable
+    ) {
+        if (node == null) {
+            return PROBE_TRIVIAL_CONST;
+        }
+        nullProbeAstVisits++;
+        if (node.type == CONSTANT) {
+            return PROBE_TRIVIAL_CONST;
+        }
+        if (node.type == BIND_VARIABLE) {
+            return PROBE_BIND_VAR;
+        }
+        if (node.type == LITERAL) {
+            if (probeColumnTypes != null && (!requireStable || nullProbeCollectable) && !addNullProbeColumn(node, probeColumnTypes)) {
+                if (!requireStable) {
+                    return PROBE_FAILED;
+                }
+                nullProbeCollectable = false;
+            }
+            return PROBE_HAS_LITERAL;
+        }
+        if (node.type == ExpressionNode.QUERY) {
+            return PROBE_FAILED;
+        }
+        return -1;
+    }
+
+    private void clearProbeWalkScratch() {
+        probeConstNodes.clear();
+        probeWalkNodes.clear();
+        if (probeWalkNodes.getCapacity() > ObjStack.DEFAULT_INITIAL_CAPACITY) {
+            probeWalkNodes.resetCapacity();
+        }
+        if (probeWalkMeta.capacity() > PROBE_WALK_MAX_RETAINED_META_CAPACITY) {
+            probeWalkMeta.restoreInitialCapacity();
+        } else {
+            probeWalkMeta.clear();
+        }
+    }
+
+    private void recordProbeChildResult(int metaBase, int childIdx, ExpressionNode child, int childRes) {
+        int flags = probeWalkMeta.getQuick(metaBase + 1);
+        if (childIdx == 0) {
+            flags = (flags & ~PROBE_WALK_RES_MASK) | childRes;
+            if (childRes == PROBE_HAS_LITERAL) {
+                flags |= PROBE_WALK_HAS_LITERAL_BIT;
+            }
+            probeWalkMeta.setQuick(metaBase + 1, flags);
+        } else if (childIdx == 1) {
+            flags = (flags & ~(PROBE_WALK_RES_MASK << PROBE_WALK_RHS_SHIFT)) | (childRes << PROBE_WALK_RHS_SHIFT);
+            if (childRes == PROBE_HAS_LITERAL) {
+                flags |= PROBE_WALK_HAS_LITERAL_BIT;
+            }
+            probeWalkMeta.setQuick(metaBase + 1, flags);
+        } else if (childRes == PROBE_HAS_LITERAL) {
+            probeWalkMeta.setQuick(metaBase + 1, flags | PROBE_WALK_HAS_LITERAL_BIT);
+        } else if (childRes != PROBE_TRIVIAL_CONST) {
+            probeConstNodes.add(child);
+        }
+    }
+
+    private void rewindProbeConstNodes(int mark) {
+        for (int i = mark, n = probeConstNodes.size(); i < n; i++) {
+            probeConstNodes.setQuick(i, null);
+        }
+        probeConstNodes.setPos(mark);
+    }
+
+    private boolean checkMaximalConstChild(
+            ExpressionNode child,
+            int childRes,
+            boolean requireStable,
+            boolean checkFoldable,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        if (childRes == PROBE_BIND_VAR) {
+            if (!requireStable) {
+                return false;
+            }
+            nullProbeHasRuntimeValue = true;
+            if (checkFoldable) {
+                nullProbeCollectable = false;
+            }
+            return true;
+        }
+        if (childRes != PROBE_NONTRIVIAL_CONST) {
+            return true;
+        }
+        if (!requireStable) {
+            return isFoldableConstantExpression(child, sqlExecutionContext);
+        }
+        return checkStableColumnFreeExpression(child, checkFoldable, sqlExecutionContext);
+    }
+
+    private boolean checkStableColumnFreeExpression(
+            ExpressionNode node,
+            boolean checkFoldable,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        Function function = null;
+        try {
+            nullProbeFunctionParses++;
+            function = functionParser.parseFunction(
+                    ExpressionNode.deepClone(expressionNodePool, node),
+                    EmptyRecordMetadata.INSTANCE,
+                    sqlExecutionContext
+            );
+            if (!function.isConstant() && !function.isStableWithinExecution()) {
+                return false;
+            }
+            lastStableConstNode = node;
+            lastStableConstType = function.getType();
+            lastStableConstThrowing = functionParser.hasThrowingConversion();
+            if (!function.isConstant()) {
+                nullProbeHasRuntimeValue = true;
+            }
+            if (checkFoldable && nullProbeCollectable && (!function.isConstant() || !isEffectivelyConstantExpression(node))) {
+                nullProbeCollectable = false;
+            }
+            return true;
+        } catch (CairoException | ImplicitCastException | SqlException | UnsupportedOperationException ignored) {
+            return false;
+        } finally {
+            Misc.free(function);
+        }
+    }
+
     /**
      * Checks if the expression is a simple constant value (not a function).
      * CONSTANT and LITERAL types are allowed (string/numeric constants).
@@ -7757,6 +12363,20 @@ public class SqlOptimiser implements Mutable {
 
     private boolean isTimestampLiteral(ExpressionNode node, CharSequence timestampColumn) {
         return node != null && node.type == LITERAL && matchesColumnName(node.token, timestampColumn);
+    }
+
+    // Returns true when one of the two columns of the model is a TIMESTAMP and the other a TIMESTAMP_NS.
+    // The = filter of such columns fails on a TIMESTAMP outside the TIMESTAMP_NS range, which their join
+    // keys compare without failing, see makeTimestampKeyEquality().
+    private boolean isTimestampPrecisionPair(IQueryModel model, CharSequence aName, CharSequence bName) {
+        return isTimestampPrecisionPair(model, aName, model, bName);
+    }
+
+    // The same test for column aName of aModel and column bName of bModel.
+    private boolean isTimestampPrecisionPair(IQueryModel aModel, CharSequence aName, IQueryModel bModel, CharSequence bName) {
+        final int aType = getQueryColumnType(aModel, getModelColumn(aModel, aName));
+        final int bType = getQueryColumnType(bModel, getModelColumn(bModel, bName));
+        return ColumnType.isTimestamp(aType) && ColumnType.isTimestamp(bType) && aType != bType;
     }
 
     /**
@@ -7830,11 +12450,19 @@ public class SqlOptimiser implements Mutable {
      * Falls back to model order when the execution order is not a full permutation.
      */
     private int lastNullingJoinAfterReferencedTables(IntList refModelIndexes) {
+        return nullingAnchorByModelPos.getQuick(lastReferencedModelInExecOrder(refModelIndexes));
+    }
+
+    /**
+     * Model index of the referenced table that joins last in execution order. {@code refModelIndexes}
+     * holds the referenced model indexes sorted ascending. Falls back to the highest model index when
+     * the execution order is not a full permutation.
+     */
+    private int lastReferencedModelInExecOrder(IntList refModelIndexes) {
         final int n = refModelIndexes.size();
         if (!isNullingExecOrderValid) {
-            // model-order fallback: outermost nulling join after the highest referenced model index
-            // (refModelIndexes is sorted ascending, so the last entry is the highest)
-            return nullingAnchorByModelPos.getQuick(refModelIndexes.getQuick(n - 1));
+            // refModelIndexes is sorted ascending, so the last entry is the highest
+            return refModelIndexes.getQuick(n - 1);
         }
         int maxExecPos = -1;
         int lastReferencedModelIndex = -1;
@@ -7846,7 +12474,7 @@ public class SqlOptimiser implements Mutable {
                 lastReferencedModelIndex = modelIndex;
             }
         }
-        return nullingAnchorByModelPos.getQuick(lastReferencedModelIndex);
+        return lastReferencedModelIndex;
     }
 
     private CharSequence lateralCountCarrierAliasForRef(CharSequence token, IQueryModel translatingModel, IQueryModel baseModel) {
@@ -7865,6 +12493,42 @@ public class SqlOptimiser implements Mutable {
     private ExpressionNode lateralCountTemplateForRef(CharSequence token, IQueryModel translatingModel, IQueryModel baseModel) {
         CharSequence alias = lateralCountCarrierAliasForRef(token, translatingModel, baseModel);
         return alias != null ? lateralCountTemplateMap.get(alias) : null;
+    }
+
+    // Adds a link between two models that a key or a deferred edge links to the lists of both, see
+    // fromModelLinkHeads. A link that reaches a model that model 0 does not wait for has no effect, as
+    // runFromModelFirst places only the models that model 0 waits for.
+    private void linkFromModelAncestors(int index, int otherIndex) {
+        if (index != otherIndex) {
+            fromModelLinkReads += 2;
+            fromModelLinks.add(otherIndex);
+            fromModelLinks.add(fromModelLinkHeads.getQuick(index));
+            fromModelLinkHeads.setQuick(index, fromModelLinks.size() - 2);
+            fromModelLinks.add(index);
+            fromModelLinks.add(fromModelLinkHeads.getQuick(otherIndex));
+            fromModelLinkHeads.setQuick(otherIndex, fromModelLinks.size() - 2);
+        }
+    }
+
+    // Links the emitted clauses that no other ordering edge links. Left unlinked, such a clause leaves
+    // doReorderTables unable to order the level. A clause that processEmittedJoinClauses merges into the
+    // slave's context later can replace the lone clause, and mergeContexts then drops the lone clause's
+    // model from the slave's parents. mergeContexts unlinks the edge of a key it drops, but this edge does
+    // not exist yet, so it stays unlinked here: doReorderTables counts every dependency against the
+    // parents of the slave, and the edge would let the slave run before the model of the replacing
+    // clause. The level still gets the order check of validateNonEquiNullingJoinOrder.
+    private void linkLoneEmittedClauses(IQueryModel parent) {
+        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+        for (int i = 0, n = loneEmittedClauseEdges.size(); i < n; i += 2) {
+            final int parentIndex = loneEmittedClauseEdges.getQuick(i);
+            final int slaveIndex = loneEmittedClauseEdges.getQuick(i + 1);
+            if (!isOrderingDependent(joinModels, parentIndex, slaveIndex)) {
+                if (isOrderingParent(joinModels, slaveIndex, parentIndex)) {
+                    linkDependencies(parent, parentIndex, slaveIndex);
+                }
+                hasLinkedLoneEmittedClause |= hasNonEquiNullingJoin;
+            }
+        }
     }
 
     // Walks only the nested-model chain (not join models) because named windows are defined
@@ -7891,6 +12555,38 @@ public class SqlOptimiser implements Mutable {
         return nextLiteral(characterStoreEntry.toImmutable());
     }
 
+    // Builds the filter for an equality derived from two merged join keys or demoted from a
+    // conflicting join key. Known mixed TIMESTAMP/TIMESTAMP_NS pairs emit __timestamp_key_eq()
+    // directly. When either column type is unresolved here (virtual expression, GROUP BY
+    // aggregate, window function, nested sub-query, etc.) and the other is not a known
+    // non-timestamp, marks `=` with isJoinKeyEquality so FunctionParser dispatches mixed
+    // TIMESTAMP/TIMESTAMP_NS pairs to EqTimestampKeyFunctionFactory once RecordMetadata types are
+    // resolved, while keeping plain `=` (and JIT) for all other types.
+    private ExpressionNode makeJoinKeyEquality(
+            IQueryModel aModel,
+            CharSequence aName,
+            ExpressionNode ao,
+            IQueryModel bModel,
+            CharSequence bName,
+            ExpressionNode bo
+    ) {
+        final int aType = getQueryColumnType(aModel, getModelColumn(aModel, aName));
+        final int bType = getQueryColumnType(bModel, getModelColumn(bModel, bName));
+        if (ColumnType.isTimestamp(aType) && ColumnType.isTimestamp(bType) && aType != bType) {
+            return makeTimestampKeyEquality(ao, bo);
+        }
+        final ExpressionNode node = makeOperation(
+                "=",
+                ExpressionNode.deepClone(expressionNodePool, ao),
+                ExpressionNode.deepClone(expressionNodePool, bo)
+        );
+        if ((aType < 0 && (bType < 0 || ColumnType.isTimestamp(bType)))
+                || (bType < 0 && ColumnType.isTimestamp(aType))) {
+            node.isJoinKeyEquality = true;
+        }
+        return node;
+    }
+
     private ExpressionNode makeModelAlias(CharSequence modelAlias, ExpressionNode node) {
         CharacterStoreEntry characterStoreEntry = characterStore.newEntry();
         characterStoreEntry.put(modelAlias).put('.').put(node.token);
@@ -7906,6 +12602,25 @@ public class SqlOptimiser implements Mutable {
         node.lhs = lhs;
         node.rhs = rhs;
         return node;
+    }
+
+    // Makes the filter that keeps the rows whose TIMESTAMP and TIMESTAMP_NS key columns ao and bo match as
+    // join keys, see EqTimestampKeyFunctionFactory. The join context keeps ao and bo as keys, and the
+    // filter push-down rewrites its nodes in place, so the filter gets its own copies.
+    private ExpressionNode makeTimestampKeyEquality(ExpressionNode ao, ExpressionNode bo) {
+        final ExpressionNode node = expressionNodePool.next().of(FUNCTION, EqTimestampKeyFunctionFactory.NAME, 0, ao.position);
+        node.paramCount = 2;
+        node.lhs = ExpressionNode.deepClone(expressionNodePool, ao);
+        node.rhs = ExpressionNode.deepClone(expressionNodePool, bo);
+        return node;
+    }
+
+    // Marks the models that a key or a deferred edge links to the model that runFromModelFirst placed.
+    private void markLinkedToPlaced(int index) {
+        for (int link = fromModelLinkHeads.getQuick(index); link != -1; link = fromModelLinks.getQuick(link + 1)) {
+            fromModelLinkReads++;
+            fromModelLinkedToPlaced.setQuick(fromModelLinks.getQuick(link), true);
+        }
     }
 
     /**
@@ -7983,6 +12698,51 @@ public class SqlOptimiser implements Mutable {
         return hasMaterializedCount;
     }
 
+    // Returns true when pushing a transitive constant equality from sourceModel.sourceName onto
+    // targetModel.targetName could cross a TIMESTAMP / TIMESTAMP_NS boundary.
+    // Fast path: if either side is a known non-timestamp column (excluding untyped NULL), no mixed
+    // timestamp join is possible (SqlCodeGenerator rejects mismatched non-timestamp joins). Otherwise,
+    // recursively resolve computed columns (multi-level virtual, GROUP BY / SAMPLE BY, window,
+    // WINDOW/HORIZON JOIN, set operations) with per-query memoisation via FunctionParser, and fail
+    // closed if precision equality still cannot be proved.
+    private boolean mayBeTimestampPrecisionMismatch(
+            IQueryModel sourceModel,
+            CharSequence sourceName,
+            IQueryModel targetModel,
+            CharSequence targetName
+    ) {
+        final QueryColumn sourceCol = getModelColumn(sourceModel, sourceName);
+        int sourceType = sourceModel.getUnionModel() != null ? -1 : getQueryColumnType(sourceModel, sourceCol);
+        if (isKnownNonTimestamp(sourceType)) {
+            return false;
+        }
+        final QueryColumn targetCol = getModelColumn(targetModel, targetName);
+        int targetType = targetModel.getUnionModel() != null ? -1 : getQueryColumnType(targetModel, targetCol);
+        if (isKnownNonTimestamp(targetType)) {
+            return false;
+        }
+        if (sourceType >= 0 && targetType >= 0 && sourceType != ColumnType.NULL && targetType != ColumnType.NULL) {
+            return sourceType != targetType;
+        }
+        if (sourceType < 0) {
+            sourceType = resolveComputedQueryColumnType(sourceModel, sourceCol);
+            if (isKnownNonTimestamp(sourceType)) {
+                return false;
+            }
+        }
+        if (targetType < 0) {
+            targetType = resolveComputedQueryColumnType(targetModel, targetCol);
+            if (isKnownNonTimestamp(targetType)) {
+                return false;
+            }
+        }
+        return sourceType < 0
+                || targetType < 0
+                || sourceType == ColumnType.NULL
+                || targetType == ColumnType.NULL
+                || sourceType != targetType;
+    }
+
     private void mergeConstIntoPostJoinWhereClause(IQueryModel model) {
         ExpressionNode constWhere = model.getConstWhereClause();
         if (constWhere == null) {
@@ -8044,11 +12804,17 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
-    private JoinContext mergeContexts(IQueryModel parent, JoinContext a, JoinContext b) {
+    private JoinContext mergeContexts(IQueryModel parent, JoinContext a, JoinContext b, boolean isEmittedClause) {
         assert a.slaveIndex == b.slaveIndex;
 
         deletedContexts.clear();
         JoinContext r = contextPool.next();
+        // HORIZON JOIN keeps both key pairs of an implied equality between two master columns, see
+        // addFilterOrEmitJoin(), so a merge with the key pair that shares the slave column of a new key
+        // pair changes nothing. The key pair that shares the master column turns the implied slave
+        // equality into the slave filter and leaves one key pair, so HORIZON JOIN merges with it first,
+        // whatever the order of the ON clause conjuncts.
+        final boolean isHorizonJoin = parent.getJoinModels().getQuick(a.slaveIndex).getJoinType() == IQueryModel.JOIN_HORIZON;
         // check if we are merging a.x = b.x to a.y = b.y
         // or a.x = b.x to a.x = b.y, e.g., one of the columns in the same table
         for (int i = 0, n = b.aNames.size(); i < n; i++) {
@@ -8060,39 +12826,8 @@ public class SqlOptimiser implements Mutable {
             int bbi = b.bIndexes.getQuick(i);
             ExpressionNode bbo = b.bNodes.getQuick(i);
 
-            for (int k = 0, z = a.aNames.size(); k < z; k++) {
-                final CharSequence aan = a.aNames.getQuick(k);
-                final int aai = a.aIndexes.getQuick(k);
-                final ExpressionNode aao = a.aNodes.getQuick(k);
-                final CharSequence abn = a.bNames.getQuick(k);
-                final int abi = a.bIndexes.getQuick(k);
-                final ExpressionNode abo = a.bNodes.getQuick(k);
-
-                if (aai == bai && Chars.equals(aan, ban)) {
-                    // a.x = ?.x
-                    //  |     ?
-                    // a.x = ?.y
-                    addFilterOrEmitJoin(parent, k, abi, abn, abo, bbi, bbn, bbo);
-                    break;
-                } else if (abi == bai && Chars.equals(abn, ban)) {
-                    // a.y = b.x
-                    //    /
-                    // b.x = a.x
-                    addFilterOrEmitJoin(parent, k, aai, aan, aao, bbi, bbn, bbo);
-                    break;
-                } else if (aai == bbi && Chars.equals(aan, bbn)) {
-                    // a.x = b.x
-                    //     \
-                    // b.y = a.x
-                    addFilterOrEmitJoin(parent, k, abi, abn, abo, bai, ban, bao);
-                    break;
-                } else if (abi == bbi && Chars.equals(abn, bbn)) {
-                    // a.x = b.x
-                    //        |
-                    // a.y = b.x
-                    addFilterOrEmitJoin(parent, k, aai, aan, aao, bai, ban, bao);
-                    break;
-                }
+            if (!isHorizonJoin || !mergeKeySharingColumn(parent, a, bai, ban, bao, bbi, bbn, bbo, isEmittedClause, true)) {
+                mergeKeySharingColumn(parent, a, bai, ban, bao, bbi, bbn, bbo, isEmittedClause, false);
             }
             r.aIndexes.add(bai);
             r.aNames.add(ban);
@@ -8142,6 +12877,60 @@ public class SqlOptimiser implements Mutable {
         return r;
     }
 
+    // Merges the key pair bai.ban = bbi.bbn with the first key pair of context a that shares a column
+    // with it, see addFilterOrEmitJoin(). With isMasterColumnOnly, a shared column of the slave of a
+    // does not count. Returns true when the key pair merged.
+    private boolean mergeKeySharingColumn(
+            IQueryModel parent,
+            JoinContext a,
+            int bai,
+            CharSequence ban,
+            ExpressionNode bao,
+            int bbi,
+            CharSequence bbn,
+            ExpressionNode bbo,
+            boolean isEmittedClause,
+            boolean isMasterColumnOnly
+    ) {
+        for (int k = 0, z = a.aNames.size(); k < z; k++) {
+            final CharSequence aan = a.aNames.getQuick(k);
+            final int aai = a.aIndexes.getQuick(k);
+            final ExpressionNode aao = a.aNodes.getQuick(k);
+            final CharSequence abn = a.bNames.getQuick(k);
+            final int abi = a.bIndexes.getQuick(k);
+            final ExpressionNode abo = a.bNodes.getQuick(k);
+            final boolean isAaCounted = !isMasterColumnOnly || aai != a.slaveIndex;
+            final boolean isAbCounted = !isMasterColumnOnly || abi != a.slaveIndex;
+
+            if (isAaCounted && aai == bai && Chars.equals(aan, ban)) {
+                // a.x = ?.x
+                //  |     ?
+                // a.x = ?.y
+                addFilterOrEmitJoin(parent, k, abi, abn, abo, bbi, bbn, bbo, a.slaveIndex, isEmittedClause);
+                return true;
+            } else if (isAbCounted && abi == bai && Chars.equals(abn, ban)) {
+                // a.y = b.x
+                //    /
+                // b.x = a.x
+                addFilterOrEmitJoin(parent, k, aai, aan, aao, bbi, bbn, bbo, a.slaveIndex, isEmittedClause);
+                return true;
+            } else if (isAaCounted && aai == bbi && Chars.equals(aan, bbn)) {
+                // a.x = b.x
+                //     \
+                // b.y = a.x
+                addFilterOrEmitJoin(parent, k, abi, abn, abo, bai, ban, bao, a.slaveIndex, isEmittedClause);
+                return true;
+            } else if (isAbCounted && abi == bbi && Chars.equals(abn, bbn)) {
+                // a.x = b.x
+                //        |
+                // a.y = b.x
+                addFilterOrEmitJoin(parent, k, aai, aan, aao, bai, ban, bao, a.slaveIndex, isEmittedClause);
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void mergeWindowSpec(WindowExpression child, WindowExpression base) {
         // SQL standard merge rules:
         // PARTITION BY: child must not have its own (enforced by parser) — copy from base
@@ -8178,10 +12967,25 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
-    private int modelOnJoinIndexAfterNullingBoundary(ExpressionNode node) {
+    private int modelOnJoinIndexAfterNullingBoundary(ExpressionNode node, IntHashSet refs) {
         for (int i = 0, n = tempExprs.size(); i < n; i++) {
             if (tempExprs.getQuick(i) == node) {
                 final int sourceIndex = tempIntList.getQuick(2 * i);
+                if (isNullingExecOrderValid && refs.size() > 1) {
+                    // a multi-model conjunct: the boundary follows the last referenced model to execute
+                    final int originIndex = tempIntList.getQuick(2 * i + 1);
+                    int lastExecPos = -1;
+                    for (int j = 0, m = refs.size(); j < m; j++) {
+                        lastExecPos = Math.max(lastExecPos, nullingExecPosByModel.getQuick(refs.get(j)));
+                    }
+                    final int boundaryModelIndex = nullingAnchorByExecPos.getQuick(lastExecPos);
+                    final int boundaryExecPos = boundaryModelIndex > -1
+                            ? nullingExecPosByModel.getQuick(boundaryModelIndex)
+                            : -1;
+                    return boundaryExecPos >= 0 && boundaryExecPos < nullingExecPosByModel.getQuick(originIndex)
+                            ? originIndex
+                            : -1;
+                }
                 if (isNullingExecOrderValid) {
                     final int boundaryModelIndex = nullingAnchorByExecPos.getQuick(nullingExecPosByModel.getQuick(sourceIndex));
                     final int boundaryExecPos = boundaryModelIndex > -1
@@ -8403,171 +13207,216 @@ public class SqlOptimiser implements Mutable {
 
             final int n = nodes.size();
             if (n > 0) {
-                // refresh the per-level anchors; this traversal is separate from optimiseJoins
-                precomputeNullingJoinAnchors(model);
-                for (int i = 0; i < n; i++) {
-                    final ExpressionNode node = nodes.getQuick(i);
-                    // collect table references this where clause element
-                    literalCollectorAIndexes.clear();
-                    literalCollectorANames.clear();
-                    literalCollector.withModel(model);
-                    literalCollector.resetCounts();
-                    traversalAlgo.traverse(node, literalCollector.lhs());
+                final boolean indexed = model.getJoinModels().size() > 1;
+                if (indexed) {
+                    joinModelNameIndex.begin(model);
+                }
+                try {
+                    // refresh the per-level anchors; this traversal is separate from optimiseJoins
+                    precomputeNullingJoinAnchors(model);
+                    collectScanFilterCopyCandidates(model, nodes, sqlExecutionContext);
+                    for (int i = 0; i < n; i++) {
+                        ExpressionNode node = nodes.getQuick(i);
+                        // collect table references this where clause element
+                        literalCollectorAIndexes.clear();
+                        literalCollectorANames.clear();
+                        literalCollector.withModel(model);
+                        literalCollector.resetCounts();
+                        traversalAlgo.traverse(node, literalCollector.lhs());
 
-                    tempIntList.clear();
-                    for (int j = 0; j < literalCollectorAIndexes.size(); j++) {
-                        int tableExpressionReference = literalCollectorAIndexes.get(j);
-                        int position = tempIntList.binarySearchUniqueList(tableExpressionReference);
-                        if (position < 0) {
-                            tempIntList.insert(-(position + 1), tableExpressionReference);
-                        }
-                    }
-
-                    int distinctIndexes = tempIntList.size();
-
-                    // at this point, we must not have constant conditions in where clause
-                    // this could be either referencing constant of a sub-query
-                    if (literalCollectorAIndexes.size() == 0) {
-                        // keep condition with this model
-                        addWhereNode(model, node);
-                        continue;
-                    } else if (distinctIndexes > 1) {
-                        // A multi-table WHERE predicate must stay above any later master-nulling join
-                        // that NULL-extends a referenced table; anchoring at the highest referenced
-                        // model index would leak its NULL-master rows. Re-anchor in execution order.
-                        // An ON conjunct gates its own join, which runs first, so it stays put.
-                        int anchorIndex = tempIntList.get(distinctIndexes - 1);
-                        if (!node.innerPredicate) {
-                            final int nullingIndex = lastNullingJoinAfterReferencedTables(tempIntList);
-                            if (nullingIndex > -1) {
-                                anchorIndex = nullingIndex;
+                        tempIntList.clear();
+                        for (int j = 0; j < literalCollectorAIndexes.size(); j++) {
+                            int tableExpressionReference = literalCollectorAIndexes.get(j);
+                            int position = tempIntList.binarySearchUniqueList(tableExpressionReference);
+                            if (position < 0) {
+                                tempIntList.insert(-(position + 1), tableExpressionReference);
                             }
                         }
-                        final IQueryModel m = model.getJoinModels().get(anchorIndex);
-                        m.setPostJoinWhereClause(concatFilters(configuration.getCairoSqlLegacyOperatorPrecedence(), expressionNodePool, m.getPostJoinWhereClause(), nodes.getQuick(i)));
-                        continue;
-                    }
 
-                    // by now all where clause must reference single table only and all column references have to be valid,
-                    // they would have been rewritten and validated as join analysis stage
-                    final int tableIndex = literalCollectorAIndexes.get(0);
-                    final IQueryModel parent = model.getJoinModels().getQuick(tableIndex);
+                        int distinctIndexes = tempIntList.size();
 
-                    // Do not move where clauses inside outer join models because that'd change result,
-                    // except into the preserved right side of a RIGHT OUTER join
-                    int joinType = parent.getJoinType();
-                    if (tableIndex > 0 && !isWherePushableBelowJoin(joinType, node)) {
-                        // A WHERE predicate on a barrier-joined table must still stay above a LATER
-                        // master-nulling join that NULL-extends that table; anchoring at the table's
-                        // own barrier join would leak the downstream NULL-master rows. An ON conjunct
-                        // gates its own join, which runs first, so it pushes as usual.
+                        // at this point, we must not have constant conditions in where clause
+                        // this could be either referencing constant of a sub-query
+                        if (literalCollectorAIndexes.size() == 0) {
+                            // keep condition with this model
+                            addWhereNode(model, node);
+                            continue;
+                        } else if (distinctIndexes > 1) {
+                            // A multi-table predicate can only run once every table it references has
+                            // joined, so anchor it at the referenced table that joins last in execution
+                            // order. optimiseJoins may reorder the level, so the highest referenced model
+                            // index can join before another referenced table, or even run first.
+                            // A WHERE predicate must also stay above any later master-nulling join that
+                            // NULL-extends a referenced table, or it would leak its NULL-master rows.
+                            // An ON conjunct gates its own join, which runs first, so it stays put.
+                            int anchorIndex = lastReferencedModelInExecOrder(tempIntList);
+                            if (!node.innerPredicate) {
+                                final int nullingIndex = lastNullingJoinAfterReferencedTables(tempIntList);
+                                if (nullingIndex > -1) {
+                                    anchorIndex = nullingIndex;
+                                }
+                            }
+                            final IQueryModel m = model.getJoinModels().get(anchorIndex);
+                            m.setPostJoinWhereClause(concatFilters(configuration.getCairoSqlLegacyOperatorPrecedence(), expressionNodePool, m.getPostJoinWhereClause(), nodes.getQuick(i)));
+                            continue;
+                        }
+
+                        // by now all where clause must reference single table only and all column references have to be valid,
+                        // they would have been rewritten and validated as join analysis stage
+                        final int tableIndex = literalCollectorAIndexes.get(0);
+                        final IQueryModel parent = model.getJoinModels().getQuick(tableIndex);
+
+                        // Do not move where clauses inside outer join models because that'd change result,
+                        // except into the preserved right side of a RIGHT OUTER join
+                        if (tableIndex > 0 && !isWherePushableBelowJoin(parent, node)) {
+                            // A WHERE predicate on a barrier-joined table must still stay above a LATER
+                            // master-nulling join that NULL-extends that table; anchoring at the table's
+                            // own barrier join would leak the downstream NULL-master rows. An ON conjunct
+                            // gates its own join, which runs first, so it pushes as usual.
+                            final int nullingJoinIndex = node.innerPredicate ? -1 : masterNullingJoinIndexInOrder(tableIndex);
+                            final int anchorIndex = nullingJoinIndex >= 0 ? nullingJoinIndex : tableIndex;
+                            final IQueryModel joinModel = model.getJoinModels().getQuick(anchorIndex);
+                            joinModel.setPostJoinWhereClause(concatFilters(configuration.getCairoSqlLegacyOperatorPrecedence(), expressionNodePool, joinModel.getPostJoinWhereClause(), node));
+                            continue;
+                        }
+
+                        // A master WHERE predicate (not an inner-join ON conjunct that was pushed here)
+                        // must stay post-join when a downstream nulling join NULL-extends the master;
+                        // anchor it in execution order so a later nulling join cannot re-leak NULL rows.
                         final int nullingJoinIndex = node.innerPredicate ? -1 : masterNullingJoinIndexInOrder(tableIndex);
-                        final int anchorIndex = nullingJoinIndex >= 0 ? nullingJoinIndex : tableIndex;
-                        final IQueryModel joinModel = model.getJoinModels().getQuick(anchorIndex);
-                        joinModel.setPostJoinWhereClause(concatFilters(configuration.getCairoSqlLegacyOperatorPrecedence(), expressionNodePool, joinModel.getPostJoinWhereClause(), node));
-                        continue;
-                    }
-
-                    // A master WHERE predicate (not an inner-join ON conjunct that was pushed here)
-                    // must stay post-join when a downstream nulling join NULL-extends the master;
-                    // anchor it in execution order so a later nulling join cannot re-leak NULL rows.
-                    final int nullingJoinIndex = node.innerPredicate ? -1 : masterNullingJoinIndexInOrder(tableIndex);
-                    if (nullingJoinIndex >= 0) {
-                        addPostJoinWhereClause(model.getJoinModels().getQuick(nullingJoinIndex), node);
-                        continue;
-                    }
-
-                    final IQueryModel nested = parent.getNestedModel();
-
-                    // Detect if the parent's timestamp column is derived from a dateadd expression
-                    // on the nested model's timestamp. This enables timestamp predicate pushdown with offset.
-                    if (nested != null && nested.isOptimisable() && !parent.hasTimestampOffset()) {
-                        detectTimestampOffset(parent, nested);
-                    }
-
-                    if (nested != null && nested.isOptimisable() && !nested.hasSharedRefs() && nested.getUnionModel() != null) {
-                        // try pushing into each union branch; keep at parent only if some branch wasn't covered
-                        if (!tryPushFilterIntoSetOperationBranches(node, parent, nested)) {
-                            addWhereNode(parent, node);
-                        }
-                    } else if (nested == null
-                            || !nested.isOptimisable()
-                            || nested.hasSharedRefs()
-                            || (nested.getLatestBy().size() > 0 && node != latestKeySelector)
-                            || nested.getLimitLo() != null
-                            || nested.getLimitHi() != null
-                            // Preserve the lone internal keep predicate for row-selecting fusion.
-                            // Outer predicates filter the selected rows at the parent instead.
-                            || isSubsampleKeepFilter(nested)
-                            || (nested.hasGroupingSets() && !isRepeatableGroupingSetsPredicate(node))
-                            || !isGroupingSetsPushdownSafe(nested, node, parent.getAliasToColumnNameMap())
-                            || (nested.getSampleBy() != null && !canPushToSampleBy(nested, literalCollectorANames))
-                    ) {
-                        // there is no nested model for this table, keep where clause element with this model
-                        addWhereNode(parent, node);
-                    } else {
-                        // now that we have identified sub-query we have to rewrite our where clause
-                        // to potentially replace all column references with actual literals used inside
-                        // sub-query, for example:
-                        // (select a x, b from T) where x = 10
-                        // we can't move "x" inside sub-query because it is not a field.
-                        // Instead, we have to translate "x" to actual column expression, which is "a":
-                        // select a x, b from T where a = 10
-
-                        // because we are rewriting SqlNode in-place we need to make sure that
-                        // none of expression literals reference non-literals in nested query, e.g.
-                        // (select a+b x from T) where x > 10
-                        // does not warrant inlining of "x > 10" because "x" is not a column
-                        //
-                        // at this step we would throw exception if one of our literals hits non-literal
-                        // in sub-query
-
-                        try {
-                            final boolean isLatestKeyPushdown = node == latestKeySelector && nested.getLatestBy().size() > 0;
-                            final ExpressionNode pushedNode = isLatestKeyPushdown
-                                    ? deepClone(expressionNodePool, node)
-                                    : node;
-                            traversalAlgo.traverse(pushedNode, literalCheckingVisitor.of(parent.getAliasToColumnMap()));
-
-                            // go ahead and rewrite expression
-                            traversalAlgo.traverse(pushedNode, literalRewritingVisitor.of(parent.getAliasToColumnNameMap()));
-
-                            // whenever nested model has explicitly defined columns it must also
-                            // have its own nested model, where we assign new "where" clauses
-                            if (isLatestKeyPushdown && SqlUtil.getEqualsOrColumn(pushedNode, sqlNodeStack) != null) {
-                                SqlUtil.rewriteEqualsOrToIn(pushedNode, sqlNodeStack);
+                        if (nullingJoinIndex >= 0) {
+                            addPostJoinWhereClause(model.getJoinModels().getQuick(nullingJoinIndex), node);
+                            if (!scanFilterCopyCandidates.contains(i)) {
+                                continue;
                             }
-                            pushedNode.innerPredicate = false;
-                            addWhereNode(nested, pushedNode);
-                            // the predicate just landed on a nested join sub-query whose join
-                            // optimisation already ran, so re-derive transitive constant filters to
-                            // let the constant reach the slave scans (e.g. a view wrapping LEFT JOINs)
-                            deriveTransitiveFiltersFromPushedPredicate(nested, pushedNode, sqlExecutionContext);
-                            // we do not have to deal with "union" models here
-                            // because "where" clause is made to apply to the result of the union
-                        } catch (NonLiteralException ignore) {
-                            // Check if this is a timestamp predicate on a model with timestamp offset.
-                            // If so, we can still push it down by wrapping it in and_offset.
-                            // But only if the predicate references only the timestamp alias.
-                            CharSequence timestampCol = getTimestampColumnForPushdown(parent);
-                            if (parent.hasTimestampOffset()
-                                    && isTimestampPredicate(node, parent)
-                                    && referencesOnlyTimestampAlias(node, parent)
-                                    && isStaticTimestampPredicate(node)
-                                    && !containsDisallowedFunction(node, timestampCol)) {
-                                // Rewrite column references from virtual timestamp to source column
-                                rewriteTimestampColumnForOffset(node, parent);
-                                // Wrap in and_offset and push to nested model
-                                ExpressionNode wrapped = wrapInAndOffset(node, parent);
-                                addWhereNode(nested, wrapped);
+                            if (scanFilteredTables.contains(tableIndex)) {
+                                // A copy filters the table before the join, and moves into its sub-query as any
+                                // other conjunct of the table does. The table carries no LATEST ON of its own:
+                                // only the first table of a level does, assignFilters leaves no WHERE conjunct of
+                                // a NULL-extended table in the WHERE of its level, and this method moves a WHERE
+                                // conjunct into a level that carries LATEST ON only when the level joins no table,
+                                // see getLatestKeySelector().
+                                assert parent.getLatestBy().size() == 0;
+                                final ExpressionNode copy = copyConjunctBeforeNullingJoin(
+                                        node,
+                                        scanFilterCopyKind(model, tableIndex, nullingJoinIndex),
+                                        nullingExecPosByModel.getQuick(tableIndex)
+                                );
+                                if (scanFilterNullRejectorByTable.get(tableIndex) == i) {
+                                    addNullExtensionFilters(model, tableIndex, nullingJoinIndex, node);
+                                }
+                                node = copy;
+                            } else if (conditionalScanFilteredTables.contains(tableIndex)) {
+                                addConditionalNullExtensionFilters(model, tableIndex, nullingJoinIndex, node);
+                                addConditionalScanFilter(
+                                        parent,
+                                        copyConjunctBeforeNullingJoin(node, scanFilterCopyKind(model, tableIndex, nullingJoinIndex), -1)
+                                );
+                                continue;
                             } else {
-                                // keep node where it is
+                                continue;
+                            }
+                        }
+
+                        final IQueryModel nested = parent.getNestedModel();
+
+                        // Detect if the parent's timestamp column is derived from a dateadd expression
+                        // on the nested model's timestamp. This enables timestamp predicate pushdown with offset.
+                        if (nested != null && nested.isOptimisable() && !parent.hasTimestampOffset()) {
+                            detectTimestampOffset(parent, nested);
+                        }
+
+                        if (nested != null && nested.isOptimisable() && !nested.hasSharedRefs() && nested.getUnionModel() != null) {
+                            // try pushing into each union branch; keep at parent only if some branch wasn't covered
+                            if (!tryPushFilterIntoSetOperationBranches(node, parent, nested)) {
                                 addWhereNode(parent, node);
                             }
+                        } else if (nested == null
+                                || !nested.isOptimisable()
+                                || nested.hasSharedRefs()
+                                || (nested.getLatestBy().size() > 0 && node != latestKeySelector)
+                                || nested.getLimitLo() != null
+                                || nested.getLimitHi() != null
+                                // Preserve the lone internal keep predicate for row-selecting fusion.
+                                // Outer predicates filter the selected rows at the parent instead.
+                                || isSubsampleKeepFilter(nested)
+                                || (nested.hasGroupingSets() && !isRepeatableGroupingSetsPredicate(node))
+                                || !isGroupingSetsPushdownSafe(nested, node, parent.getAliasToColumnNameMap())
+                                || (nested.getSampleBy() != null && !canPushToSampleBy(nested, literalCollectorANames))
+                        ) {
+                            // there is no nested model for this table, keep where clause element with this model
+                            addWhereNode(parent, node);
+                        } else {
+                            // now that we have identified sub-query we have to rewrite our where clause
+                            // to potentially replace all column references with actual literals used inside
+                            // sub-query, for example:
+                            // (select a x, b from T) where x = 10
+                            // we can't move "x" inside sub-query because it is not a field.
+                            // Instead, we have to translate "x" to actual column expression, which is "a":
+                            // select a x, b from T where a = 10
+
+                            // because we are rewriting SqlNode in-place we need to make sure that
+                            // none of expression literals reference non-literals in nested query, e.g.
+                            // (select a+b x from T) where x > 10
+                            // does not warrant inlining of "x > 10" because "x" is not a column
+                            //
+                            // at this step we would throw exception if one of our literals hits non-literal
+                            // in sub-query
+
+                            try {
+                                final boolean isLatestKeyPushdown = node == latestKeySelector && nested.getLatestBy().size() > 0;
+                                final ExpressionNode pushedNode = isLatestKeyPushdown
+                                        ? deepClone(expressionNodePool, node)
+                                        : node;
+                                traversalAlgo.traverse(pushedNode, literalCheckingVisitor.of(parent.getAliasToColumnMap()));
+
+                                // go ahead and rewrite expression
+                                traversalAlgo.traverse(pushedNode, literalRewritingVisitor.of(parent.getAliasToColumnNameMap()));
+
+                                // whenever nested model has explicitly defined columns it must also
+                                // have its own nested model, where we assign new "where" clauses
+                                if (isLatestKeyPushdown && SqlUtil.getEqualsOrColumn(pushedNode, sqlNodeStack) != null) {
+                                    SqlUtil.rewriteEqualsOrToIn(pushedNode, sqlNodeStack);
+                                }
+                                pushedNode.innerPredicate = false;
+                                addWhereNode(nested, pushedNode);
+                                // the predicate just landed on a nested join sub-query whose join
+                                // optimisation already ran, so re-derive transitive constant filters to
+                                // let the constant reach the slave scans (e.g. a view wrapping LEFT JOINs)
+                                deriveTransitiveFiltersFromPushedPredicate(nested, pushedNode, sqlExecutionContext);
+                                // the derive pass recomputed the nulling-join anchors for nested; restore this
+                                // level's anchors, which the remaining conjuncts of the loop read
+                                precomputeNullingJoinAnchors(model);
+                                // we do not have to deal with "union" models here
+                                // because "where" clause is made to apply to the result of the union
+                            } catch (NonLiteralException ignore) {
+                                // Check if this is a timestamp predicate on a model with timestamp offset.
+                                // If so, we can still push it down by wrapping it in and_offset.
+                                // But only if the predicate references only the timestamp alias.
+                                CharSequence timestampCol = getTimestampColumnForPushdown(parent);
+                                if (parent.hasTimestampOffset()
+                                        && isTimestampPredicate(node, parent)
+                                        && referencesOnlyTimestampAlias(node, parent)
+                                        && isStaticTimestampPredicate(node)
+                                        && !containsDisallowedFunction(node, timestampCol)) {
+                                    // Rewrite column references from virtual timestamp to source column
+                                    rewriteTimestampColumnForOffset(node, parent);
+                                    // Wrap in and_offset and push to nested model
+                                    ExpressionNode wrapped = wrapInAndOffset(node, parent);
+                                    addWhereNode(nested, wrapped);
+                                } else {
+                                    // keep node where it is
+                                    addWhereNode(parent, node);
+                                }
+                            }
                         }
                     }
+                    model.getParsedWhere().clear();
+                } finally {
+                    if (indexed) {
+                        joinModelNameIndex.clear();
+                    }
                 }
-                model.getParsedWhere().clear();
             }
         }
 
@@ -8821,6 +13670,55 @@ public class SqlOptimiser implements Mutable {
         return nextLiteral(token, 0);
     }
 
+    // Returns the index of the model that doReorderTables runs next, or -1 when no model can run. A deferred
+    // model runs where the priority order would run it, unless the next model of orderingStack comes
+    // before the deferred model's run end and returns the same rows with the deferred model after it, see
+    // canRunBeforeDeferredModels: that model runs first. The priority order would run the deferred model once
+    // a model with a higher priority runs or is next, and from then on only such a model runs before it.
+    private int nextModelToRun(ObjList<IQueryModel> joinModels, boolean isPrioritised) {
+        if (deferredModels.size() > 0) {
+            // the deferred model with the lowest priority
+            int deferredPos = 0;
+            int deferredIndex = deferredModels.getQuick(0);
+            for (int i = 1, k = deferredModels.size(); i < k; i++) {
+                final int candidateIndex = deferredModels.getQuick(i);
+                if (getJoinModelPriority(candidateIndex) < getJoinModelPriority(deferredIndex)) {
+                    deferredIndex = candidateIndex;
+                    deferredPos = i;
+                }
+            }
+            boolean isDeferredNext = !orderingStack.notEmpty();
+            if (!isDeferredNext) {
+                final int nextPriority = orderingStack.peek();
+                if (nextPriority > getJoinModelPriority(deferredIndex) || deferralOverdue.getQuick(deferredIndex) == 1) {
+                    int runEnd = deferralRunEnds.getQuick(deferredIndex);
+                    if (runEnd == -1) {
+                        runEnd = crossCommutingJoinRunEnd(joinModels, getJoinModelPriority(deferredIndex), isPrioritised);
+                        deferralRunEnds.setQuick(deferredIndex, runEnd);
+                    }
+                    final int nextIndex = isPrioritised ? joinModelsByPriority.getQuick(nextPriority) : nextPriority;
+                    isDeferredNext = nextPriority >= runEnd || !canRunBeforeDeferredModels(joinModels, nextIndex);
+                }
+            }
+            if (isDeferredNext) {
+                deferredModels.removeIndex(deferredPos);
+                deferralStates.setQuick(deferredIndex, DEFERRAL_RAN);
+                if (hasJoinModelReaders) {
+                    for (int link = joinModelReaderHeads.getQuick(deferredIndex); link != -1; link = joinModelReaderLinks.getQuick(link + 1)) {
+                        final int readerIndex = joinModelReaderLinks.getQuick(link);
+                        joinModelUnrunDeferredReads.setQuick(readerIndex, joinModelUnrunDeferredReads.getQuick(readerIndex) - 1);
+                    }
+                }
+                return deferredIndex;
+            }
+        } else if (!orderingStack.notEmpty()) {
+            return -1;
+        }
+        // remove the node with the lowest priority from orderingStack
+        final int priority = orderingStack.poll();
+        return isPrioritised ? joinModelsByPriority.getQuick(priority) : priority;
+    }
+
     private boolean nonAggregateFunctionDependsOn(ExpressionNode node, ExpressionNode timestampNode) {
         if (timestampNode == null) {
             return false;
@@ -8917,6 +13815,52 @@ public class SqlOptimiser implements Mutable {
 
         ac.setRowsLo(rowsLo);
         ac.setRowsHi(rowsHi);
+    }
+
+    // Returns the index of the probe column of isFalseOnNullRow() that the literal reads, or -1 while the
+    // literal has none
+    private int nullProbeColumnIndex(CharSequence token) {
+        return nullProbeColumnIndexes.get(token);
+    }
+
+    private String nullProbeColumnName(int index) {
+        for (int i = nullProbeColumnNames.size(); i <= index; i++) {
+            nullProbeColumnNames.add(NULL_REJECTING_PROBE_COLUMN + i);
+        }
+        return nullProbeColumnNames.getQuick(index);
+    }
+
+    // Populates and returns the reusable scratch metadata for the probe columns of evaluateOnNullRow(),
+    // each of the type of the column that its literals name.
+    private GenericRecordMetadata nullProbeColumnsMetadata() {
+        clearNullProbeMetadata();
+        final GenericRecordMetadata metadata = nullProbeMetadata;
+        for (int i = 0, n = nullProbeColumnTypes.size(); i < n; i++) {
+            metadata.add(new TableColumnMetadata(
+                    nullProbeColumnName(i),
+                    nullProbeColumnTypes.getQuick(i),
+                    IndexType.NONE,
+                    0,
+                    false,
+                    null
+            ));
+        }
+        return metadata;
+    }
+
+    // Populates and returns the reusable scratch metadata for NULL_REJECTING_PROBE_COLUMN of the given type.
+    private GenericRecordMetadata nullProbeMetadata(int columnType) {
+        clearNullProbeMetadata();
+        final GenericRecordMetadata metadata = nullProbeMetadata;
+        metadata.add(new TableColumnMetadata(
+                NULL_REJECTING_PROBE_COLUMN,
+                columnType,
+                IndexType.NONE,
+                0,
+                false,
+                null
+        ));
+        return metadata;
     }
 
     private void openReaderAndEnumerateColumns(
@@ -9220,6 +14164,20 @@ public class SqlOptimiser implements Mutable {
             clearConstNameMaps();
             emittedJoinClauses = joinClausesSwap1;
             emittedJoinClauses.clear();
+            outerJoinExpressionParents.clear();
+            deferredInnerKeyEdges.clear();
+            deferredInnerKeyNodes.clear();
+            nullingPrefixBoundaries.clear();
+            outerJoinOrderingEdges.of(n);
+            joinModelPriorities.clear();
+            joinModelsByPriority.clear();
+            timeSeriesModelOnPredicates.clear();
+            timeSeriesModelOnPredicateIndexes.clear();
+            latestByImpliedEqualities.clear();
+            hasLinkedLoneEmittedClause = false;
+            hasJoinModelReaders = false;
+            loneEmittedClauseEdges.clear();
+            loneDeferredEmittedKeySlaves.clear();
 
             // for sake of clarity, "model" model is the first in the list of
             // joinModels, e.g. joinModels.get(0) == model
@@ -9229,33 +14187,56 @@ public class SqlOptimiser implements Mutable {
             // nestedModel, e.g. "where" clause is still null there as well
 
             ExpressionNode where = model.getWhereClause();
+            joinModelNameIndex.begin(model);
+            try {
+                collectNullRejectedJoins(model, where, sqlExecutionContext);
 
-            // clear where clause of model so that
-            // optimiser can assign there correct nodes
+                // clear where clause of model so that
+                // optimiser can assign there correct nodes
 
-            model.setWhereClause(null);
-            // seed the model-order anchors masterNullingJoinIndex reads in analyseEquals below (a
-            // RIGHT/FULL OUTER not yet homogenized into a CROSS variant is master-nulling either way)
-            precomputeNullingJoinAnchors(model);
-            // flag a non-equi RIGHT/FULL OUTER that will reorder past later tables; masterNullingJoinIndex
-            // (model order) cannot see that reorder, so analyseEquals defers single-table WHERE
-            // predicates to assignFilters when this is set
-            precomputeHasNonEquiNullingJoin(model);
-            processJoinConditions(model, where, false, model, -1);
+                model.setWhereClause(null);
+                qualifyOuterJoinOnNamesSharedWithLaterModels(model);
+                // seed the model-order anchors masterNullingJoinIndex reads in analyseEquals below (a
+                // RIGHT/FULL OUTER not yet homogenized into a CROSS variant is master-nulling either way)
+                precomputeNullingJoinAnchors(model);
+                // flag a non-equi RIGHT/FULL OUTER that will reorder past later tables; masterNullingJoinIndex
+                // (model order) cannot see that reorder, so analyseEquals defers single-table WHERE
+                // predicates to assignFilters when this is set
+                precomputeHasNonEquiNullingJoin(model);
+                collectNullRejectionConjuncts(model, where, sqlExecutionContext);
+                nullRejectionContext = sqlExecutionContext;
+                try {
+                    processJoinConditions(model, where, false, model, -1);
 
-            for (int i = 1; i < n; i++) {
-                processJoinConditions(model, joinModels.getQuick(i).getJoinCriteria(), true, joinModels.getQuick(i), i);
+                    for (int i = 1; i < n; i++) {
+                        processJoinConditions(model, joinModels.getQuick(i).getJoinCriteria(), true, joinModels.getQuick(i), i);
+                    }
+
+                    processEmittedJoinClauses(model);
+                    attachImpliedOuterJoinKeys(model);
+                } finally {
+                    nullRejectionContext = null;
+                    nullRejectionConjunctNodes.clear();
+                }
+                createImpliedDependencies(model);
+                homogenizeCrossJoins(model);
+                constrainDeferredInnerKeyParents(model);
+                constrainRightAndFullJoinsAfterPrefix(model);
+                constrainTimeSeriesJoinsAhead(model);
+                constrainJoinsAfterReorderedNullingJoins(model);
+                constrainOuterJoinsAfterExpressionParents(model);
+                linkLoneEmittedClauses(model);
+                reorderTables(model);
+                if (hasLinkedLoneEmittedClause) {
+                    validateNonEquiNullingJoinOrder(model);
+                }
+                assignFilters(model, sqlExecutionContext);
+                alignJoinClauses(model);
+                addTransitiveFilters(model, sqlExecutionContext);
+                mergeConstIntoPostJoinWhereClause(model);
+            } finally {
+                joinModelNameIndex.clear();
             }
-
-            processEmittedJoinClauses(model);
-            createImpliedDependencies(model);
-            homogenizeCrossJoins(model);
-            constrainJoinsAfterReorderedNullingJoins(model);
-            reorderTables(model);
-            assignFilters(model);
-            alignJoinClauses(model);
-            addTransitiveFilters(model, sqlExecutionContext);
-            mergeConstIntoPostJoinWhereClause(model);
         }
 
         for (int i = 0; i < n; i++) {
@@ -9362,6 +14343,72 @@ public class SqlOptimiser implements Mutable {
                     isTsOrderPushed ? OrderByMnemonic.ORDER_BY_REQUIRED : orderByMnemonic,
                     coveredDirectionForSibling
             );
+        }
+    }
+
+    // Types a computed column expression using FunctionParser over recursively resolved input column
+    // types. Window expressions push a minimal unpartitioned, unordered, default-frame WindowContext
+    // so aggregate/value/ranking window factories select their zero-allocation paths while resolving
+    // overloads and timestamp precision identically to SqlCodeGenerator. Non-window expressions push
+    // an empty WindowContext if an outer window context is active so they never resolve to window
+    // overloads. Any function allocated is always freed in finally.
+    private int parseComputedColumnType(
+            IQueryModel model,
+            QueryColumn column,
+            boolean isWindowColumn,
+            SqlExecutionContext executionContext,
+            int depth
+    ) {
+        final GenericRecordMetadata metadata = new GenericRecordMetadata();
+        if (!addVirtualColumnInputTypes(model, column.getAst(), metadata, true, depth)) {
+            return -1;
+        }
+        computedColumnTypeParses++;
+        Function function = null;
+        if (isWindowColumn) {
+            executionContext.pushWindowContext();
+            try {
+                executionContext.configureWindowContext(
+                        null, null, null,
+                        false, RecordCursorFactory.SCAN_DIRECTION_OTHER, 0,
+                        false, WindowExpression.FRAMING_RANGE,
+                        Long.MIN_VALUE, (char) 0, 0, 0,
+                        Long.MAX_VALUE, (char) 0, 0, 0,
+                        WindowExpression.EXCLUDE_NO_OTHERS, 0,
+                        -1, ColumnType.UNDEFINED,
+                        false, 0
+                );
+                function = functionParser.parseFunction(column.getAst(), metadata, executionContext);
+                if (!(function instanceof WindowFunction)) {
+                    return -1;
+                }
+                final int type = function.getType();
+                return type == ColumnType.CURSOR || ColumnType.isUndefined(type) ? -1 : type;
+            } catch (CairoException | ImplicitCastException | SqlException | UnsupportedOperationException e) {
+                return -1;
+            } finally {
+                Misc.free(function);
+                executionContext.popWindowContext();
+            }
+        }
+        final boolean pushedEmptyWindowContext = !executionContext.getWindowContext().isEmpty();
+        if (pushedEmptyWindowContext) {
+            executionContext.pushWindowContext();
+        }
+        try {
+            function = functionParser.parseFunction(column.getAst(), metadata, executionContext);
+            if (function instanceof WindowFunction) {
+                return -1;
+            }
+            final int type = function.getType();
+            return type == ColumnType.CURSOR || ColumnType.isUndefined(type) ? -1 : type;
+        } catch (CairoException | ImplicitCastException | SqlException | UnsupportedOperationException e) {
+            return -1;
+        } finally {
+            Misc.free(function);
+            if (pushedEmptyWindowContext) {
+                executionContext.popWindowContext();
+            }
         }
     }
 
@@ -9484,10 +14531,25 @@ public class SqlOptimiser implements Mutable {
         final int n = joinModels.size();
         nullingAnchorByModelPos.setAll(n, -1);
         int outermostNulling = -1;
+        lastSpliceJoinIndex = -1;
+        lastOuterKeyBlockerIndex = -1;
         for (int i = n - 1; i >= 0; i--) {
             nullingAnchorByModelPos.setQuick(i, outermostNulling);
-            if (outermostNulling < 0 && isMasterNullingJoinType(joinModels.getQuick(i).getJoinType())) {
+            final int joinType = joinModels.getQuick(i).getJoinType();
+            if (outermostNulling < 0 && isMasterNullingJoinType(joinType)) {
                 outermostNulling = i;
+            }
+            if (i > 0) {
+                switch (joinType) {
+                    case IQueryModel.JOIN_INNER, IQueryModel.JOIN_CROSS, IQueryModel.JOIN_LEFT_OUTER,
+                         IQueryModel.JOIN_RIGHT_OUTER, IQueryModel.JOIN_FULL_OUTER -> {
+                    }
+                    case IQueryModel.JOIN_SPLICE -> {
+                        lastSpliceJoinIndex = Math.max(lastSpliceJoinIndex, i);
+                        lastOuterKeyBlockerIndex = Math.max(lastOuterKeyBlockerIndex, i);
+                    }
+                    default -> lastOuterKeyBlockerIndex = Math.max(lastOuterKeyBlockerIndex, i);
+                }
             }
         }
 
@@ -9507,6 +14569,54 @@ public class SqlOptimiser implements Mutable {
                     nearestNullingModel = modelIndex;
                     if (outermostNullingModel < 0) {
                         outermostNullingModel = modelIndex;
+                    }
+                }
+            }
+        }
+    }
+
+    // Marks the deferred models of the level for doReorderTables when isDeferring, see isDeferredJoinModel,
+    // and counts for each model the deferred models that its ON clause reads. The markout_horizon hint does
+    // not keep a model in place: the RIGHT/FULL join that pins it returns rows out of timestamp order, so a
+    // markout join below that join spares the query no sort, and a time-series join written after the
+    // markout pair cannot read its timestamp. SqlCodeGenerator still builds the markout join when the order
+    // runs the CROSS join right after its master.
+    private void prepareDeferredModels(IQueryModel parent, boolean isDeferring) {
+        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+        final int n = joinModels.size();
+        deferredModels.clear();
+        deferralStates.setAll(n, DEFERRAL_NONE);
+        if (!isDeferring) {
+            return;
+        }
+        // a time-series join reads the designated timestamp of its master, which the first model to run
+        // gives, and a LATERAL or UNNEST join reads its master's rows, so neither lets the model that the
+        // query selects from run later
+        boolean isFromModelDeferrable = true;
+        for (int i = 1; i < n && isFromModelDeferrable; i++) {
+            final int joinType = joinModels.getQuick(i).getJoinType();
+            isFromModelDeferrable = joinType == IQueryModel.JOIN_INNER || joinType == IQueryModel.JOIN_CROSS
+                    || isLeftJoin(joinType) || joinType == IQueryModel.JOIN_RIGHT_OUTER || joinType == IQueryModel.JOIN_FULL_OUTER
+                    || joinType == IQueryModel.JOIN_CROSS_RIGHT || joinType == IQueryModel.JOIN_CROSS_FULL;
+        }
+        boolean hasDeferredModel = false;
+        for (int i = 0; i < n; i++) {
+            if (isDeferredJoinModel(joinModels, i, isFromModelDeferrable)) {
+                deferralStates.setQuick(i, DEFERRAL_PENDING);
+                hasDeferredModel = true;
+            }
+        }
+        if (hasDeferredModel) {
+            deferralOverdue.setAll(n, 0);
+            deferralRunEnds.setAll(n, -1);
+            if (hasJoinModelReaders) {
+                joinModelUnrunDeferredReads.setAll(n, 0);
+                for (int i = 0; i < n; i++) {
+                    if (deferralStates.getQuick(i) == DEFERRAL_PENDING) {
+                        for (int link = joinModelReaderHeads.getQuick(i); link != -1; link = joinModelReaderLinks.getQuick(link + 1)) {
+                            final int readerIndex = joinModelReaderLinks.getQuick(link);
+                            joinModelUnrunDeferredReads.setQuick(readerIndex, joinModelUnrunDeferredReads.getQuick(readerIndex) + 1);
+                        }
                     }
                 }
             }
@@ -9600,11 +14710,63 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
+    // Moves the time-series joins that constrainRightAndFullJoinsAfterPrefix runs ahead of the non-equi
+    // RIGHT/FULL join at boundaryIndex right before that join in the priority order, which is otherwise the
+    // written order. doReorderTables runs the model with the lowest priority among the models it can run
+    // next. In the written order, a model written between the outer join and these joins that does not
+    // wait for the outer join, such as a LEFT join keyed on the prefix, ran while the outer join waited for
+    // these joins, so ahead of it, and missed the rows that the outer join NULL-extends. Now the outer join
+    // and every model it waits for come before the other models written after it, so the outer join runs
+    // before them. The first boundary with such joins collects every time-series join after it, so its
+    // priorities hold for every later boundary too.
+    private void prioritiseTimeSeriesJoinsAhead(int n, int boundaryIndex, IntHashSet timeSeriesJoinsAhead) {
+        joinModelsByPriority.clear();
+        for (int i = 0; i < boundaryIndex; i++) {
+            joinModelsByPriority.add(i);
+        }
+        for (int i = boundaryIndex + 1; i < n; i++) {
+            if (timeSeriesJoinsAhead.contains(i)) {
+                joinModelsByPriority.add(i);
+            }
+        }
+        for (int i = boundaryIndex; i < n; i++) {
+            if (timeSeriesJoinsAhead.excludes(i)) {
+                joinModelsByPriority.add(i);
+            }
+        }
+        joinModelPriorities.setAll(n, -1);
+        for (int priority = 0; priority < n; priority++) {
+            joinModelPriorities.setQuick(joinModelsByPriority.getQuick(priority), priority);
+        }
+    }
+
     private void processEmittedJoinClauses(IQueryModel model) {
-        // pick up join clauses emitted at initial analysis stage
-        // as we merge contexts at this level no more clauses is to be emitted
-        for (int i = 0, k = emittedJoinClauses.size(); i < k; i++) {
-            addJoinContext(model, emittedJoinClauses.getQuick(i));
+        if (hasJoinBarrier(model)) {
+            // addFilterOrEmitJoin emits a clause only where it keeps the result of its INNER join: onto a
+            // join that is not a barrier, with no master-nulling join between it and the INNER join, unless
+            // later conjuncts drop the rows that the barrier and the master-nulling joins NULL-extend, see
+            // isNullExtensionRejected(). A clause attached to a model without a context leaves that model
+            // unlinked, and doReorderTables fails to order the level. linkLoneEmittedClauses links it once
+            // the other ordering edges are in place. The loop re-reads the size, because merging a clause
+            // can emit more.
+            for (int i = 0; i < emittedJoinClauses.size(); i++) {
+                final JoinContext jc = emittedJoinClauses.getQuick(i);
+                final JoinContext other = model.getJoinModels().getQuick(jc.slaveIndex).getJoinContext();
+                addJoinContext(model, jc, true);
+                if (other == null || other.slaveIndex == -1) {
+                    loneEmittedClauseEdges.add(jc.parents.get(0));
+                    loneEmittedClauseEdges.add(jc.slaveIndex);
+                }
+            }
+            return;
+        }
+        // Pick up join clauses that mergeContexts emitted during analysis. Merging an emitted
+        // clause into an existing context can emit more clauses, so the loop re-reads the size.
+        // addFilterOrEmitJoin gives every emitted clause exactly one parent.
+        for (int i = 0; i < emittedJoinClauses.size(); i++) {
+            final JoinContext jc = emittedJoinClauses.getQuick(i);
+            addJoinContext(model, jc, true);
+            linkDependencies(model, jc.parents.get(0), jc.slaveIndex);
         }
     }
 
@@ -9632,6 +14794,24 @@ public class SqlOptimiser implements Mutable {
                 final boolean isMovableInnerPredicate = joinOp != JOIN_OP_AND
                         && innerPredicate
                         && joinBarriers.excludes(joinModel.getJoinType());
+                // A conjunct that reads no table keeps or drops every row of its INNER join, as a filter of the
+                // joined table does, so the joined table takes it. assignFilters would give it to the level's
+                // constant filter, which also drops the rows that a RIGHT, FULL or SPLICE join written after the
+                // INNER join keeps. Without such a join, the constant filter empties the level without reading it.
+                if (isMovableInnerPredicate && masterNullingJoinIndex(joinIndex) > -1 && !hasJoinModelReference(parent, n)) {
+                    if (!isCompileTimeConstant(n) && isEffectivelyConstantExpression(n)) {
+                        // A bind variable or a function such as now() has one value per execution. The filter of
+                        // the joined table would test it on every row and could not compile to JIT, so
+                        // SqlCodeGenerator gates the joined table with it instead, see generateJoinedTableGate().
+                        joinModel.setConstWhereClause(concatFilters(configuration.getCairoSqlLegacyOperatorPrecedence(), expressionNodePool, joinModel.getConstWhereClause(), n));
+                    } else {
+                        // the filter folds a constant when it compiles, and tests a function such as
+                        // rnd_double() on every row
+                        addWhereNode(parent, joinIndex, n);
+                    }
+                    n = null;
+                    continue;
+                }
                 if (joinOp != JOIN_OP_AND && innerPredicate && joinIndex > 0
                         && joinModel.getJoinType() == IQueryModel.JOIN_HORIZON) {
                     tempIntHashSet.clear();
@@ -9648,7 +14828,7 @@ public class SqlOptimiser implements Mutable {
                     case JOIN_OP_EQUAL:
                         analyseEquals(parent, n, innerPredicate, joinModel, joinIndex);
                         if (isMovableInnerPredicate) {
-                            addModelOnPredicateFromCollectedIndexes(n, joinIndex);
+                            addModelOnPredicateFromCollectedIndexes(parent, n, joinIndex);
                         }
                         n = null;
                         break;
@@ -9662,7 +14842,7 @@ public class SqlOptimiser implements Mutable {
                         final boolean isJoinBarrier = joinBarriers.contains(joinModel.getJoinType());
                         analyseRegex(parent, n, innerPredicate, joinIndex < 0 || !isJoinBarrier, joinIndex);
                         if (isMovableInnerPredicate) {
-                            addModelOnPredicateFromCollectedIndexes(n, joinIndex);
+                            addModelOnPredicateFromCollectedIndexes(parent, n, joinIndex);
                         }
                         if (isJoinBarrier) {
                             addOuterJoinExpression(parent, joinModel, joinIndex, n);
@@ -9711,6 +14891,38 @@ public class SqlOptimiser implements Mutable {
         }
         // propagate to union model
         propagateHintsTo(targetModel.getUnionModel(), h);
+    }
+
+    private CharSequence propagateOrderByColumn(
+            IQueryModel m,
+            IQueryModel stopModel,
+            IQueryModel limitModel,
+            ExpressionNode orderBy,
+            CharSequence columnAlias
+    ) throws SqlException {
+        if (m == stopModel) {
+            return columnAlias;
+        }
+        final CharSequence nestedAlias = propagateOrderByColumn(m.getNestedModel(), stopModel, limitModel, orderBy, columnAlias);
+        final CharSequence alias;
+        if (m.getAliasToColumnMap().contains(nestedAlias)) {
+            alias = SqlUtil.createColumnAlias(
+                    characterStore,
+                    nestedAlias,
+                    -1,
+                    m.getAliasToColumnMap(),
+                    m.getAliasSequenceMap(),
+                    false
+            );
+            m.addBottomUpColumn(nextColumn(alias, nestedAlias));
+        } else {
+            alias = nestedAlias;
+            m.addBottomUpColumn(nextColumn(alias));
+        }
+        if (m == limitModel) {
+            orderBy.token = alias;
+        }
+        return alias;
     }
 
     private void propagateTopDownColumns(IQueryModel model, boolean allowColumnChange) {
@@ -9811,6 +15023,12 @@ public class SqlOptimiser implements Mutable {
                 emitLiteralsTopDown(postJoinWhere, model);
             }
 
+            final ExpressionNode conditionalPostJoinFilter = jm.getConditionalPostJoinFilter();
+            if (conditionalPostJoinFilter != null) {
+                emitLiteralsTopDown(conditionalPostJoinFilter, jm);
+                emitLiteralsTopDown(conditionalPostJoinFilter, model);
+            }
+
             final ExpressionNode leftJoinWhere = jm.getOuterJoinExpressionClause();
             if (leftJoinWhere != null) {
                 emitLiteralsTopDown(leftJoinWhere, jm);
@@ -9838,9 +15056,27 @@ public class SqlOptimiser implements Mutable {
             }
         }
 
+        // swapJoinOrder0 can move join keys onto model 0, which starts without a join context. The loop above
+        // starts at model 1, so emit these keys here too, or the scans of both key tables lack the key columns.
+        // A model without join models of its own is a join model of the outer level, whose loop emits its keys.
+        if (joinModels.size() > 1) {
+            final JoinContext modelJoinContext = model.getJoinContext();
+            if (modelJoinContext != null) {
+                for (int k = 0, z = modelJoinContext.aIndexes.size(); k < z; k++) {
+                    emitLiteralsTopDown(modelJoinContext.aNodes.getQuick(k), model);
+                    emitLiteralsTopDown(modelJoinContext.bNodes.getQuick(k), model);
+                }
+            }
+        }
+
         final ExpressionNode postJoinWhere = model.getPostJoinWhereClause();
         if (postJoinWhere != null) {
             emitLiteralsTopDown(postJoinWhere, model);
+        }
+
+        final ExpressionNode conditionalPostJoinFilter = model.getConditionalPostJoinFilter();
+        if (conditionalPostJoinFilter != null) {
+            emitLiteralsTopDown(conditionalPostJoinFilter, model);
         }
 
         // propagate join models columns in separate loop to catch columns added to models prior to the current one
@@ -9881,6 +15117,15 @@ public class SqlOptimiser implements Mutable {
                 // by position, not name. Name-based resolution can map to a wrong column index
                 // in union branches. The indexed propagation below (emitColumnLiteralsTopDown loop)
                 // correctly propagates columns by position.
+            }
+        }
+
+        if (model.getConditionalScanFilter() != null) {
+            if (allowColumnsChange) {
+                emitLiteralsTopDown(model.getConditionalScanFilter(), model);
+            }
+            if (nestedAllowsColumnChange) {
+                emitLiteralsTopDown(model.getConditionalScanFilter(), nested);
             }
         }
 
@@ -10045,7 +15290,7 @@ public class SqlOptimiser implements Mutable {
         // time series joins require ascending timestamp order, external advice must not
         // influence them, especially passing INVARIANT mnemonic is dangerous,
         // because existing ordering might be omitted
-        if (hasTimeSeriesJoin(jm1)) {
+        if (hasTimeSeriesJoin(jm1.getJoinModels())) {
             optimiseOrderBy(jm1, OrderByMnemonic.ORDER_BY_UNKNOWN);
             return;
         }
@@ -10091,6 +15336,45 @@ public class SqlOptimiser implements Mutable {
         optimiseOrderBy(jm1, orderByMnemonic);
     }
 
+    // Queues the tables that "index" must follow: its join context parents and the ordering edges that
+    // applyModelOnOrderingConstraints adds after the key moves, the pending consumer edges of
+    // outerJoinOrderingEdges included. The keys and the deferred edge that "index" shares with movedParent
+    // move and reverse with it, so they do not count.
+    private void pushKeyMoveParents(IQueryModel parent, int index, int movedParent) {
+        final JoinContext jc = parent.getJoinModels().getQuick(index).getJoinContext();
+        if (jc != null) {
+            for (int i = 0, n = jc.parents.size(); i < n; i++) {
+                final int p = jc.parents.get(i);
+                if (p != movedParent && keyMoveVisited.add(p)) {
+                    keyMoveStack.add(p);
+                }
+            }
+        }
+        // reorderTables indexed the edges of tempIntList, which does not change during its loop
+        assert keyMoveEdgeLinks.size() == tempIntList.size() / 2 - tempExprs.size();
+        final int edgeBase = 2 * tempExprs.size();
+        for (int edge = keyMoveEdgeHeads.getQuick(index); edge != -1; edge = keyMoveEdgeLinks.getQuick(edge)) {
+            keyMoveEdgeReads++;
+            final int p = tempIntList.getQuick(edgeBase + 2 * edge);
+            if (keyMoveVisited.add(p)) {
+                keyMoveStack.add(p);
+            }
+        }
+        outerJoinOrderingEdges.ofParents(index, true);
+        for (int p = outerJoinOrderingEdges.nextParent(); p != -1; p = outerJoinOrderingEdges.nextParent()) {
+            keyMoveEdgeReads++;
+            if (keyMoveVisited.add(p)) {
+                keyMoveStack.add(p);
+            }
+        }
+        for (int i = 0, n = deferredInnerKeyEdges.size(); i < n; i += 2) {
+            final int p = deferredInnerKeyEdges.getQuick(i);
+            if (deferredInnerKeyEdges.getQuick(i + 1) == index && p != movedParent && keyMoveVisited.add(p)) {
+                keyMoveStack.add(p);
+            }
+        }
+    }
+
     /**
      * For a query like this: SELECT ts, b, c from x ORDER BY ts DESC, b DESC LIMIT 100
      * See the model:
@@ -10127,6 +15411,8 @@ public class SqlOptimiser implements Mutable {
                         && nested.getSelectModelType() == IQueryModel.SELECT_MODEL_NONE
                         && nested.getOrderBy().size() > 1 // only for multi-sort case, to get limited size cursor
                         && nested.getWhereClause() == null
+                        && nested.getConditionalScanFilter() == null
+                        && nested.getConditionalPostJoinFilter() == null
                         && nested.getTimestamp() != null
                         && Chars.equalsIgnoreCase(nested.getTimestamp().token, nested.getOrderBy().get(0).token)
                         && nested.getOrderByDirection().get(0) == IQueryModel.ORDER_DIRECTION_DESCENDING
@@ -10281,6 +15567,25 @@ public class SqlOptimiser implements Mutable {
         return true;
     }
 
+    // An ON clause sees only the tables joined so far. SqlCodeGenerator resolves an unqualified name in
+    // an outer join's ON clause against the tables that execute before the join, and the ordering
+    // passes resolve it against every table of the level. When a later table has the name too, the
+    // ordering passes cannot tell which table the clause reads and leave the level unconstrained, and a
+    // reorder that runs the later table first changes what the name means. This method qualifies such a
+    // name with the one table joined so far that has it, so every pass and the code generator agree.
+    private void qualifyOuterJoinOnNamesSharedWithLaterModels(IQueryModel parent) throws SqlException {
+        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+        // The last join model has no later models to share a name with.
+        for (int i = 1, n = joinModels.size() - 1; i < n; i++) {
+            final IQueryModel joinModel = joinModels.getQuick(i);
+            final int joinType = joinModel.getJoinType();
+            if (joinModel.getJoinCriteria() != null
+                    && (joinType == IQueryModel.JOIN_LEFT_OUTER || joinType == IQueryModel.JOIN_RIGHT_OUTER || joinType == IQueryModel.JOIN_FULL_OUTER)) {
+                traversalAlgo.traverse(joinModel.getJoinCriteria(), outerJoinOnNameQualifier.of(parent, i));
+            }
+        }
+    }
+
     // The columns of the projection of a VIRTUAL model, see addSameModelReaderOrigins(), that read the nested model
     // and that the column at index reaches through the columns of the model it reads, itself included when it reads
     // the nested model. Collected once per column.
@@ -10328,9 +15633,25 @@ public class SqlOptimiser implements Mutable {
         for (int i = 0, n = joinModels.size(); i < n; i++) {
             final IQueryModel m = joinModels.getQuick(i);
             WhereClauseParser.rebuildStrandedAndOffsets(expressionNodePool, m.getPostJoinWhereClause(), null);
+            WhereClauseParser.rebuildStrandedAndOffsets(expressionNodePool, m.getConditionalScanFilter(), null);
+            WhereClauseParser.rebuildStrandedAndOffsets(expressionNodePool, m.getConditionalPostJoinFilter(), null);
             rebuildStrandedAndOffsets(m.getNestedModel());
             rebuildStrandedAndOffsets(m.getUnionModel());
         }
+    }
+
+    // Records what the ON clause of a join model reads for constrainRightAndFullJoinsAfterPrefix: the
+    // highest index of the models in refs, and the join model as a reader of each of them.
+    private void recordJoinModelRefs(int readerIndex, IntHashSet refs) {
+        int maxRef = -1;
+        for (int i = 0, n = refs.size(); i < n; i++) {
+            final int refIndex = refs.get(i);
+            maxRef = Math.max(maxRef, refIndex);
+            joinModelReaderLinks.add(readerIndex);
+            joinModelReaderLinks.add(joinModelReaderHeads.getQuick(refIndex));
+            joinModelReaderHeads.setQuick(refIndex, joinModelReaderLinks.size() - 2);
+        }
+        joinModelMaxRefs.setQuick(readerIndex, maxRef);
     }
 
     // Records that the outputs of the view in origins, or every output when it is null, need the top-down
@@ -10381,14 +15702,12 @@ public class SqlOptimiser implements Mutable {
     }
 
     // A non-equi outer join consumes the complete logical prefix as its master, so every prefix
-    // model must execute before the boundary. tempIntHashSet marks a boundary whose prefix is
-    // already recorded, so each boundary materializes its prefix only once.
+    // model must execute before the boundary. outerJoinOrderingEdges stores the pins of a boundary
+    // once, however often it is recorded.
     private void recordNullingJoinPrefix(IQueryModel parent, int boundaryIndex) {
-        if (tempIntHashSet.add(boundaryIndex)) {
-            for (int prefixIndex = 0; prefixIndex < boundaryIndex; prefixIndex++) {
-                recordOrderingConstraint(parent, prefixIndex, boundaryIndex);
-            }
-        }
+        nullingPrefixBoundaries.add(boundaryIndex);
+        outerJoinOrderingEdges.pinWholePrefix(boundaryIndex);
+        ensureOrderingContext(parent, boundaryIndex);
     }
 
     private void recordOrderingConstraint(IQueryModel parent, int parentIndex, int childIndex) {
@@ -10655,15 +15974,20 @@ public class SqlOptimiser implements Mutable {
      * table "c" leaving "b" without clauses.
      */
     @SuppressWarnings({"StatementWithEmptyBody"})
-    private void reorderTables(IQueryModel model) {
+    private void reorderTables(IQueryModel model) throws SqlException {
         ObjList<IQueryModel> joinModels = model.getJoinModels();
         int n = joinModels.size();
+        // swapJoinOrder0 makes model 0 an INNER join when it moves keys onto it, see runFromModelFirst
+        final int fromModelJoinType = joinModels.getQuick(0).getJoinType();
 
+        indexKeyMoveEdges(n);
+        if (keyMoveAnswers.size() > 0) {
+            keyMoveAnswers.clear();
+        }
         tempCrosses.clear();
-        // collect crosses
+        // collect crosses: the consumer edges of outerJoinOrderingEdges are not in force yet
         for (int i = 0; i < n; i++) {
-            IQueryModel q = joinModels.getQuick(i);
-            if (q.getJoinContext() == null || q.getJoinContext().parents.size() == 0) {
+            if (!hasOrderingParents(joinModels, i)) {
                 tempCrosses.add(i);
             }
         }
@@ -10672,21 +15996,40 @@ public class SqlOptimiser implements Mutable {
         int root = -1;
 
         // analyse state of tree for each set of n-1 crosses
+        // z == 0 always runs applyModelOnOrderingConstraints(), which may put pending edges in force;
+        // once two consecutive passes after the last graph change (z == 0 or a key move) move no keys,
+        // every cross i in [0, zc) has been tried against the unchanged graph with zero key moves, so
+        // no later pass can move a key either.
+        int lastGraphChangeZ = 0;
         for (int z = 0, zc = tempCrosses.size(); z < zc; z++) {
+            hasMovedJoinKeys = false;
             for (int i = 0; i < zc; i++) {
                 if (z != i) {
                     int to = tempCrosses.getQuick(i);
-                    final JoinContext jc = joinModels.getQuick(to).getJoinContext();
-                    // look above i up to OUTER join
-                    for (int k = i - 1; k > -1 && swapJoinOrder(model, to, k, jc); k--) ;
-                    // look below i for up to OUTER join
-                    for (int k = i + 1; k < n && swapJoinOrder(model, to, k, jc); k++) ;
+                    // look above "to" up to the nearest join barrier
+                    for (int k = to - 1; k > -1 && swapJoinOrder(model, to, k); k--) ;
+                    // look below "to" up to the nearest join barrier
+                    for (int k = to + 1; k < n && swapJoinOrder(model, to, k); k++) ;
                 }
             }
 
+            // In this loop, only a key move in swapJoinOrder0 changes the join contexts, join types and
+            // dependencies that doReorderTables orders, and the last pass that ordered them applied every
+            // ordering edge. A pass without a key move would order the same graph at the same cost, which
+            // cannot replace the kept order, so the loop skips it. Ordering every pass would apply all
+            // ordering edges once per CROSS join, and the RIGHT/FULL joins of a level pin a quadratic
+            // number of them, see constrainRightAndFullJoinsAfterPrefix.
+            if (hasMovedJoinKeys) {
+                lastGraphChangeZ = z;
+            } else if (z > 0) {
+                if (z - lastGraphChangeZ >= 2) {
+                    break;
+                }
+                continue;
+            }
             applyModelOnOrderingConstraints(model);
             IntList ordered = model.nextOrderedJoinModels();
-            int thisCost = doReorderTables(model, ordered);
+            int thisCost = doReorderTables(model, ordered, false, true);
 
             // we have to have root, even if it is expensive
             // so the first iteration sets the root regardless
@@ -10694,11 +16037,96 @@ public class SqlOptimiser implements Mutable {
             if (thisCost < cost || root == -1) {
                 root = z;
                 cost = thisCost;
+                if (thisCost != Integer.MAX_VALUE) {
+                    // orders the same models again, deferring the pinned models without join keys
+                    doReorderTables(model, ordered, true, false);
+                }
                 model.setOrderedJoinModels(ordered);
+                if (z < zc - 1) {
+                    saveJoinContexts(joinModels);
+                }
             }
         }
+        // swapJoinOrder moved keys for the iterations after the kept one, so restore the kept contexts
+        if (root > -1 && root < tempCrosses.size() - 1) {
+            restoreJoinContexts(joinModels);
+        }
+        if (cost != Integer.MAX_VALUE && model.getOrderedJoinModels().getQuick(0) != 0 && hasTimeSeriesJoin(joinModels)) {
+            runFromModelFirst(model, fromModelJoinType);
+        }
 
-        assert root != -1;
+        // doReorderTables leaves a join model out of the order only when the dependency graph
+        // is inconsistent. Code generation would silently skip that table, so fail instead.
+        final IntList ordered = model.getOrderedJoinModels();
+        if (ordered.size() < n) {
+            for (int i = 0; i < n; i++) {
+                if (!ordered.contains(i)) {
+                    final IQueryModel missing = joinModels.getQuick(i);
+                    final ExpressionNode name = missing.getTableNameExpr() != null ? missing.getTableNameExpr() : missing.getAlias();
+                    throw SqlException.$(name != null ? name.position : missing.getModelPosition(), "could not determine join order for this table");
+                }
+            }
+        }
+    }
+
+    private void recordScanFilterNullRejector(int tableIndex, int index, boolean isCheap) {
+        if (isCheap) {
+            scanFilterCheapNullRejectors.add(tableIndex);
+        }
+        if (scanFilteredTables.add(tableIndex) || isCheap) {
+            scanFilterNullRejectorByTable.put(tableIndex, index);
+        }
+    }
+
+    private void renameNullProbeLiteral(ExpressionNode node) {
+        final int index = nullProbeColumnIndex(node.token);
+        // collectNullProbeColumns() / collectOtherProbeColumns() gave every literal a probe column
+        assert index > -1;
+        node.token = nullProbeColumnName(index);
+    }
+
+    // Renames each literal of the probe of evaluateOnNullRow() to the name of its probe column
+    private void renameNullProbeLiterals(ExpressionNode root) {
+        if (root == null) {
+            return;
+        }
+        if (root.type == LITERAL) {
+            renameNullProbeLiteral(root);
+            return;
+        }
+        probeWalkNodes.clear();
+        try {
+            ExpressionNode node = root;
+            while (node != null) {
+                if (node.type == LITERAL) {
+                    renameNullProbeLiteral(node);
+                } else {
+                    for (int i = node.args.size() - 1; i >= 0; i--) {
+                        final ExpressionNode arg = node.args.getQuick(i);
+                        if (arg != null) {
+                            probeWalkNodes.push(arg);
+                        }
+                    }
+                    if (node.lhs != null) {
+                        if (node.rhs != null) {
+                            probeWalkNodes.push(node.rhs);
+                        }
+                        node = node.lhs;
+                        continue;
+                    }
+                    if (node.rhs != null) {
+                        node = node.rhs;
+                        continue;
+                    }
+                }
+                node = probeWalkNodes.pop();
+            }
+        } finally {
+            probeWalkNodes.clear();
+            if (probeWalkNodes.getCapacity() > ObjStack.DEFAULT_INITIAL_CAPACITY) {
+                probeWalkNodes.resetCapacity();
+            }
+        }
     }
 
     private ExpressionNode replaceColumnWithAlias(ExpressionNode node, IQueryModel model) throws SqlException {
@@ -11008,6 +16436,24 @@ public class SqlOptimiser implements Mutable {
         return n;
     }
 
+    // Opens a scoped memo and resolves the type of model.column recursively across multi-level
+    // virtual, GROUP BY / SAMPLE BY, window, WINDOW/HORIZON JOIN, and set-operation models.
+    private int resolveComputedQueryColumnType(IQueryModel model, QueryColumn column) {
+        if (column == null || virtualColumnTypeContext == null) {
+            return -1;
+        }
+        assert !isTypingComputedColumn;
+        isTypingComputedColumn = true;
+        try {
+            return model.getUnionModel() != null
+                    ? getComputedSetOperationColumnType(model, column, 0)
+                    : getQueryColumnTypeComputed(model, column, 0);
+        } finally {
+            isTypingComputedColumn = false;
+            clearComputedColumnTypes();
+        }
+    }
+
     private void resolveJoinColumns(IQueryModel model) throws SqlException {
         if (model == null || !model.isOptimisable()) {
             return;
@@ -11282,6 +16728,37 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
+    private int resolveNestedColumnType(IQueryModel nested, CharSequence token, int depth) {
+        IQueryModel owner = nested;
+        QueryColumn input = nested.getAliasToColumnMap().get(token);
+        if (input == null) {
+            final int dot = Chars.indexOfLastUnquoted(token, '.');
+            if (dot > -1) {
+                final int index = nested.getModelAliasIndex(token, 0, dot);
+                if (index > -1) {
+                    final IQueryModel joinModel = nested.getJoinModels().getQuick(index);
+                    final QueryColumn joinCol = joinModel.getAliasToColumnMap().get(token, dot + 1, token.length());
+                    if (joinCol != null) {
+                        owner = joinModel;
+                        input = joinCol;
+                    }
+                }
+            }
+        }
+        if (input == null) {
+            final CharSequence alias = nested.getColumnNameToAliasMap().get(token);
+            if (alias != null) {
+                input = nested.getAliasToColumnMap().get(alias);
+            }
+        }
+        if (input == null) {
+            return -1;
+        }
+        return owner.getUnionModel() != null
+                ? getComputedSetOperationColumnType(owner, input, depth)
+                : getQueryColumnTypeComputed(owner, input, depth);
+    }
+
     private void resolveWindowInheritance(IQueryModel model) throws SqlException {
         if (!model.isOptimisable()) {
             return;
@@ -11398,6 +16875,131 @@ public class SqlOptimiser implements Mutable {
             }
             node = sqlNodeStack.poll();
         }
+    }
+
+    // Resolves the keys of the model at index that SqlCodeGenerator cannot join on together.
+    // SqlCodeGenerator rejects a join in which one column, of this model or of a model joined before it,
+    // takes part in keys of different key types, as a record copier encodes a column in one type. The
+    // keys that one join held before runFromModelFirst rearranged them joined together, but keys from two
+    // joins, or a key that this method derived, may compare one column with columns that SqlCodeGenerator
+    // encodes differently. When a type is unknown, the keys may differ too. Of two such keys, the model
+    // keeps the earlier. When the later key compares the same column c of this model as the earlier, c = x
+    // and c = y, with x and y on two models, x = y follows from both and becomes a key of whichever of the
+    // two models is placed later. That model joins before this one, so the level drops the rows that fail
+    // x = y earlier, and this model matches the same rows as before. Text keys compare the text whatever
+    // the column types, and keys on timestamps of two precisions compare nanoseconds, NULL included, so
+    // the three keys agree. Any other later key filters the join instead, as an ON conjunct of it, and
+    // the model keeps the parent that the key gave it. runFromModelFirst resolves the models from the
+    // last placed to the first, so a derived key, which goes to an earlier model, is resolved in turn,
+    // and the resolution ends at the model placed after model 0, which can only filter.
+    private void resolveConflictingKeys(IQueryModel parent, int index, IntList rank) {
+        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+        final IQueryModel model = joinModels.getQuick(index);
+        final JoinContext jc = model.getJoinContext();
+        if (jc == null || jc.aIndexes.size() < 2) {
+            return;
+        }
+        final IntList origins = keyOrigins.getQuick(index);
+        final IntList conflicts = keyConflicts;
+        conflicts.clear();
+        for (int k = 1, n = jc.aIndexes.size(); k < n; k++) {
+            final boolean isOwnAk = jc.aIndexes.getQuick(k) == index;
+            final CharSequence ownK = isOwnAk ? jc.aNames.getQuick(k) : jc.bNames.getQuick(k);
+            final int partnerK = isOwnAk ? jc.bIndexes.getQuick(k) : jc.aIndexes.getQuick(k);
+            final CharSequence partnerNameK = isOwnAk ? jc.bNames.getQuick(k) : jc.aNames.getQuick(k);
+            for (int j = 0; j < k; j++) {
+                if (isGivingWay(conflicts, j) || (origins.getQuick(j) == origins.getQuick(k) && origins.getQuick(k) >= 0)) {
+                    continue;
+                }
+                final boolean isOwnAj = jc.aIndexes.getQuick(j) == index;
+                final int partnerJ = isOwnAj ? jc.bIndexes.getQuick(j) : jc.aIndexes.getQuick(j);
+                final boolean isSharedOwn = Chars.equalsIgnoreCase(isOwnAj ? jc.aNames.getQuick(j) : jc.bNames.getQuick(j), ownK);
+                final boolean isSharedPartner = partnerJ == partnerK
+                        && Chars.equalsIgnoreCase(isOwnAj ? jc.bNames.getQuick(j) : jc.aNames.getQuick(j), partnerNameK);
+                if (!isSharedOwn && !isSharedPartner) {
+                    continue;
+                }
+                final int encodingJ = getJoinKeyEncoding(parent, jc, j);
+                final int encodingK = getJoinKeyEncoding(parent, jc, k);
+                if (encodingJ == JOIN_KEY_ENCODING_REJECTED || encodingK == JOIN_KEY_ENCODING_REJECTED
+                        || (encodingJ != JOIN_KEY_ENCODING_UNKNOWN && encodingJ == encodingK)) {
+                    continue;
+                }
+                conflicts.add(k);
+                conflicts.add(j);
+                break;
+            }
+        }
+        if (conflicts.size() == 0) {
+            return;
+        }
+        final JoinContext kept = contextPool.next();
+        kept.slaveIndex = index;
+        final IntList keptOrigins = origins;
+        int keptCount = 0;
+        for (int k = 0, n = jc.aIndexes.size(); k < n; k++) {
+            if (!isGivingWay(conflicts, k)) {
+                kept.aIndexes.add(jc.aIndexes.getQuick(k));
+                kept.aNames.add(jc.aNames.getQuick(k));
+                kept.aNodes.add(jc.aNodes.getQuick(k));
+                kept.bIndexes.add(jc.bIndexes.getQuick(k));
+                kept.bNames.add(jc.bNames.getQuick(k));
+                kept.bNodes.add(jc.bNodes.getQuick(k));
+                keptOrigins.setQuick(keptCount++, origins.getQuick(k));
+            }
+        }
+        keptOrigins.setPos(keptCount);
+        // the parents that are not key partners are ordering edges; the model is an ancestor of model 0, see
+        // runFromModelFirst, which has no edge in outerJoinOrderingEdges
+        assert !outerJoinOrderingEdges.hasParents(index, true);
+        for (int i = 0, n = jc.parents.size(); i < n; i++) {
+            kept.parents.add(jc.parents.get(i));
+        }
+        model.setContext(kept);
+        for (int c = 0, n = conflicts.size(); c < n; c += 2) {
+            final int k = conflicts.getQuick(c);
+            final int j = conflicts.getQuick(c + 1);
+            final boolean isOwnAk = jc.aIndexes.getQuick(k) == index;
+            final boolean isOwnAj = jc.aIndexes.getQuick(j) == index;
+            final int yIndex = isOwnAk ? jc.bIndexes.getQuick(k) : jc.aIndexes.getQuick(k);
+            final int xIndex = isOwnAj ? jc.bIndexes.getQuick(j) : jc.aIndexes.getQuick(j);
+            final CharSequence ownJ = isOwnAj ? jc.aNames.getQuick(j) : jc.bNames.getQuick(j);
+            final boolean isSharedOwn = Chars.equalsIgnoreCase(ownJ, isOwnAk ? jc.aNames.getQuick(k) : jc.bNames.getQuick(k));
+            if (isSharedOwn && xIndex != yIndex) {
+                final CharSequence yName = isOwnAk ? jc.bNames.getQuick(k) : jc.aNames.getQuick(k);
+                final ExpressionNode yNode = isOwnAk ? jc.bNodes.getQuick(k) : jc.aNodes.getQuick(k);
+                final CharSequence xName = isOwnAj ? jc.bNames.getQuick(j) : jc.aNames.getQuick(j);
+                final ExpressionNode xNode = isOwnAj ? jc.bNodes.getQuick(j) : jc.aNodes.getQuick(j);
+                if (rank.getQuick(xIndex) > rank.getQuick(yIndex)) {
+                    addDerivedJoinKey(parent, xIndex, xName, xNode, yIndex, yName, yNode, --derivedKeyOrigin);
+                } else {
+                    addDerivedJoinKey(parent, yIndex, yName, yNode, xIndex, xName, xNode, --derivedKeyOrigin);
+                }
+            } else {
+                parent.addParsedWhereNode(
+                        makeJoinKeyEquality(
+                                joinModels.getQuick(jc.aIndexes.getQuick(k)),
+                                jc.aNames.getQuick(k),
+                                jc.aNodes.getQuick(k),
+                                joinModels.getQuick(jc.bIndexes.getQuick(k)),
+                                jc.bNames.getQuick(k),
+                                jc.bNodes.getQuick(k)
+                        ),
+                        true
+                );
+            }
+        }
+    }
+
+    private void restoreJoinContexts(ObjList<IQueryModel> joinModels) {
+        for (int i = 0, n = joinModels.size(); i < n; i++) {
+            final IQueryModel m = joinModels.getQuick(i);
+            m.setContext(savedJoinContexts.getQuick(i));
+            m.setJoinType(savedJoinTypes.getQuick(i));
+        }
+        // swapJoinOrder0 reversed the deferred edges of the keys it moved after the kept iteration too
+        deferredInnerKeyEdges.clear();
+        deferredInnerKeyEdges.addAll(savedDeferredInnerKeyEdges);
     }
 
     // Adds every non-aggregate grouping key of a GROUP BY model to its top-down column list, so that
@@ -11619,6 +17221,8 @@ public class SqlOptimiser implements Mutable {
                         && !isSymbolColumn(countDistinctExpr, nested) // don't rewrite for symbol column because there's a separate optimization in count_distinct
                         && model.getJoinModels().size() == 1
                         && model.getWhereClause() == null
+                        && model.getConditionalScanFilter() == null
+                        && nested.getConditionalScanFilter() == null
                         && model.getSampleBy() == null
                         && model.getGroupBy().size() == 0
         ) {
@@ -11746,6 +17350,10 @@ public class SqlOptimiser implements Mutable {
                 wrapperModel.setTimestamp(model.getTimestamp());
                 wrapperNested.setAlias(model.getAlias());
                 wrapperNested.setTimestamp(model.getTimestamp());
+                if (model.isOuterRefWildcardExcluded()) {
+                    model.setOuterRefWildcardExcluded(false);
+                    wrapperModel.setOuterRefWildcardExcluded(true);
+                }
 
                 // before dispatching our rewrite, make sure our sub-query has also been re-written
                 // the immediate "nested" model is part of the "distinct" pair or model, we skip rewriting that
@@ -12219,12 +17827,17 @@ public class SqlOptimiser implements Mutable {
                                 if (baseParent.getSelectModelType() != IQueryModel.SELECT_MODEL_CHOOSE && baseParent.getSelectModelType() != IQueryModel.SELECT_MODEL_WINDOW_JOIN) {
                                     IQueryModel synthetic = queryModelPool.next();
                                     synthetic.setSelectModelType(IQueryModel.SELECT_MODEL_CHOOSE);
+                                    // Reconstruct the translating SELECT_MODEL_CHOOSE layer that rewriteSelectClause()
+                                    // elided: emit only real base columns, skip leaf non-column nodes (CONSTANT,
+                                    // BIND_VARIABLE) and same-projection aliases, and traverse all compound expressions.
+                                    final IQueryModel virtualModel = baseParent.getSelectModelType() == IQueryModel.SELECT_MODEL_VIRTUAL ? baseParent : null;
                                     for (int j = 0, z = baseParent.getBottomUpColumns().size(); j < z; j++) {
-                                        QueryColumn qc = baseParent.getBottomUpColumns().getQuick(j);
-                                        if (qc.getAst().type == FUNCTION || qc.getAst().type == OPERATION) {
-                                            emitLiterals(qc.getAst(), synthetic, null, baseParent.getNestedModel(), false, false, false);
+                                        final ExpressionNode ast = baseParent.getBottomUpColumns().getQuick(j).getAst();
+                                        if (ast.type == LITERAL) {
+                                            final ExpressionNode replaced = replaceLiteral(ast, synthetic, virtualModel, base, false, false, false);
+                                            assert Chars.equals(replaced.token, ast.token);
                                         } else {
-                                            synthetic.addBottomUpColumnIfNotExists(qc);
+                                            emitLiterals(ast, synthetic, virtualModel, base, false, false, false);
                                         }
                                     }
                                     synthetic.setNestedModel(base);
@@ -12244,16 +17857,11 @@ public class SqlOptimiser implements Mutable {
                                     baseParent.addBottomUpColumn(nextColumn(alias, column));
                                 }
 
+                                orderBy.token = alias;
                                 // do we have more than one parent model?
                                 if (model != baseParent) {
-                                    IQueryModel m = model;
-                                    do {
-                                        m.addBottomUpColumn(nextColumn(alias));
-                                        m = m.getNestedModel();
-                                    } while (m != baseParent);
+                                    propagateOrderByColumn(model, baseParent, limitModel, orderBy, alias);
                                 }
-
-                                orderBy.token = alias;
 
                                 if (wrapper == null) {
                                     wrapper = queryModelPool.next();
@@ -12379,40 +17987,33 @@ public class SqlOptimiser implements Mutable {
                 final ExpressionNode orderBy = orderByNodes.getQuick(i);
                 final CharSequence column = orderBy.token;
 
-                // fast check to rule out an obvious non-numeric
-                char first = column.charAt(0);
-                if (first < '0' || first > '9') {
+                final int position = parseOrderByPosition(column);
+                if (position == Numbers.INT_NULL) {
                     continue;
                 }
-
-                try {
-                    final int position = Numbers.parseInt(column);
-                    if (position < 1 || position > columnCount) {
-                        // it could be out of range, or it could be intended as a column name. let's check for a
-                        // matching column.
-                        if (baseParent.getAliasToColumnMap().get(column) != null) {
-                            continue;
-                        } else {
-                            throw SqlException.$(
-                                            orderBy.position,
-                                            "order column position is out of range [max="
-                                    )
-                                    .put(columnCount)
-                                    .put(']');
-                        }
+                if (position < 1 || position > columnCount) {
+                    // it could be out of range, or it could be intended as a column name. let's check for a
+                    // matching column.
+                    if (baseParent.getAliasToColumnMap().get(column) != null) {
+                        continue;
+                    } else {
+                        throw SqlException.$(
+                                        orderBy.position,
+                                        "order column position is out of range [max="
+                                )
+                                .put(columnCount)
+                                .put(']');
                     }
-                    orderByNodes.setQuick(
-                            i,
-                            expressionNodePool.next().of(
-                                    LITERAL,
-                                    columns.get(position - 1).getName(),
-                                    -1,
-                                    orderBy.position
-                            )
-                    );
-                } catch (NumericException e) {
-                    // fallback when not a valid numeric
                 }
+                orderByNodes.setQuick(
+                        i,
+                        expressionNodePool.next().of(
+                                LITERAL,
+                                columns.get(position - 1).getName(),
+                                -1,
+                                orderBy.position
+                        )
+                );
             }
         }
 
@@ -14886,6 +20487,9 @@ public class SqlOptimiser implements Mutable {
             return model;
         }
         assert model.getNestedModel() != null;
+        // the projection reads the columns that the LATERAL rewrite lifted out of a sub-query under the
+        // names that the translation of its FROM clause gave them
+        lateralJoinRewriter.bindLiftedColumns(model);
         bindPendingSubsampleColumns(model, sqlExecutionContext);
 
         groupByAliases.clear();
@@ -15326,6 +20930,13 @@ public class SqlOptimiser implements Mutable {
                             );
                             if (sameAlias && i == matchingColIdx) {
                                 tempBoolList.set(matchingColIdx, true);
+                                final QueryColumn groupByColumn = groupByModel.getAliasToColumnMap().get(groupByAliases.get(matchingColIdx));
+                                if (qc.isGenerated()) {
+                                    groupByColumn.setGenerated(true);
+                                }
+                                if (!qc.isIncludeIntoWildcard()) {
+                                    groupByColumn.setIncludeIntoWildcard(false);
+                                }
                             } else {
                                 rewriteStatus |= REWRITE_STATUS_USE_OUTER_MODEL;
                             }
@@ -15588,6 +21199,12 @@ public class SqlOptimiser implements Mutable {
                 true,
                 translatingModel
         );
+        // Over a join, the translating model chooses between the tables of the join and names their
+        // columns for the window model, whose PARTITION BY and ORDER BY read them by those names: the
+        // record of the join names its columns after their tables.
+        if (translationIsRedundant && (rewriteStatus & REWRITE_STATUS_USE_WINDOW_MODEL) != 0 && model.containsJoin()) {
+            translationIsRedundant = false;
+        }
 
         // If it wasn't redundant, we might be able to make it redundant.
         // Taking the query:
@@ -16374,6 +21991,188 @@ public class SqlOptimiser implements Mutable {
         return node;
     }
 
+    // Runs model 0 first on a level with a time-series join. Such a join reads the designated timestamp of
+    // its master, which the first model to run gives, and the query selects that timestamp from model 0,
+    // see prepareDeferredModels. reorderTables keeps the cheapest order, which runs another model first
+    // when swapJoinOrder0 moved the keys of a later model onto model 0, as model 0 then waits for that
+    // model. Model 0 waits for its ancestors: its parents and the models that they wait for in turn. As
+    // swapJoinOrder moves keys only up to the nearest join barrier, they are INNER and CROSS joins
+    // written before the first barrier, and no other model is a parent of an ancestor. This method places
+    // the ancestors again, model 0 first, then in written order each one that a key or a deferred edge
+    // links to a placed one, and gives every key between two ancestors to the one placed later. Each placed
+    // model thus joins on every key it shares with the models placed before it, as when the query lists the
+    // ancestors in that order, and the order stays acyclic, as every edge among the ancestors follows the
+    // placement.
+    private void runFromModelFirst(IQueryModel parent, int fromModelJoinType) {
+        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+        final IntHashSet ancestors = fromModelAncestors;
+        final IntList queue = fromModelPlacement;
+        ancestors.clear();
+        queue.clear();
+        ancestors.add(0);
+        queue.add(0);
+        while (queue.size() > 0) {
+            final int index = queue.getLast();
+            queue.setPos(queue.size() - 1);
+            final IQueryModel m = joinModels.getQuick(index);
+            // a key or a deferred edge links a model before the first barrier only to models before it
+            assert index == 0 || joinBarriers.excludes(m.getJoinType());
+            // outerJoinOrderingEdges pins barriers and links consumers after a barrier
+            assert !outerJoinOrderingEdges.hasParents(index, true);
+            final JoinContext jc = m.getJoinContext();
+            if (jc != null) {
+                for (int i = 0, n = jc.parents.size(); i < n; i++) {
+                    final int parentIndex = jc.parents.get(i);
+                    if (ancestors.add(parentIndex)) {
+                        queue.add(parentIndex);
+                    }
+                }
+            }
+        }
+
+        // The loop below changes neither the keys nor the deferred edges, so a model stays linked to a
+        // placed one from the placement of the first model that a key or a deferred edge links it to. The
+        // lists give each placed model the models that it links to, so the loop reads each link twice, when
+        // it places either end, instead of comparing every model it has not placed with every placed one.
+        fromModelLinkHeads.setAll(joinModels.size(), -1);
+        fromModelLinks.clear();
+        for (int i = 0, n = ancestors.size(); i < n; i++) {
+            final int index = ancestors.get(i);
+            final JoinContext jc = joinModels.getQuick(index).getJoinContext();
+            if (jc != null) {
+                for (int k = 0, m = jc.aIndexes.size(); k < m; k++) {
+                    linkFromModelAncestors(index, jc.aIndexes.getQuick(k));
+                    linkFromModelAncestors(index, jc.bIndexes.getQuick(k));
+                }
+            }
+        }
+        for (int i = 0, n = deferredInnerKeyEdges.size(); i < n; i += 2) {
+            linkFromModelAncestors(deferredInnerKeyEdges.getQuick(i), deferredInnerKeyEdges.getQuick(i + 1));
+        }
+
+        final IntList placement = fromModelPlacement;
+        final IntList rank = fromModelAncestorRanks;
+        final BoolList linkedToPlaced = fromModelLinkedToPlaced;
+        placement.clear();
+        placement.add(0);
+        rank.setAll(joinModels.size(), -1);
+        rank.setQuick(0, 0);
+        linkedToPlaced.setAll(joinModels.size(), false);
+        markLinkedToPlaced(0);
+        while (placement.size() < ancestors.size()) {
+            int next = -1;
+            boolean isNextLinked = false;
+            for (int i = 0, n = ancestors.size(); i < n; i++) {
+                final int candidate = ancestors.get(i);
+                if (rank.getQuick(candidate) != -1) {
+                    continue;
+                }
+                // a model that no key links to a placed model would join as a CROSS join, so it waits
+                final boolean isLinked = linkedToPlaced.get(candidate);
+                if (next == -1 || (isLinked && !isNextLinked)
+                        || (isLinked == isNextLinked && getJoinModelPriority(candidate) < getJoinModelPriority(next))) {
+                    next = candidate;
+                    isNextLinked = isLinked;
+                }
+            }
+            rank.setQuick(next, placement.size());
+            placement.add(next);
+            markLinkedToPlaced(next);
+        }
+
+        final ObjList<JoinContext> rooted = rootedJoinContexts;
+        rooted.setAll(joinModels.size(), null);
+        for (int i = keyOrigins.size(), n = joinModels.size(); i < n; i++) {
+            keyOrigins.add(new IntList());
+        }
+        for (int i = 0, n = ancestors.size(); i < n; i++) {
+            keyOrigins.getQuick(ancestors.get(i)).clear();
+        }
+        derivedKeyOrigin = -1;
+        for (int i = 0, n = ancestors.size(); i < n; i++) {
+            final int index = ancestors.get(i);
+            final JoinContext jc = joinModels.getQuick(index).getJoinContext();
+            if (jc == null) {
+                continue;
+            }
+            for (int k = 0, m = jc.aIndexes.size(); k < m; k++) {
+                final int ai = jc.aIndexes.getQuick(k);
+                final int bi = jc.bIndexes.getQuick(k);
+                final int other = ai != index ? ai : bi;
+                final int holder = rank.getQuick(index) > rank.getQuick(other) ? index : other;
+                final int keyParent = holder == index ? other : index;
+                final JoinContext target = getRootedJoinContext(rooted, holder);
+                target.aIndexes.add(ai);
+                target.aNames.add(jc.aNames.getQuick(k));
+                target.aNodes.add(jc.aNodes.getQuick(k));
+                target.bIndexes.add(bi);
+                target.bNames.add(jc.bNames.getQuick(k));
+                target.bNodes.add(jc.bNodes.getQuick(k));
+                target.parents.add(keyParent);
+                keyOrigins.getQuick(holder).add(index);
+                linkDependencies(parent, keyParent, holder);
+            }
+            // Every parent of an ancestor is a key partner or a deferred edge, which follows its key below.
+            // Every other ordering edge goes into a barrier join or a model written after one.
+            for (int p = 0, pn = jc.parents.size(); p < pn; p++) {
+                assert hasJoinKey(jc, jc.parents.get(p)) || isDeferredInnerKeyEdge(jc.parents.get(p), index);
+            }
+        }
+        for (int i = 0, n = deferredInnerKeyEdges.size(); i < n; i += 2) {
+            final int parentIndex = deferredInnerKeyEdges.getQuick(i);
+            final int childIndex = deferredInnerKeyEdges.getQuick(i + 1);
+            if (ancestors.contains(parentIndex) && ancestors.contains(childIndex) && rank.getQuick(parentIndex) > rank.getQuick(childIndex)) {
+                deferredInnerKeyEdges.setQuick(i, childIndex);
+                deferredInnerKeyEdges.setQuick(i + 1, parentIndex);
+            }
+        }
+        for (int i = 0, n = ancestors.size(); i < n; i++) {
+            final int index = ancestors.get(i);
+            final IQueryModel m = joinModels.getQuick(index);
+            final JoinContext jc = rooted.getQuick(index);
+            m.setContext(jc);
+            // a model is an INNER join when it has keys, see homogenizeCrossJoins
+            m.setJoinType(index == 0 ? fromModelJoinType : jc != null && jc.aIndexes.size() > 0 ? IQueryModel.JOIN_INNER : IQueryModel.JOIN_CROSS);
+        }
+        rooted.clear();
+        for (int r = placement.size() - 1; r > 0; r--) {
+            resolveConflictingKeys(parent, placement.getQuick(r), rank);
+        }
+        // the new contexts lack the edges that applyModelOnOrderingConstraints adds, deferred edges included
+        applyModelOnOrderingConstraints(parent);
+
+        final IntList ordered = parent.nextOrderedJoinModels();
+        final int cost = doReorderTables(parent, ordered, true, true);
+        // model 0 has no parent left, and every edge into an ancestor comes from an ancestor placed before it
+        assert cost != Integer.MAX_VALUE && ordered.getQuick(0) == 0;
+        parent.setOrderedJoinModels(ordered);
+    }
+
+    private void saveJoinContexts(ObjList<IQueryModel> joinModels) {
+        savedJoinContexts.clear();
+        savedJoinTypes.clear();
+        savedDeferredInnerKeyEdges.clear();
+        savedDeferredInnerKeyEdges.addAll(deferredInnerKeyEdges);
+        for (int i = 0, n = joinModels.size(); i < n; i++) {
+            final IQueryModel m = joinModels.getQuick(i);
+            final JoinContext from = m.getJoinContext();
+            JoinContext copy = null;
+            if (from != null) {
+                copy = contextPool.next();
+                copy.slaveIndex = from.slaveIndex;
+                copy.aIndexes.addAll(from.aIndexes);
+                copy.aNames.addAll(from.aNames);
+                copy.aNodes.addAll(from.aNodes);
+                copy.bIndexes.addAll(from.bIndexes);
+                copy.bNames.addAll(from.bNames);
+                copy.bNodes.addAll(from.bNodes);
+                copy.parents.addAll(from.parents);
+            }
+            savedJoinContexts.add(copy);
+            savedJoinTypes.add(m.getJoinType());
+        }
+    }
+
     // Runs a PIVOT IN sub-query and adds the distinct values it returns to the values of its FOR column.
     // requirementPosition is where a function the sub-query may not run surfaces in the compiled SQL, or -1 for
     // its own position, see preparePivotForSelectSubquery().
@@ -16615,6 +22414,8 @@ public class SqlOptimiser implements Mutable {
                         && model.getTableNameFunction() == null
                         && model.getJoinModels().size() == 1
                         && model.getWhereClause() == null
+                        && model.getConditionalScanFilter() == null
+                        && model.getConditionalPostJoinFilter() == null
                         && model.getLatestBy().size() == 0
                         // rewriteSampleBy keeps SAMPLE BY FILL on this model, which has no table
                         // when grouping sets sample a sub-query, and generateFill looks for it here.
@@ -16672,26 +22473,30 @@ public class SqlOptimiser implements Mutable {
     /**
      * Moves reversible join clauses, such as a.x = b.x from table "from" to table "to".
      *
-     * @param to      target table index
-     * @param from    source table index
-     * @param context context of target table index
-     * @return false if "from" is outer joined table, otherwise - true
+     * @param to   target table index
+     * @param from source table index
+     * @return false if "from" or "to" is a join barrier (outer, time-series or UNNEST join), otherwise - true
      */
-    private boolean swapJoinOrder(IQueryModel parent, int to, int from, final JoinContext context) {
+    private boolean swapJoinOrder(IQueryModel parent, int to, int from) {
+        swapJoinOrderCalls++;
         ObjList<IQueryModel> joinModels = parent.getJoinModels();
         IQueryModel jm = joinModels.getQuick(from);
-        if (joinBarriers.contains(jm.getJoinType())) {
+        // A barrier join does not apply an inner join key moved onto it, so "to" must not be one.
+        if (joinBarriers.contains(jm.getJoinType())
+                || joinBarriers.contains(joinModels.getQuick(to).getJoinType())) {
             return false;
         }
 
         final JoinContext that = jm.getJoinContext();
-        if (that != null && that.parents.contains(to)) {
-            swapJoinOrder0(parent, jm, to, context);
+        // an ordering-only parent (constrainDeferredInnerKeyParents) has no clause to move
+        if (that != null && isOrderingParent(joinModels, from, to) && (that.aIndexes.contains(to) || that.bIndexes.contains(to))
+                && !isJoinedAfter(parent, from, to)) {
+            swapJoinOrder0(parent, jm, to, from);
         }
         return true;
     }
 
-    private void swapJoinOrder0(IQueryModel parent, IQueryModel jm, int to, JoinContext jc) {
+    private void swapJoinOrder0(IQueryModel parent, IQueryModel jm, int to, int from) {
         final JoinContext that = jm.getJoinContext();
         clausesToSteal.clear();
         int zc = that.aIndexes.size();
@@ -16706,13 +22511,28 @@ public class SqlOptimiser implements Mutable {
 
         if (clausesToSteal.size() < zc) {
             IQueryModel target = parent.getJoinModels().getQuick(to);
+            // read the context back: an earlier move onto "to" in this pass may have created it
+            JoinContext jc = target.getJoinContext();
             if (jc == null) {
                 target.setContext(jc = contextPool.next());
             }
             jc.slaveIndex = to;
             jm.setContext(moveClauses(parent, that, jc, clausesToSteal));
+            hasMovedJoinKeys = true;
+            // the moved keys, and the deferred edges that reverse below, change what isJoinedAfter walks
+            if (keyMoveAnswers.size() > 0) {
+                keyMoveAnswers.clear();
+            }
             if (target.getJoinType() == IQueryModel.JOIN_CROSS) {
                 target.setJoinType(IQueryModel.JOIN_INNER);
+            }
+            // The key that a deferred edge stands for would have moved with the clauses above, so the
+            // edge reverses with them.
+            for (int i = 0, n = deferredInnerKeyEdges.size(); i < n; i += 2) {
+                if (deferredInnerKeyEdges.getQuick(i) == to && deferredInnerKeyEdges.getQuick(i + 1) == from) {
+                    deferredInnerKeyEdges.setQuick(i, from);
+                    deferredInnerKeyEdges.setQuick(i + 1, to);
+                }
             }
         }
     }
@@ -16963,18 +22783,11 @@ public class SqlOptimiser implements Mutable {
                 // -1 there.
                 return -1;
             }
-            for (int i = 0, n = joinModels.size(); i < n; i++) {
-                IQueryModel jm = joinModels.getQuick(i);
-                if (jm.getAliasToColumnMap().excludes(literal)) {
-                    continue;
-                }
-                if (index != -1) {
-                    throw SqlException.ambiguousColumn(position, literal);
-                }
-                index = i;
+            index = joinModelNameIndex.findUniqueModel(baseModel, literal, false);
+            if (index == JoinModelNameIndex.AMBIGUOUS) {
+                throw SqlException.ambiguousColumn(position, literal);
             }
-
-            if (index == -1) {
+            if (index == JoinModelNameIndex.NOT_FOUND) {
                 throw SqlException.invalidColumn(position, literal);
             }
         } else {
@@ -17244,6 +23057,32 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
+    // Fails a level that only a linked lone emitted clause, or a filter that replaced one, made
+    // orderable when a non-equi RIGHT/FULL join does not run right after the models with a lower
+    // priority, which are the models written before it and the time-series joins that run ahead of it:
+    // that order returns wrong rows.
+    private void validateNonEquiNullingJoinOrder(IQueryModel parent) throws SqlException {
+        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+        final IntList ordered = parent.getOrderedJoinModels();
+        for (int p = 0, n = ordered.size(); p < n; p++) {
+            final int modelIndex = ordered.getQuick(p);
+            final IQueryModel m = joinModels.getQuick(modelIndex);
+            final int joinType = m.getJoinType();
+            if (joinType != IQueryModel.JOIN_CROSS_RIGHT && joinType != IQueryModel.JOIN_CROSS_FULL) {
+                continue;
+            }
+            final int priority = getJoinModelPriority(modelIndex);
+            boolean isInPlace = p == priority;
+            for (int q = 0; isInPlace && q < p; q++) {
+                isInPlace = getJoinModelPriority(ordered.getQuick(q)) < priority;
+            }
+            if (!isInPlace) {
+                final ExpressionNode name = m.getTableNameExpr() != null ? m.getTableNameExpr() : m.getAlias();
+                throw SqlException.$(name != null ? name.position : m.getModelPosition(), "could not determine join order for this table");
+            }
+        }
+    }
+
     private void validateNotAggregateOrWindowFunction(ExpressionNode node) throws SqlException {
         if (node.type == FUNCTION) {
             if (functionParser.getFunctionFactoryCache().isGroupBy(node.token)) {
@@ -17469,6 +23308,69 @@ public class SqlOptimiser implements Mutable {
         validateWindowJoins(model.getUnionModel(), sqlExecutionContext, recursionLevel + 1);
     }
 
+    // Folds the types that the operands of the set operation give the column, see getSetOperationColumnType(),
+    // which memoises the result
+    private int widenSetOperationColumnType(IQueryModel model, QueryColumn column) {
+        return widenSetOperationColumnType(model, column, false, 0);
+    }
+
+    private int widenSetOperationColumnType(IQueryModel model, QueryColumn column, boolean resolveComputed, int depth) {
+        final int index = model.getColumns().indexOf(column);
+        final int firstType = resolveComputed
+                ? getQueryColumnTypeComputed(model, column, depth)
+                : getSetOperationOperandColumnType(model, column);
+        if (index < 0 || firstType < 0) {
+            return -1;
+        }
+        int type = firstType;
+        boolean isSameType = true;
+        boolean isUnionRun = false;
+        boolean isSymbolRun = false;
+        for (IQueryModel left = model, right = model.getUnionModel(); right != null; left = right, right = right.getUnionModel()) {
+            final ObjList<QueryColumn> rightColumns = right.getColumns();
+            if (index >= rightColumns.size()) {
+                return -1;
+            }
+            final int rightType = resolveComputed
+                    ? getQueryColumnTypeComputed(right, rightColumns.getQuick(index), depth)
+                    : getSetOperationOperandColumnType(right, rightColumns.getQuick(index));
+            if (rightType < 0) {
+                return -1;
+            }
+            isSameType &= rightType == firstType;
+            if (type >= 0) {
+                final int operation = left.getSetOperationType();
+                if (operation == IQueryModel.SET_OPERATION_UNION || operation == IQueryModel.SET_OPERATION_UNION_ALL) {
+                    if (!isUnionRun) {
+                        isUnionRun = true;
+                        isSymbolRun = ColumnType.isSymbol(type);
+                    }
+                    isSymbolRun &= ColumnType.isSymbol(rightType);
+                    if (type != rightType || ColumnType.isSymbol(type)) {
+                        type = getUnionCastTypeOrUnknown(type, rightType);
+                    }
+                } else {
+                    if (isUnionRun && isSymbolRun) {
+                        type = ColumnType.SYMBOL;
+                    }
+                    isUnionRun = false;
+                    if (type != rightType) {
+                        type = getUnionCastTypeOrUnknown(type, rightType);
+                    } else if (ColumnType.isSymbol(type)) {
+                        type = -1;
+                    }
+                }
+            }
+            if (type < 0 && !isSameType) {
+                return -1;
+            }
+        }
+        if (isSameType) {
+            return firstType;
+        }
+        return isUnionRun && isSymbolRun ? ColumnType.SYMBOL : type;
+    }
+
     /**
      * Wraps a predicate in an and_offset expression for timestamp predicate pushdown.
      * The and_offset wrapper indicates that interval extraction should apply an offset.
@@ -17493,6 +23395,8 @@ public class SqlOptimiser implements Mutable {
         );
         wrapper.paramCount = 3;
         wrapper.isOptimiserAndOffset = true;
+        wrapper.scanFilterCopyKind = predicate.scanFilterCopyKind;
+        wrapper.scanFilterCopyId = predicate.scanFilterCopyId;
         hasOptimiserAndOffsets = true;
 
         // Unit as constant char (quoted to match dateadd format)
@@ -17710,12 +23614,109 @@ public class SqlOptimiser implements Mutable {
         return column;
     }
 
+    // Evaluates the predicate, whose columns are the probe columns of the metadata, on the NULL record of
+    // their types, which an outer join puts in the rows that it NULL-extends. Returns NULL_ROW_FALSE when
+    // the predicate is false there (recording whether it is expensive for a DIRECT scan filter in
+    // lastNullProbeExpensive), NULL_ROW_TRUE when it is true there, or NULL_ROW_ERROR when parsing or
+    // evaluation fails or yields non-boolean. Evaluating the predicate keeps the NULL semantics of each
+    // type: BOOLEAN, BYTE and SHORT hold false or 0, CHAR holds '\0' (which throws on numeric widening),
+    // and constants such as 'NaN' or NULL::int may read as NULL.
+    private int evaluateOnNullRecord(
+            FunctionParser functionParser,
+            ExpressionNode predicate,
+            GenericRecordMetadata metadata,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        return evaluateOnNullRecord(functionParser, predicate, metadata, sqlExecutionContext, false);
+    }
+
+    private int evaluateOnNullRecord(
+            FunctionParser functionParser,
+            ExpressionNode predicate,
+            GenericRecordMetadata metadata,
+            SqlExecutionContext sqlExecutionContext,
+            boolean rejectCharOperand
+    ) {
+        Function function = null;
+        Record nullRecord = null;
+        lastNullProbeOperandType = ColumnType.UNDEFINED;
+        try {
+            nullRecord = NullRecordFactory.getInstance(metadata);
+            nullProbeFunctionParses++;
+            function = functionParser.parseFunction(predicate, metadata, sqlExecutionContext);
+            if (!ColumnType.isBoolean(function.getType())) {
+                return NULL_ROW_ERROR;
+            }
+            if (rejectCharOperand) {
+                // Probe is `operand != null`. EqStrCharFunctionFactory swaps null to LHS and the CHAR
+                // operand to RHS (or folds to a UnaryFunction), so inspect both sides and UnaryFunction.
+                if (function instanceof BinaryFunction bf) {
+                    final int leftType = bf.getLeft().getType();
+                    final int rightType = bf.getRight().getType();
+                    if (ColumnType.isChar(leftType) || ColumnType.isChar(rightType)) {
+                        return NULL_ROW_ERROR;
+                    }
+                    lastNullProbeOperandType = !bf.getLeft().isConstant()
+                            ? leftType
+                            : !bf.getRight().isConstant()
+                              ? rightType
+                              : (leftType != ColumnType.NULL ? leftType : rightType);
+                } else if (function instanceof UnaryFunction uf) {
+                    final int argType = uf.getArg().getType();
+                    if (ColumnType.isChar(argType)) {
+                        return NULL_ROW_ERROR;
+                    }
+                    lastNullProbeOperandType = argType;
+                }
+            }
+            // some functions, such as IN on a SYMBOL column, read their state from init()
+            function.init(NULL_REJECTING_PROBE_SYMBOL_TABLES, sqlExecutionContext);
+            if (!function.getBool(nullRecord)) {
+                lastNullProbeExpensive = SqlCodeGenerator.isExpensiveDirectScanFilter(function, scanFilterComplexityStack);
+                return NULL_ROW_FALSE;
+            }
+            return NULL_ROW_TRUE;
+        } catch (CairoException | ImplicitCastException | SqlException | UnsupportedOperationException ignored) {
+            return NULL_ROW_ERROR;
+        } finally {
+            Misc.free(function);
+            Misc.freeIfCloseable(nullRecord);
+        }
+    }
+
+    static boolean hasNodeOfType(ExpressionNode node, int type) {
+        if (node == null) {
+            return false;
+        }
+        if (node.type == type || hasNodeOfType(node.lhs, type) || hasNodeOfType(node.rhs, type)) {
+            return true;
+        }
+        for (int i = 0, n = node.args.size(); i < n; i++) {
+            if (hasNodeOfType(node.args.getQuick(i), type)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     static boolean isZeroOnEmptyAggregate(ExpressionNode node) {
         return node != null
                 && node.type == FUNCTION
+                && node.windowExpression == null
                 && (Chars.equalsIgnoreCase(node.token, "count")
                 || Chars.equalsIgnoreCase(node.token, "count_distinct")
                 || Chars.equalsIgnoreCase(node.token, "approx_count_distinct"));
+    }
+
+    static int parseOrderByPosition(CharSequence token) {
+        if (token == null || token.isEmpty()) {
+            return Numbers.INT_NULL;
+        }
+        final char first = token.charAt(0);
+        if (first < '0' || first > '9') {
+            return Numbers.INT_NULL;
+        }
+        return Numbers.parseIntQuiet(token);
     }
 
     static IQueryModel replaceAndTransferDependents(IQueryModel oldModel, IQueryModel newModel) {
@@ -17778,6 +23779,9 @@ public class SqlOptimiser implements Mutable {
         }
         if (queryModel.getWhereClause() != null) {
             tempExprs.add(queryModel.getWhereClause());
+        }
+        if (queryModel.getConditionalScanFilter() != null) {
+            tempExprs.add(queryModel.getConditionalScanFilter());
         }
         if (queryModel.getLatestBy() != null) {
             tempExprs.addAll(queryModel.getLatestBy());
@@ -17849,6 +23853,9 @@ public class SqlOptimiser implements Mutable {
                 }
                 if (parent.getWhereClause() != null) {
                     tempExprs.add(parent.getWhereClause());
+                }
+                if (parent.getConditionalScanFilter() != null) {
+                    tempExprs.add(parent.getConditionalScanFilter());
                 }
                 if (parent.getLatestBy() != null) {
                     tempExprs.addAll(parent.getLatestBy());
@@ -18019,6 +24026,7 @@ public class SqlOptimiser implements Mutable {
     ) throws SqlException {
         if (optimiseDepth == 0) {
             hasTopLevelOrderChangedPlan = false;
+            nextScanFilterCopyId = 0;
             if (bareNoArgCallPositions != null) {
                 bareNoArgCallNames.clear();
                 bareNoArgCallPositions.clear();
@@ -18034,6 +24042,8 @@ public class SqlOptimiser implements Mutable {
         isSubQueryKeptWhole = false;
         IQueryModel rewrittenModel = model;
         optimiseDepth++;
+        final SqlExecutionContext previousVirtualColumnTypeContext = virtualColumnTypeContext;
+        virtualColumnTypeContext = sqlExecutionContext;
         try {
             rewrittenModel = bubbleUpOrderByAndLimitFromUnion(rewrittenModel);
             optimiseExpressionModels(rewrittenModel, sqlExecutionContext, sqlParserCallback, optimisingViewText);
@@ -18058,9 +24068,10 @@ public class SqlOptimiser implements Mutable {
             validateNoWindowFunctionsInWhereClauses(rewrittenModel);
             resolveWindowInheritance(rewrittenModel);
             resolveNamedWindows(rewrittenModel);
-            lateralJoinRewriter.rewrite(rewrittenModel);
+            lateralJoinRewriter.rewrite(rewrittenModel, sqlExecutionContext);
             rewrittenModel = rewriteDistinct(rewrittenModel);
             rewrittenModel = rewriteSelectClause(rewrittenModel, true, sqlExecutionContext, sqlParserCallback);
+            lateralJoinRewriter.bindLiftedJoinCriteria();
             verifyNoResidualSubsample(rewrittenModel, true);
 
             detectTimestampOffsetsRecursive(rewrittenModel);
@@ -18129,6 +24140,7 @@ public class SqlOptimiser implements Mutable {
         } finally {
             isSubQueryKeptWhole = isKeptWhole;
             optimiseDepth--;
+            virtualColumnTypeContext = previousVirtualColumnTypeContext;
         }
     }
 
@@ -18273,6 +24285,310 @@ public class SqlOptimiser implements Mutable {
                 throw e;
             }
             throw SqlException.position(updateQueryModel.getModelPosition()).put(e);
+        }
+    }
+
+    // The columns of the NULL row that isFalseOnNullRow() evaluates a conjunct on, which all read NULL
+    interface NullRowColumnTypes {
+        // Returns the type of the column that the literal names when the column is one of the NULL row,
+        // and -1 otherwise
+        int getColumnType(ExpressionNode literal);
+    }
+
+    // Per-level adaptive index mapping lower-cased column names to the smallest two join-model
+    // indexes that expose them (m0 < m1). Scoped strictly to an immutable join-level pass via
+    // begin()/clear(); outside an active scope, or for any model other than the active parent,
+    // callers fall back to a direct linear scan.
+    //
+    // Encoding in map (NO_ENTRY = Integer.MIN_VALUE):
+    //   keyIndex >= 0 : absent (no join model exposes the name)
+    //   value >= 0    : unique (only model `value` exposes the name)
+    //   value < 0     : shared by >= 2 models; `slot = ~value` into `duplicates` holds
+    //                   (firstModel = duplicates[slot], secondModel = duplicates[slot + 1])
+    //
+    // Adaptive ski-rental trigger: unqualified lookups scan linearly and charge the exact number
+    // of aliasToColumnMap probes executed. Only once probes reach
+    // max(totalCols, JOIN_MODEL_NAME_INDEX_MIN_BUILD_COST) is the index built, so fully-qualified
+    // queries, small joins, and wide tables with few unqualified lookups pay zero map-build cost,
+    // while long chains with many unqualified literals amortize into O(totalCols + lookups).
+    private static final class JoinModelNameIndex {
+        static final int AMBIGUOUS = -2;
+        static final int NOT_FOUND = -1;
+        private static final int MAX_RETAINED_SLOTS = JOIN_MODEL_NAME_INDEX_CAPACITY * 2;
+        private static final int NO_ENTRY = Integer.MIN_VALUE;
+        // Counters preserved across clear() so tests read the delta around a compile.
+        private long buildCount;
+        private int buildThreshold = -1;
+        private boolean built;
+        private IntList duplicates = new IntList();
+        private LowerCaseCharSequenceIntHashMap map = new LowerCaseCharSequenceIntHashMap(
+                JOIN_MODEL_NAME_INDEX_CAPACITY,
+                0.5,
+                NO_ENTRY
+        );
+        private long modelScanCount;
+        private IQueryModel parent;
+        private int probes;
+
+        void begin(IQueryModel parent) {
+            assert this.parent == null;
+            this.parent = parent;
+            this.built = false;
+            this.probes = 0;
+            this.buildThreshold = -1;
+        }
+
+        void clear() {
+            parent = null;
+            probes = 0;
+            buildThreshold = -1;
+            if (built) {
+                built = false;
+                if (map.getKeyCount() > MAX_RETAINED_SLOTS) {
+                    map = new LowerCaseCharSequenceIntHashMap(
+                            JOIN_MODEL_NAME_INDEX_CAPACITY,
+                            0.5,
+                            NO_ENTRY
+                    );
+                } else if (map.size() > 0) {
+                    map.clear();
+                }
+                if (duplicates.capacity() > MAX_RETAINED_SLOTS) {
+                    duplicates = new IntList();
+                } else {
+                    duplicates.clear();
+                }
+            }
+        }
+
+        // Returns the unique join-model index <= joinIndex exposing name when at least one later
+        // model (> joinIndex) exposes name as well, or -1 otherwise.
+        int findScopeModelSharedWithLater(IQueryModel parent, CharSequence name, int joinIndex) {
+            if (parent == this.parent) {
+                if (built) {
+                    final int keyIndex = map.keyIndex(name);
+                    if (keyIndex >= 0) {
+                        return -1;
+                    }
+                    final int value = map.valueAt(keyIndex);
+                    if (value >= 0) {
+                        return -1;
+                    }
+                    final int slot = ~value;
+                    final int firstModel = duplicates.getQuick(slot);
+                    final int secondModel = duplicates.getQuick(slot + 1);
+                    return firstModel <= joinIndex && joinIndex < secondModel ? firstModel : -1;
+                }
+                final int res = scanScopeModelSharedWithLater(parent, name, joinIndex, true);
+                maybeBuild();
+                return res;
+            }
+            return scanScopeModelSharedWithLater(parent, name, joinIndex, false);
+        }
+
+        // Returns the unique join-model index exposing name (>= 0), NOT_FOUND (-1), or AMBIGUOUS (-2).
+        int findUniqueModel(IQueryModel parent, CharSequence name, boolean countFallback) {
+            if (parent == this.parent) {
+                if (built) {
+                    final int keyIndex = map.keyIndex(name);
+                    if (keyIndex >= 0) {
+                        return NOT_FOUND;
+                    }
+                    final int value = map.valueAt(keyIndex);
+                    return value >= 0 ? value : AMBIGUOUS;
+                }
+                final int res = scanUnique(parent, name, true, true);
+                maybeBuild();
+                return res;
+            }
+            return scanUnique(parent, name, false, countFallback);
+        }
+
+        long getBuildCount() {
+            return buildCount;
+        }
+
+        int getCapacity() {
+            return map.getKeyCount() + duplicates.capacity();
+        }
+
+        long getModelScanCount() {
+            return modelScanCount;
+        }
+
+        int getReferenceCount() {
+            return (parent != null ? 1 : 0) + map.size();
+        }
+
+        private void build(ObjList<IQueryModel> joinModels, int n) {
+            assert !built;
+            assert map.size() == 0;
+            assert duplicates.size() == 0;
+            built = true;
+            buildCount++;
+            for (int i = 0; i < n; i++) {
+                final ObjList<CharSequence> keys = joinModels.getQuick(i).getAliasToColumnMap().keys();
+                final int kn = keys.size();
+                modelScanCount += kn;
+                for (int k = 0; k < kn; k++) {
+                    final CharSequence colName = keys.getQuick(k);
+                    final int keyIndex = map.keyIndex(colName);
+                    if (keyIndex >= 0) {
+                        map.putAt(keyIndex, colName, i);
+                    } else {
+                        final int existing = map.valueAt(keyIndex);
+                        if (existing >= 0) {
+                            assert existing < i;
+                            final int slot = duplicates.size();
+                            duplicates.add(existing);
+                            duplicates.add(i);
+                            map.putAt(keyIndex, colName, ~slot);
+                        }
+                    }
+                }
+            }
+        }
+
+        private void maybeBuild() {
+            if (probes < JOIN_MODEL_NAME_INDEX_MIN_BUILD_COST) {
+                return;
+            }
+            final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+            final int n = joinModels.size();
+            if (buildThreshold < 0) {
+                int totalCols = 0;
+                for (int i = 0; i < n; i++) {
+                    totalCols += joinModels.getQuick(i).getAliasToColumnMap().size();
+                }
+                buildThreshold = Math.max(totalCols, JOIN_MODEL_NAME_INDEX_MIN_BUILD_COST);
+            }
+            if (probes < buildThreshold) {
+                return;
+            }
+            build(joinModels, n);
+        }
+
+        private int scanScopeModelSharedWithLater(IQueryModel parent, CharSequence name, int joinIndex, boolean trackProbes) {
+            final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+            final int n = joinModels.size();
+            int scopeIndex = -1;
+            int scanned = 0;
+            for (int i = 0; i <= joinIndex; i++) {
+                scanned++;
+                if (joinModels.getQuick(i).getAliasToColumnMap().excludes(name)) {
+                    continue;
+                }
+                if (scopeIndex != -1) {
+                    // ambiguous among the tables joined so far: the existing checks report it
+                    modelScanCount += scanned;
+                    if (trackProbes) {
+                        probes += scanned;
+                    }
+                    return -1;
+                }
+                scopeIndex = i;
+            }
+            if (scopeIndex == -1) {
+                modelScanCount += scanned;
+                if (trackProbes) {
+                    probes += scanned;
+                }
+                return -1;
+            }
+            for (int i = joinIndex + 1; i < n; i++) {
+                scanned++;
+                if (joinModels.getQuick(i).getAliasToColumnMap().contains(name)) {
+                    modelScanCount += scanned;
+                    if (trackProbes) {
+                        probes += scanned;
+                    }
+                    return scopeIndex;
+                }
+            }
+            modelScanCount += scanned;
+            if (trackProbes) {
+                probes += scanned;
+            }
+            return -1;
+        }
+
+        private int scanUnique(IQueryModel parent, CharSequence name, boolean trackProbes, boolean countScans) {
+            final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+            int index = NOT_FOUND;
+            int scanned = 0;
+            for (int i = 0, n = joinModels.size(); i < n; i++) {
+                scanned++;
+                if (joinModels.getQuick(i).getAliasToColumnMap().contains(name)) {
+                    if (index != NOT_FOUND) {
+                        if (countScans) {
+                            modelScanCount += scanned;
+                        }
+                        if (trackProbes) {
+                            probes += scanned;
+                        }
+                        return AMBIGUOUS;
+                    }
+                    index = i;
+                }
+            }
+            if (countScans) {
+                modelScanCount += scanned;
+            }
+            if (trackProbes) {
+                probes += scanned;
+            }
+            return index;
+        }
+    }
+
+    // Collects the join models that the literals of an expression read. isResolved turns false when a
+    // literal does not resolve to exactly one join model.
+    private static class JoinModelReferenceCollector implements PostOrderTreeTraversalAlgo.Visitor {
+        private final JoinModelNameIndex nameIndex;
+        private IntHashSet indexes;
+        private boolean isResolved;
+        private IQueryModel parent;
+
+        JoinModelReferenceCollector(JoinModelNameIndex nameIndex) {
+            this.nameIndex = nameIndex;
+        }
+
+        @Override
+        public boolean descend(ExpressionNode node) {
+            return isResolved;
+        }
+
+        @Override
+        public void visit(ExpressionNode node) {
+            if (node.type != LITERAL || !isResolved) {
+                return;
+            }
+            final CharSequence token = node.token;
+            final int dot = Chars.indexOfLastUnquoted(token, '.');
+            final int index = dot > -1
+                    ? parent.getModelAliasIndex(token, 0, dot)
+                    : nameIndex.findUniqueModel(parent, token, true);
+            if (index < 0) {
+                isResolved = false;
+                return;
+            }
+            indexes.add(index);
+        }
+
+        void clear() {
+            parent = null;
+            indexes = null;
+        }
+
+        int getReferenceCount() {
+            return (parent != null ? 1 : 0) + (indexes != null ? 1 : 0);
+        }
+
+        PostOrderTreeTraversalAlgo.Visitor of(IQueryModel parent, IntHashSet indexes) {
+            this.parent = parent;
+            this.indexes = indexes;
+            this.isResolved = true;
+            return this;
         }
     }
 
@@ -18490,6 +24806,15 @@ public class SqlOptimiser implements Mutable {
             }
         }
 
+        private void clear() {
+            indexes = null;
+            model = null;
+        }
+
+        private int getReferenceCount() {
+            return (indexes != null ? 1 : 0) + (model != null ? 1 : 0);
+        }
+
         private PostOrderTreeTraversalAlgo.Visitor lhs() {
             indexes = literalCollectorAIndexes;
             names = literalCollectorANames;
@@ -18515,6 +24840,107 @@ public class SqlOptimiser implements Mutable {
 
         private void withModel(IQueryModel model) {
             this.model = model;
+        }
+    }
+
+    private class OuterJoinOnNameQualifier implements PostOrderTreeTraversalAlgo.Visitor {
+        private int joinIndex;
+        private IQueryModel parent;
+
+        @Override
+        public void visit(ExpressionNode node) {
+            if (node.type != LITERAL || Chars.indexOfLastUnquoted(node.token, '.') > -1) {
+                return;
+            }
+            final int scopeIndex = joinModelNameIndex.findScopeModelSharedWithLater(parent, node.token, joinIndex);
+            if (scopeIndex == -1) {
+                return;
+            }
+            final CharSequence modelName = parent.getJoinModels().getQuick(scopeIndex).getName();
+            if (modelName == null) {
+                return;
+            }
+            final CharacterStoreEntry entry = characterStore.newEntry();
+            entry.put(modelName).put('.').put(node.token);
+            final CharSequence qualifiedName = entry.toImmutable();
+            if (parent.getModelAliasIndex(qualifiedName, 0, Chars.indexOfLastUnquoted(qualifiedName, '.')) == scopeIndex) {
+                node.token = qualifiedName;
+            }
+        }
+
+        void clear() {
+            parent = null;
+        }
+
+        int getReferenceCount() {
+            return parent != null ? 1 : 0;
+        }
+
+        PostOrderTreeTraversalAlgo.Visitor of(IQueryModel parent, int joinIndex) {
+            this.parent = parent;
+            this.joinIndex = joinIndex;
+            return this;
+        }
+    }
+
+    // The columns of every join model of parent, used by isSafeInequalityOther() to resolve
+    // cross-table column types in collectNullRejectingOperand().
+    private class ParentJoinModelsColumnTypes implements NullRowColumnTypes {
+        private IQueryModel parent;
+
+        @Override
+        public int getColumnType(ExpressionNode literal) {
+            try {
+                final int modelIndex = validateColumnAndGetModelIndex(
+                        parent,
+                        null,
+                        literal.token,
+                        Chars.indexOfLastUnquoted(literal.token, '.'),
+                        literal.position,
+                        false
+                );
+                final IQueryModel model = parent.getJoinModels().getQuick(modelIndex);
+                return getQueryColumnType(model, getModelColumn(model, literal.token));
+            } catch (SqlException ignored) {
+                return -1;
+            }
+        }
+
+        void clear() {
+            parent = null;
+        }
+
+        int getReferenceCount() {
+            return parent != null ? 1 : 0;
+        }
+
+        NullRowColumnTypes of(IQueryModel parent) {
+            this.parent = parent;
+            return this;
+        }
+    }
+
+    // The columns of the NULL row of a table, for a conjunct that reads only columns of the table, see
+    // isNullRejectingColumnPredicate()
+    private class TableNullRowColumnTypes implements NullRowColumnTypes {
+        private IQueryModel tableModel;
+
+        @Override
+        public int getColumnType(ExpressionNode literal) {
+            return getQueryColumnType(tableModel, getModelColumn(tableModel, literal.token));
+        }
+
+        void clear() {
+            tableModel = null;
+        }
+
+        int getReferenceCount() {
+            return tableModel != null ? 1 : 0;
+        }
+
+        NullRowColumnTypes of(IQueryModel tableModel) {
+            this.tableModel = tableModel;
+            return this;
         }
     }
 

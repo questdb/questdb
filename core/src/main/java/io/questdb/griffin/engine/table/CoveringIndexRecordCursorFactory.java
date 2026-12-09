@@ -599,6 +599,11 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
         return backup == null && (singleKeyPageFrameCursor != null || multiKeyPageFrameCursor != null);
     }
 
+    @Override
+    public boolean supportsReversePageFrameCursor() {
+        return supportsNegativeLimitPageFrame();
+    }
+
     /**
      * Only the multi-key (IN-list) merge materializes covered columns eagerly into the
      * frame buffers, so its raw page addresses are directly readable. Single-key
@@ -1382,6 +1387,7 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
         @Override
         public void close() {
             closePendingCursor();
+            framePostingReader = null;
             frameCursor = Misc.free(frameCursor);
             freeBuffers();
             memoryTracker = null;
@@ -1715,6 +1721,29 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
                 int rowCap,
                 boolean cheapEligible
         ) {
+            // Resuming a multi-chunk partition on the cheap O(genCount) path:
+            // chunk 0 already opened the reader, extended valueMem, opened the
+            // required sidecars, and primed genLookup/sidecarPrefixSum. Skip
+            // openOrContinueCoveringCursor() so a concurrent write cannot fire
+            // reloadConditionally() and invalidate the primed cache mid-partition
+            // before freezeCoveredReaders() freezes the reader.
+            if (cheapEligible
+                    && cheapChunkActive
+                    && pendingSymbolKey == rawSymbolKey
+                    && pendingPartitionIndex == partitionIndex) {
+                final AbstractPostingIndexReader reader = (AbstractPostingIndexReader) framePostingReader;
+                final PageFrame cheap;
+                try {
+                    cheap = fillFrameForKeyCheap(reader, rawSymbolKey, partitionIndex, rowLo, rowHi, rowCap);
+                } catch (Throwable t) {
+                    closePendingCursor();
+                    throw t;
+                }
+                if (cheap != SENTINEL_FALLBACK) {
+                    return cheap;
+                }
+                clearCheapChunkState();
+            }
             // Open (or continue) the covering cursor. KEEPING this is load-bearing
             // even on the cheap path: getCursor -> reloadConditionally pre-extends
             // valueMem and openRequiredSidecars opens the sidecars, BOTH of which the
@@ -3467,9 +3496,8 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
             // the cheap O(genCount) path (cheapChunkActive, no parked cursor) and the
             // MIXED/fallback traverse (pendingCursor parked). For the parked-cursor
             // shape the row range is unused (the cursor owns it); for the cheap shape
-            // the cursor opened here is for reader prep only and the stored rowLo/clamp
-            // drive selectKthMatch -- pass cheapRowLo so the prep cursor's minValue
-            // matches and a defensive re-open would use the correct range.
+            // fillFrameForKey resumes directly on the already-prepared framePostingReader
+            // using the stored rowLo/clamp (pass cheapRowLo for selectKthMatch).
             if (cheapChunkActive || pendingCursor != null) {
                 final long resumeRowLo = cheapChunkActive ? cheapRowLo : 0L;
                 PageFrame result = fillFrameForKey(

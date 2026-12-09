@@ -182,6 +182,14 @@ public class CairoExceptionTest extends AbstractTest {
         Assert.assertFalse(CairoException.tableDropped(new TableToken("x", "x", null, 123, false, false, false)).isCritical());
     }
 
+    @Test
+    public void testTableSuspendedByNameIsNotCritical() {
+        final CairoException ex = CairoException.tableSuspended("foo");
+        Assert.assertFalse(ex.isCritical());
+        Assert.assertTrue(ex.isTableSuspended());
+        Assert.assertEquals("table is suspended [tableName=foo]", ex.getFlyweightMessage().toString());
+    }
+
     private static void invokeClear(CairoException ex) throws Exception {
         Method clear = CairoException.class.getDeclaredMethod("clear", int.class);
         clear.setAccessible(true);

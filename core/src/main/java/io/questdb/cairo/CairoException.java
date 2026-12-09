@@ -414,6 +414,12 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
                 .put(']');
     }
 
+    public static CairoException tableSuspended(CharSequence tableName) {
+        return critical(TABLE_SUSPENDED)
+                .put("table is suspended [tableName=").put(tableName)
+                .put(']');
+    }
+
     public static CairoException tableSuspended(TableToken tableToken) {
         return critical(TABLE_SUSPENDED)
                 .put("table is suspended [dirName=").put(tableToken.getDirName())

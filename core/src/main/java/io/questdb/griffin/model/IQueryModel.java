@@ -105,7 +105,8 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
     String SUB_QUERY_ALIAS_PREFIX = "_xQdbA";
 
     /**
-     * Recursively clones the current value of whereClause for the model and its sub-models into the backupWhereClause field.
+     * Recursively clones the current value of whereClause for the model and its sub-models into the
+     * backupWhereClause field, preserving any backup already recorded on a model.
      */
     static void backupWhereClause(final ObjectPool<ExpressionNode> pool, final IQueryModel model) {
         IQueryModel current = model;
@@ -122,7 +123,11 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
                     backupWhereClause(pool, m);
                 }
             }
-            current.setBackupWhereClause(ExpressionNode.deepClone(pool, current.getWhereClause()));
+            final ExpressionNode where = current.getWhereClause();
+            if (where != null && current.getBackupWhereClause() == null) {
+                current.setBackupWhereClause(ExpressionNode.deepClone(pool, where));
+                walkWhereSubQueries(pool, where, false, 0);
+            }
             current = current.getNestedModel();
         }
     }
@@ -171,8 +176,71 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
                     restoreWhereClause(pool, m);
                 }
             }
-            current.setWhereClause(ExpressionNode.deepClone(pool, current.getBackupWhereClause()));
+            final ExpressionNode backup = current.getBackupWhereClause();
+            current.setWhereClause(ExpressionNode.deepClone(pool, backup));
+            if (backup != null) {
+                walkWhereSubQueries(pool, backup, true, 0);
+            }
             current = current.getNestedModel();
+        }
+    }
+
+    private static void walkWhereSubQueries(
+            final ObjectPool<ExpressionNode> pool,
+            final ExpressionNode node,
+            final boolean isRestore,
+            final int depth
+    ) {
+        if (depth >= ExpressionNode.ITERATIVE_TRAVERSAL_DEPTH) {
+            walkWhereSubQueriesIterative(pool, node, isRestore);
+            return;
+        }
+        if (node.queryModel != null) {
+            if (isRestore) {
+                restoreWhereClause(pool, node.queryModel);
+            } else {
+                backupWhereClause(pool, node.queryModel);
+            }
+        }
+        final int nextDepth = depth + 1;
+        if (node.lhs != null) {
+            walkWhereSubQueries(pool, node.lhs, isRestore, nextDepth);
+        }
+        if (node.rhs != null) {
+            walkWhereSubQueries(pool, node.rhs, isRestore, nextDepth);
+        }
+        for (int i = 0, n = node.args.size(); i < n; i++) {
+            walkWhereSubQueries(pool, node.args.getQuick(i), isRestore, nextDepth);
+        }
+    }
+
+    private static void walkWhereSubQueriesIterative(
+            final ObjectPool<ExpressionNode> pool,
+            final ExpressionNode root,
+            final boolean isRestore
+    ) {
+        final ObjList<ExpressionNode> stack = new ObjList<>();
+        stack.add(root);
+        while (stack.size() > 0) {
+            final int top = stack.size() - 1;
+            final ExpressionNode n = stack.getQuick(top);
+            stack.setPos(top);
+            if (n.queryModel != null) {
+                if (isRestore) {
+                    restoreWhereClause(pool, n.queryModel);
+                } else {
+                    backupWhereClause(pool, n.queryModel);
+                }
+            }
+            if (n.lhs != null) {
+                stack.add(n.lhs);
+            }
+            if (n.rhs != null) {
+                stack.add(n.rhs);
+            }
+            for (int i = 0, size = n.args.size(); i < size; i++) {
+                stack.add(n.args.getQuick(i));
+            }
         }
     }
 
@@ -275,6 +343,10 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
     LowerCaseCharSequenceObjHashMap<CharSequence> getColumnNameToAliasMap();
 
     ObjList<QueryColumn> getColumns();
+
+    ExpressionNode getConditionalPostJoinFilter();
+
+    ExpressionNode getConditionalScanFilter();
 
     ExpressionNode getConstWhereClause();
 
@@ -534,6 +606,12 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
 
     boolean isForceBackwardScan();
 
+    // True for a LEFT, RIGHT or FULL outer join whose JoinContext holds only implied equalities promoted
+    // from a later INNER join or WHERE predicate, see SqlOptimiser.attachImpliedOuterJoinKeys(). The hash
+    // outer join cursor matches pairs on those keys and decides NULL extension from the written ON clause
+    // alone, emitting a NULL-extended row only when it also satisfies the implied keys.
+    boolean isImpliedKeyOuterJoin();
+
     boolean isLateralCountCoalesceRequired();
 
     /**
@@ -547,11 +625,27 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
      */
     ExpressionNode getLateralCountCoalesceGuard();
 
+    // True for a master-nulling join (RIGHT/FULL) whose master-side NULL-extended rows are guaranteed
+    // rejected by a stable WHERE conjunct anchored at or after this join.
+    boolean isMasterNullRejected();
+
+    // True for a LEFT join without join keys that may run after the RIGHT and FULL joins with join keys
+    // written after it, see SqlOptimiser.constrainRightAndFullJoinsAfterPrefix(). Run there, it returns a
+    // row that such a join NULL-extends once, with NULL in its own columns, see OuterJoinNullCheck.
+    boolean isMovableAfterOuterJoins();
+
     boolean isNestedModelIsSubQuery();
 
     boolean isOptimisable();
 
     boolean isOrderDescendingByDesignatedTimestampOnly();
+
+    // True for the join that LateralJoinRewriter inserts for the outer references of a LATERAL sub-query
+    // when it keeps that join ahead of a RIGHT/FULL join because an ON clause reads the outer row, and the
+    // level joins no correlated sub-query. The rewriter then checks that a filter drops the rows that each
+    // RIGHT/FULL join after it NULL-extends, so the order as written is exact, see
+    // SqlOptimiser.hasUncheckedLateralOuterRefBeforeRightOrFullJoin().
+    boolean isOuterRefJoinChecked();
 
     boolean isOuterRefWildcardExcluded();
 
@@ -631,6 +725,10 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
 
     void setCacheable(boolean b);
 
+    void setConditionalPostJoinFilter(ExpressionNode conditionalPostJoinFilter);
+
+    void setConditionalScanFilter(ExpressionNode conditionalScanFilter);
+
     void setConstWhereClause(ExpressionNode constWhereClause);
 
     void setContext(JoinContext context);
@@ -665,6 +763,8 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
 
     void setGroupByPosition(int groupByPosition);
 
+    void setImpliedKeyOuterJoin(boolean impliedKeyOuterJoin);
+
     void setIsCteModel(boolean isCteModel);
 
     void setIsUpdate(boolean isUpdate);
@@ -687,11 +787,15 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
 
     void setLimitPosition(int limitPosition);
 
+    void setMasterNullRejected(boolean masterNullRejected);
+
     void setMetadataVersion(long metadataVersion);
 
     void setModelPosition(int modelPosition);
 
     void setModelType(int modelType);
+
+    void setMovableAfterOuterJoins(boolean movableAfterOuterJoins);
 
     void setNestedModel(IQueryModel nestedModel);
 
@@ -708,6 +812,8 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
     void setOriginatingViewNameExpr(ExpressionNode originatingViewNameExpr);
 
     void setOuterJoinExpressionClause(ExpressionNode outerJoinExpressionClause);
+
+    void setOuterRefJoinChecked(boolean isOuterRefJoinChecked);
 
     void setOuterRefWildcardExcluded(boolean isOuterRefWildcardExcluded);
 

@@ -399,6 +399,10 @@ class AsyncGroupByRecordCursor implements RecordCursor {
         }
     }
 
+    boolean isOpen() {
+        return isOpen;
+    }
+
     void of(UnorderedPageFrameSequence<AsyncGroupByAtom> frameSequence, SqlExecutionContext executionContext) throws SqlException {
         final AsyncGroupByAtom atom = frameSequence.getAtom();
         // Assign before reopen() so close() can drain a partially reopened atom on a breach.

@@ -63,6 +63,11 @@ public class NullIfStrFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_NONE;
+        }
+
+        @Override
         public Function getLeft() {
             return strFunc1;
         }

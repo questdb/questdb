@@ -38,6 +38,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Misc;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Nested Loop with filter join.
@@ -45,6 +46,7 @@ import org.jetbrains.annotations.NotNull;
  * and returns all row pairs matching filter plus all unmatched rows from master factory.
  */
 public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory {
+    private final boolean preservesScanOrder;
     private NestedLoopLeftRecordCursor cursor;
     private Function filter;
 
@@ -56,14 +58,27 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
             @NotNull Function filter,
             @NotNull Record nullRecord
     ) {
+        this(metadata, masterFactory, slaveFactory, columnSplit, filter, nullRecord, true);
+    }
+
+    public NestedLoopLeftJoinRecordCursorFactory(
+            RecordMetadata metadata,
+            RecordCursorFactory masterFactory,
+            RecordCursorFactory slaveFactory,
+            int columnSplit,
+            @NotNull Function filter,
+            @NotNull Record nullRecord,
+            boolean preservesScanOrder
+    ) {
         super(metadata, null, masterFactory, slaveFactory);
+        this.preservesScanOrder = preservesScanOrder;
         this.filter = filter;
         this.cursor = new NestedLoopLeftRecordCursor(columnSplit, filter, nullRecord);
     }
 
     @Override
     public boolean followedOrderByAdvice() {
-        return masterFactory.followedOrderByAdvice();
+        return preservesScanOrder && masterFactory.followedOrderByAdvice();
     }
 
     @Override
@@ -84,7 +99,22 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
 
     @Override
     public int getScanDirection() {
-        return masterFactory.getScanDirection();
+        return preservesScanOrder ? masterFactory.getScanDirection() : SCAN_DIRECTION_OTHER;
+    }
+
+    @Override
+    public @Nullable RecordCursorFactory getTailWindowBase() {
+        return preservesScanOrder
+                && filter.isStableWithinExecution()
+                && cursor.outerJoinCheck == null
+                && !slaveFactory.isRewindRecomputing()
+                && slaveFactory.isStableWithinExecution()
+                ? masterFactory : null;
+    }
+
+    @Override
+    public boolean isTailWindowBlocking() {
+        return preservesScanOrder;
     }
 
     @Override
@@ -92,15 +122,35 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
         return false;
     }
 
+    // Skips the master rows whose key the INNER hash join that reads this join's rows cannot match, see
+    // SqlCodeGenerator.generateJoins(). The hash join drops every row of such a master row, matched or
+    // NULL-extended alike.
+    public void setJoinKeyFilter(JoinKeyFilter filter) {
+        cursor.keyFilterGate.setFilter(filter);
+    }
+
+    // Returns a master row that a RIGHT or FULL join written after this join NULL-extended once, with NULL in
+    // the slave columns, without reading the slave, see OuterJoinNullCheck. SqlCodeGenerator.generateJoins()
+    // sets the check when this join runs after such outer joins.
+    public void setOuterJoinCheck(OuterJoinNullCheck check) {
+        cursor.outerJoinCheck = check;
+    }
+
     @Override
     public boolean supportsUpdateRowId(TableToken tableToken) {
-        return masterFactory.supportsUpdateRowId(tableToken);
+        return preservesScanOrder && masterFactory.supportsUpdateRowId(tableToken);
     }
 
     @Override
     public void toPlan(PlanSink sink) {
         sink.type("Nested Loop Left Join");
         sink.attr("filter").val(filter);
+        if (cursor.keyFilterGate.hasFilter()) {
+            sink.attr("joinKeyCheck").val(true);
+        }
+        if (cursor.outerJoinCheck != null) {
+            sink.attr("outerJoinCheck").val(true);
+        }
         sink.child(masterFactory);
         sink.child(slaveFactory);
     }
@@ -119,11 +169,18 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
 
     private static class NestedLoopLeftRecordCursor extends AbstractJoinCursor {
         private final Function filter;
+        private final JoinKeyFilterGate keyFilterGate = new JoinKeyFilterGate();
         private final OuterJoinRecord record;
         private SqlExecutionCircuitBreaker circuitBreaker;
         private boolean isMasterHasNextPending;
         private boolean isMatch;
+        // the current row is a master row that an outer join NULL-extended, see setOuterJoinCheck()
+        private boolean isOuterJoinNullRow;
         private boolean masterHasNext;
+        private OuterJoinNullCheck outerJoinCheck;
+        // the slave rows that the scan of the current master row has read, which JoinKeyFilterGate takes as
+        // the slave's row count once a scan finishes
+        private long slaveRowsInPass;
 
         public NestedLoopLeftRecordCursor(int columnSplit, Function filter, Record nullRecord) {
             super(columnSplit);
@@ -142,8 +199,19 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
             while (true) {
                 circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                 if (isMasterHasNextPending) {
-                    masterHasNext = masterCursor.hasNext();
+                    if (isOuterJoinNullRow) {
+                        isOuterJoinNullRow = false;
+                        record.hasSlave(true);
+                    }
+                    masterHasNext = nextMasterRow();
                     isMasterHasNextPending = false;
+                    slaveRowsInPass = 0;
+                    if (masterHasNext && outerJoinCheck != null && outerJoinCheck.isNullExtended()) {
+                        isOuterJoinNullRow = true;
+                        isMasterHasNextPending = true;
+                        record.hasSlave(false);
+                        return true;
+                    }
                 }
 
                 if (!masterHasNext) {
@@ -151,11 +219,15 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
                 }
 
                 while (slaveCursor.hasNext()) {
+                    slaveRowsInPass++;
                     circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                     if (filter.getBool(record)) {
                         isMatch = true;
                         return true;
                     }
+                }
+                if (keyFilterGate.isCountingSlaveRows()) {
+                    keyFilterGate.setSlaveRowCount(slaveRowsInPass);
                 }
 
                 if (!isMatch) {
@@ -187,16 +259,35 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
             slaveCursor.toTop();
             filter.toTop();
             isMatch = false;
+            isOuterJoinNullRow = false;
             isMasterHasNextPending = true;
             record.hasSlave(true);
+        }
+
+        private boolean nextMasterRow() {
+            while (masterCursor.hasNext()) {
+                if (!keyFilterGate.isRowDropped(record)) {
+                    return true;
+                }
+                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+            }
+            return false;
         }
 
         void of(RecordCursor masterCursor, RecordCursor slaveCursor, SqlExecutionContext executionContext) throws SqlException {
             this.masterCursor = masterCursor;
             this.slaveCursor = slaveCursor;
             filter.init(this, executionContext);
+            if (outerJoinCheck != null) {
+                outerJoinCheck.of();
+            }
             record.of(masterCursor.getRecord(), slaveCursor.getRecord());
+            // a reader can close the previous cursor right after a row, with the match of its master row still set
+            isMatch = false;
+            isOuterJoinNullRow = false;
             isMasterHasNextPending = true;
+            // not the slave's size: a parent may still be opening its other cursors, see JoinKeyFilterGate
+            keyFilterGate.of(slaveCursor);
             circuitBreaker = executionContext.getCircuitBreaker();
         }
     }

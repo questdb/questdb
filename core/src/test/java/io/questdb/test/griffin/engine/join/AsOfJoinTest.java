@@ -26,22 +26,120 @@ package io.questdb.test.griffin.engine.join;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlException;
 import io.questdb.jit.JitUtil;
+import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.QueryAssertion;
 import io.questdb.test.TestTimestampType;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.Arrays;
+
 public class AsOfJoinTest extends AbstractCairoTest {
+    // Rows of a ASOF JOIN b and a LT JOIN b over the tables of createSharedTimestampKeyMaster() and
+    // createSharedTimestampKeySlave(), whose keys pair b.t with two master columns: without a WHERE
+    // clause, and with WHERE b.l > 0, which drops the unmatched master rows and the match of 104. ASOF
+    // matches 105 with 208, which shares its timestamp, and LT with 207. Rows checked with DuckDB.
+    private static final String SHARED_TS_KEY_ASOF_ROWS = """
+            id\tid1
+            101\t201
+            102\t202
+            103\tnull
+            104\t204
+            105\t208
+            106\tnull
+            """;
+    private static final String SHARED_TS_KEY_ASOF_WHERE_ROWS = """
+            id\tid1
+            101\t201
+            102\t202
+            105\t208
+            """;
+    private static final String SHARED_TS_KEY_LT_ROWS = """
+            id\tid1
+            101\t201
+            102\t202
+            103\tnull
+            104\t204
+            105\t207
+            106\tnull
+            """;
+    private static final String SHARED_TS_KEY_LT_WHERE_ROWS = """
+            id\tid1
+            101\t201
+            102\t202
+            105\t207
+            """;
+    // Rows of the joins over createMixedTimestampKeyTables(). t ASOF JOIN p ON t.n = p.a: the key
+    // compares nanoseconds, NULL with NULL and 1970-01-01 with 1970-01-01.
+    private static final String TS_KEY_MASTER_NANOS_ROWS = """
+            id\tpid\ta
+            1\t11\t
+            2\t10\t1970-01-01T00:00:00.000000Z
+            3\t10\t1970-01-01T00:00:00.000000Z
+            4\t11\t
+            5\t12\t1970-01-01T00:00:00.000001Z
+            6\tnull\t
+            7\tnull\t
+            """;
+    // t ASOF JOIN p ON t.m = p.a: a key of two TIMESTAMP columns compares microseconds, so 9999-12-31
+    // matches too
+    private static final String TS_KEY_MICROS_ROWS = """
+            id\tpid\ta
+            1\t11\t
+            2\t10\t1970-01-01T00:00:00.000000Z
+            3\t11\t
+            4\t10\t1970-01-01T00:00:00.000000Z
+            5\t12\t1970-01-01T00:00:00.000001Z
+            6\t12\t1970-01-01T00:00:00.000001Z
+            7\t13\t9999-12-31T23:59:59.999999Z
+            """;
+    // t ASOF JOIN p ON t.n = p.a AND t.m = p.a: only rows whose two columns hold the same instant match
+    private static final String TS_KEY_SHARED_MICROS_ROWS = """
+            id\tpid\ta
+            1\t11\t
+            2\t10\t1970-01-01T00:00:00.000000Z
+            3\tnull\t
+            4\tnull\t
+            5\t12\t1970-01-01T00:00:00.000001Z
+            6\tnull\t
+            7\tnull\t
+            """;
+    // t ASOF JOIN pn ON t.m = pn.a AND t.n = pn.a
+    private static final String TS_KEY_SHARED_NANOS_ROWS = """
+            id\tpid\ta
+            1\t21\t
+            2\t20\t1970-01-01T00:00:00.000000000Z
+            3\tnull\t
+            4\tnull\t
+            5\t22\t1970-01-01T00:00:00.000001000Z
+            6\tnull\t
+            7\tnull\t
+            """;
+    // t ASOF JOIN pn ON t.m = pn.a: the key converts the master column
+    private static final String TS_KEY_SLAVE_NANOS_ROWS = """
+            id\tpid\ta
+            1\t21\t
+            2\t20\t1970-01-01T00:00:00.000000000Z
+            3\t21\t
+            4\t20\t1970-01-01T00:00:00.000000000Z
+            5\t22\t1970-01-01T00:00:00.000001000Z
+            6\t22\t1970-01-01T00:00:00.000001000Z
+            7\tnull\t
+            """;
     private final String defaultIndexTypeName;
     private final boolean isCompositePartitionEnabled;
     private final TestTimestampType leftTableTimestampType;
@@ -1005,6 +1103,76 @@ public class AsOfJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testAsOfJoinInnerOnEqualityReadsCrossJoinedTable() throws Exception {
+        // The INNER ON conjunct td.k = f1.a1 reads the ASOF slave and a table CROSS-joined
+        // before it. The CROSS-joined table runs after the ASOF join, so the filter must sit above both.
+        assertMemoryLeak(() -> {
+            executeWithRewriteTimestamp("CREATE TABLE ta (ts #TIMESTAMP, x INT, k INT) TIMESTAMP(ts)", leftTableTimestampType.getTypeName());
+            execute("""
+                    INSERT INTO ta VALUES
+                        ('2024-01-01T00:00:02.000000Z', 10, 1),
+                        ('2024-01-01T00:00:04.000000Z', 20, 2),
+                        ('2024-01-01T00:00:06.000000Z', 30, 3)
+                    """);
+            executeWithRewriteTimestamp("CREATE TABLE td (ts #TIMESTAMP, k INT, v SYMBOL) TIMESTAMP(ts)", rightTableTimestampType.getTypeName());
+            execute("""
+                    INSERT INTO td VALUES
+                        ('2024-01-01T00:00:01.000000Z', 1, 'a'),
+                        ('2024-01-01T00:00:03.000000Z', 2, 'b'),
+                        ('2024-01-01T00:00:05.000000Z', 1, 'c')
+                    """);
+            execute("CREATE TABLE f1 (a1 INT, b1 INT)");
+            execute("INSERT INTO f1 VALUES (1, 2), (3, 1), (2, 2)");
+            execute("CREATE TABLE f2 (a2 INT, b2 INT)");
+            execute("INSERT INTO f2 VALUES (1, 1), (2, 3), (4, 2)");
+
+            assertQuery("""
+                    SELECT ta.x, f1.a1, td.v, f2.a2
+                    FROM ta
+                    CROSS JOIN f1
+                    ASOF JOIN td ON (k)
+                    JOIN f2 ON f2.a2 = ta.k AND td.k = f1.a1
+                    ORDER BY 1, 2, 3, 4
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            x\ta1\tv\ta2
+                            10\t1\ta\t1
+                            20\t2\tb\t2
+                            """);
+        });
+    }
+
+    @Test
+    public void testAsOfJoinInnerOnForwardReferenceToAsOfSlaveFails() throws Exception {
+        // The INNER ON conjunct t2.k = t1.k reads t1, which the query joins later with ASOF.
+        // The forward reference has no defined meaning, so the query must fail.
+        assertMemoryLeak(() -> {
+            executeWithRewriteTimestamp("CREATE TABLE t0 (ts #TIMESTAMP, k INT, v0 INT) TIMESTAMP(ts)", leftTableTimestampType.getTypeName());
+            execute("""
+                    INSERT INTO t0 VALUES
+                        ('2024-01-01T00:00:02.000000Z', 1, 10),
+                        ('2024-01-01T00:00:04.000000Z', 2, 20),
+                        ('2024-01-01T00:00:06.000000Z', 3, 30)
+                    """);
+            executeWithRewriteTimestamp("CREATE TABLE t1 (ts #TIMESTAMP, k INT, v1 INT) TIMESTAMP(ts)", rightTableTimestampType.getTypeName());
+            execute("""
+                    INSERT INTO t1 VALUES
+                        ('2024-01-01T00:00:01.000000Z', 1, 100),
+                        ('2024-01-01T00:00:03.000000Z', 2, 200),
+                        ('2024-01-01T00:00:05.000000Z', 1, 101)
+                    """);
+            executeWithRewriteTimestamp("CREATE TABLE t2 (ts #TIMESTAMP, k INT, v2 INT) TIMESTAMP(ts)", rightTableTimestampType.getTypeName());
+            execute("""
+                    INSERT INTO t2 VALUES
+                        ('2024-01-01T00:00:00.000000Z', 1, 1000),
+                        ('2024-01-01T00:00:03.000000Z', 2, 2000)
+                    """);
+            assertExceptionNoLeakCheck("SELECT t0.k, v0, v1, v2 FROM t0 JOIN t2 ON t2.k = t1.k ASOF JOIN t1 ON (k)", 43, "Invalid column: t2.k");
+        });
+    }
+
+    @Test
     public void testAsOfJoinKeyedMultipleSlavePartitions() throws Exception {
         // Tests seekEstimate with keyed ASOF and multiple slave partitions.
         // Trades start from day 3, forcing seekEstimate to skip slave's day 1-2 partitions.
@@ -1406,6 +1574,1812 @@ public class AsOfJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testAsOfJoinOnKeysSharingColumn() throws Exception {
+        // Two ON keys that share a column (a.x = b.k AND a.k = b.k) imply a.x = a.k, but only
+        // for rows that match. Pushing that implied equality into the master scan dropped
+        // master rows that ASOF and LT joins must keep with a null slave side.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (id INT, x INT, k INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("INSERT INTO a VALUES (1, 1, 1, 10::TIMESTAMP), (2, 1, 2, 20::TIMESTAMP), (3, 3, 3, 30::TIMESTAMP)");
+            execute("CREATE TABLE b (id INT, k INT, m INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("INSERT INTO b VALUES (10, 1, 1, 1::TIMESTAMP), (20, 5, 6, 2::TIMESTAMP)");
+
+            final String expected = """
+                    id\tid1
+                    1\t10
+                    2\tnull
+                    3\tnull
+                    """;
+            assertQuery("SELECT a.id, b.id FROM a ASOF JOIN b ON a.x = b.k AND a.k = b.k")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(expected);
+            assertQuery("SELECT a.id, b.id FROM a LT JOIN b ON a.x = b.k AND a.k = b.k")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(expected);
+            // The implied equality references only the slave, so it still filters the slave.
+            assertQuery("SELECT a.id, b.id FROM a ASOF JOIN b ON a.k = b.k AND a.k = b.m")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("filter: k=m")
+                    .returns(expected);
+        });
+    }
+
+    @Test
+    public void testAsOfJoinOnKeysSharingColumnMixedTimestampsCopierTypes() throws Exception {
+        // the generated record copier and the loop-based one convert a TIMESTAMP key column alike; a join
+        // key copier never needs chunks, so a forced chunked copier is a single-method one
+        assertMemoryLeak(() -> {
+            createMixedTimestampKeyTables();
+            for (int copierType : new int[]{RecordSinkFactory.SINK_TYPE_SINGLE_METHOD, RecordSinkFactory.SINK_TYPE_LOOPING}) {
+                setProperty(PropertyKey.DEBUG_CAIRO_COPIER_TYPE, copierType);
+                assertMixedTimestampKeyJoins("p", "t.n = p.a AND t.m = p.a", TS_KEY_SHARED_MICROS_ROWS, true);
+                assertMixedTimestampKeyJoins("pn", "t.m = pn.a AND t.n = pn.a", TS_KEY_SHARED_NANOS_ROWS, true);
+                assertMixedTimestampKeyJoins("p", "t.n = p.a", TS_KEY_MASTER_NANOS_ROWS, false);
+                assertMixedTimestampKeyJoins("pn", "t.m = pn.a", TS_KEY_SLAVE_NANOS_ROWS, false);
+            }
+        });
+    }
+
+    @Test
+    public void testAsOfJoinOnKeysSharingColumnMixedTimestampsKeepNull() throws Exception {
+        // p.a is compared with the TIMESTAMP_NS t.n and the TIMESTAMP t.m, so both key positions compare
+        // nanoseconds, and the record copiers convert t.m and p.a. A NULL TIMESTAMP must stay NULL
+        // rather than turn into 1970-01-01: t1 matches the NULL row of p, t2 its 1970-01-01 row, and t3
+        // and t4, whose two columns disagree, match nothing. t6 is 500 nanoseconds off the 1 microsecond
+        // row of p, and t7 compares a TIMESTAMP outside the TIMESTAMP_NS range, which must not fail the
+        // query. Every order of the equalities returns the rows of the ON clause. With the TIMESTAMP_NS
+        // pn.a, the key positions compare nanoseconds already, and the copier converts t.m.
+        assertMemoryLeak(() -> {
+            createMixedTimestampKeyTables();
+            for (String on : new String[]{"t.n = p.a AND t.m = p.a", "t.m = p.a AND t.n = p.a", "p.a = t.n AND p.a = t.m"}) {
+                assertMixedTimestampKeyJoins("p", on, TS_KEY_SHARED_MICROS_ROWS, true);
+                assertQuery("SELECT t.id, p.pid, p.a FROM t SPLICE JOIN p ON " + on)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining("Splice Join")
+                        .returns(spliceRows("p", TS_KEY_SHARED_MICROS_ROWS));
+            }
+            for (String on : new String[]{"t.m = pn.a AND t.n = pn.a", "pn.a = t.n AND pn.a = t.m"}) {
+                assertMixedTimestampKeyJoins("pn", on, TS_KEY_SHARED_NANOS_ROWS, true);
+                assertQuery("SELECT t.id, pn.pid, pn.a FROM t SPLICE JOIN pn ON " + on)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns(spliceRows("pn", TS_KEY_SHARED_NANOS_ROWS));
+            }
+            // a key of two TIMESTAMP columns alone compares microseconds
+            assertMixedTimestampKeyJoins("p", "t.m = p.a", TS_KEY_MICROS_ROWS, false);
+        });
+    }
+
+    @Test
+    public void testAsOfJoinOnKeysSharingColumnMixedTypes() throws Exception {
+        // sl.s, sl.t and sl.sy each pair with two master columns whose key types differ. The keys of a
+        // shared column compare the widest type of the group, VARCHAR or TIMESTAMP_NS, so a master row
+        // matches only when both of its columns equal the slave column. Rows checked with DuckDB.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (id INT, sy SYMBOL, s STRING, v VARCHAR, t TIMESTAMP, tn TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO m VALUES
+                        (1, 'A', 'A', 'A', 5::TIMESTAMP, 5_000::TIMESTAMP_NS, 10::TIMESTAMP),
+                        (2, 'A', 'A', 'B', 5::TIMESTAMP, 6_000::TIMESTAMP_NS, 20::TIMESTAMP),
+                        (3, 'B', 'B', 'B', 7::TIMESTAMP, 7_000::TIMESTAMP_NS, 30::TIMESTAMP)
+                    """);
+            execute("CREATE TABLE sl (id INT, sy SYMBOL, s STRING, t TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO sl VALUES
+                        (10, 'A', 'A', 5::TIMESTAMP, 1::TIMESTAMP),
+                        (11, 'B', 'B', 7::TIMESTAMP, 2::TIMESTAMP),
+                        (12, 'B', 'B', 6::TIMESTAMP, 3::TIMESTAMP)
+                    """);
+
+            final String expectedStrings = """
+                    id\tid1
+                    1\t10
+                    2\tnull
+                    3\t12
+                    """;
+            for (String join : new String[]{"ASOF", "LT"}) {
+                assertQuery("SELECT m.id, sl.id FROM m " + join + " JOIN sl ON m.v = sl.s AND m.s = sl.s")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(expectedStrings);
+                assertQuery("SELECT m.id, sl.id FROM m " + join + " JOIN sl ON m.sy = sl.sy AND m.v = sl.sy")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(expectedStrings);
+                assertQuery("SELECT m.id, sl.id FROM m " + join + " JOIN sl ON m.t = sl.t AND m.tn = sl.t")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("""
+                                id\tid1
+                                1\t10
+                                2\tnull
+                                3\t11
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testAsOfJoinOnKeysSharingMasterColumnMixedTypes() throws Exception {
+        // Each ON clause compares one master column with two slave columns of different key types. The
+        // reference in upper case keeps mergeContexts, which compares column names case-sensitively, from
+        // turning the second key into a slave filter, so both keys share the master column. The master
+        // key copier writes that column once, so both keys compare the widest type, VARCHAR or
+        // TIMESTAMP_NS, and the slave key copier must write sl.sy, sl.st or sl.t, which no key compares
+        // with a column of that type, as that type too. Master row 2 matches one key of slave row 11
+        // only. Rows checked with DuckDB.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (id INT, sy SYMBOL, st STRING, t TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO m VALUES
+                        (1, 'A', 'A', 5::TIMESTAMP, 10::TIMESTAMP),
+                        (2, 'B', 'B', 7::TIMESTAMP, 20::TIMESTAMP),
+                        (3, NULL, NULL, NULL, 30::TIMESTAMP)
+                    """);
+            execute("CREATE TABLE sl (id INT, sy SYMBOL, st STRING, v VARCHAR, t TIMESTAMP, n TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO sl VALUES
+                        (10, 'A', 'A', 'A', 5::TIMESTAMP, 5_000::TIMESTAMP_NS, 1::TIMESTAMP),
+                        (11, 'C', 'C', 'B', 7::TIMESTAMP, 7_500::TIMESTAMP_NS, 2::TIMESTAMP),
+                        (12, NULL, NULL, NULL, NULL, NULL, 3::TIMESTAMP)
+                    """);
+
+            final String expected = """
+                    id\tid1
+                    1\t10
+                    2\tnull
+                    3\t12
+                    """;
+            final String[][] onClauses = {
+                    {"sl.v = m.sy AND sl.sy = m.SY", "condition: sl.sy=m.SY and sl.v=m.sy"},
+                    {"sl.v = m.st AND sl.st = m.ST", "condition: sl.st=m.ST and sl.v=m.st"},
+                    {"sl.n = m.t AND sl.t = m.T", "condition: sl.t=m.T and sl.n=m.t"}
+            };
+            for (String join : new String[]{"ASOF", "LT"}) {
+                for (String[] onClause : onClauses) {
+                    final String query = "SELECT m.id, sl.id FROM m " + join + " JOIN sl ON " + onClause[0];
+                    assertQuery(query)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .withPlanContaining(onClause[1])
+                            .returns(expected);
+                    assertQuery(query)
+                            .noLeakCheck()
+                            .fullFatJoins()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns(expected);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testAsOfJoinOnKeysSharingSlaveColumnChecksMasterKey() throws Exception {
+        // m.s1 = s.sym AND m.s2 = s.sym matches only master rows whose s1 and s2 are equal, NULL
+        // included. The join checks that before it scans the slave table, so a master row whose
+        // values differ gets a NULL slave side without a scan back to the first slave row.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (id INT, s1 SYMBOL, s2 SYMBOL, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO m VALUES
+                    (1, 'A', 'A', 10::TIMESTAMP),
+                    (2, 'A', 'B', 20::TIMESTAMP),
+                    (3, 'B', NULL, 30::TIMESTAMP),
+                    (4, NULL, NULL, 40::TIMESTAMP),
+                    (5, 'C', 'C', 50::TIMESTAMP),
+                    (6, 'B', 'B', 60::TIMESTAMP)
+                    """);
+            execute("CREATE TABLE s (id INT, sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO s VALUES
+                    (10, 'A', 1::TIMESTAMP),
+                    (20, NULL, 2::TIMESTAMP),
+                    (30, 'A', 5::TIMESTAMP),
+                    (40, 'B', 6::TIMESTAMP)
+                    """);
+
+            // row 2 and row 3 disagree, and 'C' of row 5 does not occur in the slave table
+            assertQuery("SELECT m.id, s.id FROM m ASOF JOIN s ON m.s1 = s.sym AND m.s2 = s.sym")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("AsOf Join Fast", "symbolKeyJoin: true", "sharedKeyCheck: true")
+                    .returns("""
+                            id\tid1
+                            1\t30
+                            2\tnull
+                            3\tnull
+                            4\t20
+                            5\tnull
+                            6\t40
+                            """);
+            // the WHERE clause drops every unmatched master row, so s1 = s2 filters m and the join keeps one key
+            assertQuery("SELECT m.id, s.id FROM m ASOF JOIN s ON m.s1 = s.sym AND m.s2 = s.sym WHERE s.id IS NOT NULL")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("filter: s1=s2")
+                    .withPlanNotContaining("sharedKeyCheck")
+                    .returns("""
+                            id\tid1
+                            1\t30
+                            4\t20
+                            6\t40
+                            """);
+            // a join whose keys do not share a slave column has no master key check
+            assertQuery("SELECT m.id, s.id FROM m ASOF JOIN s ON m.s1 = s.sym")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanNotContaining("sharedKeyCheck")
+                    .returns("""
+                            id\tid1
+                            1\t30
+                            2\t30
+                            3\t40
+                            4\t20
+                            5\tnull
+                            6\t40
+                            """);
+        });
+    }
+
+    @Test
+    public void testAsOfJoinOnKeysSharingSlaveColumnFilteredSlave() throws Exception {
+        // The filtered ASOF join, which steals the slave filter, checks the master key the same way,
+        // also when a projection reorders the slave columns.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (id INT, k1 INT, k2 INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO m VALUES
+                    (1, 1, 1, 10::TIMESTAMP),
+                    (2, 1, 2, 20::TIMESTAMP),
+                    (3, 2, 2, 30::TIMESTAMP),
+                    (4, NULL, NULL, 40::TIMESTAMP),
+                    (5, NULL, 2, 50::TIMESTAMP)
+                    """);
+            execute("CREATE TABLE s (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO s VALUES
+                    (10, 1, 1::TIMESTAMP),
+                    (20, 2, 2::TIMESTAMP),
+                    (30, NULL, 3::TIMESTAMP),
+                    (40, 1, 4::TIMESTAMP),
+                    (50, 2, 5::TIMESTAMP)
+                    """);
+
+            // the filter drops slave rows 40 and 50, so rows 1 and 3 match the earlier rows of their keys
+            final String expected = """
+                    id\tid1
+                    1\t10
+                    2\tnull
+                    3\t20
+                    4\t30
+                    5\tnull
+                    """;
+            assertQuery("SELECT m.id, s.id FROM m ASOF JOIN (SELECT * FROM s WHERE id < 40) s ON m.k1 = s.k AND m.k2 = s.k")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Filtered AsOf Join Fast", "sharedKeyCheck: true")
+                    .returns(expected);
+            assertQuery("SELECT m.id, s.id FROM m ASOF JOIN (SELECT ts, k, id FROM s WHERE id < 40) s ON m.k1 = s.k AND m.k2 = s.k")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Filtered AsOf Join Fast", "sharedKeyCheck: true")
+                    .returns(expected);
+        });
+    }
+
+    @Test
+    public void testAsOfJoinOnKeysSharingSlaveColumnFullFat() throws Exception {
+        // ASOF and LT joins keep both key pairs of m.x = s.k AND m.k = s.k, so the full-fat join
+        // sees the slave column s.k at two key positions and must expose it only once.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (id INT, x INT, k INT, sx SYMBOL, sk SYMBOL, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO m VALUES
+                    (1, 1, 1, 'a', 'a', 10::TIMESTAMP),
+                    (2, 1, 2, 'a', 'b', 20::TIMESTAMP),
+                    (3, 3, 3, 'c', 'c', 30::TIMESTAMP)
+                    """);
+            execute("CREATE TABLE s (id INT, k INT, sk SYMBOL, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO s VALUES
+                    (10, 1, 'a', 1::TIMESTAMP),
+                    (20, 3, 'c', 2::TIMESTAMP),
+                    (30, 2, 'b', 25::TIMESTAMP)
+                    """);
+            final String expected = """
+                    id\tid1\tk\tsk
+                    1\t10\t1\ta
+                    2\tnull\tnull\t
+                    3\t20\t3\tc
+                    """;
+            for (String join : new String[]{"ASOF", "LT"}) {
+                assertQuery("SELECT m.id, s.id, s.k, s.sk FROM m " + join + " JOIN s ON m.x = s.k AND m.k = s.k")
+                        .noLeakCheck()
+                        .fullFatJoins()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(expected);
+                assertQuery("SELECT m.id, s.id, s.k, s.sk FROM m " + join + " JOIN s ON m.sx = s.sk AND m.sk = s.sk AND m.x = s.k")
+                        .noLeakCheck()
+                        .fullFatJoins()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(expected);
+                // UNION ALL has no random access, so the default mode also picks the full-fat join
+                assertQuery("SELECT m.id, s2.id, s2.k, s2.sk FROM m " + join + " JOIN ((s UNION ALL s WHERE id < 0) TIMESTAMP(ts)) s2 ON m.x = s2.k AND m.k = s2.k")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(expected);
+            }
+        });
+    }
+
+    @Test
+    public void testAsOfJoinOnKeysSharingSlaveColumnGroups() throws Exception {
+        // All master columns that share a slave column must agree: three columns of one group, and
+        // two columns of each of two groups.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (id INT, a INT, b INT, c INT, d INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO m VALUES
+                    (1, 1, 1, 1, 1, '1970-01-01T00:00:10.000000Z'),
+                    (2, 1, 1, 2, 2, '1970-01-01T00:00:20.000000Z'),
+                    (3, 1, 2, 1, 1, '1970-01-01T00:00:30.000000Z'),
+                    (4, 2, 2, 2, 1, '1970-01-01T00:00:40.000000Z'),
+                    (5, 2, 2, 2, 2, '1970-01-01T00:00:50.000000Z')
+                    """);
+            execute("CREATE TABLE s (id INT, k INT, j INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO s VALUES
+                    (10, 1, 1, '1970-01-01T00:00:01.000000Z'),
+                    (20, 1, 2, '1970-01-01T00:00:02.000000Z'),
+                    (30, 2, 2, '1970-01-01T00:00:03.000000Z'),
+                    (40, 2, 1, '1970-01-01T00:00:45.000000Z')
+                    """);
+
+            assertQuery("SELECT m.id, s.id FROM m ASOF JOIN s ON m.a = s.k AND m.b = s.k AND m.c = s.k")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("sharedKeyCheck: true")
+                    .returns("""
+                            id\tid1
+                            1\t20
+                            2\tnull
+                            3\tnull
+                            4\t30
+                            5\t40
+                            """);
+            assertQuery("SELECT m.id, s.id FROM m ASOF JOIN s ON m.a = s.k AND m.b = s.k AND m.c = s.j AND m.d = s.j")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("sharedKeyCheck: true")
+                    .returns("""
+                            id\tid1
+                            1\t10
+                            2\t20
+                            3\tnull
+                            4\tnull
+                            5\t30
+                            """);
+            // the tolerance drops matches that are more than 10s older than the master row
+            assertQuery("SELECT m.id, s.id FROM m ASOF JOIN s ON m.a = s.k AND m.b = s.k TOLERANCE 10s")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("sharedKeyCheck: true")
+                    .returns("""
+                            id\tid1
+                            1\t20
+                            2\tnull
+                            3\tnull
+                            4\tnull
+                            5\t40
+                            """);
+        });
+    }
+
+    @Test
+    public void testAsOfJoinOnKeysSharingSlaveColumnMatchesFullFatJoin() throws Exception {
+        // The full-fat join looks the keys up in a map and has no master key check, so both joins
+        // must return the same rows for random keys with NULLs, empty strings and signed zeros. The
+        // full-fat join reads the right-side key columns back from its map, which can store them in
+        // another type, so the queries return them too.
+        assertMemoryLeak(() -> {
+            // t.k1 and t.k3 have the first type, t.k2 the second, and q.k and q.j the third
+            final ObjList<String[]> keyTypes = new ObjList<>();
+            keyTypes.add(new String[]{"INT", "INT", "INT"});
+            keyTypes.add(new String[]{"LONG", "LONG", "LONG"});
+            keyTypes.add(new String[]{"DOUBLE", "DOUBLE", "DOUBLE"});
+            // every combination of the string types, so a mixed pair comes in either order
+            final String[] stringTypes = {"SYMBOL", "STRING", "VARCHAR"};
+            for (String masterType : stringTypes) {
+                for (String otherMasterType : stringTypes) {
+                    for (String slaveType : stringTypes) {
+                        keyTypes.add(new String[]{masterType, otherMasterType, slaveType});
+                    }
+                }
+            }
+            final String[] queries = {
+                    "SELECT t.id, q.id, q.k FROM t ASOF JOIN q ON t.k1 = q.k AND t.k2 = q.k",
+                    "SELECT t.id, q.id, q.k FROM t ASOF JOIN q ON t.k1 = q.k AND t.k2 = q.k AND t.k3 = q.k",
+                    "SELECT t.id, q.id, q.k, q.j FROM t ASOF JOIN q ON t.k1 = q.k AND t.k2 = q.k AND t.k3 = q.j",
+                    "SELECT t.id, q.id, q.k, q.j FROM t ASOF JOIN q ON t.k1 = q.k AND t.k2 = q.j AND t.k3 = q.j",
+                    "SELECT t.id, q.id, q.k FROM t ASOF JOIN q ON t.k1 = q.k AND t.k2 = q.k TOLERANCE 20s",
+                    "SELECT t.id, q.id, q.k FROM t ASOF JOIN (SELECT * FROM q WHERE id % 3 <> 0) q ON t.k1 = q.k AND t.k2 = q.k",
+                    "SELECT t.id, q.id, q.k FROM t ASOF JOIN (SELECT ts, k, id FROM q WHERE id % 3 <> 0) q ON t.k1 = q.k AND t.k2 = q.k AND t.k3 = q.k",
+            };
+            try (SqlCompiler fullFatCompiler = engine.getSqlCompiler()) {
+                fullFatCompiler.setFullFatJoins(true);
+                for (int i = 0, n = keyTypes.size(); i < n; i++) {
+                    final String[] types = keyTypes.getQuick(i);
+                    for (int round = 0; round < 2; round++) {
+                        execute("DROP TABLE IF EXISTS t");
+                        execute("DROP TABLE IF EXISTS q");
+                        execute("CREATE TABLE q AS (SELECT x id, " + sharedKeyValue(types[2]) + " k, " + sharedKeyValue(types[2])
+                                + " j, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(300)) TIMESTAMP(ts) PARTITION BY HOUR");
+                        execute("CREATE TABLE t AS (SELECT x id, " + sharedKeyValue(types[0]) + " k1, " + sharedKeyValue(types[1]) + " k2, "
+                                + sharedKeyValue(types[0]) + " k3, timestamp_sequence(500_000, 1_000_000) ts FROM long_sequence(300)) TIMESTAMP(ts) PARTITION BY HOUR");
+                        for (String query : queries) {
+                            TestUtils.printSql(fullFatCompiler, sqlExecutionContext, query, sink);
+                            final String fullFatResult = sink.toString();
+                            assertQuery(query)
+                                    .withCompiler(fullFatCompiler)
+                                    .noLeakCheck()
+                                    .assertsPlanNotContaining("AsOf Join Fast");
+                            try {
+                                assertQuery(query)
+                                        .noLeakCheck()
+                                        .noRandomAccess()
+                                        .expectSize()
+                                        .withPlanContaining("sharedKeyCheck: true")
+                                        .returns(fullFatResult);
+                            } catch (AssertionError e) {
+                                throw new AssertionError(query + ", key types: " + String.join(", ", types) + ": " + e.getMessage(), e);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testAsOfJoinOnKeysSharingSlaveColumnMixedTypes() throws Exception {
+        // SYMBOL, STRING and VARCHAR master columns compare as strings with the slave column they share.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (id INT, sy SYMBOL, st STRING, v VARCHAR, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO m VALUES
+                    (1, '\u00e9', '\u00e9', '\u00e9', 10::TIMESTAMP),
+                    (2, '\u00e9', 'e', '\u00e9', 20::TIMESTAMP),
+                    (3, NULL, NULL, NULL, 30::TIMESTAMP),
+                    (4, 'A', 'A', NULL, 40::TIMESTAMP)
+                    """);
+            execute("CREATE TABLE s (id INT, st STRING, v VARCHAR, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO s VALUES
+                    (10, '\u00e9', '\u00e9', 1::TIMESTAMP),
+                    (20, NULL, NULL, 2::TIMESTAMP),
+                    (30, 'A', 'A', 3::TIMESTAMP)
+                    """);
+
+            // SYMBOL and STRING share a STRING column
+            assertQuery("SELECT m.id, s.id FROM m ASOF JOIN s ON m.sy = s.st AND m.st = s.st")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("sharedKeyCheck: true")
+                    .returns("""
+                            id\tid1
+                            1\t10
+                            2\tnull
+                            3\t20
+                            4\t30
+                            """);
+            // SYMBOL and VARCHAR share a VARCHAR column
+            assertQuery("SELECT m.id, s.id FROM m ASOF JOIN s ON m.sy = s.v AND m.v = s.v")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("sharedKeyCheck: true")
+                    .returns("""
+                            id\tid1
+                            1\t10
+                            2\t10
+                            3\t20
+                            4\tnull
+                            """);
+            // STRING and VARCHAR share a VARCHAR column
+            assertQuery("SELECT m.id, s.id FROM m ASOF JOIN s ON m.st = s.v AND m.v = s.v")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("sharedKeyCheck: true")
+                    .returns("""
+                            id\tid1
+                            1\t10
+                            2\tnull
+                            3\t20
+                            4\tnull
+                            """);
+        });
+    }
+
+    @Test
+    public void testAsOfJoinOnKeysSharingSlaveColumnOfSubQueryJoin() throws Exception {
+        // The keys imply t.x = t.y. s reads v and w of b, the second table of the join in s. v is SHORT, which
+        // has no NULL: the join NULL-extends it to 0 for the unmatched t row (3, 4), which passes s.v < 5, so
+        // t.x = t.y must not filter t. a, the first table, holds v as INT, whose NULL fails s.v < 5: typed by
+        // a, the equality filtered t and dropped that row. w is INT, and a has no w: s.w < 5 drops every
+        // unmatched t row, so the equality filters t, which it did not while s.w had no type.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (id INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO a VALUES (1, 1, '2024-01-01T00:00:00.000000Z')");
+            execute("CREATE TABLE b (id INT, k SHORT, v SHORT, w INT)");
+            execute("INSERT INTO b VALUES (1, 3, 10, 1)");
+            execute("CREATE TABLE t (x SHORT, y SHORT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES (3, 3, '2024-01-01T01:00:00.000000Z'), (3, 4, '2024-01-01T02:00:00.000000Z')");
+            for (String join : new String[]{"ASOF JOIN", "LT JOIN"}) {
+                final String query = "SELECT t.x, t.y, s.k, s.v FROM t " + join
+                        + " ((SELECT a.ts, b.k, b.v, b.w FROM a JOIN b ON a.id = b.id) TIMESTAMP(ts)) s"
+                        + " ON t.x = s.k AND t.y = s.k WHERE ";
+                assertQuery(query + "s.v < 5")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanNotContaining("filter: x=y")
+                        .returns("""
+                                x\ty\tk\tv
+                                3\t4\t0\t0
+                                """);
+                assertQuery(query + "s.w < 5")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining("filter: x=y")
+                        .returns("""
+                                x\ty\tk\tv
+                                3\t3\t3\t10
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testAsOfJoinOnKeysSharingSlaveColumnWhereDropsUnmatchedRows() throws Exception {
+        // A WHERE conjunct that is false for a NULL slave column drops every unmatched master row, so the
+        // join returns the rows of an INNER join: s1 = s2 filters m, and the join keeps a single key.
+        assertMemoryLeak(() -> {
+            createSharedKeyWhereTables();
+            final String join = "m ASOF JOIN s ON m.s1 = s.sym AND m.s2 = s.sym";
+            final String expected = """
+                    id\tid1\tpx
+                    4\t20\t2.5
+                    6\t40\t0.5
+                    """;
+            assertQuery("SELECT m.id, s.id, s.px FROM " + join + " WHERE s.px IS NOT NULL")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("filter: s1=s2", "condition: s.sym=m.s2")
+                    .withPlanNotContaining("sharedKeyCheck")
+                    .returns(expected);
+            assertQuery("SELECT m.id, s.id, s.px FROM " + join + " WHERE s.px > 1")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("filter: s1=s2")
+                    .withPlanNotContaining("sharedKeyCheck")
+                    .returns("""
+                            id\tid1\tpx
+                            4\t20\t2.5
+                            """);
+            assertQuery("SELECT m.id, s.id, s.px FROM " + join + " WHERE s.px IS NOT NULL AND m.id > 4")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("s1=s2")
+                    .withPlanNotContaining("sharedKeyCheck")
+                    .returns("""
+                            id\tid1\tpx
+                            6\t40\t0.5
+                            """);
+            assertQuery("SELECT m.id, s.id, s.px FROM m LT JOIN s ON m.s1 = s.sym AND m.s2 = s.sym WHERE s.px IS NOT NULL")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("Lt Join", "filter: s1=s2")
+                    .returns(expected);
+            // with a single key left, the hinted join runs again
+            assertQuery("SELECT /*+ asof_memoized(m s) */ m.id, s.id, s.px FROM " + join + " WHERE s.px IS NOT NULL")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("AsOf Join Memoized Scan", "filter: s1=s2")
+                    .returns(expected);
+            // An IN list, BETWEEN, < or > with another column on its other side, and > with a bind variable are
+            // false for a NULL slave column too, the last whatever value the bind variable holds, NULL included.
+            // So are conjuncts that read two slave columns, which are both NULL in an unmatched row.
+            final String[][] cases = {
+                    {"s.px IN (0.5, 2.5)", expected},
+                    {"s.id BETWEEN 15 AND 25", "id\tid1\tpx\n4\t20\t2.5\n"},
+                    {"s.px < m.id", expected},
+                    {"m.id > s.px", expected},
+                    {"s.px + s.id > 20", expected},
+                    {"s.px * s.id > 30", "id\tid1\tpx\n4\t20\t2.5\n"},
+            };
+            for (String[] testCase : cases) {
+                assertQuery("SELECT m.id, s.id, s.px FROM " + join + " WHERE " + testCase[0])
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining("filter: s1=s2", "condition: s.sym=m.s2")
+                        .withPlanNotContaining("sharedKeyCheck")
+                        .returns(testCase[1]);
+            }
+            bindVariableService.clear();
+            bindVariableService.setDouble("v", 1.0);
+            assertQuery("SELECT m.id, s.id, s.px FROM " + join + " WHERE s.px > :v")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("filter: s1=s2", "condition: s.sym=m.s2")
+                    .withPlanNotContaining("sharedKeyCheck")
+                    .returns("""
+                            id\tid1\tpx
+                            4\t20\t2.5
+                            """);
+            bindVariableService.setDouble("v", Double.NaN);
+            assertQuery("SELECT m.id, s.id, s.px FROM " + join + " WHERE s.px > :v")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("id\tid1\tpx\n");
+            // s.px + s.id is NULL in an unmatched row, and > is false for it whatever :v holds
+            bindVariableService.setDouble("v", 30.0);
+            assertQuery("SELECT m.id, s.id, s.px FROM " + join + " WHERE s.px + s.id > :v")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("filter: s1=s2", "condition: s.sym=m.s2")
+                    .withPlanNotContaining("sharedKeyCheck")
+                    .returns("""
+                            id\tid1\tpx
+                            6\t40\t0.5
+                            """);
+            bindVariableService.setDouble("v", Double.NaN);
+            assertQuery("SELECT m.id, s.id, s.px FROM " + join + " WHERE s.px + s.id > :v")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("id\tid1\tpx\n");
+        });
+    }
+
+    @Test
+    public void testAsOfJoinOnKeysSharingSlaveColumnWhereDropsUnmatchedRowsAfterLatestOn() throws Exception {
+        // The keys imply m.s1 = m.s2, which filters m because the WHERE conjunct drops the unmatched m rows.
+        // LATEST ON picks the latest m row of each g before the join, so the equality filters the rows that
+        // LATEST ON picked. As a filter on the scan of m it ran before LATEST ON, which then picked row 1, an
+        // older row of g1 than row 2, and the join matched it with s row 10.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (id INT, s1 SYMBOL, s2 SYMBOL, g SYMBOL, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO m VALUES
+                    (1, 'A', 'A', 'g1', 10::TIMESTAMP),
+                    (2, 'A', 'B', 'g1', 20::TIMESTAMP),
+                    (3, 'B', 'B', 'g2', 30::TIMESTAMP)
+                    """);
+            execute("CREATE TABLE s (id INT, sym SYMBOL, px DOUBLE, sts TIMESTAMP) TIMESTAMP(sts)");
+            execute("INSERT INTO s VALUES (10, 'A', 1.5, 1::TIMESTAMP), (40, 'B', 0.5, 6::TIMESTAMP)");
+            final String expected = """
+                    id\tid1\tpx
+                    3\t40\t0.5
+                    """;
+            assertQuery("SELECT m.id, s.id, s.px FROM m ASOF JOIN s ON m.s1 = s.sym AND m.s2 = s.sym WHERE s.px IS NOT NULL LATEST ON ts PARTITION BY g")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlan("""
+                            SelectedRecord
+                                Filter filter: s.px is not null
+                                    AsOf Join Fast
+                                      condition: s.sym=m.s2
+                                        Filter filter: s1=s2
+                                            LatestByDeferredListValuesFiltered
+                                                Frame backward scan on: m
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: s
+                            """)
+                    .returns(expected);
+            assertQuery("SELECT m.id, s.id, s.px FROM m LT JOIN s ON m.s1 = s.sym AND m.s2 = s.sym WHERE s.px IS NOT NULL LATEST ON ts PARTITION BY g")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("Lt Join", "Filter filter: s1=s2")
+                    .returns(expected);
+            // the deprecated LATEST BY syntax puts LATEST ON on m as well
+            assertQuery("SELECT m.id, s.id, s.px FROM m LATEST BY g ASOF JOIN s ON m.s1 = s.sym AND m.s2 = s.sym WHERE s.px IS NOT NULL")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("Filter filter: s1=s2")
+                    .returns(expected);
+            // a window function picks the latest m rows without LATEST ON
+            assertSqlCursors(
+                    "SELECT m.id, s.id, s.px FROM ((SELECT id, s1, s2, g, ts FROM (SELECT *, row_number() OVER (PARTITION BY g ORDER BY ts DESC) rn FROM m) WHERE rn = 1 ORDER BY ts) TIMESTAMP(ts)) m"
+                            + " ASOF JOIN s ON m.s1 = s.sym AND m.s2 = s.sym WHERE s.px IS NOT NULL",
+                    "SELECT m.id, s.id, s.px FROM m ASOF JOIN s ON m.s1 = s.sym AND m.s2 = s.sym WHERE s.px IS NOT NULL LATEST ON ts PARTITION BY g"
+            );
+        });
+    }
+
+    @Test
+    public void testAsOfJoinOnKeysSharingSlaveColumnWhereDropsUnmatchedRowsAfterLatestOnTimestamps() throws Exception {
+        // As testAsOfJoinOnKeysSharingSlaveColumnWhereDropsUnmatchedRowsAfterLatestOn, for a TIMESTAMP and a
+        // TIMESTAMP_NS column, which the filter compares as their keys do. LATEST ON picks the latest m row
+        // of each g before the filter, so it picks row 2, whose columns differ, and not row 1, which s row 10
+        // would match.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (id INT, t1 TIMESTAMP, t2 TIMESTAMP_NS, g SYMBOL, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO m VALUES
+                    (1, '2024-01-01T00:00:01.000000Z', '2024-01-01T00:00:01.000000000Z', 'g1', 10::TIMESTAMP),
+                    (2, '2024-01-01T00:00:01.000000Z', '2024-01-01T00:00:02.000000000Z', 'g1', 20::TIMESTAMP),
+                    (3, '2024-01-01T00:00:02.000000Z', '2024-01-01T00:00:02.000000000Z', 'g2', 30::TIMESTAMP)
+                    """);
+            execute("CREATE TABLE s (id INT, k TIMESTAMP_NS, px DOUBLE, sts TIMESTAMP) TIMESTAMP(sts)");
+            execute("""
+                    INSERT INTO s VALUES
+                    (10, '2024-01-01T00:00:01.000000000Z', 1.5, 1::TIMESTAMP),
+                    (40, '2024-01-01T00:00:02.000000000Z', 0.5, 6::TIMESTAMP)
+                    """);
+            final String expected = """
+                    id\tid1\tpx
+                    3\t40\t0.5
+                    """;
+            for (String join : new String[]{"ASOF JOIN", "LT JOIN"}) {
+                assertQuery("SELECT m.id, s.id, s.px FROM m " + join + " s ON m.t1 = s.k AND m.t2 = s.k WHERE s.px IS NOT NULL LATEST ON ts PARTITION BY g")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining("Filter filter: __timestamp_key_eq(", "LatestBy")
+                        .returns(expected);
+            }
+        });
+    }
+
+    @Test
+    public void testAsOfJoinOnKeysSharingSlaveColumnWhereDropsUnmatchedUnionRows() throws Exception {
+        // The slave is a union that widens INT and LONG to LONG, whose NULL record fails s.v = 5, so the WHERE
+        // drops every unmatched master row, as over a table: a = b filters m, and the join keeps a single key.
+        // When the union column had no type, the join kept both keys and read every row of m.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (id INT, a LONG, b LONG, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO m VALUES
+                        (1, 1, 1, '2024-01-01T00:00:01.000000Z'),
+                        (2, 1, 2, '2024-01-01T00:00:02.000000Z'),
+                        (3, 2, 2, '2024-01-01T00:00:03.000000Z'),
+                        (4, 3, 3, '2024-01-01T00:00:04.000000Z')
+                    """);
+            execute("CREATE TABLE si (k LONG, v INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("INSERT INTO si VALUES (1, 5, '2024-01-01T00:00:00.000000Z'), (2, 6, '2024-01-01T00:00:00.500000Z')");
+            execute("CREATE TABLE sl (k LONG, v LONG, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("INSERT INTO sl VALUES (3, 5, '2024-01-01T00:00:00.700000Z'), (2, null, '2024-01-01T00:00:00.800000Z')");
+            // m 2 fails a = b, and the latest slave row of m 3 has a NULL v
+            final String expected = """
+                    id\ta\tb\tk\tv
+                    1\t1\t1\t1\t5
+                    4\t3\t3\t3\t5
+                    """;
+            for (String join : new String[]{"ASOF JOIN", "LT JOIN"}) {
+                assertQuery("SELECT m.id, m.a, m.b, s.k, s.v FROM m " + join
+                        + " ((SELECT k, v, ts FROM si UNION ALL SELECT k, v, ts FROM sl ORDER BY ts) TIMESTAMP(ts)) s"
+                        + " ON s.k = m.a AND s.k = m.b WHERE s.v = 5")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining("filter: a=b", "condition: s.k=m.b")
+                        .returns(expected);
+            }
+        });
+    }
+
+    @Test
+    public void testAsOfJoinOnKeysSharingSlaveColumnWhereFilterDiffersFromKeys() throws Exception {
+        // m.a = m.b would filter other rows than the keys match: SQL compares 0.0 = -0.0 as equal, while
+        // the join keys differ, and SYMBOL and STRING columns are compared after different conversions.
+        // The join keeps both keys and its master key check.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE md (id INT, d1 DOUBLE, d2 DOUBLE, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("INSERT INTO md VALUES (1, 0.0, -0.0, 10::TIMESTAMP), (2, 1.5, 1.5, 20::TIMESTAMP)");
+            execute("CREATE TABLE sd (id INT, d DOUBLE, px DOUBLE, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("INSERT INTO sd VALUES (10, -0.0, 1.0, 1::TIMESTAMP), (20, 1.5, 2.0, 2::TIMESTAMP)");
+            assertQuery("SELECT md.id, sd.id FROM md ASOF JOIN sd ON md.d1 = sd.d AND md.d2 = sd.d WHERE sd.px IS NOT NULL")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("sharedKeyCheck: true")
+                    .returns("""
+                            id\tid1
+                            2\t20
+                            """);
+
+            execute("CREATE TABLE mm (id INT, sy SYMBOL, st STRING, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("INSERT INTO mm VALUES (1, 'A', 'A', 10::TIMESTAMP), (2, 'A', 'B', 20::TIMESTAMP)");
+            execute("CREATE TABLE ss (id INT, st STRING, px DOUBLE, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("INSERT INTO ss VALUES (10, 'A', 1.0, 1::TIMESTAMP)");
+            assertQuery("SELECT mm.id, ss.id FROM mm ASOF JOIN ss ON mm.sy = ss.st AND mm.st = ss.st WHERE ss.px IS NOT NULL")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("sharedKeyCheck: true")
+                    .returns("""
+                            id\tid1
+                            1\t10
+                            """);
+        });
+    }
+
+    @Test
+    public void testAsOfJoinOnKeysSharingSlaveColumnWhereKeepsUnmatchedRows() throws Exception {
+        // These WHERE clauses keep some unmatched master rows, or may keep them in another execution of the
+        // plan, so the join keeps both keys and its master key check.
+        assertMemoryLeak(() -> {
+            createSharedKeyWhereTables();
+            final String select = "SELECT m.id, s.id, s.px FROM m ASOF JOIN s ON m.s1 = s.sym AND m.s2 = s.sym WHERE ";
+            assertQuery(select + "s.px IS NULL")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("sharedKeyCheck: true")
+                    .returns("""
+                            id\tid1\tpx
+                            1\t30\tnull
+                            2\tnull\tnull
+                            3\tnull\tnull
+                            5\tnull\tnull
+                            """);
+            // NULL != 40 holds
+            assertQuery(select + "s.id != 40")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("sharedKeyCheck: true")
+                    .returns("""
+                            id\tid1\tpx
+                            1\t30\tnull
+                            2\tnull\tnull
+                            3\tnull\tnull
+                            4\t20\t2.5
+                            5\tnull\tnull
+                            """);
+            // a BOOLEAN column has no NULL, so the NULL record passes IS NOT NULL
+            assertQuery(select + "s.flag IS NOT NULL")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("sharedKeyCheck: true")
+                    .returns("""
+                            id\tid1\tpx
+                            1\t30\tnull
+                            2\tnull\tnull
+                            3\tnull\tnull
+                            4\t20\t2.5
+                            5\tnull\tnull
+                            6\t40\t0.5
+                            """);
+            assertQuery(select + "s.px IS NOT NULL OR m.id = 2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("sharedKeyCheck: true")
+                    .returns("""
+                            id\tid1\tpx
+                            2\tnull\tnull
+                            4\t20\t2.5
+                            6\t40\t0.5
+                            """);
+            // NULL IN (NULL, 2.5) and coalesce(NULL, 1.0) > 0.7 hold
+            final String unmatchedAnd4 = """
+                    id\tid1\tpx
+                    1\t30\tnull
+                    2\tnull\tnull
+                    3\tnull\tnull
+                    4\t20\t2.5
+                    5\tnull\tnull
+                    """;
+            assertQuery(select + "s.px IN (NULL, 2.5)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("sharedKeyCheck: true")
+                    .returns(unmatchedAnd4);
+            assertQuery(select + "coalesce(s.px, 1.0) > 0.7")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("sharedKeyCheck: true")
+                    .returns(unmatchedAnd4);
+            // coalesce(NULL, NULL) IS NULL holds for the two slave columns of an unmatched row
+            assertQuery(select + "coalesce(s.px, s.id) IS NULL")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("sharedKeyCheck: true")
+                    .returns("""
+                            id\tid1\tpx
+                            2\tnull\tnull
+                            3\tnull\tnull
+                            5\tnull\tnull
+                            """);
+            // a cached plan may run again with a NULL bind variable, and NULL >= NULL holds
+            bindVariableService.clear();
+            bindVariableService.setDouble("v", 1.0);
+            assertQuery(select + "s.px >= :v")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("sharedKeyCheck: true")
+                    .returns("""
+                            id\tid1\tpx
+                            4\t20\t2.5
+                            """);
+            bindVariableService.setDouble("v", Double.NaN);
+            assertQuery(select + "s.px >= :v")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("sharedKeyCheck: true")
+                    .returns("""
+                            id\tid1\tpx
+                            1\t30\tnull
+                            2\tnull\tnull
+                            3\tnull\tnull
+                            5\tnull\tnull
+                            """);
+        });
+    }
+
+    @Test
+    public void testAsOfJoinOnKeysSharingSlaveColumnWhereMatchesMaterializedJoin() throws Exception {
+        // Every query with a WHERE clause must return the rows of the same join without the WHERE clause,
+        // stored in a table and filtered there, whether the WHERE clause lets s1 = s2 filter the master
+        // table or not.
+        assertMemoryLeak(() -> {
+            // join, table that holds s1 and s2, whether s1 = s2 may filter that table
+            final String[][] joins = {
+                    {"t ASOF JOIN q ON t.s1 = q.s AND t.s2 = q.s", "t", "true"},
+                    {"t LT JOIN q ON t.s1 = q.s AND t.s2 = q.s", "t", "true"},
+                    {"t ASOF JOIN q ON t.s1 = q.s AND t.s2 = q.s TOLERANCE 30s", "t", "true"},
+                    {"t ASOF JOIN (SELECT * FROM q WHERE id % 3 <> 0) q ON t.s1 = q.s AND t.s2 = q.s", "t", "true"},
+                    {"t JOIN u ON t.id = u.id ASOF JOIN q ON t.s1 = q.s AND t.s2 = q.s", "t", "true"},
+                    {"t ASOF JOIN q ON t.s1 = q.s AND t.s2 = q.s ASOF JOIN q q2 ON t.s1 = q2.s AND t.s2 = q2.s", "t", "true"},
+                    // filtering u would change which t rows the LEFT JOIN null-extends
+                    {"t LEFT JOIN u ON t.id = u.id ASOF JOIN q ON u.s1 = q.s AND u.s2 = q.s", "u", "false"},
+                    // the RIGHT JOIN could null-extend the master rows of the ASOF join
+                    {"t ASOF JOIN q ON t.s1 = q.s AND t.s2 = q.s RIGHT JOIN u ON t.id = u.id", "t", "false"},
+            };
+            // condition, whether it drops every unmatched master row
+            final String[][] wheres = {
+                    {"q.px IS NOT NULL", "true"},
+                    {"q.px > 0.5", "true"},
+                    {"q.i = 2", "true"},
+                    {"q.str IS NOT NULL", "true"},
+                    {"q.px IS NOT NULL AND t.id > 50", "true"},
+                    {"q.i != 2", "false"},
+                    {"q.px IS NULL", "false"},
+                    {"q.b IS NOT NULL", "false"},
+                    {"q.y IS NOT NULL", "false"},
+                    {"q.sh IS NOT NULL", "false"},
+                    {"q.px IS NOT NULL OR t.id > 50", "false"},
+                    {"q.px > t.id", "true"},
+                    {"t.id < q.i", "true"},
+                    {"q.i IN (1, 2)", "true"},
+                    {"q.i BETWEEN 2 AND 3", "true"},
+                    {"q.i IN (NULL, 2)", "false"},
+                    {"coalesce(q.i, 2) = 2", "false"},
+            };
+            for (String keyType : new String[]{"SYMBOL", "INT", "VARCHAR", "DOUBLE"}) {
+                for (int round = 0; round < 2; round++) {
+                    execute("DROP TABLE IF EXISTS t");
+                    execute("DROP TABLE IF EXISTS u");
+                    execute("DROP TABLE IF EXISTS q");
+                    execute("""
+                            CREATE TABLE q AS (SELECT x id, #KEY s,
+                            CASE WHEN rnd_int(0, 4, 0) = 0 THEN NULL ELSE rnd_double() END px,
+                            CASE WHEN rnd_int(0, 4, 0) = 0 THEN NULL ELSE rnd_int(1, 3, 0) END i,
+                            CASE WHEN rnd_int(0, 4, 0) = 0 THEN NULL ELSE rnd_str('a', 'b') END::STRING str,
+                            rnd_boolean() b, rnd_byte(0, 2) y, rnd_short(0, 2) sh,
+                            timestamp_sequence(0, 1_000_000) ts FROM long_sequence(200)) TIMESTAMP(ts) PARTITION BY HOUR
+                            """.replace("#KEY", sharedKeyValue(keyType)));
+                    execute("CREATE TABLE t AS (SELECT x id, " + sharedKeyValue(keyType) + " s1, " + sharedKeyValue(keyType)
+                            + " s2, timestamp_sequence(500_000, 1_000_000) ts FROM long_sequence(150)) TIMESTAMP(ts) PARTITION BY HOUR");
+                    execute("CREATE TABLE u AS (SELECT x * 2 id, " + sharedKeyValue(keyType) + " s1, " + sharedKeyValue(keyType)
+                            + " s2, timestamp_sequence(700_000, 2_000_000) ts FROM long_sequence(60)) TIMESTAMP(ts) PARTITION BY HOUR");
+                    for (String[] join : joins) {
+                        final String select = "SELECT t.id tid, " + join[1] + ".s1 ks1, " + join[1] + ".s2 ks2, q.id qid, q.px qpx, q.i qi, "
+                                + "q.str qstr, q.b qb, q.y qy, q.sh qsh FROM " + join[0];
+                        execute("DROP TABLE IF EXISTS ref");
+                        execute("CREATE TABLE ref AS (" + select + ")");
+                        for (String[] where : wheres) {
+                            final String query = select + " WHERE " + where[0];
+                            final String refWhere = where[0].replace("q.px", "qpx").replace("q.i", "qi").replace("q.str", "qstr")
+                                    .replace("q.b", "qb").replace("q.y", "qy").replace("q.sh", "qsh").replace("t.id", "tid");
+                            final String message = query + ", key type: " + keyType;
+                            TestUtils.assertEquals(message, sortedRows("SELECT * FROM ref WHERE " + refWhere), sortedRows(query));
+                            final boolean isFilterExpected = Boolean.parseBoolean(join[2])
+                                    && Boolean.parseBoolean(where[1])
+                                    && !keyType.equals("DOUBLE");
+                            if (isFilterExpected) {
+                                assertQuery(query).noLeakCheck().assertsPlanContaining("s1=s2");
+                            } else {
+                                assertQuery(query).noLeakCheck().assertsPlanNotContaining("s1=s2");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testAsOfJoinOnKeysSharingSlaveColumnWhereMatchesMaterializedJoinTimestamps() throws Exception {
+        // As testAsOfJoinOnKeysSharingSlaveColumnWhereMatchesMaterializedJoin, for a TIMESTAMP and a
+        // TIMESTAMP_NS column that share q.k (tested as both TIMESTAMP_NS and TIMESTAMP). Of one
+        // master table, a WHERE clause that drops the unmatched master rows filters them as their keys
+        // compare them. Of two master tables, it keys the INNER or CROSS join of the later one with
+        // their equality. The keys hold NULL, a TIMESTAMP past the TIMESTAMP_NS range, 2^60 micros
+        // (which wraps to LONG_NULL in 64-bit nanos), and 2^61 micros (which wraps to 0 in 64-bit nanos).
+        assertMemoryLeak(() -> {
+            // join, the master columns that share q.k, how a WHERE clause that drops the unmatched master
+            // rows rewrites the join
+            final String[][] joins = {
+                    {"t ASOF JOIN q ON t.m = q.k AND t.n = q.k", "t.m, t.n", "filter"},
+                    {"t LT JOIN q ON t.m = q.k AND t.n = q.k", "t.m, t.n", "filter"},
+                    {"t ASOF JOIN q ON t.n = q.k AND t.m = q.k TOLERANCE 30s", "t.m, t.n", "filter"},
+                    {"t ASOF JOIN (SELECT * FROM q WHERE id % 3 <> 0) q ON t.m = q.k AND t.n = q.k", "t.m, t.n", "filter"},
+                    {"t JOIN u ON t.id = u.id ASOF JOIN q ON t.m = q.k AND u.n = q.k", "t.m, u.n", "key"},
+                    {"t JOIN u ON t.id = u.id LT JOIN q ON u.n = q.k AND t.m = q.k", "t.m, u.n", "key"},
+                    {"t CROSS JOIN u ASOF JOIN q ON t.m = q.k AND u.n = q.k", "t.m, u.n", "key"},
+                    // keying u would change which t rows the LEFT JOIN null-extends
+                    {"t LEFT JOIN u ON t.id = u.id ASOF JOIN q ON t.m = q.k AND u.n = q.k", "t.m, u.n", "none"},
+                    // the INNER join key enforces the equality, so the ASOF join keeps one key either way
+                    {"t JOIN u ON t.id = u.id AND u.n = t.m ASOF JOIN q ON t.m = q.k AND u.n = q.k", "t.m, u.n", "inner"},
+            };
+            // condition, whether it drops every unmatched master row
+            final String[][] wheres = {
+                    {"q.px IS NOT NULL", "true"},
+                    {"q.px > 0.5", "true"},
+                    {"q.i IN (1, 2)", "true"},
+                    {"q.px IS NULL", "false"},
+                    {"q.px IS NOT NULL OR t.id > 50", "false"},
+            };
+            final String micros = "CASE rnd_int(0, 6, 0) WHEN 0 THEN NULL WHEN 1 THEN 0::TIMESTAMP WHEN 2 THEN 1_000_000::TIMESTAMP"
+                    + " WHEN 3 THEN 2305843009213693952::TIMESTAMP WHEN 4 THEN 1152921504606846976::TIMESTAMP"
+                    + " WHEN 5 THEN '9999-12-31T23:59:59.999999Z'::TIMESTAMP ELSE 2_000_000::TIMESTAMP END";
+            final String nanos = "CASE rnd_int(0, 5, 0) WHEN 0 THEN NULL WHEN 1 THEN 0::TIMESTAMP_NS WHEN 2 THEN 1_000_000_000::TIMESTAMP_NS"
+                    + " WHEN 3 THEN 2_000_000_000::TIMESTAMP_NS WHEN 4 THEN 2_000_000_001::TIMESTAMP_NS ELSE 3_000_000_000::TIMESTAMP_NS END";
+            for (int round = 0; round < 4; round++) {
+                final String qKey = (round & 1) == 0 ? nanos : micros;
+                execute("DROP TABLE IF EXISTS t");
+                execute("DROP TABLE IF EXISTS u");
+                execute("DROP TABLE IF EXISTS q");
+                execute("CREATE TABLE q AS (SELECT x id, " + qKey + " k,"
+                        + " CASE WHEN rnd_int(0, 4, 0) = 0 THEN NULL ELSE rnd_double() END px,"
+                        + " CASE WHEN rnd_int(0, 4, 0) = 0 THEN NULL ELSE rnd_int(1, 3, 0) END i,"
+                        + " timestamp_sequence(0, 1_000_000) ts FROM long_sequence(200)) TIMESTAMP(ts) PARTITION BY HOUR");
+                execute("CREATE TABLE t AS (SELECT x id, " + micros + " m, " + nanos + " n,"
+                        + " timestamp_sequence(500_000, 1_000_000) ts FROM long_sequence(150)) TIMESTAMP(ts) PARTITION BY HOUR");
+                execute("CREATE TABLE u AS (SELECT x * 2 id, " + nanos + " n,"
+                        + " timestamp_sequence(700_000, 2_000_000) ts FROM long_sequence(60)) TIMESTAMP(ts) PARTITION BY HOUR");
+                for (String[] join : joins) {
+                    final String select = "SELECT t.id tid, " + join[1] + ", q.id qid, q.px qpx, q.i qi FROM " + join[0];
+                    execute("DROP TABLE IF EXISTS ref");
+                    execute("CREATE TABLE ref AS (" + select + ")");
+                    for (String[] where : wheres) {
+                        final String query = select + " WHERE " + where[0];
+                        final String refWhere = where[0].replace("q.px", "qpx").replace("q.i", "qi").replace("t.id", "tid");
+                        TestUtils.assertEquals(query, sortedRows("SELECT * FROM ref WHERE " + refWhere), sortedRows(query));
+                        final boolean isRewritten = Boolean.parseBoolean(where[1]);
+                        switch (join[2]) {
+                            case "filter" -> {
+                                if (isRewritten) {
+                                    assertQuery(query).noLeakCheck().assertsPlanContaining("filter: __timestamp_key_eq(");
+                                } else {
+                                    assertQuery(query).noLeakCheck().assertsPlanNotContaining("__timestamp_key_eq");
+                                }
+                            }
+                            case "key" -> {
+                                if (isRewritten) {
+                                    assertQuery(query).noLeakCheck().assertsPlanContaining("u.n=t.m");
+                                } else {
+                                    assertQuery(query).noLeakCheck().assertsPlanNotContaining("u.n=t.m");
+                                }
+                            }
+                            case "none" ->
+                                    assertQuery(query).noLeakCheck().assertsPlanContaining("sharedKeyCheck: true");
+                            default -> assertQuery(query).noLeakCheck().assertsPlanNotContaining("sharedKeyCheck");
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testAsOfJoinOnKeysSharingSlaveColumnWithMasterTimestamp() throws Exception {
+        // s.t pairs with the TIMESTAMP_NS m.n and with the designated TIMESTAMP m.ts, so a row of s matches
+        // when its t equals both, compared in nanoseconds. Without a WHERE clause the join keeps both key
+        // pairs, and accepts the designated timestamp at a key position whose slave column another key
+        // position shares. WHERE b.l > 0 drops the unmatched master rows, so m.n and m.ts filter m as the
+        // keys compare them, as = would fail on a TIMESTAMP past the TIMESTAMP_NS range, and the join keeps
+        // one key pair. m 107 holds such a timestamp, which must not fail the query, and no row of s can
+        // match it.
+        assertMemoryLeak(() -> {
+            createSharedTimestampKeyMaster("TIMESTAMP_NS", "TIMESTAMP", "2024-01-01T00:00:03.000000001Z", "2024-01-01T00:00:03.000000Z");
+            execute("INSERT INTO m VALUES (107, '2262-01-01T00:00:00.000000000Z', '2300-01-01T00:00:00.000000Z')");
+            createSharedTimestampKeySlave("TIMESTAMP_NS", "TIMESTAMP");
+            final String asOfRows = SHARED_TS_KEY_ASOF_ROWS + "107\tnull\n";
+            final String ltRows = SHARED_TS_KEY_LT_ROWS + "107\tnull\n";
+            for (String on : new String[]{"a.n = b.t AND b.t = a.ts", "b.t = a.ts AND a.n = b.t", "a.ts = b.t AND b.t = a.n"}) {
+                assertSharedTimestampKeyJoins(on, "", null, asOfRows, ltRows);
+                assertSharedTimestampKeyJoins(on, " WHERE b.l > 0", "filter: __timestamp_key_eq(", SHARED_TS_KEY_ASOF_WHERE_ROWS, SHARED_TS_KEY_LT_WHERE_ROWS);
+            }
+            // a subquery as the master side
+            assertQuery("SELECT a.id, b.id FROM (SELECT * FROM m WHERE id > 0) a ASOF JOIN s b ON a.n = b.t AND b.t = a.ts")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("sharedKeyCheck: true")
+                    .returns(asOfRows);
+        });
+    }
+
+    @Test
+    public void testAsOfJoinOnKeysSharingSlaveColumnWithMasterTimestampNanos() throws Exception {
+        // The designated TIMESTAMP_NS m.ts and the TIMESTAMP m.n share s.t, so the keys compare nanoseconds,
+        // and the copiers convert m.n and s.t. m.ts of m 103 is 1 nanosecond past its n.
+        assertMemoryLeak(() -> {
+            createSharedTimestampKeyMaster("TIMESTAMP", "TIMESTAMP_NS", "2024-01-01T00:00:03.000000Z", "2024-01-01T00:00:03.000000001Z");
+            createSharedTimestampKeySlave("TIMESTAMP", "TIMESTAMP_NS");
+            for (String on : new String[]{"a.n = b.t AND b.t = a.ts", "b.t = a.ts AND a.n = b.t"}) {
+                assertSharedTimestampKeyJoins(on, "", null, SHARED_TS_KEY_ASOF_ROWS, SHARED_TS_KEY_LT_ROWS);
+                assertSharedTimestampKeyJoins(on, " WHERE b.l > 0", "filter: __timestamp_key_eq(", SHARED_TS_KEY_ASOF_WHERE_ROWS, SHARED_TS_KEY_LT_WHERE_ROWS);
+            }
+        });
+    }
+
+    @Test
+    public void testAsOfJoinOnKeysSharingSlaveColumnWithMasterTimestampOfJoin() throws Exception {
+        // s.t pairs with the designated timestamp of mc and with y.n, a column of another master table, so
+        // the keys imply mc.ts = y.n across the two tables. Without a WHERE clause the join keeps both key
+        // pairs. WHERE b.l > 0 drops the unmatched master rows, so mc.ts = y.n keys the INNER join of y,
+        // and the ASOF or LT join keeps one key pair.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE mc (id INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO mc VALUES
+                        (101, '2024-01-01T00:00:01.000000Z'),
+                        (102, '2024-01-01T00:00:02.000000Z'),
+                        (103, '2024-01-01T00:00:03.000000Z'),
+                        (104, '2024-01-01T00:00:04.000000Z'),
+                        (105, '2024-01-01T00:00:05.000000Z'),
+                        (106, '2024-01-01T00:00:06.000000Z')
+                    """);
+            execute("CREATE TABLE y (id INT, n TIMESTAMP)");
+            execute("""
+                    INSERT INTO y VALUES
+                        (101, '2024-01-01T00:00:01.000000Z'),
+                        (102, '2024-01-01T00:00:02.000000Z'),
+                        (103, '2024-01-01T00:00:03.000001Z'),
+                        (104, '2024-01-01T00:00:04.000000Z'),
+                        (105, '2024-01-01T00:00:05.000000Z'),
+                        (106, NULL)
+                    """);
+            createSharedTimestampKeySlave("TIMESTAMP", "TIMESTAMP");
+            final String select = "SELECT a.id, b.id FROM mc a JOIN y ON y.id = a.id ";
+            for (String on : new String[]{"b.t = a.ts AND b.t = y.n", "b.t = y.n AND b.t = a.ts"}) {
+                for (String where : new String[]{"", " WHERE b.l > 0"}) {
+                    final boolean isUnfiltered = where.isEmpty();
+                    final String asOfRows = isUnfiltered ? SHARED_TS_KEY_ASOF_ROWS : SHARED_TS_KEY_ASOF_WHERE_ROWS;
+                    final String ltRows = isUnfiltered ? SHARED_TS_KEY_LT_ROWS : SHARED_TS_KEY_LT_WHERE_ROWS;
+                    final String innerJoin = isUnfiltered ? "condition: y.id=a.id" : "condition: y.n=a.ts and y.id=a.id";
+                    final QueryAssertion asOf = assertQuery(select + "ASOF JOIN s b ON " + on + where)
+                            .noLeakCheck()
+                            .noRandomAccess();
+                    if (isUnfiltered) {
+                        asOf.withPlanContaining("AsOf Join Fast", innerJoin, "sharedKeyCheck: true");
+                    } else {
+                        asOf.withPlanContaining("AsOf Join Fast", innerJoin).withPlanNotContaining("sharedKeyCheck");
+                    }
+                    asOf.returns(asOfRows);
+                    assertQuery(select + "LT JOIN s b ON " + on + where)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .withPlanContaining("Lt Join Light", innerJoin)
+                            .returns(ltRows);
+                    // the full-fat joins materialize the master side, whose size they then know
+                    assertQuery(select + "ASOF JOIN s b ON " + on + where)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize(isUnfiltered)
+                            .fullFatJoins()
+                            .withPlanContaining(innerJoin)
+                            .returns(asOfRows);
+                    assertQuery(select + "LT JOIN s b ON " + on + where)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize(isUnfiltered)
+                            .fullFatJoins()
+                            .withPlanContaining(innerJoin)
+                            .returns(ltRows);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testAsOfJoinOnKeysSharingSlaveColumnWithMasterTimestampSameType() throws Exception {
+        // With m.n and m.ts both TIMESTAMP, a WHERE conjunct that drops the unmatched master rows lets
+        // m.n = m.ts filter m, and the join keeps one key. Without it, the join keeps both key pairs and
+        // returns m 103 and m 106, which a filter on m would lose.
+        assertMemoryLeak(() -> {
+            createSharedTimestampKeyMaster("TIMESTAMP", "TIMESTAMP", "2024-01-01T00:00:03.000001Z", "2024-01-01T00:00:03.000000Z");
+            createSharedTimestampKeySlave("TIMESTAMP", "TIMESTAMP");
+            assertSharedTimestampKeyJoins("a.n = b.t AND b.t = a.ts", "", null, SHARED_TS_KEY_ASOF_ROWS, SHARED_TS_KEY_LT_ROWS);
+            assertQuery("SELECT a.id, b.id FROM m a ASOF JOIN s b ON a.n = b.t AND b.t = a.ts WHERE b.l > 0")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("filter: n=ts", "condition: b.t=a.ts")
+                    .withPlanNotContaining("sharedKeyCheck")
+                    .returns(SHARED_TS_KEY_ASOF_WHERE_ROWS);
+            assertQuery("SELECT a.id, b.id FROM m a LT JOIN s b ON a.n = b.t AND b.t = a.ts WHERE b.l > 0")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("Lt Join", "filter: n=ts")
+                    .returns(SHARED_TS_KEY_LT_WHERE_ROWS);
+            // an INNER join filters m with the equality as before
+            assertQuery("SELECT a.id, b.id FROM m a JOIN s b ON a.n = b.t AND b.t = a.ts ORDER BY a.id, b.id")
+                    .noLeakCheck()
+                    .withPlanContaining("filter: n=ts")
+                    .returns("""
+                            id\tid1
+                            101\t201
+                            102\t202
+                            104\t204
+                            104\t205
+                            105\t206
+                            105\t207
+                            105\t208
+                            105\t210
+                            """);
+        });
+    }
+
+    @Test
+    public void testAsOfJoinOnKeysSharingSlaveColumnWithMasterTimestampTypeMismatch() throws Exception {
+        // m.id has no timestamp type, so its equality with m.ts filters nothing, and the join rejects the key.
+        assertMemoryLeak(() -> {
+            createSharedTimestampKeyMaster("TIMESTAMP_NS", "TIMESTAMP", "2024-01-01T00:00:03.000000001Z", "2024-01-01T00:00:03.000000Z");
+            createSharedTimestampKeySlave("TIMESTAMP_NS", "TIMESTAMP");
+            assertQuery("SELECT a.id, b.id FROM m a ASOF JOIN s b ON b.t = a.ts AND b.t = a.id WHERE b.l > 0")
+                    .noLeakCheck()
+                    .fails(59, "join column type mismatch");
+            assertQuery("SELECT a.id, b.id FROM m a ASOF JOIN s b ON b.t = a.id AND b.t = a.ts WHERE b.l > 0")
+                    .noLeakCheck()
+                    .fails(44, "join column type mismatch");
+        });
+    }
+
+    @Test
+    public void testAsOfJoinOnKeysSharingSymbolColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (id INT, sy1 SYMBOL, sy2 SYMBOL, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("INSERT INTO m VALUES (1, 'A', 'A', 10::TIMESTAMP), (2, 'A', 'B', 20::TIMESTAMP)");
+            execute("CREATE TABLE sl (id INT, sy SYMBOL, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("INSERT INTO sl VALUES (10, 'A', 1::TIMESTAMP)");
+
+            // each master column compares symbol ids with the one slave column sl.sy, which is safe
+            assertQuery("SELECT m.id, sl.id FROM m ASOF JOIN sl ON m.sy1 = sl.sy AND m.sy2 = sl.sy")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("symbolKeyJoin: true")
+                    .returns("""
+                            id\tid1
+                            1\t10
+                            2\tnull
+                            """);
+        });
+    }
+
+    @Test
+    public void testAsOfJoinOnKeysLinkingTwoSlaveColumns() throws Exception {
+        // The keys make s.a, s.c, m.mx, m.my and m.mz equal. m.mx keys against both s.a and s.c, which
+        // assign different symbol ids to the same strings, so the join translates m.mx through the symbol
+        // table of each of them for its own keys, and SYMBOL keys compare symbol ids in every order of the
+        // conjuncts. The master columns that share a slave column must hold equal values, NULL included,
+        // or the master row gets a NULL slave side. The full-fat join, over a UNION ALL, compares strings.
+        assertMemoryLeak(() -> {
+            for (String type : new String[]{"SYMBOL", "INT"}) {
+                final String x = type.equals("SYMBOL") ? "'X'" : "1";
+                final String y = type.equals("SYMBOL") ? "'Y'" : "2";
+                execute("CREATE TABLE s (id INT, a " + type + ", c " + type + ", ts TIMESTAMP) TIMESTAMP(ts)");
+                execute("INSERT INTO s VALUES "
+                        + "(1, " + x + ", " + y + ", 1::TIMESTAMP), (2, " + y + ", " + x + ", 2::TIMESTAMP), "
+                        + "(3, " + x + ", " + x + ", 3::TIMESTAMP), (4, " + y + ", " + y + ", 4::TIMESTAMP), (5, NULL, NULL, 4::TIMESTAMP)");
+                execute("CREATE TABLE m (id INT, mx " + type + ", my " + type + ", mz " + type + ", ts TIMESTAMP) TIMESTAMP(ts)");
+                execute("INSERT INTO m VALUES "
+                        + "(1, " + x + ", " + x + ", " + x + ", 3::TIMESTAMP), (2, " + y + ", " + y + ", " + y + ", 3::TIMESTAMP), "
+                        + "(3, " + x + ", " + x + ", " + x + ", 5::TIMESTAMP), (4, " + y + ", " + y + ", " + y + ", 5::TIMESTAMP), "
+                        + "(5, " + x + ", " + x + ", " + y + ", 5::TIMESTAMP), (6, " + x + ", " + y + ", " + x + ", 5::TIMESTAMP), "
+                        + "(7, NULL, NULL, NULL, 5::TIMESTAMP)");
+                // rows 5 and 6 have master columns of two values; row 2 precedes the first matching slave row
+                final String expectedAsOf = """
+                        id\tid1
+                        1\t3
+                        2\tnull
+                        3\t3
+                        4\t4
+                        5\tnull
+                        6\tnull
+                        7\t5
+                        """;
+                final String expectedLt = """
+                        id\tid1
+                        1\tnull
+                        2\tnull
+                        3\t3
+                        4\t4
+                        5\tnull
+                        6\tnull
+                        7\t5
+                        """;
+                final String symbolKeys = type.equals("SYMBOL") ? "symbolKeyJoin: true" : "";
+                for (String on : new String[]{
+                        "s.a = m.mx AND s.c = m.mz AND s.c = m.mx AND s.a = m.my",
+                        "s.c = m.mz AND s.c = m.mx AND s.a = m.my AND s.a = m.mx",
+                        "s.a = m.my AND s.a = m.mx AND s.c = m.mx AND s.c = m.mz",
+                        // the optimiser tells m.mx and m.MX apart, so m.mx keys against s.a twice
+                        "s.a = m.mx AND s.c = m.mz AND s.c = m.MX AND s.a = m.my AND s.a = m.MX"
+                }) {
+                    assertQuery("SELECT m.id, s.id FROM m ASOF JOIN s ON " + on)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .withPlanContaining("AsOf Join Fast", "sharedKeyCheck: true", symbolKeys)
+                            .returns(expectedAsOf);
+                    assertQuery("SELECT m.id, s.id FROM m ASOF JOIN (SELECT * FROM s WHERE id > 0) s ON " + on)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .withPlanContaining("Filtered AsOf Join Fast", "sharedKeyCheck: true", symbolKeys)
+                            .returns(expectedAsOf);
+                    assertQuery("SELECT m.id, s.id FROM m ASOF JOIN (SELECT ts, c, id, a FROM s WHERE id > 0) s ON " + on)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .withPlanContaining("Filtered AsOf Join Fast", "sharedKeyCheck: true", symbolKeys)
+                            .returns(expectedAsOf);
+                    assertQuery("SELECT /*+ asof_linear(m s) */ m.id, s.id FROM m ASOF JOIN s ON " + on)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .withPlanContaining("AsOf Join Light", symbolKeys)
+                            .returns(expectedAsOf);
+                    // the dense join, or the filtered one when the conjuncts make the merge of the keys filter s
+                    assertQuery("SELECT /*+ asof_dense(m s) */ m.id, s.id FROM m ASOF JOIN s ON " + on)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .withPlanContaining(symbolKeys)
+                            .returns(expectedAsOf);
+                    assertQuery("SELECT m.id, s.id FROM m ASOF JOIN ((SELECT * FROM s UNION ALL SELECT * FROM s WHERE id < 0) TIMESTAMP(ts)) s ON " + on)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .withPlanContaining("AsOf Join")
+                            .returns(expectedAsOf);
+                    assertQuery("SELECT m.id, s.id FROM m LT JOIN s ON " + on)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .withPlanContaining("Lt Join Light", symbolKeys)
+                            .returns(expectedLt);
+                    assertQuery("SELECT m.id, s.id FROM m LT JOIN ((SELECT * FROM s UNION ALL SELECT * FROM s WHERE id < 0) TIMESTAMP(ts)) s ON " + on)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .withPlanContaining("Lt Join")
+                            .returns(expectedLt);
+                }
+                execute("DROP TABLE s");
+                execute("DROP TABLE m");
+            }
+        });
+    }
+
+    @Test
+    public void testAsOfJoinOnMasterSymbolKeyWithTwoSlavePartners() throws Exception {
+        // ASOF and LT joins keep all four keys, so the master column m.mx is compared with both s.a and
+        // s.c. These assign different symbol ids to the same strings, so m.mx translates through the
+        // symbol table of each of them for its own keys, which compare symbol ids.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE s (id INT, a SYMBOL, c SYMBOL, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("INSERT INTO s VALUES (1, 'X', 'Y', 1::TIMESTAMP), (2, 'Y', 'X', 2::TIMESTAMP), (3, 'X', 'X', 3::TIMESTAMP)");
+            execute("CREATE TABLE m (id INT, mx SYMBOL, my SYMBOL, mz SYMBOL, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("INSERT INTO m VALUES (1, 'X', 'X', 'X', 3::TIMESTAMP), (2, 'X', 'X', 'X', 4::TIMESTAMP), (3, 'Y', 'Y', 'Y', 5::TIMESTAMP)");
+
+            final String expectedAsOf = """
+                    id\tid1
+                    1\t3
+                    2\t3
+                    3\tnull
+                    """;
+            final String expectedLt = """
+                    id\tid1
+                    1\tnull
+                    2\t3
+                    3\tnull
+                    """;
+            // the second order of the keys also failed before this PR
+            for (String on : new String[]{
+                    "s.a = m.mx AND s.c = m.mz AND s.c = m.mx AND s.a = m.my",
+                    "s.c = m.mz AND s.c = m.mx AND s.a = m.my AND s.a = m.mx"
+            }) {
+                for (String hint : new String[]{"", "/*+ asof_linear(m s) */ ", "/*+ asof_dense(m s) */ "}) {
+                    assertQuery("SELECT " + hint + "m.id, s.id FROM m ASOF JOIN s ON " + on)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .withPlanContaining("symbolKeyJoin: true")
+                            .returns(expectedAsOf);
+                }
+                assertQuery("SELECT m.id, s.id FROM m LT JOIN s ON " + on)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withPlanContaining("symbolKeyJoin: true")
+                        .returns(expectedLt);
+            }
+        });
+    }
+
+    @Test
+    public void testAsOfJoinOnMixedSymbolKeysWithCrossedColumnIndexes() throws Exception {
+        // tm.s (master index 1) pairs with tc.str (slave index 2) and tm.t (master index 2) pairs
+        // with tc.s (slave index 1). The first pair compares SYMBOL as a string, the second one
+        // compares symbol ids, so each key copier must decide the encoding of its own columns.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tm (ts TIMESTAMP, s SYMBOL, t SYMBOL, id INT) TIMESTAMP(ts)");
+            execute("INSERT INTO tm VALUES ('2024-01-01T00:00:02.000000Z', 'x', 'y', 1)");
+            execute("CREATE TABLE tc (ts TIMESTAMP, s SYMBOL, str STRING, cid INT) TIMESTAMP(ts)");
+            execute("INSERT INTO tc VALUES ('2024-01-01T00:00:01.000000Z', 'y', 'x', 100)");
+
+            final String expected = """
+                    ts\ts\tt\tid\tts1\ts1\tstr\tcid
+                    2024-01-01T00:00:02.000000Z\tx\ty\t1\t2024-01-01T00:00:01.000000Z\ty\tx\t100
+                    """;
+            for (String hint : new String[]{"", "/*+ asof_linear(tm tc) */ ", "/*+ asof_dense(tm tc) */ "}) {
+                assertQuery("SELECT " + hint + "* FROM tm ASOF JOIN tc ON tm.s = tc.str AND tm.t = tc.s")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(expected);
+            }
+            assertQuery("SELECT * FROM tm LT JOIN tc ON tm.s = tc.str AND tm.t = tc.s")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(expected);
+        });
+    }
+
+    @Test
+    public void testAsOfJoinKeepsSymbolIdKeysForUnsharedComponents() throws Exception {
+        // convertSymbolJoinKeysToInt() disqualifies only the connected components that contain a
+        // non-convertible key, so unshared static SYMBOL = SYMBOL keys and separate multi-partner
+        // pure-SYMBOL components keep integer symbol-id comparison across fast, filtered, dense,
+        // linear, full-fat ASOF and LT joins.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE s (id INT, a SYMBOL, b SYMBOL, c SYMBOL, k1 SYMBOL, px INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO s VALUES
+                        (1, 'B', 'A', 'C', 'K2', 10, 1::TIMESTAMP),
+                        (2, 'A', 'A', 'A', 'K1', 10, 2::TIMESTAMP),
+                        (3, 'C', 'C', 'C', 'K3', 10, 3::TIMESTAMP),
+                        (4, 'B', 'B', 'B', 'K2', 10, 4::TIMESTAMP),
+                        (5, NULL, NULL, NULL, NULL, 10, 5::TIMESTAMP),
+                        (6, 'A', 'B', 'A', 'K1', 10, 6::TIMESTAMP),
+                        (7, 'A', 'A', 'A', 'K1', -1, 7::TIMESTAMP)
+                    """);
+            execute("CREATE TABLE m (id INT, s1 SYMBOL, x1 SYMBOL, v1 VARCHAR, k1 SYMBOL, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO m VALUES
+                        (1, 'C', 'C', 'C', 'K3', 3::TIMESTAMP),
+                        (2, 'A', 'A', 'A', 'K1', 6::TIMESTAMP),
+                        (3, 'A', 'A', 'B', 'K1', 8::TIMESTAMP),
+                        (4, 'B', 'B', 'B', 'K2', 8::TIMESTAMP),
+                        (5, NULL, NULL, NULL, NULL, 8::TIMESTAMP),
+                        (6, 'Z', 'Z', 'Z', 'K1', 8::TIMESTAMP),
+                        (7, 'A', 'A', 'A', 'K9', 8::TIMESTAMP),
+                        (8, 'A', 'A', 'A', 'K1', 8::TIMESTAMP)
+                    """);
+
+            // 1. Mixed SYMBOL/VARCHAR shared slave key plus unshared static SYMBOL key k1 = k1.
+            final String mixedAsOf = """
+                    mid\tsid
+                    1\t3
+                    2\t6
+                    3\tnull
+                    4\t4
+                    5\t5
+                    6\tnull
+                    7\tnull
+                    8\t7
+                    """;
+            final String mixedFilteredAsOf = """
+                    mid\tsid
+                    1\t3
+                    2\t6
+                    3\tnull
+                    4\t4
+                    5\t5
+                    6\tnull
+                    7\tnull
+                    8\t6
+                    """;
+            final String mixedLt = """
+                    mid\tsid
+                    1\tnull
+                    2\t2
+                    3\tnull
+                    4\t4
+                    5\t5
+                    6\tnull
+                    7\tnull
+                    8\t7
+                    """;
+            for (String on : new String[]{
+                    "m.s1 = s.a AND m.v1 = s.a AND m.k1 = s.k1",
+                    "m.v1 = s.a AND m.s1 = s.a AND m.k1 = s.k1"
+            }) {
+                assertAsOfAndLtSymbolKeyJoinVariants(on, mixedAsOf, mixedFilteredAsOf, mixedLt, true);
+            }
+
+            // 2. Transitive 3-position mixed chain {s1=a, S1=b, v1=b} plus unshared k1 = k1.
+            final String transitiveAsOf = """
+                    mid\tsid
+                    1\t3
+                    2\t2
+                    3\tnull
+                    4\t4
+                    5\t5
+                    6\tnull
+                    7\tnull
+                    8\t7
+                    """;
+            final String transitiveFilteredAsOf = """
+                    mid\tsid
+                    1\t3
+                    2\t2
+                    3\tnull
+                    4\t4
+                    5\t5
+                    6\tnull
+                    7\tnull
+                    8\t2
+                    """;
+            final String transitiveLt = """
+                    mid\tsid
+                    1\tnull
+                    2\t2
+                    3\tnull
+                    4\t4
+                    5\t5
+                    6\tnull
+                    7\tnull
+                    8\t7
+                    """;
+            for (String on : new String[]{
+                    "m.s1 = s.a AND m.S1 = s.b AND m.v1 = s.b AND m.k1 = s.k1",
+                    "m.v1 = s.b AND m.S1 = s.b AND m.s1 = s.a AND m.k1 = s.k1"
+            }) {
+                assertAsOfAndLtSymbolKeyJoinVariants(on, transitiveAsOf, transitiveFilteredAsOf, transitiveLt, true);
+            }
+
+            // 3. Mixed shared component plus separate multi-partner pure-SYMBOL component (x1=b, X1=c).
+            final String multiPartnerAsOf = """
+                    mid\tsid
+                    1\t3
+                    2\t2
+                    3\tnull
+                    4\t4
+                    5\t5
+                    6\tnull
+                    7\t7
+                    8\t7
+                    """;
+            final String multiPartnerFilteredAsOf = """
+                    mid\tsid
+                    1\t3
+                    2\t2
+                    3\tnull
+                    4\t4
+                    5\t5
+                    6\tnull
+                    7\t2
+                    8\t2
+                    """;
+            final String multiPartnerLt = """
+                    mid\tsid
+                    1\tnull
+                    2\t2
+                    3\tnull
+                    4\t4
+                    5\t5
+                    6\tnull
+                    7\t7
+                    8\t7
+                    """;
+            assertAsOfAndLtSymbolKeyJoinVariants(
+                    "m.s1 = s.a AND m.v1 = s.a AND m.x1 = s.b AND m.X1 = s.c",
+                    multiPartnerAsOf,
+                    multiPartnerFilteredAsOf,
+                    multiPartnerLt,
+                    true
+            );
+
+            // 4. Duplicate identical pair (same master and slave column in two letter cases).
+            assertAsOfAndLtSymbolKeyJoinVariants(
+                    "m.s1 = s.a AND m.S1 = s.a AND m.k1 = s.k1",
+                    """
+                            mid\tsid
+                            1\t3
+                            2\t6
+                            3\t7
+                            4\t4
+                            5\t5
+                            6\tnull
+                            7\tnull
+                            8\t7
+                            """,
+                    """
+                            mid\tsid
+                            1\t3
+                            2\t6
+                            3\t6
+                            4\t4
+                            5\t5
+                            6\tnull
+                            7\tnull
+                            8\t6
+                            """,
+                    """
+                            mid\tsid
+                            1\tnull
+                            2\t2
+                            3\t7
+                            4\t4
+                            5\t5
+                            6\tnull
+                            7\tnull
+                            8\t7
+                            """,
+                    true
+            );
+
+            // 5. Single-key ASOF join and all-disqualified multi-key ASOF join (no symbolKeyJoin).
+            assertQuery("SELECT m.id mid, s.id sid FROM m ASOF JOIN s ON m.s1 = s.a")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("AsOf Join Fast")
+                    .withPlanNotContaining("symbolKeyJoin")
+                    .returns("""
+                            mid\tsid
+                            1\t3
+                            2\t6
+                            3\t7
+                            4\t4
+                            5\t5
+                            6\tnull
+                            7\t7
+                            8\t7
+                            """);
+            assertQuery("SELECT m.id mid, s.id sid FROM m ASOF JOIN s ON m.s1 = s.a AND m.v1 = s.a")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("AsOf Join Fast", "sharedKeyCheck: true")
+                    .withPlanNotContaining("symbolKeyJoin")
+                    .returns("""
+                            mid\tsid
+                            1\t3
+                            2\t6
+                            3\tnull
+                            4\t4
+                            5\t5
+                            6\tnull
+                            7\t7
+                            8\t7
+                            """);
+        });
+    }
+
+    @Test
+    public void testWideMultiPartnerSymbolKeysCompactIndices() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_wide_sym (ts TIMESTAMP, sym SYMBOL, other_sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            // Row 0 assigns sym('x')=0 and other_sym('y')=0 so rows 1..2 hold 'y' with differing raw IDs (1 vs 0).
+            execute("""
+                    INSERT INTO t_wide_sym VALUES
+                        ('2025-01-01T00:00:00.000000Z', 'x', 'y'),
+                        ('2025-01-01T00:01:00.000000Z', 'y', 'y'),
+                        ('2025-01-01T00:02:00.000000Z', 'y', 'y'),
+                        ('2025-01-01T00:03:00.000000Z', NULL, NULL)
+                    """);
+
+            // Mixed-case C=2_000 with P=33 (old sparse index 65_999 -> wrapped +463) and P=43 (85_999 -> +20_463),
+            // with shared slave key s.s0 positioned last after right-to-left AND processing.
+            // Keep SELECT s.ts, m.* outermost so column pruning retains all 2_000 master columns.
+            for (int p : new int[]{33, 43}) {
+                final StringBuilder sql = new StringBuilder();
+                sql.append("SELECT s.ts sts, m.* FROM (SELECT ts");
+                for (int i = 1; i < 1998; i++) {
+                    sql.append(", other_sym c").append(i);
+                }
+                sql.append(", other_sym, sym symkeyname FROM t_wide_sym) m ASOF JOIN (SELECT ts");
+                for (int i = 0; i < p; i++) {
+                    sql.append(", sym s").append(i);
+                }
+                sql.append(" FROM t_wide_sym) s ON (");
+                for (int i = 0; i < p; i++) {
+                    if (i > 0) {
+                        sql.append(" AND ");
+                    }
+                    final String variant = symbolCaseVariant("symkeyname", i);
+                    if (i == 0) {
+                        sql.append("m.").append(variant).append(" = s.s0 AND m.other_sym = s.s0");
+                    } else {
+                        sql.append("m.").append(variant).append(" = s.s").append(i);
+                    }
+                }
+                sql.append(')');
+                assertWideJoinMatches(sql.toString(), 2_001, 4, 3, "symbolKeyJoin: true", "sharedKeyCheck: true");
+            }
+
+            // Pure-lowercase interleaved pairs on ASOF and LT joins:
+            // C=500, P=66 (old sparse index 32_999 -> -32_537) and C=2_000, P=17 (33_999 -> -31_537).
+            for (int[] cp : new int[][]{{500, 66}, {2_000, 17}}) {
+                final int colCount = cp[0];
+                final int p = cp[1];
+                for (boolean isLt : new boolean[]{false, true}) {
+                    final StringBuilder sql = new StringBuilder();
+                    sql.append("SELECT s.ts sts, m.* FROM (SELECT ts");
+                    for (int i = 0; i < p; i++) {
+                        sql.append(", sym k").append(i);
+                    }
+                    for (int i = p + 1; i < colCount - 1; i++) {
+                        sql.append(", other_sym c").append(i);
+                    }
+                    sql.append(", sym symkeyname FROM t_wide_sym) m ")
+                            .append(isLt ? "LT JOIN" : "ASOF JOIN")
+                            .append(" (SELECT ts");
+                    for (int i = 0; i < p; i++) {
+                        sql.append(", sym s").append(i);
+                    }
+                    sql.append(" FROM t_wide_sym) s ON (");
+                    for (int i = 0; i < p; i++) {
+                        if (i > 0) {
+                            sql.append(" AND ");
+                        }
+                        sql.append("m.k").append(i).append(" = s.s").append(i)
+                                .append(" AND m.symkeyname = s.s").append(i);
+                    }
+                    sql.append(')');
+                    assertWideJoinMatches(sql.toString(), colCount + 1, 4, isLt ? 1 : 4, "symbolKeyJoin: true");
+                }
+            }
+        });
+    }
+
+    @Test
     public void testAsOfJoinOnNullSymbolKeys() throws Exception {
         assertMemoryLeak(() -> {
             final String expected = """
@@ -1463,6 +3437,90 @@ public class AsOfJoinTest extends AbstractCairoTest {
                             AA\t1573662097\t1573662097
                             AA\t339631474\t339631474
                             """);
+        });
+    }
+
+    @Test
+    public void testAsOfJoinOnSlaveSymbolSharedBySymbolAndStringColumns() throws Exception {
+        // sl.sy pairs with the SYMBOL m.sy and with the STRING m.s. The SYMBOL-SYMBOL key could
+        // compare symbol ids, but sl.sy needs one encoding, so the join compares both keys as strings.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (id INT, sy SYMBOL, s STRING, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("INSERT INTO m VALUES (1, 'A', 'A', 10::TIMESTAMP), (2, 'A', 'B', 20::TIMESTAMP), (3, 'C', 'C', 30::TIMESTAMP)");
+            execute("CREATE TABLE sl (id INT, sy SYMBOL, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("INSERT INTO sl VALUES (10, 'A', 1::TIMESTAMP), (20, 'B', 2::TIMESTAMP)");
+
+            final String expected = """
+                    id\tid1
+                    1\t10
+                    2\tnull
+                    3\tnull
+                    """;
+            final String expectedMatched = """
+                    id\tid1
+                    1\t10
+                    """;
+            final String[] onClauses = {"m.sy = sl.sy AND m.s = sl.sy", "m.s = sl.sy AND m.sy = sl.sy"};
+            for (String join : new String[]{"ASOF", "LT"}) {
+                final String[] hints = join.equals("ASOF")
+                        ? new String[]{"", "/*+ asof_linear(m sl) */ ", "/*+ asof_dense(m sl) */ "}
+                        : new String[]{""};
+                for (String hint : hints) {
+                    for (String on : onClauses) {
+                        final String query = "SELECT " + hint + "m.id, sl.id FROM m " + join + " JOIN sl ON " + on;
+                        assertQuery(query)
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns(expected);
+                        assertQuery(query + " WHERE sl.id IS NOT NULL")
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .returns(expectedMatched);
+                        assertQuery(query)
+                                .noLeakCheck()
+                                .fullFatJoins()
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns(expected);
+                    }
+                }
+            }
+            assertQuery("SELECT m.id, sl.id FROM m SPLICE JOIN sl ON m.sy = sl.sy AND m.s = sl.sy")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tid1
+                            null\t10
+                            null\t20
+                            1\t10
+                            2\tnull
+                            3\tnull
+                            """);
+        });
+    }
+
+    @Test
+    public void testAsOfJoinOnTimestampKeyComparedWithNanosKeepsNull() throws Exception {
+        // A key of a TIMESTAMP and a TIMESTAMP_NS column compares nanoseconds, and the record copier
+        // converts the TIMESTAMP column, of the right side or of the left side. NULL matches NULL and
+        // 1970-01-01 matches 1970-01-01, as in a key of two TIMESTAMP columns (#7757).
+        assertMemoryLeak(() -> {
+            createMixedTimestampKeyTables();
+            for (String on : new String[]{"t.n = p.a", "p.a = t.n"}) {
+                assertMixedTimestampKeyJoins("p", on, TS_KEY_MASTER_NANOS_ROWS, false);
+                assertQuery("SELECT t.id, p.pid, p.a FROM t SPLICE JOIN p ON " + on)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns(spliceRows("p", TS_KEY_MASTER_NANOS_ROWS));
+            }
+            for (String on : new String[]{"t.m = pn.a", "pn.a = t.m"}) {
+                assertMixedTimestampKeyJoins("pn", on, TS_KEY_SLAVE_NANOS_ROWS, false);
+                assertQuery("SELECT t.id, pn.pid, pn.a FROM t SPLICE JOIN pn ON " + on)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns(spliceRows("pn", TS_KEY_SLAVE_NANOS_ROWS));
+            }
         });
     }
 
@@ -1654,6 +3712,410 @@ public class AsOfJoinTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .expectSize()
                         .returns(expected);
+            }
+        });
+    }
+
+    @Test
+    public void testAsOfJoinOutOfRangeTimestampKeysDoNotWrap() throws Exception {
+        // Out-of-range TIMESTAMP keys (2^61 micros wrapping to 0 in 64-bit nanos, 2^60 micros
+        // wrapping to LONG_NULL, 9999-12-31 wrapping to -4852116231933723624 nanos, and 1 micro
+        // past TIMESTAMP_NS bounds) must never wrap to match wrong rows in ASOF, LT, SPLICE,
+        // HORIZON, or hash joins, with or without shared keys, WHERE clauses, or bind variables.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ma (id INT, t1 TIMESTAMP, t2 TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("CREATE TABLE sb (v INT, t TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO ma VALUES
+                        (1, 2305843009213693952::TIMESTAMP, 0::TIMESTAMP_NS, '2024-01-01T00:00:01Z'),
+                        (2, 0::TIMESTAMP, 0::TIMESTAMP_NS, '2024-01-01T00:00:02Z'),
+                        (3, 1152921504606846976::TIMESTAMP, NULL, '2024-01-01T00:00:03Z'),
+                        (4, NULL, NULL, '2024-01-01T00:00:04Z'),
+                        (5, (-9223372036854775)::TIMESTAMP, (-9223372036854775000)::TIMESTAMP_NS, '2024-01-01T00:00:05Z'),
+                        (6, 9223372036854775::TIMESTAMP, 9223372036854775000::TIMESTAMP_NS, '2024-01-01T00:00:06Z'),
+                        (7, (-9223372036854776)::TIMESTAMP, 9223372036854775616::TIMESTAMP_NS, '2024-01-01T00:00:07Z'),
+                        (8, 9223372036854776::TIMESTAMP, (-9223372036854775616)::TIMESTAMP_NS, '2024-01-01T00:00:08Z')
+                    """);
+            execute("""
+                    INSERT INTO sb VALUES
+                        (10, 0::TIMESTAMP, '2024-01-01T00:00:00.500000Z'),
+                        (20, 0::TIMESTAMP, '2024-01-01T00:00:01.500000Z'),
+                        (30, NULL, '2024-01-01T00:00:02.500000Z'),
+                        (50, (-9223372036854775)::TIMESTAMP, '2024-01-01T00:00:04.500000Z'),
+                        (60, 9223372036854775::TIMESTAMP, '2024-01-01T00:00:05.500000Z')
+                    """);
+
+            final String expectedAll = """
+                    id\tv
+                    1\tnull
+                    2\t20
+                    3\tnull
+                    4\t30
+                    5\t50
+                    6\t60
+                    7\tnull
+                    8\tnull
+                    """;
+            final String expectedWhere = """
+                    id\tv
+                    2\t20
+                    4\t30
+                    5\t50
+                    6\t60
+                    """;
+
+            for (String on : new String[]{"a.t1 = b.t AND a.t2 = b.t", "a.t2 = b.t AND a.t1 = b.t"}) {
+                // ASOF Fast, Light (linear), Dense, and Full-Fat (forced and UNION ALL)
+                for (String hint : new String[]{"", "/*+ asof_linear(a b) */ ", "/*+ asof_dense_search(a b) */ "}) {
+                    assertQuery("SELECT " + hint + "a.id, b.v FROM ma a ASOF JOIN sb b ON " + on)
+                            .noLeakCheck().noRandomAccess().expectSize().returns(expectedAll);
+                    assertQuery("SELECT " + hint + "a.id, b.v FROM ma a ASOF JOIN sb b ON " + on + " WHERE b.v > 0")
+                            .noLeakCheck().noRandomAccess().returns(expectedWhere);
+                }
+                assertQuery("SELECT a.id, b.v FROM ma a ASOF JOIN sb b ON " + on)
+                        .noLeakCheck().noRandomAccess().expectSize().fullFatJoins().returns(expectedAll);
+                assertQuery("SELECT a.id, b.v FROM ma a ASOF JOIN ((SELECT * FROM sb UNION ALL SELECT * FROM sb WHERE 1 = 0) TIMESTAMP(ts)) b ON " + on)
+                        .noLeakCheck().noRandomAccess().expectSize().returns(expectedAll);
+
+                // LT Light and Full-Fat
+                assertQuery("SELECT a.id, b.v FROM ma a LT JOIN sb b ON " + on)
+                        .noLeakCheck().noRandomAccess().expectSize().returns(expectedAll);
+                assertQuery("SELECT a.id, b.v FROM ma a LT JOIN sb b ON " + on + " WHERE b.v > 0")
+                        .noLeakCheck().noRandomAccess().returns(expectedWhere);
+                assertQuery("SELECT a.id, b.v FROM ma a LT JOIN sb b ON " + on)
+                        .noLeakCheck().noRandomAccess().expectSize().fullFatJoins().returns(expectedAll);
+
+                // Bind variable (PG prepared statement path)
+                bindVariableService.clear();
+                bindVariableService.setInt(0, 0);
+                assertQuery("SELECT a.id, b.v FROM ma a ASOF JOIN sb b ON " + on + " WHERE b.v > $1")
+                        .noLeakCheck().noRandomAccess().returns(expectedWhere);
+                assertQuery("SELECT a.id, b.v FROM ma a LT JOIN sb b ON " + on + " WHERE b.v > $1")
+                        .noLeakCheck().noRandomAccess().returns(expectedWhere);
+                bindVariableService.clear();
+
+                // HORIZON (single- and multi-slave)
+                assertQuery("SELECT a.id, first(b.v) v FROM ma a HORIZON JOIN sb b ON " + on + " LIST (0s) AS h ORDER BY a.id")
+                        .noLeakCheck().expectSize().returns(expectedAll);
+                assertQuery("SELECT a.id, first(b.v) v1, first(c.v) v2 FROM ma a HORIZON JOIN sb b ON " + on
+                        + " HORIZON JOIN sb c ON " + on.replace("b.", "c.") + " LIST (0s) AS h ORDER BY a.id")
+                        .noLeakCheck().expectSize().returns("""
+                                id\tv1\tv2
+                                1\tnull\tnull
+                                2\t20\t20
+                                3\tnull\tnull
+                                4\t30\t30
+                                5\t50\t50
+                                6\t60\t60
+                                7\tnull\tnull
+                                8\tnull\tnull
+                                """);
+            }
+
+            // SPLICE JOIN on the exact D1 2-row trigger (row 1 must not match 10 or 20)
+            execute("CREATE TABLE ma2 AS (SELECT * FROM ma WHERE id <= 2) TIMESTAMP(ts)");
+            execute("CREATE TABLE sb2 AS (SELECT * FROM sb WHERE v <= 20) TIMESTAMP(ts)");
+            assertQuery("SELECT a.id, b.v FROM ma2 a SPLICE JOIN sb2 b ON a.t1 = b.t AND a.t2 = b.t")
+                    .noLeakCheck().noRandomAccess().returns("""
+                            id\tv
+                            null\t10
+                            1\tnull
+                            null\t20
+                            2\t20
+                            """);
+            assertQuery("SELECT a.v, b.id FROM sb2 a SPLICE JOIN ma2 b ON a.t = b.t1 AND a.t = b.t2")
+                    .noLeakCheck().noRandomAccess().returns("""
+                            v\tid
+                            10\tnull
+                            null\t1
+                            20\tnull
+                            20\t2
+                            """);
+            // Full 8-row SPLICE JOIN: out-of-range rows 1, 3, 7, 8 must match no slave row
+            assertQuery("SELECT a.id, b.v FROM ma a SPLICE JOIN sb b ON a.t1 = b.t AND a.t2 = b.t")
+                    .noLeakCheck().noRandomAccess().returns("""
+                            id\tv
+                            null\t10
+                            1\tnull
+                            null\t20
+                            2\t10
+                            null\t30
+                            3\tnull
+                            4\tnull
+                            null\t50
+                            5\tnull
+                            null\t60
+                            6\t60
+                            7\tnull
+                            8\tnull
+                            """);
+
+            // Two master tables (INNER join gets implied key a.t1 = c.t2 under WHERE b.v > 0)
+            execute("CREATE TABLE m_a AS (SELECT id, t1, ts FROM ma) TIMESTAMP(ts)");
+            execute("CREATE TABLE m_c AS (SELECT id, t2, ts FROM ma) TIMESTAMP(ts)");
+            for (String on : new String[]{"a.t1 = b.t AND c.t2 = b.t", "c.t2 = b.t AND a.t1 = b.t"}) {
+                assertQuery("SELECT a.id, b.v FROM m_a a JOIN m_c c ON a.id = c.id ASOF JOIN sb b ON " + on)
+                        .noLeakCheck().noRandomAccess().returns(expectedAll);
+                assertQuery("SELECT a.id, b.v FROM m_a a JOIN m_c c ON a.id = c.id ASOF JOIN sb b ON " + on + " WHERE b.v > 0")
+                        .noLeakCheck().noRandomAccess().returns(expectedWhere);
+            }
+
+            // Single-key mixed precision with year 9999, 2^61, 2^60, and fused HashJoinGroupBy
+            execute("CREATE TABLE ma9 (id INT, t1 TIMESTAMP, t2 TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("CREATE TABLE sb9 (v INT, t TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO ma9 VALUES
+                        (1, '9999-12-31T23:59:59.999999Z'::TIMESTAMP, (-4852116231933723624)::TIMESTAMP_NS, '2024-01-01T00:00:01Z'),
+                        (2, 2305843009213693952::TIMESTAMP, 0::TIMESTAMP_NS, '2024-01-01T00:00:02Z'),
+                        (3, 1152921504606846976::TIMESTAMP, NULL, '2024-01-01T00:00:03Z'),
+                        (4, 0::TIMESTAMP, 0::TIMESTAMP_NS, '2024-01-01T00:00:04Z')
+                    """);
+            execute("""
+                    INSERT INTO sb9 VALUES
+                        (10, (-4852116231933723624)::TIMESTAMP_NS, '2024-01-01T00:00:00.500000Z'),
+                        (20, 0::TIMESTAMP_NS, '2024-01-01T00:00:01.500000Z'),
+                        (30, NULL, '2024-01-01T00:00:02.500000Z')
+                    """);
+            final String expected9 = """
+                    id\tv
+                    1\tnull
+                    2\tnull
+                    3\tnull
+                    4\t20
+                    """;
+            assertQuery("SELECT a.id, b.v FROM ma9 a ASOF JOIN sb9 b ON a.t1 = b.t AND a.t2 = b.t")
+                    .noLeakCheck().noRandomAccess().expectSize().returns(expected9);
+            assertQuery("SELECT a.id, b.v FROM ma9 a ASOF JOIN sb9 b ON a.t1 = b.t")
+                    .noLeakCheck().noRandomAccess().expectSize().returns(expected9);
+            assertQuery("SELECT a.id, b.v FROM ma9 a JOIN sb9 b ON a.t1 = b.t")
+                    .noLeakCheck().noRandomAccess().returns("""
+                            id\tv
+                            4\t20
+                            """);
+            assertQuery("SELECT a.id, b.v FROM ma9 a LEFT JOIN sb9 b ON a.t1 = b.t")
+                    .noLeakCheck().noRandomAccess().returns(expected9);
+            assertQuery("SELECT count(), sum(b.v) FROM ma9 a JOIN sb9 b ON a.t1 = b.t")
+                    .noLeakCheck().noRandomAccess().expectSize().returns("""
+                            count\tsum
+                            1\t20
+                            """);
+        });
+    }
+
+    @Test
+    public void testAsOfJoinOutOfRangeTimestampSentinelsAndSharedGroups() throws Exception {
+        // Mixed TIMESTAMP / TIMESTAMP_NS join keys encode as canonical 8-byte micros with two
+        // disjoint sentinels: Long.MAX_VALUE for out-of-range TIMESTAMP and Long.MAX_VALUE - 1 for
+        // sub-microsecond TIMESTAMP_NS. Verify:
+        // 1. RIGHT/FULL/LEFT/INNER joins (both light and full-fat) never cross-match sentinels and
+        //    emit every unmatched row with its exact original timestamp value.
+        // 2. Fused AsyncHashJoinGroupBy matches the exact same rows on both join directions.
+        // 3. Shared key groups mixing TIMESTAMP and TIMESTAMP_NS unify encoding on every position
+        //    even when all pair keyTypes are TIMESTAMP (e.g. a.t1(us)=b.t(us) AND a.t2(ns)=b.t(us)).
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tm (id INT, k TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("CREATE TABLE tn (id INT, k TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO tm VALUES
+                        (1, (-9223372036854775)::TIMESTAMP, '2024-01-01T00:00:01Z'),
+                        (2, 0::TIMESTAMP, '2024-01-01T00:00:02Z'),
+                        (3, 9223372036854775::TIMESTAMP, '2024-01-01T00:00:03Z'),
+                        (4, NULL, '2024-01-01T00:00:04Z'),
+                        (5, (-9223372036854776)::TIMESTAMP, '2024-01-01T00:00:05Z'),
+                        (6, 9223372036854776::TIMESTAMP, '2024-01-01T00:00:06Z'),
+                        (7, 9223372036854775806::TIMESTAMP, '2024-01-01T00:00:07Z'),
+                        (8, 9223372036854775807::TIMESTAMP, '2024-01-01T00:00:08Z'),
+                        (9, (-9223372036854775807)::TIMESTAMP, '2024-01-01T00:00:09Z')
+                    """);
+            execute("""
+                    INSERT INTO tn VALUES
+                        (101, (-9223372036854775000)::TIMESTAMP_NS, '2024-01-01T00:00:00.500000Z'),
+                        (102, 0::TIMESTAMP_NS, '2024-01-01T00:00:01.500000Z'),
+                        (103, 9223372036854775000::TIMESTAMP_NS, '2024-01-01T00:00:02.500000Z'),
+                        (104, NULL, '2024-01-01T00:00:03.500000Z'),
+                        (105, 1::TIMESTAMP_NS, '2024-01-01T00:00:04.500000Z'),
+                        (106, 8::TIMESTAMP_NS, '2024-01-01T00:00:05.500000Z'),
+                        (107, 9223372036854775806::TIMESTAMP_NS, '2024-01-01T00:00:06.500000Z'),
+                        (108, 9223372036854775807::TIMESTAMP_NS, '2024-01-01T00:00:07.500000Z'),
+                        (109, (-9223372036854775800)::TIMESTAMP_NS, '2024-01-01T00:00:08.500000Z')
+                    """);
+
+            final String expectedRight = """
+                    mid\tmk\tnid\tnk
+                    1\t-9223372036854775\t101\t-9223372036854775000
+                    2\t0\t102\t0
+                    3\t9223372036854775\t103\t9223372036854775000
+                    4\tnull\t104\tnull
+                    null\tnull\t105\t1
+                    null\tnull\t106\t8
+                    null\tnull\t107\t9223372036854775806
+                    null\tnull\t108\t9223372036854775807
+                    null\tnull\t109\t-9223372036854775800
+                    """;
+            final String expectedRightRev = """
+                    mid\tmk\tnid\tnk
+                    1\t-9223372036854775\t101\t-9223372036854775000
+                    2\t0\t102\t0
+                    3\t9223372036854775\t103\t9223372036854775000
+                    4\tnull\t104\tnull
+                    5\t-9223372036854776\tnull\tnull
+                    6\t9223372036854776\tnull\tnull
+                    7\t9223372036854775806\tnull\tnull
+                    8\t9223372036854775807\tnull\tnull
+                    9\t-9223372036854775807\tnull\tnull
+                    """;
+            final String expectedFull = """
+                    mid\tmk\tnid\tnk
+                    null\tnull\t105\t1
+                    null\tnull\t106\t8
+                    null\tnull\t107\t9223372036854775806
+                    null\tnull\t108\t9223372036854775807
+                    null\tnull\t109\t-9223372036854775800
+                    1\t-9223372036854775\t101\t-9223372036854775000
+                    2\t0\t102\t0
+                    3\t9223372036854775\t103\t9223372036854775000
+                    4\tnull\t104\tnull
+                    5\t-9223372036854776\tnull\tnull
+                    6\t9223372036854776\tnull\tnull
+                    7\t9223372036854775806\tnull\tnull
+                    8\t9223372036854775807\tnull\tnull
+                    9\t-9223372036854775807\tnull\tnull
+                    """;
+
+            final String rightSql = "SELECT a.id mid, a.k::LONG mk, b.id nid, b.k::LONG nk FROM tm a RIGHT JOIN tn b ON a.k = b.k ORDER BY b.id, a.id";
+            final String rightRevSql = "SELECT b.id mid, b.k::LONG mk, a.id nid, a.k::LONG nk FROM tn a RIGHT JOIN tm b ON a.k = b.k ORDER BY b.id, a.id";
+            final String fullSql = "SELECT a.id mid, a.k::LONG mk, b.id nid, b.k::LONG nk FROM tm a FULL JOIN tn b ON a.k = b.k ORDER BY a.id, b.id";
+            final String fullRevSql = "SELECT b.id mid, b.k::LONG mk, a.id nid, a.k::LONG nk FROM tn a FULL JOIN tm b ON a.k = b.k ORDER BY b.id, a.id";
+            for (boolean fullFat : new boolean[]{false, true}) {
+                assertQuery(rightSql).noLeakCheck().fullFatJoins(fullFat).returns(expectedRight);
+                assertQuery(rightRevSql).noLeakCheck().fullFatJoins(fullFat).returns(expectedRightRev);
+                assertQuery(fullSql).noLeakCheck().fullFatJoins(fullFat).returns(expectedFull);
+                assertQuery(fullRevSql).noLeakCheck().fullFatJoins(fullFat).returns(expectedFull);
+            }
+
+            // Fused AsyncHashJoinGroupBy on single-key mixed TIMESTAMP/TIMESTAMP_NS (both orders, INNER and LEFT)
+            assertQuery("SELECT count(), sum(a.id), sum(b.id) FROM tm a JOIN tn b ON a.k = b.k")
+                    .noLeakCheck().noRandomAccess().expectSize()
+                    .withPlanContaining("Async Hash Join Group By")
+                    .returns("""
+                            count\tsum\tsum1
+                            4\t10\t410
+                            """);
+            assertQuery("SELECT count(), sum(a.id), sum(b.id) FROM tn a JOIN tm b ON a.k = b.k")
+                    .noLeakCheck().noRandomAccess().expectSize()
+                    .withPlanContaining("Async Hash Join Group By")
+                    .returns("""
+                            count\tsum\tsum1
+                            4\t410\t10
+                            """);
+            assertQuery("SELECT count(), sum(a.id), sum(b.id) FROM tm a LEFT JOIN tn b ON a.k = b.k")
+                    .noLeakCheck().noRandomAccess().expectSize()
+                    .withPlanContaining("Async Hash Join Group By")
+                    .returns("""
+                            count\tsum\tsum1
+                            9\t45\t410
+                            """);
+            assertQuery("SELECT count(), sum(a.id), sum(b.id) FROM tn a LEFT JOIN tm b ON a.k = b.k")
+                    .noLeakCheck().noRandomAccess().expectSize()
+                    .withPlanContaining("Async Hash Join Group By")
+                    .returns("""
+                            count\tsum\tsum1
+                            9\t945\t10
+                            """);
+
+            // Shared key group with TIMESTAMP slave column (all pair keyTypes are TIMESTAMP,
+            // so unifyRepeatedKeyColumnTypes must detect mixed micro/nano column types)
+            execute("CREATE TABLE sm (id INT, t1 TIMESTAMP, t2 TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("CREATE TABLE ss_us (v INT, t TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("CREATE TABLE ss_ns (v INT, t TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO sm VALUES
+                        (1, 1::TIMESTAMP, 1000::TIMESTAMP_NS, '2024-01-01T00:00:01Z'),
+                        (2, '9999-12-31T23:59:59.999999Z'::TIMESTAMP, 1::TIMESTAMP_NS, '2024-01-01T00:00:02Z'),
+                        (3, 9223372036854775807::TIMESTAMP, 9223372036854775807::TIMESTAMP_NS, '2024-01-01T00:00:03Z'),
+                        (4, 9223372036854775806::TIMESTAMP, 9223372036854775806::TIMESTAMP_NS, '2024-01-01T00:00:04Z'),
+                        (5, 9223372036854775::TIMESTAMP, 9223372036854775000::TIMESTAMP_NS, '2024-01-01T00:00:05Z'),
+                        (6, NULL, NULL, '2024-01-01T00:00:06Z')
+                    """);
+            execute("""
+                    INSERT INTO ss_us VALUES
+                        (10, 1::TIMESTAMP, '2024-01-01T00:00:00.500000Z'),
+                        (20, '9999-12-31T23:59:59.999999Z'::TIMESTAMP, '2024-01-01T00:00:01.500000Z'),
+                        (30, 9223372036854775807::TIMESTAMP, '2024-01-01T00:00:02.500000Z'),
+                        (40, 9223372036854775806::TIMESTAMP, '2024-01-01T00:00:03.500000Z'),
+                        (50, 9223372036854775::TIMESTAMP, '2024-01-01T00:00:04.500000Z'),
+                        (60, NULL, '2024-01-01T00:00:05.500000Z')
+                    """);
+            execute("""
+                    INSERT INTO ss_ns VALUES
+                        (10, 1000::TIMESTAMP_NS, '2024-01-01T00:00:00.500000Z'),
+                        (20, 1::TIMESTAMP_NS, '2024-01-01T00:00:01.500000Z'),
+                        (30, 9223372036854775807::TIMESTAMP_NS, '2024-01-01T00:00:02.500000Z'),
+                        (40, 9223372036854775806::TIMESTAMP_NS, '2024-01-01T00:00:03.500000Z'),
+                        (50, 9223372036854775000::TIMESTAMP_NS, '2024-01-01T00:00:04.500000Z'),
+                        (60, NULL, '2024-01-01T00:00:05.500000Z')
+                    """);
+
+            final String expectedShared = """
+                    id\tv
+                    1\t10
+                    2\tnull
+                    3\tnull
+                    4\tnull
+                    5\t50
+                    6\t60
+                    """;
+            final String expectedSharedInner = """
+                    id\tv
+                    1\t10
+                    5\t50
+                    6\t60
+                    """;
+            final String expectedSharedFull = """
+                    id\tv
+                    null\t20
+                    null\t30
+                    null\t40
+                    1\t10
+                    2\tnull
+                    3\tnull
+                    4\tnull
+                    5\t50
+                    6\t60
+                    """;
+            for (String slave : new String[]{"ss_us", "ss_ns"}) {
+                for (String on : new String[]{"a.t1 = b.t AND a.t2 = b.t", "a.t2 = b.t AND a.t1 = b.t"}) {
+                    assertQuery("SELECT a.id, b.v FROM sm a ASOF JOIN " + slave + " b ON " + on)
+                            .noLeakCheck().noRandomAccess().expectSize().returns(expectedShared);
+                    assertQuery("SELECT a.id, b.v FROM sm a ASOF JOIN " + slave + " b ON " + on)
+                            .noLeakCheck().noRandomAccess().expectSize().fullFatJoins().returns(expectedShared);
+                    assertQuery("SELECT a.id, b.v FROM sm a LT JOIN " + slave + " b ON " + on)
+                            .noLeakCheck().noRandomAccess().expectSize().returns(expectedShared);
+                    assertQuery("SELECT a.id, b.v FROM sm a LT JOIN " + slave + " b ON " + on)
+                            .noLeakCheck().noRandomAccess().expectSize().fullFatJoins().returns(expectedShared);
+                    assertQuery("SELECT a.id, b.v FROM sm a JOIN " + slave + " b ON " + on + " ORDER BY a.id")
+                            .noLeakCheck().returns(expectedSharedInner);
+                    assertQuery("SELECT a.id, first(b.v) v FROM sm a HORIZON JOIN " + slave + " b ON " + on + " LIST (0s) AS h ORDER BY a.id")
+                            .noLeakCheck().expectSize().returns(expectedShared);
+                }
+                // Mixed casing on b.t / b.T keeps mergeContexts from rewriting into a filter,
+                // so both key pairs reach unifyRepeatedKeyColumnTypes() across INNER/LEFT/RIGHT/FULL/ASOF/LT/HORIZON.
+                for (String on : new String[]{"a.t1 = b.t AND a.t2 = b.T", "a.t2 = b.T AND a.t1 = b.t"}) {
+                    assertQuery("SELECT a.id, b.v FROM sm a JOIN " + slave + " b ON " + on + " ORDER BY a.id")
+                            .noLeakCheck().returns(expectedSharedInner);
+                    assertQuery("SELECT a.id, b.v FROM sm a LEFT JOIN " + slave + " b ON " + on + " ORDER BY a.id")
+                            .noLeakCheck().returns(expectedShared);
+                    assertQuery("SELECT a.id, b.v FROM sm a FULL JOIN " + slave + " b ON " + on + " ORDER BY a.id, b.v")
+                            .noLeakCheck().returns(expectedSharedFull);
+                    assertQuery("SELECT a.id, b.v FROM sm a FULL JOIN " + slave + " b ON " + on + " ORDER BY a.id, b.v")
+                            .noLeakCheck().fullFatJoins().returns(expectedSharedFull);
+                    assertQuery("SELECT a.id, b.v FROM sm a ASOF JOIN " + slave + " b ON " + on)
+                            .noLeakCheck().noRandomAccess().expectSize().returns(expectedShared);
+                    assertQuery("SELECT a.id, b.v FROM sm a LT JOIN " + slave + " b ON " + on)
+                            .noLeakCheck().noRandomAccess().expectSize().returns(expectedShared);
+                    assertQuery("SELECT a.id, first(b.v) v FROM sm a HORIZON JOIN " + slave + " b ON " + on + " LIST (0s) AS h ORDER BY a.id")
+                            .noLeakCheck().expectSize().returns(expectedShared);
+                }
             }
         });
     }
@@ -3083,6 +5545,35 @@ public class AsOfJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testAsOfJoinWhereEqualityReadsCrossJoinedTable() throws Exception {
+        // The WHERE equality reads the ASOF/LT slave and a table CROSS-joined before it.
+        // The CROSS-joined table runs after the ASOF join, so the filter must sit above both.
+        assertMemoryLeak(() -> {
+            executeWithRewriteTimestamp("CREATE TABLE ta (ts #TIMESTAMP, x INT, k INT) TIMESTAMP(ts)", leftTableTimestampType.getTypeName());
+            execute("INSERT INTO ta VALUES ('2024-01-01T00:00:02.000000Z', 10, 1)");
+            execute("CREATE TABLE f1 (a1 INT, b1 INT)");
+            execute("INSERT INTO f1 VALUES (1, 2), (3, 1)");
+            executeWithRewriteTimestamp("CREATE TABLE td (ts #TIMESTAMP, k INT, v SYMBOL) TIMESTAMP(ts)", rightTableTimestampType.getTypeName());
+            execute("INSERT INTO td VALUES ('2024-01-01T00:00:01.000000Z', 1, 'a1')");
+
+            final String expected = """
+                    x\ta1\tv
+                    10\t1\ta1
+                    """;
+            assertQuery("SELECT ta.x, f1.a1, td.v FROM ta CROSS JOIN f1 ASOF JOIN td ON (k) WHERE td.k = f1.a1 ORDER BY a1")
+                    .noLeakCheck()
+                    .withPlanContaining("Filter filter: td.k=f1.a1")
+                    .returns(expected);
+            assertQuery("SELECT ta.x, f1.a1, td.v FROM ta CROSS JOIN f1 LT JOIN td ON (k) WHERE td.k = f1.a1 ORDER BY a1")
+                    .noLeakCheck()
+                    .returns(expected);
+            assertQuery("SELECT ta.x, f1.a1, td.v FROM ta CROSS JOIN f1 ASOF JOIN td ON (k) WHERE f1.a1 = td.k ORDER BY a1")
+                    .noLeakCheck()
+                    .returns(expected);
+        });
+    }
+
+    @Test
     public void testAsOfJoinWithIndexSearchHint() throws Exception {
         assertMemoryLeak(() -> {
             // Create tables with symbol index
@@ -3573,6 +6064,136 @@ public class AsOfJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testAsOfSelfJoinOnSymbolSharedBySymbolColumns() throws Exception {
+        // t2.s pairs with its namesake t1.s and with t1.s2. The self-join key t1.s = t2.s could
+        // compare symbol ids, but t2.s needs one encoding, so the join compares both keys as strings.
+        // The SPLICE section also covers the master-side case, where t1.s is the shared column.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (id INT, s SYMBOL, s2 SYMBOL, str STRING, v VARCHAR, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO t VALUES
+                    (1, 'A', 'A', 'A', 'A', 1::TIMESTAMP),
+                    (2, 'A', 'B', 'B', 'B', 2::TIMESTAMP),
+                    (3, 'B', 'B', 'B', 'B', 3::TIMESTAMP),
+                    (4, NULL, NULL, NULL, NULL, 4::TIMESTAMP),
+                    (5, 'B', NULL, NULL, NULL, 5::TIMESTAMP),
+                    (6, NULL, 'A', 'A', 'A', 6::TIMESTAMP),
+                    (7, 'A', 'A', 'A', 'A', 7::TIMESTAMP)
+                    """);
+            execute("CREATE TABLE u AS (SELECT * FROM t) TIMESTAMP(ts)");
+
+            final String expectedAsOf = """
+                    id\tid1
+                    1\t1
+                    2\tnull
+                    3\t3
+                    4\t4
+                    5\tnull
+                    6\tnull
+                    7\t7
+                    """;
+            final String expectedAsOfMatched = """
+                    id\tid1
+                    1\t1
+                    3\t3
+                    4\t4
+                    7\t7
+                    """;
+            final String expectedLt = """
+                    id\tid1
+                    1\tnull
+                    2\tnull
+                    3\tnull
+                    4\tnull
+                    5\tnull
+                    6\tnull
+                    7\t2
+                    """;
+            final String expectedLtMatched = """
+                    id\tid1
+                    7\t2
+                    """;
+            final String[] onClauses = {
+                    "t1.s = t2.s AND t1.s2 = t2.s",
+                    "t1.s2 = t2.s AND t1.s = t2.s",
+                    "t1.s = t2.s AND t1.str = t2.s",
+                    "t1.str = t2.s AND t1.s = t2.s"
+            };
+            for (String join : new String[]{"ASOF", "LT"}) {
+                final String expected = join.equals("ASOF") ? expectedAsOf : expectedLt;
+                final String expectedMatched = join.equals("ASOF") ? expectedAsOfMatched : expectedLtMatched;
+                final String[] hints = join.equals("ASOF")
+                        ? new String[]{"", "/*+ asof_linear(t1 t2) */ ", "/*+ asof_dense(t1 t2) */ "}
+                        : new String[]{""};
+                for (String hint : hints) {
+                    for (int i = 0; i < onClauses.length; i++) {
+                        final String query = "SELECT " + hint + "t1.id, t2.id FROM t t1 " + join + " JOIN t t2 ON " + onClauses[i];
+                        assertQuery(query)
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns(expected);
+                        assertQuery(query + " WHERE t2.id != NULL")
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .returns(expectedMatched);
+                        // the full-fat join does not support the STRING column of the slave table
+                        if (i < 2) {
+                            assertQuery(query)
+                                    .noLeakCheck()
+                                    .fullFatJoins()
+                                    .noRandomAccess()
+                                    .expectSize()
+                                    .returns(expected);
+                        }
+                    }
+                }
+            }
+
+            // SPLICE self-join returns the same rows as SPLICE against a copy of the table
+            final String spliceCopyQuery = "SELECT t1.id, t2.id FROM t t1 SPLICE JOIN u t2 ON t1.s = t2.s AND t1.s2 = t2.s";
+            final String spliceSelfQuery = "SELECT t1.id, t2.id FROM t t1 SPLICE JOIN t t2 ON t1.s = t2.s AND t1.s2 = t2.s";
+            final String expectedSplice = """
+                    id\tid1
+                    1\t1
+                    2\tnull
+                    3\t3
+                    4\t4
+                    5\tnull
+                    6\tnull
+                    7\t7
+                    """;
+            assertQuery(spliceCopyQuery)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns(expectedSplice);
+            assertQuery(spliceSelfQuery)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns(expectedSplice);
+            // t1.s pairs with its namesake t2.s and with t2.s2, so the master column t1.s needs one encoding;
+            // only SPLICE keeps both keys, the other joins turn t2.s = t2.s2 into a filter
+            for (String on : new String[]{"t1.s = t2.s AND t1.s = t2.s2", "t1.s = t2.s2 AND t1.s = t2.s"}) {
+                assertQuery("SELECT t1.id, t2.id FROM t t1 SPLICE JOIN u t2 ON " + on)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns(expectedSplice);
+                assertQuery("SELECT t1.id, t2.id FROM t t1 SPLICE JOIN t t2 ON " + on)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns(expectedSplice);
+            }
+
+            // SYMBOL and VARCHAR keys sharing a column compare VARCHAR values
+            assertQuery("SELECT t1.id, t2.id FROM t t1 ASOF JOIN t t2 ON t1.s = t2.s AND t1.v = t2.s")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(expectedAsOf);
+        });
+    }
+
+    @Test
     public void testAsOfSelfJoinSymbolAndStringKeyIndexCollision() throws Exception {
         // A self-join compares a.sym = b.sym as raw symbol keys and does not set its bits, but
         // processJoinContext() sets the bits for a.side = b.side_str on both sides. The projection puts
@@ -3916,6 +6537,123 @@ public class AsOfJoinTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .expectSize()
                         .returns(expected);
+            }
+        });
+    }
+
+    @Test
+    public void testJoinOnMasterTimestampAndSomethingElseNotAllowed() throws Exception {
+        // The designated timestamp of m pairs with a slave column that no other master column pairs with,
+        // next to other keys, so the join rejects it as it rejects ON (sym, ts), also when two other keys
+        // share a slave column.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (id INT, n TIMESTAMP_NS, x TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("CREATE TABLE s (id INT, t TIMESTAMP_NS, u TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts)");
+            for (String join : new String[]{"ASOF", "LT"}) {
+                assertQuery("SELECT m.id, s.id FROM m " + join + " JOIN s ON m.id = s.id AND m.ts = s.u")
+                        .noLeakCheck()
+                        .fails(25, "ASOF/LT JOIN cannot use designated timestamp as a join key");
+                assertQuery("SELECT m.id, s.id FROM m " + join + " JOIN s ON m.n = s.t AND m.x = s.t AND m.ts = s.u")
+                        .noLeakCheck()
+                        .fails(25, "ASOF/LT JOIN cannot use designated timestamp as a join key");
+            }
+        });
+    }
+
+    @Test
+    public void testJoinOnSlaveTimestampFullFatNotAllowed() throws Exception {
+        // The map of a full-fat join stores a key column in its key only, while the join reads the slave
+        // timestamp from the map value, so the join rejects a key on the slave timestamp, which the other
+        // algorithms read as any key column. A slave without random access gets the full-fat join without
+        // the setting.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t1 (id INT, x TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO t1 VALUES
+                        (1, '2024-01-01T00:00:01.000000Z', '2024-01-01T00:00:01.000000Z'),
+                        (2, '2024-01-01T00:00:01.500000Z', '2024-01-01T00:00:02.000000Z')
+                    """);
+            execute("CREATE TABLE t2 (id INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO t2 VALUES
+                        (10, '2024-01-01T00:00:00.500000Z'),
+                        (11, '2024-01-01T00:00:01.000000Z'),
+                        (12, '2024-01-01T00:00:01.500000Z')
+                    """);
+            final String union = "((SELECT * FROM t2 UNION ALL SELECT * FROM t2 WHERE 1 = 0) TIMESTAMP(ts)) t2";
+            for (String join : new String[]{"ASOF", "LT"}) {
+                final String query = "SELECT t1.id, t2.id FROM t1 " + join + " JOIN t2 ON t1.x = t2.ts";
+                assertQuery(query)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("ASOF".equals(join) ? "id\tid1\n1\t11\n2\t12\n" : "id\tid1\n1\tnull\n2\t12\n");
+                assertQuery(query)
+                        .noLeakCheck()
+                        .fullFatJoins()
+                        .fails(28, "ASOF/LT JOIN cannot use designated timestamp as a join key");
+                assertQuery("SELECT t1.id, t2.id FROM t1 " + join + " JOIN " + union + " ON t1.x = t2.ts")
+                        .noLeakCheck()
+                        .fails(28, "ASOF/LT JOIN cannot use designated timestamp as a join key");
+            }
+        });
+    }
+
+    @Test
+    public void testJoinOnSlaveTimestampSharedByMasterColumns() throws Exception {
+        // The designated timestamp of s pairs with two master columns of different types, or of two master
+        // tables. WHERE s.l > 0 drops the unmatched master rows, so the two columns filter m, or key the
+        // INNER join of y, and the join keeps one key, on s.ts, which it reads as any key column. Without
+        // the WHERE clause the join keeps both key pairs and rejects the slave timestamp at a key position,
+        // and so does the full-fat join with one key, whose map stores key columns in its key only. Rows
+        // checked with DuckDB.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (id INT, n TIMESTAMP_NS, x TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO m VALUES
+                        (1, '2024-01-01T00:00:01.000000000Z', '2024-01-01T00:00:01.000000Z', '2024-01-01T00:00:10.000000Z'),
+                        (2, '2024-01-01T00:00:02.000000000Z', '2024-01-01T00:00:02.000001Z', '2024-01-01T00:00:20.000000Z'),
+                        (3, '2024-01-01T00:00:03.000000000Z', '2024-01-01T00:00:03.000000Z', '2024-01-01T00:00:30.000000Z'),
+                        (4, NULL, NULL, '2024-01-01T00:00:40.000000Z'),
+                        (5, '2024-01-01T00:00:05.000000000Z', '2024-01-01T00:00:05.000000Z', '2024-01-01T00:00:50.000000Z')
+                    """);
+            execute("CREATE TABLE y AS (SELECT id, n FROM m)");
+            execute("CREATE TABLE s (id INT, l LONG, ts TIMESTAMP_NS) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO s VALUES
+                        (101, 1, '2024-01-01T00:00:01.000000000Z'),
+                        (103, 0, '2024-01-01T00:00:03.000000000Z'),
+                        (105, 1, '2024-01-01T00:00:05.000000000Z'),
+                        (106, 1, '2024-01-01T00:00:06.000000000Z')
+                    """);
+            final String expected = """
+                    id\tid1
+                    1\t101
+                    5\t105
+                    """;
+            final String oneTable = "SELECT m.id, s.id FROM m #JOIN s ON m.n = s.ts AND s.ts = m.x";
+            final String twoTables = "SELECT m.id, s.id FROM m JOIN y ON y.id = m.id #JOIN s ON s.ts = m.x AND s.ts = y.n";
+            for (String join : new String[]{"ASOF JOIN", "LT JOIN"}) {
+                assertQuery(oneTable.replace("#JOIN", join) + " WHERE s.l > 0")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining("filter: __timestamp_key_eq(")
+                        .returns(expected);
+                assertQuery(twoTables.replace("#JOIN", join) + " WHERE s.l > 0")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining("condition: y.n=m.x and y.id=m.id")
+                        .returns(expected);
+                assertQuery(oneTable.replace("#JOIN", join))
+                        .noLeakCheck()
+                        .fails(25, "ASOF/LT JOIN cannot use designated timestamp as a join key");
+                assertQuery(twoTables.replace("#JOIN", join))
+                        .noLeakCheck()
+                        .fails(47, "ASOF/LT JOIN cannot use designated timestamp as a join key");
+                assertQuery(oneTable.replace("#JOIN", join) + " WHERE s.l > 0")
+                        .noLeakCheck()
+                        .fullFatJoins()
+                        .fails(25, "ASOF/LT JOIN cannot use designated timestamp as a join key");
             }
         });
     }
@@ -6379,6 +9117,91 @@ public class AsOfJoinTest extends AbstractCairoTest {
         });
     }
 
+    // Picks from a small domain with NULLs, so equal values, different values and NULL = NULL all occur.
+    private static String sharedKeyValue(String type) {
+        final String value = switch (type) {
+            case "SYMBOL" -> "rnd_str('A', 'B', '\u00e9')";
+            case "INT" -> "rnd_int(1, 3, 0)";
+            case "LONG" -> "rnd_long(1, 3, 0)";
+            case "DOUBLE" -> "CASE WHEN rnd_boolean() THEN 1.5 WHEN rnd_boolean() THEN 0.0 ELSE -0.0 END";
+            case "STRING", "VARCHAR" -> "rnd_str('A', 'B', '\u00e9', '')";
+            default -> throw new IllegalArgumentException("unsupported key type: " + type);
+        };
+        return "(CASE WHEN rnd_int(0, 3, 0) = 0 THEN NULL ELSE " + value + " END)::" + type;
+    }
+
+    // Prints the query with its rows sorted, because a RIGHT JOIN does not define the order of its rows.
+    private static String sortedRows(String sql) throws SqlException {
+        printSql(sql);
+        final String[] lines = sink.toString().split("\n");
+        if (lines.length < 3) {
+            return sink.toString();
+        }
+        final String[] rows = Arrays.copyOfRange(lines, 1, lines.length);
+        Arrays.sort(rows);
+        return lines[0] + '\n' + String.join("\n", rows) + '\n';
+    }
+
+    // A SPLICE JOIN of t with p or pn of createMixedTimestampKeyTables() returns the rows of the right
+    // side, which all precede the rows of t, and then the ASOF rows of t.
+    private static String spliceRows(String right, String asOfRows) {
+        final String rightRows = "p".equals(right)
+                ? """
+                null\t10\t1970-01-01T00:00:00.000000Z
+                null\t11\t
+                null\t12\t1970-01-01T00:00:00.000001Z
+                null\t13\t9999-12-31T23:59:59.999999Z
+                """
+                : """
+                null\t20\t1970-01-01T00:00:00.000000000Z
+                null\t21\t
+                null\t22\t1970-01-01T00:00:00.000001000Z
+                null\t23\t1970-01-01T00:00:00.000001500Z
+                """;
+        final int header = asOfRows.indexOf('\n') + 1;
+        return asOfRows.substring(0, header) + rightRows + asOfRows.substring(header);
+    }
+
+    private static String symbolCaseVariant(String base, int mask) {
+        final char[] chars = base.toCharArray();
+        for (int i = 0; i < chars.length; i++) {
+            if (((mask >>> i) & 1) != 0) {
+                chars[i] = Character.toUpperCase(chars[i]);
+            }
+        }
+        return new String(chars);
+    }
+
+    private void assertWideJoinMatches(
+            String sql,
+            int expectedColCount,
+            int expectedRows,
+            int expectedMatched,
+            String... expectedPlanFragments
+    ) throws Exception {
+        assertQuery(sql).noLeakCheck().assertsPlanContaining(expectedPlanFragments);
+        try (
+                RecordCursorFactory factory = select(sql);
+                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+        ) {
+            Assert.assertEquals(expectedColCount, factory.getMetadata().getColumnCount());
+            final Record record = cursor.getRecord();
+            for (int pass = 0; pass < 2; pass++) {
+                cursor.toTop();
+                int rows = 0;
+                int matched = 0;
+                while (cursor.hasNext()) {
+                    rows++;
+                    if (record.getTimestamp(0) != Numbers.LONG_NULL) {
+                        matched++;
+                    }
+                }
+                Assert.assertEquals("pass=" + pass, expectedRows, rows);
+                Assert.assertEquals("pass=" + pass, expectedMatched, matched);
+            }
+        }
+    }
+
     private void assertAlgoAndResult(String queryBody, String hint, String expectedAlgo, String expectedResult) throws Exception {
         assertAlgoAndResult(queryBody, hint, expectedAlgo, expectedResult, false);
     }
@@ -6500,6 +9323,42 @@ public class AsOfJoinTest extends AbstractCairoTest {
                         """, leftTableTimestampType.getTypeName()));
     }
 
+    private void assertMixedTimestampKeyJoin(String query, String expected, CharSequence... planFragments) throws Exception {
+        assertQuery(query)
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .withPlanContaining(planFragments)
+                .returns(expected);
+    }
+
+    // Runs t ASOF JOIN right and t LT JOIN right on each algorithm that compares the keys with record
+    // copiers: the ASOF Fast, Dense and Light algorithms, ASOF with TOLERANCE and the joins over a
+    // filtered right side, and the full-fat joins, forced and over a UNION ALL, which read right.a back
+    // from the join map.
+    private void assertMixedTimestampKeyJoins(String right, String on, String expected, boolean hasSharedKey) throws Exception {
+        final String columns = "t.id, " + right + ".pid, " + right + ".a FROM t ";
+        final String filtered = "(SELECT * FROM " + right + " WHERE pid > 0) " + right;
+        final String union = "((SELECT * FROM " + right + " UNION ALL SELECT * FROM " + right + " WHERE 1 = 0) TIMESTAMP(ts)) " + right;
+        final String fast = hasSharedKey ? "sharedKeyCheck: true" : "AsOf Join Fast";
+        assertMixedTimestampKeyJoin("SELECT " + columns + "ASOF JOIN " + right + " ON " + on, expected, "AsOf Join Fast", fast);
+        assertMixedTimestampKeyJoin("SELECT /*+ asof_dense(t " + right + ") */ " + columns + "ASOF JOIN " + right + " ON " + on, expected, "AsOf Join Dense");
+        assertMixedTimestampKeyJoin("SELECT /*+ asof_linear(t " + right + ") */ " + columns + "ASOF JOIN " + right + " ON " + on, expected, "AsOf Join Light");
+        assertMixedTimestampKeyJoin("SELECT " + columns + "ASOF JOIN " + right + " ON " + on + " TOLERANCE 1h", expected, "AsOf Join Fast", fast);
+        assertMixedTimestampKeyJoin("SELECT " + columns + "ASOF JOIN " + filtered + " ON " + on, expected, "Filtered AsOf Join Fast", fast);
+        assertMixedTimestampKeyJoin("SELECT " + columns + "LT JOIN " + right + " ON " + on, expected, "Lt Join Light");
+        assertMixedTimestampKeyJoin("SELECT " + columns + "LT JOIN " + filtered + " ON " + on, expected, "Lt Join Light");
+        for (String join : new String[]{"ASOF", "LT"}) {
+            assertQuery("SELECT " + columns + join + " JOIN " + right + " ON " + on)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .fullFatJoins()
+                    .returns(expected);
+            assertMixedTimestampKeyJoin("SELECT " + columns + join + " JOIN " + union + " ON " + on, expected, "Union All");
+        }
+    }
+
     private void assertResultSetsMatch(String leftTable, String rightTable) throws Exception {
         final StringSink expectedSink = new StringSink();
         // equivalent of the below query, but uses slow factory
@@ -6509,6 +9368,114 @@ public class AsOfJoinTest extends AbstractCairoTest {
         printSql("select * from " + leftTable + " asof join " + rightTable + " on s", actualSink);
 
         TestUtils.assertEquals(expectedSink, actualSink);
+    }
+
+    private void assertAsOfAndLtSymbolKeyJoinVariants(
+            String onClause,
+            String expectedAsOf,
+            String expectedFilteredAsOf,
+            String expectedLt,
+            boolean hasSharedKeyCheck
+    ) throws Exception {
+        final String[] fastPlan = hasSharedKeyCheck
+                ? new String[]{"AsOf Join Fast", "symbolKeyJoin: true", "sharedKeyCheck: true"}
+                : new String[]{"AsOf Join Fast", "symbolKeyJoin: true"};
+        final String[] filteredFastPlan = hasSharedKeyCheck
+                ? new String[]{"Filtered AsOf Join Fast", "symbolKeyJoin: true", "sharedKeyCheck: true"}
+                : new String[]{"Filtered AsOf Join Fast", "symbolKeyJoin: true"};
+
+        assertQuery("SELECT m.id mid, s.id sid FROM m ASOF JOIN s ON " + onClause)
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .withPlanContaining(fastPlan)
+                .returns(expectedAsOf);
+        assertQuery("SELECT m.id mid, s.id sid FROM m ASOF JOIN (SELECT * FROM s WHERE px > 0) s ON " + onClause)
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .withPlanContaining(filteredFastPlan)
+                .returns(expectedFilteredAsOf);
+        assertQuery("SELECT m.id mid, s.id sid FROM m ASOF JOIN (SELECT id, a, b, c, k1, ts FROM s WHERE px > 0) s ON " + onClause)
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .withPlanContaining(filteredFastPlan)
+                .returns(expectedFilteredAsOf);
+        assertQuery("SELECT /*+ asof_linear(m s) */ m.id mid, s.id sid FROM m ASOF JOIN s ON " + onClause)
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .withPlanContaining("AsOf Join Light", "symbolKeyJoin: true")
+                .returns(expectedAsOf);
+        assertQuery("SELECT /*+ asof_dense(m s) */ m.id mid, s.id sid FROM m ASOF JOIN s ON " + onClause)
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .withPlanContaining("AsOf Join Dense", "symbolKeyJoin: true")
+                .returns(expectedAsOf);
+        assertQuery("SELECT m.id mid, s.id sid FROM m ASOF JOIN ((SELECT * FROM s UNION ALL SELECT * FROM s WHERE id < 0) TIMESTAMP(ts)) s ON " + onClause)
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .withPlanContaining("AsOf Join")
+                .returns(expectedAsOf);
+        assertQuery("SELECT m.id mid, s.id sid FROM m LT JOIN s ON " + onClause)
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .withPlanContaining("Lt Join Light", "symbolKeyJoin: true")
+                .returns(expectedLt);
+        assertQuery("SELECT m.id mid, s.id sid FROM m LT JOIN ((SELECT * FROM s UNION ALL SELECT * FROM s WHERE id < 0) TIMESTAMP(ts)) s ON " + onClause)
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .withPlanContaining("Lt Join")
+                .returns(expectedLt);
+    }
+
+    private void assertSharedTimestampKeyJoin(String query, String expected, boolean isUnfiltered, CharSequence... planFragments) throws Exception {
+        final QueryAssertion assertion = assertQuery(query)
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize(isUnfiltered)
+                .withPlanContaining(planFragments);
+        if (!isUnfiltered) {
+            assertion.withPlanNotContaining("sharedKeyCheck");
+        }
+        assertion.returns(expected);
+    }
+
+    // Runs m ASOF JOIN s and m LT JOIN s, aliased a and b, on each algorithm that compares the keys with
+    // record copiers: the ASOF Fast, Dense and Light algorithms, ASOF with TOLERANCE and the joins over a
+    // filtered s, and the full-fat joins, forced and over a UNION ALL. Without a WHERE clause each join
+    // keeps both key pairs, the Fast ones check that the two columns of m agree before they scan s, and
+    // the joins return a row for each row of m, so they know their size. The WHERE clauses drop the
+    // unmatched rows of m, so the given filter of the two columns filters m, and each join keeps one key.
+    private void assertSharedTimestampKeyJoins(String on, String where, String filter, String asOfRows, String ltRows) throws Exception {
+        final boolean isUnfiltered = where.isEmpty();
+        final String fastCheck = isUnfiltered ? "sharedKeyCheck: true" : filter;
+        final String check = isUnfiltered ? "Join" : filter;
+        final String filtered = "(SELECT * FROM s WHERE id > 0) b";
+        final String union = "((SELECT * FROM s UNION ALL SELECT * FROM s WHERE 1 = 0) TIMESTAMP(ts)) b";
+        assertSharedTimestampKeyJoin("SELECT a.id, b.id FROM m a ASOF JOIN s b ON " + on + where, asOfRows, isUnfiltered, "AsOf Join Fast", fastCheck);
+        assertSharedTimestampKeyJoin("SELECT /*+ asof_dense(a b) */ a.id, b.id FROM m a ASOF JOIN s b ON " + on + where, asOfRows, isUnfiltered, "AsOf Join Dense", check);
+        assertSharedTimestampKeyJoin("SELECT /*+ asof_linear(a b) */ a.id, b.id FROM m a ASOF JOIN s b ON " + on + where, asOfRows, isUnfiltered, "AsOf Join Light", check);
+        assertSharedTimestampKeyJoin("SELECT a.id, b.id FROM m a ASOF JOIN s b ON " + on + " TOLERANCE 1h" + where, asOfRows, isUnfiltered, "AsOf Join Fast", fastCheck);
+        assertSharedTimestampKeyJoin("SELECT a.id, b.id FROM m a ASOF JOIN " + filtered + " ON " + on + where, asOfRows, isUnfiltered, "Filtered AsOf Join Fast", fastCheck);
+        assertSharedTimestampKeyJoin("SELECT a.id, b.id FROM m a LT JOIN s b ON " + on + where, ltRows, isUnfiltered, "Lt Join Light", check);
+        assertSharedTimestampKeyJoin("SELECT a.id, b.id FROM m a LT JOIN " + filtered + " ON " + on + where, ltRows, isUnfiltered, "Lt Join Light", check);
+        for (String join : new String[]{"ASOF", "LT"}) {
+            final String rows = "ASOF".equals(join) ? asOfRows : ltRows;
+            assertQuery("SELECT a.id, b.id FROM m a " + join + " JOIN s b ON " + on + where)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize(isUnfiltered)
+                    .fullFatJoins()
+                    .withPlanContaining(check)
+                    .returns(rows);
+            assertSharedTimestampKeyJoin("SELECT a.id, b.id FROM m a " + join + " JOIN " + union + " ON " + on + where, rows, isUnfiltered, "Union All", check);
+        }
     }
 
     private void createBook() throws Exception {
@@ -6522,6 +9489,41 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     ('2024-01-01T00:00:02.000000Z', 'MSFT', 'sell', 'sell', 2),
                     ('2024-01-01T00:00:03.000000Z', 'IBM', 'buy', 'sell', 3),
                     ('2024-01-01T00:00:04.000000Z', 'AAPL', 'buy', 'buy', 4)
+                """);
+    }
+
+    // p.a holds 1970-01-01, NULL, 1 microsecond and 9999-12-31, a TIMESTAMP outside the TIMESTAMP_NS
+    // range, and the TIMESTAMP_NS pn.a holds 1970-01-01, NULL, 1,000 and 1,500 nanoseconds. Each row of
+    // t pairs a TIMESTAMP m with a TIMESTAMP_NS n: both NULL, both 1970-01-01, NULL next to 1970-01-01
+    // and the reverse, 1 microsecond in both units, 1 microsecond next to 1,500 nanoseconds, and
+    // 9999-12-31 next to the last TIMESTAMP_NS value. The right sides precede every row of t.
+    private void createMixedTimestampKeyTables() throws SqlException {
+        execute("CREATE TABLE p (pid INT, a TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts)");
+        execute("""
+                INSERT INTO p VALUES
+                    (10, 0::TIMESTAMP, '2024-01-01T00:00:00.000000Z'),
+                    (11, NULL, '2024-01-01T00:00:01.000000Z'),
+                    (12, 1::TIMESTAMP, '2024-01-01T00:00:02.000000Z'),
+                    (13, '9999-12-31T23:59:59.999999Z', '2024-01-01T00:00:03.000000Z')
+                """);
+        execute("CREATE TABLE pn (pid INT, a TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts)");
+        execute("""
+                INSERT INTO pn VALUES
+                    (20, 0::TIMESTAMP_NS, '2024-01-01T00:00:00.000000Z'),
+                    (21, NULL, '2024-01-01T00:00:01.000000Z'),
+                    (22, 1_000::TIMESTAMP_NS, '2024-01-01T00:00:02.000000Z'),
+                    (23, 1_500::TIMESTAMP_NS, '2024-01-01T00:00:03.000000Z')
+                """);
+        execute("CREATE TABLE t (id INT, m TIMESTAMP, n TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts)");
+        execute("""
+                INSERT INTO t VALUES
+                    (1, NULL, NULL, '2024-01-01T00:00:05.000000Z'),
+                    (2, 0::TIMESTAMP, 0::TIMESTAMP_NS, '2024-01-01T00:00:06.000000Z'),
+                    (3, NULL, 0::TIMESTAMP_NS, '2024-01-01T00:00:07.000000Z'),
+                    (4, 0::TIMESTAMP, NULL, '2024-01-01T00:00:08.000000Z'),
+                    (5, 1::TIMESTAMP, 1_000::TIMESTAMP_NS, '2024-01-01T00:00:09.000000Z'),
+                    (6, 1::TIMESTAMP, 1_500::TIMESTAMP_NS, '2024-01-01T00:00:10.000000Z'),
+                    (7, '9999-12-31T23:59:59.999999Z', '2262-04-11T23:47:16.854775807Z', '2024-01-01T00:00:11.000000Z')
                 """);
     }
 
@@ -6550,6 +9552,65 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     ('2024-01-01T00:00:01.000000Z', 'AAPL', 'NYSE', 11.0),
                     ('2024-01-01T00:00:04.000000Z', 'MSFT', 'NASDAQ', 21.0)
                 """);
+    }
+
+    // Rows 2, 3 and 5 of m match no row of s, and s row 30, which row 1 matches, has a NULL px.
+    private void createSharedKeyWhereTables() throws SqlException {
+        execute("CREATE TABLE m (id INT, s1 SYMBOL, s2 SYMBOL, ts TIMESTAMP) TIMESTAMP(ts)");
+        execute("""
+                INSERT INTO m VALUES
+                (1, 'A', 'A', 10::TIMESTAMP),
+                (2, 'A', 'B', 20::TIMESTAMP),
+                (3, 'B', NULL, 30::TIMESTAMP),
+                (4, NULL, NULL, 40::TIMESTAMP),
+                (5, 'C', 'C', 50::TIMESTAMP),
+                (6, 'B', 'B', 60::TIMESTAMP)
+                """);
+        execute("CREATE TABLE s (id INT, sym SYMBOL, px DOUBLE, flag BOOLEAN, ts TIMESTAMP) TIMESTAMP(ts)");
+        execute("""
+                INSERT INTO s VALUES
+                (10, 'A', 1.5, true, 1::TIMESTAMP),
+                (20, NULL, 2.5, false, 2::TIMESTAMP),
+                (30, 'A', NULL, true, 5::TIMESTAMP),
+                (40, 'B', 0.5, false, 6::TIMESTAMP)
+                """);
+    }
+
+    // Creates m, whose key column n equals its designated timestamp ts in every row but m 103, where the
+    // two hold the given times, and m 106, where n is NULL.
+    private void createSharedTimestampKeyMaster(String keyType, String timestampType, String n103, String ts103) throws SqlException {
+        execute("CREATE TABLE m (id INT, n " + keyType + ", ts " + timestampType + ") TIMESTAMP(ts)");
+        execute("""
+                INSERT INTO m VALUES
+                    (101, '2024-01-01T00:00:01.000000Z', '2024-01-01T00:00:01.000000Z'),
+                    (102, '2024-01-01T00:00:02.000000Z', '2024-01-01T00:00:02.000000Z'),
+                    (103, '%s', '%s'),
+                    (104, '2024-01-01T00:00:04.000000Z', '2024-01-01T00:00:04.000000Z'),
+                    (105, '2024-01-01T00:00:05.000000Z', '2024-01-01T00:00:05.000000Z'),
+                    (106, NULL, '2024-01-01T00:00:06.000000Z')
+                """.formatted(n103, ts103));
+    }
+
+    // Creates s, whose t pairs with two master columns. s 203 holds one unit of the key type past 3s and
+    // s 209 holds 3s, so each can match only one of two master columns that differ by that unit. s 204,
+    // the latest row of 4s, has l = 0, and of the rows of 5s, s 208 arrives at 5s and s 210 after it.
+    private void createSharedTimestampKeySlave(String keyType, String timestampType) throws SqlException {
+        final String afterThree = "TIMESTAMP_NS".equals(keyType) ? "2024-01-01T00:00:03.000000001Z" : "2024-01-01T00:00:03.000001Z";
+        execute("CREATE TABLE s (id INT, t " + keyType + ", l LONG, ts " + timestampType + ") TIMESTAMP(ts)");
+        execute("""
+                INSERT INTO s VALUES
+                    (201, '2024-01-01T00:00:01.000000Z', 1, '2024-01-01T00:00:00.500000Z'),
+                    (202, '2024-01-01T00:00:02.000000Z', 1, '2024-01-01T00:00:01.500000Z'),
+                    (203, '%s', 1, '2024-01-01T00:00:02.500000Z'),
+                    (209, '2024-01-01T00:00:03.000000Z', 1, '2024-01-01T00:00:02.600000Z'),
+                    (205, '2024-01-01T00:00:04.000000Z', 1, '2024-01-01T00:00:03.400000Z'),
+                    (204, '2024-01-01T00:00:04.000000Z', 0, '2024-01-01T00:00:03.500000Z'),
+                    (206, '2024-01-01T00:00:05.000000Z', 1, '2024-01-01T00:00:04.100000Z'),
+                    (207, '2024-01-01T00:00:05.000000Z', 1, '2024-01-01T00:00:04.500000Z'),
+                    (208, '2024-01-01T00:00:05.000000Z', 1, '2024-01-01T00:00:05.000000Z'),
+                    (210, '2024-01-01T00:00:05.000000Z', 1, '2024-01-01T00:00:05.500000Z'),
+                    (211, NULL, 1, '2024-01-01T00:00:05.700000Z')
+                """.formatted(afterThree));
     }
 
     private @NotNull String getString(String format) {

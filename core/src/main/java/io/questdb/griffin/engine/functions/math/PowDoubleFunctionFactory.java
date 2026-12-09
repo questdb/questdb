@@ -55,8 +55,8 @@ public class PowDoubleFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public int getComplexity() {
-            return Function.addComplexity(4, Function.addComplexity(getLeft().getComplexity(), getRight().getComplexity()));
+        public int getOwnComplexity() {
+            return 4;
         }
 
         @Override

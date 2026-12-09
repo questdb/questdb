@@ -69,8 +69,12 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
     // Per-sub-frame start offset into the run's rows list, with a trailing total (size subFrameCount + 1).
     private final LongList subFrameRowOffsets = new LongList();
     private int errno = CairoException.NON_CRITICAL;
+    private int errorFrameIndex = -1;
     private byte errorKind = AsyncQueryErrorKind.KIND_NONE;
     private int errorMessagePosition;
+    // Highest sub-frame index in this run for which AsyncFilterFanOut.countRows() replaced
+    // filteredRows with (row, rowFanOut) pairs, or -1 when no reducer counted a sub-frame.
+    private int fanOutCountedMaxFrameIndex = -1;
     private long filteredRowCount;
     // Global frame index of this run's first sub-frame.
     private int firstFrameIndex;
@@ -85,6 +89,7 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
     // and the collecting cursor must not read filteredRows: a filtered TYPE_HORIZON_JOIN reducer
     // still fills it with the filtered row indexes.
     private boolean isCountOnly;
+    private boolean isDeferredError;
     private boolean isOutOfMemory;
     // Number of sub-frames in this run (>= 1). A native frame or an unsplit parquet row group is 1.
     private int subFrameCount;
@@ -255,8 +260,22 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
         return taskType;
     }
 
+    /**
+     * Returns true when a speculative per-row evaluation error was deferred onto the sub-frame
+     * currently presented by {@link #positionAtSubFrame(int)}. The collector must consume the
+     * valid rows collected ahead of the failing row first and throw only if the query still needs
+     * rows past them.
+     */
+    public boolean hasDeferredFrameError() {
+        return isDeferredError && errorFrameIndex == frameIndex;
+    }
+
     public boolean hasError() {
         return !errorMsg.isEmpty();
+    }
+
+    public boolean hasImmediateError() {
+        return hasError() && !isDeferredError;
     }
 
     public boolean isCancelled() {
@@ -267,12 +286,28 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
         return isCountOnly;
     }
 
+    /**
+     * Returns true when a reducer replaced the current sub-frame's {@link #getFilteredRows()} with
+     * {@code (row, rowFanOut)} pairs via {@code AsyncFilterFanOut.countRows()}.
+     */
+    public boolean isFanOutCounted() {
+        return frameIndex <= fanOutCountedMaxFrameIndex;
+    }
+
     public boolean isOutOfMemory() {
         return isOutOfMemory;
     }
 
     public boolean isParquetFrame() {
         return frameSequence.getPageFrameAddressCache().getFrameFormat(frameIndex) == PartitionFormat.PARQUET;
+    }
+
+    /**
+     * Records that {@link #getFilteredRows()} for the current sub-frame holds counted
+     * {@code (row, rowFanOut)} pairs rather than raw filtered row indexes.
+     */
+    public void markFanOutCounted() {
+        fanOutCountedMaxFrameIndex = frameIndex;
     }
 
     public void of(PageFrameSequence<?> frameSequence, int taskIndex, boolean countOnly) {
@@ -305,10 +340,13 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
         subFrameRowOffsets.clear();
         filteredRowCount = 0;
         errorMsg.clear();
+        errorFrameIndex = -1;
         errorMessagePosition = 0;
+        fanOutCountedMaxFrameIndex = -1;
         errno = CairoException.NON_CRITICAL;
         errorKind = AsyncQueryErrorKind.KIND_NONE;
         interruptionReason = SqlExecutionCircuitBreaker.STATE_OK;
+        isDeferredError = false;
         isOutOfMemory = false;
     }
 
@@ -424,11 +462,34 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
                 accumulatedRows.addAll(filteredRows);
             }
             accumulatedLen += filteredRows.size();
+            if (isDeferredError) {
+                // Any subsequent sub-frames in this run lie past the failing row and can never be
+                // reached: either earlier rows satisfy the LIMIT, or this deferred error throws.
+                break;
+            }
         }
         subFrameRowOffsets.add(accumulatedLen);
     }
 
+    /**
+     * Records a speculative per-row evaluation error on the current sub-frame without cancelling
+     * the owning sequence. Valid rows evaluated ahead of the failing row remain in
+     * {@link #getFilteredRows()} so the collector can check whether the LIMIT was already reached
+     * before deciding to throw via {@link #buildError()}.
+     */
+    public void setDeferredError(Throwable th) {
+        setErrorMsg(th);
+        isDeferredError = true;
+    }
+
     public void setErrorMsg(Throwable th) {
+        errorMsg.clear();
+        errorFrameIndex = frameIndex;
+        errorMessagePosition = 0;
+        errno = CairoException.NON_CRITICAL;
+        interruptionReason = SqlExecutionCircuitBreaker.STATE_OK;
+        isDeferredError = false;
+        isOutOfMemory = false;
         if (th instanceof FlyweightMessageContainer fmc) {
             errorMsg.put(fmc.getFlyweightMessage());
             errorMessagePosition = fmc.getPosition();
@@ -460,10 +521,12 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
 
     void collected(boolean forceCollect) {
         final long taskCount = frameSequence.getTaskCount();
+        final boolean isReadyToDispatch = frameSequence.isReadyToDispatch();
 
         // tasks are published in ascending order, so when we see the last task index
-        // we free up the remaining resources
-        if (taskIndex + 1 == taskCount) {
+        // we free up the remaining resources. Before prepareForDispatch() has listed
+        // every frame (lazy local prefix), taskCount only counts frames pulled so far.
+        if (isReadyToDispatch && taskIndex + 1 == taskCount) {
             frameSequence.markAsDone();
         }
 
@@ -474,7 +537,7 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
         // What we are avoiding here is resetting capacity on 1000 tasks given our queue size
         // is 32 items. If our particular producer resizes queue items to 10x of the initial size
         // we let these sizes stick until produce starts to wind down.
-        if (forceCollect || taskIndex >= taskCount - frameQueueCapacity) {
+        if (forceCollect || (isReadyToDispatch && taskIndex >= taskCount - frameQueueCapacity)) {
             clear();
         } else {
             // Never keep parquet buffers around to avoid OOM even if there is an ongoing query.
