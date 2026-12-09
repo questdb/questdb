@@ -40,9 +40,12 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.join.HashJoinPayloadSource;
 import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
+import io.questdb.griffin.engine.table.ExtraNullColumnCursorFactory;
 import io.questdb.griffin.engine.table.HashJoinBuildFrames;
 import io.questdb.griffin.engine.table.HashJoinBuildStage;
 import io.questdb.griffin.engine.table.HashJoinInput;
+import io.questdb.griffin.engine.table.RuntimeConstGateRecordCursorFactory;
+import io.questdb.griffin.engine.table.SelectedRecordCursorFactory;
 import io.questdb.griffin.engine.table.parquet.ParquetCompression;
 import io.questdb.griffin.engine.table.parquet.ParquetVersion;
 import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
@@ -184,6 +187,333 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
             // lives.
             assertParallelHashJoin("SELECT t.v, lv.y FROM t LEFT JOIN lv ON t.k = lv.k AND lv.vc <> t.note", sqlExecutionContext);
             assertParallelHashJoin("SELECT t.v, lv.y FROM t LEFT JOIN lv ON t.k = lv.k WHERE lv.vc = t.note", sqlExecutionContext);
+        });
+    }
+
+    @Test
+    public void testWrappedLiveViewBuild() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            execute("CREATE TABLE base (ts TIMESTAMP, k INT, vc VARCHAR, y DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS SELECT ts, k, vc, y, " +
+                    "sum(y) OVER (PARTITION BY k ORDER BY ts ROWS BETWEEN 10 PRECEDING AND CURRENT ROW) sy FROM base");
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                execute("INSERT INTO base VALUES ('2024-01-01T00:00:00.000000Z', 1, 'n1', 1.0), ('2024-01-01T00:00:30.000000Z', 2, 'n2', 2.0), " +
+                        "('2024-01-01T00:01:00.000000Z', 1, NULL, 3.0), ('2024-01-01T00:01:30.000000Z', 3, '', 4.0)");
+                drainWalQueue();
+                //noinspection StatementWithEmptyBody
+                for (int i = 0; i < 64 && job.run(); i++) {
+                }
+                drainWalQueue();
+            }
+            // Wrapped LiveView (Selected over LiveView): getBaseFactory() walk reaches LiveView
+            // (null tableToken, null base) and returns false, keeping Async Hash Join.
+            assertParallelHashJoinWithWrapper(
+                    "SELECT t.v, v.y FROM t LEFT JOIN (SELECT k AS dk, vc, y FROM lv) v ON t.k = v.dk AND v.vc <> t.note",
+                    "SelectedRecord",
+                    SelectedRecordCursorFactory.class
+            );
+            assertParallelHashJoinWithWrapper(
+                    "SELECT t.v, v.y FROM t LEFT JOIN (SELECT k AS dk, vc, y FROM lv) v ON t.k = v.dk WHERE v.vc = t.note",
+                    "SelectedRecord",
+                    SelectedRecordCursorFactory.class
+            );
+        });
+    }
+
+    @Test
+    public void testWrappedParquetBuildFallbacks() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            sqlExecutionContext.changePageFrameSizes(5, 5);
+
+            // 1. Column-aliasing subquery over dn, dp, read_parquet('d.parquet'): all 4 var-size
+            // types fall back to the ordinary plan for Parquet builds, while fixed-size predicates
+            // and probe-only var-size predicates keep Async Hash Join.
+            for (String build : new String[]{"dn", "dp", "read_parquet('d.parquet')"}) {
+                final boolean isParquet = !build.equals("dn");
+                final String aliased = "(SELECT k AS dk, w, str, vc, bin, arr, dts FROM " + build + ") d";
+                for (String predicate : VAR_SIZE_PREDICATES) {
+                    for (String sql : new String[]{
+                            "SELECT t.v, d.w FROM t LEFT JOIN " + aliased + " ON t.k = d.dk AND " + predicate,
+                            "SELECT t.v, d.w, d.vc FROM t LEFT JOIN " + aliased + " ON t.k = d.dk WHERE " + predicate,
+                    }) {
+                        if (isParquet) {
+                            assertOrdinaryPlanWithWrapper(sql, "SelectedRecord", SelectedRecordCursorFactory.class);
+                        } else {
+                            assertParallelHashJoinWithWrapper(sql, "SelectedRecord", SelectedRecordCursorFactory.class);
+                        }
+                    }
+                }
+                for (String predicate : FIXED_SIZE_PREDICATES) {
+                    assertParallelHashJoinWithWrapper(
+                            "SELECT t.v, d.w, d.str, d.vc, d.bin, d.arr FROM t LEFT JOIN " + aliased + " ON t.k = d.dk AND " + predicate,
+                            "SelectedRecord",
+                            SelectedRecordCursorFactory.class
+                    );
+                    assertParallelHashJoinWithWrapper(
+                            "SELECT t.v, d.str, d.vc FROM t LEFT JOIN " + aliased + " ON t.k = d.dk WHERE " + predicate,
+                            "SelectedRecord",
+                            SelectedRecordCursorFactory.class
+                    );
+                }
+                assertParallelHashJoinWithWrapper(
+                        "SELECT t.v, d.vc FROM t LEFT JOIN " + aliased + " ON t.k = d.dk AND length(t.note) > d.w % 5",
+                        "SelectedRecord",
+                        SelectedRecordCursorFactory.class
+                );
+
+                // 2. Column-duplicating subquery: equality, IS NULL, and INNER JOIN cross-table WHERE.
+                final String duplicated = "(SELECT k, k AS k2, w, vc FROM " + build + ") d";
+                for (String sql : new String[]{
+                        "SELECT t.v, d.k2, d.vc FROM t LEFT JOIN " + duplicated + " ON t.k = d.k WHERE d.vc = 'n1'",
+                        "SELECT t.v, d.k2, d.vc FROM t LEFT JOIN " + duplicated + " ON t.k = d.k WHERE d.vc IS NULL",
+                        "SELECT t.v, d.k2, d.vc FROM t JOIN " + duplicated + " ON t.k = d.k WHERE d.vc <> t.note",
+                }) {
+                    if (isParquet) {
+                        assertOrdinaryPlanWithWrapper(sql, "SelectedRecord", SelectedRecordCursorFactory.class);
+                    } else {
+                        assertParallelHashJoinWithWrapper(sql, "SelectedRecord", SelectedRecordCursorFactory.class);
+                    }
+                }
+                assertParallelHashJoinWithWrapper(
+                        "SELECT t.v, d.k2, d.vc FROM t LEFT JOIN " + duplicated + " ON t.k = d.k AND d.w > t.v",
+                        "SelectedRecord",
+                        SelectedRecordCursorFactory.class
+                );
+
+                // 3. Single and chained CTEs (nested SelectedRecordCursorFactory).
+                final String singleCte = "WITH v AS (SELECT k AS dk, w, vc FROM " + build + ") "
+                        + "SELECT t.v, v.vc FROM t LEFT JOIN v ON t.k = v.dk WHERE v.vc <> t.note";
+                final String chainedCte = "WITH v1 AS (SELECT k AS dk1, w, vc FROM " + build + "), "
+                        + "v2 AS (SELECT dk1 AS dk, w, vc FROM v1) "
+                        + "SELECT t.v, v2.vc FROM t LEFT JOIN v2 ON t.k = v2.dk AND v2.vc <> t.note";
+                final String chainedCteFixed = "WITH v1 AS (SELECT k AS dk1, w, vc FROM " + build + "), "
+                        + "v2 AS (SELECT dk1 AS dk, w, vc FROM v1) "
+                        + "SELECT t.v, v2.vc FROM t LEFT JOIN v2 ON t.k = v2.dk AND v2.w > t.v";
+                if (isParquet) {
+                    assertOrdinaryPlanWithWrapper(singleCte, "SelectedRecord", SelectedRecordCursorFactory.class);
+                    assertOrdinaryPlanWithWrapper(chainedCte, "SelectedRecord", SelectedRecordCursorFactory.class);
+                } else {
+                    assertParallelHashJoinWithWrapper(singleCte, "SelectedRecord", SelectedRecordCursorFactory.class);
+                    assertParallelHashJoinWithWrapper(chainedCte, "SelectedRecord", SelectedRecordCursorFactory.class);
+                }
+                assertParallelHashJoinWithWrapper(chainedCteFixed, "SelectedRecord", SelectedRecordCursorFactory.class);
+
+                // 4. Stolen filter over wrapped build: predicate references both the spliced NULL
+                // column sw and w, so SqlOptimiser cannot push it below ExtraNullColumnRecord and
+                // AsyncFiltered sits directly above SelectedRecord(ExtraNullColumn).
+                // Note: WINDOW JOIN requires a designated timestamp, so this covers dn and dp.
+                if (!build.startsWith("read_parquet")) {
+                    final String filteredWrapped = "SELECT t.v, d.vc, d.sw FROM t LEFT JOIN "
+                            + "(SELECT * FROM (SELECT s.k AS dk, s.w, s.vc, sum(e.w) sw FROM " + build
+                            + " s WINDOW JOIN dn e ON false RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW) WHERE coalesce(sw, w) > 5) d "
+                            + "ON t.k = d.dk AND d.vc <> t.note";
+                    final String filteredWrappedFixed = "SELECT t.v, d.vc, d.sw FROM t LEFT JOIN "
+                            + "(SELECT * FROM (SELECT s.k AS dk, s.w, s.vc, sum(e.w) sw FROM " + build
+                            + " s WINDOW JOIN dn e ON false RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW) WHERE coalesce(sw, w) > 5) d "
+                            + "ON t.k = d.dk AND d.w > t.v";
+                    if (isParquet) {
+                        assertOrdinaryPlanWithWrapper(filteredWrapped, "ExtraNullColumnRecord", ExtraNullColumnCursorFactory.class);
+                        assertWrapperPresent(filteredWrapped, "SelectedRecord", SelectedRecordCursorFactory.class);
+                    } else {
+                        final String plan = assertParallelHashJoinWithWrapper(filteredWrapped, "ExtraNullColumnRecord", ExtraNullColumnCursorFactory.class);
+                        Assert.assertTrue(filteredWrapped + "\nmissing buildFilter in:\n" + plan, plan.contains("buildFilter:"));
+                        assertWrapperPresent(filteredWrapped, "SelectedRecord", SelectedRecordCursorFactory.class);
+                    }
+                    final String fixedPlan = assertParallelHashJoinWithWrapper(filteredWrappedFixed, "ExtraNullColumnRecord", ExtraNullColumnCursorFactory.class);
+                    Assert.assertTrue(filteredWrappedFixed + "\nmissing buildFilter in:\n" + fixedPlan, fixedPlan.contains("buildFilter:"));
+                    assertWrapperPresent(filteredWrappedFixed, "SelectedRecord", SelectedRecordCursorFactory.class);
+                }
+            }
+
+            // 5. CREATE VIEW over dp (Parquet) and dn (native).
+            execute("CREATE VIEW vp AS SELECT k AS dk, w, str, vc, bin, arr FROM dp");
+            execute("CREATE VIEW vn AS SELECT k AS dk, w, str, vc, bin, arr FROM dn");
+            for (String view : new String[]{"vn", "vp"}) {
+                final boolean isParquet = view.equals("vp");
+                for (String sql : new String[]{
+                        "SELECT t.v, v.vc FROM t LEFT JOIN " + view + " v ON t.k = v.dk WHERE v.vc = 'n1'",
+                        "SELECT t.v, v.vc FROM t LEFT JOIN " + view + " v ON t.k = v.dk WHERE v.vc IS NULL",
+                        "SELECT t.v, v.vc FROM t LEFT JOIN " + view + " v ON t.k = v.dk AND v.vc <> t.note",
+                        "SELECT t.v, v.vc FROM t JOIN " + view + " v ON t.k = v.dk WHERE v.vc <> t.note",
+                }) {
+                    if (isParquet) {
+                        assertOrdinaryPlanWithWrapper(sql, "SelectedRecord", SelectedRecordCursorFactory.class);
+                    } else {
+                        assertParallelHashJoinWithWrapper(sql, "SelectedRecord", SelectedRecordCursorFactory.class);
+                    }
+                }
+                assertParallelHashJoinWithWrapper(
+                        "SELECT t.v, v.vc FROM t LEFT JOIN " + view + " v ON t.k = v.dk AND v.w > t.v",
+                        "SelectedRecord",
+                        SelectedRecordCursorFactory.class
+                );
+            }
+
+            // 6. RuntimeConstGateRecordCursorFactory over read_parquet(), Selected(read_parquet()),
+            // Selected(dp), and Selected(dn).
+            final String gatedReadParquet = "(SELECT * FROM read_parquet('d.parquet') WHERE (SELECT true)) d";
+            assertOrdinaryPlanWithWrapper(
+                    "SELECT t.v, d.vc FROM t LEFT JOIN " + gatedReadParquet + " ON t.k = d.k AND d.vc <> t.note",
+                    "Filter",
+                    RuntimeConstGateRecordCursorFactory.class
+            );
+            assertOrdinaryPlanWithWrapper(
+                    "SELECT t.v, d.vc FROM t LEFT JOIN " + gatedReadParquet + " ON t.k = d.k WHERE d.vc = 'n1'",
+                    "Filter",
+                    RuntimeConstGateRecordCursorFactory.class
+            );
+            assertParallelHashJoinWithWrapper(
+                    "SELECT t.v, d.vc FROM t LEFT JOIN " + gatedReadParquet + " ON t.k = d.k AND d.w > t.v",
+                    "Filter",
+                    RuntimeConstGateRecordCursorFactory.class
+            );
+
+            for (String source : new String[]{"dn", "dp", "read_parquet('d.parquet')"}) {
+                final boolean isParquet = !source.equals("dn");
+                final String gatedSelected = "(SELECT * FROM (SELECT k AS dk, w, vc FROM " + source + ") WHERE (SELECT true)) d";
+                final String varSql = "SELECT t.v, d.vc FROM t LEFT JOIN " + gatedSelected + " ON t.k = d.dk AND d.vc <> t.note";
+                final String fixedSql = "SELECT t.v, d.vc FROM t LEFT JOIN " + gatedSelected + " ON t.k = d.dk AND d.w > t.v";
+                if (isParquet) {
+                    assertOrdinaryPlanWithWrapper(varSql, "Filter", RuntimeConstGateRecordCursorFactory.class);
+                    assertWrapperPresent(varSql, "SelectedRecord", SelectedRecordCursorFactory.class);
+                } else {
+                    assertParallelHashJoinWithWrapper(varSql, "Filter", RuntimeConstGateRecordCursorFactory.class);
+                    assertWrapperPresent(varSql, "SelectedRecord", SelectedRecordCursorFactory.class);
+                }
+                assertParallelHashJoinWithWrapper(fixedSql, "Filter", RuntimeConstGateRecordCursorFactory.class);
+                assertWrapperPresent(fixedSql, "SelectedRecord", SelectedRecordCursorFactory.class);
+            }
+
+            // 7. ExtraNullColumnCursorFactory via collapsed WINDOW JOIN over dp (Parquet) and dn (native).
+            for (String table : new String[]{"dn", "dp"}) {
+                final boolean isParquet = table.equals("dp");
+                final String extraNull = "(SELECT s.k, s.w, s.vc, sum(e.w) sw FROM " + table
+                        + " s WINDOW JOIN dn e ON false RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW) d";
+                final String varSql = "SELECT t.v, d.vc, d.sw FROM t LEFT JOIN " + extraNull + " ON t.k = d.k AND d.vc <> t.note";
+                final String fixedSql = "SELECT t.v, d.vc, d.sw FROM t LEFT JOIN " + extraNull + " ON t.k = d.k AND d.w > t.v";
+                if (isParquet) {
+                    assertOrdinaryPlanWithWrapper(varSql, "ExtraNullColumnRecord", ExtraNullColumnCursorFactory.class);
+                } else {
+                    assertParallelHashJoinWithWrapper(varSql, "ExtraNullColumnRecord", ExtraNullColumnCursorFactory.class);
+                }
+                assertParallelHashJoinWithWrapper(fixedSql, "ExtraNullColumnRecord", ExtraNullColumnCursorFactory.class);
+            }
+        });
+    }
+
+    @Test
+    public void testWrappedParquetLaterJoinAndSwappedStack() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            sqlExecutionContext.changePageFrameSizes(5, 5);
+
+            // 1. 3-table later join reading earlier wrapped Parquet build's var-size column.
+            for (String build : new String[]{"dn", "dp", "read_parquet('d.parquet')"}) {
+                final int stageCount = build.equals("dn") ? 2 : 1;
+                final String cte = "WITH v AS (SELECT k AS dk, w, str, vc, arr FROM " + build + ") ";
+                assertLaterJoinWithWrapper(
+                        cte + "SELECT t.v, v.w, e.w ew FROM t LEFT JOIN v ON t.k = v.dk "
+                                + "LEFT JOIN dn e ON t.lk = e.k AND length(v.vc) < e.w + t.v",
+                        stageCount, false, "SelectedRecord", SelectedRecordCursorFactory.class
+                );
+                assertLaterJoinWithWrapper(
+                        cte + "SELECT t.v, v.w, e.w ew FROM t LEFT JOIN v ON t.k = v.dk "
+                                + "LEFT JOIN dn e ON t.lk = e.k WHERE length(v.str) > e.w % 7",
+                        stageCount, false, "SelectedRecord", SelectedRecordCursorFactory.class
+                );
+                assertLaterJoinWithWrapper(
+                        cte + "SELECT t.v, v.w, e.w ew FROM t LEFT JOIN v ON t.k = v.dk "
+                                + "JOIN dn e ON t.lk = e.k WHERE v.arr[1] <> e.w % 3",
+                        stageCount, false, "SelectedRecord", SelectedRecordCursorFactory.class
+                );
+                assertLaterJoinWithWrapper(
+                        cte + "SELECT t.v, v.w, v.vc, e.w ew FROM t LEFT JOIN v ON t.k = v.dk "
+                                + "LEFT JOIN dn e ON t.lk = e.k AND v.w < e.w + t.v",
+                        2, false, "SelectedRecord", SelectedRecordCursorFactory.class
+                );
+            }
+            // Later join's own wrapped Parquet build keeps it out of the operator.
+            assertLaterJoinWithWrapper(
+                    "SELECT t.v, d.w, e.w ew FROM t LEFT JOIN dn d ON t.k = d.k "
+                            + "LEFT JOIN (SELECT k AS dk, w, bin FROM dp) e ON t.lk = e.dk AND length(e.bin) <> t.v % 3",
+                    1, false, "SelectedRecord", SelectedRecordCursorFactory.class
+            );
+
+            // 2. Swapped 2-table and 3-table star join over aliased Parquet view and CTE.
+            for (String l : new String[]{"ln", "lp"}) {
+                execute("CREATE TABLE " + l + " AS (" +
+                        "SELECT (x % 4)::INT k, (x % 3)::LONG lk, 'str' || (x % 3) str, ('vc' || (x % 4))::VARCHAR vc, x v, " +
+                        "timestamp_sequence('2024-01-01', 900_000_000) ts FROM long_sequence(12)) TIMESTAMP(ts) PARTITION BY HOUR");
+            }
+            execute("ALTER TABLE lp CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-01T02'");
+            execute("CREATE VIEW vln AS SELECT k AS dk, lk AS dlk, str, vc, v FROM ln");
+            execute("CREATE VIEW vlp AS SELECT k AS dk, lk AS dlk, str, vc, v FROM lp");
+            execute("CREATE TABLE r AS (SELECT (x % 5)::INT k, x w FROM long_sequence(40))");
+            execute("CREATE TABLE e AS (SELECT ('vc' || (x % 3))::VARCHAR vc, 'str' || (x % 2) str, x::LONG lk, x * 100 ew FROM long_sequence(4))");
+
+            for (String view : new String[]{"vln", "vlp"}) {
+                final boolean isParquet = view.equals("vlp");
+                final String first = "SELECT l.v, r.w, e.ew FROM " + view + " l JOIN r ON l.dk = r.k ";
+                assertLaterJoinWithWrapper(first + "JOIN e ON l.vc = e.vc", isParquet ? 1 : 2, true, "SelectedRecord", SelectedRecordCursorFactory.class);
+                assertLaterJoinWithWrapper(first + "LEFT JOIN e ON l.str = e.str", isParquet ? 1 : 2, true, "SelectedRecord", SelectedRecordCursorFactory.class);
+                assertLaterJoinWithWrapper(first + "LEFT JOIN e ON l.dlk = e.lk AND e.vc <> l.vc", isParquet ? 1 : 2, true, "SelectedRecord", SelectedRecordCursorFactory.class);
+                assertLaterJoinWithWrapper(first + "JOIN e ON l.dlk = e.lk WHERE length(l.str) > e.ew % 7", isParquet ? 1 : 2, true, "SelectedRecord", SelectedRecordCursorFactory.class);
+                assertLaterJoinWithWrapper(first + "JOIN e ON l.dlk = e.lk", 2, true, "SelectedRecord", SelectedRecordCursorFactory.class);
+                assertLaterJoinWithWrapper(first + "LEFT JOIN e ON l.dlk = e.lk AND e.ew > l.v", 2, true, "SelectedRecord", SelectedRecordCursorFactory.class);
+
+                final String postFiltered = "SELECT l.v, r.w FROM " + view + " l JOIN r ON l.dk = r.k WHERE length(l.vc) > r.w % 4";
+                if (isParquet) {
+                    assertOrdinaryPlanWithWrapper(postFiltered, "SelectedRecord", SelectedRecordCursorFactory.class);
+                } else {
+                    assertParallelHashJoinWithWrapper(postFiltered, "SelectedRecord", SelectedRecordCursorFactory.class);
+                    assertSwapped(postFiltered, 1);
+                }
+            }
+
+            // CTE over lp in swapped 3-table star join.
+            assertLaterJoinWithWrapper(
+                    "WITH l AS (SELECT k AS dk, lk AS dlk, str, vc, v FROM lp) "
+                            + "SELECT l.v, r.w, e.ew FROM l JOIN r ON l.dk = r.k JOIN e ON l.vc = e.vc",
+                    1, true, "SelectedRecord", SelectedRecordCursorFactory.class
+            );
+        });
+    }
+
+    @Test
+    public void testWrappedParquetViewRedefinitionAndAlterToNative() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            sqlExecutionContext.changePageFrameSizes(5, 5);
+            execute("CREATE VIEW vp AS SELECT k AS dk, w, vc FROM dp");
+
+            final String viewSql = "SELECT t.v, v.vc FROM t LEFT JOIN vp v ON t.k = v.dk WHERE v.vc = 'n1'";
+            final String cteSql = "WITH v AS (SELECT k AS dk, w, vc FROM dp) "
+                    + "SELECT t.v, v.vc FROM t LEFT JOIN v ON t.k = v.dk AND v.vc <> t.note";
+
+            // Parquet partitions present -> ordinary plan.
+            assertOrdinaryPlanWithWrapper(viewSql, "SelectedRecord", SelectedRecordCursorFactory.class);
+            assertOrdinaryPlanWithWrapper(cteSql, "SelectedRecord", SelectedRecordCursorFactory.class);
+
+            // Convert all Parquet partitions to native -> recompiled queries now run Async Hash Join.
+            execute("ALTER TABLE dp CONVERT PARTITION TO NATIVE WHERE dts < '2024-01-03'");
+            assertParallelHashJoinWithWrapper(viewSql, "SelectedRecord", SelectedRecordCursorFactory.class);
+            assertParallelHashJoinWithWrapper(cteSql, "SelectedRecord", SelectedRecordCursorFactory.class);
+
+            // Convert back to Parquet -> recompiled queries fall back to ordinary plan again.
+            execute("ALTER TABLE dp CONVERT PARTITION TO PARQUET WHERE dts < '2024-01-03'");
+            assertOrdinaryPlanWithWrapper(viewSql, "SelectedRecord", SelectedRecordCursorFactory.class);
+            assertOrdinaryPlanWithWrapper(cteSql, "SelectedRecord", SelectedRecordCursorFactory.class);
+
+            // RuntimeConstGate evaluating false over read_parquet() (empty gated build) still falls
+            // back to ordinary plan and returns exact rows with no leak.
+            assertOrdinaryPlanWithWrapper(
+                    "SELECT t.v, d.vc FROM t LEFT JOIN (SELECT * FROM read_parquet('d.parquet') WHERE (SELECT false)) d "
+                            + "ON t.k = d.k AND d.vc <> t.note",
+                    "Filter",
+                    RuntimeConstGateRecordCursorFactory.class
+            );
         });
     }
 
@@ -914,6 +1244,52 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
             }
         }
         return false;
+    }
+
+    private static <T extends RecordCursorFactory> void assertLaterJoinWithWrapper(
+            String sql,
+            int stageCount,
+            boolean isSwapped,
+            String wrapperNode,
+            Class<T> wrapperClass
+    ) throws SqlException {
+        assertLaterJoin(sql, stageCount, isSwapped);
+        assertWrapperPresent(sql, wrapperNode, wrapperClass);
+    }
+
+    private static <T extends RecordCursorFactory> void assertOrdinaryPlanWithWrapper(
+            String sql,
+            String wrapperNode,
+            Class<T> wrapperClass
+    ) throws SqlException {
+        assertWrapperPresent(sql, wrapperNode, wrapperClass);
+        assertOrdinaryPlan(sql, sqlExecutionContext);
+    }
+
+    private static <T extends RecordCursorFactory> String assertParallelHashJoinWithWrapper(
+            String sql,
+            String wrapperNode,
+            Class<T> wrapperClass
+    ) throws SqlException {
+        final String plan = assertParallelHashJoin(sql, sqlExecutionContext);
+        Assert.assertTrue(sql + "\nmissing " + wrapperNode + " in:\n" + plan, plan.contains(wrapperNode));
+        assertWrapperPresent(sql, wrapperNode, wrapperClass);
+        return plan;
+    }
+
+    private static <T extends RecordCursorFactory> void assertWrapperPresent(
+            String sql,
+            String wrapperNode,
+            Class<T> wrapperClass
+    ) throws SqlException {
+        try (RecordCursorFactory factory = select(sql)) {
+            final String plan = plan(factory, sqlExecutionContext);
+            Assert.assertTrue(sql + "\nmissing " + wrapperNode + " in:\n" + plan, plan.contains(wrapperNode));
+            Assert.assertFalse(
+                    sql + "\nmissing " + wrapperClass.getSimpleName() + " in:\n" + plan,
+                    findAll(factory, sqlExecutionContext, wrapperClass).size() == 0
+            );
+        }
     }
 
     // Asserts that the query runs the operator with the given stages, under an ordinary join for each

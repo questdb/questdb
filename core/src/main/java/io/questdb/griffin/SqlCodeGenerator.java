@@ -2354,21 +2354,24 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     }
 
     /**
-     * True when a parallel hash join input's page frame scan reads Parquet frames as the query
-     * compiles: {@code read_parquet()}, or a scan of a table with Parquet partitions, whichever of
-     * them its intervals select. An execution reads the table as it stands then, which may differ.
+     * True when a parallel hash join input's page frame scan, walking through page-frame wrappers,
+     * reads Parquet frames as the query compiles: {@code read_parquet()}, or a scan of a table
+     * with Parquet partitions, whichever of them its intervals select. An execution reads the
+     * table as it stands then, which may differ.
      */
     private static boolean isParquetFrameScan(RecordCursorFactory frameScan, SqlExecutionContext executionContext) {
-        if (frameScan.mayHaveParquetPartitions(executionContext)) {
-            return true;
+        for (RecordCursorFactory f = frameScan; f != null; f = f.getBaseFactory()) {
+            if (f.mayHaveParquetPartitions(executionContext)) {
+                return true;
+            }
+            final TableToken tableToken = f.getTableToken();
+            if (tableToken != null) {
+                try (TableReader reader = executionContext.getReader(tableToken)) {
+                    return reader.hasParquetPartitions();
+                }
+            }
         }
-        final TableToken tableToken = frameScan.getTableToken();
-        if (tableToken == null) {
-            return false;
-        }
-        try (TableReader reader = executionContext.getReader(tableToken)) {
-            return reader.hasParquetPartitions();
-        }
+        return false;
     }
 
     // Whether a lax copy sits between the factory and the stream GROUP BY that a rewind of its cursor reruns; a stream
