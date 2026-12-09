@@ -31,6 +31,7 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.mv.MatViewBackfillValidator;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.pool.PoolListener;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.wal.WalTxnType;
@@ -47,6 +48,7 @@ import io.questdb.client.cutlass.http.client.Response;
 import io.questdb.client.cutlass.line.LineSenderException;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
 import io.questdb.griffin.SqlParser;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.FilesFacade;
@@ -79,6 +81,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
@@ -115,12 +118,13 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
     public void testBackfillRightAfterLimitAddedDuringRunningRefresh() throws Exception {
         // A view without REFRESH LIMIT over a base of a few hundred hourly rows with gaps, a few hours wide and whole
         // days, starts a refresh that reads no limit: its initial build after CREATE ... REFRESH IMMEDIATE, or a
-        // REFRESH ... FULL once it is built. ALTER adds a limit right away, after a FULL took the view's latch. Once
-        // the ALTER applies, backfills land inside the base's range, in its gaps and below its first row while the
-        // refresh runs, and 20 more after it ends. The view refreshes one bucket per commit, so a refresh runs for
-        // hundreds of commits over seconds, far longer than the ALTER takes to apply. Oracle: every refusal is the
-        // managed-zone refusal, and once the refresh ends and the view's WAL applies, every accepted backfill is in the
-        // view exactly once at its timestamp, and no refused one is.
+        // REFRESH ... FULL once it is built. The view refreshes one bucket per commit, and its SQL filters on
+        // test_latched_counter(), which pauses the refresh at a random row of its query, after it planned and
+        // published the floor of its lowest bucket. ALTER adds a limit while the refresh pauses. Once the ALTER
+        // applies, a backfill below the base's first row is accepted, and one in a gap or inside the base's range
+        // is refused. Then the refresh goes on, and backfills of every kind land while it runs, and 20 more after it
+        // ends. Oracle: every refusal is the managed-zone refusal, and once the refresh ends and the view's WAL
+        // applies, every accepted backfill is in the view exactly once at its timestamp, and no refused one is.
         final Rnd rnd = TestUtils.generateRandom(LOG);
         final int rounds = Integer.getInteger(BACKFILL_FUZZ_ROUNDS_PROPERTY, 3);
         TestUtils.assertMemoryLeak(() -> {
@@ -129,110 +133,22 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                     PropertyKey.CAIRO_MAT_VIEW_ROWS_PER_QUERY_ESTIMATE.getEnvVarName(), "1",
                     PropertyKey.CAIRO_MAT_VIEW_INSERT_AS_SELECT_BATCH_SIZE.getEnvVarName(), "1",
                     // no timer refreshes: a refresh that the round starts is the only one
-                    PropertyKey.CAIRO_MAT_VIEW_REFRESH_INTERVALS_UPDATE_PERIOD.getEnvVarName(), "1h"
+                    PropertyKey.CAIRO_MAT_VIEW_REFRESH_INTERVALS_UPDATE_PERIOD.getEnvVarName(), "1h",
+                    // test_latched_counter()
+                    PropertyKey.DEBUG_ENABLE_TEST_FACTORIES.getEnvVarName(), "true"
             )) {
                 final CairoEngine engine = serverMain.getEngine();
-                int acceptedCount = 0;
-                int refusedCount = 0;
-                for (int round = 0; round < rounds; round++) {
-                    final String baseName = "base_" + round;
-                    final String viewName = "v_" + round;
-                    final String viewSql = "select sym, last(price) price, ts from " + baseName + " sample by 1h";
-                    // 364 hourly rows over 20 days from 2024-01-01, without the first six hours of every 37 and
-                    // days 4 and 13, so that partitions are missing too
-                    final long baseLo = parseFloorPartialTimestamp("2024-01-01T00:00");
-                    serverMain.execute("create table " + baseName + " (sym symbol, price double, ts timestamp) timestamp(ts) partition by DAY WAL");
-                    serverMain.execute("insert into " + baseName + " select 'a', x, (" + baseLo + " + x * " + HOUR_MICROS + ")::timestamp"
-                            + " from long_sequence(480) where x % 37 >= 6 and (x / 24) % 9 <> 4");
-                    serverMain.awaitTxn(baseName, 1);
-                    final long baseMin = baseLo + 6 * HOUR_MICROS;
-                    final long baseMax = baseLo + 480 * HOUR_MICROS;
-                    final boolean isFull = rnd.nextBoolean();
-                    final MatViewState viewState;
-                    // the view's refresh sequence before the FULL, which moves it as it ends; the initial build ends
-                    // when it moves the refresh position off -1
-                    final long refreshSeq;
-                    if (isFull) {
-                        serverMain.execute("create materialized view " + viewName + " as (" + viewSql + ")");
-                        awaitRefreshed(engine, viewName, 1, false);
-                        viewState = engine.getMatViewStateStore().getViewState(engine.verifyTableName(viewName));
-                        // the build moves the sequence before it releases the latch
-                        awaitLatchFree(viewState);
-                        refreshSeq = viewState.getRefreshSeq();
-                        serverMain.execute("refresh materialized view " + viewName + " full");
-                        // the ALTER follows the FULL's start, so that the FULL most likely reads no limit
-                        final long deadline = System.currentTimeMillis() + 60_000;
-                        while (!viewState.isLocked() && viewState.getRefreshSeq() == refreshSeq) {
-                            Assert.assertTrue("the FULL did not start in time [view=" + viewName + ']', System.currentTimeMillis() < deadline);
-                            Os.sleep(1);
-                        }
-                    } else {
-                        serverMain.execute("create materialized view " + viewName + " refresh immediate as (" + viewSql + ")");
-                        viewState = engine.getMatViewStateStore().getViewState(engine.verifyTableName(viewName));
-                        refreshSeq = -1;
+                final RefreshPause pause = new RefreshPause();
+                // a view's query takes the callback when the refresh compiles it
+                TestLatchedCounterFunctionFactory.reset(pause);
+                try {
+                    for (int round = 0; round < rounds; round++) {
+                        runBackfillRightAfterLimitRound(serverMain, engine, rnd, pause, round);
                     }
-                    setRefreshLimit(serverMain, engine, viewName, true);
-
-                    final Map<String, Long> accepted = new HashMap<>();
-                    final Set<String> refused = new HashSet<>();
-                    // backfills while the refresh runs, and 20 more once it ended
-                    final long deadline = System.currentTimeMillis() + 120_000;
-                    int backfillsAfterRefresh = 0;
-                    for (int i = 0; backfillsAfterRefresh < 20; i++) {
-                        Assert.assertTrue("the refresh did not end in time [view=" + viewName + ']', System.currentTimeMillis() < deadline);
-                        if (!viewState.isLocked() && viewState.getLastRefreshBaseTxn() >= 1 && viewState.getRefreshSeq() > refreshSeq) {
-                            backfillsAfterRefresh++;
-                        }
-                        final long ts = switch (rnd.nextInt(3)) {
-                            // below the base's first row
-                            case 0 -> baseMin - (1 + rnd.nextInt(48 * 60)) * 60_000_000L;
-                            // in a gap of a few hours or of a day
-                            case 1 -> {
-                                final long gapDay = 4 + 9L * rnd.nextInt(2);
-                                yield baseLo + gapDay * 24 * HOUR_MICROS + rnd.nextInt(24 * 60) * 60_000_000L;
-                            }
-                            // anywhere inside the base's range
-                            default -> baseMin + rnd.nextLong(baseMax - baseMin);
-                        };
-                        final String sym = "b" + i;
-                        try {
-                            serverMain.execute("insert into " + viewName + " values('" + sym + "', 1.0, " + ts + "::timestamp)");
-                            accepted.put(sym, ts);
-                        } catch (CairoException e) {
-                            TestUtils.assertContains(e.getFlyweightMessage(), "backfill row falls in or past the managed zone of materialized view [view=" + viewName);
-                            assertManagedZoneRefusalMarker(e);
-                            refused.add(sym);
-                        }
-                    }
-                    LOG.info().$("backfills right after the limit [round=").$(round)
-                            .$(", full=").$(isFull)
-                            .$(", accepted=").$(accepted.size())
-                            .$(", refused=").$(refused.size())
-                            .I$();
-                    acceptedCount += accepted.size();
-                    refusedCount += refused.size();
-
-                    awaitRefreshed(engine, viewName, 1, true);
-                    final StringSink expected = new StringSink();
-                    expected.put("sym\tts\n");
-                    for (Map.Entry<String, Long> e : new TreeMap<>(accepted).entrySet()) {
-                        expected.put(e.getKey()).put('\t').put(Micros.toUSecString(e.getValue())).put('\n');
-                    }
-                    try {
-                        // no memory usage check: it reads process-wide counters per memory tag, which the started
-                        // server's threads change on their own
-                        new QueryAssertion(engine, serverMain.getSqlExecutionContext(), null, "select sym, ts from " + viewName + " where sym != 'a' order by sym")
-                                .noLeakCheck()
-                                .noMemoryUsageCheck()
-                                .returns(expected);
-                    } catch (AssertionError e) {
-                        throw new AssertionError("backfills in the view [round=" + round + ", full=" + isFull + ']', e);
-                    }
+                } finally {
+                    pause.release();
+                    TestLatchedCounterFunctionFactory.reset(null);
                 }
-                // the rows below the base's first row are accepted at any time, and the rows above the refresh's
-                // lower bound are refused while it runs
-                Assert.assertTrue(acceptedCount > 0);
-                Assert.assertTrue(refusedCount > 0);
             }
         });
     }
@@ -2713,6 +2629,16 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
         serverMain.awaitTable("t2");
     }
 
+    // A backfill timestamp of the base that runBackfillRightAfterLimitRound() writes: below the base's first row for
+    // kind 0, in the base's missing day 4 or 13 for kind 1, and anywhere inside the base's range for kind 2.
+    private static long drawRightAfterLimitBackfillTs(Rnd rnd, int kind, long baseLo, long baseMin, long baseMax) {
+        return switch (kind) {
+            case 0 -> baseMin - (1 + rnd.nextInt(48 * 60)) * 60_000_000L;
+            case 1 -> baseLo + (4 + 9L * rnd.nextInt(2)) * 24 * HOUR_MICROS + rnd.nextInt(24 * 60) * 60_000_000L;
+            default -> baseMin + rnd.nextLong(baseMax - baseMin);
+        };
+    }
+
     // A fuzz flush's view row: now and then without a timestamp, else in the frozen or, a third of the time, the
     // managed zone.
     private static int drawViewRowKind(Rnd rnd) {
@@ -2896,6 +2822,116 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
         }
     }
 
+    // A round of testBackfillRightAfterLimitAddedDuringRunningRefresh() over table base_<round> and view v_<round>.
+    private static void runBackfillRightAfterLimitRound(
+            TestServerMain serverMain,
+            CairoEngine engine,
+            Rnd rnd,
+            RefreshPause pause,
+            int round
+    ) throws Exception {
+        final String baseName = "base_" + round;
+        final String viewName = "v_" + round;
+        final String viewSql = "select sym, last(price) price, ts from " + baseName + " where test_latched_counter() sample by 1h";
+        // 364 hourly rows over 20 days from 2024-01-01, without the first six hours of every 37 and days 4 and 13,
+        // so that partitions are missing too
+        final long baseLo = parseFloorPartialTimestamp("2024-01-01T00:00");
+        serverMain.execute("create table " + baseName + " (sym symbol, price double, ts timestamp) timestamp(ts) partition by DAY WAL");
+        serverMain.execute("insert into " + baseName + " select 'a', x, (" + baseLo + " + x * " + HOUR_MICROS + ")::timestamp"
+                + " from long_sequence(480) where x % 37 >= 6 and (x / 24) % 9 <> 4");
+        serverMain.awaitTxn(baseName, 1);
+        final long baseMin = baseLo + 6 * HOUR_MICROS;
+        final long baseMax = baseLo + 480 * HOUR_MICROS;
+        final boolean isFull = rnd.nextBoolean();
+        // the refresh evaluates the filter once per base row, 364 times, and pauses at one of the first 300
+        final int pauseRow = 1 + rnd.nextInt(300);
+        final MatViewState viewState;
+        // the view's refresh sequence before the FULL, which moves it as it ends; the initial build ends when it
+        // moves the refresh position off -1
+        final long refreshSeq;
+        if (isFull) {
+            serverMain.execute("create materialized view " + viewName + " as (" + viewSql + ")");
+            awaitRefreshed(engine, viewName, 1, false);
+            viewState = engine.getMatViewStateStore().getViewState(engine.verifyTableName(viewName));
+            // the build moves the sequence before it releases the latch
+            awaitLatchFree(viewState);
+            refreshSeq = viewState.getRefreshSeq();
+            pause.arm(pauseRow);
+            serverMain.execute("refresh materialized view " + viewName + " full");
+        } else {
+            pause.arm(pauseRow);
+            serverMain.execute("create materialized view " + viewName + " refresh immediate as (" + viewSql + ")");
+            viewState = engine.getMatViewStateStore().getViewState(engine.verifyTableName(viewName));
+            refreshSeq = -1;
+        }
+        pause.awaitReached(viewName);
+        Assert.assertTrue(viewState.isLocked());
+        setRefreshLimit(serverMain, engine, viewName, true);
+
+        final Map<String, Long> accepted = new HashMap<>();
+        final Set<String> refused = new HashSet<>();
+        int backfillCount = 0;
+        // While the refresh pauses, its floor is the one of its lowest bucket, the base's first row at 06:00: the
+        // view accepts a backfill below it, and refuses one at or above it.
+        for (int i = 0; i < 6; i++) {
+            final int kind = i % 3;
+            final long ts = drawRightAfterLimitBackfillTs(rnd, kind, baseLo, baseMin, baseMax);
+            final String sym = "b" + backfillCount++;
+            final boolean isAccepted = tryRightAfterLimitBackfill(serverMain, viewName, sym, ts);
+            Assert.assertEquals(
+                    "backfill while the refresh pauses [view=" + viewName + ", ts=" + Micros.toUSecString(ts) + ']',
+                    kind == 0,
+                    isAccepted
+            );
+            if (isAccepted) {
+                accepted.put(sym, ts);
+            } else {
+                refused.add(sym);
+            }
+        }
+        pause.release();
+
+        // backfills while the refresh runs on, and 20 more once it ended
+        final long deadline = System.currentTimeMillis() + 120_000;
+        int backfillsAfterRefresh = 0;
+        while (backfillsAfterRefresh < 20) {
+            Assert.assertTrue("the refresh did not end in time [view=" + viewName + ']', System.currentTimeMillis() < deadline);
+            if (!viewState.isLocked() && viewState.getLastRefreshBaseTxn() >= 1 && viewState.getRefreshSeq() > refreshSeq) {
+                backfillsAfterRefresh++;
+            }
+            final long ts = drawRightAfterLimitBackfillTs(rnd, rnd.nextInt(3), baseLo, baseMin, baseMax);
+            final String sym = "b" + backfillCount++;
+            if (tryRightAfterLimitBackfill(serverMain, viewName, sym, ts)) {
+                accepted.put(sym, ts);
+            } else {
+                refused.add(sym);
+            }
+        }
+        LOG.info().$("backfills right after the limit [round=").$(round)
+                .$(", full=").$(isFull)
+                .$(", pauseRow=").$(pauseRow)
+                .$(", accepted=").$(accepted.size())
+                .$(", refused=").$(refused.size())
+                .I$();
+
+        awaitRefreshed(engine, viewName, 1, true);
+        final StringSink expected = new StringSink();
+        expected.put("sym\tts\n");
+        for (Map.Entry<String, Long> e : new TreeMap<>(accepted).entrySet()) {
+            expected.put(e.getKey()).put('\t').put(Micros.toUSecString(e.getValue())).put('\n');
+        }
+        try {
+            // no memory usage check: it reads process-wide counters per memory tag, which the started server's
+            // threads change on their own
+            new QueryAssertion(engine, serverMain.getSqlExecutionContext(), null, "select sym, ts from " + viewName + " where sym != 'a' order by sym")
+                    .noLeakCheck()
+                    .noMemoryUsageCheck()
+                    .returns(expected);
+        } catch (AssertionError e) {
+            throw new AssertionError("backfills in the view [round=" + round + ", full=" + isFull + ", pauseRow=" + pauseRow + ']', e);
+        }
+    }
+
     // Sends a frozen-zone row of view v with the symbol at 02:00 over a new ILP/TCP connection and waits until it lands:
     // after a refusal, the view and the server still take rows.
     private static void sendFreshViewRow(TestServerMain serverMain, String sym) {
@@ -2996,6 +3032,19 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
         final String[] allEnvs = Arrays.copyOf(commitEnvs, commitEnvs.length + envs.length);
         System.arraycopy(envs, 0, allEnvs, commitEnvs.length, envs.length);
         return ff != null ? startWithEnvVariables(ff, allEnvs) : startWithEnvVariables(allEnvs);
+    }
+
+    // Inserts a row with the symbol at ts into the view of runBackfillRightAfterLimitRound(): returns true when the view
+    // accepts it, and false when it refuses it with the managed-zone refusal.
+    private static boolean tryRightAfterLimitBackfill(TestServerMain serverMain, String viewName, String sym, long ts) {
+        try {
+            serverMain.execute("insert into " + viewName + " values('" + sym + "', 1.0, " + ts + "::timestamp)");
+            return true;
+        } catch (CairoException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "backfill row falls in or past the managed zone of materialized view [view=" + viewName);
+            assertManagedZoneRefusalMarker(e);
+            return false;
+        }
     }
 
     // An INSERT into view v of 5,000 rows with the symbol, a microsecond apart from 2024-09-10T00:00, but for row 2,501 at
@@ -3103,6 +3152,43 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                 );
                 Os.sleep(10);
             }
+        }
+    }
+
+    // Pauses a materialized view refresh inside its query: a view whose SQL filters on test_latched_counter() calls it
+    // for each row the refresh reads. Once armed, the row that brings the count of rows to the armed one blocks its
+    // thread until the test releases it.
+    private static class RefreshPause implements TestLatchedCounterFunctionFactory.Callback {
+        private final AtomicInteger remainingRows = new AtomicInteger();
+        private volatile CountDownLatch reached = new CountDownLatch(0);
+        private volatile CountDownLatch released = new CountDownLatch(0);
+
+        @Override
+        public boolean onGet(Record rec, int count) {
+            if (remainingRows.decrementAndGet() == 0) {
+                reached.countDown();
+                try {
+                    released.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return true;
+        }
+
+        // Pauses the row that brings the count of rows read from now on to the given one.
+        void arm(int rowCount) {
+            reached = new CountDownLatch(1);
+            released = new CountDownLatch(1);
+            remainingRows.set(rowCount);
+        }
+
+        void awaitReached(String viewName) throws InterruptedException {
+            Assert.assertTrue("the refresh did not pause in time [view=" + viewName + ']', reached.await(60, TimeUnit.SECONDS));
+        }
+
+        void release() {
+            released.countDown();
         }
     }
 
