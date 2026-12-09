@@ -123,12 +123,16 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
 
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
-        if (sharedCursorOwnership != null && sharedCursorOwnership.claim()) {
+        if (sharedCursorOwnership != null && sharedCursorOwnership.claimPrimary()) {
             // A shared consumer opened before this primary in the current execution and already
             // opened the owner state (and may already have built the aggregate value). Hand it over as is.
+            cursor.toTop();
             return cursor;
         }
         openOwner(executionContext);
+        if (sharedCursorOwnership != null) {
+            sharedCursorOwnership.markPrimaryOpen();
+        }
         return cursor;
     }
 
@@ -138,9 +142,10 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
         if (sharedRecordFunctions == null) {
             throw new UnsupportedOperationException();
         }
+        final boolean isOwnerOpenedHere = cursor.baseCursor == null;
         if (sharedCursors == null) {
             sharedCursors = new ObjList<>();
-            sharedCursorOwnership = new SharedCursorOwnership(cursor);
+            sharedCursorOwnership = new SharedCursorOwnership(cursor, !isOwnerOpenedHere);
         }
         int idx = sharedId - 1;
         GroupByNotKeyedSharedCursor shared = sharedCursors.getQuiet(idx);
@@ -156,10 +161,8 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
         // and every consumer inherits that state. Shared consumers can open first (they sit
         // on the build side of the enclosing join), so open the owner here when the primary
         // has not; the primary getCursor claims it without re-running cursor.of().
-        final boolean isOwnerOpenedHere = cursor.baseCursor == null;
         if (isOwnerOpenedHere) {
             openOwner(executionContext);
-            sharedCursorOwnership.markOpenedBySharedCursor();
         }
         try {
             // donate the owner state to the consumer's aligned clones before they initialize
@@ -174,7 +177,7 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
             if (isOwnerOpenedHere) {
                 // This call opened the owner state, and no primary holds it yet; release it
                 // under the current per-query tracker so the next execution starts clean.
-                sharedCursorOwnership.releaseUnclaimed();
+                cursor.close();
             }
             throw e;
         }
@@ -397,6 +400,9 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
 
         @Override
         public void close() {
+            if (sharedCursorOwnership != null && !sharedCursorOwnership.releasePrimary()) {
+                return;
+            }
             baseCursor = Misc.free(baseCursor);
             Misc.free(allocator);
             Misc.clearObjList(groupByFunctions);

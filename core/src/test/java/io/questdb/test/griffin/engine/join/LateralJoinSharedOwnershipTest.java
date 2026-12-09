@@ -448,6 +448,221 @@ public class LateralJoinSharedOwnershipTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPromotedPrimaryEarlyCloseExceptAndIntersect() throws Exception {
+        // When RIGHT JOIN ... AND 1 = 0 drops the original home and WHERE 1 = 0 drops cursorA of EXCEPT/INTERSECT,
+        // handOver() promotes cursorB to home. hashCursorB() closes cursorB early while the UNION ALL sibling still
+        // holds a shared cursor; the owner state must stay alive until the last shared holder closes.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE oi (id INT, k INT)");
+            execute("INSERT INTO oi VALUES (1, 1), (2, 2), (3, 3)");
+            execute("CREATE TABLE ai (id INT, x INT, y INT)");
+            execute("INSERT INTO ai VALUES (10, 1, 1), (11, 2, 2)");
+            execute("CREATE TABLE bi (id INT, x INT, y INT)");
+            execute("INSERT INTO bi VALUES (20, 1, 1), (21, 2, 2)");
+            execute("CREATE TABLE ci (id INT, x INT, y INT)");
+            execute("INSERT INTO ci VALUES (30, 1, 1), (31, 2, 2), (32, 3, 3)");
+
+            final String expectedInt = """
+                    id\tdid
+                    1\t30
+                    2\t31
+                    3\t32
+                    """;
+            for (String setOp : new String[]{"EXCEPT", "INTERSECT"}) {
+                final String sql = """
+                        SELECT oi.id, l.did
+                        FROM oi
+                        JOIN LATERAL (
+                            SELECT d.id did
+                            FROM ai
+                            RIGHT JOIN bi ON ai.x = bi.x AND bi.x = oi.k
+                            RIGHT JOIN (
+                                (SELECT ci.id, ci.x FROM ci WHERE ci.y = oi.k AND 1 = 0
+                                 %s
+                                 SELECT ci.id, ci.x FROM ci WHERE ci.y = oi.k)
+                                UNION ALL
+                                SELECT ci.id, ci.x FROM ci WHERE ci.y = oi.k
+                            ) d ON d.x = bi.x AND d.x = oi.k AND 1 = 0
+                        ) l
+                        ORDER BY 1, 2
+                        """.formatted(setOp);
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .sizeMayVary()
+                        .withPlanContaining("(Shared)")
+                        .returns(expectedInt);
+            }
+
+            execute("CREATE TABLE ov (id INT, k VARCHAR)");
+            execute("INSERT INTO ov VALUES (1, 'k1'), (2, 'k2'), (3, 'k3')");
+            execute("CREATE TABLE av (id INT, x INT, y VARCHAR)");
+            execute("INSERT INTO av VALUES (10, 1, 'k1'), (11, 2, 'k2')");
+            execute("CREATE TABLE bv (id INT, x INT, y VARCHAR)");
+            execute("INSERT INTO bv VALUES (20, 1, 'k1'), (21, 2, 'k2')");
+            execute("CREATE TABLE cv (id INT, x INT, y VARCHAR)");
+            execute("INSERT INTO cv VALUES (30, 1, 'k1'), (31, 2, 'k2'), (32, 3, 'k3')");
+
+            for (String setOp : new String[]{"EXCEPT", "INTERSECT"}) {
+                final String sql = """
+                        SELECT ov.id, l.did
+                        FROM ov
+                        JOIN LATERAL (
+                            SELECT d.id did
+                            FROM av
+                            RIGHT JOIN bv ON av.x = bv.x AND bv.y = ov.k
+                            RIGHT JOIN (
+                                (SELECT cv.id, cv.x FROM cv WHERE cv.y = ov.k AND 1 = 0
+                                 %s
+                                 SELECT cv.id, cv.x FROM cv WHERE cv.y = ov.k)
+                                UNION ALL
+                                SELECT cv.id, cv.x FROM cv WHERE cv.y = ov.k
+                            ) d ON d.x = bv.x AND d.id > 0 AND 1 = 0
+                        ) l
+                        ORDER BY 1, 2
+                        """.formatted(setOp);
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .sizeMayVary()
+                        .withPlanContaining("(Shared)")
+                        .returns(expectedInt);
+            }
+
+            execute("CREATE TABLE os (id INT, k SYMBOL)");
+            execute("INSERT INTO os VALUES (1, 's1'), (2, 's2'), (3, 's3')");
+            execute("CREATE TABLE asy (id INT, x INT, y SYMBOL)");
+            execute("INSERT INTO asy VALUES (10, 1, 's1'), (11, 2, 's2')");
+            execute("CREATE TABLE bsy (id INT, x INT, y SYMBOL)");
+            execute("INSERT INTO bsy VALUES (20, 1, 's1'), (21, 2, 's2')");
+            execute("CREATE TABLE csy (id INT, x INT, y SYMBOL)");
+            execute("INSERT INTO csy VALUES (30, 1, 's1'), (31, 2, 's2'), (32, 3, 's3')");
+
+            final String expectedSym = """
+                    id\tdid\tyk
+                    1\t30\ts1
+                    2\t31\ts2
+                    3\t32\ts3
+                    """;
+            assertQuery("""
+                    SELECT os.id, l.did, l.yk
+                    FROM os
+                    JOIN LATERAL (
+                        SELECT d.id did, d.y yk
+                        FROM asy
+                        RIGHT JOIN bsy ON asy.x = bsy.x AND bsy.y = os.k
+                        RIGHT JOIN (
+                            (SELECT csy.id, csy.x, csy.y FROM csy WHERE csy.y = os.k AND 1 = 0
+                             EXCEPT
+                             SELECT csy.id, csy.x, csy.y FROM csy WHERE csy.y = os.k)
+                            UNION ALL
+                            SELECT csy.id, csy.x, csy.y FROM csy WHERE csy.y = os.k
+                        ) d ON d.x = bsy.x AND d.y = os.k AND 1 = 0
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .withPlanContaining("(Shared)")
+                    .returns(expectedSym);
+        });
+    }
+
+    @Test
+    public void testPromotedPrimaryEarlyCloseHashJoinLightVarchar() throws Exception {
+        // HashJoinLight caches native rowId addresses from the shared VARCHAR GROUP BY cursor before
+        // ExceptRecordCursor.hashCursorB() closes the promoted primary. Keeping the native map alive
+        // until the shared holder closes prevents native use-after-free SIGSEGV.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ov (id INT, k VARCHAR)");
+            execute("INSERT INTO ov SELECT x::INT, 'key_' || lpad(x::VARCHAR, 400, 'a') FROM long_sequence(1000)");
+            execute("CREATE TABLE av (id INT, x INT, y VARCHAR)");
+            execute("INSERT INTO av VALUES (10, 1, 'key_' || lpad('1', 400, 'a'))");
+            execute("CREATE TABLE bv (id INT, x INT, y VARCHAR)");
+            execute("INSERT INTO bv VALUES (20, 1, 'key_' || lpad('1', 400, 'a'))");
+            execute("CREATE TABLE cv (id INT, x INT, y VARCHAR)");
+            execute("INSERT INTO cv SELECT x::INT, x::INT, 'key_' || lpad(x::VARCHAR, 400, 'a') FROM long_sequence(5)");
+
+            assertQuery("""
+                    SELECT ov.id, l.mid
+                    FROM ov
+                    JOIN LATERAL (
+                        SELECT m.id mid
+                        FROM av
+                        RIGHT JOIN bv ON av.x = bv.x AND bv.y = ov.k
+                        RIGHT JOIN (
+                            SELECT c1.id, c1.x, c1.y
+                            FROM (
+                                SELECT cv.id, cv.x, cv.y FROM cv WHERE cv.y = ov.k AND 1 = 0
+                                EXCEPT
+                                SELECT cv.id, cv.x, cv.y FROM cv WHERE cv.y = ov.k
+                            ) e
+                            RIGHT JOIN cv c1 ON c1.x = e.x
+                        ) m ON m.x = bv.x AND m.y = ov.k AND 1 = 0
+                        WHERE m.y = ov.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .withPlanContaining("(Shared)")
+                    .returns("""
+                            id\tmid
+                            1\t1
+                            2\t2
+                            3\t3
+                            4\t4
+                            5\t5
+                            """);
+        });
+    }
+
+    @Test
+    public void testPromotedPrimaryEarlyCloseShardedAsyncGroupBy() throws Exception {
+        // With low sharding threshold, AsyncGroupByRecordCursor shards its maps (ownerMap == null).
+        // Closing the promoted primary early must not reset frameSequence while the UNION ALL sibling
+        // still holds a shared cursor.
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, "1");
+            execute("CREATE TABLE ov (id INT, k VARCHAR)");
+            execute("INSERT INTO ov SELECT x::INT, 'key_' || lpad(x::VARCHAR, 64, 'a') FROM long_sequence(64)");
+            execute("CREATE TABLE av (id INT, x INT, y VARCHAR)");
+            execute("INSERT INTO av VALUES (10, 1, 'key_' || lpad('1', 64, 'a'))");
+            execute("CREATE TABLE bv (id INT, x INT, y VARCHAR)");
+            execute("INSERT INTO bv VALUES (20, 1, 'key_' || lpad('1', 64, 'a'))");
+            execute("CREATE TABLE cv (id INT, x INT, y VARCHAR)");
+            execute("INSERT INTO cv SELECT x::INT, x::INT, 'key_' || lpad(x::VARCHAR, 64, 'a') FROM long_sequence(5)");
+
+            assertQuery("""
+                    SELECT ov.id, l.did
+                    FROM ov
+                    JOIN LATERAL (
+                        SELECT d.id did
+                        FROM av
+                        RIGHT JOIN bv ON av.x = bv.x AND bv.y = ov.k
+                        RIGHT JOIN (
+                            (SELECT cv.id, cv.x FROM cv WHERE cv.y = ov.k AND 1 = 0
+                             EXCEPT
+                             SELECT cv.id, cv.x FROM cv WHERE cv.y = ov.k)
+                            UNION ALL
+                            SELECT cv.id, cv.x FROM cv WHERE cv.y = ov.k
+                        ) d ON d.x = bv.x AND d.id > 0 AND 1 = 0
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .withPlanContaining("(Shared)")
+                    .returns("""
+                            id\tdid
+                            1\t1
+                            2\t2
+                            3\t3
+                            4\t4
+                            5\t5
+                            """);
+        });
+    }
+
+    @Test
     public void testQueryContexts() throws Exception {
         // the LATERAL query under a CTE, a view, an aggregate, UNION ALL, LIMIT, CREATE TABLE AS and INSERT AS SELECT
         assertMemoryLeak(() -> {

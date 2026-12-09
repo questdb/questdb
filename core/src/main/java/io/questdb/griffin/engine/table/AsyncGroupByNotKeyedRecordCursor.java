@@ -37,6 +37,7 @@ import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.groupby.GroupByFunctionsUpdater;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
+import io.questdb.griffin.engine.groupby.SharedCursorOwnership;
 import io.questdb.griffin.engine.groupby.SimpleMapValue;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -49,6 +50,7 @@ class AsyncGroupByNotKeyedRecordCursor implements NoRandomAccessRecordCursor {
     private boolean isExhausted;
     private boolean isOpen;
     private boolean isValueBuilt;
+    private SharedCursorOwnership sharedCursorOwnership;
 
     public AsyncGroupByNotKeyedRecordCursor(ObjList<GroupByFunction> groupByFunctions) {
         this.groupByFunctions = groupByFunctions;
@@ -70,6 +72,9 @@ class AsyncGroupByNotKeyedRecordCursor implements NoRandomAccessRecordCursor {
 
     @Override
     public void close() {
+        if (sharedCursorOwnership != null && !sharedCursorOwnership.releasePrimary()) {
+            return;
+        }
         if (isOpen) {
             try {
                 if (frameSequence != null) {
@@ -181,5 +186,9 @@ class AsyncGroupByNotKeyedRecordCursor implements NoRandomAccessRecordCursor {
         // here would re-run stateful initialization, such as a cursor comparison re-executing its
         // scalar sub-query, and could diverge from the state the workers observe.
         toTop();
+    }
+
+    void setSharedCursorOwnership(SharedCursorOwnership sharedCursorOwnership) {
+        this.sharedCursorOwnership = sharedCursorOwnership;
     }
 }

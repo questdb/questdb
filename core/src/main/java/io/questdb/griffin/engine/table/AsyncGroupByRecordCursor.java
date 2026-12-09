@@ -47,6 +47,7 @@ import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.groupby.GroupByLongTopKJob;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.griffin.engine.groupby.PostAggregationCircuitBreaker;
+import io.questdb.griffin.engine.groupby.SharedCursorOwnership;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.mp.MCSequence;
@@ -83,6 +84,7 @@ class AsyncGroupByRecordCursor implements RecordCursor {
     private boolean isOpen;
     private MapRecordCursor mapCursor;
     private Map ownerMap;
+    private SharedCursorOwnership sharedCursorOwnership;
     private ObjList<Map> shards;
 
     public AsyncGroupByRecordCursor(
@@ -112,6 +114,9 @@ class AsyncGroupByRecordCursor implements RecordCursor {
 
     @Override
     public void close() {
+        if (sharedCursorOwnership != null && !sharedCursorOwnership.releasePrimary()) {
+            return;
+        }
         if (isOpen) {
             try {
                 if (frameSequence != null) {
@@ -420,5 +425,9 @@ class AsyncGroupByRecordCursor implements RecordCursor {
         // per-function classification scan.
         Function.init(nonGroupByFunctions, frameSequence.getSymbolTableSource(), executionContext, null);
         isDataMapBuilt = false;
+    }
+
+    void setSharedCursorOwnership(SharedCursorOwnership sharedCursorOwnership) {
+        this.sharedCursorOwnership = sharedCursorOwnership;
     }
 }

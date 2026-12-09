@@ -32,53 +32,55 @@ import io.questdb.cairo.sql.RecordCursor;
  * aggregates and the functions bound to it. The first of {@code getCursor()} and {@code getSharedCursor()} in an
  * execution opens the owner state.
  * <p>
- * The primary cursor claims the owner state when it opens, see {@link #claim()}, and releases it when it closes.
- * Until the primary claims it, the shared cursors that are open hold it, and the last of them to close releases
- * it. An execution can end before the primary opens: it fails between the two opens, or a parent never opens the
- * primary. The parents then close the shared cursors, which leaves no owner state that the next execution of the
- * factory would read.
+ * The owner state stays open while either the primary cursor holds it ({@code isPrimaryHeld}) or at least one shared
+ * cursor holds it ({@code holderCount > 0}). Both primary and shared cursors can close in any order — including an
+ * early primary close (such as {@code Except*}/{@code Intersect*} closing {@code cursorB} after hashing) while sibling
+ * shared cursors still read the shared maps, or a shared-only execution where the primary never opens. The last owner
+ * to release closes {@code owner}.
  * <p>
  * The owner thread of the query opens and closes the cursors, so this class does not synchronize.
  */
 public final class SharedCursorOwnership {
     private final RecordCursor owner;
     private int holderCount;
-    // a shared cursor opened the owner state, and the primary cursor did not claim it
-    private boolean isUnclaimed;
+    private boolean isPrimaryHeld;
 
     /**
-     * @param owner the primary cursor, whose close() releases the owner state
+     * @param owner         the primary cursor, whose close() releases the owner state
+     * @param isPrimaryHeld true when the primary cursor already opened the owner state before this object was created
      */
-    public SharedCursorOwnership(RecordCursor owner) {
+    public SharedCursorOwnership(RecordCursor owner, boolean isPrimaryHeld) {
         this.owner = owner;
+        this.isPrimaryHeld = isPrimaryHeld;
     }
 
     /**
-     * Called by {@code getCursor()}: returns true when a shared cursor of this execution opened the owner state, which
-     * the primary cursor then takes over as is. The primary cursor releases it when it closes.
+     * Called by {@code getCursor()}: returns true when active shared holders already keep the owner state open,
+     * which the primary cursor then adopts (the caller should rewind with {@code toTop()}). Returns false when no
+     * shared cursor holds the owner state and the caller must open it and then call {@link #markPrimaryOpen()}.
      */
-    public boolean claim() {
-        if (isUnclaimed) {
-            isUnclaimed = false;
+    public boolean claimPrimary() {
+        if (holderCount > 0) {
+            isPrimaryHeld = true;
             return true;
         }
         return false;
     }
 
     /**
-     * Forgets the holders when the factory closes, so that a shared cursor that closes later does not release the
-     * owner state the factory already freed.
+     * Forgets all holders when the factory closes, so that closing the owner frees it unconditionally and a shared
+     * cursor that closes later does not release the owner state the factory already freed.
      */
     public void clear() {
         holderCount = 0;
-        isUnclaimed = false;
+        isPrimaryHeld = false;
     }
 
     /**
-     * Called by {@code getSharedCursor()} once it opened the owner state.
+     * Called by {@code getCursor()} once it opened the owner state.
      */
-    public void markOpenedBySharedCursor() {
-        isUnclaimed = true;
+    public void markPrimaryOpen() {
+        isPrimaryHeld = true;
     }
 
     /**
@@ -89,14 +91,13 @@ public final class SharedCursorOwnership {
     }
 
     /**
-     * Releases the owner state, unless the primary cursor claimed it. {@code getSharedCursor()} calls it when it fails
-     * after it opened the owner state.
+     * Called at the top of the primary cursor's {@code close()}. Releases primary ownership and returns {@code true}
+     * iff no shared holder remains, meaning {@code close()} must proceed to free the owner state. When {@code false},
+     * active shared cursors keep the owner state alive until the last {@link Holder#release()} closes {@code owner}.
      */
-    public void releaseUnclaimed() {
-        if (isUnclaimed) {
-            isUnclaimed = false;
-            owner.close();
-        }
+    public boolean releasePrimary() {
+        isPrimaryHeld = false;
+        return holderCount == 0;
     }
 
     public final class Holder {
@@ -113,14 +114,14 @@ public final class SharedCursorOwnership {
         }
 
         /**
-         * Called when the shared cursor closes. The last holder to close releases the owner state, unless the primary
-         * cursor claimed it. Idempotent: the parents of a cursor can close it more than once on error paths.
+         * Called when the shared cursor closes. The last holder to close releases the owner state when the primary
+         * cursor no longer holds it. Idempotent: the parents of a cursor can close it more than once on error paths.
          */
         public void release() {
             if (isHolding) {
                 isHolding = false;
-                if (holderCount > 0 && --holderCount == 0) {
-                    releaseUnclaimed();
+                if (holderCount > 0 && --holderCount == 0 && !isPrimaryHeld) {
+                    owner.close();
                 }
             }
         }

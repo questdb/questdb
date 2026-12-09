@@ -233,19 +233,25 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
 
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
-        if (sharedCursorOwnership != null && sharedCursorOwnership.claim()) {
+        if (sharedCursorOwnership != null && sharedCursorOwnership.claimPrimary()) {
             // A shared consumer opened before this primary in the current execution and already
             // opened the owner state, which its symbol tables point into. Hand it over as is.
+            cursor.toTop();
             return cursor;
         }
-        return openOwner(executionContext);
+        openOwner(executionContext);
+        if (sharedCursorOwnership != null) {
+            sharedCursorOwnership.markPrimaryOpen();
+        }
+        return cursor;
     }
 
     @Override
     public RecordCursor getSharedCursor(SqlExecutionContext executionContext, int sharedId) throws SqlException {
+        final boolean isOwnerOpenedHere = cursor.frameCursor == null;
         if (sharedCursors == null) {
             sharedCursors = new ObjList<>();
-            sharedCursorOwnership = new SharedCursorOwnership(cursor);
+            sharedCursorOwnership = new SharedCursorOwnership(cursor, !isOwnerOpenedHere);
         }
         int idx = sharedId - 1;
         RostiSharedCursor shared = sharedCursors.getQuiet(idx);
@@ -257,9 +263,8 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
         // parent reads them while it opens, possibly before the primary opens (a hash join opens its
         // build side first). The owner state must therefore exist now: open it here when the primary
         // has not.
-        if (cursor.frameCursor == null) {
+        if (isOwnerOpenedHere) {
             openOwner(executionContext);
-            sharedCursorOwnership.markOpenedBySharedCursor();
         }
         shared.of();
         return shared;
@@ -412,11 +417,11 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
         // Release the owner state while the maps that its close() resets still exist: a caller that never closed a
         // cursor of the factory left it open, and nothing else frees the page frame address cache.
         Throwable failure = null;
-        if (cursor != null) {
-            failure = Misc.freeBestEffort(null, cursor);
-        }
         if (sharedCursorOwnership != null) {
             sharedCursorOwnership.clear();
+        }
+        if (cursor != null) {
+            failure = Misc.freeBestEffort(null, cursor);
         }
         final RecordCursorFactory base = this.base;
         this.base = null;
@@ -493,6 +498,9 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
 
         @Override
         public void close() {
+            if (sharedCursorOwnership != null && !sharedCursorOwnership.releasePrimary()) {
+                return;
+            }
             Misc.free(frameAddressCache);
             frameCursor = Misc.free(frameCursor);
             raf.reset(pRostiBig, ROSTI_MINIMIZED_SIZE);

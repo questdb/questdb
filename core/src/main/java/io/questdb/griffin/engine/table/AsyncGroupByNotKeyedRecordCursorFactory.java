@@ -229,12 +229,16 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
 
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
-        if (sharedCursorOwnership != null && sharedCursorOwnership.claim()) {
+        if (sharedCursorOwnership != null && sharedCursorOwnership.claimPrimary()) {
             // A shared consumer opened before this primary in the current execution and already
             // opened the owner state, which its functions are bound to. Hand it over as is.
+            cursor.toTop();
             return cursor;
         }
         openOwner(executionContext);
+        if (sharedCursorOwnership != null) {
+            sharedCursorOwnership.markPrimaryOpen();
+        }
         return cursor;
     }
 
@@ -249,9 +253,11 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
         if (sharedRecordFunctions == null) {
             throw new UnsupportedOperationException();
         }
+        final boolean isOwnerOpenedHere = !cursor.isOpen();
         if (sharedCursors == null) {
             sharedCursors = new ObjList<>();
-            sharedCursorOwnership = new SharedCursorOwnership(cursor);
+            sharedCursorOwnership = new SharedCursorOwnership(cursor, !isOwnerOpenedHere);
+            cursor.setSharedCursorOwnership(sharedCursorOwnership);
         }
         int idx = sharedId - 1;
         AsyncGroupByNotKeyedSharedCursor shared = sharedCursors.getQuiet(idx);
@@ -281,17 +287,15 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
         // The consumer binds its functions to the symbol tables of the owner's page frame cursor, and
         // a parent may open the consumer before the primary (a hash join opens its build side first).
         // The owner state must therefore exist now: open it here when the primary has not.
-        final boolean isOwnerOpenedHere = !cursor.isOpen();
         if (isOwnerOpenedHere) {
             openOwner(executionContext);
-            sharedCursorOwnership.markOpenedBySharedCursor();
         }
         try {
             shared.of(executionContext, frameSequence);
         } catch (Throwable th) {
             if (isOwnerOpenedHere) {
                 // no primary holds the owner state yet, so release it under the current tracker
-                sharedCursorOwnership.releaseUnclaimed();
+                cursor.close();
             }
             throw th;
         }
