@@ -195,7 +195,7 @@ public abstract class CharFunction implements Function {
     }
 
     @Override
-    public final CharSequence getStrA(Record rec) {
+    public CharSequence getStrA(Record rec) {
         final char value = getChar(rec);
         if (value == 0) {
             return null;
@@ -206,7 +206,7 @@ public abstract class CharFunction implements Function {
     }
 
     @Override
-    public final CharSequence getStrB(Record rec) {
+    public CharSequence getStrB(Record rec) {
         final char value = getChar(rec);
         if (value == 0) {
             return null;
@@ -250,7 +250,7 @@ public abstract class CharFunction implements Function {
         final char value = getChar(rec);
         if (value != 0) {
             utf8SinkA.clear();
-            utf8SinkA.put(getChar(rec));
+            utf8SinkA.put(value);
             return utf8SinkA;
         }
         return null;
@@ -261,21 +261,33 @@ public abstract class CharFunction implements Function {
         final char value = getChar(rec);
         if (value != 0) {
             utf8SinkB.clear();
-            utf8SinkB.put(getChar(rec));
+            utf8SinkB.put(value);
             return utf8SinkB;
         }
         return null;
     }
 
     @Override
-    public final int getVarcharSize(Record rec) {
+    public int getVarcharSize(Record rec) {
         final char value = getChar(rec);
         if (value == 0) {
             return TableUtils.NULL_LEN;
         }
-        utf8SinkA.clear();
-        utf8SinkA.put(getChar(rec));
-        return utf8SinkA.size();
+        // the byte count of Utf8Sink.put(char), which writes a lone surrogate as '?'
+        if (value < 0x80 || Character.isSurrogate(value)) {
+            return 1;
+        }
+        return value < 0x800 ? 2 : 3;
+    }
+
+    // The type conversion getters of this class write to per-instance sinks, so several
+    // threads cannot share one instance. A subclass may report true only when it replaces
+    // those getters with stateless ones and its arguments are thread-safe. For an aggregate
+    // function the flag means that workers can aggregate through one instance; see
+    // Function.isThreadSafe().
+    @Override
+    public boolean isThreadSafe() {
+        return false;
     }
 
     private byte castCharToNumber(Record rec, int toType) {

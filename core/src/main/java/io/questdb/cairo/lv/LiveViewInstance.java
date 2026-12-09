@@ -4106,7 +4106,7 @@ public class LiveViewInstance implements QuietCloseable {
             tryCloseIfDropped();
             tryFreeRuntimeStateIfInvalid();
         } catch (Throwable th) {
-            LOG.error().$("could not free live view runtime state after a checkpoint freeze [view=").$(liveViewToken)
+            LiveViewEvent.RUNTIME_STATE_FREE_FAILED.error(LOG).$("could not free live view runtime state after a checkpoint freeze [view=").$(liveViewToken)
                     .$(", error=").$(th).I$();
         }
     }
