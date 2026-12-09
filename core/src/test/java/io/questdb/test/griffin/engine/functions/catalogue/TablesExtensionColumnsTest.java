@@ -174,11 +174,6 @@ public class TablesExtensionColumnsTest extends AbstractCairoTest {
         }
 
         @Override
-        public boolean isTransactionLogForeign(TableToken tableToken) {
-            return false;
-        }
-
-        @Override
         public Reader newReader() {
             return new Reader() {
                 @Override

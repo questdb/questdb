@@ -31,8 +31,6 @@ import io.questdb.std.Os;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
 
-import java.util.concurrent.atomic.AtomicLong;
-
 public class IDGeneratorFactory {
 
     public static IDGenerator newIDGenerator(CairoConfiguration configuration, String uniqueIdFileName, int step) {
@@ -110,6 +108,22 @@ public class IDGeneratorFactory {
         }
 
         @Override
+        public void ensureAtLeast(long minId) {
+            final long mem = uniqueIdMem;
+            if (mem == 0) {
+                return;
+            }
+            long x = Unsafe.getLongVolatile(mem);
+            while (x < minId) {
+                final long prev = Os.compareAndSwap(mem, x, minId);
+                if (prev == x) {
+                    return;
+                }
+                x = prev;
+            }
+        }
+
+        @Override
         public long getNextId() {
             long next;
             long x = getCurrentId();
@@ -121,21 +135,14 @@ public class IDGeneratorFactory {
         }
 
         @Override
-        public void raiseTo(long id) {
-            long current = getCurrentId();
-            while (current < id) {
-                final long witness = Os.compareAndSwap(uniqueIdMem, current, id);
-                if (witness == current) {
-                    return;
-                }
-                current = witness;
-            }
+        public void resync() {
+            // Reads directly from the shared mapping on every call; no cached batch to discard.
         }
     }
 
     static class SyncIDGenerator extends AbstractIDGenerator {
         private final int step;
-        private AtomicLong base;
+        private long base;
         private long end;
 
         public SyncIDGenerator(CairoConfiguration configuration, String uniqueIdFileName, int step) {
@@ -144,60 +151,115 @@ public class IDGeneratorFactory {
         }
 
         @Override
-        public long getCurrentId() {
-            return base.get();
+        public synchronized void close() {
+            super.close();
+        }
+
+        @Override
+        public synchronized void ensureAtLeast(long minId) {
+            final long mem = uniqueIdMem;
+            if (mem == 0) {
+                return;
+            }
+            long fileId = Unsafe.getLongVolatile(mem);
+            long target = Math.max(Math.max(end, fileId), minId);
+            boolean hasWrittenFile = false;
+            while (fileId < target) {
+                final long prev = Os.compareAndSwap(mem, fileId, target);
+                if (prev == fileId) {
+                    hasWrittenFile = true;
+                    break;
+                }
+                fileId = prev;
+                target = Math.max(target, fileId);
+            }
+            if (hasWrittenFile) {
+                configuration.getFilesFacade().msync(mem, uniqueIdMemSize, configuration.getCommitMode() == CommitMode.ASYNC);
+            }
+            if (target > end) {
+                // Never merge externally claimed or floored ids into this generator's cached
+                // (base, end] batch: advance base together with end.
+                end = target;
+                base = target;
+            } else if (base < minId) {
+                base = minId;
+            }
+        }
+
+        @Override
+        public synchronized long getCurrentId() {
+            final long mem = uniqueIdMem;
+            if (mem != 0) {
+                final long fileId = Unsafe.getLongVolatile(mem);
+                if (fileId > end) {
+                    return fileId;
+                }
+            }
+            return base;
         }
 
         @Override
         public synchronized long getNextId() {
-            while (true) {
-                long next = base.incrementAndGet();
-                if (next <= end) {
-                    // hotPath
-                    return next;
-                }
-
-                synchronized (this) {
-                    // Check if new batch allocation still needed
-                    if (base.get() > end) {
-                        // Allocate the new batch from the persisted watermark, not only the one cached at
-                        // open(). The file is not private to this generator: replication advances a replica's
-                        // _wal_index.d with ids the primary allocated, while this generator may have opened it
-                        // when it still read 0. After a promotion a cached watermark would reissue ids the old
-                        // primary used: the promoted node writes into a WAL directory that still exists on its
-                        // peer, its wal lock is refused, and replication stalls. The non-batching generator
-                        // re-reads the mapping on every call; taking the larger value gives the same guarantee.
-                        long newEnd = Math.max(end, Unsafe.getLong(uniqueIdMem)) + step;
-                        persist(newEnd);
-                        base.set(newEnd - step);
-                        end = newEnd;
-                    }
-                }
+            final long next = base + 1;
+            if (next <= end) {
+                // hotPath
+                base = next;
+                return next;
             }
+
+            // Allocate the new batch from the persisted watermark, not only the one cached at
+            // open(). The file is not private to this generator: replication advances a replica's
+            // _wal_index.d with ids the primary allocated, while this generator may have opened it
+            // when it still read 0. After a promotion a cached watermark would reissue ids the old
+            // primary used: the promoted node writes into a WAL directory that still exists on its
+            // peer, its wal lock is refused, and replication stalls. The non-batching generator
+            // re-reads the mapping on every call; taking the larger value gives the same guarantee.
+            final long mem = uniqueIdMem;
+            long fileId = Unsafe.getLongVolatile(mem);
+            long newEnd;
+            while (true) {
+                newEnd = Math.max(end, fileId) + step;
+                final long prev = Os.compareAndSwap(mem, fileId, newEnd);
+                if (prev == fileId) {
+                    break;
+                }
+                fileId = prev;
+            }
+            configuration.getFilesFacade().msync(mem, uniqueIdMemSize, configuration.getCommitMode() == CommitMode.ASYNC);
+            end = newEnd;
+            base = newEnd - step + 1;
+            return base;
         }
 
         @Override
-        public void open(Path path) {
+        public synchronized void open(Path path) {
             super.open(path);
             end = super.getCurrentId();
-            base = new AtomicLong(end);
+            base = end;
         }
 
         @Override
-        public synchronized void raiseTo(long id) {
-            if (id > end) {
-                final long newEnd = Math.max(id, Unsafe.getLong(uniqueIdMem));
-                persist(newEnd);
-                end = newEnd;
-                base.set(newEnd);
-            } else if (base.get() < id) {
-                base.set(id);
+        public synchronized void reset() {
+            if (uniqueIdMem != 0) {
+                super.reset();
             }
+            end = 0;
+            base = 0;
         }
 
-        private void persist(long newEnd) {
-            Unsafe.putLong(uniqueIdMem, newEnd);
-            configuration.getFilesFacade().msync(uniqueIdMem, uniqueIdMemSize, configuration.getCommitMode() == CommitMode.ASYNC);
+        @Override
+        public synchronized void resync() {
+            final long mem = uniqueIdMem;
+            if (mem != 0) {
+                // Discard any cached batch so the next getNextId() allocates strictly above every
+                // id persisted to the mapping, even when an external writer's monotonic max update
+                // did not exceed the previously pre-allocated batch ceiling.
+                final long fileId = Unsafe.getLongVolatile(mem);
+                if (fileId > end) {
+                    end = fileId;
+                }
+                base = end;
+            }
         }
     }
 }

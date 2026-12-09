@@ -35,12 +35,14 @@ import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.ConcurrentHashMap;
 import io.questdb.std.LongList;
+import io.questdb.std.Misc;
 import io.questdb.std.Os;
 import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
+import java.lang.invoke.VarHandle;
 import java.util.Arrays;
 import java.util.Map;
 
@@ -287,6 +289,43 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
                 throw closeFailure;
             }
         }
+    }
+
+    /**
+     * Closes currently idle (unallocated) tenants for which {@link #shouldReturnToPool} returns
+     * {@code false}, without disturbing checked-out tenants or still-poolable idle tenants.
+     */
+    public boolean releaseIdleUnpoolable() {
+        final long thread = Thread.currentThread().threadId();
+        boolean isRemoved = false;
+        Throwable closeFailure = null;
+        for (Entry<T> e : entries.values()) {
+            do {
+                for (int i = 0; i < segmentSize; i++) {
+                    final T r = e.getTenant(i);
+                    if (r != null && !shouldReturnToPool(r)) {
+                        if (Unsafe.cas(e.allocations, i, UNALLOCATED, thread)) {
+                            final T current = e.getTenant(i);
+                            if (current != null && !shouldReturnToPool(current)) {
+                                isRemoved = true;
+                                try {
+                                    closeTenant(thread, e, i, PoolListener.EV_EXPIRE, PoolConstants.CR_IDLE);
+                                } catch (Throwable th) {
+                                    final TableToken token = current.getTableToken();
+                                    LOG.critical().$("error on closing idle unpoolable pool item [table=").$(token)
+                                            .$(", error=").$(th).I$();
+                                    closeFailure = Misc.foldCleanupFailurePreferringError(closeFailure, th);
+                                }
+                            }
+                            Unsafe.arrayPutOrdered(e.allocations, i, UNALLOCATED);
+                        }
+                    }
+                }
+                e = e.next;
+            } while (e != null);
+        }
+        CairoException.rethrowCleanupFailure(closeFailure);
+        return isRemoved;
     }
 
     public void unlock(TableToken tableToken) {
@@ -597,11 +636,11 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
     );
 
     @Override
-    protected boolean releaseAll(long deadline, boolean isInUseDetached) {
+    protected boolean releaseAll(long deadline) {
         long thread = Thread.currentThread().threadId();
         boolean removed = false;
         int casFailures = 0;
-        int closeReason = isInUseDetached ? PoolConstants.CR_POOL_CLOSE : PoolConstants.CR_IDLE;
+        int closeReason = deadline < Long.MAX_VALUE ? PoolConstants.CR_IDLE : PoolConstants.CR_POOL_CLOSE;
 
         TableToken leftBehind = null;
         for (Entry<T> e : entries.values()) {
@@ -624,7 +663,7 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
                             Unsafe.arrayPutOrdered(e.allocations, i, UNALLOCATED);
                         } else {
                             casFailures++;
-                            if (isInUseDetached) {
+                            if (deadline == Long.MAX_VALUE) {
                                 r.goodbye();
                                 Unsafe.arrayPutOrdered(e.allocations, i, UNALLOCATED);
                                 var rec = LOG.infoW().$("shutting down, table is left behind [table=").$(r.getTableToken()).$(']');
@@ -658,9 +697,9 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
         // WAL'd table leaves its entry behind flagged dropped -- cleared only once WalPurgeJob fully
         // deletes the dir and calls removeTableToken -- and a later reuse of the same dir name (tests
         // reset the table-id generator and recreate e.g. base_price~1) inherits that stale flag and
-        // disposes every writer on return. Gated to isInUseDetached: releaseInactive() runs concurrently
+        // disposes every writer on return. Gated to Long.MAX_VALUE: releaseInactive() runs concurrently
         // with get() in production, where removing an entry out from under a live borrow is unsafe.
-        if (isInUseDetached) {
+        if (deadline == Long.MAX_VALUE) {
             for (Map.Entry<CharSequence, Entry<T>> me : entries.entrySet()) {
                 final Entry<T> e = me.getValue();
                 if (isEntryEmpty(e)) {
@@ -697,13 +736,42 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
                     .I$();
             notifyListener(thread, tableToken, PoolListener.EV_RETURN, e.index, index);
 
+            // Fast path: if already dropped or declined by pool policy, close while we still hold
+            // exclusive ownership of the slot so neither get0() nor lock() can proceed before close finishes.
+            final boolean dropped = tenant.getRootEntry().dropped;
+            if (dropped || !shouldReturnToPool(tenant)) {
+                try {
+                    if (e.getTenant(index) == tenant) {
+                        closeTenant(
+                                thread,
+                                e,
+                                index,
+                                dropped ? PoolListener.EV_DROPPED : PoolListener.EV_OUT_OF_POOL_CLOSE,
+                                dropped ? PoolConstants.CR_DROPPED : PoolConstants.CR_IDLE
+                        );
+                    }
+                } finally {
+                    Unsafe.arrayPutOrdered(e.allocations, index, UNALLOCATED);
+                }
+                return true;
+            }
+
             // release the entry for anyone to pick up
             e.releaseOrAcquireTimes[index] = clock.getTicks();
             Unsafe.arrayPutOrdered(e.allocations, index, UNALLOCATED);
-            if (tenant.getRootEntry().dropped) {
-                // Table is dropped (entry removed or replaced) - close the tenant while holding
-                // the slot so lock() cannot succeed before the tenant releases its resources.
-                takeBackAndClose(tenant, e, index, thread, PoolListener.EV_DROPPED, PoolConstants.CR_DROPPED);
+            VarHandle.fullFence();
+            final boolean droppedAfterRelease = tenant.getRootEntry().dropped;
+            if (droppedAfterRelease || !shouldReturnToPool(tenant)) {
+                // Table was dropped or pool policy flipped concurrently (e.g. node demoted to replica)
+                // - take back and close while holding the slot so lock() cannot succeed before resources are released.
+                takeBackAndClose(
+                        tenant,
+                        e,
+                        index,
+                        thread,
+                        droppedAfterRelease ? PoolListener.EV_DROPPED : PoolListener.EV_OUT_OF_POOL_CLOSE,
+                        droppedAfterRelease ? PoolConstants.CR_DROPPED : PoolConstants.CR_IDLE
+                );
                 return true;
             }
             final boolean closed = isClosed();
@@ -725,20 +793,8 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
                 .put(", index=").put(index).put(']');
     }
 
-    /**
-     * Takes back and closes a tenant that {@link #returnToPool} has just put in the pool, holding the slot until
-     * the close completes so {@link #lock(TableToken)} cannot succeed while the tenant still holds resources.
-     * Does nothing when another thread took the tenant meanwhile, to use it or to close it.
-     */
-    protected void takeBackAndClose(T tenant, @NotNull Entry<T> e) {
-        takeBackAndClose(
-                tenant,
-                e,
-                tenant.getIndex(),
-                Thread.currentThread().threadId(),
-                PoolListener.EV_OUT_OF_POOL_CLOSE,
-                PoolConstants.CR_IDLE
-        );
+    protected boolean shouldReturnToPool(T tenant) {
+        return true;
     }
 
     public static final class Entry<T> {

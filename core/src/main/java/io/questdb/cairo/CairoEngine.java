@@ -3481,16 +3481,6 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     /**
-     * Whether the WAL writer pool keeps an idle writer of the table: a writer the pool does not keep closes when it
-     * goes back, and releases its WAL id. The base engine keeps every one; Enterprise keeps none on a replica of a
-     * table it follows, whose WAL ids the primary hands out. An edition that stops keeping them changes what this
-     * returns first, then releases the idle writers, see {@link #releaseIdleWalWriters()}.
-     */
-    public boolean isIdleWalWriterKept(TableToken tableToken) {
-        return true;
-    }
-
-    /**
      * Whether a {@code DROP TABLE} or {@code DROP MATERIALIZED VIEW} of the table or materialized view of this name
      * drops only this node's copy, which a read-only node then accepts: {@link io.questdb.griffin.ReadOnlyStatementGate}
      * lets it through, and the edition's drop path takes it. Only consulted while {@link #isReadOnlyMode()} is true.
@@ -3738,6 +3728,18 @@ public class CairoEngine implements Closeable, WriterSource {
         validNameOrThrow(tableName);
         final String tableNameStr = Chars.toString(tableName);
         return tableNameRegistry.lockTableName(tableNameStr, dirName, tableId, isView, isMatView, isLiveView, isWal);
+    }
+
+    /**
+     * Locks the table's writer pool entry, closing a pooled writer, so that no writer opens until
+     * {@link #unlockTableWriter(TableToken)}. See {@link WriterPool#lock(TableToken, String)}.
+     *
+     * @return null when locked, otherwise the reason it could not lock: the reason of the thread that owns the
+     * entry, or {@link WriterPool#OWNERSHIP_REASON_MISSING} when the table lock file cannot be locked
+     * @throws io.questdb.cairo.pool.ex.PoolClosedException when the pool has closed
+     */
+    public String lockTableWriter(TableToken tableToken, String lockReason) {
+        return writerPool.lock(tableToken, lockReason);
     }
 
     public boolean lockWalWriters(TableToken tableToken) {
@@ -4025,11 +4027,21 @@ public class CairoEngine implements Closeable, WriterSource {
         return walWriterPool.releaseCrashOrphanedTenants() + viewWalWriterPool.releaseCrashOrphanedTenants();
     }
 
-    /**
-     * Closes the WAL writers idle in the pool, and leaves those in use. See {@link #isIdleWalWriterKept(TableToken)}.
-     */
-    public void releaseIdleWalWriters() {
-        walWriterPool.releaseIdle();
+    public boolean releaseIdleUnpoolableWalWriters() {
+        boolean isRemoved = false;
+        Throwable failure = null;
+        try {
+            isRemoved = walWriterPool.releaseIdleUnpoolable();
+        } catch (Throwable th) {
+            failure = th;
+        }
+        try {
+            isRemoved |= viewWalWriterPool.releaseIdleUnpoolable();
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailurePreferringError(failure, th);
+        }
+        CairoException.rethrowCleanupFailure(failure);
+        return isRemoved;
     }
 
     public boolean releaseInactive() {
@@ -4263,6 +4275,10 @@ public class CairoEngine implements Closeable, WriterSource {
         this.walLocker = walLocker;
     }
 
+    public boolean shouldPoolWalWriter(TableToken tableToken) {
+        return true;
+    }
+
     public void signalClose() {
         closing = true;
 
@@ -4319,6 +4335,10 @@ public class CairoEngine implements Closeable, WriterSource {
 
     public void unlockTableName(TableToken tableToken) {
         tableNameRegistry.unlockTableName(tableToken);
+    }
+
+    public void unlockTableWriter(TableToken tableToken) {
+        writerPool.unlock(tableToken);
     }
 
     public void unlockWalPurgeJob() {
@@ -5650,8 +5670,8 @@ public class CairoEngine implements Closeable, WriterSource {
         final String newDirName;
         if (suppliedDir != null) {
             // Replica variant: adopt the primary's dir (and the tableId encoded in it) verbatim so both
-            // nodes converge on the same identity. The id generator is not consulted - replicated tables
-            // always take their id from the primary, never from the local generator.
+            // nodes converge on the same identity; the local table-id generator is floored to at least
+            // newTableId once validation and rename succeed below.
             try {
                 newTableId = TableUtils.getTableIdFromTableDir(suppliedDir);
             } catch (NumericException e) {
@@ -5755,6 +5775,9 @@ public class CairoEngine implements Closeable, WriterSource {
                 // unconditional because the swap's durability is. A crash before it leaves the old table live,
                 // with the new directory as a duplicate-name orphan.
                 TableUtils.fsyncDirDurable(ff, dst.of(root).$());
+                if (suppliedDir != null) {
+                    tableIdGenerator.ensureAtLeast(newTableId);
+                }
 
                 // Drop the old table and register the rebuilt directory in one durable step (one tables.d sync in
                 // logSwapTable), so a power loss cannot leave the old table dropped and the new one unregistered.

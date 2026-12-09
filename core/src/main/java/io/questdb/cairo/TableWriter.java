@@ -561,10 +561,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     // them checks this first.
     private boolean fullyConstructed;
     private boolean isParquetIndexPurgePending;
-    // The table follows another database's transaction log: the TTL and the renames that log carries are
-    // that database's, and its WAL may hold events of a later version, see
-    // TableDefinitionExtension.isTransactionLogForeign().
-    private boolean isTransactionLogForeign;
     private int lastErrno;
     private boolean lastOpenPartitionIsReadOnly;
     private long lastOpenPartitionTs = Long.MIN_VALUE;
@@ -787,9 +783,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             // anchor would lose those writes. The table enrols at the first open with its WAL token.
             final boolean privateRootWriter = !Chars.equals(root, configuration.getDbRoot());
             this.publishesCommittedTxn = !privateRootWriter && tableToken.isWal();
-            this.isTransactionLogForeign = !privateRootWriter
-                    && tableToken.isWal()
-                    && engine.getTableDefinitionExtension().isTransactionLogForeign(tableToken);
             this.adaptiveEnrollmentPending = !privateRootWriter
                     && tableToken.isWal()
                     && metadata.isWalEnabled()
@@ -5110,7 +5103,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         if (walTxnDetails == null) {
             // Lazy creation
             walTxnDetails = new WalTxnDetails(configuration, getWalMaxLagRows());
-            walTxnDetails.setUnknownWalTxnTypeAccepted(isTransactionLogForeign);
         }
         if (configuration.getWalApplyBlockSize() > 0) {
             walTxnDetails.setBlockLookaheadRows(getWalMaxBlockRows());
@@ -5341,6 +5333,90 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
     }
 
+    public boolean removeLogicalPartitions(@NotNull LongList logicalTimestamps) {
+        if (!PartitionBy.isPartitioned(partitionBy) || logicalTimestamps.size() == 0) {
+            return false;
+        }
+
+        // commit changes, there may be uncommitted rows of any partition
+        commit();
+
+        final int partitionCount = txWriter.getPartitionCount();
+        if (partitionCount == 0) {
+            return false;
+        }
+
+        final int requestedSize = logicalTimestamps.size();
+        final LongList normalized = new LongList(requestedSize);
+        for (int i = 0; i < requestedSize; i++) {
+            normalized.add(txWriter.getLogicalPartitionTimestamp(logicalTimestamps.getQuick(i)));
+        }
+        normalized.sort();
+
+        int uniqueCount = 0;
+        for (int i = 0; i < requestedSize; i++) {
+            final long ts = normalized.getQuick(i);
+            if (uniqueCount == 0 || ts != normalized.getQuick(uniqueCount - 1)) {
+                normalized.setQuick(uniqueCount++, ts);
+            }
+        }
+        normalized.setPos(uniqueCount);
+
+        int distinctExisting = 0;
+        long prevExistingLogicalTs = Long.MIN_VALUE;
+        int reqIdx = 0;
+        final LongList matched = new LongList(Math.min(uniqueCount, partitionCount));
+        for (int i = 0; i < partitionCount; i++) {
+            final long existingLogicalTs = txWriter.getLogicalPartitionTimestamp(txWriter.getPartitionTimestampByIndex(i));
+            if (distinctExisting > 0 && existingLogicalTs == prevExistingLogicalTs) {
+                continue;
+            }
+            prevExistingLogicalTs = existingLogicalTs;
+            distinctExisting++;
+
+            while (reqIdx < uniqueCount && normalized.getQuick(reqIdx) < existingLogicalTs) {
+                reqIdx++;
+            }
+            if (reqIdx < uniqueCount && normalized.getQuick(reqIdx) == existingLogicalTs) {
+                matched.add(existingLogicalTs);
+                reqIdx++;
+            }
+        }
+
+        final int matchedCount = matched.size();
+        if (matchedCount == 0) {
+            return false;
+        }
+        if (matchedCount == distinctExisting) {
+            partitionRemoveCandidates.clear();
+            removeAllPartitions();
+            return true;
+        }
+
+        partitionRemoveCandidates.clear();
+        final long lastLogicalTs = txWriter.getLogicalPartitionTimestamp(txWriter.getPartitionTimestampByIndex(partitionCount - 1));
+        boolean dropLast = false;
+        boolean dropped = false;
+
+        for (int i = matchedCount - 1; i >= 0; i--) {
+            final long ts = matched.getQuick(i);
+            if (ts == lastLogicalTs) {
+                dropLast = true;
+                continue;
+            }
+            dropped |= dropLogicalPartitionPieces(ts);
+        }
+
+        if (dropLast) {
+            dropped |= dropLogicalPartitionPieces(lastLogicalTs);
+        }
+
+        if (dropped) {
+            commitRemovePartitionOperation(true);
+        }
+        return dropped;
+    }
+
     @Override
     public boolean removePartition(long timestamp) {
         partitionRemoveCandidates.clear();
@@ -5355,20 +5431,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         // One logical partition may be split into multiple physical partitions.
         // For example, partition daily '2024-02-24' can be stored as 2 pieces '2024-02-24' and '2024-02-24T12'
         long logicalPartitionTimestampToDelete = txWriter.getLogicalPartitionTimestamp(timestamp);
-        // The first piece can be '2024-02-24T12' when a replace-range commit removed '2024-02-24'.
-        final int partitionIndex = txWriter.getLogicalPartitionFirstIndex(logicalPartitionTimestampToDelete);
-
-        boolean dropped = false;
-        if (partitionIndex > -1) {
-            long partitionTimestamp;
-            // Dropping a piece shifts the next one into partitionIndex.
-            while (partitionIndex < txWriter.getPartitionCount() &&
-                    txWriter.getLogicalPartitionTimestamp(
-                            partitionTimestamp = txWriter.getPartitionTimestampByIndex(partitionIndex)
-                    ) == logicalPartitionTimestampToDelete) {
-                dropped |= dropPartitionByExactTimestamp(partitionTimestamp);
-            }
-        }
+        final boolean dropped = dropLogicalPartitionPieces(logicalPartitionTimestampToDelete);
 
         if (dropped) {
             commitRemovePartitionOperation(true);
@@ -5518,13 +5581,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         // table writer is not involved in concurrent table rename, the `fromTableName` must
         // always match tableWriter's table name
         LOG.debug().$("renaming table [path=").$substr(pathRootSize, path).$(", seqTxn=").$(txWriter.getSeqTxn()).I$();
-        // A rename in a foreign transaction log renamed the table it was written for, this table keeps its name.
-        if (!isTransactionLogForeign) {
-            try {
-                overwriteTableNameFile(path, ddlMem, ff, toTableName);
-            } finally {
-                path.trimTo(pathSize);
-            }
+        try {
+            overwriteTableNameFile(path, ddlMem, ff, toTableName);
+        } finally {
+            path.trimTo(pathSize);
         }
         // Record column structure version bump in txn file for WAL sequencer structure version to match the writer structure version.
         bumpColumnStructureVersion();
@@ -9477,6 +9537,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         final long lastPartitionTs = txWriter.getLastPartitionTimestamp();
         final long lastPartitionNameTxn = txWriter.getPartitionNameTxnByPartitionTimestamp(lastPartitionTs);
         final long lastPartitionSize = txWriter.getPartitionRowCountByTimestamp(lastPartitionTs);
+        // A delta-active partition takes no direct appends: the O3 path routes its rows into the
+        // table-scoped delta, which serves its indexes once it exists, so its directory need not
+        // hold the key files. Release its writers, as for a row-less column below.
+        final boolean isLastPartitionDeltaActive = txWriter.isPartitionDeltaActiveByPartitionTimestamp(lastPartitionTs);
         setStateForTimestamp(path, lastPartitionTs);
         final int plen = path.size();
         try {
@@ -9500,7 +9564,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     // append-blocked partition, so leaving it alone would strand it on whatever
                     // EARLIER partition it was last configured for. No truncate - those are another
                     // partition's files, and this writer is not the one that owns their extent.
-                    if (columnTop >= lastPartitionSize) {
+                    if (isLastPartitionDeltaActive || columnTop >= lastPartitionSize) {
                         indexer.releaseIndexWriterNoTruncate();
                         continue;
                     }
@@ -11152,6 +11216,23 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
     }
 
+    private boolean dropLogicalPartitionPieces(long logicalPartitionTimestamp) {
+        // The first piece can be '2024-02-24T12' when a replace-range commit removed '2024-02-24'.
+        final int partitionIndex = txWriter.getLogicalPartitionFirstIndex(logicalPartitionTimestamp);
+        boolean dropped = false;
+        if (partitionIndex > -1) {
+            long partitionTimestamp;
+            // Dropping a piece shifts the next one into partitionIndex.
+            while (partitionIndex < txWriter.getPartitionCount() &&
+                    txWriter.getLogicalPartitionTimestamp(
+                            partitionTimestamp = txWriter.getPartitionTimestampByIndex(partitionIndex)
+                    ) == logicalPartitionTimestamp) {
+                dropped |= dropPartitionByExactTimestamp(partitionTimestamp);
+            }
+        }
+        return dropped;
+    }
+
     private boolean dropPartitionByExactTimestamp(long timestamp) {
         final long minTimestamp = txWriter.getMinTimestamp(); // table min timestamp
         final long maxTimestamp = txWriter.getMaxTimestamp(); // table max timestamp
@@ -11224,8 +11305,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 } else {
                     partitionTimestampHi = txWriter.getCurrentPartitionMaxTimestamp(nextMaxTimestamp);
                 }
+                lastPartitionTimestamp = prevTimestamp;
             } else {
                 rowAction = ROW_ACTION_OPEN_PARTITION;
+                partitionTimestampHi = Long.MIN_VALUE;
+                lastPartitionTimestamp = Long.MIN_VALUE;
             }
         } else {
             // when we want to delete first partition we must find out minTimestamp from
@@ -11258,8 +11342,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
     private void enforceTtl(long wallClockMicros) {
         final int ttl = metadata.getTtlHoursOrMonths();
-        // The TTL in a foreign transaction log is the retention of the table it was written for.
-        if (ttl == 0 || isTransactionLogForeign) {
+        if (ttl == 0) {
             return;
         }
 
@@ -13240,13 +13323,14 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
     /**
      * Whether the last partition refuses to be opened and positioned for an in-place append, so every commit into it
-     * has to go through the O3 path instead: it is parquet, it is composite, or the table is a merge-append table.
-     * An empty table has no last partition to block. For the table-wide rule, which holds from the empty table on and
-     * says nothing about parquet or composite partitions, use {@link #isMergeAppendTable()}.
+     * has to go through the O3 path instead: it is parquet, it is composite, it is Delta-active, or the table is a
+     * merge-append table. An empty table has no last partition to block. For the table-wide rule, which holds from the
+     * empty table on and says nothing about parquet, composite or Delta-active partitions, use
+     * {@link #isMergeAppendTable()}.
      */
     private boolean isLastPartitionAppendBlocked() {
         return txWriter.getPartitionCount() > 0
-                && (isLastPartitionParquet() || isLastPartitionComposite() || isMergeAppendTable());
+                && (isLastPartitionParquet() || isLastPartitionComposite() || isLastPartitionDeltaActive() || isMergeAppendTable());
     }
 
     private boolean isLastPartitionClosed() {
@@ -13262,6 +13346,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     private boolean isLastPartitionComposite() {
         int partitionCount = txWriter.getPartitionCount();
         return partitionCount > 0 && txWriter.isPartitionComposite(partitionCount - 1);
+    }
+
+    private boolean isLastPartitionDeltaActive() {
+        final int partitionCount = txWriter.getPartitionCount();
+        return partitionCount > 0 && txWriter.isPartitionDeltaActive(partitionCount - 1);
     }
 
     private boolean isLastPartitionParquet() {

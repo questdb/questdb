@@ -61,6 +61,7 @@ import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.ReadOnlyObjList;
 import io.questdb.std.Unsafe;
@@ -129,7 +130,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
             try (WalWriter writer = engine.getWalWriter(token)) {
                 for (int i = 1; i <= 10; i++) {
                     appendIntRow(writer, i, baseTs + i * 1_000_000L);
-                    writer.commitRemoteData(1L, i);
+                    writer.commitRemoteData(1L, i, Numbers.LONG_NULL);
                 }
             }
             EXTENSION.resetCounters();
@@ -146,9 +147,9 @@ public class WalRemoteDataTest extends AbstractCairoTest {
             EXTENSION.appliedEvents.clear();
             try (WalWriter writer = engine.getWalWriter(token)) {
                 appendIntRow(writer, 11, baseTs + 11_000_000L);
-                writer.commitRemoteData(1L, 11L);
+                writer.commitRemoteData(1L, 11L, Numbers.LONG_NULL);
                 appendIntRow(writer, 11_999, baseTs + 11_500_000L);
-                writer.commitRemoteData(1L, 11L);
+                writer.commitRemoteData(1L, 11L, Numbers.LONG_NULL);
             }
             drainWalQueue();
             Assert.assertEquals(1, EXTENSION.appliedEvents.size());
@@ -159,9 +160,9 @@ public class WalRemoteDataTest extends AbstractCairoTest {
             EXTENSION.appliedEvents.clear();
             try (WalWriter writer = engine.getWalWriter(token)) {
                 appendIntRow(writer, 15, baseTs + 15_000_000L);
-                writer.commitRemoteData(1L, 15L);
+                writer.commitRemoteData(1L, 15L, Numbers.LONG_NULL);
                 appendIntRow(writer, 12_999, baseTs + 15_500_000L);
-                writer.commitRemoteData(1L, 12L);
+                writer.commitRemoteData(1L, 12L, Numbers.LONG_NULL);
             }
             drainWalQueue();
             Assert.assertEquals(1, EXTENSION.appliedEvents.size());
@@ -171,9 +172,9 @@ public class WalRemoteDataTest extends AbstractCairoTest {
             EXTENSION.appliedEvents.clear();
             try (WalWriter writer = engine.getWalWriter(token)) {
                 appendIntRow(writer, 16, baseTs + 16_000_000L);
-                writer.commitRemoteData(1L, 16L);
+                writer.commitRemoteData(1L, 16L, Numbers.LONG_NULL);
                 appendIntRow(writer, 201, baseTs + 17_000_000L);
-                writer.commitRemoteData(2L, 1L);
+                writer.commitRemoteData(2L, 1L, Numbers.LONG_NULL);
             }
             drainWalQueue();
             Assert.assertEquals(2, EXTENSION.appliedEvents.size());
@@ -184,11 +185,11 @@ public class WalRemoteDataTest extends AbstractCairoTest {
             EXTENSION.appliedEvents.clear();
             try (WalWriter writer = engine.getWalWriter(token)) {
                 appendIntRow(writer, 301, baseTs + 18_000_000L);
-                writer.commitRemoteData(2L, -1L);
+                writer.commitRemoteData(2L, -1L, Numbers.LONG_NULL);
                 appendIntRow(writer, 302, baseTs + 19_000_000L);
-                writer.commitRemoteData(2L, -1L);
+                writer.commitRemoteData(2L, -1L, Numbers.LONG_NULL);
                 appendIntRow(writer, 350, baseTs + 20_000_000L);
-                writer.commitRemoteData(2L, 50L);
+                writer.commitRemoteData(2L, 50L, Numbers.LONG_NULL);
             }
             drainWalQueue();
             Assert.assertEquals(1, EXTENSION.appliedEvents.size());
@@ -200,17 +201,17 @@ public class WalRemoteDataTest extends AbstractCairoTest {
             EXTENSION.appliedEvents.clear();
             try (WalWriter writer = engine.getWalWriter(token)) {
                 appendIntRow(writer, 401, baseTs + 21_000_000L);
-                writer.commitRemoteData(2L, -1L);
+                writer.commitRemoteData(2L, -1L, Numbers.LONG_NULL);
                 appendIntRow(writer, 499, baseTs + 21_500_000L);
-                writer.commitRemoteData(2L, 50L);
+                writer.commitRemoteData(2L, 50L, Numbers.LONG_NULL);
                 appendIntRow(writer, 402, baseTs + 22_000_000L);
-                writer.commitRemoteData(2L, 0L);
+                writer.commitRemoteData(2L, 0L, Numbers.LONG_NULL);
                 appendIntRow(writer, 498, baseTs + 22_500_000L);
-                writer.commitRemoteData(2L, 50L);
+                writer.commitRemoteData(2L, 50L, Numbers.LONG_NULL);
                 appendIntRow(writer, 460, baseTs + 23_000_000L);
-                writer.commitRemoteData(2L, 60L);
+                writer.commitRemoteData(2L, 60L, Numbers.LONG_NULL);
                 appendIntRow(writer, 461, baseTs + 24_000_000L);
-                writer.commitRemoteData(2L, -1L);
+                writer.commitRemoteData(2L, -1L, Numbers.LONG_NULL);
             }
             drainWalQueue();
             Assert.assertEquals(2, EXTENSION.appliedEvents.size());
@@ -296,7 +297,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
             try (WalWriter w = engine.getWalWriter(tZeroEmpty)) {
                 w.commitRebaseSeed();
                 appendIntRow(w, 999, 0L);
-                w.commitRemoteData(1L, 5L);
+                w.commitRemoteData(1L, 5L, Numbers.LONG_NULL);
             }
             runApplyOnce(tZeroEmpty);
             try (TableWriter tw = getWriter(tZeroEmpty)) {
@@ -321,13 +322,13 @@ public class WalRemoteDataTest extends AbstractCairoTest {
             try (WalWriter w = engine.getWalWriter(tZeroIdx)) {
                 appendSymIntRow(w, "p1", 1, day1 + 1_000_000L);
                 appendSymIntRow(w, "p2", 2, day2 + 1_000_000L);
-                w.commitRemoteData(1L, 1L);
+                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
             }
             drainWalQueue();
             try (WalWriter w = engine.getWalWriter(tZeroIdx)) {
                 w.commitRebaseSeed();
                 appendSymIntRow(w, "dup", 999, 0L);
-                w.commitRemoteData(1L, 1L);
+                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
             }
             runApplyOnce(tZeroIdx);
             try (TableWriter tw = getWriter(tZeroIdx)) {
@@ -354,7 +355,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                 r.putVarchar(0, new Utf8String("k1"));
                 r.putInt(1, 1);
                 r.append();
-                w.commitRemoteData(1L, 1L);
+                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
             }
             drainWalQueue();
             try (WalWriter w = engine.getWalWriter(tClosedDedup)) {
@@ -371,7 +372,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                 dup.putVarchar(0, new Utf8String("k_dup"));
                 dup.putInt(1, 999);
                 dup.append();
-                w.commitRemoteData(1L, 1L);
+                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
             }
             runApplyOnce(tClosedDedup);
             Assert.assertEquals(2, readLagRowCount(tClosedDedup));
@@ -450,14 +451,14 @@ public class WalRemoteDataTest extends AbstractCairoTest {
             final TableToken token = engine.verifyTableName("t_fault_lag");
             try (WalWriter w = engine.getWalWriter(token)) {
                 appendIntRow(w, 1, day1 + 20_000_000L);
-                w.commitRemoteData(1L, 1L);
+                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
             }
             drainWalQueue();
             try (WalWriter w = engine.getWalWriter(token)) {
                 appendIntRow(w, 2, day1 + 10_000_000L);
                 w.commit();
                 appendIntRow(w, 3, day1 + 5_000_000L);
-                w.commitRemoteData(1L, 1L);
+                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
             }
             runApplyOnce(token);
             Assert.assertEquals(1, readLagRowCount(token));
@@ -479,14 +480,14 @@ public class WalRemoteDataTest extends AbstractCairoTest {
             final TableToken oomToken = engine.verifyTableName("t_fault_oom");
             try (WalWriter w = engine.getWalWriter(oomToken)) {
                 appendIntRow(w, 1, day1 + 20_000_000L);
-                w.commitRemoteData(1L, 1L);
+                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
             }
             drainWalQueue();
             try (WalWriter w = engine.getWalWriter(oomToken)) {
                 appendIntRow(w, 2, day1 + 10_000_000L);
                 w.commit();
                 appendIntRow(w, 3, day1 + 5_000_000L);
-                w.commitRemoteData(1L, 1L);
+                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
             }
             runApplyOnce(oomToken);
             Assert.assertEquals(1, readLagRowCount(oomToken));
@@ -531,17 +532,17 @@ public class WalRemoteDataTest extends AbstractCairoTest {
 
             try (WalWriter writer = engine.getWalWriter(t1)) {
                 appendIntRow(writer, 100, t0 + 1_000_000L);
-                writer.commitRemoteData(1L, 10L);
+                writer.commitRemoteData(1L, 10L, Numbers.LONG_NULL);
             }
             drainWalQueue();
 
             EXTENSION.appliedEvents.clear();
             try (WalWriter writer = engine.getWalWriter(t1)) {
                 appendIntRow(writer, 500, t0 + 2_000_000L);
-                writer.commitRemoteData(1L, 50L, t0, t1Hi, WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE);
+                writer.commitRemoteData(1L, 50L, Numbers.LONG_NULL, t0, t1Hi, WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE);
 
                 appendIntRow(writer, 500, t0 + 2_000_000L);
-                writer.commitRemoteData(1L, 50L, t0, t1Hi, WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE);
+                writer.commitRemoteData(1L, 50L, Numbers.LONG_NULL, t0, t1Hi, WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE);
             }
             drainWalQueue();
 
@@ -566,10 +567,10 @@ public class WalRemoteDataTest extends AbstractCairoTest {
 
             try (WalWriter writer = engine.getWalWriter(t2)) {
                 appendIntRow(writer, 501, t0 + 5_000_000L);
-                writer.commitRemoteData(1L, 50L);
+                writer.commitRemoteData(1L, 50L, Numbers.LONG_NULL);
 
                 appendIntRow(writer, 450, t0 + 3_000_000L);
-                writer.commitRemoteData(1L, 45L, t0, t1Hi, WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE);
+                writer.commitRemoteData(1L, 45L, Numbers.LONG_NULL, t0, t1Hi, WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE);
             }
             drainWalQueue();
 
@@ -602,7 +603,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                 // Commit baseline REMOTE_DATA(1, 10) and apply so watermark is 10.
                 try (WalWriter writer = engine.getWalWriter(token)) {
                     appendIntRow(writer, 10, baseTs);
-                    writer.commitRemoteData(1L, 10L);
+                    writer.commitRemoteData(1L, 10L, Numbers.LONG_NULL);
                 }
                 drainWalQueue();
                 Assert.assertEquals(1, EXTENSION.appliedEvents.size());
@@ -615,7 +616,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                     appendIntRow(writer, 20, baseTs + 2_000_000L);
                     writer.commit();
                     appendIntRow(writer, 999, baseTs + 1_000_000L);
-                    writer.commitRemoteData(1L, 10L);
+                    writer.commitRemoteData(1L, 10L, Numbers.LONG_NULL);
                 }
 
                 runApplyOnce(token);
@@ -661,7 +662,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
             final TableToken tIdx = engine.verifyTableName("t_idx");
             try (WalWriter w = engine.getWalWriter(tIdx)) {
                 appendSymIntRow(w, "a", 1, day1 + 10_000_000L);
-                w.commitRemoteData(1L, 1L);
+                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
             }
             drainWalQueue();
 
@@ -670,7 +671,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                 appendSymIntRow(w, "b", 2, day1 + 20_000_000L);
                 w.commit();
                 appendSymIntRow(w, "dup_fast", 999, day1 + 15_000_000L);
-                w.commitRemoteData(1L, 1L);
+                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
             }
             runApplyOnce(tIdx);
             Assert.assertEquals(1, readLagRowCount(tIdx));
@@ -683,7 +684,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                 appendSymIntRow(w, "a", 3, day1 + 5_000_000L);
                 w.commit();
                 appendSymIntRow(w, "dup_o3", 888, day1 + 4_000_000L);
-                w.commitRemoteData(1L, 1L);
+                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
             }
             runApplyOnce(tIdx);
             Assert.assertEquals(1, readLagRowCount(tIdx));
@@ -694,7 +695,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
             // Follow-up commit after both fast-lag and O3-lag flushes, then indexed lookup.
             try (WalWriter w = engine.getWalWriter(tIdx)) {
                 appendSymIntRow(w, "a", 4, day1 + 30_000_000L);
-                w.commitRemoteData(1L, 2L);
+                w.commitRemoteData(1L, 2L, Numbers.LONG_NULL);
             }
             drainWalQueue();
 
@@ -731,7 +732,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
             final TableToken tDedup = engine.verifyTableName("t_dedup");
             try (WalWriter w = engine.getWalWriter(tDedup)) {
                 appendVarDedupRow(w, "k1", "s1", 1, day1 + 10_000_000L);
-                w.commitRemoteData(1L, 1L);
+                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
             }
             drainWalQueue();
 
@@ -741,7 +742,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                 appendVarDedupRow(w, "k2", "s2", 20, day1 + 20_000_000L);
                 w.commit();
                 appendVarDedupRow(w, "k_dup", "s_dup", 999, day1 + 15_000_000L);
-                w.commitRemoteData(1L, 1L);
+                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
             }
             runApplyOnce(tDedup);
             Assert.assertEquals(2, readLagRowCount(tDedup));
@@ -767,7 +768,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                 appendIntRow(w, 77, day1 + 2_000_000L);
                 w.commit();
                 appendIntRow(w, 999, day1 + 1_000_000L);
-                w.commitRemoteData(1L, 5L);
+                w.commitRemoteData(1L, 5L, Numbers.LONG_NULL);
             }
             runApplyOnce(tEmptyLag);
             Assert.assertEquals(1, readLagRowCount(tEmptyLag));
@@ -791,7 +792,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
             try (WalWriter w = engine.getWalWriter(tPq)) {
                 appendIntRow(w, 1, day1 + 1_000_000L);
                 appendIntRow(w, 2, day2 + 1_000_000L);
-                w.commitRemoteData(1L, 1L);
+                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
             }
             drainWalQueue();
             execute("ALTER TABLE t_pq CONVERT PARTITION TO PARQUET LIST '2026-01-01'");
@@ -802,7 +803,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                 appendIntRow(w, 3, day1 + 2_000_000L);
                 w.commit();
                 appendIntRow(w, 999, day1 + 1_000_000L);
-                w.commitRemoteData(1L, 1L);
+                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
             }
             runApplyOnce(tPq);
             Assert.assertEquals(1, readLagRowCount(tPq));
@@ -814,7 +815,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
             drainWalQueue();
             try (WalWriter w = engine.getWalWriter(tPq)) {
                 appendIntRow(w, 888, day2 + 3_000_000L);
-                w.commitRemoteData(1L, 1L);
+                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
             }
             drainWalQueue();
 
@@ -835,14 +836,14 @@ public class WalRemoteDataTest extends AbstractCairoTest {
             try (WalWriter w = engine.getWalWriter(tRo)) {
                 appendIntRow(w, 1, day1 + 1_000_000L);
                 appendIntRow(w, 2, day2 + 1_000_000L);
-                w.commitRemoteData(1L, 1L);
+                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
             }
             drainWalQueue();
             try (WalWriter w = engine.getWalWriter(tRo)) {
                 appendIntRow(w, 3, day1 + 2_000_000L);
                 w.commit();
                 appendIntRow(w, 999, day1 + 1_000_000L);
-                w.commitRemoteData(1L, 1L);
+                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
             }
             runApplyOnce(tRo);
             Assert.assertEquals(1, readLagRowCount(tRo));
@@ -894,7 +895,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                 writer.getColumnPrimaryMemory(0).putInt(10);
                 writer.getDesignatedTimestampMemory().putLong128(baseTs, 0L);
                 writer.finishRemoteColumnarWrite(1, baseTs, baseTs, false);
-                writer.commitRemoteData(0L, -1L);
+                writer.commitRemoteData(0L, -1L, Numbers.LONG_NULL);
 
                 final long maxAllowed = (Long.MAX_VALUE >>> 5) - 1L;
                 Assert.assertThrows(
@@ -918,13 +919,13 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                 tsMem.putLong128(baseTs + 4_000_000L, 4L);
                 tsMem.putLong128(baseTs + 5_000_000L, 5L);
                 writer.finishRemoteColumnarWrite(3, baseTs + 1_000_000L, baseTs + 5_000_000L, false);
-                writer.commitRemoteData(1L, 0L);
+                writer.commitRemoteData(1L, 0L, Numbers.LONG_NULL);
 
                 // Boundary sourceEpoch and sourceTxn values.
                 xMem.putInt(70);
                 tsMem.putLong128(baseTs + 6_000_000L, 6L);
                 writer.finishRemoteColumnarWrite(1, baseTs + 6_000_000L, baseTs + 6_000_000L, false);
-                writer.commitRemoteData(2L, Long.MAX_VALUE);
+                writer.commitRemoteData(2L, Long.MAX_VALUE, Numbers.LONG_NULL);
             }
 
             drainWalQueue();
@@ -1094,7 +1095,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                     writeVarColValue(writer, 4, null, arr);
                     writer.getDesignatedTimestampMemory().putLong128(baseTs, 0L);
                     writer.finishRemoteColumnarWrite(1, baseTs, baseTs, false);
-                    writer.commitRemoteData(1L, 1L);
+                    writer.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
 
                     for (int varCol : new int[]{1, 2, 3, 4}) {
                         writer.getColumnPrimaryMemory(varCol).putLong(0xCAFEBABEL);
@@ -1111,7 +1112,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                     writer.getColumnPrimaryMemory(0).putInt(20);
                     writer.getDesignatedTimestampMemory().putLong128(baseTs + 2_000_000L, 1L);
                     writer.finishRemoteColumnarWrite(1, baseTs + 2_000_000L, baseTs + 2_000_000L, false);
-                    writer.commitRemoteData(1L, 2L);
+                    writer.commitRemoteData(1L, 2L, Numbers.LONG_NULL);
                 }
             }
 
@@ -1623,7 +1624,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                 writer.getColumnPrimaryMemory(0).putInt(555);
                 writer.getDesignatedTimestampMemory().putLong128(baseTs + 3_000_000L, 2L);
                 writer.resolveSymbolForRemote(2, "leaked_empty_replace");
-                writer.commitRemoteData(1L, 10L, baseTs + 10_000_000L, baseTs + 20_000_000L, WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE);
+                writer.commitRemoteData(1L, 10L, Numbers.LONG_NULL, baseTs + 10_000_000L, baseTs + 20_000_000L, WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE);
 
                 // Subsequent row must land at exact row index 2 with no offset corruption.
                 final TableWriter.Row row3 = writer.newRow(baseTs + 4_000_000L);
@@ -1844,7 +1845,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                 ArrayTypeDriver.appendValue(writer.getColumnSecondaryMemory(17), writer.getColumnPrimaryMemory(17), arr);
                 writer.getDesignatedTimestampMemory().putLong128(baseTs + 20_000_000L, 0L);
                 writer.finishRemoteColumnarWrite(1, baseTs + 20_000_000L, baseTs + 20_000_000L, false);
-                writer.commitRemoteData(1L, 1L);
+                writer.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
 
                 // Row 1: omit all non-timestamp columns -> null backfill (including SYMBOL null flag).
                 writer.getDesignatedTimestampMemory().putLong128(baseTs + 10_000_000L, 1L);
@@ -1889,7 +1890,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                 // Duplicate REMOTE_DATA(1, 1) at +12s (< +15s) keeps row 2 in WAL lag until duplicate skip runs.
                 writer.getDesignatedTimestampMemory().putLong128(baseTs + 12_000_000L, 1L);
                 writer.finishRemoteColumnarWrite(1, baseTs + 12_000_000L, baseTs + 12_000_000L, false);
-                writer.commitRemoteData(1L, 1L);
+                writer.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
             }
             runApplyOnce(token);
             Assert.assertEquals(1, readLagRowCount(token));
@@ -1919,7 +1920,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                 writer.getColumnPrimaryMemory(0).putInt(100);
                 writer.getDesignatedTimestampMemory().putLong128(nsBase + 2_000_000_000L, 0L);
                 writer.finishRemoteColumnarWrite(1, nsBase + 2_000_000_000L, nsBase + 2_000_000_000L, false);
-                writer.commitRemoteData(1L, 1L);
+                writer.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
             }
             drainWalQueue();
             try (WalWriter writer = engine.getWalWriter(nsToken)) {
@@ -1931,7 +1932,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                 writer.getColumnPrimaryMemory(0).putInt(999);
                 writer.getDesignatedTimestampMemory().putLong128(nsBase + 1_000_000_000L, 1L);
                 writer.finishRemoteColumnarWrite(1, nsBase + 1_000_000_000L, nsBase + 1_000_000_000L, false);
-                writer.commitRemoteData(1L, 1L);
+                writer.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
             }
             runApplyOnce(nsToken);
             Assert.assertEquals(1, readLagRowCount(nsToken));
@@ -1971,9 +1972,9 @@ public class WalRemoteDataTest extends AbstractCairoTest {
 
             try (WalWriter writer = engine.getWalWriter(token)) {
                 appendIntRow(writer, 1, baseTs + 2_000_000L);
-                writer.commitRemoteData(1L, 1L);
+                writer.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
                 appendIntRow(writer, 2, baseTs + 1_000_000L);
-                writer.commitRemoteData(1L, 2L);
+                writer.commitRemoteData(1L, 2L, Numbers.LONG_NULL);
             }
             runApplyOnce(token);
 
@@ -2015,9 +2016,9 @@ public class WalRemoteDataTest extends AbstractCairoTest {
             final TableToken tMix = engine.verifyTableName("t_mix");
             try (WalWriter w = engine.getWalWriter(tMix)) {
                 appendIntRow(w, 1, baseTs + 1_000_000L);
-                w.commitRemoteData(1L, -1L);
+                w.commitRemoteData(1L, -1L, Numbers.LONG_NULL);
                 appendIntRow(w, 2, baseTs + 2_000_000L);
-                w.commitRemoteData(1L, 5L);
+                w.commitRemoteData(1L, 5L, Numbers.LONG_NULL);
                 appendIntRow(w, 3, baseTs + 3_000_000L);
                 w.commit();
             }
@@ -2128,13 +2129,13 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                 StringTypeDriver.appendValue(writer.getColumnSecondaryMemory(2), writer.getColumnPrimaryMemory(2), "direct");
                 writer.getDesignatedTimestampMemory().putLong128(baseTs, 0L);
                 writer.finishRemoteColumnarWrite(1, baseTs, baseTs, false);
-                writer.commitRemoteData(1L, 1L);
+                writer.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
 
                 // 2. Var-size column written directly while fixed column omitted + dropped column present (needsBackfill == true).
                 StringTypeDriver.appendValue(writer.getColumnSecondaryMemory(2), writer.getColumnPrimaryMemory(2), "var_direct");
                 writer.getDesignatedTimestampMemory().putLong128(baseTs + 1_000_000L, 1L);
                 writer.finishRemoteColumnarWrite(1, baseTs + 1_000_000L, baseTs + 1_000_000L, false);
-                writer.commitRemoteData(1L, 2L);
+                writer.commitRemoteData(1L, 2L, Numbers.LONG_NULL);
 
                 // 3. rollbackToSavepoint() when nothing dirty, when segmentRowCount > savepointRowNum,
                 //    and when hasDirtyColumns is true via unappended newRow(); plus rollback() with dirty unappended row.
@@ -2152,7 +2153,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                 writer.rollback();
 
                 // 4. Empty REPLACE_RANGE commit when isRemoteColumnarDirty == false.
-                writer.commitRemoteData(1L, 3L, baseTs + 10_000_000L, baseTs + 20_000_000L, WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE);
+                writer.commitRemoteData(1L, 3L, Numbers.LONG_NULL, baseTs + 10_000_000L, baseTs + 20_000_000L, WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE);
 
                 // 5. Distressed writer rollback() no-op (exercises rollback0() !isDistressed() false branch).
                 Assert.assertThrows(RuntimeException.class, () -> writer.appendCustomEvent(CUSTOM_NON_TRUNCATE_TYPE, mem -> {
@@ -2382,11 +2383,6 @@ public class WalRemoteDataTest extends AbstractCairoTest {
         }
 
         @Override
-        public boolean isTransactionLogForeign(TableToken tableToken) {
-            return false;
-        }
-
-        @Override
         public Reader newReader() {
             return Reader.NONE;
         }
@@ -2397,6 +2393,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                 long localSeqTxn,
                 long sourceEpoch,
                 long sourceTxn,
+                long sourceCommitTs,
                 int commitMode
         ) {
             final AppliedRemoteEvent event = new AppliedRemoteEvent(localSeqTxn, sourceEpoch, sourceTxn);

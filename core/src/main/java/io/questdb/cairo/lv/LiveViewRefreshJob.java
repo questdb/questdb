@@ -20261,6 +20261,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             try {
                 stagingBuffer = Misc.free(stagingBuffer);
                 hooks.afterStagingBufferClose();
+                releaseFunctionState(instance);
             } finally {
                 executionContext.ofRefreshingInstance(null);
                 instance.unlockAfterRefresh();
@@ -20287,6 +20288,29 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             engine.invalidateLiveView(instance, invalidationReason);
         }
         return attempted;
+    }
+
+    // Every scan of a turn initializes the functions of the plan it drives when it binds its
+    // cursors, and the next scan initializes them again, so the turn releases their
+    // cursor-scoped state once it ends. A repair parked between turns rebuilds its cursors
+    // on resume, so it holds none of that state either. refreshInstance() calls this under
+    // the refresh latch, which keeps the plans from being freed underneath it. The isolated
+    // repair runtime serves only repairs that converge, which need an anchor derived from
+    // the designated timestamp alone (LiveViewCheckpointAnchorPlan), so its anchor window
+    // holds no state to release.
+    private static void releaseFunctionState(LiveViewInstance instance) {
+        final LiveViewCompiledPlan plan = instance.getCompiledPlan();
+        if (plan != null) {
+            plan.cursorClosed();
+        }
+        final LiveViewWindow anchorWindow = instance.getAnchorWindow();
+        if (anchorWindow != null) {
+            anchorWindow.cursorClosed();
+        }
+        final LiveViewRepairRuntime repairRuntime = instance.getRepairRuntime();
+        if (repairRuntime != null) {
+            repairRuntime.getPlan().cursorClosed();
+        }
     }
 
     // Checks permission to start this refresh, not immediate invalidation on policy

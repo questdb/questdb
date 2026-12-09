@@ -565,11 +565,18 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         );
     }
 
-    public long commitRemoteData(long sourceEpoch, long sourceTxn) {
-        return commitRemoteData(sourceEpoch, sourceTxn, 0, 0, WAL_DEDUP_MODE_DEFAULT);
+    public long commitRemoteData(long sourceEpoch, long sourceTxn, long sourceCommitTs) {
+        return commitRemoteData(sourceEpoch, sourceTxn, sourceCommitTs, 0, 0, WAL_DEDUP_MODE_DEFAULT);
     }
 
-    public long commitRemoteData(long sourceEpoch, long sourceTxn, long replaceRangeLowTs, long replaceRangeHiTs, byte dedupMode) {
+    public long commitRemoteData(
+            long sourceEpoch,
+            long sourceTxn,
+            long sourceCommitTs,
+            long replaceRangeLowTs,
+            long replaceRangeHiTs,
+            byte dedupMode
+    ) {
         throwIfCommitPrepared("commit remote data");
         if (!inTransaction() && dedupMode != WAL_DEDUP_MODE_REPLACE_RANGE) {
             return NO_TXN;
@@ -578,7 +585,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                 WalTxnType.REMOTE_DATA,
                 sourceTxn,
                 sourceEpoch,
-                WAL_DEFAULT_LAST_PERIOD_HI,
+                sourceCommitTs,
                 replaceRangeLowTs,
                 replaceRangeHiTs,
                 dedupMode
@@ -2281,7 +2288,11 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             }
 
             if (minSegmentLocked > -1) {
-                notifySegmentClosure(lastSegmentTxn, minSegmentLocked);
+                try {
+                    notifySegmentClosure(lastSegmentTxn, minSegmentLocked);
+                } catch (Throwable th) {
+                    closeError = closeError != null ? closeError : th;
+                }
                 minSegmentLocked = -1;
             }
 
@@ -2292,7 +2303,11 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                 LOG.info().$("closed [table=").$(tableToken).I$();
             }
             // must happen after the WAL lock is released
-            notifyWalClosure();
+            try {
+                notifyWalClosure();
+            } catch (Throwable th) {
+                closeError = closeError != null ? closeError : th;
+            }
             columnVersionReader = Misc.free(columnVersionReader);
             txReader = Misc.free(txReader);
 

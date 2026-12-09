@@ -179,7 +179,7 @@ public class WriterPool extends AbstractPool {
      * <li>{@link EntryUnavailableException}: When TableWriter from this pool is used by another thread.
      * In this case, application can retry getting writer from pool again at any time.</li>
      * <li>{@link CairoException}: When table is locked outside of pool, which includes same or different process.
-     * In this case, application has to call {@link #releaseAll()} before retrying for TableWriter.</li>
+     * In this case, application has to call {@link #releaseAll(long)} before retrying for TableWriter.</li>
      * </ul>
      *
      * @param tableToken name of the table
@@ -336,7 +336,9 @@ public class WriterPool extends AbstractPool {
                 continue;
             }
 
-            LOG.error().$("could not lock, busy [table=").$(tableToken)
+            // A busy WAL table writer is business as usual: the apply jobs take it, see getWriterEntry().
+            final LogRecord log = tableToken.isWal() ? LOG.info() : LOG.error();
+            log.$("could not lock, busy [table=").$(tableToken)
                     .$(", owner=").$(owner)
                     .$(", thread=").$(thread).I$();
             notifyListener(thread, tableToken, PoolListener.EV_LOCK_BUSY);
@@ -853,11 +855,17 @@ public class WriterPool extends AbstractPool {
     }
 
     @Override
-    protected boolean releaseAll(long deadline, boolean isInUseDetached) {
+    protected boolean releaseAll(long deadline) {
         long thread = Thread.currentThread().threadId();
         boolean removed = false;
         Throwable closeFailure = null;
-        final int reason = isInUseDetached ? PoolConstants.CR_POOL_CLOSE : PoolConstants.CR_IDLE;
+        final int reason;
+
+        if (deadline == Long.MAX_VALUE) {
+            reason = PoolConstants.CR_POOL_CLOSE;
+        } else {
+            reason = PoolConstants.CR_IDLE;
+        }
 
         Iterator<Entry> iterator = entries.values().iterator();
         while (iterator.hasNext()) {
@@ -881,13 +889,13 @@ public class WriterPool extends AbstractPool {
                 }
             } else if (e.lockFd != -1 && isClosed()) {
                 // Close a held .lock fd ONLY while the pool itself is shutting down. close()
-                // sets the closed flag before closePool() reaches this releaseAll(),
-                // so genuine shutdown still releases the lock. A live-engine caller that calls
-                // releaseAll() to force an idle reap (e.g. a role-switch drain) must NOT land
+                // sets the closed flag before closePool() reaches this releaseAll(Long.MAX_VALUE),
+                // so genuine shutdown still releases the lock. A live-engine caller that passes
+                // Long.MAX_VALUE to force an idle reap (e.g. a role-switch drain) must NOT land
                 // here: closing the lock fd and removing the entry of an in-flight lock() holder
                 // would let the next get() build a second TableWriter on the same table,
                 // breaking the single-writer-per-table invariant. Gating on isClosed() instead
-                // of isInUseDetached keeps that hazard out of every live-engine path while
+                // of the deadline value keeps that hazard out of every live-engine path while
                 // leaving the shutdown release intact.
                 if (ff.close(e.lockFd)) {
                     e.lockFd = -1;
