@@ -3187,6 +3187,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
      * {@code metadata} must describe the same columns the caller compiled its own copy of
      * {@code filter} against, so every clone resolves a column reference the same way and the rows
      * a query returns cannot depend on which worker reduced a given page frame.
+     * <p>
+     * The caller compiles {@code filter} with {@link #compileBooleanFilter} too: the owner hands its
+     * per-execution state to each copy through {@link Function#offerStateTo}, which pairs functions by
+     * their position in the tree, and {@link #compileBooleanFilter} reorders AND and OR chains.
      */
     @Nullable ObjList<Function> compileWorkerFiltersConditionally(
             SqlExecutionContext executionContext,
