@@ -24,11 +24,16 @@
 
 package io.questdb.test.std.str;
 
+import io.questdb.cairo.CairoException;
+import io.questdb.std.MemoryTag;
+import io.questdb.std.Misc;
+import io.questdb.std.Unsafe;
 import io.questdb.std.str.DirectUtf8Sequence;
 import io.questdb.std.str.DirectUtf8StringList;
 import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8StringSink;
 import io.questdb.test.AbstractTest;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -143,6 +148,30 @@ public class DirectUtf8StringListTest extends AbstractTest {
     }
 
     @Test
+    public void testConstructorOomFreesSink() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final long savedLimit = Unsafe.getRssMemLimit();
+            final long memBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+            DirectUtf8StringList list = null;
+            try {
+                // DirectByteSink.implCreate bypasses checkAllocLimit and books 64 bytes via
+                // recordMemAlloc, pushing RSS usage up to the ceiling so DirectLongList's
+                // 64-byte Unsafe.malloc fails with sink already allocated.
+                Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + 64);
+                list = new DirectUtf8StringList(64, 8, false);
+                Assert.fail("Expected CairoException");
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isOutOfMemory());
+                TestUtils.assertContains(e.getFlyweightMessage(), "size=64");
+            } finally {
+                Unsafe.setRssMemLimit(savedLimit);
+                Misc.free(list);
+            }
+            Assert.assertEquals(memBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK));
+        });
+    }
+
+    @Test
     public void testEmptyList() {
         try (DirectUtf8StringList list = new DirectUtf8StringList(64, 4)) {
             Assert.assertEquals(0, list.size());
@@ -241,6 +270,74 @@ public class DirectUtf8StringListTest extends AbstractTest {
         Assert.assertEquals("world", list.getQuick(0).toString());
 
         list.close();
+    }
+
+    @Test
+    public void testReopenPartialOomRollsBackToClosedState() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final long savedLimit = Unsafe.getRssMemLimit();
+            final long memBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+            try (DirectUtf8StringList list = new DirectUtf8StringList(64, 8, true)) {
+                Assert.assertEquals(0, list.offsetsPtr());
+                Assert.assertEquals(0, list.dataPtr());
+                Assert.assertEquals(memBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK));
+
+                // Headroom equals offsets' 64 bytes: sink.reopen() books 64 bytes first,
+                // pushing usage to the limit so offsets.reopen() throws OOM with sink open.
+                Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + 64);
+                try {
+                    list.reopen();
+                    Assert.fail("Expected CairoException");
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.isOutOfMemory());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "size=64");
+                } finally {
+                    Unsafe.setRssMemLimit(savedLimit);
+                }
+
+                // Both buffers must be cleanly closed: no half-open state or leaked sink.
+                Assert.assertEquals(0, list.offsetsPtr());
+                Assert.assertEquals(0, list.dataPtr());
+                Assert.assertEquals(memBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK));
+
+                // Retry after lifting the limit recovers cleanly.
+                list.reopen();
+                Assert.assertNotEquals(0, list.offsetsPtr());
+                Assert.assertNotEquals(0, list.dataPtr());
+                list.put(new Utf8String("recovered"));
+                Assert.assertEquals(1, list.size());
+                Assert.assertEquals("recovered", list.getQuick(0).toString());
+
+                // Repeat after an open-close cycle.
+                list.close();
+                Assert.assertEquals(0, list.offsetsPtr());
+                Assert.assertEquals(0, list.dataPtr());
+                Assert.assertEquals(memBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK));
+
+                Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + 64);
+                try {
+                    list.reopen();
+                    Assert.fail("Expected CairoException");
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.isOutOfMemory());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "size=64");
+                } finally {
+                    Unsafe.setRssMemLimit(savedLimit);
+                }
+
+                Assert.assertEquals(0, list.offsetsPtr());
+                Assert.assertEquals(0, list.dataPtr());
+                Assert.assertEquals(memBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK));
+
+                list.reopen();
+                list.put(new Utf8String("after-close-oom"));
+                Assert.assertEquals(1, list.size());
+                Assert.assertEquals("after-close-oom", list.getQuick(0).toString());
+            } finally {
+                Unsafe.setRssMemLimit(savedLimit);
+            }
+            Assert.assertEquals(memBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK));
+        });
     }
 
     @Test

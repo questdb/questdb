@@ -53,8 +53,14 @@ public class DirectUtf8StringList implements Mutable, QuietCloseable, Reopenable
     }
 
     public DirectUtf8StringList(long initialCapacity, long initialElementCount, boolean keepClosed) {
-        this.sink = new DirectByteSink(initialCapacity, MemoryTag.NATIVE_DIRECT_UTF8_SINK, keepClosed);
-        this.offsets = new DirectLongList(initialElementCount, MemoryTag.NATIVE_DIRECT_UTF8_SINK, keepClosed);
+        DirectByteSink sink = null;
+        try {
+            this.sink = sink = new DirectByteSink(initialCapacity, MemoryTag.NATIVE_DIRECT_UTF8_SINK, keepClosed);
+            this.offsets = new DirectLongList(initialElementCount, MemoryTag.NATIVE_DIRECT_UTF8_SINK, keepClosed);
+        } catch (Throwable th) {
+            Misc.free(sink);
+            throw th;
+        }
     }
 
     @Override
@@ -161,8 +167,15 @@ public class DirectUtf8StringList implements Mutable, QuietCloseable, Reopenable
 
     @Override
     public void reopen() {
-        offsets.reopen();
-        sink.reopen();
+        try {
+            // Reopen sink before offsets so constructor and reopen() acquire in the same
+            // order and roll back to a cleanly closed state on partial OOM.
+            sink.reopen();
+            offsets.reopen();
+        } catch (Throwable th) {
+            close();
+            throw th;
+        }
         asciiFlags.clear();
         currentElemAscii = true;
     }
