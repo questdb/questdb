@@ -1601,6 +1601,461 @@ public class MatViewColumnMappingConcurrencyTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testAlterOperationDeepClonePreservesNonDefaultCompiledDefinitionSeqTxn() throws Exception {
+        // Compiles ADD COLUMN z INT at a non-default applied sqlDefinitionSeqTxn (D1 >= 0, ignored col_a),
+        // clears the summary to NULL at D1 via skipped ALTER ... AS + RESUME WAL FROM TRANSACTION,
+        // then executes AlterOperation.deepClone(). Because deepClone() copies compiledMatViewDefinitionSeqTxn (D1),
+        // updateColumnMappingSummaryOnAddColumn sees D1 <= D1 and publishes ("z", "col_a") from compiledSummary
+        // instead of falling into Cross Case A (D1 > -1) and leaving the summary NULL.
+        assertMemoryLeak(() -> {
+            createBaseAndView();
+            execute("INSERT INTO base VALUES ('a', 10.0, 5, '2024-01-01T00:10:00.000000Z')");
+            drainWalAndMatViewQueues();
+            assertMapping("mv", "", "");
+
+            execute("ALTER MATERIALIZED VIEW mv AS (SELECT ts, k, max(px) AS px, sum(sz) AS sz, count() AS col_a FROM base SAMPLE BY 1h)");
+            drainWalAndMatViewQueues();
+            assertMapping("mv", "", "col_a");
+
+            final long appliedDefSeqTxn = viewState("mv").getViewDefinition().getSqlDefinitionSeqTxn();
+            Assert.assertTrue("expected non-default sqlDefinitionSeqTxn >= 0", appliedDefSeqTxn >= 0);
+
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                final CompiledQuery preparedAdd = compiler.compile("ALTER MATERIALIZED VIEW mv ADD COLUMN z INT", sqlExecutionContext);
+
+                // Clear summary to NULL while keeping definitionSeqTxn == appliedDefSeqTxn via skipped ALTER ... AS
+                execute("ALTER MATERIALIZED VIEW mv SUSPEND WAL");
+                execute("ALTER MATERIALIZED VIEW mv AS (SELECT ts, k, min(px) AS px, sum(sz) AS sz, count() AS skipped_q FROM base SAMPLE BY 1h)");
+                assertMapping("mv", "", "skipped_q");
+                final TableToken mvToken = engine.verifyTableName("mv");
+                final long lastTxn = engine.getTableSequencerAPI().lastTxn(mvToken);
+                execute("ALTER MATERIALIZED VIEW mv RESUME WAL FROM TRANSACTION " + (lastTxn + 1));
+                drainWalQueue();
+                assertMappingUnknown("mv");
+
+                final AlterOperation clonedAdd = preparedAdd.getAlterOperation().deepClone();
+                clonedAdd.withContext(sqlExecutionContext);
+                try (WalWriter walWriter = engine.getWalWriter(mvToken)) {
+                    walWriter.apply(clonedAdd, true);
+                }
+                assertMapping("mv", "z", "col_a");
+                drainWalQueue();
+                assertMapping("mv", "z", "col_a");
+                drainWalAndMatViewQueues();
+                assertMapping("mv", "z", "col_a");
+            }
+        });
+    }
+
+    @Test
+    public void testCompileReadOnlyAccessPreservesMappingInPreflightAndInsertAsSelect() throws Exception {
+        // Injects CairoException.readOnlyAccess() (isAuthorizationError() == true) during compiler.compile()
+        // in both preflightMaterialization() (FULL refresh) and insertAsSelect() (incremental refresh after ADD COLUMN),
+        // verifying that isTransientColumnMappingError() preserves the existing valid mapping instead of clearing it to NULL.
+        final AtomicBoolean throwReadOnlyOnCompile = new AtomicBoolean();
+        final AtomicInteger compileHits = new AtomicInteger();
+        assertMemoryLeak(() -> {
+            final CairoConfiguration cfg = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath()) {
+                @Override
+                public boolean getSampleByDefaultAlignmentCalendar() {
+                    if (throwReadOnlyOnCompile.get()) {
+                        compileHits.incrementAndGet();
+                        throw CairoException.readOnlyAccess();
+                    }
+                    return super.getSampleByDefaultAlignmentCalendar();
+                }
+            };
+            try (
+                    CairoEngine localEngine = new CairoEngine(cfg);
+                    SqlExecutionContextImpl ctx = TestUtils.createSqlExecutionCtx(localEngine, 1)
+            ) {
+                localEngine.load();
+                localEngine.execute("CREATE TABLE base (k SYMBOL, px DOUBLE, sz LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL", ctx);
+                localEngine.execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, k, last(px) AS px, sum(sz) AS sz FROM base SAMPLE BY 1h) PARTITION BY DAY", ctx);
+                localEngine.execute("INSERT INTO base VALUES ('a', 10.0, 5, '2024-01-01T00:10:00.000000Z')", ctx);
+                drainWalAndMatViewQueues(localEngine);
+                assertMapping(localEngine, "mv", "", "");
+
+                // 1. preflightMaterialization() (FULL refresh)
+                compileHits.set(0);
+                localEngine.execute("REFRESH MATERIALIZED VIEW mv FULL", ctx);
+                throwReadOnlyOnCompile.set(true);
+                try (MatViewRefreshJob job = createMatViewRefreshJob(localEngine)) {
+                    while (compileHits.get() == 0 && job.run()) {
+                    }
+                } finally {
+                    throwReadOnlyOnCompile.set(false);
+                }
+                Assert.assertEquals("expected readOnlyAccess to fire once in preflightMaterialization compile", 1, compileHits.get());
+                assertMapping(localEngine, "mv", "", "");
+
+                // Finish deferred FULL refresh cleanly so factory is cached again
+                localEngine.execute("REFRESH MATERIALIZED VIEW mv FULL", ctx);
+                drainWalAndMatViewQueues(localEngine);
+                assertMapping(localEngine, "mv", "", "");
+
+                // 2. insertAsSelect() (incremental refresh after ADD COLUMN invalidates cached copier metadataVersion)
+                localEngine.execute("ALTER MATERIALIZED VIEW mv ADD COLUMN y INT", ctx);
+                localEngine.execute("INSERT INTO base VALUES ('b', 20.0, 6, '2024-01-01T01:10:00.000000Z')", ctx);
+                drainWalQueue(localEngine);
+                assertMapping(localEngine, "mv", "y", "");
+
+                compileHits.set(0);
+                throwReadOnlyOnCompile.set(true);
+                try (MatViewRefreshJob job = createMatViewRefreshJob(localEngine)) {
+                    while (compileHits.get() == 0 && job.run()) {
+                    }
+                } finally {
+                    throwReadOnlyOnCompile.set(false);
+                }
+                Assert.assertTrue("expected readOnlyAccess to fire in insertAsSelect compile", compileHits.get() > 0);
+                assertMapping(localEngine, "mv", "y", "");
+
+                // Recover cleanly once writable again
+                localEngine.execute("REFRESH MATERIALIZED VIEW mv INCREMENTAL", ctx);
+                drainWalAndMatViewQueues(localEngine);
+                assertMapping(localEngine, "mv", "y", "");
+            }
+        });
+    }
+
+    @Test
+    public void testGapAndBatchCommitRebuildCopierRacingConcurrentAlterAs() throws Exception {
+        // Exercises both mid-refresh rebuildRecordToRowCopier sites (gap commit and batch-size commit)
+        // when ALTER ... AS and ADD COLUMN run during the first commit seam, so the second commit advances
+        // walWriter's metadataVersion to match cur.structureVersion while viewDefinition stays at old definitionSeqTxn.
+        // Neither copier rebuild may clobber the newer ALTER ... AS mapping at the same structureVersion.
+        assertMemoryLeak(() -> {
+            // Part 1: gap-commit rebuildRecordToRowCopier (disjoint timestamp ranges, default batch size)
+            createBaseAndView();
+            execute("INSERT INTO base VALUES ('a', 10.0, 5, '2024-01-01T00:10:00.000000Z')");
+            drainWalAndMatViewQueues();
+            assertMapping("mv", "", "");
+
+            execute("INSERT INTO base VALUES ('a', 40.0, 8, '2024-01-02T00:10:00.000000Z')");
+            drainWalQueue();
+            execute("INSERT INTO base VALUES ('a', 50.0, 9, '2024-03-01T00:10:00.000000Z')");
+            drainWalQueue();
+            execute("INSERT INTO base VALUES ('a', 60.0, 10, '2024-05-01T00:10:00.000000Z')");
+            drainWalQueue();
+
+            final AtomicInteger gapCommits = new AtomicInteger();
+            try (MatViewRefreshJob job = createMatViewRefreshJob(engine)) {
+                job.setOnBatchCommittedForTesting(() -> {
+                    if (gapCommits.incrementAndGet() == 1) {
+                        try {
+                            execute("ALTER MATERIALIZED VIEW mv AS (SELECT ts, k, max(px) AS px, sum(sz) AS sz, count() AS extra_q FROM base SAMPLE BY 1h)");
+                            drainWalQueue();
+                            execute("ALTER MATERIALIZED VIEW mv ADD COLUMN gap_col INT");
+                        } catch (SqlException e) {
+                            throw new RuntimeException(e);
+                        }
+                    }
+                });
+                drainMatViewQueue(job);
+            }
+            Assert.assertTrue("expected at least 2 gap commits so the second rebuilds the copier", gapCommits.get() >= 2);
+            // Immediately after refresh finishes (before draining WAL/re-refresh), gap-commit rebuild must not have clobbered ("gap_col", "extra_q")
+            assertMapping("mv", "gap_col", "extra_q");
+            drainWalAndMatViewQueues();
+            assertMapping("mv", "gap_col", "extra_q");
+
+            // Part 2: batch-size-commit rebuildRecordToRowCopier (batchSize = 1, contiguous hours)
+            final CairoConfiguration batchCfg = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath()) {
+                @Override
+                public long getMatViewInsertAsSelectBatchSize() {
+                    return 1;
+                }
+            };
+            try (
+                    CairoEngine localEngine = new CairoEngine(batchCfg);
+                    SqlExecutionContextImpl ctx = TestUtils.createSqlExecutionCtx(localEngine, 1)
+            ) {
+                localEngine.load();
+                localEngine.execute("CREATE TABLE base (k SYMBOL, px DOUBLE, sz LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL", ctx);
+                localEngine.execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, k, last(px) AS px, sum(sz) AS sz FROM base SAMPLE BY 1h) PARTITION BY DAY", ctx);
+                localEngine.execute("""
+                        INSERT INTO base VALUES
+                        ('a', 10.0, 5, '2024-01-01T00:10:00.000000Z'),
+                        ('a', 20.0, 6, '2024-01-01T01:10:00.000000Z'),
+                        ('a', 30.0, 7, '2024-01-01T02:10:00.000000Z')
+                        """, ctx);
+                drainWalQueue(localEngine);
+
+                final AtomicInteger batchCommits = new AtomicInteger();
+                try (MatViewRefreshJob job = createMatViewRefreshJob(localEngine)) {
+                    job.setOnBatchCommittedForTesting(() -> {
+                        if (batchCommits.incrementAndGet() == 1) {
+                            try {
+                                localEngine.execute("ALTER MATERIALIZED VIEW mv AS (SELECT ts, k, max(px) AS px, sum(sz) AS sz, count() AS batch_q FROM base SAMPLE BY 1h)", ctx);
+                                drainWalQueue(localEngine);
+                                localEngine.execute("ALTER MATERIALIZED VIEW mv ADD COLUMN batch_col INT", ctx);
+                            } catch (SqlException e) {
+                                throw new RuntimeException(e);
+                            }
+                        }
+                    });
+                    drainMatViewQueue(job);
+                }
+                Assert.assertTrue("expected at least 2 batch commits so the second rebuilds the copier", batchCommits.get() >= 2);
+                assertMapping(localEngine, "mv", "batch_col", "batch_q");
+                drainWalAndMatViewQueues(localEngine);
+                assertMapping(localEngine, "mv", "batch_col", "batch_q");
+            }
+        });
+    }
+
+    @Test
+    public void testGetRecordToRowCopierOomPreservesAndRuntimeExceptionClearsMapping() throws Exception {
+        // Throws OutOfMemoryError and a non-CairoException RuntimeException from CairoConfiguration.getCopierType()
+        // during getRecordToRowCopier() (non-keyed SAMPLE BY so compiler.compile() does not call getCopierType()).
+        // OutOfMemoryError must preserve the existing valid mapping, whereas RuntimeException must clear it to NULL.
+        final AtomicBoolean throwOom = new AtomicBoolean();
+        final AtomicBoolean throwRuntime = new AtomicBoolean();
+        final AtomicInteger copierHits = new AtomicInteger();
+        assertMemoryLeak(() -> {
+            final CairoConfiguration cfg = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath()) {
+                @Override
+                public int getCopierType() {
+                    if (throwOom.get()) {
+                        copierHits.incrementAndGet();
+                        throw new OutOfMemoryError("injected copier oom");
+                    }
+                    if (throwRuntime.get()) {
+                        copierHits.incrementAndGet();
+                        throw new RuntimeException("injected non-cairo copier failure");
+                    }
+                    return super.getCopierType();
+                }
+            };
+            try (
+                    CairoEngine localEngine = new CairoEngine(cfg);
+                    SqlExecutionContextImpl ctx = TestUtils.createSqlExecutionCtx(localEngine, 1)
+            ) {
+                localEngine.load();
+                localEngine.execute("CREATE TABLE base (px DOUBLE, sz LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL", ctx);
+                localEngine.execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, last(px) AS px, sum(sz) AS sz FROM base SAMPLE BY 1h) PARTITION BY DAY", ctx);
+                localEngine.execute("INSERT INTO base VALUES (10.0, 5, '2024-01-01T00:10:00.000000Z')", ctx);
+                drainWalAndMatViewQueues(localEngine);
+                assertMapping(localEngine, "mv", "", "");
+
+                // 1. Transient OutOfMemoryError in getRecordToRowCopier -> preserves existing valid mapping
+                copierHits.set(0);
+                localEngine.execute("REFRESH MATERIALIZED VIEW mv FULL", ctx);
+                throwOom.set(true);
+                try (MatViewRefreshJob job = createMatViewRefreshJob(localEngine)) {
+                    while (copierHits.get() == 0 && job.run()) {
+                    }
+                } finally {
+                    throwOom.set(false);
+                }
+                Assert.assertEquals("expected OutOfMemoryError once in getRecordToRowCopier", 1, copierHits.get());
+                assertMapping(localEngine, "mv", "", "");
+                drainWalQueue(localEngine);
+
+                // Recover view via FULL refresh
+                localEngine.execute("REFRESH MATERIALIZED VIEW mv FULL", ctx);
+                drainWalAndMatViewQueues(localEngine);
+                assertMapping(localEngine, "mv", "", "");
+
+                // 2. Non-transient non-CairoException RuntimeException in getRecordToRowCopier -> clears mapping to NULL
+                copierHits.set(0);
+                localEngine.execute("REFRESH MATERIALIZED VIEW mv FULL", ctx);
+                throwRuntime.set(true);
+                try (MatViewRefreshJob job = createMatViewRefreshJob(localEngine)) {
+                    while (copierHits.get() == 0 && job.run()) {
+                    }
+                } finally {
+                    throwRuntime.set(false);
+                }
+                Assert.assertEquals("expected RuntimeException once in getRecordToRowCopier", 1, copierHits.get());
+                assertMapping(localEngine, "mv", null, null);
+                drainWalQueue(localEngine);
+
+                // Recover view cleanly after disarming
+                localEngine.execute("REFRESH MATERIALIZED VIEW mv FULL", ctx);
+                drainWalAndMatViewQueues(localEngine);
+                assertMapping(localEngine, "mv", "", "");
+            }
+        });
+    }
+
+    @Test
+    public void testResumeValidateSqlRacingConcurrentDdl() throws Exception {
+        // Races ALTER MATERIALIZED VIEW mv DROP COLUMN sz and ALTER MATERIALIZED VIEW mv AS (...)
+        // inside MatViewSqlValidator.validate() during MatViewResume.validateSql() for succeeding,
+        // compile-failing, and copier-failing RESUME. Verifies DROP COLUMN never observes pre-compile NULL
+        // and neither succeeding nor failing RESUME overwrites a newer (D, V) mapping.
+        assertMemoryLeak(() -> {
+            // 1a. Succeeding RESUME + concurrent DROP COLUMN sz
+            createBaseAndView();
+            execute("INSERT INTO base VALUES ('a', 10.0, 5, '2024-01-01T00:10:00.000000Z')");
+            drainWalAndMatViewQueues();
+            assertMapping("mv", "", "");
+
+            engine.getMatViewStateStore().enqueueInvalidate(engine.verifyTableName("mv"), "invalidate for succeeding resume drop race");
+            drainWalAndMatViewQueues();
+            assertMapping("mv", "", "");
+
+            runResumeWithValidateHook("mv", () -> {
+                final MatViewState state = viewState("mv");
+                Assert.assertNotNull("DROP COLUMN must not observe pre-compile NULL", state.getColumnMappingSummary());
+                execute("ALTER MATERIALIZED VIEW mv DROP COLUMN sz");
+                final MatViewColumnMapping.Summary afterDrop = state.getColumnMappingSummary();
+                Assert.assertNotNull(afterDrop);
+                Assert.assertEquals("", afterDrop.getUnmappedViewColumns());
+                Assert.assertEquals("sz", afterDrop.getIgnoredQueryColumns());
+            }, null);
+            assertMapping("mv", "", "sz");
+            drainWalAndMatViewQueues();
+            assertMapping("mv", "", "sz");
+
+            // 1b. Succeeding RESUME + concurrent ALTER ... AS
+            execute("DROP MATERIALIZED VIEW mv");
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, k, last(px) AS px, sum(sz) AS sz FROM base SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            assertMapping("mv", "", "");
+
+            engine.getMatViewStateStore().enqueueInvalidate(engine.verifyTableName("mv"), "invalidate for succeeding resume alter race");
+            drainWalAndMatViewQueues();
+            assertMapping("mv", "", "");
+
+            runResumeWithValidateHook("mv", () -> execute(
+                    "ALTER MATERIALIZED VIEW mv AS (SELECT ts, k, max(px) AS px, sum(sz) AS sz, count() AS extra_q FROM base SAMPLE BY 1h)"
+            ), null);
+            assertMapping("mv", "", "extra_q");
+            drainWalAndMatViewQueues();
+            assertMapping("mv", "", "extra_q");
+
+            // 2a. Compile-failing RESUME + concurrent DROP COLUMN sz
+            execute("DROP MATERIALIZED VIEW mv");
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, k, last(px) AS px, sum(sz) AS sz FROM base SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            assertMapping("mv", "", "");
+
+            execute("ALTER TABLE base DROP COLUMN px");
+            drainWalQueue();
+            engine.getMatViewStateStore().enqueueInvalidate(engine.verifyTableName("mv"), "invalidate for compile-fail resume drop race");
+            drainWalAndMatViewQueues();
+            assertMapping("mv", "", "");
+
+            runResumeWithValidateHook("mv", () -> {
+                final MatViewState state = viewState("mv");
+                Assert.assertNotNull("DROP COLUMN must not observe pre-compile NULL", state.getColumnMappingSummary());
+                execute("ALTER MATERIALIZED VIEW mv DROP COLUMN sz");
+                final MatViewColumnMapping.Summary afterDrop = state.getColumnMappingSummary();
+                Assert.assertNotNull(afterDrop);
+                Assert.assertEquals("", afterDrop.getUnmappedViewColumns());
+                Assert.assertEquals("sz", afterDrop.getIgnoredQueryColumns());
+            }, "materialized view SQL does not compile");
+            assertMapping("mv", "", "sz");
+            drainWalQueue();
+            assertMapping("mv", "", "sz");
+
+            // 2b. Compile-failing RESUME + concurrent ALTER ... AS
+            execute("ALTER TABLE base ADD COLUMN px DOUBLE");
+            drainWalQueue();
+            execute("DROP MATERIALIZED VIEW mv");
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, k, last(px) AS px, sum(sz) AS sz FROM base SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            assertMapping("mv", "", "");
+
+            execute("ALTER TABLE base DROP COLUMN px");
+            drainWalQueue();
+            engine.getMatViewStateStore().enqueueInvalidate(engine.verifyTableName("mv"), "invalidate for compile-fail resume alter race");
+            drainWalAndMatViewQueues();
+            assertMapping("mv", "", "");
+
+            runResumeWithValidateHook("mv", () -> execute(
+                    "ALTER MATERIALIZED VIEW mv AS (SELECT ts, k, sum(sz) AS sz, count() AS extra_q FROM base SAMPLE BY 1h)"
+            ), "materialized view SQL does not compile");
+            assertMapping("mv", "px", "extra_q");
+            drainWalQueue();
+            assertMapping("mv", "px", "extra_q");
+
+            // 3a. Copier-failing RESUME + concurrent DROP COLUMN sz
+            execute("ALTER TABLE base ADD COLUMN px DOUBLE");
+            drainWalQueue();
+            execute("DROP MATERIALIZED VIEW mv");
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, k, last(px) AS px, sum(sz) AS sz FROM base SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            assertMapping("mv", "", "");
+
+            execute("ALTER TABLE base ALTER COLUMN px TYPE BOOLEAN");
+            drainWalQueue();
+            engine.getMatViewStateStore().enqueueInvalidate(engine.verifyTableName("mv"), "invalidate for copier-fail resume drop race");
+            drainWalAndMatViewQueues();
+            assertMapping("mv", "", "");
+
+            runResumeWithValidateHook("mv", () -> {
+                final MatViewState state = viewState("mv");
+                Assert.assertNotNull("DROP COLUMN must not observe pre-compile NULL", state.getColumnMappingSummary());
+                execute("ALTER MATERIALIZED VIEW mv DROP COLUMN sz");
+                final MatViewColumnMapping.Summary afterDrop = state.getColumnMappingSummary();
+                Assert.assertNotNull(afterDrop);
+                Assert.assertEquals("", afterDrop.getUnmappedViewColumns());
+                Assert.assertEquals("sz", afterDrop.getIgnoredQueryColumns());
+            }, "does not match the view's columns");
+            assertMapping("mv", "", "sz");
+            drainWalQueue();
+            assertMapping("mv", "", "sz");
+
+            // 3b. Copier-failing RESUME + concurrent ALTER ... AS
+            execute("ALTER TABLE base ALTER COLUMN px TYPE DOUBLE");
+            drainWalQueue();
+            execute("DROP MATERIALIZED VIEW mv");
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, k, last(px) AS px, sum(sz) AS sz FROM base SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            assertMapping("mv", "", "");
+
+            execute("ALTER TABLE base ALTER COLUMN px TYPE BOOLEAN");
+            drainWalQueue();
+            engine.getMatViewStateStore().enqueueInvalidate(engine.verifyTableName("mv"), "invalidate for copier-fail resume alter race");
+            drainWalAndMatViewQueues();
+            assertMapping("mv", "", "");
+
+            runResumeWithValidateHook("mv", () -> execute(
+                    "ALTER MATERIALIZED VIEW mv AS (SELECT ts, k, sum(sz) AS sz, count() AS extra_q FROM base SAMPLE BY 1h)"
+            ), "does not match the view's columns");
+            assertMapping("mv", "px", "extra_q");
+            drainWalQueue();
+            assertMapping("mv", "px", "extra_q");
+        });
+    }
+
+    private void runResumeWithValidateHook(String viewName, TestUtils.CheckedRunnable duringValidate, String expectedErrorSubstring) throws Exception {
+        final AtomicBoolean fired = new AtomicBoolean();
+        try (SqlExecutionContextImpl hookedCtx = new SqlExecutionContextImpl(engine, 1) {
+            @Override
+            public void setViewSqlCompile(boolean isViewSqlCompile) {
+                super.setViewSqlCompile(isViewSqlCompile);
+                if (isViewSqlCompile && fired.compareAndSet(false, true)) {
+                    try {
+                        duringValidate.run();
+                    } catch (RuntimeException e) {
+                        throw e;
+                    } catch (Throwable th) {
+                        throw new RuntimeException(th);
+                    }
+                }
+            }
+        }) {
+            hookedCtx.with(engine.getConfiguration().getFactoryProvider().getSecurityContextFactory().getRootContext());
+            if (expectedErrorSubstring == null) {
+                engine.execute("REFRESH MATERIALIZED VIEW " + viewName + " RESUME SKIP BACKLOG", hookedCtx);
+            } else {
+                try {
+                    engine.execute("REFRESH MATERIALIZED VIEW " + viewName + " RESUME SKIP BACKLOG", hookedCtx);
+                    Assert.fail("expected RESUME to fail with: " + expectedErrorSubstring);
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), expectedErrorSubstring);
+                }
+            }
+        }
+        Assert.assertTrue("expected validate hook to fire during MatViewResume.validateSql()", fired.get());
+    }
+
     private void assertMapping(String viewName, String expectedUnmapped, String expectedIgnored) throws Exception {
         assertMapping(engine, viewName, expectedUnmapped, expectedIgnored);
     }
