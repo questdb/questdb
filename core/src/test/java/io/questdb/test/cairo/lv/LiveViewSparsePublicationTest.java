@@ -33,6 +33,7 @@ import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.lv.LiveViewCheckpointOutputKeyDomain;
 import io.questdb.cairo.lv.LiveViewCheckpointRepairRoute;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInMemoryTier;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
@@ -46,7 +47,6 @@ import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
@@ -314,7 +314,7 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
         // bound. It replays acct-1's six rows of the day - the correction, the four seeded ones and
         // the repeat - and the repeated pair's instant, 01:00:01, is the first duplicate.
         armSparseRepair();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(() -> {
                 createBase("tx", seedAccountsOverThreeDays() + ", " + repeatOfTheFirstRow(2, 1), "", "TIMESTAMP_NS");
@@ -323,27 +323,26 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
                     driveRefreshToQuiescence(job);
                     commit(row(5, 1, 0, 0, "acct-1"), job);
 
-                    capture.start();
+                    events.start();
                     commit(correction("acct-1"), job);
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
 
                     Assert.assertEquals(1, job.getStatsForTest().get(KEYED_REPLAY_SEGMENT_COUNT));
                     Assert.assertEquals(1, job.getStatsForTest().get(SPARSE_PUBLICATION_FALLBACK_COUNT));
-                    capture.assertLogged("live view segment keyed scan priced [view=lv, segmentStart=2026-01-02T00:00:00.000000000Z, keys=1, ");
-                    capture.assertLogged("live view segment repair [view=lv, segmentStart=2026-01-02T00:00:00.000000000Z, queued=0, "
+                    events.assertLogged(LiveViewEvent.SEGMENT_KEYED_SCAN_PRICED, "[view=lv, segmentStart=2026-01-02T00:00:00.000000000Z, keys=1, ");
+                    events.assertLogged(LiveViewEvent.SEGMENT_REPAIR, "[view=lv, segmentStart=2026-01-02T00:00:00.000000000Z, queued=0, "
                             + "repaired=0, replayLowTs=2026-01-02T00:00:00.000000000Z, outputLowTs=2026-01-02T00:30:00.000000000Z, "
                             + "highTsExclusive=2026-01-03T00:00:00.000000000Z, commitSeqTxn=");
-                    capture.assertLogged("live view repair output uniqueness [view=lv, keyed=true, rows=6, duplicateRows=1, "
+                    events.assertLogged(LiveViewEvent.REPAIR_OUTPUT_UNIQUENESS, "[view=lv, keyed=true, rows=6, duplicateRows=1, "
                             + "maxGroupRows=2, firstDuplicateTs=2026-01-02T01:00:01.000000000Z, unique=false]");
-                    capture.assertLoggedRE(Pattern.quote("live view keyed repair abandoned its sparse publication [view=lv, "
+                    events.assertLoggedRE(LiveViewEvent.KEYED_REPAIR_SPARSE_PUBLICATION_ABANDONED, Pattern.quote("live view keyed repair abandoned its sparse publication [view=lv, "
                             + "replayedRows=6, mergedRows=") + "\\d+" + Pattern.quote(", duplicateRows=1, "
                             + "firstDuplicateTs=2026-01-02T01:00:01.000000000Z, unpairedSupersededRows="));
                     assertViewMatchesRecompute();
                 }
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -593,7 +592,7 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
         // below the day's start, and the line names the day's start, the late row and the next
         // day's start in nanoseconds.
         armSparseRepair();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertLateRowOverARemovalReadsTheClosedDayWhole(
                     "ALTER TABLE tx DROP PARTITION LIST '2026-01-02T10'",
@@ -607,14 +606,13 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
                             2026-01-05T01:00:00.000000000Z\tacct-1\t1.0
                             """,
                     true,
-                    capture
+                    events
             );
-            capture.assertLogged("live view segment keyed replay declined, stored rows at or above its floor are not the base"
-                    + " rows it consumed [view=lv, replayLowTs=2026-01-02T00:00:00.000000000Z,"
+            events.assertLogged(LiveViewEvent.SEGMENT_KEYED_REPLAY_DECLINED_STORED_ROWS, "[view=lv, replayLowTs=2026-01-02T00:00:00.000000000Z,"
                     + " outputLowTs=2026-01-02T05:00:00.000000000Z, highTsExclusive=2026-01-03T00:00:00.000000000Z,"
                     + " storedRows=65, storedRowsBelow=0, baseRows=65, baseRowsBelow=0, insertedRowDelta=1]");
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -1310,7 +1308,7 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
         // and the match that replacement records is what the next one stands on - from its
         // floor up, and only from there.
         armSparseRepair();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(() -> {
                 createBase(seedAnOpenDayWithALoneRowAtTen());
@@ -1328,15 +1326,13 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
                     final LiveViewInstance instance = instanceOf("lv");
                     Assert.assertEquals(Numbers.LONG_NULL, instance.getBaseMatchTruncateVersion());
 
-                    capture.start();
+                    events.start();
                     commit(row(5, 5, 0, 0, "acct-1", 100.0), job);
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
 
                     assertColdKeyedRouteDeclined(job);
                     Assert.assertEquals(1, job.getStatsForTest().get(OPEN_SEGMENT_ATTACH_DECLINE_COUNT));
-                    capture.assertLogged("live view open segment keyed replay declined, the base may hold attached rows at or above"
-                            + " its floor [view=lv, outputLowTs=2026-01-05T05:00:00.000000Z, truncateVersion=2,"
+                    events.assertLogged(LiveViewEvent.OPEN_SEGMENT_KEYED_REPLAY_DECLINED_ATTACHED_ROWS, "[view=lv, outputLowTs=2026-01-05T05:00:00.000000Z, truncateVersion=2,"
                             + " attachTruncateVersion=2, matchTruncateVersion=null, matchFloorTs=]");
                     assertViewMatchesRecompute();
                     Assert.assertEquals(2, instance.getBaseMatchTruncateVersion());
@@ -1370,7 +1366,7 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
                 }
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -1575,7 +1571,7 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
         // so the row does not depend on which read priced cheaper. The stored 02:00 row stays,
         // below every row either read rewrites.
         armSparseRepair();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(() -> {
                 createView(seedAnOpenDayWithALoneRowAtTen());
@@ -1585,10 +1581,9 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
                     drainWalQueue();
                     driveRefreshToQuiescence(job);
 
-                    capture.start();
+                    events.start();
                     commit(row(5, 5, 0, 0, "acct-1", 100.0), job);
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
 
                     assertColdKeyedRouteDeclined(job);
                     TestUtils.assertEquals(
@@ -1613,15 +1608,14 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
                     );
                     // The day held 65 rows in both tables, 2026-01-02 two more below the origin.
                     // The drop took one from the base and the correction added one.
-                    capture.assertLogged("live view open segment keyed replay declined, stored rows at or above its floor are"
-                            + " not the base rows it consumed [view=lv, replayLowTs=2026-01-05T00:00:00.000000Z,"
+                    events.assertLogged(LiveViewEvent.OPEN_SEGMENT_KEYED_REPLAY_DECLINED_STORED_ROWS, "[view=lv, replayLowTs=2026-01-05T00:00:00.000000Z,"
                             + " outputLowTs=2026-01-05T05:00:00.000000Z, storedRows=67, storedRowsBelow=2, baseRows=67,"
                             + " baseRowsBelow=2, insertedRowDelta=1]");
                     assertLadderCountsRowsAtOrBelowEachBoundary("after the repair");
                 }
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -1882,15 +1876,15 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
         // replays acct-1's 9 rows there, 02:10 to 09:10 and the correction 02:35, so 8 supersede
         // stored rows, and the other three accounts' 24 rows above the root stay where they are.
         armSparseRepair();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
-            assertOpenDayResumeAfter(null, "TIMESTAMP_NS", capture);
-            capture.assertLogged("live view open segment resumed by key [view=lv, keys=1, "
+            assertOpenDayResumeAfter(null, "TIMESTAMP_NS", events);
+            events.assertLogged(LiveViewEvent.OPEN_SEGMENT_RESUMED_BY_KEY, "[view=lv, keys=1, "
                     + "replayLowTs=2026-01-04T01:40:00.000000001Z, anchorMaxTs=2026-01-04T01:40:00.000000000Z]");
-            capture.assertLogged("live view open segment resumed sparsely [view=lv, replayedRows=9, supersededRows=8, "
+            events.assertLogged(LiveViewEvent.OPEN_SEGMENT_RESUMED_SPARSELY, "[view=lv, replayedRows=9, supersededRows=8, "
                     + "rowsKept=24, outputLowTs=2026-01-04T01:40:00.000000001Z]");
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -1902,14 +1896,13 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
         // the correction added one. The count above the floor does not balance, and the line names
         // the floor, one nanosecond above the root.
         armSparseRepair();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
-            assertOpenDayResumeAfter("ALTER TABLE tx DROP PARTITION LIST '2026-01-04T05'", "TIMESTAMP_NS", capture);
-            capture.assertLogged("live view open segment keyed replay declined, stored rows at or above its floor are not "
-                    + "the base rows it consumed [view=lv, outputLowTs=2026-01-04T01:40:00.000000001Z, storedRows=120, "
+            assertOpenDayResumeAfter("ALTER TABLE tx DROP PARTITION LIST '2026-01-04T05'", "TIMESTAMP_NS", events);
+            events.assertLogged(LiveViewEvent.OPEN_SEGMENT_KEYED_REPLAY_DECLINED_STORED_ROWS, "[view=lv, outputLowTs=2026-01-04T01:40:00.000000001Z, storedRows=120, "
                     + "storedRowsBelow=88, baseRows=117, baseRowsBelow=88, insertedRowDelta=1]");
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -2519,13 +2512,13 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
         // that day's start in nanoseconds.
         armSparseRepair();
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_REPLAY_MAX_ROWS, 1);
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
-            assertStoredRowsOfTwoCorrectedKeysAtOneInstantPair(true, "TIMESTAMP_NS", capture);
-            capture.assertLogged("live view segment loop parked with its repair [view=lv, "
+            assertStoredRowsOfTwoCorrectedKeysAtOneInstantPair(true, "TIMESTAMP_NS", events);
+            events.assertLogged(LiveViewEvent.SEGMENT_LOOP_PARKED, "[view=lv, "
                     + "inFlightSegmentStart=2026-01-02T00:00:00.000000000Z, queued=0, repaired=0]");
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -3429,7 +3422,7 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
      */
     private void assertAColdKeyedHeadMissLogsItsBounds(String timestampType, String outputLowTs, String highTsExclusive) throws Exception {
         armSparseRepair();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(() -> {
                 createBase("tx", seedAnOpenDayWithALoneRowAtTen(), "", timestampType);
@@ -3437,20 +3430,19 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                     driveRefreshToQuiescence(job);
 
-                    capture.start();
+                    events.start();
                     commit(row(5, 5, 0, 0, "acct-1", 100.0), job);
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
 
                     Assert.assertEquals(1, job.getStatsForTest().get(OPEN_SEGMENT_COLD_KEYED_REPLAY_COUNT));
                     Assert.assertEquals(1, job.getStatsForTest().get(SPARSE_PUBLICATION_COUNT));
-                    capture.assertLogged("live view keyed repair published sparsely [view=lv, origin=segment start, replayedRows=3, "
+                    events.assertLogged(LiveViewEvent.KEYED_REPAIR_PUBLISHED_SPARSELY, "[view=lv, origin=segment start, replayedRows=3, "
                             + "supersededRows=2, rowsKept=1, outputLowTs=" + outputLowTs + ", highTsExclusive=" + highTsExclusive + "]");
                     assertViewMatchesRecompute();
                 }
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -3543,7 +3535,7 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
             String timestampType,
             String expectedAcct1,
             boolean isRecomputed,
-            @Nullable LogCapture capture
+            @Nullable LiveViewEventRecorder events
     ) throws Exception {
         final String fraction = ColumnType.isTimestampNano(ColumnType.typeOf(timestampType)) ? ".000000000Z" : ".000000Z";
         assertMemoryLeak(() -> {
@@ -3557,13 +3549,12 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
                 drainWalQueue();
                 driveRefreshToQuiescence(job);
 
-                if (capture != null) {
-                    capture.start();
+                if (events != null) {
+                    events.start();
                 }
                 commit(row(2, 5, 0, 0, "acct-2", 100.0), job);
-                if (capture != null) {
-                    capture.drain();
-                    capture.stop();
+                if (events != null) {
+                    events.stop();
                 }
 
                 assertClosedDayReadWhole(job);
@@ -3712,7 +3703,7 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
             int correctedRows,
             boolean isParked,
             String timestampType,
-            @Nullable LogCapture capture
+            @Nullable LiveViewEventRecorder events
     ) throws Exception {
         assertMemoryLeak(() -> {
             createBase("tx", seedRows, "", timestampType);
@@ -3722,13 +3713,12 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
                 commit(row(5, 1, 0, 0, "acct-1"), job);
                 final long rowsBefore = count("select count() from lv");
 
-                if (capture != null) {
-                    capture.start();
+                if (events != null) {
+                    events.start();
                 }
                 commit(correction, job);
-                if (capture != null) {
-                    capture.drain();
-                    capture.stop();
+                if (events != null) {
+                    events.stop();
                 }
 
                 Assert.assertEquals(1, job.getStatsForTest().get(KEYED_REPLAY_SEGMENT_COUNT));
@@ -3849,7 +3839,7 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
         // The view's timestamps print in the base's unit, and its match floor counts in it.
         final String fraction = isNanos ? ".000000000Z" : ".000000Z";
         final long unitsPerMicro = isNanos ? 1000 : 1;
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(() -> {
                 createBase("tx", seedAnOpenDayWithALoneRowAtTen() + ", " + row(5, 11, 0, 0, "acct-2", 16.0), "", timestampType);
@@ -3885,10 +3875,9 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
                             durableRows()
                     );
 
-                    capture.start();
+                    events.start();
                     commit(row(5, 5, 0, 0, "acct-1", 100.0), job);
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
 
                     TestUtils.assertEquals(
                             """
@@ -3914,8 +3903,7 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
                     assertColdKeyedRouteDeclined(job);
                     Assert.assertEquals(1, job.getStatsForTest().get(OPEN_SEGMENT_ATTACH_DECLINE_COUNT));
                     // The detach, the drop and the attach each moved the truncate version.
-                    capture.assertLogged("live view open segment keyed replay declined, the base may hold attached rows at or above"
-                            + " its floor [view=lv, outputLowTs=2026-01-05T05:00:00" + fraction + ", truncateVersion=3,"
+                    events.assertLogged(LiveViewEvent.OPEN_SEGMENT_KEYED_REPLAY_DECLINED_ATTACHED_ROWS, "[view=lv, outputLowTs=2026-01-05T05:00:00" + fraction + ", truncateVersion=3,"
                             + " attachTruncateVersion=3, matchTruncateVersion=1, matchFloorTs=]");
                     Assert.assertEquals("the replacement matched the view to the base again", 3, instance.getBaseMatchTruncateVersion());
                     Assert.assertEquals(
@@ -3928,7 +3916,7 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
                 assertRestartRestoresFromTimeline(row(5, 14, 0, 0, "acct-2"));
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -3953,7 +3941,7 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
         // The view's timestamps print in the base's unit, and its match floor counts in it.
         final String fraction = isNanos ? ".000000000Z" : ".000000Z";
         final long unitsPerMicro = isNanos ? 1000 : 1;
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(() -> {
                 createBaseWithAnHourTheViewNeverConsumes(timestampType, denseHourRows);
@@ -3970,10 +3958,9 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
                     );
                     final int countsBefore = hooks(job).getStoredRowCounts();
 
-                    capture.start();
+                    events.start();
                     commit(row(5, 6, 0, 0, "acct-1", 100.0), job);
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
 
                     TestUtils.assertEquals(
                             """
@@ -4000,13 +3987,13 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
                     assertColdKeyedRouteDeclined(job);
                     Assert.assertEquals("the count, not the attach guard, declines it", 0, job.getStatsForTest().get(OPEN_SEGMENT_ATTACH_DECLINE_COUNT));
                     Assert.assertEquals("one count from the origin, one from the floor", 2, hooks(job).getStoredRowCounts() - countsBefore);
-                    capture.assertNotLogged("not the base rows it consumed [view=lv, replayLowTs=");
+                    events.assertNotLogged(LiveViewEvent.OPEN_SEGMENT_KEYED_REPLAY_DECLINED_STORED_ROWS, "[view=lv, replayLowTs=");
+                    events.assertNotLogged(LiveViewEvent.SEGMENT_KEYED_REPLAY_DECLINED_STORED_ROWS, "[view=lv, replayLowTs=");
                     // Above 06:00 the base holds the correction, 12:00 and 13:00, and the view the
                     // stale 10:00, 12:00 and 13:00. Below it the base holds two rows on
                     // 2026-01-02, then 01:00, 02:00, the 03:00 hour, the attached 04:00 and 05:00;
                     // the view holds all of them but the attached row.
-                    capture.assertLogged("live view open segment keyed replay declined, stored rows at or above its floor are"
-                            + " not the base rows it consumed [view=lv, outputLowTs=2026-01-05T06:00:00" + fraction
+                    events.assertLogged(LiveViewEvent.OPEN_SEGMENT_KEYED_REPLAY_DECLINED_STORED_ROWS, "[view=lv, outputLowTs=2026-01-05T06:00:00" + fraction
                             + ", storedRows=" + (denseHourRows + 8) + ", storedRowsBelow=" + (denseHourRows + 5)
                             + ", baseRows=" + (denseHourRows + 9) + ", baseRowsBelow=" + (denseHourRows + 6)
                             + ", insertedRowDelta=1]");
@@ -4021,7 +4008,7 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
                 }
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -4045,7 +4032,7 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
     private void assertOpenDayResumeAfter(
             @Nullable String removal,
             String timestampType,
-            @Nullable LogCapture capture
+            @Nullable LiveViewEventRecorder events
     ) throws Exception {
         assertMemoryLeak(() -> {
             createBase("tx", hoursOfFourAccounts(2, 0, 10) + ", " + hoursOfFourAccounts(3, 0, 10), "", timestampType);
@@ -4067,13 +4054,12 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
                 }
 
                 final int countsBefore = hooks(job).getStoredRowCounts();
-                if (capture != null) {
-                    capture.start();
+                if (events != null) {
+                    events.start();
                 }
                 commit(row(4, 2, 35, 0, "acct-1"), job);
-                if (capture != null) {
-                    capture.drain();
-                    capture.stop();
+                if (events != null) {
+                    events.stop();
                 }
                 Assert.assertEquals(
                         "the resume replays and publishes from one floor, so it counts from there once",
@@ -4191,7 +4177,7 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
     private void assertStoredRowsOfTwoCorrectedKeysAtOneInstantPair(
             boolean isParked,
             String timestampType,
-            @Nullable LogCapture capture
+            @Nullable LiveViewEventRecorder events
     ) throws Exception {
         assertCorrectionPublishesSparsely(
                 seedWithALoneRowAtTen() + ", " + row(2, 10, 0, 0, "acct-2", 16.0),
@@ -4199,7 +4185,7 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
                 2,
                 isParked,
                 timestampType,
-                capture
+                events
         );
     }
 
