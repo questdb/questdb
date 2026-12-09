@@ -26,11 +26,11 @@ package io.questdb.test.cairo.lv;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
-import io.questdb.test.tools.LogCapture;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
@@ -96,18 +96,18 @@ public class LiveViewRefreshRetryBackoffTest extends AbstractLiveViewTest {
     private static final String VIEW_ROWS_QUERY = "SELECT created_at, account_id, cumulative_sum, cumulative_count FROM lv";
     // An idle refresh worker re-runs its job well within a millisecond; see the class comment.
     private static final long WORKER_TICK_MICROS = 1_000;
-    private static final LogCapture capture = new LogCapture();
+    private static final LiveViewEventRecorder events = new LiveViewEventRecorder();
 
     @After
     public void resetClock() {
-        capture.stop();
+        events.stop();
         setCurrentMicros(-1);
     }
 
     @Before
     public void setUpClock() {
         setCurrentMicros(0);
-        capture.start();
+        events.start();
     }
 
     @Test
@@ -468,10 +468,9 @@ public class LiveViewRefreshRetryBackoffTest extends AbstractLiveViewTest {
             Assert.assertFalse(instance.isInvalid());
             drainWalQueue();
             assertViewRows(SEVEN_ROWS_OUTPUT);
-            capture.drain();
             // One log line per faulting turn; the fifth reports the 1.5s the duration budget measured.
-            capture.assertLogged("live view refresh failed, window state recovered, retrying [view=lv, retryCount=0, elapsedUs=1500000, ");
-            capture.assertNotLogged("elapsedUs=1500001");
+            events.assertLogged(LiveViewEvent.REFRESH_FAILED_WINDOW_STATE_RECOVERED, "[view=lv, retryCount=0, elapsedUs=1500000, ");
+            events.assertNotLogged("elapsedUs=1500001");
         });
     }
 
@@ -914,8 +913,7 @@ public class LiveViewRefreshRetryBackoffTest extends AbstractLiveViewTest {
             Assert.assertEquals(4, instance.getRefreshFaultCount());
             drainWalQueue();
             assertViewRows(SEVEN_ROWS_OUTPUT);
-            capture.drain();
-            capture.assertNotLogged("live view refresh budget exhausted");
+            events.assertNotLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_SEED_RESUME, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_REFUSED_RESTORE, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_FAILED_RESTORE);
         });
     }
 

@@ -49,7 +49,8 @@ import java.util.Arrays;
  * validation, and rehydration of a caller-owned runtime.
  */
 public class LiveViewCheckpointTimelineStoreReader implements Closeable {
-
+    // What a restore fails with when a root names a function the compiled view does not hold.
+    public static final String MISSING_FUNCTION_MESSAGE = "root is missing a compiled function";
     private static final int DATA_READER_CACHE_SIZE = 8;
     // Predecessors {@link #restoreLatestCompatible} retries past corrupt selected
     // roots before it declares the checkpoint storage unrecoverable. A single
@@ -1214,7 +1215,7 @@ public class LiveViewCheckpointTimelineStoreReader implements Closeable {
                 // a layout change, but it is charged silently - the view stays valid, no fault
                 // is counted - so the one line an operator gets has to say which function
                 // asked for it and under which codec.
-                throw invalid("root is missing a compiled function [function=")
+                throw invalid(MISSING_FUNCTION_MESSAGE).put(" [function=")
                         .put(function.getName())
                         .put(", codec=").put(function.checkpointFunctionIdentity().getStateCodecIdentity())
                         .put(']');

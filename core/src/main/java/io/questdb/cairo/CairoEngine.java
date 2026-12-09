@@ -39,6 +39,7 @@ import io.questdb.cairo.lv.LiveViewCheckpointOutputUniqueness;
 import io.questdb.cairo.lv.LiveViewCheckpointSuperblock;
 import io.questdb.cairo.lv.LiveViewCompiledPlan;
 import io.questdb.cairo.lv.LiveViewDefinition;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewLifecycleState;
 import io.questdb.cairo.lv.LiveViewRegistry;
@@ -745,7 +746,7 @@ public class CairoEngine implements Closeable, WriterSource {
                         blockFileWriter
                 );
             } catch (Throwable t) {
-                LOG.error().$("could not persist live view consumed seqTxn [view=").$(liveViewToken)
+                LiveViewEvent.CONSUMED_SEQTXN_PERSIST_FAILED.error(LOG).$("could not persist live view consumed seqTxn [view=").$(liveViewToken)
                         .$(", maxBaseSeqTxn=").$(maxBaseSeqTxn)
                         .$(", error=").$(t).I$();
                 throw CairoException.critical(0).put("could not persist live view consumed seqTxn [view=")
@@ -816,7 +817,7 @@ public class CairoEngine implements Closeable, WriterSource {
                         blockFileWriter
                 );
             } catch (Throwable t) {
-                LOG.error().$("could not persist live view state on replica apply [view=").$(liveViewToken)
+                LiveViewEvent.REPLICA_STATE_PERSIST_FAILED.error(LOG).$("could not persist live view state on replica apply [view=").$(liveViewToken)
                         .$(", maxBaseSeqTxn=").$(maxBaseSeqTxn)
                         .$(", error=").$(t).I$();
                 throw CairoException.critical(0).put("could not persist live view state on replica apply [view=")
@@ -1001,11 +1002,11 @@ public class CairoEngine implements Closeable, WriterSource {
                         // and re-register as a healthy LV. Best-effort: a
                         // failure here only delays cleanup; the sentinel stays
                         // and the next start retries.
-                        LOG.info().$("reaping live view with _lv.drop sentinel [view=").$(tableToken).I$();
+                        LiveViewEvent.DROPPED_VIEW_REAPED.info(LOG).$("reaping live view with _lv.drop sentinel [view=").$(tableToken).I$();
                         try {
                             reapLiveView(path, tableToken);
                         } catch (Throwable th) {
-                            LOG.error().$("could not reap dropped live view [view=").$(tableToken)
+                            LiveViewEvent.DROPPED_VIEW_REAP_FAILED.error(LOG).$("could not reap dropped live view [view=").$(tableToken)
                                     .$(", msg=").$safe(th.getMessage()).I$();
                         }
                         continue;
@@ -1019,11 +1020,11 @@ public class CairoEngine implements Closeable, WriterSource {
                         // with no definition cannot be loaded, refreshed or recreated under its own
                         // name, and leaving it strands the directory as an undroppable zombie.
                         // Best-effort: a failure here only delays cleanup.
-                        LOG.info().$("reaping half-created live view [view=").$(tableToken).I$();
+                        LiveViewEvent.HALF_CREATED_VIEW_REAPED.info(LOG).$("reaping half-created live view [view=").$(tableToken).I$();
                         try {
                             reapLiveView(path, tableToken);
                         } catch (Throwable th) {
-                            LOG.error().$("could not reap half-created live view [view=").$(tableToken)
+                            LiveViewEvent.HALF_CREATED_VIEW_REAP_FAILED.error(LOG).$("could not reap half-created live view [view=").$(tableToken)
                                     .$(", msg=").$safe(th.getMessage()).I$();
                         }
                         continue;
@@ -1132,7 +1133,7 @@ public class CairoEngine implements Closeable, WriterSource {
                                 }
                                 final long appliedFloor = readLiveViewAppliedMaxBaseSeqTxn(tableToken);
                                 if (appliedFloor < 0) {
-                                    LOG.error().$("live view state unreadable and no recoverable floor, surfacing as state_unreadable [view=")
+                                    LiveViewEvent.STATE_UNREADABLE_NO_FLOOR.error(LOG).$("live view state unreadable and no recoverable floor, surfacing as state_unreadable [view=")
                                             .$(tableToken)
                                             .$(", errno=").$(stateErrno)
                                             .$(", msg=").$safe(stateMsg)
@@ -1140,7 +1141,7 @@ public class CairoEngine implements Closeable, WriterSource {
                                     registerLiveViewStubIfAbsent(tableToken, LiveViewLifecycleState.STATE_UNREADABLE);
                                     continue;
                                 }
-                                LOG.info().$("live view state unreadable, recovering durable floor from applied WAL [view=")
+                                LiveViewEvent.STATE_UNREADABLE_RECOVERING_FLOOR.info(LOG).$("live view state unreadable, recovering durable floor from applied WAL [view=")
                                         .$(tableToken)
                                         .$(", appliedMaxBaseSeqTxn=").$(appliedFloor)
                                         .$(", errno=").$(stateErrno)
@@ -1171,17 +1172,17 @@ public class CairoEngine implements Closeable, WriterSource {
                                     // (object-store ordering). Invalidating is terminal here (no DROP+CREATE
                                     // on a replica), so leave the token null for scanForLaggingViews to
                                     // re-resolve once the base lands. A primary keeps invalidating below.
-                                    LOG.info().$("live view base table not yet resolved on read-only node, deferring to runtime heal [table=")
+                                    LiveViewEvent.BASE_TABLE_UNRESOLVED_ON_READ_ONLY_NODE.info(LOG).$("live view base table not yet resolved on read-only node, deferring to runtime heal [table=")
                                             .$safe(definition.getBaseTableName())
                                             .$(", view=").$(tableToken)
                                             .I$();
                                 } else if (!baseTableExists) {
-                                    LOG.info().$("base table for live view does not exist [table=").$safe(definition.getBaseTableName())
+                                    LiveViewEvent.BASE_TABLE_MISSING.info(LOG).$("base table for live view does not exist [table=").$safe(definition.getBaseTableName())
                                             .$(", view=").$(tableToken)
                                             .I$();
                                     instance.markInvalid("base table does not exist", nowUs);
                                 } else if (!baseTableToken.isWal()) {
-                                    LOG.info().$("base table for live view is not WAL table [table=").$safe(definition.getBaseTableName())
+                                    LiveViewEvent.BASE_TABLE_NOT_WAL.info(LOG).$("base table for live view is not WAL table [table=").$safe(definition.getBaseTableName())
                                             .$(", view=").$(tableToken)
                                             .I$();
                                     instance.markInvalid("base table is not WAL table", nowUs);
@@ -1231,7 +1232,7 @@ public class CairoEngine implements Closeable, WriterSource {
                                     // and stays active and queryable until then. The older
                                     // superblock stays on disk until the rebuild retires it.
                                     // Checked ahead of isFormatBlocked(), which an upgrade refines.
-                                    LOG.info().$("live view checkpoint timeline was written by an older format, rebuilding from base [view=")
+                                    LiveViewEvent.STARTUP_TIMELINE_OLDER_FORMAT_REBUILDING.info(LOG).$("live view checkpoint timeline was written by an older format, rebuilding from base [view=")
                                             .$(tableToken)
                                             .$(", version=").$(reconciliation.getForeignFormatVersion())
                                             .$(", supported=").$(LiveViewCheckpointSuperblock.SLOT_FORMAT_VERSION)
@@ -1245,7 +1246,7 @@ public class CairoEngine implements Closeable, WriterSource {
                                     // them; the view stays queryable and droppable, reports itself
                                     // invalid and releases its base WAL floor - see
                                     // LiveViewCheckpointRecoveryPhase.
-                                    LOG.error().$("live view checkpoint timeline declares an unsupported format version, blocking refresh [view=")
+                                    LiveViewEvent.STARTUP_TIMELINE_UNSUPPORTED_FORMAT.error(LOG).$("live view checkpoint timeline declares an unsupported format version, blocking refresh [view=")
                                             .$(tableToken)
                                             .$(", version=").$(reconciliation.getForeignFormatVersion())
                                             .$(", supported=").$(LiveViewCheckpointSuperblock.SLOT_FORMAT_VERSION)
@@ -1269,7 +1270,7 @@ public class CairoEngine implements Closeable, WriterSource {
                                     // worker rebuilds derived state from the
                                     // applied base, as it would for a view
                                     // that never checkpointed.
-                                    LOG.info().$("live view checkpoint directory was written by another format, rebuilding [view=")
+                                    LiveViewEvent.STARTUP_CHECKPOINT_DIRECTORY_FOREIGN_FORMAT.info(LOG).$("live view checkpoint directory was written by another format, rebuilding [view=")
                                             .$(tableToken)
                                             .I$();
                                 }
@@ -1314,7 +1315,7 @@ public class CairoEngine implements Closeable, WriterSource {
                                     );
                                 }
                             } catch (Exception e) {
-                                LOG.error().$("could not validate live view checkpoint timeline [view=")
+                                LiveViewEvent.STARTUP_TIMELINE_VALIDATION_FAILED.error(LOG).$("could not validate live view checkpoint timeline [view=")
                                         .$(tableToken)
                                         .$(", msg=").$safe(e.getMessage())
                                         .I$();
@@ -1328,7 +1329,7 @@ public class CairoEngine implements Closeable, WriterSource {
                             // operators see it exists and why it will not load. The
                             // refresh worker never starts for the stub; the row
                             // data stays intact and DROP LIVE VIEW still works.
-                            LOG.error().$("live view on-disk format not supported, surfacing as version_unsupported [view=")
+                            LiveViewEvent.STARTUP_FORMAT_UNSUPPORTED.error(LOG).$("live view on-disk format not supported, surfacing as version_unsupported [view=")
                                     .$(tableToken)
                                     .$(", errno=").$(ce.getErrno())
                                     .$(", msg=").$safe(ce.getFlyweightMessage())
@@ -1340,7 +1341,7 @@ public class CairoEngine implements Closeable, WriterSource {
                             // reconstruct a floor). Surface it as a droppable state_unreadable
                             // stub rather than silently skipping it, which would strand the
                             // directory as an invisible, undroppable zombie.
-                            LOG.error().$("could not load live view, surfacing as state_unreadable [view=").$(tableToken)
+                            LiveViewEvent.STARTUP_LOAD_FAILED.error(LOG).$("could not load live view, surfacing as state_unreadable [view=").$(tableToken)
                                     .$(", errno=").$(ce.getErrno())
                                     .$(", msg=").$safe(ce.getFlyweightMessage())
                                     .I$();
@@ -1359,7 +1360,7 @@ public class CairoEngine implements Closeable, WriterSource {
                             // through to the droppable stub below.
                             throw th;
                         }
-                        LOG.error().$("could not load live view, surfacing as state_unreadable [view=").$(tableToken)
+                        LiveViewEvent.STARTUP_LOAD_FAILED.error(LOG).$("could not load live view, surfacing as state_unreadable [view=").$(tableToken)
                                 .$(", msg=").$safe(th.getMessage())
                                 .I$();
                         registerLiveViewStubIfAbsent(tableToken, LiveViewLifecycleState.STATE_UNREADABLE);
@@ -1959,9 +1960,9 @@ public class CairoEngine implements Closeable, WriterSource {
                 sparsePublicationKeyColumnIndex
         );
         if (sparsePublicationKeyColumnIndex != LiveViewCheckpointOutputUniqueness.NO_KEY_COLUMN) {
-            LOG.info().$("live view carries sparse publication dedup keys [view=").$(op.getViewName())
-                    .$(", timestamp=").$(metadata.getColumnName(metadata.getTimestampIndex()))
-                    .$(", key=").$(metadata.getColumnName(sparsePublicationKeyColumnIndex))
+            LiveViewEvent.SPARSE_PUBLICATION_DEDUP_KEYS.info(LOG).$("live view carries sparse publication dedup keys [view=").$safe(op.getViewName())
+                    .$(", timestamp=").$safe(metadata.getColumnName(metadata.getTimestampIndex()))
+                    .$(", key=").$safe(metadata.getColumnName(sparsePublicationKeyColumnIndex))
                     .I$();
         }
         try (
@@ -2103,7 +2104,7 @@ public class CairoEngine implements Closeable, WriterSource {
                         partial.tryCloseIfDropped();
                     }
                 } catch (Throwable rollbackErr) {
-                    LOG.error().$("could not unregister partially-created live view [view=").$(liveViewToken)
+                    LiveViewEvent.PARTIAL_CREATE_UNREGISTER_FAILED.error(LOG).$("could not unregister partially-created live view [view=").$(liveViewToken)
                             .$(", error=").$(rollbackErr).I$();
                 }
                 try {
@@ -2117,7 +2118,7 @@ public class CairoEngine implements Closeable, WriterSource {
                     blockFileWriter.close();
                     rollbackDeferredLiveViewCreate(path, liveViewToken);
                 } catch (Throwable rollbackErr) {
-                    LOG.error().$("could not roll back partially-created live view [view=").$(liveViewToken)
+                    LiveViewEvent.PARTIAL_CREATE_ROLLBACK_FAILED.error(LOG).$("could not roll back partially-created live view [view=").$(liveViewToken)
                             .$(", error=").$(rollbackErr).I$();
                 }
                 throw t;
@@ -2302,7 +2303,7 @@ public class CairoEngine implements Closeable, WriterSource {
                         null,
                         true
                 )) {
-                    LOG.error().$("could not retire dropped live view checkpoint timeline [view=").$(token).I$();
+                    LiveViewEvent.DROPPED_VIEW_TIMELINE_RETIRE_FAILED.error(LOG).$("could not retire dropped live view checkpoint timeline [view=").$(token).I$();
                 }
             }
         }
@@ -3374,7 +3375,7 @@ public class CairoEngine implements Closeable, WriterSource {
                         blockFileWriter
                 );
             } catch (Throwable t) {
-                LOG.error().$("could not persist live view invalidation [view=").$(instance.getLiveViewToken())
+                LiveViewEvent.INVALIDATION_PERSIST_FAILED.error(LOG).$("could not persist live view invalidation [view=").$(instance.getLiveViewToken())
                         .$(", reason=").$safe(persistedReason)
                         .$(", error=").$(t).I$();
             }
@@ -5430,7 +5431,7 @@ public class CairoEngine implements Closeable, WriterSource {
                                 blockFileWriter
                         );
                     } catch (Throwable t) {
-                        LOG.error().$("could not persist live view invalidation [view=").$(instance.getLiveViewToken())
+                        LiveViewEvent.INVALIDATION_PERSIST_FAILED.error(LOG).$("could not persist live view invalidation [view=").$(instance.getLiveViewToken())
                                 .$(", reason=").$safe(persistedReason)
                                 .$(", error=").$(t).I$();
                     } finally {
@@ -6286,7 +6287,7 @@ public class CairoEngine implements Closeable, WriterSource {
             try {
                 invalidateLiveViewsForBaseTable(newToken, "base table rebase");
             } catch (Throwable lvEx) {
-                LOG.error().$("could not invalidate live views after base table rebase, they may need manual recreation [base=")
+                LiveViewEvent.REBASE_INVALIDATION_FAILED.error(LOG).$("could not invalidate live views after base table rebase, they may need manual recreation [base=")
                         .$(newToken).$(", e=").$(lvEx).I$();
             }
 
@@ -6450,18 +6451,18 @@ public class CairoEngine implements Closeable, WriterSource {
             try {
                 tableSequencerAPI.dropTable(tableToken, true);
             } catch (Throwable th) {
-                LOG.error().$("could not drop sequencer entry for partial live view [view=").$(tableToken)
+                LiveViewEvent.PARTIAL_CREATE_SEQUENCER_DROP_FAILED.error(LOG).$("could not drop sequencer entry for partial live view [view=").$(tableToken)
                         .$(", err=").$(th).I$();
             }
             try {
                 final FilesFacade ff = configuration.getFilesFacade();
                 path.of(configuration.getDbRoot()).concat(tableToken).$();
                 if (ff.exists(path.$()) && !ff.unlinkOrRemove(path, LOG)) {
-                    LOG.error().$("could not clean up partial live view fs [view=").$(tableToken)
+                    LiveViewEvent.PARTIAL_CREATE_CLEANUP_FAILED.error(LOG).$("could not clean up partial live view fs [view=").$(tableToken)
                             .$(", errno=").$(ff.errno()).I$();
                 }
             } catch (Throwable th) {
-                LOG.error().$("could not clean up partial live view fs [view=").$(tableToken)
+                LiveViewEvent.PARTIAL_CREATE_CLEANUP_FAILED.error(LOG).$("could not clean up partial live view fs [view=").$(tableToken)
                         .$(", err=").$(th).I$();
             }
         } finally {

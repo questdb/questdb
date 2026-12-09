@@ -5596,7 +5596,7 @@ public class LiveViewCheckpointTimelineStoreWriter implements Closeable {
                         }
                     }
                 } catch (CairoException e) {
-                    LOG.info().$("live view checkpoint repair could not read a boundary root for its key domain [checkpointId=")
+                    LiveViewEvent.KEY_DOMAIN_BOUNDARY_ROOT_UNREADABLE.info(LOG).$("live view checkpoint repair could not read a boundary root for its key domain [checkpointId=")
                             .$(entry.checkpointId)
                             .$(", error=").$safe(e.getFlyweightMessage()).I$();
                     return false;
@@ -6547,7 +6547,7 @@ public class LiveViewCheckpointTimelineStoreWriter implements Closeable {
                 // line per boundary: a segment that has gone missing fails every key.
                 if (!isUnreadablePageLogged) {
                     isUnreadablePageLogged = true;
-                    LOG.error().$("could not read live view checkpoint state page for reuse [segmentId=")
+                    LiveViewEvent.STATE_PAGE_REUSE_READ_FAILED.error(LOG).$("could not read live view checkpoint state page for reuse [segmentId=")
                             .$(ref.getSegmentId())
                             .$(", offset=").$(ref.getOffset())
                             .$(", error=").$safe(e.getFlyweightMessage())
