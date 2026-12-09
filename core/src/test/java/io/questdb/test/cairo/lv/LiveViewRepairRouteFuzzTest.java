@@ -57,7 +57,6 @@ import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.std.TestFilesFacadeImpl;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
@@ -196,7 +195,7 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
     // Fails a test during which a WAL apply suspended a table, which would leave the oracles comparing
     // a frozen base or view table.
     @Rule
-    public final WalApplySuspensionRule walApplySuspensionRule = new WalApplySuspensionRule();
+    public final WalApplySuspensionRule walApplySuspensionRule = new WalApplySuspensionRule(() -> engine);
     private final LiveViewRouteCoverage coverage = new LiveViewRouteCoverage();
     private final FaultLedger ledger = new FaultLedger();
     private final ObjList<String> runKeys = new ObjList<>();
@@ -423,9 +422,7 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
 
     @Test
     public void testRunsUnderTheWalApplySuspensionRule() {
-        final LogCapture capture = walApplySuspensionRule.getCapture();
-        Assert.assertNotNull("the rule must wrap every test of the class", capture);
-        Assert.assertTrue("the rule's capture must hold the console log interceptor", capture.isInstalled());
+        Assert.assertTrue("the rule must wrap every test of the class", WalApplySuspensionRule.isInstalledOn(engine));
     }
 
     @Test
