@@ -446,11 +446,11 @@ public class QwpUdpReceiver extends SynchronizedJob implements Closeable {
                     // separately from parse errors.
                     droppedStaleTableCount++;
                     LOG.error().$("dropping datagram, table update details unavailable: ")
-                            .$(e.getFlyweightMessage()).$();
+                            .$safe(e.getFlyweightMessage()).$();
                     return datagramState | DATAGRAM_DROPPED;
                 }
                 if (tud == null) {
-                    LOG.error().$("failed to get table update details for: ").$(tableBlock.getTableName()).$();
+                    LOG.error().$("failed to get table update details for: ").$safe(tableBlock.getTableNameUtf8()).$();
                     continue;
                 }
                 final boolean hadUncommittedRows = !tud.isFirstRow();
@@ -466,7 +466,7 @@ public class QwpUdpReceiver extends SynchronizedJob implements Closeable {
             }
         } catch (Throwable t) {
             droppedParseErrorCount++;
-            LOG.error().$("datagram processing error: ").$(t.getMessage()).$();
+            LOG.error().$("datagram processing error: ").$safe(t.getMessage()).$();
             // Keep the bits earlier table blocks accumulated: their appended
             // rows stay buffered and must still count toward the forced-commit
             // threshold.
