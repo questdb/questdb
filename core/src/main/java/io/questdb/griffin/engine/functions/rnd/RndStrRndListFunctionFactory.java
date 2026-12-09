@@ -53,10 +53,10 @@ public class RndStrRndListFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) throws SqlException {
-        final int count = SharedRandom.asInt((ConstantExpression) args.getQuick(0));
-        final int lo = SharedRandom.asInt((ConstantExpression) args.getQuick(1));
-        final int hi = SharedRandom.asInt((ConstantExpression) args.getQuick(2));
-        final int nullRate = SharedRandom.asInt((ConstantExpression) args.getQuick(3));
+        final int count = ((ConstantExpression) args.getQuick(0)).getInt();
+        final int lo = ((ConstantExpression) args.getQuick(1)).getInt();
+        final int hi = ((ConstantExpression) args.getQuick(2)).getInt();
+        final int nullRate = ((ConstantExpression) args.getQuick(3)).getInt();
         if (count < 1) {
             throw SqlException.$(argPositions.getQuick(0), "invalid string count");
         }

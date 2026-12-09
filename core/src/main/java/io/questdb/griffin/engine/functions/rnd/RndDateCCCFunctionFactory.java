@@ -56,7 +56,7 @@ public class RndDateCCCFunctionFactory implements FunctionFactory {
     ) throws SqlException {
         final long lo = SharedRandom.asDate((ConstantExpression) args.getQuick(0));
         final long hi = SharedRandom.asDate((ConstantExpression) args.getQuick(1));
-        final int nullRate = SharedRandom.asInt((ConstantExpression) args.getQuick(2));
+        final int nullRate = ((ConstantExpression) args.getQuick(2)).getInt();
         if (nullRate < 0) {
             throw SqlException.$(argPositions.getQuick(2), "invalid NaN rate");
         }

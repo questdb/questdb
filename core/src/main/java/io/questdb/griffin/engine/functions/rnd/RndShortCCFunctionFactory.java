@@ -54,8 +54,8 @@ public class RndShortCCFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) throws SqlException {
-        final short lo = (short) SharedRandom.asInt((ConstantExpression) args.getQuick(0));
-        final short hi = (short) SharedRandom.asInt((ConstantExpression) args.getQuick(1));
+        final short lo = (short) ((ConstantExpression) args.getQuick(0)).getInt();
+        final short hi = (short) ((ConstantExpression) args.getQuick(1)).getInt();
         if (lo < hi) {
             return null;
         }

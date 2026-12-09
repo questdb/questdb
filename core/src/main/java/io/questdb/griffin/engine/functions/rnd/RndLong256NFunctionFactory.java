@@ -59,7 +59,7 @@ public class RndLong256NFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) throws SqlException {
-        final int count = SharedRandom.asInt((ConstantExpression) args.getQuick(0));
+        final int count = ((ConstantExpression) args.getQuick(0)).getInt();
         if (count < 1 || count > Integer.MAX_VALUE / 4) {
             throw SqlException.$(argPositions.getQuick(0), "invalid long256 count");
         }

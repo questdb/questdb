@@ -120,7 +120,7 @@ public class VwemaDoubleWindowFunctionFactory extends AbstractWindowFunctionFact
         if (!kindArg.isConstant()) {
             throw SqlException.$(argPositions.getQuick(1), "kind parameter must be a constant");
         }
-        final CharSequence kind = constantAsStr((ConstantExpression) kindArg);
+        final CharSequence kind = ((ConstantExpression) kindArg).getStr();
         if (kind == null) {
             throw SqlException.$(argPositions.getQuick(1), "kind parameter cannot be null");
         }
@@ -128,7 +128,7 @@ public class VwemaDoubleWindowFunctionFactory extends AbstractWindowFunctionFact
         if (!paramArg.isConstant()) {
             throw SqlException.$(argPositions.getQuick(2), "parameter value must be a constant");
         }
-        final double paramValue = constantAsDouble((ConstantExpression) paramArg);
+        final double paramValue = ((ConstantExpression) paramArg).getDouble();
         if (!Numbers.isFinite(paramValue) || paramValue <= 0) {
             throw SqlException.$(argPositions.getQuick(2), "parameter value must be a positive number");
         }

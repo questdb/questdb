@@ -56,7 +56,7 @@ public class RndIPv4CCFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) throws SqlException {
-        final CharSequence subnetStr = SharedRandom.asStr((ConstantExpression) args.getQuick(0));
+        final CharSequence subnetStr = ((ConstantExpression) args.getQuick(0)).getStr();
         if (subnetStr == null) {
             throw SqlException.$(argPositions.getQuick(0), "subnet cannot be NULL");
         }

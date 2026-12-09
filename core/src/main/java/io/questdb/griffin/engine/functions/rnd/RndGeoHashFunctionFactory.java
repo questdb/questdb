@@ -57,7 +57,7 @@ public class RndGeoHashFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) throws SqlException {
-        final int bits = SharedRandom.asInt((ConstantExpression) args.getQuick(0));
+        final int bits = ((ConstantExpression) args.getQuick(0)).getInt();
         if (bits < 1 || bits > ColumnType.GEOLONG_MAX_BITS) {
             throw SqlException.$(argPositions.getQuick(0), "precision must be in [1..60] range");
         }
@@ -116,7 +116,7 @@ public class RndGeoHashFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) throws SqlException {
-        final int bits = SharedRandom.asInt((ConstantExpression) args.getQuick(0));
+        final int bits = ((ConstantExpression) args.getQuick(0)).getInt();
         if (bits < 1 || bits > ColumnType.GEOLONG_MAX_BITS) {
             throw SqlException.$(argPositions.getQuick(0), "precision must be in [1..60] range");
         }

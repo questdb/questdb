@@ -66,7 +66,7 @@ public class RndSymbolZipfNFunctionFactory implements FunctionFactory {
         if (!(countExpr instanceof ConstantExpression countConst)) {
             throw SqlException.$(argPositions.getQuick(0), "constant symbol count expected");
         }
-        final int symbolCount = SharedRandom.asInt(countConst);
+        final int symbolCount = countConst.getInt();
         if (symbolCount <= 0) {
             throw SqlException.$(argPositions.getQuick(0), "symbol count must be positive");
         }
@@ -74,7 +74,7 @@ public class RndSymbolZipfNFunctionFactory implements FunctionFactory {
         if (!(alphaExpr instanceof ConstantExpression alphaConst)) {
             throw SqlException.$(argPositions.getQuick(1), "constant alpha expected");
         }
-        final double alpha = SharedRandom.asDouble(alphaConst);
+        final double alpha = alphaConst.getDouble();
         if (alpha <= 0 || Double.isNaN(alpha)) {
             throw SqlException.$(argPositions.getQuick(1), "alpha must be positive");
         }

@@ -100,7 +100,7 @@ public class NtileFunctionFactory extends AbstractWindowFunctionFactory {
             throw SqlException.$(argPositions.getQuick(0), "ntile() bucket count must be a constant");
         }
         final ConstantExpression bucketCountConst = (ConstantExpression) bucketCountArg;
-        final long bucketCountLong = constantAsLong(bucketCountConst);
+        final long bucketCountLong = bucketCountConst.getLong();
         if (bucketCountConst.isNull() || bucketCountLong == Numbers.LONG_NULL || bucketCountLong == Numbers.INT_NULL) {
             throw SqlException.$(argPositions.getQuick(0), "ntile() bucket count cannot be NULL");
         }

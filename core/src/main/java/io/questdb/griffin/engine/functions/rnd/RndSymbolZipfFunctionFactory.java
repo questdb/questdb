@@ -70,7 +70,7 @@ public class RndSymbolZipfFunctionFactory implements FunctionFactory {
             }
             switch (constant.getDataType()) {
                 case ColumnType.STRING, ColumnType.CHAR, ColumnType.SYMBOL, ColumnType.VARCHAR -> {
-                    if (SharedRandom.asStr(constant) == null) {
+                    if (constant.getStr() == null) {
                         throw SqlException.$(argPositions.getQuick(i), "STRING constant expected");
                     }
                 }
@@ -84,7 +84,7 @@ public class RndSymbolZipfFunctionFactory implements FunctionFactory {
         switch (alphaConst.getDataType()) {
             case ColumnType.DOUBLE, ColumnType.FLOAT, ColumnType.INT, ColumnType.LONG, ColumnType.SHORT,
                  ColumnType.BYTE -> {
-                final double alpha = SharedRandom.asDouble(alphaConst);
+                final double alpha = alphaConst.getDouble();
                 if (alpha <= 0 || Double.isNaN(alpha)) {
                     throw SqlException.$(argPositions.getQuick(symbolCount), "alpha must be positive");
                 }

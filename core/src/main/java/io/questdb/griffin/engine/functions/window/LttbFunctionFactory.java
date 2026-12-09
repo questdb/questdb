@@ -124,7 +124,7 @@ public class LttbFunctionFactory extends AbstractWindowFunctionFactory {
     ) throws SqlException {
         BucketSelectWindowFunction.validateBindWindow(position, args, argPositions, windowContext, NAME, supportNullsDesc);
         if (hasGap) {
-            final CharSequence interval = constantAsStr((ConstantExpression) args.getQuick(3));
+            final CharSequence interval = ((ConstantExpression) args.getQuick(3)).getStr();
             parseGapThreshold(interval, argPositions.getQuick(3), ColumnType.getTimestampType(args.getQuick(0).getDataType()));
         }
         return BoundExpression.MULTI_PASS | BoundExpression.ROW_SELECTING;

@@ -168,7 +168,7 @@ public class NthValueWindowFunctionFactoryHelper {
             throw SqlException.$(nPosition, "n must be a constant");
         }
         final ConstantExpression constant = (ConstantExpression) nArg;
-        final long nLong = AbstractWindowFunctionFactory.constantAsLong(constant);
+        final long nLong = constant.getLong();
         if (constant.isNull() || nLong == Numbers.LONG_NULL || nLong == Numbers.INT_NULL) {
             throw SqlException.$(nPosition, "n cannot be NULL");
         }

@@ -126,9 +126,9 @@ public class RndDecimalFunctionFactory implements FunctionFactory {
             ObjList<BoundExpression> args,
             IntList argPositions
     ) throws SqlException {
-        final int precision = SharedRandom.asInt((ConstantExpression) args.getQuick(0));
-        final int scale = SharedRandom.asInt((ConstantExpression) args.getQuick(1));
-        final int nullRate = SharedRandom.asInt((ConstantExpression) args.getQuick(2));
+        final int precision = ((ConstantExpression) args.getQuick(0)).getInt();
+        final int scale = ((ConstantExpression) args.getQuick(1)).getInt();
+        final int nullRate = ((ConstantExpression) args.getQuick(2)).getInt();
         if (nullRate < 0) {
             throw SqlException.$(argPositions.getQuick(2), "invalid NULL rate");
         }

@@ -54,8 +54,8 @@ public class RndByteCCFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) throws SqlException {
-        final byte lo = (byte) SharedRandom.asInt((ConstantExpression) args.getQuick(0));
-        final byte hi = (byte) SharedRandom.asInt((ConstantExpression) args.getQuick(1));
+        final byte lo = (byte) ((ConstantExpression) args.getQuick(0)).getInt();
+        final byte hi = (byte) ((ConstantExpression) args.getQuick(1)).getInt();
         if (lo < hi) {
             return null;
         }

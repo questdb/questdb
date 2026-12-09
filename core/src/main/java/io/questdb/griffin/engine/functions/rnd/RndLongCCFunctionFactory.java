@@ -54,9 +54,9 @@ public class RndLongCCFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) throws SqlException {
-        final long lo = SharedRandom.asLong((ConstantExpression) args.getQuick(0));
-        final long hi = SharedRandom.asLong((ConstantExpression) args.getQuick(1));
-        final int nullRate = SharedRandom.asInt((ConstantExpression) args.getQuick(2));
+        final long lo = ((ConstantExpression) args.getQuick(0)).getLong();
+        final long hi = ((ConstantExpression) args.getQuick(1)).getLong();
+        final int nullRate = ((ConstantExpression) args.getQuick(2)).getInt();
         if (nullRate < 0) {
             throw SqlException.$(argPositions.getQuick(2), "invalid NULL rate");
         }

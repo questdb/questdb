@@ -106,7 +106,7 @@ public class UniformFunctionFactory extends AbstractWindowFunctionFactory {
             throw SqlException.$(targetPosition, "integer expected for target point count");
         }
         if (targetArg.isConstant()) {
-            validateTarget(constantAsLong((ConstantExpression) targetArg), targetPosition);
+            validateTarget(((ConstantExpression) targetArg).getLong(), targetPosition);
         }
 
         return BoundExpression.MULTI_PASS | BoundExpression.ROW_SELECTING;

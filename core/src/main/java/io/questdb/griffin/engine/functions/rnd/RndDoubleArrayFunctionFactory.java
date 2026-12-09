@@ -120,7 +120,7 @@ public class RndDoubleArrayFunctionFactory implements FunctionFactory {
         if (!(arg instanceof ConstantExpression constant)) {
             return -1;
         }
-        final long valueLong = SharedRandom.asLong(constant);
+        final long valueLong = constant.getLong();
         if (valueLong < 0 || valueLong > Integer.MAX_VALUE) {
             throw SqlException.$(argPosition, "invalid ").put(argName).put(" [").put(argName)
                     .put('=').put(valueLong).put(']');

@@ -92,7 +92,7 @@ public class LeadLagWindowFunctionFactoryHelper {
             offset = switch (ColumnType.tagOf(offsetArg.getDataType())) {
                 case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG, ColumnType.NULL,
                      ColumnType.CHAR, ColumnType.STRING, ColumnType.VARCHAR ->
-                        AbstractWindowFunctionFactory.constantAsLong((ConstantExpression) offsetArg);
+                        ((ConstantExpression) offsetArg).getLong();
                 default -> throw SqlException.$(argPositions.getQuick(1), "offset must be a positive integer");
             };
             if (offset < 0) {

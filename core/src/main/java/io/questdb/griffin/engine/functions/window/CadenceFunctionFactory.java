@@ -157,7 +157,7 @@ public class CadenceFunctionFactory extends AbstractWindowFunctionFactory {
             throw SqlException.$(stridePosition, "integer expected for stride");
         }
         if (strideArg.isConstant()) {
-            validateStride(constantAsLong((ConstantExpression) strideArg), stridePosition);
+            validateStride(((ConstantExpression) strideArg).getLong(), stridePosition);
         }
 
         if (hasSeed) {

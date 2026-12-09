@@ -55,9 +55,9 @@ public class RndIntCCFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) throws SqlException {
-        final int lo = SharedRandom.asInt((ConstantExpression) args.getQuick(0));
-        final int hi = SharedRandom.asInt((ConstantExpression) args.getQuick(1));
-        final int nanRate = SharedRandom.asInt((ConstantExpression) args.getQuick(2));
+        final int lo = ((ConstantExpression) args.getQuick(0)).getInt();
+        final int hi = ((ConstantExpression) args.getQuick(1)).getInt();
+        final int nanRate = ((ConstantExpression) args.getQuick(2)).getInt();
         if (nanRate < 0) {
             throw SqlException.$(argPositions.getQuick(2), "invalid NaN rate");
         }

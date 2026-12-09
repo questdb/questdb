@@ -149,7 +149,7 @@ public class SdtWindowFunctionFactory extends AbstractWindowFunctionFactory {
         if (!compdevArg.isConstant()) {
             throw SqlException.$(argPositions.getQuick(2), "constant expected");
         }
-        final double compdev = constantAsDouble((ConstantExpression) compdevArg);
+        final double compdev = ((ConstantExpression) compdevArg).getDouble();
         if (!(compdev >= 0) || !Numbers.isFinite(compdev)) {
             throw SqlException.$(argPositions.getQuick(2), "compdev must be a non-negative finite constant");
         }

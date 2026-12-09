@@ -71,22 +71,6 @@ public class SharedRandom {
         };
     }
 
-    static double asDouble(ConstantExpression expr) {
-        return expr.getDouble();
-    }
-
-    static int asInt(ConstantExpression expr) {
-        return expr.getInt();
-    }
-
-    static long asLong(ConstantExpression expr) {
-        return expr.getLong();
-    }
-
-    static CharSequence asStr(ConstantExpression expr) {
-        return expr.getStr();
-    }
-
     static long asTimestamp(ConstantExpression expr, TimestampDriver driver) {
         final int type = expr.getDataType();
         return switch (ColumnType.tagOf(type)) {

@@ -56,7 +56,7 @@ public class RndTimestampNanoFunctionFactory implements FunctionFactory {
         final TimestampDriver driver = NanosTimestampDriver.INSTANCE;
         final long lo = SharedRandom.asTimestamp((ConstantExpression) args.getQuick(0), driver);
         final long hi = SharedRandom.asTimestamp((ConstantExpression) args.getQuick(1), driver);
-        final int nanRate = SharedRandom.asInt((ConstantExpression) args.getQuick(2));
+        final int nanRate = ((ConstantExpression) args.getQuick(2)).getInt();
         if (nanRate < 0) {
             throw SqlException.$(argPositions.getQuick(2), "invalid NaN rate");
         }

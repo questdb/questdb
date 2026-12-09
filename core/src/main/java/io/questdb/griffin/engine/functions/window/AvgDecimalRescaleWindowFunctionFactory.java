@@ -129,7 +129,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
     }
 
     private static int getRescaledType(int argType, BoundExpression scale, int scalePosition) throws SqlException {
-        final int targetScale = constantAsInt((ConstantExpression) scale);
+        final int targetScale = ((ConstantExpression) scale).getInt();
         if (targetScale < 0) {
             throw SqlException.$(scalePosition, "non-negative scale required: ").put(targetScale);
         }

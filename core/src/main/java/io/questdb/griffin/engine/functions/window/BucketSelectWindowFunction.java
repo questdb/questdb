@@ -227,7 +227,7 @@ class BucketSelectWindowFunction extends BaseWindowFunction implements Reopenabl
         }
         if (targetArg.isConstant()) {
             AbstractWindowFunctionFactory.validateTarget(
-                    AbstractWindowFunctionFactory.constantAsLong((ConstantExpression) targetArg),
+                    ((ConstantExpression) targetArg).getLong(),
                     targetPosition
             );
         }

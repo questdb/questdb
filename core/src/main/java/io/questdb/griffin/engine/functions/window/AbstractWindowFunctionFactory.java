@@ -140,22 +140,6 @@ public abstract class AbstractWindowFunctionFactory implements FunctionFactory {
         }
     }
 
-    static double constantAsDouble(ConstantExpression constant) {
-        return constant.getDouble();
-    }
-
-    static int constantAsInt(ConstantExpression constant) {
-        return constant.getInt();
-    }
-
-    static long constantAsLong(ConstantExpression constant) {
-        return constant.getLong();
-    }
-
-    static @Nullable CharSequence constantAsStr(ConstantExpression constant) {
-        return constant.getStr();
-    }
-
     static boolean isNullConstant(BoundExpression expr) {
         return expr instanceof ConstantExpression constant && constant.isNull();
     }

@@ -76,7 +76,7 @@ public class RndSymbolWeightedFunctionFactory implements FunctionFactory {
             }
             final int symbolType = symbolConst.getDataType();
             final CharSequence symbolValue = ColumnType.isSymbolOrStringOrVarchar(symbolType) || ColumnType.isChar(symbolType)
-                    ? SharedRandom.asStr(symbolConst)
+                    ? symbolConst.getStr()
                     : null;
             if (symbolValue == null) {
                 throw SqlException.$(argPositions.getQuick(symbolIdx), "STRING constant expected");
