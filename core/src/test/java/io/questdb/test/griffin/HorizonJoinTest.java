@@ -534,6 +534,201 @@ public class HorizonJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testHorizonJoinCoveringIndexSubQueryResidualMatView() throws Exception {
+        // A materialized view over a HORIZON JOIN whose covering-index left-hand side has a sub-query residual. The
+        // residual may count as unstable, and then its serial filter copies the rows it passes for the single-threaded
+        // HORIZON JOIN. The view is created and holds the rows of its query over the unindexed table, after the first
+        // refresh, after an incremental one, and after a full one that reads the covering index itself.
+        assertMemoryLeak(() -> {
+            final String leftType = leftTableTimestampType.getTypeName();
+            final String rightType = rightTableTimestampType.getTypeName();
+            executeWithRewriteTimestamp("CREATE TABLE trades (ts #TIMESTAMP, sym SYMBOL, price DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL", leftType);
+            executeWithRewriteTimestamp(
+                    "CREATE TABLE ci (ts #TIMESTAMP, sym SYMBOL INDEX TYPE POSTING EF INCLUDE (price), price DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL",
+                    leftType
+            );
+            executeWithRewriteTimestamp("CREATE TABLE prices (ts #TIMESTAMP, sym SYMBOL, price DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL", rightType);
+            executeWithRewriteTimestamp("CREATE TABLE quotes (ts #TIMESTAMP, sym SYMBOL, bid DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL", rightType);
+            final String trades = """
+                    ('2024-01-01T08:00:00.000000Z', 'B', 2.0),
+                    ('2024-01-01T08:00:05.000000Z', 'B', 4.0),
+                    ('2024-01-01T09:00:00.000000Z', 'A', 1.0),
+                    ('2024-01-01T09:00:10.000000Z', 'A', 3.0),
+                    ('2024-01-02T09:00:00.000000Z', 'A', 5.0)""";
+            execute("INSERT INTO trades VALUES " + trades);
+            execute("INSERT INTO ci VALUES " + trades);
+            execute("INSERT INTO prices VALUES ('2024-01-01T07:59:50.000000Z', 'B', 2.0)");
+            execute("""
+                    INSERT INTO quotes VALUES
+                        ('2024-01-01T09:00:00.000000Z', 'A', 100.0),
+                        ('2024-01-01T09:00:01.000000Z', 'A', 101.0),
+                        ('2024-01-01T09:00:10.000000Z', 'A', 102.0),
+                        ('2024-01-01T09:00:11.000000Z', 'A', 103.0),
+                        ('2024-01-02T09:00:00.000000Z', 'A', 104.0),
+                        ('2024-01-02T09:00:01.000000Z', 'A', 105.0)""");
+            drainWalQueue();
+            // the latest price of B is 2.0, so the residual keeps the trades of A above it
+            final String query = """
+                    SELECT ts, count() c, avg(bid) ab FROM (
+                        SELECT t.ts, t.sym, h.offset, q.bid FROM %s t
+                        HORIZON JOIN quotes q ON (sym) LIST (0s, 1s) AS h
+                        WHERE t.sym = 'A' AND t.price > (SELECT price FROM prices LATEST ON ts PARTITION BY sym LIMIT 1)
+                    ) TIMESTAMP(ts) SAMPLE BY 1h""";
+            execute("CREATE MATERIALIZED VIEW mv WITH BASE ci AS (" + query.formatted("ci") + ") PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            assertViewMatchesQuery(query.formatted("trades"));
+
+            final String later = "INSERT INTO %s VALUES ('2024-01-01T09:00:20.000000Z', 'A', 6.0), ('2024-01-03T09:00:00.000000Z', 'A', 7.0)";
+            execute(later.formatted("trades"));
+            execute(later.formatted("ci"));
+            drainWalAndMatViewQueues();
+            assertViewMatchesQuery(query.formatted("trades"));
+
+            setProperty(PropertyKey.CAIRO_MAT_VIEW_COVERING_INDEX_ENABLED, "true");
+            execute("REFRESH MATERIALIZED VIEW mv FULL");
+            drainWalAndMatViewQueues();
+            assertViewMatchesQuery(query.formatted("trades"));
+        });
+    }
+
+    @Test
+    public void testHorizonJoinCoveringIndexUnstableResidual() throws Exception {
+        // A covering-index scan offers page frames but no random access. A residual that is unstable within an
+        // execution runs as a serial filter, which offers neither page frames to the parallel HORIZON JOIN nor random
+        // access to the single-threaded one, so the filter copies the rows it passes and the single-threaded HORIZON
+        // JOIN reads the copy, whether the parallel one is enabled or not. A stable residual, a bare covering-index
+        // scan and a runtime-constant WHERE keep the parallel HORIZON JOIN, which reads the scan's page frames.
+        assertMemoryLeak(() -> {
+            createRowIdJoinTables();
+            final String oneSecond = oneSecondOffset();
+            final String horizon = "SELECT h.offset, w.sym, count() c, sum(w.price) sp, avg(q.bid) ab FROM %s w "
+                    + "HORIZON JOIN quotes q ON (w.sym = q.sym) LIST (0s, 1s) AS h %s ORDER BY 1, 2";
+            // The trades of A cost 1.0, 3.0 and 5.0 and see the quotes 100, 102 and 104 at offset 0, one more at 1s.
+            final String expectedA = "offset\tsym\tc\tsp\tab\n"
+                    + "0\tA\t3\t9.0\t102.0\n"
+                    + oneSecond + "\tA\t3\t9.0\t103.0\n";
+            final String[][] masters = {
+                    // left-hand side over %1$s, WHERE, start of the filter the copy sits above
+                    {"%1$s", "WHERE w.sym = 'A' AND w.ts < systimestamp()", "ts<systimestamp()"},
+                    {"%1$s", "WHERE w.sym = 'A' AND timestamp_shuffle('2020-01-01', '2020-01-02') < w.ts", "timestamp_shuffle("},
+                    {"%1$s", "WHERE w.sym ~ 'A' AND rnd_double() < 2", "sym ~ A and rnd_double()<2"},
+                    {"(SELECT * FROM %1$s WHERE sym = 'A' AND rnd_double() < 2)", "", "rnd_double()<2"},
+                    {"(SELECT * FROM (SELECT ts, sym, price FROM %1$s WHERE sym = 'A') WHERE rnd_double() < 2)", "", "rnd_double()<2"},
+                    {"(SELECT * FROM %1$s WHERE sym = 'A' AND rnd_double() < 2 LIMIT 100)", "", "rnd_double()<2"},
+                    {
+                            "(SELECT * FROM (SELECT * FROM (SELECT ts, sym, price FROM %1$s WHERE sym = 'A') WHERE now() > '1970-01-01') WHERE rnd_double() < 2)",
+                            "",
+                            "rnd_double()<2"
+                    },
+            };
+            for (boolean isParallel : new boolean[]{false, true}) {
+                sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
+                for (String[] master : masters) {
+                    final String query = horizon.formatted(master[0], master[1]).formatted("ci");
+                    assertQuery(query)
+                            .noLeakCheck()
+                            .sizeMayVary()
+                            .withPlanContaining("Horizon Join")
+                            .withPlanNotContaining("Async Horizon Join")
+                            .returns(expectedA);
+                    assertPlanCopiesAboveFilter(query, master[2], 1);
+                    assertSqlCursors(horizon.formatted(master[0], master[1]).formatted("trades"), query);
+                }
+
+                // several keys
+                final String keys = horizon.formatted("ci", "WHERE w.sym IN ('A', 'B') AND w.ts < systimestamp()");
+                // the trades of B cost 2.0 and 4.0 and see the quotes 200 and 202 at offset 0, one more at 1s
+                assertQuery(keys)
+                        .noLeakCheck()
+                        .sizeMayVary()
+                        .withPlanNotContaining("Async Horizon Join")
+                        .returns("offset\tsym\tc\tsp\tab\n"
+                                + "0\tA\t3\t9.0\t102.0\n"
+                                + "0\tB\t2\t6.0\t201.0\n"
+                                + oneSecond + "\tA\t3\t9.0\t103.0\n"
+                                + oneSecond + "\tB\t2\t6.0\t202.0\n");
+                assertPlanCopiesAboveFilter(keys, "ts<systimestamp()", 1);
+
+                // no key
+                final String notKeyed = "SELECT h.offset, count() c, sum(w.price) sp, avg(q.bid) ab FROM ci w "
+                        + "HORIZON JOIN quotes q ON (w.sym = q.sym) LIST (0s, 1s) AS h WHERE w.sym = 'A' AND rnd_double() < 2 ORDER BY 1";
+                assertQuery(notKeyed)
+                        .noLeakCheck()
+                        .sizeMayVary()
+                        .withPlanNotContaining("Async Horizon Join")
+                        .returns("offset\tc\tsp\tab\n"
+                                + "0\t3\t9.0\t102.0\n"
+                                + oneSecond + "\t3\t9.0\t103.0\n");
+                assertPlanCopiesAboveFilter(notKeyed, "rnd_double()<2", 1);
+
+                // a VIRTUAL projection above the copy; the doubled prices of A are 2.0, 6.0 and 10.0
+                final String virtual = "SELECT h.offset, w.sym, count() c, sum(w.p2) sp, avg(q.bid) ab FROM "
+                        + "(SELECT ts, sym, price * 2 p2 FROM ci WHERE sym = 'A' AND rnd_double() < 2) w "
+                        + "HORIZON JOIN quotes q ON (w.sym = q.sym) LIST (0s, 1s) AS h ORDER BY 1, 2";
+                assertQuery(virtual)
+                        .noLeakCheck()
+                        .sizeMayVary()
+                        .withPlanContaining("VirtualRecord")
+                        .withPlanNotContaining("Async Horizon Join")
+                        .returns("offset\tsym\tc\tsp\tab\n"
+                                + "0\tA\t3\t18.0\t102.0\n"
+                                + oneSecond + "\tA\t3\t18.0\t103.0\n");
+                assertPlanCopiesAboveFilter(virtual, "rnd_double()<2", 1);
+
+                // several HORIZON JOINs; the latest price of A at each trade, and 1s after it, is 2.0, 4.0 and 3.0
+                final String multi = "SELECT h.offset, w.sym, count() c, avg(q.bid) ab, avg(p.price) ap FROM %s w "
+                        + "HORIZON JOIN quotes q ON (w.sym = q.sym) HORIZON JOIN prices p ON (w.sym = p.sym) LIST (0s, 1s) AS h %s ORDER BY 1, 2";
+                final String multiExpected = "offset\tsym\tc\tab\tap\n"
+                        + "0\tA\t3\t102.0\t3.0\n"
+                        + oneSecond + "\tA\t3\t103.0\t3.0\n";
+                for (String[] master : new String[][]{
+                        {"ci", "WHERE w.sym = 'A' AND w.ts < systimestamp()", "ts<systimestamp()"},
+                        {
+                                "(SELECT * FROM (SELECT * FROM (SELECT ts, sym, price FROM ci WHERE sym = 'A') WHERE now() > '1970-01-01') WHERE rnd_double() < 2)",
+                                "",
+                                "rnd_double()<2"
+                        },
+                }) {
+                    final String query = multi.formatted(master[0], master[1]);
+                    assertQuery(query)
+                            .noLeakCheck()
+                            .sizeMayVary()
+                            .withPlanContaining("Multi Horizon Join")
+                            .withPlanNotContaining("Async Multi Horizon Join")
+                            .returns(multiExpected);
+                    assertPlanCopiesAboveFilter(query, master[2], 1);
+                }
+
+                // a sub-query residual may count as unstable; its rows are those of the unindexed table
+                final String subQueryResidual = horizon.formatted(
+                        "ci",
+                        "WHERE w.sym = 'A' AND w.price > (SELECT price - 10 FROM prices LATEST ON ts PARTITION BY sym LIMIT 1)"
+                );
+                assertQuery(subQueryResidual)
+                        .noLeakCheck()
+                        .sizeMayVary()
+                        .returns(expectedA);
+            }
+
+            // the parallel HORIZON JOIN reads the page frames of a scan without a serial filter, or steals a stable one
+            sqlExecutionContext.setParallelHorizonJoinEnabled(true);
+            final String[][] parallelMasters = {
+                    {"ci", "WHERE w.sym = 'A'"},
+                    {"ci", "WHERE w.sym = 'A' AND w.price > 0"},
+                    {"(SELECT * FROM (SELECT ts, sym, price FROM ci WHERE sym = 'A') WHERE now() > '1970-01-01')", ""},
+            };
+            for (String[] master : parallelMasters) {
+                assertQuery(horizon.formatted(master[0], master[1]))
+                        .noLeakCheck()
+                        .sizeMayVary()
+                        .withPlanContaining("Async Horizon Join", "CoveringIndex")
+                        .withPlanNotContaining("Materialize")
+                        .returns(expectedA);
+            }
+        });
+    }
+
+    @Test
     public void testHorizonJoinEmptyList() throws Exception {
         assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("CREATE TABLE trades (ts #TIMESTAMP, sym SYMBOL, price DOUBLE) TIMESTAMP(ts)", leftTableTimestampType.getTypeName());
@@ -10105,6 +10300,30 @@ public class HorizonJoinTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .expectSize()
                 .returns(expectedResorted);
+    }
+
+    // Asserts that the plan of the query copies exactly `copies` HORIZON JOIN left-hand sides, each copy directly above
+    // a serial filter that starts with `filter`.
+    private void assertPlanCopiesAboveFilter(String query, String filter, int copies) throws SqlException {
+        final String plan = queryResult("EXPLAIN " + query);
+        final String[] lines = plan.split("\n");
+        int copyCount = 0;
+        for (int i = 0; i < lines.length; i++) {
+            final int indent = lines[i].indexOf("Materialize");
+            if (indent > -1) {
+                Assert.assertTrue(plan, i + 1 < lines.length && lines[i + 1].startsWith(" ".repeat(indent + 4) + "Filter filter: " + filter));
+                copyCount++;
+            }
+        }
+        Assert.assertEquals(plan, copies, copyCount);
+    }
+
+    // Asserts that the materialized view mv holds the rows of the query.
+    private void assertViewMatchesQuery(String query) throws Exception {
+        final String expected = queryResult(query);
+        Assert.assertTrue(expected, expected.split("\n").length > 2);
+        // A nested leak check would clear the engine and, with it, the view's refresh state.
+        assertQuery("mv").noLeakCheck().expectSize().timestamp("ts").returns(expected);
     }
 
     private void createHorizonSubQueryTables() throws Exception {

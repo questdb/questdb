@@ -33,15 +33,23 @@ import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.LimitOverflowException;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.jit.JitUtil;
 import io.questdb.std.Chars;
 import io.questdb.std.Files;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
+import io.questdb.std.Rnd;
+import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.StringSink;
@@ -9855,6 +9863,1014 @@ public class JoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSpliceJoinCoveringIndexUnstableResidualCopiesAllTypes() throws Exception {
+        // The copy of a covering-index side with an unstable residual holds every column type an INCLUDE list accepts,
+        // NULL and not, for each kind of posting index and both designated timestamp types. Rows of the same query
+        // over a table without the index are the reference.
+        assertMemoryLeak(() -> {
+            final String columns = """
+                    bo BOOLEAN, by BYTE, sh SHORT, ch CHAR, i INT, l LONG, f FLOAT, d DOUBLE, dt DATE, t TIMESTAMP,
+                    tn TIMESTAMP_NS, u UUID, ip IPv4, l256 LONG256, g1 GEOHASH(5b), g2 GEOHASH(2c), g4 GEOHASH(6c),
+                    g8 GEOHASH(12c), v VARCHAR, s STRING, s2 SYMBOL, bin BINARY, arr DOUBLE[], arr2 DOUBLE[][],
+                    dec18 DECIMAL(18,3), dec38 DECIMAL(38,6), dec76 DECIMAL(76,10)""";
+            final String covered = "bo, by, sh, ch, i, l, f, d, dt, t, tn, u, ip, l256, g1, g2, g4, g8, v, s, s2, bin, arr, arr2, dec18, dec38, dec76";
+            final String splice = "SELECT * FROM (SELECT ts, sym, " + covered + " FROM %s WHERE sym = 'A' AND rnd_double() < 2) w "
+                    + "SPLICE JOIN quotes q ON (w.sym = q.sym)";
+            for (String timestampType : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
+                execute("CREATE TABLE quotes (ts " + timestampType + ", sym SYMBOL, bid DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("""
+                        INSERT INTO quotes VALUES
+                            ('2024-01-01T09:00:00.000000Z', 'A', 100.0),
+                            ('2024-01-01T09:00:15.000000Z', 'A', 101.0),
+                            ('2024-01-01T09:00:20.000000Z', 'B', 200.0)""");
+                execute("CREATE TABLE plain (ts " + timestampType + ", sym SYMBOL, " + columns + ") TIMESTAMP(ts) PARTITION BY DAY");
+                execute("""
+                        INSERT INTO plain VALUES
+                            ('2024-01-01T09:00:00.000000Z', 'A', true, 7, 1234, 'x', 99, 1_000_000, 1.5, 2.25,
+                             '2024-06-15T10:30:00.000Z', '2024-06-15T10:30:00.123456Z', '2024-06-15T10:30:00.123456789Z',
+                             '00000000-0000-0000-0000-000000000001', '10.0.0.1',
+                             0x0a0b0c0d0e0f00010203040506070809, #y, #yz, #yzbc12, #yzbc1234zbcd, 'va', 'sa', 'ka',
+                             rnd_bin(4, 8, 0), ARRAY[1.0, 2.0], ARRAY[[1.0], [2.0]],
+                             '123456789012345.678'::DECIMAL(18,3), '12345678901234567890123456789012.123456'::DECIMAL(38,6),
+                             '123456789012345678901234567890123456789012345678901234567890123456.0123456789'::DECIMAL(76,10)),
+                            ('2024-01-01T09:00:20.000000Z', 'B', true, 1, 2, 'y', 3, 4, 5.5, 6.5,
+                             '2024-06-16T10:30:00.000Z', '2024-06-16T10:30:00.123456Z', '2024-06-16T10:30:00.123456789Z',
+                             '00000000-0000-0000-0000-000000000002', '10.0.0.2',
+                             0x1a1b1c1d1e1f10111213141516171819, #z, #zb, #zbc123, #zbc1234zbcde, 'vb', 'sb', 'kb',
+                             rnd_bin(4, 8, 0), ARRAY[3.0], ARRAY[[3.0]],
+                             '1.000'::DECIMAL(18,3), '2.000000'::DECIMAL(38,6), '3.0000000000'::DECIMAL(76,10))""");
+                // a row of A that is NULL in every covered column
+                execute("INSERT INTO plain (ts, sym) VALUES ('2024-01-01T09:00:10.000000Z', 'A')");
+                for (String indexType : new String[]{"POSTING", "POSTING DELTA", "POSTING EF"}) {
+                    execute("CREATE TABLE cov (ts " + timestampType + ", sym SYMBOL INDEX TYPE " + indexType + " INCLUDE (" + covered + "), "
+                            + columns + ") TIMESTAMP(ts) PARTITION BY DAY");
+                    execute("INSERT INTO cov SELECT * FROM plain");
+                    final String query = splice.formatted("cov");
+                    assertPlanCopiesAboveFilter(query, "rnd_double()<2", "CoveringIndex on: sym", 1);
+                    assertSqlCursors(splice.formatted("plain"), query);
+                    execute("DROP TABLE cov");
+                }
+                execute("DROP TABLE plain");
+                execute("DROP TABLE quotes");
+            }
+        });
+    }
+
+    @Test
+    public void testSpliceJoinCoveringIndexUnstableResidualCopiesPassingRowsOnly() throws Exception {
+        // The copy sits above the serial Filter, so it holds only the rows the filter passes: draining a SPLICE JOIN
+        // over 50_000 rows of the key that the filter rejects copies nothing beyond what the same query over the
+        // unindexed table allocates, while one that passes them all copies at least 16 bytes per row.
+        assertMemoryLeak(() -> {
+            createRowIdJoinTables();
+            execute("INSERT INTO trades SELECT '2024-01-03'::TIMESTAMP + x * 1_000_000L, 'A', x::DOUBLE FROM long_sequence(50_000)");
+            execute("INSERT INTO ci SELECT * FROM trades WHERE ts >= '2024-01-03'");
+            final String splice = "SELECT * FROM (SELECT * FROM %s WHERE sym = 'A' AND rnd_double() < %s) w SPLICE JOIN quotes q ON (w.sym = q.sym)";
+            final long noneCopied = recordChainBytesWhileDrained(splice.formatted("ci", "0"))
+                    - recordChainBytesWhileDrained(splice.formatted("trades", "0"));
+            Assert.assertTrue("copied " + noneCopied + " bytes of rejected rows", noneCopied <= 128 * 1024);
+            final long allCopied = recordChainBytesWhileDrained(splice.formatted("ci", "2"))
+                    - recordChainBytesWhileDrained(splice.formatted("trades", "2"));
+            Assert.assertTrue("copied only " + allCopied + " bytes of 50_003 rows", allCopied >= 50_000 * 16L);
+        });
+    }
+
+    @Test
+    public void testSpliceJoinCoveringIndexUnstableResidualCopiesValues() throws Exception {
+        // The copy of a covering-index side with an unstable residual keeps the edge values of its covered columns:
+        // NULL, zero, the smallest and largest values and one step inside them, the special values of DOUBLE and
+        // FLOAT, empty and NULL strings, 4-byte UTF-8, a long string and dates before 1970 and far in the future.
+        // INT and LONG read their smallest value as NULL. Rows of the same query over the unindexed table are the
+        // reference.
+        assertMemoryLeak(() -> {
+            final String columns = "i INT, l LONG, d DOUBLE, f FLOAT, v VARCHAR, s STRING, dt DATE, t TIMESTAMP";
+            execute("CREATE TABLE plain (ts TIMESTAMP, sym SYMBOL, " + columns + ") TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE cov (ts TIMESTAMP, sym SYMBOL INDEX TYPE POSTING EF INCLUDE (i, l, d, f, v, s, dt, t), "
+                    + columns + ") TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE quotes (ts TIMESTAMP, sym SYMBOL, bid DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            final String values = """
+                    ('2024-01-01T00:00:01.000000Z', 'A', null, null, null, null, null, null, null, null),
+                    ('2024-01-01T00:00:02.000000Z', 'A', 0, 0, 0.0, 0.0, '', '', '1970-01-01T00:00:00.000Z', '1970-01-01T00:00:00.000000Z'),
+                    ('2024-01-01T00:00:03.000000Z', 'A', -1, -1, -0.0, -0.0, 'Ā', 'Ā', '1969-12-31T23:59:59.999Z', '1969-12-31T23:59:59.999999Z'),
+                    ('2024-01-01T00:00:04.000000Z', 'A', 1, 1, 'Infinity'::DOUBLE, 'Infinity'::FLOAT, '𝄞', '𝄞', '1900-01-01T00:00:00.000Z', '1900-01-01T00:00:00.000000Z'),
+                    ('2024-01-01T00:00:05.000000Z', 'A', -2_147_483_647, -9_223_372_036_854_775_807, '-Infinity'::DOUBLE, '-Infinity'::FLOAT, '😀 x', '😀 x', '2200-01-01T00:00:00.000Z', '2200-01-01T00:00:00.000000Z'),
+                    ('2024-01-01T00:00:06.000000Z', 'A', 2_147_483_647, 9_223_372_036_854_775_807, 4.9E-324, 1.401298464324817E-45::FLOAT, rpad('x', 10_000, 'y'), rpad('x', 10_000, 'y'), null, null),
+                    ('2024-01-01T00:00:07.000000Z', 'A', -2_147_483_646, -9_223_372_036_854_775_806, 1.7976931348623157E308, 3.4028234663852886E38::FLOAT, ' ', ' ', '2200-12-31T23:59:59.999Z', '2200-12-31T23:59:59.999999Z'),
+                    ('2024-01-01T00:00:08.000000Z', 'A', -2_147_483_647 - 1, -9_223_372_036_854_775_807 - 1, 'NaN'::DOUBLE, 'NaN'::FLOAT, null, null, null, null),
+                    ('2024-01-02T00:00:01.000000Z', 'B', 5, 5, 5.0, 5.0, 'b', 'b', '2024-01-01T00:00:00.000Z', '2024-01-01T00:00:00.000000Z')""";
+            execute("INSERT INTO plain VALUES " + values);
+            execute("INSERT INTO cov SELECT * FROM plain");
+            execute("""
+                    INSERT INTO quotes VALUES
+                        ('2024-01-01T00:00:00.000000Z', 'A', 100.0),
+                        ('2024-01-01T00:00:04.000000Z', 'A', 101.0),
+                        ('2024-01-02T00:00:00.000000Z', 'B', 200.0)""");
+            final String splice = "SELECT * FROM (SELECT * FROM %s WHERE sym = 'A' AND rnd_double() < 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)";
+            assertPlanCopiesAboveFilter(splice.formatted("cov"), "rnd_double()<2", "CoveringIndex on: sym", 1);
+            assertSqlCursors(splice.formatted("plain"), splice.formatted("cov"));
+        });
+    }
+
+    @Test
+    public void testSpliceJoinCoveringIndexUnstableResidualDataShapes() throws Exception {
+        // A covering-index side with an unstable residual over an empty table, a single row, an all-NULL covered
+        // column, a filter that rejects every row, more page frames and copied bytes than one frame or one light
+        // value page hold, and a long IN list. Rows of the same query over the unindexed table are the reference.
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 100);
+        assertMemoryLeak(() -> {
+            createRowIdJoinTables();
+            final String splice = "SELECT * FROM (SELECT * FROM %s WHERE sym %s AND rnd_double() < %s) w SPLICE JOIN quotes q ON (w.sym = q.sym)";
+            final String[][] tables = {
+                    // name suffix, rows of trades
+                    {"empty", "SELECT * FROM trades WHERE ts < 0"},
+                    {"one_row", "SELECT * FROM trades WHERE price = 3.0"},
+                    {"null_price", "SELECT ts, sym, null::DOUBLE FROM trades"},
+                    {"many_rows", "SELECT '2024-01-03'::TIMESTAMP + x * 1_000_000L, 'A', x::DOUBLE FROM long_sequence(100_000)"},
+            };
+            for (String[] table : tables) {
+                execute("CREATE TABLE trades_" + table[0] + " (ts TIMESTAMP, sym SYMBOL, price DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("CREATE TABLE ci_" + table[0] + " (ts TIMESTAMP, sym SYMBOL INDEX TYPE POSTING EF INCLUDE (price), price DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("INSERT INTO trades_" + table[0] + " " + table[1]);
+                execute("INSERT INTO ci_" + table[0] + " SELECT * FROM trades_" + table[0]);
+                for (String bound : new String[]{"2", "0"}) {
+                    final String query = splice.formatted("ci_" + table[0], "= 'A'", bound);
+                    assertSqlCursors(splice.formatted("trades_" + table[0], "= 'A'", bound), query);
+                    assertPlanCopiesAboveFilter(query, "rnd_double()<" + bound, "CoveringIndex on: sym", 1);
+                }
+            }
+            // 1_000 symbols, each with one trade and one quote
+            execute("CREATE TABLE trades_keys (ts TIMESTAMP, sym SYMBOL, price DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE ci_keys (ts TIMESTAMP, sym SYMBOL INDEX TYPE POSTING EF INCLUDE (price), price DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO trades_keys SELECT '2024-01-01'::TIMESTAMP + x * 1_000_000L, 's' || x, x::DOUBLE FROM long_sequence(1_000)");
+            execute("INSERT INTO ci_keys SELECT * FROM trades_keys");
+            execute("INSERT INTO quotes SELECT '2024-01-01'::TIMESTAMP + x * 1_000_000L + 500_000L, 's' || x, x::DOUBLE FROM long_sequence(1_000)");
+            final StringSink inList = new StringSink();
+            inList.put("IN (");
+            for (int i = 1; i <= 1_000; i++) {
+                inList.put(i > 1 ? ", 's" : "'s").put(i).put('\'');
+            }
+            inList.put(')');
+            final String query = splice.formatted("ci_keys", inList, "2");
+            assertPlanCopiesAboveFilter(query, "rnd_double()<2", "CoveringIndex on: sym", 1);
+            assertSqlCursors(splice.formatted("trades_keys", inList, "2"), query);
+        });
+    }
+
+    @Test
+    public void testSpliceJoinCoveringIndexUnstableResidualExecutionModes() throws Exception {
+        // The copy of a covering-index side with an unstable residual under the JIT on and off, over a WAL table, a
+        // table without partitions, rows written out of order, a covered column added after the rows, and partitions
+        // converted to Parquet. Rows of the same query over the unindexed table are the reference.
+        assertMemoryLeak(() -> {
+            createRowIdJoinTables();
+            final String splice = "SELECT * FROM (SELECT * FROM %s WHERE sym = 'A' AND rnd_double() < 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)";
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                sqlExecutionContext.setJitMode(jitMode);
+                assertPlanCopiesAboveFilter(splice.formatted("ci"), "rnd_double()<2", "CoveringIndex on: sym", 1);
+                assertSqlCursors(splice.formatted("trades"), splice.formatted("ci"));
+            }
+            sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+
+            execute("CREATE TABLE ci_wal (ts TIMESTAMP, sym SYMBOL INDEX TYPE POSTING EF INCLUDE (price), price DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE ci_none (ts TIMESTAMP, sym SYMBOL INDEX TYPE POSTING EF INCLUDE (price), price DOUBLE) TIMESTAMP(ts)");
+            execute("INSERT INTO ci_wal SELECT * FROM trades");
+            execute("INSERT INTO ci_none SELECT * FROM trades");
+            drainWalQueue();
+            for (String table : new String[]{"ci_wal", "ci_none"}) {
+                assertPlanCopiesAboveFilter(splice.formatted(table), "rnd_double()<2", "CoveringIndex on: sym", 1);
+                assertSqlCursors(splice.formatted("trades"), splice.formatted(table));
+            }
+
+            // rows older than the ones already written, in both partitions and a new earlier one
+            final String outOfOrder = """
+                    INSERT INTO %s VALUES
+                        ('2024-01-02T08:00:00.000000Z', 'A', 7.0),
+                        ('2024-01-01T09:00:05.000000Z', 'A', 6.0),
+                        ('2023-12-31T09:00:00.000000Z', 'A', 8.0),
+                        ('2024-01-01T08:30:00.000000Z', 'B', 9.0)""";
+            execute(outOfOrder.formatted("trades"));
+            execute(outOfOrder.formatted("ci"));
+            assertPlanCopiesAboveFilter(splice.formatted("ci"), "rnd_double()<2", "CoveringIndex on: sym", 1);
+            assertSqlCursors(splice.formatted("trades"), splice.formatted("ci"));
+
+            // a covered column added after the rows reads NULL in them
+            execute("ALTER TABLE trades ADD COLUMN x INT");
+            execute("ALTER TABLE ci ADD COLUMN x INT");
+            execute("ALTER TABLE ci ALTER COLUMN sym DROP INDEX");
+            execute("ALTER TABLE ci ALTER COLUMN sym ADD INDEX TYPE POSTING INCLUDE (price, x)");
+            final String withX = "INSERT INTO %s VALUES ('2024-01-02T10:00:00.000000Z', 'A', 10.0, 42), ('2024-01-02T10:00:01.000000Z', 'B', 11.0, 43)";
+            execute(withX.formatted("trades"));
+            execute(withX.formatted("ci"));
+            assertPlanCopiesAboveFilter(splice.formatted("ci"), "rnd_double()<2", "CoveringIndex on: sym", 1);
+            assertSqlCursors(splice.formatted("trades"), splice.formatted("ci"));
+
+            // Parquet partitions may take another scan; the rows stay those of the reference
+            execute("ALTER TABLE ci CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-02'");
+            assertSqlCursors(splice.formatted("trades"), splice.formatted("ci"));
+        });
+    }
+
+    @Test
+    public void testSpliceJoinCoveringIndexUnstableResidualFactoryReuse() throws Exception {
+        // One compiled SPLICE JOIN over a covering-index side with an unstable residual runs again after new rows and
+        // after TRUNCATE, re-bound to new values, and is recompiled after its table changes. The same steps over the
+        // unindexed table give the reference rows and errors.
+        assertMemoryLeak(() -> {
+            createRowIdJoinTables();
+            final String splice = "SELECT * FROM (SELECT * FROM %s WHERE sym = 'A' AND rnd_double() < 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)";
+            try (
+                    RecordCursorFactory covering = select(splice.formatted("ci"));
+                    RecordCursorFactory reference = select(splice.formatted("trades"))
+            ) {
+                assertSameRows(reference, covering);
+                final String more = "INSERT INTO %s VALUES ('2024-01-02T09:00:01.000000Z', 'A', 6.0), ('2024-01-03T09:00:00.000000Z', 'A', 7.0)";
+                execute(more.formatted("trades"));
+                execute(more.formatted("ci"));
+                assertSameRows(reference, covering);
+                execute("TRUNCATE TABLE trades");
+                execute("TRUNCATE TABLE ci");
+                assertSameRows(reference, covering);
+                execute("INSERT INTO trades VALUES ('2024-01-01T09:00:00.000000Z', 'A', 1.0), ('2024-01-01T09:00:10.000000Z', 'A', 3.0)");
+                execute("INSERT INTO ci SELECT * FROM trades");
+                assertSameRows(reference, covering);
+            }
+
+            // re-bound residual values over one factory
+            final String bound = "SELECT * FROM (SELECT * FROM %s WHERE sym = 'A' AND price > $1 AND rnd_double() < 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)";
+            try (
+                    RecordCursorFactory covering = select(bound.formatted("ci"));
+                    RecordCursorFactory reference = select(bound.formatted("trades"))
+            ) {
+                for (double price : new double[]{0, 2.5, 5, 0}) {
+                    bindVariableService.clear();
+                    bindVariableService.setDouble(0, price);
+                    assertSameRows(reference, covering);
+                }
+            }
+            bindVariableService.clear();
+
+            // a schema change makes the query compile again
+            execute("ALTER TABLE trades ADD COLUMN x INT");
+            execute("ALTER TABLE ci ADD COLUMN x INT");
+            assertQuery(splice.formatted("ci")).noLeakCheck().noRandomAccess().returns(queryResult(splice.formatted("trades")));
+            execute("ALTER TABLE trades DROP COLUMN x");
+            execute("ALTER TABLE ci DROP COLUMN x");
+            assertQuery(splice.formatted("ci")).noLeakCheck().noRandomAccess().returns(queryResult(splice.formatted("trades")));
+
+            // a renamed table answers under its new name, and its old name fails as that of the reference does
+            execute("RENAME TABLE trades TO trades_renamed");
+            execute("RENAME TABLE ci TO ci_renamed");
+            assertQuery(splice.formatted("ci_renamed")).noLeakCheck().noRandomAccess().returns(queryResult(splice.formatted("trades_renamed")));
+            final String renamed = splice.formatted("ci");
+            assertExceptionNoLeakCheck(renamed, renamed.indexOf("ci WHERE"), "table does not exist [table=ci]");
+            final String renamedReference = splice.formatted("trades");
+            assertExceptionNoLeakCheck(renamedReference, renamedReference.indexOf("trades WHERE"), "table does not exist [table=trades]");
+            execute("DROP TABLE ci_renamed");
+            final String dropped = splice.formatted("ci_renamed");
+            assertExceptionNoLeakCheck(dropped, dropped.indexOf("ci_renamed WHERE"), "table does not exist [table=ci_renamed]");
+        });
+    }
+
+    @Test
+    public void testSpliceJoinCoveringIndexUnstableResidualFailsOverJoinBudget() throws Exception {
+        // The copy of a covering-index side counts against the join value budget, so a side larger than the budget
+        // fails the query with a limit error instead of exhausting memory. The table still answers a side that fits.
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_PAGE_SIZE, 4096);
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_MAX_PAGES, 1);
+        assertMemoryLeak(() -> {
+            createRowIdJoinTables();
+            execute("INSERT INTO ci SELECT '2024-01-03'::TIMESTAMP + x * 1_000_000L, 'A', x::DOUBLE FROM long_sequence(20_000)");
+            final String splice = "SELECT * FROM (SELECT * FROM ci WHERE sym = 'A' AND %s AND rnd_double() < 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)";
+            try (RecordCursorFactory factory = select(splice.formatted("price > 0"))) {
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    //noinspection StatementWithEmptyBody
+                    while (cursor.hasNext()) {
+                    }
+                    Assert.fail("expected the copy to exceed the join value budget");
+                } catch (LimitOverflowException e) {
+                    TestUtils.assertEquals(
+                            "materialized rows exceed the memory limit [maxBytes=4096] (raise cairo.sql.hash.join.value.max.pages)",
+                            e.getFlyweightMessage()
+                    );
+                }
+            }
+            // the three trades of A before the bulk fit the budget
+            final String small = splice.formatted("ts < '2024-01-03'");
+            assertQuery(small)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns(queryResult(small.replace("FROM ci", "FROM trades")));
+        });
+    }
+
+    @Test
+    public void testSpliceJoinCoveringIndexUnstableResidualFiltersEachRowOnce() throws Exception {
+        // The copy sits above the serial Filter, so the filter draws one random number per row of the key in one
+        // execution, and a rewind of the SPLICE JOIN, or of a negative LIMIT over it, replays the rows the filter kept
+        // instead of drawing again. A Java model of the draws gives the rows: the rows of A, in timestamp order, for
+        // which Rnd(s0, s1).nextDouble() < 0.5. The right-hand side is empty, so the join returns the left-hand rows.
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        final long s0 = rnd.nextLong();
+        final long s1 = rnd.nextLong();
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ci_r (ts TIMESTAMP, sym SYMBOL INDEX TYPE POSTING EF INCLUDE (price), price DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE quotes_none (ts TIMESTAMP, sym SYMBOL, bid DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            // rows alternate between B and A an hour apart, over 84 partitions; the price of a row is its number
+            execute("INSERT INTO ci_r SELECT (x * 3_600_000_000L)::TIMESTAMP, CASE WHEN x % 2 = 0 THEN 'A' ELSE 'B' END, x::DOUBLE FROM long_sequence(2_000)");
+            final Rnd model = new Rnd(s0, s1);
+            final StringSink keptRows = new StringSink();
+            final ObjList<String> kept = new ObjList<>();
+            for (long x = 2; x <= 2_000; x += 2) {
+                if (model.nextDouble() < 0.5) {
+                    keptRows.clear();
+                    MicrosFormatUtils.appendDateTimeUSec(keptRows, x * 3_600_000_000L);
+                    keptRows.put('\t').put(x).put(".0\n");
+                    kept.add(keptRows.toString());
+                }
+            }
+            final StringSink expected = new StringSink();
+            expected.put("ts\tprice\n");
+            for (int i = 0, n = kept.size(); i < n; i++) {
+                expected.put(kept.getQuick(i));
+            }
+            final StringSink expectedTail = new StringSink();
+            expectedTail.put("ts\tprice\n");
+            for (int i = kept.size() - 3, n = kept.size(); i < n; i++) {
+                expectedTail.put(kept.getQuick(i));
+            }
+            final StringSink actual = new StringSink();
+            try {
+                for (String key : new String[]{"sym = 'A'", "sym IN ('A')", "sym ~ 'A'"}) {
+                    final String splice = "SELECT w.ts, w.price FROM (SELECT * FROM ci_r WHERE " + key + " AND rnd_double() < 0.5) w "
+                            + "SPLICE JOIN quotes_none q ON (w.sym = q.sym)";
+                    try (RecordCursorFactory factory = select(splice)) {
+                        sqlExecutionContext.setRandom(new Rnd(s0, s1));
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            CursorPrinter.println(cursor, factory.getMetadata(), actual);
+                            TestUtils.assertEquals(key, expected, actual);
+                            cursor.toTop();
+                            CursorPrinter.println(cursor, factory.getMetadata(), actual);
+                            TestUtils.assertEquals(key, expected, actual);
+                        }
+                    }
+                    try (RecordCursorFactory factory = select("SELECT * FROM (" + splice + ") LIMIT -3")) {
+                        sqlExecutionContext.setRandom(new Rnd(s0, s1));
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            CursorPrinter.println(cursor, factory.getMetadata(), actual);
+                            TestUtils.assertEquals(key, expectedTail, actual);
+                        }
+                    }
+                }
+            } finally {
+                // the context outlives the test, and the tests after it draw their rows from its shared random
+                sqlExecutionContext.setRandom(null);
+            }
+        });
+    }
+
+    @Test
+    public void testSpliceJoinCoveringIndexUnstableResidualIsCancellable() throws Exception {
+        // Cancelling a SPLICE JOIN while it copies a covering-index side with an unstable residual fails it as the
+        // same query over the unindexed table fails, frees what it holds, and leaves the table to answer the next
+        // query.
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 10);
+        assertMemoryLeak(() -> {
+            createRowIdJoinTables();
+            execute("INSERT INTO trades SELECT '2024-01-03'::TIMESTAMP + x * 1_000_000L, 'A', x::DOUBLE FROM long_sequence(1_000)");
+            execute("INSERT INTO ci SELECT * FROM trades WHERE ts >= '2024-01-03'");
+            final String splice = "SELECT * FROM (SELECT * FROM %s WHERE sym = 'A' AND rnd_double() < 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)";
+            final String referenceError = cancelAfterFirstRow(splice.formatted("trades"));
+            Assert.assertEquals(referenceError, cancelAfterFirstRow(splice.formatted("ci")));
+            assertQuery(splice.formatted("ci")).noLeakCheck().noRandomAccess().returns(queryResult(splice.formatted("trades")));
+        });
+    }
+
+    @Test
+    public void testSpliceJoinCoveringIndexUnstableResidualNestedJoins() throws Exception {
+        // A SPLICE JOIN compiled inside the residual of a SPLICE JOIN side copies its own side, and the outer side
+        // still copies after it. A join inside the residual that reads its sides without row ids, here an ASOF JOIN
+        // over the CTE that the outer side reads, copies nothing.
+        assertMemoryLeak(() -> {
+            createRowIdJoinTables();
+            final String nestedSplice = """
+                    SELECT * FROM (
+                        SELECT * FROM %1$s WHERE sym = 'A' AND rnd_double() < 2 AND price < (
+                            SELECT count() FROM (SELECT * FROM %1$s WHERE sym = 'A' AND rnd_double() < 2) x SPLICE JOIN quotes y ON (x.sym = y.sym)
+                        )
+                    ) w SPLICE JOIN quotes q ON (w.sym = q.sym)""";
+            assertQuery(nestedSplice.formatted("ci"))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns(queryResult(nestedSplice.formatted("trades")));
+            Assert.assertEquals(2, countOccurrences(queryResult("EXPLAIN " + nestedSplice.formatted("ci")), "Materialize"));
+
+            final String nestedAsOf = """
+                    WITH c AS (SELECT ts, sym, price FROM %1$s WHERE sym = 'A' AND rnd_double() < 2)
+                    SELECT * FROM (
+                        SELECT * FROM c WHERE price < (SELECT count() + 10 FROM prices p ASOF JOIN c x ON (sym))
+                    ) w SPLICE JOIN quotes q ON (w.sym = q.sym)""";
+            assertQuery(nestedAsOf.formatted("ci"))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns(queryResult(nestedAsOf.formatted("trades")));
+            // the ASOF JOIN reads its own covering-index scan of the CTE, under a serial filter without a copy
+            final String plan = queryResult("EXPLAIN " + nestedAsOf.formatted("ci"));
+            Assert.assertEquals(plan, 1, countOccurrences(plan, "Materialize"));
+            Assert.assertEquals(plan, 2, countOccurrences(plan, "CoveringIndex on: sym"));
+        });
+    }
+
+    @Test
+    public void testSpliceJoinCoveringIndexUnstableResidualOperandShapes() throws Exception {
+        // A covering-index scan offers page frames but no random access, which a SPLICE JOIN side needs. A filter that
+        // is unstable within an execution runs serially, and a serial filter offers neither, so the first WHERE that
+        // filters the scan's page frames copies the rows it passes: Materialize sits directly above that Filter, once
+        // per side. Constant-true and runtime-constant WHEREs and projections that choose columns pass the page frames
+        // up, so the WHERE that filters them may sit above them; a VIRTUAL projection, a LIMIT or a set operation above
+        // the copy keeps its random access. Rows of the same query over the unindexed table are the reference.
+        assertMemoryLeak(() -> {
+            createRowIdJoinTables();
+            final String quotesScan = """
+                            PageFrame
+                                Row forward scan
+                                Frame forward scan on: quotes
+                    """;
+            final String[][] shapes = {
+                    // the residual of the scan, on the left-hand side
+                    {
+                            "SELECT * FROM (SELECT * FROM %1$s WHERE sym = 'A' AND rnd_double() < 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
+                            """
+                            SelectedRecord
+                                Splice Join
+                                  condition: q.sym=w.sym
+                                    Materialize
+                                        Filter filter: rnd_double()<2
+                                            CoveringIndex on: sym with: ts, price
+                                              filter: sym='A'
+                            """ + quotesScan
+                    },
+                    // on the right-hand side
+                    {
+                            "SELECT * FROM quotes q SPLICE JOIN (SELECT * FROM %1$s WHERE sym = 'A' AND rnd_double() < 2) w ON (q.sym = w.sym)",
+                            """
+                            SelectedRecord
+                                Splice Join
+                                  condition: w.sym=q.sym
+                            """ + quotesScan + """
+                                    Materialize
+                                        Filter filter: rnd_double()<2
+                                            CoveringIndex on: sym with: ts, price
+                                              filter: sym='A'
+                            """
+                    },
+                    // on both sides
+                    {
+                            "SELECT * FROM (SELECT * FROM %1$s WHERE sym = 'A' AND rnd_double() < 2) w "
+                                    + "SPLICE JOIN (SELECT * FROM %1$s WHERE sym = 'A' AND ts < systimestamp()) q ON (w.sym = q.sym)",
+                            """
+                            SelectedRecord
+                                Splice Join
+                                  condition: q.sym=w.sym
+                                    Materialize
+                                        Filter filter: rnd_double()<2
+                                            CoveringIndex on: sym with: ts, price
+                                              filter: sym='A'
+                                    Materialize
+                                        Filter filter: ts<systimestamp()
+                                            CoveringIndex on: sym with: ts, price
+                                              filter: sym='A'
+                            """
+                    },
+                    // several keys
+                    {
+                            "SELECT * FROM (SELECT * FROM %1$s WHERE sym IN ('A', 'B') AND ts < systimestamp()) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
+                            """
+                            SelectedRecord
+                                Splice Join
+                                  condition: q.sym=w.sym
+                                    Materialize
+                                        Filter filter: ts<systimestamp()
+                                            CoveringIndex on: sym with: ts, price
+                                              filter: sym IN ['A','B']
+                            """ + quotesScan
+                    },
+                    // a symbol pattern served by the covering index
+                    {
+                            "SELECT * FROM (SELECT * FROM %1$s WHERE sym ~ 'A' AND rnd_double() < 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
+                            """
+                            SelectedRecord
+                                Splice Join
+                                  condition: q.sym=w.sym
+                                    Materialize
+                                        Filter filter: sym ~ A and rnd_double()<2
+                                            AdaptiveSymbolPattern policy: matching rows <= 2%, bounded probes route: one child per open
+                                                SymbolPatternIndex
+                                                  on: sym
+                                                    Table-order scan
+                                                    Frame forward scan on: ci
+                                                CoveringIndex on: sym with: ts, price
+                                                  filter: sym matches pattern
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: ci
+                            """ + quotesScan
+                    },
+                    {
+                            "SELECT * FROM (SELECT * FROM %1$s WHERE sym LIKE 'A%%' AND ts::date < sysdate()) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
+                            """
+                            SelectedRecord
+                                Splice Join
+                                  condition: q.sym=w.sym
+                                    Materialize
+                                        Filter filter: sym like A% and ts::date<sysdate()
+                                            AdaptiveSymbolPattern policy: matching rows <= 2%, bounded probes route: one child per open
+                                                SymbolPatternIndex
+                                                  on: sym
+                                                    Table-order scan
+                                                    Frame forward scan on: ci
+                                                CoveringIndex on: sym with: ts, price
+                                                  filter: sym matches pattern
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: ci
+                            """ + quotesScan
+                    },
+                    // an outer WHERE that names no column stays above the sub-query
+                    {
+                            "SELECT * FROM (SELECT * FROM (SELECT ts, sym, price FROM %1$s WHERE sym = 'A' AND ts < systimestamp()) WHERE rnd_double() < 2) w "
+                                    + "SPLICE JOIN quotes q ON (w.sym = q.sym)",
+                            """
+                            SelectedRecord
+                                Splice Join
+                                  condition: q.sym=w.sym
+                                    Filter filter: rnd_double()<2
+                                        Materialize
+                                            Filter filter: ts<systimestamp()
+                                                CoveringIndex on: sym with: ts, price
+                                                  filter: sym='A'
+                            """ + quotesScan
+                    },
+                    // a runtime-constant WHERE passes the page frames up to the WHERE above it
+                    {
+                            "SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT ts, sym, price FROM %1$s WHERE sym = 'A') WHERE now() > '1970-01-01') "
+                                    + "WHERE rnd_double() < 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
+                            """
+                            SelectedRecord
+                                Splice Join
+                                  condition: q.sym=w.sym
+                                    Materialize
+                                        Filter filter: rnd_double()<2
+                                            Filter filter: 1970-01-01T00:00:00.000000Z<now()
+                                                CoveringIndex on: sym with: ts, price
+                                                  filter: sym='A'
+                            """ + quotesScan
+                    },
+                    // and so does a constant-true one
+                    {
+                            "SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT ts, sym, price FROM %1$s WHERE sym = 'A') WHERE 1 = 1) "
+                                    + "WHERE rnd_double() < 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
+                            """
+                            SelectedRecord
+                                Splice Join
+                                  condition: q.sym=w.sym
+                                    Materialize
+                                        Filter filter: rnd_double()<2
+                                            CoveringIndex on: sym with: ts, price
+                                              filter: sym='A'
+                            """ + quotesScan
+                    },
+                    {
+                            "SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT ts, sym, price FROM %1$s WHERE sym = 'A') WHERE now() > '1970-01-01') "
+                                    + "WHERE 1 = 1) WHERE rnd_double() < 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
+                            """
+                            SelectedRecord
+                                Splice Join
+                                  condition: q.sym=w.sym
+                                    Materialize
+                                        Filter filter: rnd_double()<2
+                                            Filter filter: 1970-01-01T00:00:00.000000Z<now()
+                                                CoveringIndex on: sym with: ts, price
+                                                  filter: sym='A'
+                            """ + quotesScan
+                    },
+                    // a runtime-constant WHERE above the copy keeps its random access
+                    {
+                            "SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT ts, sym, price FROM %1$s WHERE sym = 'A') WHERE rnd_double() < 2) "
+                                    + "WHERE now() > '1970-01-01') w SPLICE JOIN quotes q ON (w.sym = q.sym)",
+                            """
+                            SelectedRecord
+                                Splice Join
+                                  condition: q.sym=w.sym
+                                    Filter filter: 1970-01-01T00:00:00.000000Z<now()
+                                        Materialize
+                                            Filter filter: rnd_double()<2
+                                                CoveringIndex on: sym with: ts, price
+                                                  filter: sym='A'
+                            """ + quotesScan
+                    },
+                    {
+                            "SELECT * FROM quotes q SPLICE JOIN (SELECT * FROM (SELECT * FROM (SELECT ts, sym, price FROM %1$s WHERE sym = 'A') "
+                                    + "WHERE now() > '1970-01-01') WHERE rnd_double() < 2) w ON (q.sym = w.sym)",
+                            """
+                            SelectedRecord
+                                Splice Join
+                                  condition: w.sym=q.sym
+                            """ + quotesScan + """
+                                    Materialize
+                                        Filter filter: rnd_double()<2
+                                            Filter filter: 1970-01-01T00:00:00.000000Z<now()
+                                                CoveringIndex on: sym with: ts, price
+                                                  filter: sym='A'
+                            """
+                    },
+                    // a projection that chooses columns passes the page frames up too
+                    {
+                            "SELECT * FROM (SELECT ts, sym FROM (SELECT * FROM (SELECT ts, sym, price FROM %1$s WHERE sym = 'A') WHERE now() > '1970-01-01') "
+                                    + "WHERE rnd_double() < 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
+                            """
+                            SelectedRecord
+                                Splice Join
+                                  condition: q.sym=w.sym
+                                    Materialize
+                                        Filter filter: rnd_double()<2
+                                            Filter filter: 1970-01-01T00:00:00.000000Z<now()
+                                                CoveringIndex on: sym with: ts
+                                                  filter: sym='A'
+                            """ + quotesScan
+                    },
+                    {
+                            "SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT ts, sym, price FROM %1$s WHERE sym IN ('A', 'B')) WHERE now() > '1970-01-01') "
+                                    + "WHERE rnd_double() < 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
+                            """
+                            SelectedRecord
+                                Splice Join
+                                  condition: q.sym=w.sym
+                                    Materialize
+                                        Filter filter: rnd_double()<2
+                                            Filter filter: 1970-01-01T00:00:00.000000Z<now()
+                                                CoveringIndex on: sym with: ts, price
+                                                  filter: sym IN ['A','B']
+                            """ + quotesScan
+                    },
+                    // a VIRTUAL projection above the copy keeps its random access
+                    {
+                            "SELECT * FROM (SELECT ts, sym, price * 2 p2 FROM %1$s WHERE sym = 'A' AND rnd_double() < 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
+                            """
+                            SelectedRecord
+                                Splice Join
+                                  condition: q.sym=w.sym
+                                    VirtualRecord
+                                      functions: [ts,sym,price*2]
+                                        Materialize
+                                            Filter filter: rnd_double()<2
+                                                CoveringIndex on: sym with: ts, price
+                                                  filter: sym='A'
+                            """ + quotesScan
+                    },
+                    {
+                            "SELECT * FROM (SELECT ts, sym, price * 2 p2 FROM (SELECT * FROM (SELECT ts, sym, price FROM %1$s WHERE sym = 'A') "
+                                    + "WHERE now() > '1970-01-01') WHERE rnd_double() < 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
+                            """
+                            SelectedRecord
+                                Splice Join
+                                  condition: q.sym=w.sym
+                                    VirtualRecord
+                                      functions: [ts,sym,price*2]
+                                        Materialize
+                                            Filter filter: rnd_double()<2
+                                                Filter filter: 1970-01-01T00:00:00.000000Z<now()
+                                                    CoveringIndex on: sym with: ts, price
+                                                      filter: sym='A'
+                            """ + quotesScan
+                    },
+                    // a set operation reads its first branch by row id; its second branch is no row-id join side
+                    {
+                            "SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT ts, sym, price FROM %1$s WHERE sym = 'A') WHERE now() > '1970-01-01') "
+                                    + "WHERE rnd_double() < 2 EXCEPT SELECT ts, sym, price FROM %1$s WHERE sym = 'A' AND price > 4.5 AND rnd_double() < 2) w "
+                                    + "SPLICE JOIN quotes q ON (w.sym = q.sym)",
+                            """
+                            SelectedRecord
+                                Splice Join
+                                  condition: q.sym=w.sym
+                                    Except
+                                        Materialize
+                                            Filter filter: rnd_double()<2
+                                                Filter filter: 1970-01-01T00:00:00.000000Z<now()
+                                                    CoveringIndex on: sym with: ts, price
+                                                      filter: sym='A'
+                                        Hash
+                                            Filter filter: (4.5<price and rnd_double()<2)
+                                                CoveringIndex on: sym with: ts, price
+                                                  filter: sym='A'
+                            """ + quotesScan
+                    },
+                    {
+                            "SELECT * FROM (SELECT ts, sym, price FROM %1$s WHERE sym = 'A' AND rnd_double() < 2 "
+                                    + "INTERSECT SELECT ts, sym, price FROM %1$s WHERE sym = 'A' AND price < 4.5) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
+                            """
+                            SelectedRecord
+                                Splice Join
+                                  condition: q.sym=w.sym
+                                    Intersect
+                                        Materialize
+                                            Filter filter: rnd_double()<2
+                                                CoveringIndex on: sym with: ts, price
+                                                  filter: sym='A'
+                                        Hash
+                                            Async Filter workers: 1
+                                              filter: price<4.5
+                                                CoveringIndex on: sym with: ts, price
+                                                  filter: sym='A'
+                            """ + quotesScan
+                    },
+                    // CTEs: a WHERE pushed into one, one above a shared one, a shared one on both sides
+                    {
+                            "WITH c AS (SELECT ts, sym, price FROM %1$s WHERE sym = 'A') SELECT * FROM (SELECT * FROM c WHERE rnd_double() < 2) w "
+                                    + "SPLICE JOIN quotes q ON (w.sym = q.sym)",
+                            """
+                            SelectedRecord
+                                Splice Join
+                                  condition: q.sym=w.sym
+                                    Materialize
+                                        Filter filter: rnd_double()<2
+                                            CoveringIndex on: sym with: ts, price
+                                              filter: sym='A'
+                            """ + quotesScan
+                    },
+                    {
+                            "WITH c AS (SELECT ts, sym, price FROM %1$s WHERE sym = 'A') SELECT * FROM (SELECT * FROM c WHERE rnd_double() < 2) w "
+                                    + "SPLICE JOIN (SELECT * FROM c WHERE price > 0) q ON (w.sym = q.sym)",
+                            """
+                            SelectedRecord
+                                Splice Join
+                                  condition: q.sym=w.sym
+                                    Materialize
+                                        Filter filter: rnd_double()<2
+                                            CoveringIndex on: sym with: ts, price
+                                              filter: sym='A'
+                                    Async Filter workers: 1
+                                      filter: 0<price
+                                        CoveringIndex on: sym with: ts, price
+                                          filter: sym='A'
+                            """
+                    },
+                    {
+                            "WITH c AS (SELECT ts, sym, price FROM %1$s WHERE sym = 'A') SELECT * FROM (SELECT * FROM (SELECT * FROM c WHERE now() > '1970-01-01') "
+                                    + "WHERE rnd_double() < 2) w SPLICE JOIN (SELECT * FROM c WHERE price > 0) q ON (w.sym = q.sym)",
+                            """
+                            SelectedRecord
+                                Splice Join
+                                  condition: q.sym=w.sym
+                                    Materialize
+                                        Filter filter: rnd_double()<2
+                                            Filter filter: 1970-01-01T00:00:00.000000Z<now()
+                                                CoveringIndex on: sym with: ts, price
+                                                  filter: sym='A'
+                                    Async Filter workers: 1
+                                      filter: 0<price
+                                        CoveringIndex on: sym with: ts, price
+                                          filter: sym='A'
+                            """
+                    },
+                    {
+                            "WITH c AS (SELECT ts, sym, price FROM %1$s WHERE sym = 'A' AND rnd_double() < 2) SELECT * FROM c w SPLICE JOIN c q ON (w.sym = q.sym)",
+                            """
+                            SelectedRecord
+                                Splice Join
+                                  condition: q.sym=w.sym
+                                    Materialize
+                                        Filter filter: rnd_double()<2
+                                            CoveringIndex on: sym with: ts, price
+                                              filter: sym='A'
+                                    Materialize
+                                        Filter filter: rnd_double()<2
+                                            CoveringIndex on: sym with: ts, price
+                                              filter: sym='A'
+                            """
+                    },
+                    // a stable residual runs as a parallel filter, which supplies random access itself
+                    {
+                            "SELECT * FROM (SELECT * FROM %1$s WHERE sym = 'A' AND price > 0) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
+                            """
+                            SelectedRecord
+                                Splice Join
+                                  condition: q.sym=w.sym
+                                    Async Filter workers: 1
+                                      filter: 0<price
+                                        CoveringIndex on: sym with: ts, price
+                                          filter: sym='A'
+                            """ + quotesScan
+                    },
+                    {
+                            "SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT ts, sym, price FROM %1$s WHERE sym = 'A') WHERE now() > '1970-01-01') "
+                                    + "WHERE price > 0) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
+                            """
+                            SelectedRecord
+                                Splice Join
+                                  condition: q.sym=w.sym
+                                    Filter filter: 1970-01-01T00:00:00.000000Z<now()
+                                        Async Filter workers: 1
+                                          filter: 0<price
+                                            CoveringIndex on: sym with: ts, price
+                                              filter: sym='A'
+                            """ + quotesScan
+                    },
+                    // an unstable WHERE above a parallel filter reads rows that already have random access
+                    {
+                            "SELECT * FROM (SELECT * FROM (SELECT ts, sym, price FROM %1$s WHERE sym = 'A' AND price > 0) WHERE rnd_double() < 2) w "
+                                    + "SPLICE JOIN quotes q ON (w.sym = q.sym)",
+                            """
+                            SelectedRecord
+                                Splice Join
+                                  condition: q.sym=w.sym
+                                    Filter filter: rnd_double()<2
+                                        Async Filter workers: 1
+                                          filter: 0<price
+                                            CoveringIndex on: sym with: ts, price
+                                              filter: sym='A'
+                            """ + quotesScan
+                    },
+            };
+            for (String[] shape : shapes) {
+                assertQuery(shape[0].formatted("ci"))
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlan(shape[1])
+                        .returns(queryResult(shape[0].formatted("trades")));
+            }
+
+            // a LIMIT above the copy keeps its random access, a negative one included; a negative LIMIT over several
+            // keys of an unstable residual takes the serial filter and its copy too
+            final String[][] limited = {
+                    {"(SELECT * FROM %s WHERE sym = 'A' AND rnd_double() < 2 LIMIT 100)", "Limit value: 100", "filter: sym='A'"},
+                    {"(SELECT * FROM %s WHERE sym = 'A' AND rnd_double() < 2 LIMIT -2)", "Limit value: -2", "filter: sym='A'"},
+                    {"(SELECT * FROM %s WHERE sym IN ('A', 'B') AND rnd_double() < 2 LIMIT -2)", "Limit value: -2", "filter: sym IN ['A','B']"},
+            };
+            final String splice = "SELECT * FROM %s w SPLICE JOIN quotes q ON (w.sym = q.sym)";
+            for (String[] side : limited) {
+                assertQuery(splice.formatted(side[0].formatted("ci")))
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining(
+                                "\n        " + side[1],
+                                "\n            Materialize\n"
+                                        + "                Filter filter: rnd_double()<2\n"
+                                        + "                    CoveringIndex on: sym with: ts, price\n"
+                                        + "                      " + side[2] + "\n"
+                        )
+                        .returns(queryResult(splice.formatted(side[0].formatted("trades"))));
+            }
+
+            // a sub-query residual counts as unstable here, so it copies, but it may count as stable elsewhere
+            final String subQueryResidual = "SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT ts, sym, price FROM %s WHERE sym = 'A') "
+                    + "WHERE now() > '1970-01-01') WHERE (SELECT count() FROM prices) > 0) w SPLICE JOIN quotes q ON (w.sym = q.sym)";
+            assertSqlCursors(subQueryResidual.formatted("trades"), subQueryResidual.formatted("ci"));
+            final String timestampShuffle = "SELECT * FROM (SELECT * FROM %s WHERE sym = 'A' AND timestamp_shuffle('2020-01-01', '2020-01-02') < ts) w "
+                    + "SPLICE JOIN quotes q ON (w.sym = q.sym)";
+            assertPlanCopiesAboveFilter(timestampShuffle.formatted("ci"), "timestamp_shuffle(", "CoveringIndex on: sym", 1);
+            assertSqlCursors(timestampShuffle.formatted("trades"), timestampShuffle.formatted("ci"));
+
+            // a scan of a table without row ids offers page frames but no random access too
+            final String noRowIds = "SELECT * FROM (SELECT * FROM %s WHERE sym = 'A' AND rnd_double() < 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)";
+            assertQuery(noRowIds.formatted("'*!*trades'"))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlan("""
+                            SelectedRecord
+                                Splice Join
+                                  condition: q.sym=w.sym
+                                    Materialize
+                                        Filter filter: (sym='A' and rnd_double()<2)
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: trades
+                            """ + quotesScan)
+                    .returns(queryResult(noRowIds.formatted("trades")));
+            // scans with random access keep their serial filter: the table scan and the symbol index scan
+            assertQuery(noRowIds.formatted("trades"))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlan("""
+                            SelectedRecord
+                                Splice Join
+                                  condition: q.sym=w.sym
+                                    Filter filter: (sym='A' and rnd_double()<2)
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: trades
+                            """ + quotesScan)
+                    .returns(queryResult(noRowIds.formatted("trades")));
+            assertQuery(noRowIds.formatted("ti"))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("Materialize")
+                    .returns(queryResult(noRowIds.formatted("trades")));
+
+            // the copy of a side whose rows ORDER BY sorts is the one ORDER BY restores, and there is only one
+            final String ordered = "SELECT * FROM (SELECT * FROM (SELECT ts, sym, price FROM %s WHERE sym = 'A' ORDER BY ts) WHERE rnd_double() < 2) w "
+                    + "SPLICE JOIN quotes q ON (w.sym = q.sym)";
+            assertSqlCursors(ordered.formatted("trades"), ordered.formatted("ci"));
+            Assert.assertEquals(1, countOccurrences(queryResult("EXPLAIN " + ordered.formatted("ci")), "Materialize"));
+
+            // a sub-query inside the residual of a side is no row-id join side: its serial filter stays as it is
+            final String subQuery = "SELECT * FROM (SELECT * FROM %1$s WHERE sym = 'A' AND rnd_double() < 2 "
+                    + "AND price < (SELECT max(price) + 1 FROM %1$s WHERE sym = 'A' AND rnd_double() < 2)) w SPLICE JOIN quotes q ON (w.sym = q.sym)";
+            assertSqlCursors(subQuery.formatted("trades"), subQuery.formatted("ci"));
+            final String subQueryPlan = queryResult("EXPLAIN " + subQuery.formatted("ci"));
+            Assert.assertEquals(subQueryPlan, 1, countOccurrences(subQueryPlan, "Materialize"));
+            Assert.assertEquals(subQueryPlan, 2, countOccurrences(subQueryPlan, "CoveringIndex on: sym"));
+
+            // the side of a join stops the search for the scan, so a join side still lacks random access
+            final String joinSide = "SELECT * FROM (SELECT t.* FROM trades t JOIN weights x ON (sym)) w SPLICE JOIN quotes q ON (w.sym = q.sym)";
+            assertExceptionNoLeakCheck(joinSide, joinSide.indexOf("SPLICE"), "left side of splice join doesn't support random access");
+
+            // outside a row-id join a serial filter stays as it is
+            assertQuery("SELECT * FROM ci WHERE sym = 'A' AND rnd_double() < 2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlan("""
+                            Filter filter: rnd_double()<2
+                                CoveringIndex on: sym with: ts, price
+                                  filter: sym='A'
+                            """)
+                    .returns("""
+                            ts\tsym\tprice
+                            2024-01-01T09:00:00.000000Z\tA\t1.0
+                            2024-01-01T09:00:10.000000Z\tA\t3.0
+                            2024-01-02T09:00:00.000000Z\tA\t5.0
+                            """);
+            // the scan the symbol pattern takes here has random access, which the adaptive factory does not declare
+            assertQuery("SELECT * FROM ci WHERE sym ~ 'A' AND rnd_double() < 2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .skipRandomAccessProbe()
+                    .timestamp("ts")
+                    .withPlanContaining("Filter filter: sym ~ A and rnd_double()<2\n    AdaptiveSymbolPattern")
+                    .withPlanNotContaining("Materialize")
+                    .returns("""
+                            ts\tsym\tprice
+                            2024-01-01T09:00:00.000000Z\tA\t1.0
+                            2024-01-01T09:00:10.000000Z\tA\t3.0
+                            2024-01-02T09:00:00.000000Z\tA\t5.0
+                            """);
+            // a negative LIMIT over several keys falls back to a serial filter, a stable one included
+            assertQuery("SELECT * FROM ci WHERE sym IN ('A', 'B') AND price > 0 LIMIT -2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .sizeMayVary()
+                    .timestamp("ts")
+                    .withPlanContaining("""
+                            Limit value: -2""", """
+                                Filter filter: 0<price
+                                    CoveringIndex on: sym with: ts, price
+                                      filter: sym IN ['A','B']
+                            """)
+                    .withPlanNotContaining("Materialize")
+                    .returns("""
+                            ts\tsym\tprice
+                            2024-01-01T09:00:10.000000Z\tA\t3.0
+                            2024-01-02T09:00:00.000000Z\tA\t5.0
+                            """);
+
+            // Without parallel filters no WHERE supplies random access, so the side keeps its plain filter. A covering-index
+            // side still lacks random access then, as it does without a filter, keyed by a bind variable, behind only a
+            // runtime-constant WHERE, or with a stable residual and a negative LIMIT over several keys; it did so before
+            // unstable filters ran serially, and those sides stay out of these tests.
+            final String parallelRows = queryResult(noRowIds.formatted("trades"));
+            sqlExecutionContext.setParallelFilterEnabled(false);
+            assertQuery(noRowIds.formatted("trades"))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("Materialize")
+                    .returns(parallelRows);
+            sqlExecutionContext.setParallelFilterEnabled(true);
+        });
+    }
+
+    @Test
+    public void testSpliceJoinCoveringIndexUnstableResidualSqlContexts() throws Exception {
+        // A SPLICE JOIN over a covering-index side with an unstable residual, under GROUP BY, ORDER BY, a window
+        // function and UNION ALL. Rows of the same query over the unindexed table are the reference.
+        assertMemoryLeak(() -> {
+            createRowIdJoinTables();
+            final String splice = "SELECT * FROM (SELECT * FROM %s WHERE sym = 'A' AND rnd_double() < 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)";
+            final String[] queries = {
+                    "SELECT w.sym, count() c, sum(q.bid) sb FROM (SELECT * FROM %s WHERE sym = 'A' AND rnd_double() < 2) w "
+                            + "SPLICE JOIN quotes q ON (w.sym = q.sym) GROUP BY w.sym ORDER BY w.sym",
+                    "SELECT * FROM (" + splice + ") ORDER BY bid DESC, ts",
+                    "SELECT ts, ts1, bid, row_number() OVER () rn FROM (" + splice + ")",
+                    "SELECT * FROM (" + splice + ") UNION ALL SELECT * FROM (" + splice + ")",
+            };
+            for (String query : queries) {
+                final String covering = query.formatted("ci", "ci");
+                assertSqlCursors(query.formatted("trades", "trades"), covering);
+                assertPlanCopiesAboveFilter(covering, "rnd_double()<2", "CoveringIndex on: sym", query.contains("UNION ALL") ? 2 : 1);
+            }
+        });
+    }
+
+    @Test
     public void testSpliceJoinFailsBecauseSubqueryDoesntSupportRandomAccess() throws Exception {
         assertMemoryLeak(() -> {
             execute("""
@@ -10955,6 +11971,14 @@ public class JoinTest extends AbstractCairoTest {
         });
     }
 
+    private static int countOccurrences(String text, String fragment) {
+        int count = 0;
+        for (int i = text.indexOf(fragment); i > -1; i = text.indexOf(fragment, i + fragment.length())) {
+            count++;
+        }
+        return count;
+    }
+
     private void assertFailure(String query, String expectedMessage, int position) {
         try {
             execute(query, sqlExecutionContext);
@@ -10990,12 +12014,47 @@ public class JoinTest extends AbstractCairoTest {
         assertHashJoinSql(query, expected, null, false, true);
     }
 
+    // Asserts that the plan of the query copies exactly `copies` row-id join sides, each copy directly above a serial
+    // filter that starts with `filter` and reads a scan that starts with `scan`.
+    private void assertPlanCopiesAboveFilter(String query, String filter, String scan, int copies) throws SqlException {
+        final String plan = queryResult("EXPLAIN " + query);
+        final String[] lines = plan.split("\n");
+        int copyCount = 0;
+        for (int i = 0; i < lines.length; i++) {
+            final int indent = lines[i].indexOf("Materialize");
+            if (indent > -1) {
+                final String filterIndent = " ".repeat(indent + 4);
+                Assert.assertTrue(
+                        plan,
+                        i + 2 < lines.length
+                                && lines[i + 1].startsWith(filterIndent + "Filter filter: " + filter)
+                                && lines[i + 2].startsWith(filterIndent + "    " + scan)
+                );
+                copyCount++;
+            }
+        }
+        Assert.assertEquals(plan, copies, copyCount);
+    }
+
     private void assertRepeatedJoinQuery(String query, String left, boolean expectSize) throws Exception {
         assertQuery(query.replace("#JOIN_TYPE#", left))
                 .noLeakCheck()
                 .noRandomAccess()
                 .expectSize(expectSize)
                 .returns("id\n1\n");
+    }
+
+    // Asserts that two compiled queries return the same rows.
+    private void assertSameRows(RecordCursorFactory expected, RecordCursorFactory actual) throws SqlException {
+        final StringSink expectedRows = new StringSink();
+        try (RecordCursor cursor = expected.getCursor(sqlExecutionContext)) {
+            CursorPrinter.println(cursor, expected.getMetadata(), expectedRows);
+        }
+        final StringSink actualRows = new StringSink();
+        try (RecordCursor cursor = actual.getCursor(sqlExecutionContext)) {
+            CursorPrinter.println(cursor, actual.getMetadata(), actualRows);
+        }
+        TestUtils.assertEquals(expectedRows, actualRows);
     }
 
     private void assertSkipToAndCalculateSize(String select, int size) throws Exception {
@@ -11035,6 +12094,30 @@ public class JoinTest extends AbstractCairoTest {
                     Assert.assertEquals(Math.max(size - i, 0), counter.get());
                 }
             }
+        }
+    }
+
+    // Reads the first row of the query, cancels the query and reads on, and returns the message of the error that
+    // stops it.
+    private String cancelAfterFirstRow(String query) throws SqlException {
+        final SqlExecutionContextImpl context = (SqlExecutionContextImpl) sqlExecutionContext;
+        final SqlExecutionCircuitBreaker previousBreaker = context.getCircuitBreaker();
+        final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine);
+        context.with(breaker);
+        try (
+                RecordCursorFactory factory = select(query);
+                RecordCursor cursor = factory.getCursor(context)
+        ) {
+            Assert.assertTrue(cursor.hasNext());
+            breaker.cancel();
+            //noinspection StatementWithEmptyBody
+            while (cursor.hasNext()) {
+            }
+            throw new AssertionError("the cancelled query read all its rows: " + query);
+        } catch (CairoException e) {
+            return e.getFlyweightMessage().toString();
+        } finally {
+            context.with(previousBreaker);
         }
     }
 
@@ -11082,6 +12165,19 @@ public class JoinTest extends AbstractCairoTest {
         final StringSink result = new StringSink();
         printSql(query, result);
         return result.toString();
+    }
+
+    // The native memory that record chains hold once the cursor of the query has read every row, before it closes.
+    private long recordChainBytesWhileDrained(String query) throws SqlException {
+        try (RecordCursorFactory factory = select(query)) {
+            final long before = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN);
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                //noinspection StatementWithEmptyBody
+                while (cursor.hasNext()) {
+                }
+                return Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN) - before;
+            }
+        }
     }
 
     private void testAsOfJoin0(boolean fullFatJoin) throws Exception {

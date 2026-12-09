@@ -29,6 +29,7 @@ import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.griffin.fuzz.types.ColumnKind;
 import io.questdb.test.griffin.fuzz.types.LongType;
+import io.questdb.test.griffin.fuzz.types.SymbolType;
 
 /**
  * A FROM-clause source: what the clause plugs in after {@code FROM }.
@@ -59,13 +60,18 @@ import io.questdb.test.griffin.fuzz.types.LongType;
  * To keep the grammar bounded, a subquery or CTE always takes a
  * {@code direct} or {@code longSequence} base; no wrap-of-wrap.
  * <p>
- * One more subquery serves as a side of SPLICE JOIN and as the left-hand side
- * of HORIZON JOIN, over direct tables only: a WINDOW JOIN of two tables ordered
- * by the master's designated timestamp (see {@link #rowIdJoinSide}). Its rows
+ * More subqueries serve as a side of SPLICE JOIN and as the left-hand side of
+ * HORIZON JOIN, over direct tables only (see {@link #rowIdJoinSide}): a WINDOW
+ * JOIN of two tables ordered by the master's designated timestamp, whose rows
  * already arrive in that order, so ORDER BY skips its sort unless a SPLICE JOIN
- * or a single-threaded HORIZON JOIN reads them by row id.
+ * or a single-threaded HORIZON JOIN reads them by row id; and a covering-index
+ * scan of one key with a filter that is unstable within an execution, which
+ * runs serially, so the filter has to copy the rows it passes for those joins.
  */
 public final class FuzzSource {
+    // Out of 100: how often rowIdJoinSide() reads a covering-index scan with an unstable residual instead of a table
+    // whose sym column has a posting index with INCLUDE columns.
+    private static final int ROW_ID_JOIN_SIDE_UNSTABLE_COVERING_PCT = 20;
     // Out of 100: how often rowIdJoinSide() reads a WINDOW JOIN sub-query instead of the table.
     private static final int ROW_ID_JOIN_SIDE_WINDOW_JOIN_PCT = 20;
     private static final String[] SAMPLE_INTERVALS = {"15m", "1h", "1d"};
@@ -122,12 +128,29 @@ public final class FuzzSource {
 
     /**
      * A side of SPLICE JOIN or the left-hand side of HORIZON JOIN, which those
-     * joins read by row id when they run single-threaded: the table itself or,
-     * one time in five, a WINDOW JOIN of it with the other table (see
-     * {@link #windowJoin}).
+     * joins read by row id when they run single-threaded: the table itself, one
+     * time in five a WINDOW JOIN of it with the other table (see
+     * {@link #windowJoin}), and, when its sym column has a posting index with
+     * INCLUDE columns, another time in five a covering-index scan with an
+     * unstable residual (see {@link #unstableCoveringScan}).
      */
     public static FuzzSource rowIdJoinSide(Rnd rnd, FuzzTable table, FuzzTable other) {
-        return rnd.nextInt(100) < ROW_ID_JOIN_SIDE_WINDOW_JOIN_PCT ? windowJoin(rnd, table, other) : direct(table);
+        final int side = rnd.nextInt(100);
+        if (side < ROW_ID_JOIN_SIDE_WINDOW_JOIN_PCT) {
+            return windowJoin(rnd, table, other);
+        }
+        if (side < ROW_ID_JOIN_SIDE_WINDOW_JOIN_PCT + ROW_ID_JOIN_SIDE_UNSTABLE_COVERING_PCT) {
+            for (int i = 0, n = table.getColumnCount(); i < n; i++) {
+                final FuzzColumn column = table.getColumn(i);
+                final FuzzIndex index = column.getIndex();
+                // HORIZON JOIN keys on sym, so the scan reads the posting index of sym
+                if (column.getName().equals("sym") && index != null && index.isPosting()
+                        && index.coveringColumns() != null && index.coveringColumns().size() > 0) {
+                    return unstableCoveringScan(rnd, table, column);
+                }
+            }
+        }
+        return direct(table);
     }
 
     /**
@@ -328,6 +351,51 @@ public final class FuzzSource {
 
     private static InnerQuery star(FuzzSource base) {
         return new InnerQuery("SELECT * FROM " + base.getFromSql(), base.getTable(), base.isOrderStable());
+    }
+
+    /**
+     * Inline subquery that reads the rows of one sym through the covering index
+     * of sym and filters them with {@code rnd_double() < 2.0}, a filter that is
+     * unstable within an execution and keeps every row, so the storages stay
+     * comparable. Half the time the filter joins a stable predicate on a covered
+     * column in the residual of the scan:
+     * {@code (SELECT sym, <covered>, ts FROM t WHERE sym = 'v' AND c IS [NOT] NULL
+     * AND rnd_double() < 2.0)}; otherwise a runtime-constant WHERE sits between
+     * the scan and the filter, passing the scan's page frames up to it:
+     * {@code (SELECT * FROM (SELECT * FROM (SELECT sym, <covered>, ts FROM t
+     * WHERE sym = 'v') WHERE now() > '1970-01-01') WHERE rnd_double() < 2.0)}.
+     * The outer query sees sym, the covered columns and the designated timestamp.
+     */
+    private static FuzzSource unstableCoveringScan(Rnd rnd, FuzzTable table, FuzzColumn sym) {
+        final ObjList<String> covered = sym.getIndex().coveringColumns();
+        final ObjList<FuzzColumn> cols = new ObjList<>();
+        cols.add(sym);
+        for (int i = 0, n = table.getColumnCount(); i < n; i++) {
+            final FuzzColumn column = table.getColumn(i);
+            if (covered.contains(column.getName())) {
+                cols.add(column);
+            }
+        }
+        // the designated timestamp is the last column of a table
+        cols.add(table.getColumn(table.getColumnCount() - 1));
+        final StringSink scan = new StringSink();
+        scan.put("SELECT ");
+        for (int i = 0, n = cols.size(); i < n; i++) {
+            if (i > 0) {
+                scan.put(", ");
+            }
+            scan.put(cols.getQuick(i).getName());
+        }
+        scan.put(" FROM ").put(table.getName())
+                .put(" WHERE ").put(sym.getName()).put(" = '").put(SymbolType.DOMAIN[rnd.nextInt(SymbolType.DOMAIN.length)]).put('\'');
+        final String sql;
+        if (rnd.nextBoolean()) {
+            sql = "(" + scan + " AND " + covered.getQuick(rnd.nextInt(covered.size())) + (rnd.nextBoolean() ? " IS NOT NULL" : " IS NULL")
+                    + " AND rnd_double() < 2.0)";
+        } else {
+            sql = "(SELECT * FROM (SELECT * FROM (" + scan + ") WHERE now() > '1970-01-01') WHERE rnd_double() < 2.0)";
+        }
+        return new FuzzSource("", sql, new FuzzTable(table.getName(), cols, table.getTsColumnName()), false, true);
     }
 
     /**

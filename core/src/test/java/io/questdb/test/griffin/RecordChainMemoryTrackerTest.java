@@ -481,6 +481,58 @@ public class RecordChainMemoryTrackerTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testSpliceJoinCoveringUnstableCopyFailsOnLargeInput() throws Exception {
+        // A SPLICE JOIN side that a covering index serves, with a residual that is unstable within an execution, runs
+        // a serial filter, which offers no random access, so the filter copies the rows it passes. The copy is bound to
+        // the per-query tracker, so a side of 50_000 rows with a covered 100-byte VARCHAR breaches the limit at its
+        // allocation instead of escaping it.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ci (ts TIMESTAMP, sym SYMBOL INDEX TYPE POSTING EF INCLUDE (v), v VARCHAR) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE quotes (ts TIMESTAMP, sym SYMBOL, bid DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO ci SELECT (x * 1_000_000L)::TIMESTAMP, 'A', rpad(x::VARCHAR, 100, 'v') FROM long_sequence(50_000)");
+            execute("INSERT INTO quotes VALUES (0, 'A', 1.0)");
+            drainWalQueue();
+            final String query = "SELECT * FROM (SELECT * FROM ci WHERE sym = 'A' AND rnd_double() < 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)";
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                final CompiledQuery cq = compiler.compile(query, sqlExecutionContext);
+                try (RecordCursorFactory factory = cq.getRecordCursorFactory();
+                     RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    while (cursor.hasNext()) {
+                        // drain until breach
+                    }
+                    Assert.fail("expected per-query memory breach");
+                } catch (CairoException e) {
+                    Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                    TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSpliceJoinCoveringUnstableCopySucceedsOnSmallInput() throws Exception {
+        // The same SPLICE JOIN over a small side fits the limit: the copy's malloc/free pairs stay balanced under the
+        // bound tracker, which assertMemoryLeak verifies, and the join returns the rows of the same query over a table
+        // without the index.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE plain (ts TIMESTAMP, sym SYMBOL, v VARCHAR) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE ci (ts TIMESTAMP, sym SYMBOL INDEX TYPE POSTING EF INCLUDE (v), v VARCHAR) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE quotes (ts TIMESTAMP, sym SYMBOL, bid DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO plain VALUES
+                        ('2024-01-01T00:00:01.000000Z', 'A', 'a'),
+                        ('2024-01-01T00:00:02.000000Z', 'B', 'b'),
+                        ('2024-01-01T00:00:03.000000Z', 'A', 'c')""");
+            execute("INSERT INTO ci SELECT * FROM plain");
+            execute("INSERT INTO quotes VALUES ('2024-01-01T00:00:02.500000Z', 'A', 1.0)");
+            drainWalQueue();
+            final String query = "SELECT * FROM (SELECT * FROM %s WHERE sym = 'A' AND rnd_double() < 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)";
+            assertSqlCursors(query.formatted("plain"), query.formatted("ci"));
+        });
+    }
+
     private static void assertInTree(RecordCursorFactory factory, Class<?> factoryClass) {
         RecordCursorFactory cur = factory;
         while (cur != null) {
