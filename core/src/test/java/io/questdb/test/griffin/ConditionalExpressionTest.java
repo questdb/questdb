@@ -132,16 +132,9 @@ public class ConditionalExpressionTest extends AbstractCairoTest {
                             4	2
                             """
             );
-            assertRowsOnly(
-                    "SELECT id,CASE label WHEN null THEN 1 WHEN null THEN 2 ELSE 3 END value FROM lp_case ORDER BY id",
-                    """
-                            id	value
-                            1	3
-                            2	3
-                            3	3
-                            4	2
-                            """
-            );
+            assertQuery("SELECT id,CASE label WHEN null THEN 1 WHEN null THEN 2 ELSE 3 END value FROM lp_case ORDER BY id")
+                    .noLeakCheck()
+                    .fails(43, "duplicate branch");
             assertRowsOnly(
                     "SELECT id,CASE active WHEN true THEN i WHEN false THEN l ELSE 9 END value FROM lp_case ORDER BY id",
                     """
@@ -256,16 +249,9 @@ public class ConditionalExpressionTest extends AbstractCairoTest {
                                 false
                                 """
                 );
-                assertRowsOnly(
-                        "SELECT CASE label WHEN null THEN i IN (1,2,3) WHEN null THEN true ELSE false END FROM lp_case",
-                        """
-                                switch
-                                false
-                                false
-                                false
-                                true
-                                """
-                );
+                assertQuery("SELECT CASE label WHEN null THEN i IN (1,2,3) WHEN null THEN true ELSE false END FROM lp_case")
+                        .noLeakCheck()
+                        .fails(51, "duplicate branch");
                 assertRowsOnly(
                         "SELECT CASE WHEN active THEN c ELSE 'more' END FROM lp_case",
                         """

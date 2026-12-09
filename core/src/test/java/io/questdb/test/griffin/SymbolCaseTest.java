@@ -249,30 +249,12 @@ public class SymbolCaseTest extends AbstractCairoTest {
             {
                 final int i = 7;
                 final String expression = expressions.getQuick(i);
-                assertRowsOnly(
-                        "SELECT id," + expression + " val FROM lp_sym_case ORDER BY id",
-                        """
-                                id	val
-                                1	3
-                                2	3
-                                3	2
-                                4	3
-                                """
-                );
-                assertRowsOnly(
-                        "SELECT id," + expression + " val FROM (lp_sym_case UNION ALL lp_sym_case) ORDER BY id",
-                        """
-                                id	val
-                                1	3
-                                1	3
-                                2	3
-                                2	3
-                                3	2
-                                3	2
-                                4	3
-                                4	3
-                                """
-                );
+                assertQuery("SELECT id," + expression + " val FROM lp_sym_case ORDER BY id")
+                        .noLeakCheck()
+                        .fails(39, "duplicate branch");
+                assertQuery("SELECT id," + expression + " val FROM (lp_sym_case UNION ALL lp_sym_case) ORDER BY id")
+                        .noLeakCheck()
+                        .fails(39, "duplicate branch");
             }
             {
                 final int i = 8;
@@ -327,40 +309,15 @@ public class SymbolCaseTest extends AbstractCairoTest {
                             4	false
                             """
             );
-            assertRowsOnly(
-                    "SELECT id,CASE label WHEN null THEN id IN (1,2,3) WHEN null THEN true ELSE false END val FROM lp_sym_case ORDER BY id",
-                    """
-                            id	val
-                            1	false
-                            2	false
-                            3	true
-                            4	false
-                            """
-            );
-            assertRowsOnly(
-                    "SELECT id,CASE s WHEN null THEN id IN (1,2,3) WHEN null THEN true ELSE false END val FROM lp_sym_case ORDER BY id",
-                    """
-                            id	val
-                            1	false
-                            2	false
-                            3	true
-                            4	false
-                            """
-            );
-            assertRowsOnly(
-                    "SELECT id,CASE s WHEN null THEN id IN (1,2,3) WHEN null THEN true ELSE false END val FROM (lp_sym_case UNION ALL lp_sym_case) ORDER BY id",
-                    """
-                            id	val
-                            1	false
-                            1	false
-                            2	false
-                            2	false
-                            3	true
-                            3	true
-                            4	false
-                            4	false
-                            """
-            );
+            assertQuery("SELECT id,CASE label WHEN null THEN id IN (1,2,3) WHEN null THEN true ELSE false END val FROM lp_sym_case ORDER BY id")
+                    .noLeakCheck()
+                    .fails(55, "duplicate branch");
+            assertQuery("SELECT id,CASE s WHEN null THEN id IN (1,2,3) WHEN null THEN true ELSE false END val FROM lp_sym_case ORDER BY id")
+                    .noLeakCheck()
+                    .fails(51, "duplicate branch");
+            assertQuery("SELECT id,CASE s WHEN null THEN id IN (1,2,3) WHEN null THEN true ELSE false END val FROM (lp_sym_case UNION ALL lp_sym_case) ORDER BY id")
+                    .noLeakCheck()
+                    .fails(51, "duplicate branch");
             try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
                 for (int path = 0; path < 2; path++) {
                     try (RecordCursorFactory ignored = compiler.compile("SELECT CASE s WHEN null THEN id IN (1,2,3) WHEN null THEN true WHEN 'a' THEN true WHEN 'a' THEN false END FROM lp_sym_case", sqlExecutionContext).getRecordCursorFactory()) {

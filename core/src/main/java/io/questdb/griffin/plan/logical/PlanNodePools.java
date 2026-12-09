@@ -290,9 +290,15 @@ public final class PlanNodePools implements Mutable {
     }
 
     private static void assertClearedBoundExpression(BoundExpression expr, String typeName) {
-        assertCleared(expr.getDataType() == ColumnType.UNDEFINED, typeName + ".dataType");
-        assertCleared(expr.getFunctionFlags() == 0, typeName + ".functionFlags");
-        assertCleared(expr.getPosition() == -1, typeName + ".position");
+        if (expr.getDataType() != ColumnType.UNDEFINED) {
+            throw new AssertionError(PlanFacts.CLEARED_FACT + ": " + typeName + ".dataType");
+        }
+        if (expr.getFunctionFlags() != 0) {
+            throw new AssertionError(PlanFacts.CLEARED_FACT + ": " + typeName + ".functionFlags");
+        }
+        if (expr.getPosition() != -1) {
+            throw new AssertionError(PlanFacts.CLEARED_FACT + ": " + typeName + ".position");
+        }
     }
 
     /**

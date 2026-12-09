@@ -2161,6 +2161,20 @@ public class FunctionBinderTest extends AbstractCairoTest {
                 arguments.add(call("in", 82, in));
                 arguments.add(constant("null", 35));
                 arguments.add(constant("true", 45));
+                try {
+                    binder.bind(call("switch", 0, arguments), input, "t", sqlExecutionContext);
+                    Assert.fail("duplicate null branch must fail");
+                } catch (SqlException e) {
+                    Assert.assertEquals(35, e.getPosition());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "duplicate branch");
+                }
+                binder.clear();
+                arguments.clear();
+                arguments.add(literal("label", 5));
+                arguments.add(constant("null", 15));
+                arguments.add(constant("true", 45));
+                arguments.add(constant("'a'", 55));
+                arguments.add(call("in", 82, in));
                 expression = binder.bind(call("switch", 0, arguments), input, "t", sqlExecutionContext);
                 try (Function first = binder.instantiate(expression, input, sqlExecutionContext);
                      Function worker = binder.instantiate(expression, input, sqlExecutionContext)) {
@@ -2201,9 +2215,23 @@ public class FunctionBinderTest extends AbstractCairoTest {
                 arguments.add(constant("null", 32));
                 arguments.add(constant("2", 42));
                 final OutputSchema strings = new OutputSchema().add(9, "label", ColumnType.STRING, true);
-                final BoundExpression lastNull = binder.bind(call("switch", 0, arguments), strings, "t", sqlExecutionContext);
-                try (Function first = binder.instantiate(lastNull, strings, sqlExecutionContext);
-                     Function second = binder.instantiate(lastNull, strings, sqlExecutionContext)) {
+                try {
+                    binder.bind(call("switch", 0, arguments), strings, "t", sqlExecutionContext);
+                    Assert.fail("duplicate null branch must fail");
+                } catch (SqlException e) {
+                    Assert.assertEquals(32, e.getPosition());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "duplicate branch");
+                }
+                binder.clear();
+                arguments.clear();
+                arguments.add(literal("label", 5));
+                arguments.add(constant("'a'", 15));
+                arguments.add(constant("1", 25));
+                arguments.add(constant("null", 32));
+                arguments.add(constant("2", 42));
+                final BoundExpression nullBranch = binder.bind(call("switch", 0, arguments), strings, "t", sqlExecutionContext);
+                try (Function first = binder.instantiate(nullBranch, strings, sqlExecutionContext);
+                     Function second = binder.instantiate(nullBranch, strings, sqlExecutionContext)) {
                     binder.clear();
                     final Record record = new Record() {
                         @Override

@@ -204,12 +204,12 @@ final class ViewDefinitionReads {
      * Checks that the principal may read what each scan of the statement's own level of the SELECT of a view reads,
      * and collects into {@code dependencies}, replacing what the map held, the dependencies the view records.
      *
-     * @param plan                  the optimised plan of the SELECT
-     * @param planTables            the tables binding acquired, with the facts binding recorded on them
-     * @param namedObjects          the objects binding met besides the tables, see
-     *                              {@link io.questdb.griffin.bind.SqlBinder#getNamedObjects()}
-     * @param everyColumnReadScans  the scans through which the SELECT reads every column of their tables, see
-     *                              {@link io.questdb.griffin.bind.SqlBinder#getEveryColumnReadTables()}
+     * @param plan                 the optimised plan of the SELECT
+     * @param planTables           the tables binding acquired, with the facts binding recorded on them
+     * @param namedObjects         the objects binding met besides the tables, see
+     *                             {@link io.questdb.griffin.bind.SqlBinder#getNamedObjects()}
+     * @param everyColumnReadScans the scans through which the SELECT reads every column of their tables, see
+     *                             {@link io.questdb.griffin.bind.SqlBinder#getEveryColumnReadTables()}
      */
     void authorizeAndCollect(
             SqlExecutionContext executionContext,

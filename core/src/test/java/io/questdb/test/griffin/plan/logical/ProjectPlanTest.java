@@ -125,6 +125,9 @@ public class ProjectPlanTest {
         source.getOutput().add(1, "a", ColumnType.LONG, true);
         source.getOutput().add(2, "b", ColumnType.LONG, true);
         source.getOutput().add(3, "c", ColumnType.LONG, true);
+        source.getSourceColumnIndexes().add(0);
+        source.getSourceColumnIndexes().add(1);
+        source.getSourceColumnIndexes().add(2);
         return source;
     }
 }

@@ -829,10 +829,15 @@ public final class FunctionInstantiator implements Mutable {
                 }
                 // Optimiser-built calls may record a weaker stability than the built function proves; the bound
                 // flags stay the conservative ones optimisations relied on. The function does not report the binding's
-                // designated timestamp and ordered input flags.
-                final int flags = call.getFunctionFlags() & ~(BoundExpression.DESIGNATED_TIMESTAMP | BoundExpression.ORDERED_INPUT);
+                // designated timestamp and ordered input flags, and static symbol table capability follows the final
+                // input metadata (verified against generated factories by SqlCodeGenerator.physicalPropertyMismatch).
+                final int ignored = BoundExpression.DESIGNATED_TIMESTAMP
+                        | BoundExpression.ORDERED_INPUT
+                        | BoundExpression.STATIC_SYMBOL_TABLE;
+                final int flags = call.getFunctionFlags() & ~ignored;
+                final int actualFlags = BoundExpression.functionFlags(function) & ~BoundExpression.STATIC_SYMBOL_TABLE;
                 if (function.getType() != call.getDataType() || ParanoiaState.PLAN_PARANOIA_MODE
-                        && (BoundExpression.functionFlags(function) & (flags | ~BoundExpression.STABLE_WITHIN_EXECUTION)) != flags) {
+                        && (actualFlags & (flags | ~BoundExpression.STABLE_WITHIN_EXECUTION)) != flags) {
                     throw new IllegalStateException("bound function semantics have changed");
                 }
                 if (ParanoiaState.PLAN_PARANOIA_MODE && !isDeclaredTimestampOrder(call, function, timestampArgument)) {

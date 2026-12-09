@@ -34,6 +34,7 @@ import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.VarcharTypeDriver;
 import io.questdb.cairo.arr.ArrayTypeDriver;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
@@ -167,6 +168,10 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
                 return symbolMapReader.getSymbolValuesColumn() != null && symbolMapReader.getSymbolOffsetsColumn() != null
                         ? symbolMapReader
                         : null;
+            }
+            if (symbolTable instanceof NullIncludingSymbolTable nullIncluding) {
+                symbolTable = nullIncluding.getDelegate();
+                continue;
             }
             final SymbolMapReaderImpl viewedReader = SymbolMapReaderImpl.getViewedReader(symbolTable);
             if (viewedReader != null) {
