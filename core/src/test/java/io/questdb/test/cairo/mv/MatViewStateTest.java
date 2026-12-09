@@ -494,7 +494,8 @@ public class MatViewStateTest extends AbstractCairoTest {
                                     case 2 -> state.clearColumnMappingSummaryForAlterFallback(seq + 1);
                                     case 3 -> state.recordAppliedColumnMappingDefinition(seq);
                                     case 4 -> state.recordSkippedColumnMappingDefinition(seq);
-                                    case 5 -> state.updateColumnMappingSummaryOnAddColumn(s1, seq, viewMeta, "y", seq + 1);
+                                    case 5 ->
+                                            state.updateColumnMappingSummaryOnAddColumn(s1, seq, viewMeta, "y", seq + 1);
                                     default -> state.updateColumnMappingSummaryOnDropColumn(viewMeta, "b", seq + 1);
                                 }
                             }

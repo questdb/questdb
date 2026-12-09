@@ -2778,7 +2778,8 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             // the operations that touch the view's buckets other than through a refresh, see
             // MatViewFuzzOracle.onPostAlterRowsUnchecked()
             case BASE_DROP_PARTITION_LIST, BASE_DROP_PARTITION_WHERE, BASE_DETACH_PARTITION, BASE_ATTACH_PARTITION,
-                 BASE_TRUNCATE, BASE_TRUNCATE_ATTACH_UPDATE, BASE_RANGE_OP_BATCH_FAILURE, BASE_UPDATE, BASE_SET_TTL, BASE_REPLACE,
+                 BASE_TRUNCATE, BASE_TRUNCATE_ATTACH_UPDATE, BASE_RANGE_OP_BATCH_FAILURE, BASE_UPDATE, BASE_SET_TTL,
+                 BASE_REPLACE,
                  BASE_REPLACE_FULL_RESTART, BASE_REPLACE_RESUME_RESTART, VIEW_ADD_COLUMN, VIEW_DROP_PARTITION_LIST,
                  VIEW_DROP_PARTITION_WHERE, VIEW_INVALIDATE, VIEW_RESUME, BACKLOG_UPDATE, RESTART, BOOT_LOAD ->
                     oracle.onPostAlterRowsUnchecked();
