@@ -287,6 +287,11 @@ public class ExtraNullColumnRecord implements Record {
         return col < columnSplit ? base.getVarcharSize(col) : TableUtils.NULL_LEN;
     }
 
+    @Override
+    public boolean hasIndependentFlyweights() {
+        return base.hasIndependentFlyweights();
+    }
+
     public void of(Record record) {
         this.base = record;
     }

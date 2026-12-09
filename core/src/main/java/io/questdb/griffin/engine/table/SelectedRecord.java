@@ -268,6 +268,11 @@ public class SelectedRecord implements Record {
         return base;
     }
 
+    @Override
+    public boolean hasIndependentFlyweights() {
+        return base.hasIndependentFlyweights();
+    }
+
     public void of(Record record) {
         this.base = record;
     }

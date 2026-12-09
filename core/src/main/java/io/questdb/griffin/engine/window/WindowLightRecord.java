@@ -302,6 +302,11 @@ final class WindowLightRecord implements Record {
         return encoded >= 0 ? base.getVarcharSize(encoded) : narrow.getVarcharSize(-encoded - 1);
     }
 
+    @Override
+    public boolean hasIndependentFlyweights() {
+        return base.hasIndependentFlyweights();
+    }
+
     void of(Record base, Record narrow, long rowIndex) {
         this.base = base;
         this.narrow = narrow;
