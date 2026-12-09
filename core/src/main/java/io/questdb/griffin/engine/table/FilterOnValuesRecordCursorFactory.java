@@ -208,9 +208,9 @@ public class FilterOnValuesRecordCursorFactory extends AbstractPageFrameRecordCu
         } catch (Throwable th) {
             failure = th;
         }
-        failure = Misc.freeBestEffort(failure, rowCursorFactory);
-        // the cursor releases the filter's cursor state on close, so it closes before the filter
+        // the cursor releases the filter and row-cursor functions on close, so it closes first
         failure = Misc.freeBestEffort(failure, cursor);
+        failure = Misc.freeBestEffort(failure, rowCursorFactory);
         failure = Misc.freeBestEffort(failure, filter);
         failure = Misc.freeObjListBestEffort(failure, cursorFactories);
         CairoException.rethrowCleanupFailure(failure);
@@ -221,19 +221,24 @@ public class FilterOnValuesRecordCursorFactory extends AbstractPageFrameRecordCu
             PageFrameCursor pageFrameCursor,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
-        for (int i = 0, n = cursorFactories.size(); i < n; i++) {
-            cursorFactories.getQuick(i).getFunction().init(pageFrameCursor, sqlExecutionContext);
-        }
+        try {
+            for (int i = 0, n = cursorFactories.size(); i < n; i++) {
+                cursorFactories.getQuick(i).getFunction().init(pageFrameCursor, sqlExecutionContext);
+            }
 
-        // sort values to facilitate duplicate removal (even for heap row cursor)
-        // sorting here can produce order of cursorFactories different from one shown by explain command       
-        if (followedOrderByAdvice && orderDirection == SortDirection.ASCENDING) {
-            cursorFactories.sort(COMPARATOR);
-        } else {
-            cursorFactories.sort(COMPARATOR_DESC);
-        }
+            // sort values to facilitate duplicate removal (even for heap row cursor)
+            // sorting here can produce order of cursorFactories different from one shown by explain command
+            if (followedOrderByAdvice && orderDirection == SortDirection.ASCENDING) {
+                cursorFactories.sort(COMPARATOR);
+            } else {
+                cursorFactories.sort(COMPARATOR_DESC);
+            }
 
-        findDuplicates();
+            findDuplicates();
+        } catch (Throwable th) {
+            RowCursorFactory.cursorClosedBestEffort(th, cursorFactories);
+            throw th;
+        }
 
         cursor.of(pageFrameCursor, sqlExecutionContext);
         return cursor;

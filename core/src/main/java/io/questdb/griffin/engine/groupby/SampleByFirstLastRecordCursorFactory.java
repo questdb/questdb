@@ -195,7 +195,7 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
             );
             return cursor;
         } catch (Throwable e) {
-            Misc.free(pageFrameCursor);
+            Misc.free(cursor, e);
             throw e;
         }
     }
@@ -403,6 +403,7 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
 
         @Override
         public void close() {
+            final boolean isOpen = frameCursor != null;
             indexFrameRows.close();
             indexFrameRows.setMemoryTracker(null);
             Misc.free(frameMemoryPool);
@@ -412,6 +413,9 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
             frameMemory = null;
             frameCursor = Misc.free(frameCursor);
             memoryTracker = null;
+            if (isOpen) {
+                CairoException.rethrowCleanupFailure(cursorClosedTemporalFunctions(null));
+            }
         }
 
         public long getNextTimestamp() {

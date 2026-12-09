@@ -29,8 +29,24 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
+import org.jetbrains.annotations.Nullable;
 
 public interface RowCursorFactory extends Plannable, QuietCloseable {
+
+    static @Nullable Throwable cursorClosedBestEffort(
+            @Nullable Throwable failure,
+            @Nullable ObjList<? extends RowCursorFactory> factories
+    ) {
+        if (factories != null) {
+            for (int i = 0, n = factories.size(); i < n; i++) {
+                final RowCursorFactory factory = factories.getQuick(i);
+                if (factory != null) {
+                    failure = factory.cursorClosed(failure);
+                }
+            }
+        }
+        return failure;
+    }
 
     static void init(
             ObjList<? extends RowCursorFactory> factories,
@@ -50,6 +66,10 @@ public interface RowCursorFactory extends Plannable, QuietCloseable {
 
     @Override
     default void close() {
+    }
+
+    default @Nullable Throwable cursorClosed(@Nullable Throwable failure) {
+        return failure;
     }
 
     RowCursor getCursor(PageFrame pageFrame, PageFrameMemory pageFrameMemory);

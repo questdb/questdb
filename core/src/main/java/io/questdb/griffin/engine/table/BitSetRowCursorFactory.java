@@ -66,6 +66,11 @@ public class BitSetRowCursorFactory implements RowCursorFactory {
     }
 
     @Override
+    public @Nullable Throwable cursorClosed(@Nullable Throwable failure) {
+        return RowCursorFactory.cursorClosedBestEffort(failure, cursorFactories);
+    }
+
+    @Override
     public RowCursor getCursor(PageFrame pageFrame, PageFrameMemory pageFrameMemory) {
         cursor.clear();
         final long frameSize = pageFrame.getPartitionHi() - pageFrame.getPartitionLo();

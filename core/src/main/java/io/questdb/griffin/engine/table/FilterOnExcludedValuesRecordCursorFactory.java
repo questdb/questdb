@@ -272,8 +272,19 @@ public class FilterOnExcludedValuesRecordCursorFactory extends AbstractPageFrame
             throw TableReferenceOutOfDateException.of(partitionFrameCursorFactory.getTableToken());
         }
 
-        Function.init(keyExcludedValueFunctions, pageFrameCursor, executionContext, null);
-        recalculateIncludedValues(pageFrameCursor);
+        Throwable primary = null;
+        try {
+            Function.init(keyExcludedValueFunctions, pageFrameCursor, executionContext, null);
+            recalculateIncludedValues(pageFrameCursor);
+        } catch (Throwable th) {
+            primary = th;
+            throw th;
+        } finally {
+            final Throwable cleanup = Function.cursorClosedBestEffort(primary, keyExcludedValueFunctions);
+            if (primary == null) {
+                CairoException.rethrowCleanupFailure(cleanup);
+            }
+        }
         cursor.of(pageFrameCursor, executionContext);
         return cursor;
     }

@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.table;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameCursor;
@@ -148,8 +149,10 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
         final boolean isOpen = frameCursor != null;
         rowCursor = Misc.free(rowCursor);
         super.close();
-        if (filter != null && isOpen) {
-            filter.cursorClosed();
+        if (isOpen) {
+            Throwable failure = Function.cursorClosedBestEffort(null, filter);
+            failure = rowCursorFactory.cursorClosed(failure);
+            CairoException.rethrowCleanupFailure(failure);
         }
     }
 

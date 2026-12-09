@@ -33,6 +33,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.datetime.TimeZoneRules;
+import org.jetbrains.annotations.Nullable;
 
 import java.io.Closeable;
 
@@ -119,6 +120,13 @@ public abstract class AbstractSampleByCursor implements NoRandomAccessRecordCurs
      */
     protected long calendarBucket(long timestamp) {
         return timestampSampler.roundFromAnchor(gridAnchor, timestamp);
+    }
+
+    protected Throwable cursorClosedTemporalFunctions(@Nullable Throwable failure) {
+        failure = Function.cursorClosedBestEffort(failure, timezoneNameFunc);
+        failure = Function.cursorClosedBestEffort(failure, offsetFunc);
+        failure = Function.cursorClosedBestEffort(failure, sampleFromFunc);
+        return Function.cursorClosedBestEffort(failure, sampleToFunc);
     }
 
     // The grid line timestamp_floor_utc anchors at: FROM plus OFFSET.

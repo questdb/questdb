@@ -111,17 +111,13 @@ public abstract class AbstractNoRecordSampleByCursor extends AbstractSampleByCur
         baseCursor = Misc.free(baseCursor);
         Misc.free(allocator);
         Misc.clearObjList(groupByFunctions);
-        Function.cursorClosed(recordFunctions);
         circuitBreaker = null;
         // the factory closes the cursor once more when it closes, so only the first close after
         // of() releases what the functions' init() built
         if (isFunctionsInitialized) {
             isFunctionsInitialized = false;
             Throwable failure = Function.cursorClosedBestEffort(null, recordFunctions);
-            failure = Function.cursorClosedBestEffort(failure, timezoneNameFunc);
-            failure = Function.cursorClosedBestEffort(failure, offsetFunc);
-            failure = Function.cursorClosedBestEffort(failure, sampleFromFunc);
-            failure = Function.cursorClosedBestEffort(failure, sampleToFunc);
+            failure = cursorClosedTemporalFunctions(failure);
             CairoException.rethrowCleanupFailure(failure);
         }
     }

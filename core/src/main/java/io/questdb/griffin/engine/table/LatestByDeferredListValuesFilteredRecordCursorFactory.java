@@ -156,13 +156,24 @@ public class LatestByDeferredListValuesFilteredRecordCursorFactory extends Abstr
         final StaticSymbolTable symbolTable = pageFrameCursor.getSymbolTable(columnIndex);
         for (int i = 0, n = functions.size(); i < n; i++) {
             final Function function = functions.getQuick(i);
-            function.init(pageFrameCursor, executionContext);
-            final int key = symbolTable.keyOf(function.getStrA(null), keyCache.getQuick(i));
-            keyCache.setQuick(i, key);
-            if (key != SymbolTable.VALUE_NOT_FOUND
-                    && (isNullKeyKept || key != SymbolTable.VALUE_IS_NULL || symbolTable.containsNullValue())
-                    && (excludedKeys == null || excludedKeys.excludes(key))) {
-                keys.add(key);
+            Throwable primary = null;
+            try {
+                function.init(pageFrameCursor, executionContext);
+                final int key = symbolTable.keyOf(function.getStrA(null), keyCache.getQuick(i));
+                keyCache.setQuick(i, key);
+                if (key != SymbolTable.VALUE_NOT_FOUND
+                        && (isNullKeyKept || key != SymbolTable.VALUE_IS_NULL || symbolTable.containsNullValue())
+                        && (excludedKeys == null || excludedKeys.excludes(key))) {
+                    keys.add(key);
+                }
+            } catch (Throwable th) {
+                primary = th;
+                throw th;
+            } finally {
+                final Throwable cleanup = Function.cursorClosedBestEffort(primary, function);
+                if (primary == null) {
+                    CairoException.rethrowCleanupFailure(cleanup);
+                }
             }
         }
     }

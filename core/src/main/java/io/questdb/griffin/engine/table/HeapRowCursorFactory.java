@@ -34,6 +34,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 import java.util.concurrent.atomic.AtomicLong;
@@ -80,6 +81,11 @@ public class HeapRowCursorFactory implements RowCursorFactory {
         // and this call is a no-op.
         Misc.freeObjListAndClear(cursors);
         Misc.free(cursor);
+    }
+
+    @Override
+    public @Nullable Throwable cursorClosed(@Nullable Throwable failure) {
+        return RowCursorFactory.cursorClosedBestEffort(failure, cursorFactories);
     }
 
     @Override

@@ -63,6 +63,11 @@ public class SequentialRowCursorFactory implements RowCursorFactory {
     }
 
     @Override
+    public @Nullable Throwable cursorClosed(@Nullable Throwable failure) {
+        return RowCursorFactory.cursorClosedBestEffort(failure, cursorFactories);
+    }
+
+    @Override
     public RowCursor getCursor(PageFrame pageFrame, PageFrameMemory pageFrameMemory) {
         return getCursor(pageFrame, pageFrameMemory, 0, cursorFactoriesIdx[0]);
     }

@@ -26,6 +26,7 @@ package io.questdb.griffin.engine.functions.window;
 
 import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.RecordSink;
@@ -232,6 +233,17 @@ public class PercentileDiscLongWindowFunctionFactory extends AbstractWindowFunct
         }
 
         @Override
+        public void cursorClosed() {
+            Throwable failure = null;
+            try {
+                super.cursorClosed();
+            } catch (Throwable th) {
+                failure = th;
+            }
+            CairoException.rethrowCleanupFailure(Function.cursorClosedBestEffort(failure, percentileFunc));
+        }
+
+        @Override
         public long getLong(Record rec) {
             return result;
         }
@@ -402,6 +414,17 @@ public class PercentileDiscLongWindowFunctionFactory extends AbstractWindowFunct
             super.close();
             Misc.free(percentileFunc);
             Misc.free(listMemory);
+        }
+
+        @Override
+        public void cursorClosed() {
+            Throwable failure = null;
+            try {
+                super.cursorClosed();
+            } catch (Throwable th) {
+                failure = th;
+            }
+            CairoException.rethrowCleanupFailure(Function.cursorClosedBestEffort(failure, percentileFunc));
         }
 
         @Override

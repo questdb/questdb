@@ -166,7 +166,8 @@ public class GroupingSetsRecordCursorFactory extends AbstractRecordCursorFactory
         try {
             Function.init(recordFunctions, baseCursor, executionContext, null);
         } catch (Throwable th) {
-            baseCursor.close();
+            Function.cursorClosedBestEffort(th, recordFunctions);
+            Misc.free(baseCursor, th);
             throw th;
         }
 
@@ -339,7 +340,14 @@ public class GroupingSetsRecordCursorFactory extends AbstractRecordCursorFactory
                 }
                 Misc.free(allocator);
                 Misc.clearObjList(groupByFunctions);
-                super.close();
+                Throwable failure = null;
+                try {
+                    super.close();
+                } catch (Throwable th) {
+                    failure = th;
+                }
+                failure = Function.cursorClosedBestEffort(failure, keyFunctions);
+                CairoException.rethrowCleanupFailure(failure);
             }
         }
 
