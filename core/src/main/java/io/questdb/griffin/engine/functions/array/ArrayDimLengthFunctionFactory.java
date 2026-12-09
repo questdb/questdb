@@ -64,7 +64,7 @@ public class ArrayDimLengthFunctionFactory implements FunctionFactory {
         final BoundExpression dimArg = args.getQuick(1);
         final int dimArgPos = argPositions.getQuick(1);
         if (dimArg instanceof ConstantExpression dimConst) {
-            final int dim = dimConst.getDataType() == ColumnType.NULL ? Numbers.INT_NULL : dimConst.getIntValue();
+            final int dim = dimConst.getInt();
             if (dim == Numbers.INT_NULL) {
                 return bindContext.nullConstant(ColumnType.INT, position);
             }

@@ -55,7 +55,7 @@ public class RoundDownDoubleFunctionFactory implements FunctionFactory {
             BindCallContext bindContext
     ) {
         if (args.getQuick(1) instanceof ConstantExpression scale) {
-            final int scaleValue = scale.getDataType() == ColumnType.NULL ? Numbers.INT_NULL : scale.getIntValue();
+            final int scaleValue = scale.getInt();
             if (isNullScale(scaleValue)) {
                 return bindContext.nullConstant(ColumnType.DOUBLE, position);
             }

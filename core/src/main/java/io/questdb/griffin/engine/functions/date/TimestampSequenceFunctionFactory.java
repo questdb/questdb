@@ -58,9 +58,7 @@ public class TimestampSequenceFunctionFactory implements FunctionFactory {
             BindCallContext bindContext
     ) {
         if (args.getQuick(0) instanceof ConstantExpression c
-                && (c.getDataType() == ColumnType.NULL
-                || c.getDataType() == ColumnType.INT && c.getIntValue() == Numbers.INT_NULL
-                || MicrosTimestampDriver.INSTANCE.from(c.getLongValue(), c.getDataType()) == Numbers.LONG_NULL)) {
+                && MicrosTimestampDriver.INSTANCE.from(c.getLong(), ColumnType.getTimestampType(c.getDataType())) == Numbers.LONG_NULL) {
             return bindContext.nullConstant(ColumnType.TIMESTAMP_MICRO, position);
         }
         return null;

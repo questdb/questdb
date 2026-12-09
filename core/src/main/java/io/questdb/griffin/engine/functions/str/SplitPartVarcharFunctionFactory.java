@@ -61,7 +61,7 @@ public class SplitPartVarcharFunctionFactory implements FunctionFactory {
         final BoundExpression indexArg = args.getQuick(2);
         final int indexPosition = argPositions.getQuick(2);
         if (indexArg instanceof ConstantExpression indexConst) {
-            final int index = indexConst.getIntValue();
+            final int index = indexConst.getInt();
             if (index == Numbers.INT_NULL) {
                 return bindContext.nullConstant(ColumnType.VARCHAR, position);
             }

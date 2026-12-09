@@ -55,7 +55,7 @@ public class CancelQueryFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) throws SqlException {
-        if (args.getQuick(0) instanceof ConstantExpression c && c.getLongValue() < 0) {
+        if (args.getQuick(0) instanceof ConstantExpression c && c.getLong() < 0) {
             throw SqlException.$(argPositions.getQuick(0), "non-negative integer literal expected as query id");
         }
         return null;

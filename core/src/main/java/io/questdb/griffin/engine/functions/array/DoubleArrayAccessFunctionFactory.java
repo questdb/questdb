@@ -27,7 +27,6 @@ package io.questdb.griffin.engine.functions.array;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
-import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.arr.DerivedArrayView;
 import io.questdb.cairo.sql.ArrayFunction;
@@ -78,7 +77,7 @@ public class DoubleArrayAccessFunctionFactory implements FunctionFactory {
                     indexArgsAreConstant = false;
                     break;
                 }
-                if (asLong(constant) == Numbers.LONG_NULL) {
+                if (constant.getLong() == Numbers.LONG_NULL) {
                     hasNullIndex = true;
                 }
             }
@@ -220,24 +219,6 @@ public class DoubleArrayAccessFunctionFactory implements FunctionFactory {
         return validateBoundAndResolveType(args, argPositions, bindContext);
     }
 
-    private static long asLong(ConstantExpression expr) {
-        return switch (ColumnType.tagOf(expr.getDataType())) {
-            case ColumnType.NULL -> Numbers.LONG_NULL;
-            case ColumnType.BYTE -> expr.getByteValue();
-            case ColumnType.SHORT -> expr.getShortValue();
-            case ColumnType.CHAR -> {
-                final char c = expr.getCharValue();
-                final int v = c - '0';
-                if (v > -1 && v < 10) {
-                    yield v;
-                }
-                throw ImplicitCastException.inconvertibleValue(c, ColumnType.CHAR, ColumnType.LONG);
-            }
-            case ColumnType.INT -> Numbers.intToLong(expr.getIntValue());
-            default -> expr.getLongValue();
-        };
-    }
-
     private static void validateBoundIndexArgs(ObjList<BoundExpression> args, IntList argPositions) throws SqlException {
         for (int i = 1, n = args.size(); i < n; i++) {
             final BoundExpression arg = args.getQuick(i);
@@ -260,7 +241,7 @@ public class DoubleArrayAccessFunctionFactory implements FunctionFactory {
                             .put(']');
                 }
             } else {
-                final long indexLong = asLong(constant);
+                final long indexLong = constant.getLong();
                 if (indexLong == Numbers.LONG_NULL) {
                     continue;
                 }

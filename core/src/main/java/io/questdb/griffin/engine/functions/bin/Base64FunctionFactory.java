@@ -41,7 +41,6 @@ import io.questdb.std.BinarySequence;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
-import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import io.questdb.std.str.StringSink;
@@ -57,7 +56,7 @@ public class Base64FunctionFactory implements FunctionFactory {
             BindCallContext bindContext
     ) throws SqlException {
         if (args.getQuick(1) instanceof ConstantExpression maxLengthArg) {
-            final int maxLength = maxLengthArg.getDataType() == ColumnType.NULL ? Numbers.INT_NULL : maxLengthArg.getIntValue();
+            final int maxLength = maxLengthArg.getInt();
             if (maxLength < 1) {
                 throw SqlException.$(argPositions.getQuick(1), "maxLength has to be greater than 0");
             }

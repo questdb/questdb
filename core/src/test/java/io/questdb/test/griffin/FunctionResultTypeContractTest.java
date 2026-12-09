@@ -120,6 +120,147 @@ public class FunctionResultTypeContractTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testCharAndVarcharConstantArgumentsAtBindTime() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (d DECIMAL(10,3), x DOUBLE, l LONG, lon DOUBLE, lat DOUBLE, arr DOUBLE[], ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("INSERT INTO t VALUES (1.234m, 1.234, 42, 10.0, 20.0, ARRAY[1.0, 2.0, 3.0], '2020-01-01T00:00:00Z')");
+
+            assertQuery("SELECT round(d, '1'), floor(d, '1'), ceil(d, '1'), round_down(d, '1'), round_half_even(d, '1'), round_up(d, '1') FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            round\tfloor\tceil\tround_down\tround_half_even\tround_up
+                            1.2\t1.2\t1.3\t1.2\t1.2\t1.3
+                            """);
+
+            assertQuery("SELECT round(x, '1') = round(x, 1) r, round_down(x, '1') = round_down(x, 1) rd, "
+                    + "round_half_even(x, '1') = round_half_even(x, 1) rhe, round_up(x, '1') = round_up(x, 1) ru FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            r\trd\trhe\tru
+                            true\ttrue\ttrue\ttrue
+                            """);
+
+            assertQuery("SELECT datediff('d'::varchar, '2020-01-01'::timestamp, '2020-01-03'::timestamp), dateadd('d'::varchar, 1, '2020-01-01'::timestamp)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            datediff\tdateadd
+                            2\t2020-01-02T00:00:00.000000Z
+                            """);
+
+            assertQuery("SELECT make_geohash(10.0, 20.0, '5') c, make_geohash(lon, lat, '5') r FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            c\tr
+                            s\ts
+                            """);
+
+            assertQuery("SELECT avg(d, '2') FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("""
+                            avg
+                            1.23
+                            """);
+
+            assertQuery("SELECT approx_percentile(x, 0.5, '3') = approx_percentile(x, 0.5, 3) p, approx_count_distinct(l, '5') c FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("""
+                            p\tc
+                            true\t1
+                            """);
+
+            assertQuery("SELECT dim_length(arr, '1') FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            dim_length
+                            3
+                            """);
+
+            assertQuery("SELECT rnd_int('5', 10, 0) >= 5 FROM long_sequence(1)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("""
+                            column
+                            true
+                            """);
+
+            try {
+                assertQuery("SELECT round(x, 'a') FROM t").noLeakCheck().returns("");
+                Assert.fail("expected ImplicitCastException");
+            } catch (ImplicitCastException e) {
+                Assert.assertTrue(e.getMessage().contains("inconvertible value"));
+            }
+        });
+    }
+
+    @Test
+    public void testNullTypedColumnArgumentForConstantParameters() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE VIEW v_null AS (SELECT NULL u, '2020-01-01T00:00:00Z'::timestamp ts, 'abc' s, 1L l FROM long_sequence(1))");
+
+            assertExceptionNoLeakCheck(
+                    "SELECT date_trunc(u, ts) FROM (SELECT NULL u, '2020-01-01T00:00:00Z'::timestamp ts FROM long_sequence(1))",
+                    18,
+                    "invalid unit 'null'"
+            );
+            assertExceptionNoLeakCheck(
+                    "WITH cte AS (SELECT NULL u, '2020-01-01T00:00:00Z'::timestamp ts FROM long_sequence(1)) SELECT date_trunc(u, ts) FROM cte",
+                    106,
+                    "invalid unit 'null'"
+            );
+            assertExceptionNoLeakCheck(
+                    "SELECT date_trunc(u, ts) FROM v_null",
+                    18,
+                    "invalid unit 'null'"
+            );
+            assertExceptionNoLeakCheck(
+                    "SELECT timestamp_floor(u, ts) FROM v_null",
+                    23,
+                    "invalid unit 'null'"
+            );
+            assertExceptionNoLeakCheck(
+                    "SELECT approx_count_distinct(l, u) FROM v_null",
+                    7,
+                    "precision must be between 4 and 18"
+            );
+
+            assertExceptionNoLeakCheck(
+                    "SELECT to_str(ts, u) FROM v_null",
+                    18,
+                    "format must not be null"
+            );
+            assertExceptionNoLeakCheck(
+                    "SELECT to_timestamp(s, u) FROM v_null",
+                    23,
+                    "pattern is required"
+            );
+
+            assertExceptionNoLeakCheck(
+                    "SELECT glob(s, u) FROM v_null",
+                    15,
+                    "glob pattern must not be null or empty"
+            );
+
+            assertQuery("SELECT u FROM v_null")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            u
+                            null
+                            """);
+        });
+    }
+
     private static boolean accepts(int sigType, Form form) {
         if (form.tag == ColumnType.NULL) {
             return true;

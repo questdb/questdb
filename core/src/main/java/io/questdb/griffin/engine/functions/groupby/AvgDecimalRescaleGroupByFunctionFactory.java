@@ -97,7 +97,7 @@ public class AvgDecimalRescaleGroupByFunctionFactory implements AvgAggregate {
     ) throws SqlException {
         getRescaledType(
                 args.getQuick(0).getDataType(),
-                ((ConstantExpression) args.getQuick(1)).getIntValue(),
+                ((ConstantExpression) args.getQuick(1)).getInt(),
                 argPositions.getQuick(1)
         );
         return null;
@@ -126,7 +126,7 @@ public class AvgDecimalRescaleGroupByFunctionFactory implements AvgAggregate {
     ) throws SqlException {
         return getRescaledType(
                 args.getQuick(0).getDataType(),
-                ((ConstantExpression) args.getQuick(1)).getIntValue(),
+                ((ConstantExpression) args.getQuick(1)).getInt(),
                 argPositions.getQuick(1)
         );
     }

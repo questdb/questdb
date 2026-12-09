@@ -130,9 +130,7 @@ public class RoundDecimalFunctionFactory implements FunctionFactory {
         }
         final BoundExpression scaleArg = args.getQuick(1);
         if (scaleArg instanceof ConstantExpression scaleConst) {
-            final int roundingScale = scaleConst.getDataType() == ColumnType.NULL
-                    ? Numbers.INT_NULL
-                    : scaleConst.getIntValue();
+            final int roundingScale = scaleConst.getInt();
             if (roundingScale == Numbers.INT_NULL) {
                 return bindContext.nullConstant(ColumnType.getDecimalType(1, 0), position);
             }
@@ -159,9 +157,7 @@ public class RoundDecimalFunctionFactory implements FunctionFactory {
         }
         final BoundExpression scaleArg = args.getQuick(1);
         if (scaleArg instanceof ConstantExpression scaleConst) {
-            final int roundingScale = scaleConst.getDataType() == ColumnType.NULL
-                    ? Numbers.INT_NULL
-                    : scaleConst.getIntValue();
+            final int roundingScale = scaleConst.getInt();
             if (roundingScale == Numbers.INT_NULL) {
                 return ColumnType.getDecimalType(1, 0);
             }

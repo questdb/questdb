@@ -82,7 +82,7 @@ public interface ArithmeticFunctionFactory extends FunctionFactory {
         if (!isIntegerConstant || constant.isNull()) {
             return -1;
         }
-        final long value = constant.getLongValue();
+        final long value = constant.getLong();
         return switch (operation) {
             case ADD -> orderIndex;
             case SUBTRACT -> isLeftConstant ? -1 : orderIndex;

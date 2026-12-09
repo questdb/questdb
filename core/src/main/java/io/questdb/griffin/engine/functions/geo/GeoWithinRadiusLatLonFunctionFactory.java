@@ -80,9 +80,9 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
         if (args.getQuick(2) instanceof ConstantExpression centerLatExpr
                 && args.getQuick(3) instanceof ConstantExpression centerLonExpr
                 && args.getQuick(4) instanceof ConstantExpression radiusExpr) {
-            final double centerLat = GeoDistanceMetersFunctionFactory.asDouble(centerLatExpr);
-            final double centerLon = GeoDistanceMetersFunctionFactory.asDouble(centerLonExpr);
-            final double radius = GeoDistanceMetersFunctionFactory.asDouble(radiusExpr);
+            final double centerLat = centerLatExpr.getDouble();
+            final double centerLon = centerLonExpr.getDouble();
+            final double radius = radiusExpr.getDouble();
             if (Numbers.isNull(centerLat) || Numbers.isNull(centerLon) || Numbers.isNull(radius) || radius < 0) {
                 return bindContext.nextConstant().ofBoolean(false, position);
             }

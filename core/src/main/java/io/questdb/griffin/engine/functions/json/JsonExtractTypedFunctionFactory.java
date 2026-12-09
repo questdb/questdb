@@ -151,7 +151,7 @@ public class JsonExtractTypedFunctionFactory implements FunctionFactory {
 
     private static int parseTargetType(int position, BoundExpression targetTypeExpr) throws SqlException {
         if (targetTypeExpr instanceof ConstantExpression constant) {
-            final int targetType = constant.getIntValue();
+            final int targetType = constant.getInt();
             if (isIntrusivelyOptimized(ColumnType.tagOf(targetType))) {
                 return targetType;
             }

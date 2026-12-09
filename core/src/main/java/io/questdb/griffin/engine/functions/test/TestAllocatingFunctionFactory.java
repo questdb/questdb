@@ -61,7 +61,7 @@ public class TestAllocatingFunctionFactory implements FunctionFactory {
             BindCallContext bindContext
     ) throws SqlException {
         if (configuration.isDevModeEnabled()) {
-            final long bytes = ((ConstantExpression) args.getQuick(0)).getLongValue();
+            final long bytes = ((ConstantExpression) args.getQuick(0)).getLong();
             if (bytes > MAX_BYTES) {
                 throw SqlException.$(argPositions.getQuick(0), "too much to allocate: ").put(bytes);
             }

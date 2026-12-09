@@ -747,6 +747,55 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOuterJoinBuildSymbolTableIncludesNullForAsofJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (ts TIMESTAMP, k INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE b (k INT, s SYMBOL)");
+            execute("CREATE TABLE m (ts TIMESTAMP, s SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO a VALUES ('2020-01-01T00:00:00Z', 1), ('2020-01-01T00:01:00Z', 2)");
+            // b.s contains no NULL values of its own; LEFT JOIN synthesizes NULL for k = 2.
+            execute("INSERT INTO b VALUES (1, 'x')");
+            execute("INSERT INTO m VALUES ('2020-01-01T00:02:00Z', 'x'), ('2020-01-01T00:03:00Z', null)");
+            final String sql = """
+                    SELECT m.ts, m.s, g.c
+                    FROM m
+                    ASOF JOIN (
+                        (SELECT a.ts, b.s, count() c
+                         FROM a LEFT JOIN b ON a.k = b.k
+                         GROUP BY a.ts, b.s
+                         ORDER BY a.ts) TIMESTAMP(ts)
+                    ) g ON (s)
+                    """;
+            final String expected = """
+                    ts\ts\tc
+                    2020-01-01T00:02:00.000000Z\tx\t1
+                    2020-01-01T00:03:00.000000Z\t\t1
+                    """;
+            try (SqlExecutionContextImpl context = context(engine, 4)) {
+                for (boolean isFused : new boolean[]{true, false}) {
+                    context.setParallelHashJoinGroupByEnabled(isFused);
+                    try {
+                        final QueryAssertion assertion = assertQuery(sql)
+                                .withEngine(engine)
+                                .withContext(context)
+                                .timestamp("ts")
+                                .expectSize()
+                                .noRandomAccess();
+                        if (isFused) {
+                            assertion.withPlanContaining("Hash Join Group By");
+                        } else {
+                            assertion.withPlanNotContaining("Hash Join Group By");
+                        }
+                        assertion.returns(expected);
+                    } finally {
+                        context.setParallelHashJoinGroupByEnabled(true);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testLatestOnAboveJoinKeepsOrdinaryResults() throws Exception {
         assertMemoryLeak(() -> {
             createTables(false);

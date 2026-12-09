@@ -60,7 +60,7 @@ public class ApproxMedianLongGroupByFunctionFactory implements FunctionFactory {
 
     @Override
     public int getGroupByFlags(@Transient ObjList<BoundExpression> args, BindCallContext bindContext) {
-        if (args.getQuick(1) instanceof ConstantExpression c && c.getIntValue() > 2) {
+        if (args.getQuick(1) instanceof ConstantExpression c && c.getInt() > 2) {
             return BoundExpression.SCALAR_STATE | BoundExpression.NO_PARALLELISM;
         }
         return BoundExpression.SCALAR_STATE;

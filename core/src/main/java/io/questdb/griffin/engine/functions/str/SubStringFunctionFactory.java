@@ -59,12 +59,12 @@ public class SubStringFunctionFactory implements FunctionFactory {
         final BoundExpression startArg = args.getQuick(1);
         final BoundExpression lenArg = args.getQuick(2);
         if (strArg instanceof ConstantExpression s && s.isNull()
-                || startArg instanceof ConstantExpression st && st.getIntValue() == Numbers.INT_NULL
-                || lenArg instanceof ConstantExpression l && l.getIntValue() == Numbers.INT_NULL) {
+                || startArg instanceof ConstantExpression st && st.getInt() == Numbers.INT_NULL
+                || lenArg instanceof ConstantExpression l && l.getInt() == Numbers.INT_NULL) {
             return bindContext.nullConstant(ColumnType.STRING, position);
         }
         if (lenArg instanceof ConstantExpression l) {
-            final int len = l.getIntValue();
+            final int len = l.getInt();
             if (len < 0) {
                 throw SqlException.$(position, "negative substring length is not allowed");
             }

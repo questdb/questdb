@@ -76,10 +76,10 @@ public class WithinBoxFunctionFactory implements FunctionFactory {
                 && args.getQuick(3) instanceof ConstantExpression minYExpr
                 && args.getQuick(4) instanceof ConstantExpression maxXExpr
                 && args.getQuick(5) instanceof ConstantExpression maxYExpr) {
-            final double minX = GeoDistanceMetersFunctionFactory.asDouble(minXExpr);
-            final double minY = GeoDistanceMetersFunctionFactory.asDouble(minYExpr);
-            final double maxX = GeoDistanceMetersFunctionFactory.asDouble(maxXExpr);
-            final double maxY = GeoDistanceMetersFunctionFactory.asDouble(maxYExpr);
+            final double minX = minXExpr.getDouble();
+            final double minY = minYExpr.getDouble();
+            final double maxX = maxXExpr.getDouble();
+            final double maxY = maxYExpr.getDouble();
             if (Numbers.isNull(minX) || Numbers.isNull(minY) || Numbers.isNull(maxX) || Numbers.isNull(maxY)
                     || minX > maxX || minY > maxY) {
                 return bindContext.nextConstant().ofBoolean(false, position);

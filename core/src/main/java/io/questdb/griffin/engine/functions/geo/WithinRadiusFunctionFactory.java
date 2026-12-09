@@ -74,9 +74,9 @@ public class WithinRadiusFunctionFactory implements FunctionFactory {
         if (args.getQuick(2) instanceof ConstantExpression centerXExpr
                 && args.getQuick(3) instanceof ConstantExpression centerYExpr
                 && args.getQuick(4) instanceof ConstantExpression radiusExpr) {
-            final double centerX = GeoDistanceMetersFunctionFactory.asDouble(centerXExpr);
-            final double centerY = GeoDistanceMetersFunctionFactory.asDouble(centerYExpr);
-            final double radius = GeoDistanceMetersFunctionFactory.asDouble(radiusExpr);
+            final double centerX = centerXExpr.getDouble();
+            final double centerY = centerYExpr.getDouble();
+            final double radius = radiusExpr.getDouble();
             if (Numbers.isNull(centerX) || Numbers.isNull(centerY) || Numbers.isNull(radius) || radius < 0) {
                 return bindContext.nextConstant().ofBoolean(false, position);
             }

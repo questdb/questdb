@@ -66,7 +66,7 @@ public class SplitPartCharFunctionFactory implements FunctionFactory {
                 return bindContext.nullConstant(ColumnType.STRING, position);
             }
             if (indexArg instanceof ConstantExpression indexConst) {
-                final int index = indexConst.getIntValue();
+                final int index = indexConst.getInt();
                 if (index == Numbers.INT_NULL) {
                     return bindContext.nullConstant(ColumnType.STRING, position);
                 }
@@ -77,7 +77,7 @@ public class SplitPartCharFunctionFactory implements FunctionFactory {
             return null;
         }
         if (indexArg instanceof ConstantExpression indexConst) {
-            final int index = indexConst.getIntValue();
+            final int index = indexConst.getInt();
             if (index == Numbers.INT_NULL) {
                 return bindContext.nullConstant(ColumnType.STRING, position);
             }

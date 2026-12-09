@@ -183,12 +183,7 @@ public class BuildArrayFunctionFactory implements FunctionFactory {
         if (!(nArraysArg instanceof ConstantExpression nArraysConst)) {
             throw SqlException.$(nArraysPos, "nArrays must be a constant");
         }
-        final long nArraysLong = switch (ColumnType.tagOf(nArraysType)) {
-            case ColumnType.BYTE -> nArraysConst.getByteValue();
-            case ColumnType.SHORT -> nArraysConst.getShortValue();
-            case ColumnType.INT -> Numbers.intToLong(nArraysConst.getIntValue());
-            default -> nArraysConst.getLongValue();
-        };
+        final long nArraysLong = nArraysConst.getLong();
         if (nArraysLong < 1 || nArraysLong > ArrayView.DIM_MAX_LEN) {
             throw SqlException.$(nArraysPos, "nArrays out of range [nArrays=").put(nArraysLong)
                     .put(", max=").put(ArrayView.DIM_MAX_LEN).put(']');

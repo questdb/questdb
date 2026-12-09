@@ -79,7 +79,7 @@ public class TimestampAddWithTimezoneFunctionFactory implements FunctionFactory,
             if (ColumnType.getTimestampDriver(timestampType).getAddMethod(period) == null) {
                 throw SqlException.$(argPositions.getQuick(0), "invalid time period [unit=").put(period).put(']');
             }
-            if (args.getQuick(1) instanceof ConstantExpression strideConst && strideConst.getIntValue() == Numbers.INT_NULL) {
+            if (args.getQuick(1) instanceof ConstantExpression strideConst && strideConst.getInt() == Numbers.INT_NULL) {
                 throw SqlException.$(argPositions.getQuick(1), "`null` is not a valid stride");
             }
         }

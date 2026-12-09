@@ -76,8 +76,8 @@ public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
             BindCallContext bindContext
     ) throws SqlException {
         if (args.getQuick(0) instanceof ConstantExpression lat1Expr && args.getQuick(1) instanceof ConstantExpression lon1Expr) {
-            final double lat1 = asDouble(lat1Expr);
-            final double lon1 = asDouble(lon1Expr);
+            final double lat1 = lat1Expr.getDouble();
+            final double lon1 = lon1Expr.getDouble();
             if (Numbers.isNull(lat1) || Numbers.isNull(lon1)) {
                 return bindContext.nextConstant().ofDouble(Double.NaN, position);
             }
@@ -161,21 +161,6 @@ public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
                 lat1Func, lon1Func, lat2Func, lon2Func,
                 lat1Pos, lon1Pos, lat2Pos, lon2Pos
         );
-    }
-
-    static double asDouble(ConstantExpression expr) {
-        return switch (ColumnType.tagOf(expr.getDataType())) {
-            case ColumnType.NULL -> Double.NaN;
-            case ColumnType.BYTE -> expr.getByteValue();
-            case ColumnType.SHORT -> expr.getShortValue();
-            case ColumnType.INT -> Numbers.intToDouble(expr.getIntValue());
-            case ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP -> {
-                final long v = expr.getLongValue();
-                yield v != Numbers.LONG_NULL ? v : Double.NaN;
-            }
-            case ColumnType.FLOAT -> expr.getFloatValue();
-            default -> expr.getDoubleValue();
-        };
     }
 
     // an argument the function reads once per execution, constant or runtime constant

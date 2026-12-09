@@ -1632,8 +1632,13 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         final IntList positions = count > 0 ? callPositions : null;
         if (count > 0) {
             for (int i = 0; i < count; i++) {
-                if (arguments.getQuick(i) instanceof FunctionExpression call && call.isAggregate()) {
+                final BoundExpression arg = arguments.getQuick(i);
+                if (arg instanceof FunctionExpression call && call.isAggregate()) {
                     throw SqlException.position(callPositions.getQuick(i)).put("Aggregate function cannot be passed as an argument");
+                }
+                if (arg instanceof ColumnExpression column && ColumnType.isNull(column.getDataType())) {
+                    foldedReferences.add(foldedReference(column.getColumnId(), column.getPosition()));
+                    arguments.setQuick(i, ctx.planNodes.constants.next().ofNull(column.getPosition()));
                 }
             }
             temporalLiteralBinder.typeTimestampComparedOperands(name, frame.executionContext);

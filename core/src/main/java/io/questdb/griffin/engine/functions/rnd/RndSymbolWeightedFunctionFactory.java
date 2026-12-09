@@ -35,7 +35,6 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
@@ -89,10 +88,8 @@ public class RndSymbolWeightedFunctionFactory implements FunctionFactory {
             }
             final double weight = switch (ColumnType.tagOf(weightConst.getDataType())) {
                 case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG, ColumnType.FLOAT,
-                     ColumnType.DOUBLE, ColumnType.NULL -> SharedRandom.asDouble(weightConst);
-                case ColumnType.CHAR -> SharedRandom.castCharToDouble(weightConst.getCharValue());
-                case ColumnType.STRING -> SqlUtil.implicitCastStrAsDouble(weightConst.getStrValue());
-                case ColumnType.VARCHAR -> SqlUtil.implicitCastVarcharAsDouble(weightConst.getVarcharValue());
+                     ColumnType.DOUBLE, ColumnType.NULL, ColumnType.CHAR, ColumnType.STRING, ColumnType.VARCHAR ->
+                        weightConst.getDouble();
                 default -> throw SqlException.$(argPositions.getQuick(weightIdx), "numeric weight expected");
             };
             if (weight < 0 || Double.isNaN(weight)) {

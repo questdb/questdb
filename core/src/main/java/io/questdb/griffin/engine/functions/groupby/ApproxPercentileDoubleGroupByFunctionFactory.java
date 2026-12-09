@@ -47,7 +47,7 @@ public class ApproxPercentileDoubleGroupByFunctionFactory implements FunctionFac
         if (!precisionExpr.isConstant()) {
             throw SqlException.$(precisionPos, "precision must be a constant");
         }
-        final int precision = ((ConstantExpression) precisionExpr).getIntValue();
+        final int precision = ((ConstantExpression) precisionExpr).getInt();
         if (precision < 0 || precision > 5) {
             throw SqlException.$(precisionPos, "precision must be between 0 and 5");
         }

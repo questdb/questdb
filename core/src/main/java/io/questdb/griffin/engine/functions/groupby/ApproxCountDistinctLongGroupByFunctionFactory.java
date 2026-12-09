@@ -53,7 +53,7 @@ public class ApproxCountDistinctLongGroupByFunctionFactory implements CountDisti
         if (!precisionExpr.isConstant()) {
             throw SqlException.$(argPositions.getQuick(1), "precision must be a constant");
         }
-        final int precision = ((ConstantExpression) precisionExpr).getIntValue();
+        final int precision = ((ConstantExpression) precisionExpr).getInt();
         if (precision < 4 || precision > 18) {
             throw SqlException.$(position, "precision must be between 4 and 18");
         }

@@ -58,7 +58,7 @@ public class LeftVarcharFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) {
-        if (args.getQuick(1) instanceof ConstantExpression c && c.getIntValue() == Numbers.INT_NULL) {
+        if (args.getQuick(1) instanceof ConstantExpression c && c.getInt() == Numbers.INT_NULL) {
             return bindContext.nullConstant(ColumnType.VARCHAR, position);
         }
         return null;

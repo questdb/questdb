@@ -53,9 +53,7 @@ public class TimestampSequenceNanoFunctionFactory implements FunctionFactory {
             BindCallContext bindContext
     ) {
         if (args.getQuick(0) instanceof ConstantExpression c
-                && (c.getDataType() == ColumnType.NULL
-                || c.getDataType() == ColumnType.INT && c.getIntValue() == Numbers.INT_NULL
-                || NanosTimestampDriver.INSTANCE.from(c.getLongValue(), c.getDataType()) == Numbers.LONG_NULL)) {
+                && NanosTimestampDriver.INSTANCE.from(c.getLong(), ColumnType.getTimestampType(c.getDataType())) == Numbers.LONG_NULL) {
             return bindContext.nullConstant(ColumnType.TIMESTAMP_NANO, position);
         }
         return null;

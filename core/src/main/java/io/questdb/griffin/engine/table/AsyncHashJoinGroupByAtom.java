@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
@@ -276,7 +277,7 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
                                 ? new SymbolKeyTranslatingRecord(metadata.getProbeColumnCount(), symbolKeyProbeColumns)
                                 : null,
                         hasSymbolKey && !isKeyStaged ? new SymbolKeyTranslator.View() : null,
-                        metadata.getProbeColumnCount(), payloadBuildColumns);
+                        metadata.getProbeColumnCount(), payloadBuildColumns, isOuter);
                 if (!functions.isKeyed()) {
                     slot.value = new SimpleMapValue(functions.getValueTypes().getColumnCount());
                 }
@@ -1336,6 +1337,8 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
         // The table of each build payload column that a function of this slot resolved, by payload
         // column; a slot's functions and its probe's reader each read through tables of their own.
         private final ObjList<SymbolTable> buildSymbolTables = new ObjList<>();
+        // Outer joins synthesize NULL for unmatched build rows, so build symbol tables include NULL.
+        private final boolean isOuter;
         // Build scan column of each payload column, in payload order; shared by every slot.
         private final IntList payloadBuildColumns;
         // Columns of the joined record that belong to the probe input; payload columns follow them.
@@ -1363,7 +1366,8 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
                 @Nullable SymbolKeyTranslatingRecord probeKeyRecord,
                 @Nullable SymbolKeyTranslator.View symbolKeyView,
                 int probeColumnCount,
-                IntList payloadBuildColumns
+                IntList payloadBuildColumns,
+                boolean isOuter
         ) {
             this.joinedRecord = joinedRecord;
             this.probeKeySink = probeKeySink;
@@ -1373,6 +1377,7 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
             this.symbolKeyView = symbolKeyView;
             this.probeColumnCount = probeColumnCount;
             this.payloadBuildColumns = payloadBuildColumns;
+            this.isOuter = isOuter;
             if (probeKeyRecord != null) {
                 probeKeyRecord.of(probeRecord);
             }
@@ -1415,6 +1420,9 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
             SymbolTable symbolTable = buildSymbolTables.getQuiet(payloadColumn);
             if (symbolTable == null) {
                 symbolTable = buildSymbols.newSymbolTable(payloadBuildColumns.getQuick(payloadColumn));
+                if (isOuter) {
+                    symbolTable = NullIncludingSymbolTable.wrapOwned(symbolTable);
+                }
                 buildSymbolTables.extendAndSet(payloadColumn, symbolTable);
             }
             return symbolTable;
@@ -1422,9 +1430,11 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
 
         @Override
         public SymbolTable newSymbolTable(int columnIndex) {
-            return columnIndex < probeColumnCount
-                    ? probeRecord.newSymbolTable(columnIndex)
-                    : buildSymbols.newSymbolTable(payloadBuildColumns.getQuick(columnIndex - probeColumnCount));
+            if (columnIndex < probeColumnCount) {
+                return probeRecord.newSymbolTable(columnIndex);
+            }
+            final SymbolTable symbolTable = buildSymbols.newSymbolTable(payloadBuildColumns.getQuick(columnIndex - probeColumnCount));
+            return isOuter ? NullIncludingSymbolTable.wrapOwned(symbolTable) : symbolTable;
         }
 
         /**

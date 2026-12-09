@@ -28,7 +28,6 @@ import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypes;
-import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
@@ -39,7 +38,6 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.model.WindowExpression;
@@ -143,57 +141,19 @@ public abstract class AbstractWindowFunctionFactory implements FunctionFactory {
     }
 
     static double constantAsDouble(ConstantExpression constant) {
-        return switch (ColumnType.tagOf(constant.getDataType())) {
-            case ColumnType.BYTE -> constant.getByteValue();
-            case ColumnType.SHORT -> constant.getShortValue();
-            case ColumnType.INT -> Numbers.intToDouble(constant.getIntValue());
-            case ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP -> {
-                final long val = constant.getLongValue();
-                yield val != Numbers.LONG_NULL ? val : Double.NaN;
-            }
-            case ColumnType.FLOAT -> constant.getFloatValue();
-            case ColumnType.DOUBLE -> constant.getDoubleValue();
-            case ColumnType.NULL -> Double.NaN;
-            case ColumnType.CHAR -> castCharToNumber(constant.getCharValue(), ColumnType.DOUBLE);
-            case ColumnType.STRING, ColumnType.SYMBOL -> SqlUtil.implicitCastStrAsDouble(constant.getStrValue());
-            case ColumnType.VARCHAR -> SqlUtil.implicitCastVarcharAsDouble(constant.getVarcharValue());
-            default -> throw new UnsupportedOperationException();
-        };
+        return constant.getDouble();
     }
 
     static int constantAsInt(ConstantExpression constant) {
-        return switch (ColumnType.tagOf(constant.getDataType())) {
-            case ColumnType.BYTE -> constant.getByteValue();
-            case ColumnType.SHORT -> constant.getShortValue();
-            case ColumnType.INT -> constant.getIntValue();
-            case ColumnType.NULL -> Numbers.INT_NULL;
-            case ColumnType.CHAR -> castCharToNumber(constant.getCharValue(), ColumnType.INT);
-            case ColumnType.STRING, ColumnType.SYMBOL -> SqlUtil.implicitCastStrAsInt(constant.getStrValue());
-            case ColumnType.VARCHAR -> SqlUtil.implicitCastVarcharAsInt(constant.getVarcharValue());
-            default -> throw new UnsupportedOperationException();
-        };
+        return constant.getInt();
     }
 
     static long constantAsLong(ConstantExpression constant) {
-        return switch (ColumnType.tagOf(constant.getDataType())) {
-            case ColumnType.BYTE -> constant.getByteValue();
-            case ColumnType.SHORT -> constant.getShortValue();
-            case ColumnType.INT -> Numbers.intToLong(constant.getIntValue());
-            case ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP -> constant.getLongValue();
-            case ColumnType.NULL -> Numbers.LONG_NULL;
-            case ColumnType.CHAR -> castCharToNumber(constant.getCharValue(), ColumnType.LONG);
-            case ColumnType.STRING, ColumnType.SYMBOL -> SqlUtil.implicitCastStrAsLong(constant.getStrValue());
-            case ColumnType.VARCHAR -> SqlUtil.implicitCastVarcharAsLong(constant.getVarcharValue());
-            default -> throw new UnsupportedOperationException();
-        };
+        return constant.getLong();
     }
 
     static @Nullable CharSequence constantAsStr(ConstantExpression constant) {
-        return switch (ColumnType.tagOf(constant.getDataType())) {
-            case ColumnType.NULL -> null;
-            case ColumnType.CHAR -> constant.getCharValue() == 0 ? null : constant.getChars();
-            default -> constant.getStr();
-        };
+        return constant.getStr();
     }
 
     static boolean isNullConstant(BoundExpression expr) {
@@ -211,14 +171,6 @@ public abstract class AbstractWindowFunctionFactory implements FunctionFactory {
             throw SqlException.$(pos, message);
         }
         return argType;
-    }
-
-    private static byte castCharToNumber(char c, int toType) {
-        final int v = c - '0';
-        if (v > -1 && v < 10) {
-            return (byte) v;
-        }
-        throw ImplicitCastException.inconvertibleValue(c, ColumnType.CHAR, toType);
     }
 
     // Snapshots the partition key types. The code generator hands out a reusable buffer it clears and

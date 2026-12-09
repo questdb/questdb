@@ -91,9 +91,7 @@ public class PivotSnapFunctionFactory implements FunctionFactory {
             index.clear();
             for (int i = 1, n = args.size(); i < n; i++) {
                 final ConstantExpression c = (ConstantExpression) args.getQuick(i);
-                final double value = ColumnType.tagOf(c.getDataType()) == ColumnType.FLOAT
-                        ? c.getFloatValue()
-                        : c.getDoubleValue();
+                final double value = c.getDouble();
                 if (Numbers.isNull(value) || index.indexOf(value) > -1) {
                     continue;
                 }
