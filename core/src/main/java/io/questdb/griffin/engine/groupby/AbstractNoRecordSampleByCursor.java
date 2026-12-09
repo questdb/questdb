@@ -77,6 +77,8 @@ public abstract class AbstractNoRecordSampleByCursor extends AbstractSampleByCur
     protected long sampleLocalEpoch;
     protected long topTzOffset;
     private boolean areTimestampsInitialized;
+    // True from of() until close() releases what the functions' init() built
+    private boolean isFunctionsInitialized;
     private boolean isNotKeyedLoopInitialized;
     // true when code generation converted to UTC a bound that this cursor reads and that is a runtime constant, such
     // as an expression over now() or current_user(): FROM, or TO for the FILL(NULL) and FILL(value) cursor, see of()
@@ -160,6 +162,17 @@ public abstract class AbstractNoRecordSampleByCursor extends AbstractSampleByCur
         Misc.free(allocator);
         Misc.clearObjList(groupByFunctions);
         circuitBreaker = null;
+        // the factory closes the cursor once more when it closes, so only the first close after
+        // of() releases what the functions' init() built
+        if (isFunctionsInitialized) {
+            isFunctionsInitialized = false;
+            Throwable failure = Function.cursorClosedBestEffort(null, recordFunctions);
+            failure = Function.cursorClosedBestEffort(failure, timezoneNameFunc);
+            failure = Function.cursorClosedBestEffort(failure, offsetFunc);
+            failure = Function.cursorClosedBestEffort(failure, sampleFromFunc);
+            failure = Function.cursorClosedBestEffort(failure, sampleToFunc);
+            CairoException.rethrowCleanupFailure(failure);
+        }
     }
 
     @Override
@@ -173,6 +186,9 @@ public abstract class AbstractNoRecordSampleByCursor extends AbstractSampleByCur
     }
 
     public void of(RecordCursor baseCursor, SqlExecutionContext executionContext) throws SqlException {
+        // the factory initialized the record functions before of(), and of() initializes the
+        // temporal parameter functions
+        isFunctionsInitialized = true;
         this.baseCursor = baseCursor;
         baseRecord = baseCursor.getRecord();
         prevDst = Long.MIN_VALUE;

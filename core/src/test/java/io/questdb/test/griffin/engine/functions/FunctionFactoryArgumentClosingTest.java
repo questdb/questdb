@@ -37,9 +37,12 @@ import io.questdb.cairo.sql.ArrayFunction;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.FunctionExtension;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.functions.BinFunction;
 import io.questdb.griffin.engine.functions.BooleanFunction;
@@ -109,6 +112,7 @@ import java.io.Closeable;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 
 /**
@@ -117,6 +121,15 @@ import java.util.TreeMap;
  * {@link Function#close()}. When newInstance() throws or returns NULL, the test closes what args
  * holds, as FunctionParser does. When it returns a function, the test closes that function. Either
  * way, every probe must then be closed exactly once.
+ * <p>
+ * Before it closes a returned function, the test calls its {@link Function#init} and then its
+ * {@link Function#cursorClosed()}. Each must reach every non-constant probe that the function keeps,
+ * that is, every one still open when newInstance() returns: such an argument may build cursor state
+ * in init(), which it needs before it can be evaluated, and cursorClosed() releases that state. A
+ * constant keeps no cursor state, and the arguments of a {@link CursorFunction} belong to its
+ * factory, whose cursor initializes them. The probes skip the state that some functions read in
+ * their own init(), such as a symbol table, so a combination whose init() throws is not checked
+ * against the init() rule.
  * <p>
  * Each argument is tried as a column, as a runtime constant such as a bind variable, as a constant
  * with a value, as a NULL constant of its type, and as the NULL literal, which FunctionParser passes
@@ -129,14 +142,32 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
     private static final String CLOSED_ON_THROW = "closes an argument that it leaves in args, and fails";
     private static final String CLOSED_TWICE = "closes an argument more than once";
     private static final String CLOSE_THROWS = "the returned function throws from close()";
+    private static final String CURSOR_CLOSED_THROWS = "the returned function throws from cursorClosed()";
+    private static final String CURSOR_CLOSED_UNREACHED = "keeps an argument that its cursorClosed() does not reach";
     private static final String DROPPED_COLUMN = "drops a non-constant argument";
     private static final String DROPPED_CONSTANT = "drops a constant argument";
     private static final String DROPPED_ON_THROW = "takes an argument out of args without closing it, and fails";
+    private static final String INIT_UNREACHED = "keeps an argument that its init() does not reach";
     private static final int MAX_COMBINATIONS = 4096;
     private static final String NEVER_RETURNS = "throws for every combination of arguments";
+    // the probes answer init() themselves, so the functions under test find no symbol tables
+    private static final SymbolTableSource NO_SYMBOL_TABLES = new SymbolTableSource() {
+        @Override
+        public SymbolTable getSymbolTable(int columnIndex) {
+            return null;
+        }
+
+        @Override
+        public SymbolTable newSymbolTable(int columnIndex) {
+            return null;
+        }
+    };
     // signature -> why it throws for every combination of the probes
     private static final Map<String, String> NEVER_RETURNING_SIGNATURES = Map.of();
     private static final String STALE_EXEMPTION = "returns a function, but NEVER_RETURNING_SIGNATURES names it";
+    // grouping() and grouping_id() keep their arguments only to print them in the plan, and read
+    // their value from the grouping set of the row, so they never evaluate the arguments
+    private static final Set<String> UNEVALUATED_ARGUMENT_SIGNATURES = Set.of("grouping(V)", "grouping_id(V)");
     private static final int[] VAR_ARG_TYPES = {
             ColumnType.INT,
             ColumnType.LONG,
@@ -172,7 +203,6 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
     private boolean isSignatureCovered;
     private boolean isWindowOrdered;
     private boolean isWindowPartitioned;
-    private VirtualRecord partitionByRecord;
     private int skippedSignatures;
 
     @BeforeClass
@@ -188,9 +218,6 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             // the table functions find this table under the name of a STRING probe
             execute("CREATE TABLE bbb (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            final ObjList<Function> partitionByFunctions = new ObjList<>();
-            partitionByFunctions.add(IntConstant.ZERO);
-            partitionByRecord = new VirtualRecord(partitionByFunctions);
 
             final ObjList<FunctionFactoryDescriptor> descriptors = new ObjList<>();
             engine.getFunctionFactoryCache().getFactories().forEach((name, list) -> descriptors.addAll(list));
@@ -226,6 +253,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
             }
 
             @Override
+            public void cursorClosed() {
+                p.onCursorClosed();
+            }
+
+            @Override
+            public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                p.onInit();
+            }
+
+            @Override
             public boolean isRuntimeConstant() {
                 return p.isRuntimeConstant;
             }
@@ -246,6 +283,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
             }
 
             @Override
+            public void cursorClosed() {
+                p.onCursorClosed();
+            }
+
+            @Override
+            public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                p.onInit();
+            }
+
+            @Override
             public ArrayView getArray(Record rec) {
                 return array.getArray(rec);
             }
@@ -262,6 +309,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
             @Override
             public void close() {
                 p.onClose();
+            }
+
+            @Override
+            public void cursorClosed() {
+                p.onCursorClosed();
+            }
+
+            @Override
+            public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                p.onInit();
             }
 
             @Override
@@ -299,6 +356,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
             }
 
             @Override
+            public void cursorClosed() {
+                p.onCursorClosed();
+            }
+
+            @Override
+            public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                p.onInit();
+            }
+
+            @Override
             public boolean getBool(Record rec) {
                 return value;
             }
@@ -315,6 +382,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
             @Override
             public void close() {
                 p.onClose();
+            }
+
+            @Override
+            public void cursorClosed() {
+                p.onCursorClosed();
+            }
+
+            @Override
+            public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                p.onInit();
             }
         };
     }
@@ -419,6 +496,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
             public void close() {
                 p.onClose();
             }
+
+            @Override
+            public void cursorClosed() {
+                p.onCursorClosed();
+            }
+
+            @Override
+            public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                p.onInit();
+            }
         };
     }
 
@@ -428,6 +515,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
             public void close() {
                 p.onClose();
             }
+
+            @Override
+            public void cursorClosed() {
+                p.onCursorClosed();
+            }
+
+            @Override
+            public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                p.onInit();
+            }
         };
     }
 
@@ -436,6 +533,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
             @Override
             public void close() {
                 p.onClose();
+            }
+
+            @Override
+            public void cursorClosed() {
+                p.onCursorClosed();
+            }
+
+            @Override
+            public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                p.onInit();
             }
         };
     }
@@ -450,6 +557,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
             public void close() {
                 p.onClose();
             }
+
+            @Override
+            public void cursorClosed() {
+                p.onCursorClosed();
+            }
+
+            @Override
+            public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                p.onInit();
+            }
         };
     }
 
@@ -458,6 +575,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
             @Override
             public void close() {
                 p.onClose();
+            }
+
+            @Override
+            public void cursorClosed() {
+                p.onCursorClosed();
+            }
+
+            @Override
+            public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                p.onInit();
             }
         };
     }
@@ -468,6 +595,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
             public void close() {
                 p.onClose();
             }
+
+            @Override
+            public void cursorClosed() {
+                p.onCursorClosed();
+            }
+
+            @Override
+            public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                p.onInit();
+            }
         };
     }
 
@@ -476,6 +613,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
             @Override
             public void close() {
                 p.onClose();
+            }
+
+            @Override
+            public void cursorClosed() {
+                p.onCursorClosed();
+            }
+
+            @Override
+            public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                p.onInit();
             }
         };
     }
@@ -486,6 +633,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
             public void close() {
                 p.onClose();
             }
+
+            @Override
+            public void cursorClosed() {
+                p.onCursorClosed();
+            }
+
+            @Override
+            public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                p.onInit();
+            }
         };
     }
 
@@ -494,6 +651,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
             @Override
             public void close() {
                 p.onClose();
+            }
+
+            @Override
+            public void cursorClosed() {
+                p.onCursorClosed();
+            }
+
+            @Override
+            public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                p.onInit();
             }
         };
     }
@@ -504,6 +671,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
             public void close() {
                 p.onClose();
             }
+
+            @Override
+            public void cursorClosed() {
+                p.onCursorClosed();
+            }
+
+            @Override
+            public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                p.onInit();
+            }
         };
     }
 
@@ -512,6 +689,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
             @Override
             public void close() {
                 p.onClose();
+            }
+
+            @Override
+            public void cursorClosed() {
+                p.onCursorClosed();
+            }
+
+            @Override
+            public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                p.onInit();
             }
         };
     }
@@ -525,6 +712,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
             @Override
             public void close() {
                 p.onClose();
+            }
+
+            @Override
+            public void cursorClosed() {
+                p.onCursorClosed();
+            }
+
+            @Override
+            public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                p.onInit();
             }
 
             @Override
@@ -547,6 +744,14 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                 (proxy, method, methodArgs) -> {
                     if ("close".equals(method.getName()) && method.getParameterCount() == 0) {
                         p.onClose();
+                        return null;
+                    }
+                    if ("cursorClosed".equals(method.getName()) && method.getParameterCount() == 0) {
+                        p.onCursorClosed();
+                        return null;
+                    }
+                    if ("init".equals(method.getName()) && method.getParameterCount() == 2) {
+                        p.onInit();
                         return null;
                     }
                     try {
@@ -592,6 +797,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
             public void close() {
                 p.onClose();
             }
+
+            @Override
+            public void cursorClosed() {
+                p.onCursorClosed();
+            }
+
+            @Override
+            public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                p.onInit();
+            }
         };
     }
 
@@ -601,6 +816,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
             public void close() {
                 p.onClose();
             }
+
+            @Override
+            public void cursorClosed() {
+                p.onCursorClosed();
+            }
+
+            @Override
+            public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                p.onInit();
+            }
         };
     }
 
@@ -609,6 +834,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
             @Override
             public void close() {
                 p.onClose();
+            }
+
+            @Override
+            public void cursorClosed() {
+                p.onCursorClosed();
+            }
+
+            @Override
+            public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                p.onInit();
             }
         };
     }
@@ -638,6 +873,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     }
 
                     @Override
+                    public void cursorClosed() {
+                        p.onCursorClosed();
+                    }
+
+                    @Override
+                    public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                        p.onInit();
+                    }
+
+                    @Override
                     public boolean getBool(Record rec) {
                         return false;
                     }
@@ -658,6 +903,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     }
 
                     @Override
+                    public void cursorClosed() {
+                        p.onCursorClosed();
+                    }
+
+                    @Override
+                    public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                        p.onInit();
+                    }
+
+                    @Override
                     public byte getByte(Record rec) {
                         return 0;
                     }
@@ -672,6 +927,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     public void close() {
                         p.onClose();
                     }
+
+                    @Override
+                    public void cursorClosed() {
+                        p.onCursorClosed();
+                    }
+
+                    @Override
+                    public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                        p.onInit();
+                    }
                 }));
             }
             case ColumnType.SHORT -> {
@@ -679,6 +944,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     @Override
                     public void close() {
                         p.onClose();
+                    }
+
+                    @Override
+                    public void cursorClosed() {
+                        p.onCursorClosed();
+                    }
+
+                    @Override
+                    public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                        p.onInit();
                     }
 
                     @Override
@@ -696,6 +971,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     public void close() {
                         p.onClose();
                     }
+
+                    @Override
+                    public void cursorClosed() {
+                        p.onCursorClosed();
+                    }
+
+                    @Override
+                    public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                        p.onInit();
+                    }
                 }));
             }
             case ColumnType.CHAR -> {
@@ -703,6 +988,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     @Override
                     public void close() {
                         p.onClose();
+                    }
+
+                    @Override
+                    public void cursorClosed() {
+                        p.onCursorClosed();
+                    }
+
+                    @Override
+                    public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                        p.onInit();
                     }
 
                     @Override
@@ -718,6 +1013,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     @Override
                     public void close() {
                         p.onClose();
+                    }
+
+                    @Override
+                    public void cursorClosed() {
+                        p.onCursorClosed();
+                    }
+
+                    @Override
+                    public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                        p.onInit();
                     }
 
                     @Override
@@ -743,6 +1048,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     }
 
                     @Override
+                    public void cursorClosed() {
+                        p.onCursorClosed();
+                    }
+
+                    @Override
+                    public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                        p.onInit();
+                    }
+
+                    @Override
                     public long getLong(Record rec) {
                         return 0;
                     }
@@ -760,6 +1075,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     @Override
                     public void close() {
                         p.onClose();
+                    }
+
+                    @Override
+                    public void cursorClosed() {
+                        p.onCursorClosed();
+                    }
+
+                    @Override
+                    public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                        p.onInit();
                     }
 
                     @Override
@@ -783,6 +1108,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     }
 
                     @Override
+                    public void cursorClosed() {
+                        p.onCursorClosed();
+                    }
+
+                    @Override
+                    public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                        p.onInit();
+                    }
+
+                    @Override
                     public double getDouble(Record rec) {
                         return 0;
                     }
@@ -800,6 +1135,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     @Override
                     public void close() {
                         p.onClose();
+                    }
+
+                    @Override
+                    public void cursorClosed() {
+                        p.onCursorClosed();
+                    }
+
+                    @Override
+                    public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                        p.onInit();
                     }
 
                     @Override
@@ -823,6 +1168,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     }
 
                     @Override
+                    public void cursorClosed() {
+                        p.onCursorClosed();
+                    }
+
+                    @Override
+                    public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                        p.onInit();
+                    }
+
+                    @Override
                     public long getTimestamp(Record rec) {
                         return 0;
                     }
@@ -840,6 +1195,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     @Override
                     public void close() {
                         p.onClose();
+                    }
+
+                    @Override
+                    public void cursorClosed() {
+                        p.onCursorClosed();
+                    }
+
+                    @Override
+                    public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                        p.onInit();
                     }
 
                     @Override
@@ -863,6 +1228,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     }
 
                     @Override
+                    public void cursorClosed() {
+                        p.onCursorClosed();
+                    }
+
+                    @Override
+                    public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                        p.onInit();
+                    }
+
+                    @Override
                     public boolean isRuntimeConstant() {
                         return p.isRuntimeConstant;
                     }
@@ -883,6 +1258,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     }
 
                     @Override
+                    public void cursorClosed() {
+                        p.onCursorClosed();
+                    }
+
+                    @Override
+                    public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                        p.onInit();
+                    }
+
+                    @Override
                     public boolean isRuntimeConstant() {
                         return p.isRuntimeConstant;
                     }
@@ -898,6 +1283,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     }
 
                     @Override
+                    public void cursorClosed() {
+                        p.onCursorClosed();
+                    }
+
+                    @Override
+                    public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                        p.onInit();
+                    }
+
+                    @Override
                     public boolean isRuntimeConstant() {
                         return p.isRuntimeConstant;
                     }
@@ -910,6 +1305,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     @Override
                     public void close() {
                         p.onClose();
+                    }
+
+                    @Override
+                    public void cursorClosed() {
+                        p.onCursorClosed();
+                    }
+
+                    @Override
+                    public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                        p.onInit();
                     }
 
                     @Override
@@ -935,6 +1340,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     @Override
                     public void close() {
                         p.onClose();
+                    }
+
+                    @Override
+                    public void cursorClosed() {
+                        p.onCursorClosed();
+                    }
+
+                    @Override
+                    public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                        p.onInit();
                     }
 
                     @Override
@@ -967,6 +1382,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     }
 
                     @Override
+                    public void cursorClosed() {
+                        p.onCursorClosed();
+                    }
+
+                    @Override
+                    public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                        p.onInit();
+                    }
+
+                    @Override
                     public long getLong128Hi(Record rec) {
                         return 0;
                     }
@@ -990,6 +1415,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     @Override
                     public void close() {
                         p.onClose();
+                    }
+
+                    @Override
+                    public void cursorClosed() {
+                        p.onCursorClosed();
+                    }
+
+                    @Override
+                    public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                        p.onInit();
                     }
 
                     @Override
@@ -1017,6 +1452,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     }
 
                     @Override
+                    public void cursorClosed() {
+                        p.onCursorClosed();
+                    }
+
+                    @Override
+                    public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                        p.onInit();
+                    }
+
+                    @Override
                     public Interval getInterval(Record rec) {
                         return Interval.NULL;
                     }
@@ -1035,6 +1480,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     @Override
                     public void close() {
                         p.onClose();
+                    }
+
+                    @Override
+                    public void cursorClosed() {
+                        p.onCursorClosed();
+                    }
+
+                    @Override
+                    public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                        p.onInit();
                     }
 
                     @Override
@@ -1061,6 +1516,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                         public void close() {
                             p.onClose();
                         }
+
+                        @Override
+                        public void cursorClosed() {
+                            p.onCursorClosed();
+                        }
+
+                        @Override
+                        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                            p.onInit();
+                        }
                     }));
                 }
             }
@@ -1071,6 +1536,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     @Override
                     public void close() {
                         p.onClose();
+                    }
+
+                    @Override
+                    public void cursorClosed() {
+                        p.onCursorClosed();
+                    }
+
+                    @Override
+                    public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                        p.onInit();
                     }
                 }));
             }
@@ -1087,6 +1562,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
             public void close() {
                 p.onClose();
             }
+
+            @Override
+            public void cursorClosed() {
+                p.onCursorClosed();
+            }
+
+            @Override
+            public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                p.onInit();
+            }
         };
     }
 
@@ -1095,6 +1580,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
             @Override
             public void close() {
                 p.onClose();
+            }
+
+            @Override
+            public void cursorClosed() {
+                p.onCursorClosed();
+            }
+
+            @Override
+            public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                p.onInit();
             }
         };
     }
@@ -1164,8 +1659,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
             String error = null;
             try {
                 if (factory.isWindow()) {
+                    // a partitioned window function owns its PARTITION BY functions and closes them
+                    // with itself, so each one gets its own list
+                    VirtualRecord partitionByRecord = null;
+                    if (isWindowPartitioned) {
+                        final ObjList<Function> partitionByFunctions = new ObjList<>();
+                        partitionByFunctions.add(IntConstant.ZERO);
+                        partitionByRecord = new VirtualRecord(partitionByFunctions);
+                    }
                     sqlExecutionContext.configureWindowContext(
-                            isWindowPartitioned ? partitionByRecord : null,
+                            partitionByRecord,
                             isWindowPartitioned ? partitionBySink : null,
                             isWindowPartitioned ? partitionByKeyTypes : null,
                             isWindowOrdered, PageFrameRecordCursorFactory.SCAN_DIRECTION_FORWARD, -1, true,
@@ -1204,6 +1707,28 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
             args.clear();
             isSignatureCovered = true;
 
+            // the probes still open here are the ones the returned function keeps
+            final boolean[] isKept = new boolean[probes.size()];
+            for (int i = 0, n = probes.size(); i < n; i++) {
+                isKept[i] = probes.getQuick(i).closeCount == 0;
+            }
+            // the probes skip the state that some functions read in init(), such as a symbol table,
+            // so a failing init() leaves this combination unchecked for the init() rule
+            final boolean isArgumentEvaluated = !(function instanceof CursorFunction)
+                    && !UNEVALUATED_ARGUMENT_SIGNATURES.contains(factory.getSignature());
+            boolean isInitChecked = isArgumentEvaluated;
+            if (isInitChecked) {
+                try {
+                    function.init(NO_SYMBOL_TABLES, sqlExecutionContext);
+                } catch (Throwable th) {
+                    isInitChecked = false;
+                }
+            }
+            try {
+                function.cursorClosed();
+            } catch (Throwable th) {
+                addViolation(CURSOR_CLOSED_THROWS, factoryName, "cursorClosed()", call + ": " + th);
+            }
             try {
                 Misc.free(function);
             } catch (Throwable th) {
@@ -1215,6 +1740,15 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     addViolation(probe.isConstant ? DROPPED_CONSTANT : DROPPED_COLUMN, factoryName, "argument " + i, call.toString());
                 } else if (probe.closeCount > 1) {
                     addViolation(CLOSED_TWICE, factoryName, "argument " + i, call + " closes it " + probe.closeCount + " times");
+                } else if (isKept[i] && !probe.isConstant && isArgumentEvaluated) {
+                    // a constant keeps no cursor state, and a cursor function's factory keeps the
+                    // arguments, which its cursor initializes
+                    if (probe.cursorClosedCount == 0) {
+                        addViolation(CURSOR_CLOSED_UNREACHED, factoryName, "argument " + i, call.toString());
+                    }
+                    if (isInitChecked && probe.initCount == 0) {
+                        addViolation(INIT_UNREACHED, factoryName, "argument " + i, call.toString());
+                    }
                 }
             }
         } finally {
@@ -1339,6 +1873,8 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
         private final boolean isConstant;
         private final boolean isRuntimeConstant;
         private int closeCount;
+        private int cursorClosedCount;
+        private int initCount;
         private Closeable resource;
 
         private Probe(boolean isConstant, boolean isRuntimeConstant) {
@@ -1348,6 +1884,14 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
 
         private void onClose() {
             closeCount++;
+        }
+
+        private void onCursorClosed() {
+            cursorClosedCount++;
+        }
+
+        private void onInit() {
+            initCount++;
         }
 
         private <T extends Closeable> T own(T resource) {

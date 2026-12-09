@@ -220,9 +220,22 @@ public class LimitedSizeSortedLightRecordCursorFactory extends AbstractRecordCur
     }
 
     private void computeLimits(RecordCursor baseCursor, SqlExecutionContext executionContext) throws SqlException {
-        loFunction.init(baseCursor, executionContext);
-        if (hiFunction != null) {
-            hiFunction.init(baseCursor, executionContext);
+        long lo;
+        final long rawHi;
+        // computeLimits() reads the limit functions once per execution, so it releases their
+        // cursor state as soon as it has their values
+        try {
+            loFunction.init(baseCursor, executionContext);
+            if (hiFunction != null) {
+                hiFunction.init(baseCursor, executionContext);
+            }
+            lo = loFunction.getLong(null);
+            rawHi = hiFunction != null ? hiFunction.getLong(null) : 0;
+        } finally {
+            loFunction.cursorClosed();
+            if (hiFunction != null) {
+                hiFunction.cursorClosed();
+            }
         }
 
         this.skipFirst = 0;
@@ -230,7 +243,6 @@ public class LimitedSizeSortedLightRecordCursorFactory extends AbstractRecordCur
         this.limit = 0;
         this.isFirstN = false;
 
-        long lo = loFunction.getLong(null);
         if (lo < 0 && hiFunction == null) {
             // last N rows
             // lo is negative, -5 for example
@@ -244,7 +256,7 @@ public class LimitedSizeSortedLightRecordCursorFactory extends AbstractRecordCur
             this.limit = lo;
         } else {
             // at this stage we also have 'hi'
-            long hi = hiFunction.getLong(null);
+            long hi = rawHi;
             lo = LimitRecordCursorFactory.resolveLo(lo, hi, limitPosition);
             if (lo < 0) {
                 // right, here we are looking for something like -10,-5 five rows away from tail
@@ -303,6 +315,8 @@ public class LimitedSizeSortedLightRecordCursorFactory extends AbstractRecordCur
         this.cursor = null;
         Throwable failure = Misc.freeBestEffort(null, base);
         failure = Misc.freeBestEffort(failure, cursor);
+        failure = Misc.freeBestEffort(failure, loFunction);
+        failure = Misc.freeBestEffort(failure, hiFunction);
         CairoException.rethrowCleanupFailure(failure);
     }
 }
