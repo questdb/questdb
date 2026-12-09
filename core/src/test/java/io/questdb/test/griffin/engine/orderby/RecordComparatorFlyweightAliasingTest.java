@@ -25,6 +25,7 @@
 package io.questdb.test.griffin.engine.orderby;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.sql.DelegatingRecord;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -90,6 +91,12 @@ public class RecordComparatorFlyweightAliasingTest extends AbstractCairoTest {
                 Assert.assertTrue(extraNullRecord.hasIndependentFlyweights());
                 extraNullRecord.of(virtualRecord);
                 Assert.assertFalse(extraNullRecord.hasIndependentFlyweights());
+
+                final DelegatingRecord delegatingRecord = new DelegatingRecord();
+                delegatingRecord.of(tableRecord);
+                Assert.assertTrue(delegatingRecord.hasIndependentFlyweights());
+                delegatingRecord.of(virtualRecord);
+                Assert.assertFalse(delegatingRecord.hasIndependentFlyweights());
             }
 
             node1.setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED, false);

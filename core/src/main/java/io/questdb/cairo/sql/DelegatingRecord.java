@@ -262,6 +262,11 @@ public class DelegatingRecord implements Record {
         return base.getVarcharSize(col);
     }
 
+    @Override
+    public boolean hasIndependentFlyweights() {
+        return base.hasIndependentFlyweights();
+    }
+
     public void of(Record base) {
         this.base = base;
     }
