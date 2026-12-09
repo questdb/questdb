@@ -313,6 +313,130 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testConcurrentResyncDuringSealedMeasurement() throws Exception {
+        final CacheFilesFacade ff = new CacheFilesFacade();
+        assertMemoryLeak(ff, () -> {
+            final TableDiskSizeCache cache = engine.getTableDiskSizeCache();
+
+            // 1. DROP PARTITION mid-measurement: hook fires on the 2nd sealed partition's
+            // getLastModified and drops the 1st sealed partition (whose pre-drop dirMtime was
+            // already read). Without !sameSync re-lookup, the evicted PartitionEntry would still
+            // return its stale publishedSize.
+            createThreeDayTable(false, false);
+            engine.releaseAllWriters();
+            long settledSize = settle("x");
+            final AtomicLong droppedPartitionSize = new AtomicLong();
+            final AtomicReference<String> droppedPartition = new AtomicReference<>();
+            ff.clearStats();
+            ff.clearWalks();
+            ff.onNthLastModified(2, () -> {
+                final String firstPartition = ff.firstStattedDirName();
+                droppedPartition.set(firstPartition);
+                try (Path path = new Path()) {
+                    droppedPartitionSize.set(Files.getDirSize(tableDir(path, "x").concat(firstPartition)));
+                }
+                exec("ALTER TABLE x DROP PARTITION LIST '" + firstPartition + "'");
+                engine.releaseAllWriters();
+                try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine)) {
+                    assertDiskSize(engine, ctx, "x");
+                }
+                ff.clearWalks();
+            });
+            long outerSize = measureDiskSize("x");
+            ff.assertFired();
+            Assert.assertEquals(settledSize - droppedPartitionSize.get(), outerSize);
+            final String survivingSealed = "2024-01-01".equals(droppedPartition.get()) ? "2024-01-02" : "2024-01-01";
+            Assert.assertEquals(1, ff.countWalks(droppedPartition.get()));
+            Assert.assertEquals(0, ff.countWalks(survivingSealed));
+            assertDiskSize("x");
+            Assert.assertEquals(2, cache.getPartitionCount(token("x")));
+            advanceClock(WINDOW_MICROS);
+            assertDiskSize("x");
+            assertWalks(ff);
+            execute("DROP TABLE x");
+
+            // 2. INSERT new partition mid-measurement.
+            createThreeDayTable(false, false);
+            engine.releaseAllWriters();
+            settledSize = settle("x");
+            ff.clearStats();
+            ff.clearWalks();
+            ff.onNthLastModified(2, () -> {
+                exec("INSERT INTO x VALUES ('2024-01-04T01:00:00.000000Z', 1, 'v')");
+                engine.releaseAllWriters();
+                try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine)) {
+                    assertDiskSize(engine, ctx, "x");
+                }
+                ff.clearWalks();
+            });
+            outerSize = measureDiskSize("x");
+            ff.assertFired();
+            Assert.assertEquals(settledSize, outerSize);
+            Assert.assertEquals(0, ff.countWalks("2024-01-01"));
+            Assert.assertEquals(0, ff.countWalks("2024-01-02"));
+            final long afterInsertSize = assertDiskSize("x");
+            Assert.assertTrue(afterInsertSize > settledSize);
+            Assert.assertEquals(4, cache.getPartitionCount(token("x")));
+            advanceClock(WINDOW_MICROS);
+            assertDiskSize("x");
+            assertWalks(ff);
+            execute("DROP TABLE x");
+
+            // 3. ADD COLUMN mid-measurement: metadataVersion bump invalidates sealed partitions.
+            createThreeDayTable(false, false);
+            engine.releaseAllWriters();
+            settledSize = settle("x");
+            ff.clearStats();
+            ff.clearWalks();
+            ff.onNthLastModified(2, () -> {
+                exec("ALTER TABLE x ADD COLUMN extra DOUBLE");
+                engine.releaseAllWriters();
+                try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine)) {
+                    assertDiskSize(engine, ctx, "x");
+                }
+                ff.clearWalks();
+            });
+            outerSize = measureDiskSize("x");
+            ff.assertFired();
+            Assert.assertEquals(settledSize, outerSize);
+            Assert.assertEquals(1, ff.countWalks("2024-01-01"));
+            Assert.assertEquals(1, ff.countWalks("2024-01-02"));
+            assertDiskSize("x");
+            Assert.assertEquals(3, cache.getPartitionCount(token("x")));
+            advanceClock(WINDOW_MICROS);
+            assertDiskSize("x");
+            assertWalks(ff);
+            execute("DROP TABLE x");
+
+            // 4. TRUNCATE TABLE mid-measurement: all partitions are evicted before measureSealed.
+            createThreeDayTable(false, false);
+            engine.releaseAllWriters();
+            settledSize = settle("x");
+            final long allPartitionsSize;
+            try (Path path = new Path()) {
+                allPartitionsSize = Files.getDirSize(tableDir(path, "x").concat("2024-01-01"))
+                        + Files.getDirSize(tableDir(path, "x").concat("2024-01-02"))
+                        + Files.getDirSize(tableDir(path, "x").concat("2024-01-03"));
+            }
+            ff.clearStats();
+            ff.clearWalks();
+            ff.onNthLastModified(2, () -> {
+                exec("TRUNCATE TABLE x");
+                engine.releaseAllWriters();
+                try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine)) {
+                    assertDiskSize(engine, ctx, "x");
+                }
+                ff.clearWalks();
+            });
+            outerSize = measureDiskSize("x");
+            ff.assertFired();
+            Assert.assertEquals(settledSize - allPartitionsSize, outerSize);
+            assertDiskSize("x");
+            Assert.assertEquals(0, cache.getPartitionCount(token("x")));
+        });
+    }
+
+    @Test
     public void testDoesNotCacheFailedWalk() throws Exception {
         final CacheFilesFacade ff = new CacheFilesFacade();
         assertMemoryLeak(ff, () -> {
@@ -1280,7 +1404,10 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
         private volatile boolean hasNoModificationTimes;
         private volatile boolean isListingClosed;
         private volatile boolean isMmapFailed;
+        private volatile int lastModifiedFireAt;
+        private volatile int lastModifiedHitCount;
         private volatile String lastModifiedSuffix;
+        private volatile Thread lastModifiedThread;
         private volatile String listingSuffix;
         private volatile int stepCount;
         private volatile Thread steppingThread;
@@ -1356,6 +1483,11 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             final String suffix = lastModifiedSuffix;
             if (suffix != null && Utf8s.endsWithAscii(path, suffix)) {
                 lastModifiedSuffix = null;
+                fire();
+            }
+            if (lastModifiedFireAt > 0 && Thread.currentThread() == lastModifiedThread
+                    && ++lastModifiedHitCount == lastModifiedFireAt) {
+                lastModifiedFireAt = 0;
                 fire();
             }
             return hasNoModificationTimes ? -1 : super.getLastModified(path);
@@ -1499,6 +1631,14 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             failedWalkSuffix = dirSuffix;
         }
 
+        private String firstStattedDirName() {
+            synchronized (stattedDirs) {
+                Assert.assertTrue("no statted directory recorded", stattedDirs.size() > 0);
+                final String dir = stattedDirs.getQuick(0);
+                return dir.substring(dir.lastIndexOf(Files.SEPARATOR) + 1);
+            }
+        }
+
         private void fire() {
             final Thread thread = new Thread(() -> {
                 try {
@@ -1569,6 +1709,13 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
         private void onListing(String dirSuffix, TestUtils.LeakProneCode action) {
             this.action = action;
             this.listingSuffix = dirSuffix;
+        }
+
+        private void onNthLastModified(int nth, TestUtils.LeakProneCode action) {
+            this.action = action;
+            this.lastModifiedHitCount = 0;
+            this.lastModifiedThread = Thread.currentThread();
+            this.lastModifiedFireAt = nth;
         }
 
         private void operationStep(Utf8Sequence path, Utf8Sequence otherPath) {
