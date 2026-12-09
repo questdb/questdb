@@ -48,7 +48,7 @@ public class FuzzChangeColumnTypeOperation implements FuzzTransactionOperation {
     // the targets with a NULL that generateNoSentinelWidening() changes a BOOLEAN, BYTE or SHORT column to. A lazy
     // change on a parquet partition decodes a BYTE or SHORT column to INT, LONG and TIMESTAMP straight to the
     // target, through the definition levels, and every other change at the source width, through the column-top
-    // rows that the decode records
+    // rows that the decode records, see isDecodedAtSourceWidth()
     private static final int[] NO_SENTINEL_WIDENING_TARGETS = {
             ColumnType.INT, ColumnType.LONG, ColumnType.TIMESTAMP, ColumnType.TIMESTAMP_NANO,
             ColumnType.DATE, ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.STRING, ColumnType.VARCHAR, ColumnType.SYMBOL
@@ -277,6 +277,19 @@ public class FuzzChangeColumnTypeOperation implements FuzzTransactionOperation {
      * Whether a change from {@code columnType} to {@code newColumnType} turns a column without a NULL sentinel into
      * a column with one: its column top becomes the NULL of the target, and a stored 0 or false the converted 0.
      */
+    /**
+     * Whether a lazy change of a column without a NULL sentinel to {@code newColumnType} decodes the parquet
+     * partition at the width of the source type, which reads a column top as 0 or false, so that only the column-top
+     * rows the decode records read NULL. A BYTE or SHORT column changed to INT, LONG or TIMESTAMP decodes straight to
+     * the target, which reads the definition levels into its NULL.
+     */
+    public static boolean isDecodedAtSourceWidth(int columnType, int newColumnType) {
+        return !((columnType == ColumnType.BYTE || columnType == ColumnType.SHORT)
+                && (newColumnType == ColumnType.INT
+                || newColumnType == ColumnType.LONG
+                || ColumnType.isTimestamp(newColumnType)));
+    }
+
     /**
      * Whether the column at {@code columnIndex} is the only STRING, SYMBOL or VARCHAR column of the table.
      */

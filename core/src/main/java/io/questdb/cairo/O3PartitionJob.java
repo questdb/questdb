@@ -128,9 +128,6 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
      * Plans what this commit does to ONE COMPOSITE partition - the direct analogue of {@link #processParquetPartition},
      * with a piece playing the part of a row group.
      *
-     * @param materializedTopColumnsOut output, appended to: the BOOLEAN, BYTE and SHORT columns whose column top this
-     *                                  commit writes as values, see {@link #planColumnTops}. The plan stores them only
-     *                                  when written as a fresh version.
      * @return {@code plan}, for a fluent call at the use site
      */
     public static O3CompositeMergeStrategy.Plan processCompositePartition(
@@ -145,7 +142,6 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             LongList boundsOut,
             LongList cutsOut,
             O3CompositeMergeStrategy.Plan plan,
-            IntList materializedTopColumnsOut,
             long replaceRangeTsLo,
             long replaceRangeTsHi
     ) {
@@ -282,21 +278,6 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     }
                 }
             }
-
-            planColumnTops(
-                    boundsOut,
-                    partitionTimestamp,
-                    sortedTimestampsAddr,
-                    srcOooLo,
-                    srcOooHi,
-                    tsAddr,
-                    e,
-                    replaceRangeTsLo,
-                    replaceRangeTsHi,
-                    tableWriter.columnVersionReader(),
-                    tableWriter,
-                    materializedTopColumnsOut
-            );
         } finally {
             if (tsAddr != 0) {
                 ff.munmap(tsAddr, tsMapSize, MemoryTag.MMAP_O3);
@@ -316,6 +297,67 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 tableWriter.isCommitDedupMode(),
                 plan
         );
+    }
+
+    /**
+     * Resolves dedup output sizes without writing or publishing the plan. Each MERGE keeps the dedup merge index it
+     * was sized from, so the plan's execution merges with it instead of building it again; the caller frees what is
+     * left with {@link O3CompositeMergeStrategy.Plan#freeMergeIndexes()} on every path.
+     */
+    public static void forecastCompositePlan(
+            Path pathToTable,
+            int partitionIndex,
+            PartitionGeometry geometry,
+            LongList bounds,
+            O3CompositeMergeStrategy.Plan plan,
+            long sortedTimestampsAddr,
+            ReadOnlyObjList<? extends MemoryCR> oooColumns,
+            TableWriter tableWriter,
+            long dedupColSinkAddr
+    ) {
+        if (tableWriter.isCommitDedupMode()) {
+            final TxReader txReader = tableWriter.getTxReader();
+            final long partitionTs = txReader.getPartitionTimestampByIndex(partitionIndex);
+            final long nameTxn = txReader.getPartitionNameTxn(partitionIndex);
+            final Path partitionPath = Path.getThreadLocal(pathToTable);
+            TableUtils.setPathForNativePartition(partitionPath, tableWriter.getMetadata().getTimestampType(),
+                    tableWriter.getPartitionBy(), partitionTs, nameTxn);
+            try (Frame source = tableWriter.getFrameFactory().openRO(partitionPath, partitionTs,
+                    tableWriter.getMetadata(), tableWriter.getColumnVersionWriter(), geometry.getE(partitionIndex))) {
+                for (int i = 0; i < plan.actions.size(); i++) {
+                    final O3CompositeMergeStrategy.Action action = plan.actions.getQuick(i);
+                    if (action.type != O3CompositeMergeStrategy.ActionType.MERGE) {
+                        continue;
+                    }
+                    final long pieceLo = O3CompositeMergeStrategy.getRowOffset(bounds, action.pieceIndex);
+                    final long pieceRows = O3CompositeMergeStrategy.getRowCount(bounds, action.pieceIndex);
+                    final long pieceHi = pieceLo + pieceRows;
+                    final long indexSize = (pieceRows + action.getO3RowCount()) * TIMESTAMP_MERGE_ENTRY_BYTES;
+                    assert action.mergeIndexAddr == 0;
+                    // Owned by the action from here on, so a throw below leaves it for the caller to free.
+                    action.mergeIndexAddr = Unsafe.malloc(indexSize, MemoryTag.NATIVE_O3);
+                    action.mergeIndexSize = indexSize;
+                    final long indexAddr = action.mergeIndexAddr;
+                    source.shift(pieceLo, pieceHi);
+                    final FrameColumn timestampColumn = source.openColumn(tableWriter.getMetadata().getTimestampIndex());
+                    try {
+                        action.projectedRows = getDedupRows(partitionTs, nameTxn,
+                                tableWriter.getColumnVersionWriter(), timestampColumn.getContiguousDataAddr(pieceHi),
+                                pieceLo, pieceHi - 1, sortedTimestampsAddr, action.o3Lo, action.o3Hi,
+                                oooColumns, tableWriter.getDedupCommitAddresses(), dedupColSinkAddr,
+                                tableWriter, Path.getThreadLocal2(pathToTable), indexAddr);
+                        // SKIP discards the duplicates, so the merge reproduces the piece whatever values
+                        // they carry; UPSERT reproduces it only when they carry the stored values
+                        action.isProjectedNoop = action.projectedRows == pieceRows
+                                && (tableWriter.isCommitDedupSkipMode() || tableWriter.checkDedupCommitIdenticalToPartition(partitionTs, nameTxn,
+                                pieceHi, pieceLo, pieceHi - 1, action.o3Lo, action.o3Hi, indexAddr, action.projectedRows));
+                    } finally {
+                        source.releaseColumn(timestampColumn);
+                    }
+                }
+            }
+        }
+        O3CompositeMergeStrategy.forecast(bounds, plan, geometry.getE(partitionIndex));
     }
 
     /**
@@ -374,7 +416,6 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 ctx.bounds,
                 ctx.cuts,
                 ctx.plan,
-                ctx.materializedTopColumns,
                 o3TimestampLo,
                 o3TimestampHi
         );
@@ -434,56 +475,32 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
         int keepCount = 0, mergeCount = 0, newPieceCount = 0, appendCount = 0;
         // Existing rows the plan copies again: only a MERGE rewrites a piece, everything else stays in place
         long mergedPieceRows = 0;
+        for (int i = 0; i < plan.actions.size(); i++) {
+            final O3CompositeMergeStrategy.Action action = plan.actions.getQuick(i);
+            switch (action.type) {
+                case KEEP -> keepCount++;
+                case MERGE -> {
+                    mergeCount++;
+                    mergedPieceRows += O3CompositeMergeStrategy.getRowCount(ctx.bounds, action.pieceIndex);
+                }
+                case NEW_PIECE -> newPieceCount++;
+                case APPEND -> appendCount++;
+                case DROP -> {
+                }
+            }
+        }
         final int columnCount = tableWriter.getMetadata().getColumnCount();
         final long e;
         try {
             // The chain has nowhere left to grow, or the debug force-rewrite flag is on: assemble a fresh,
             // ordinary directory instead of letting the normal path write bytes for a plan nothing publishes.
             // Plain folders and sources already due for squash cannot take a discretionary fresh version.
-            // Do not build a dedup index just to forecast a decision these paths cannot make, unless the dedup
-            // outcome decides whether a column top is written as values.
+            // Do not build a dedup index just to forecast a decision these paths cannot make.
             final boolean isPendingSquashSource = tableWriter.isPendingSquashSource(partitionIndex);
             final boolean isCompositeSource = txReader.isPartitionComposite(partitionIndex) && !isPendingSquashSource;
-            if (tableWriter.isCommitDedupMode() && (isCompositeSource || ctx.materializedTopColumns.size() > 0)) {
-                projectDedupMerges(
-                        pathToTable,
-                        partitionTimestamp,
-                        srcNameTxn,
-                        tableWriter.getColumnVersionWriter(),
-                        eBefore,
-                        ctx.bounds,
-                        plan,
-                        sortedTimestampsAddr,
-                        oooColumns,
-                        tableWriter,
-                        dedupColSinkAddr
-                );
-            }
-            final boolean isFreshForColumnTops = settleColumnTops(
-                    ctx.bounds,
-                    plan,
-                    partitionTimestamp,
-                    sortedTimestampsAddr,
-                    tableWriter.columnVersionReader(),
-                    tableWriter,
-                    ctx.materializedTopColumns
-            );
             if (isCompositeSource) {
-                O3CompositeMergeStrategy.forecast(ctx.bounds, plan, eBefore);
-            }
-            for (int i = 0; i < plan.actions.size(); i++) {
-                final O3CompositeMergeStrategy.Action action = plan.actions.getQuick(i);
-                switch (action.type) {
-                    case KEEP -> keepCount++;
-                    case MERGE -> {
-                        mergeCount++;
-                        mergedPieceRows += O3CompositeMergeStrategy.getRowCount(ctx.bounds, action.pieceIndex);
-                    }
-                    case NEW_PIECE -> newPieceCount++;
-                    case APPEND -> appendCount++;
-                    case DROP -> {
-                    }
-                }
+                forecastCompositePlan(pathToTable, partitionIndex, geometry, ctx.bounds, plan,
+                        sortedTimestampsAddr, oooColumns, tableWriter, dedupColSinkAddr);
             }
             // MOVE-TAIL, decided here off the plan this task already built: when the plan leaves the folder past
             // the compaction thresholds and an untouched cold prefix is worth keeping, the prefix stays in this
@@ -494,9 +511,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             // Two kept pieces starting on one timestamp cannot be published as pieces, here or in a MOVE-TAIL
             // prefix, so the partition is written flat into a fresh version instead.
             final boolean hasTsLoTie = hasPlannedTsLoTie(ctx.bounds, plan, sortedTimestampsAddr);
-            final int moveTailCut = isCompositeSource && !hasTsLoTie && !isFreshForColumnTops
-                    ? tableWriter.moveTailCut(partitionIndex, ctx.bounds, plan)
-                    : 0;
+            final int moveTailCut = isCompositeSource && !hasTsLoTie ? tableWriter.moveTailCut(partitionIndex, ctx.bounds, plan) : 0;
             if (moveTailCut > 0 && geometry.hasGenerationForNextPublish(partitionIndex, moveTailCut)) {
                 // The fresh sibling copies every live row past the cut
                 long tailRows = 0;
@@ -523,9 +538,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 );
                 return;
             }
-            if (hasTsLoTie
-                    || isFreshForColumnTops
-                    || shouldAssembleFreshPartitionVersion(geometry, txReader, tableWriter, partitionIndex, plan, isPendingSquashSource)) {
+            if (hasTsLoTie || shouldAssembleFreshPartitionVersion(geometry, txReader, tableWriter, partitionIndex, plan, isPendingSquashSource)) {
                 // A fresh version copies every live row
                 tableWriter.addO3CopyStats(true, oldPartitionSize, oldPartitionSize);
                 assembleFreshPartitionVersion(
@@ -1118,7 +1131,6 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                                             && (tableWriter.isCommitDedupSkipMode() || tableWriter.checkDedupCommitIdenticalToPartition(
                                             partitionTimestamp,
                                             srcNameTxn,
-                                            tableWriter.getColumnVersionWriter(),
                                             pieceHi,
                                             pieceLo,
                                             pieceHi - 1,
@@ -1314,103 +1326,39 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             ctx.srcColumnVersions.readFrom(ctx.transientVersions);
 
             // The staging image is timestamp-ordered and physically contiguous, so one MERGE compares every
-            // matching key exactly once, including copies that used to straddle a touching-piece boundary. It is
-            // ordered as a plain partition is, too, so its column tops are planned the way the plain O3 merge treats
-            // them, which replaces what the planner decided off the pieces. A cut that plan makes spares rows below
-            // the commit's first timestamp, which no incoming key can match.
+            // matching key exactly once, including copies that used to straddle a touching-piece boundary.
             ctx.bounds.clear();
-            ctx.materializedTopColumns.clear();
-            final long stagingTsFd = openTimestampColumnRO(pathToTable, partitionTimestamp, stagingNameTxn, tableWriter);
-            final long stagingTsSize = sourceRows * Long.BYTES;
-            long stagingTsAddr = 0;
-            try {
-                stagingTsAddr = TableUtils.mapRO(ff, stagingTsFd, stagingTsSize, MemoryTag.MMAP_O3);
-                O3CompositeMergeStrategy.addPieceBounds(
-                        ctx.bounds,
-                        sourceTimestampLo,
-                        Unsafe.getLong(stagingTsAddr + (sourceRows - 1) * Long.BYTES),
-                        0,
-                        sourceRows,
-                        upcomingTableTxn,
-                        tableWriter.getConfiguration().getMicrosecondClock().getTicks()
-                );
-                planColumnTops(
-                        ctx.bounds,
-                        partitionTimestamp,
-                        sortedTimestampsAddr,
-                        srcOooLo,
-                        srcOooHi,
-                        stagingTsAddr,
-                        sourceRows,
-                        Numbers.LONG_NULL,
-                        Numbers.LONG_NULL,
-                        ctx.srcColumnVersions,
-                        tableWriter,
-                        ctx.materializedTopColumns
-                );
-            } finally {
-                if (stagingTsAddr != 0) {
-                    ff.munmap(stagingTsAddr, stagingTsSize, MemoryTag.MMAP_O3);
-                }
-                ff.close(stagingTsFd);
-            }
+            O3CompositeMergeStrategy.addPieceBounds(
+                    ctx.bounds,
+                    sourceTimestampLo,
+                    Numbers.LONG_NULL,
+                    0,
+                    sourceRows,
+                    upcomingTableTxn,
+                    tableWriter.getConfiguration().getMicrosecondClock().getTicks()
+            );
             ctx.plan.actions.clear();
-            final int mergedPiece = ctx.bounds.size() / O3CompositeMergeStrategy.LONGS_PER_BOUND - 1;
-            for (int p = 0; p < mergedPiece; p++) {
-                final O3CompositeMergeStrategy.Action keep = new O3CompositeMergeStrategy.Action();
-                keep.setKeep(p);
-                ctx.plan.actions.add(keep);
-            }
             final O3CompositeMergeStrategy.Action action = new O3CompositeMergeStrategy.Action();
-            action.setMerge(mergedPiece, srcOooLo, srcOooHi);
+            action.setMerge(0, srcOooLo, srcOooHi);
             ctx.plan.actions.add(action);
             ctx.plan.appendActionIndex = -1;
-            try {
-                if (ctx.materializedTopColumns.size() > 0) {
-                    projectDedupMerges(
-                            pathToTable,
-                            partitionTimestamp,
-                            stagingNameTxn,
-                            ctx.srcColumnVersions,
-                            sourceRows,
-                            ctx.bounds,
-                            ctx.plan,
-                            sortedTimestampsAddr,
-                            oooColumns,
-                            tableWriter,
-                            dedupColSinkAddr
-                    );
-                }
-                // written as a fresh version either way
-                settleColumnTops(
-                        ctx.bounds,
-                        ctx.plan,
-                        partitionTimestamp,
-                        sortedTimestampsAddr,
-                        ctx.srcColumnVersions,
-                        tableWriter,
-                        ctx.materializedTopColumns
-                );
-                assembleFreshPartitionVersion(
-                        pathToTable,
-                        partitionTimestamp,
-                        stagingNameTxn,
-                        oooColumns,
-                        srcOooMax,
-                        sortedTimestampsAddr,
-                        tableWriter,
-                        dedupColSinkAddr,
-                        ctx.bounds,
-                        ctx.plan,
-                        ctx,
-                        true,
-                        partitionUpdateSinkAddr,
-                        oldPartitionSize,
-                        o3TimestampLo
-                );
-            } finally {
-                ctx.plan.freeMergeIndexes();
-            }
+            assembleFreshPartitionVersion(
+                    pathToTable,
+                    partitionTimestamp,
+                    stagingNameTxn,
+                    oooColumns,
+                    srcOooMax,
+                    sortedTimestampsAddr,
+                    tableWriter,
+                    dedupColSinkAddr,
+                    ctx.bounds,
+                    ctx.plan,
+                    ctx,
+                    true,
+                    partitionUpdateSinkAddr,
+                    oldPartitionSize,
+                    o3TimestampLo
+            );
         } finally {
             if (stagingCreated) {
                 final Path stagingPath = Path.getThreadLocal(pathToTable);
@@ -1763,16 +1711,13 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 target.setKeepColumnsOpen(true);
                 source.setKeepColumnsOpen(true);
                 target.setPostingSealPurgeSink(tableWriter, dstNameTxn);
-                for (int i = 0, n = ctx.materializedTopColumns.size(); i < n; i++) {
-                    target.materializeColumnTop(ctx.materializedTopColumns.getQuick(i));
-                }
                 final ObjList<O3CompositeMergeStrategy.Action> actions = plan.actions;
                 long eMax = 0;
                 ctx.o3Ranges.clear();
                 ctx.pieceRanges.clear();
                 for (int i = actionLo, actionCount = actions.size(); i < actionCount; i++) {
                     final O3CompositeMergeStrategy.Action action = actions.getQuick(i);
-                    switch (action.isProjectedNoop ? O3CompositeMergeStrategy.ActionType.KEEP : action.type) {
+                    switch (action.type) {
                         case APPEND -> {
                             final long pieceRows = O3CompositeMergeStrategy.getRowCount(bounds, action.pieceIndex);
                             final long pieceLo = O3CompositeMergeStrategy.getRowOffset(bounds, action.pieceIndex);
@@ -1806,9 +1751,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 for (int i = actionLo, actionCount = actions.size(); i < actionCount; i++) {
                     final O3CompositeMergeStrategy.Action action = actions.getQuick(i);
                     final long o3Rows = action.getO3RowCount();
-                    // A MERGE the dedup forecast found identical to its piece copies the piece, as a KEEP does: the
-                    // merge would also write the rows of the piece's column tops as values.
-                    switch (action.isProjectedNoop ? O3CompositeMergeStrategy.ActionType.KEEP : action.type) {
+                    switch (action.type) {
                         case APPEND -> {
                             // No shared-tail write order to protect here, so this is simply KEEP's piece
                             // copy followed by NEW_PIECE's O3 append, folded into one action.
@@ -1838,10 +1781,6 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                             FrameAlgebra.append(target, source, pieceLo, pieceHi, upcomingTableTxn, commitMode);
                             tableWriter.addPhysicallyWrittenRows(pieceRows);
                             e += pieceRows;
-                            if (action.isProjectedNoop) {
-                                // every incoming row of an identical MERGE is a duplicate
-                                tableWriter.addDedupRowsRemoved(o3Rows);
-                            }
                         }
                         case NEW_PIECE -> {
                             FrameAlgebra.append(target, o3, action.o3Lo, action.o3Hi + 1, upcomingTableTxn, commitMode);
@@ -6743,151 +6682,6 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
         }
     }
 
-    /**
-     * Gives the BOOLEAN, BYTE and SHORT columns of a composite partition the column tops the plain O3 merge gives them.
-     * A top row of such a column and a stored 0/false read alike, until the column changes to a type with NULL, which
-     * reads the top as NULL. The plain O3 merge keeps the rows below the commit's first row as they are, and with them
-     * a top whose first stored row is among them. It writes any other top as values, all of it, as soon as the commit
-     * merges into the partition rather than appending to it or leaving it as it is.
-     * <p>
-     * A MERGE writes its piece again at the tail of the files, where the top rows it copies become values. So the piece
-     * holding the end of a kept top is cut at the commit's first row, and the MERGE leaves the rows below that row in
-     * place; a replace commit's cut at the low edge of its range does that already. A top the plain O3 merge writes as
-     * values goes to {@code materializedTopColumnsOut}, until {@link #settleColumnTops} learns that a dedup commit
-     * leaves the partition as it is.
-     *
-     * @param bounds         the partition's pieces, cut in place; a replace commit's pieces are inside or outside its
-     *                       range already
-     * @param tsAddr         the designated timestamp of file rows {@code [0, e)}
-     * @param columnVersions the column tops of the files {@code bounds} describes
-     */
-    private static void planColumnTops(
-            LongList bounds,
-            long partitionTimestamp,
-            long sortedTimestampsAddr,
-            long srcOooLo,
-            long srcOooHi,
-            long tsAddr,
-            long e,
-            long replaceRangeTsLo,
-            long replaceRangeTsHi,
-            ColumnVersionReader columnVersions,
-            TableWriter tableWriter,
-            IntList materializedTopColumnsOut
-    ) {
-        final boolean isReplace = tableWriter.isCommitReplaceMode();
-        final long o3TimestampLo = isReplace ? replaceRangeTsLo : getTimestampIndexValue(sortedTimestampsAddr, srcOooLo);
-        // as in the plain O3 merge, a dedup or replace commit merges the stored rows at its first timestamp
-        final long mergeEquals = isReplace || tableWriter.isCommitDedupMode() ? 1 : 0;
-        final int pieceCount = bounds.size() / O3CompositeMergeStrategy.LONGS_PER_BOUND;
-        long maxTimestamp = Long.MIN_VALUE;
-        boolean isRangeOverRows = false;
-        for (int p = 0; p < pieceCount; p++) {
-            final long rowCount = O3CompositeMergeStrategy.getRowCount(bounds, p);
-            if (rowCount > 0) {
-                final long rowLo = O3CompositeMergeStrategy.getRowOffset(bounds, p);
-                final long pieceTsHi = Unsafe.getLong(tsAddr + (rowLo + rowCount - 1) * Long.BYTES);
-                maxTimestamp = Math.max(maxTimestamp, pieceTsHi);
-                isRangeOverRows |= replaceRangeTsLo <= Unsafe.getLong(tsAddr + rowLo * Long.BYTES) && pieceTsHi <= replaceRangeTsHi;
-            }
-        }
-        // A replace range over no row, with no row of its own below the partition's last one, leaves it as it is.
-        final boolean isMerge = isReplace
-                ? isRangeOverRows || (srcOooLo <= srcOooHi && o3TimestampLo <= maxTimestamp)
-                : o3TimestampLo < maxTimestamp + mergeEquals;
-        final TableRecordMetadata metadata = tableWriter.getMetadata();
-        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
-            if (!isNoSentinelType(metadata.getColumnType(i))) {
-                continue;
-            }
-            // -1 when the column is absent from the partition: every row is in its top
-            final long columnTop = columnVersions.getColumnTop(partitionTimestamp, i);
-            if (columnTop == 0) {
-                continue;
-            }
-            if (columnTop > 0 && columnTop < e && Unsafe.getLong(tsAddr + columnTop * Long.BYTES) <= o3TimestampLo - mergeEquals) {
-                if (!isReplace) {
-                    // rows at the cut's timestamp go above it, and so would the top's last row at the commit's first
-                    // timestamp
-                    final long cutTs = Unsafe.getLong(tsAddr + (columnTop - 1) * Long.BYTES) < o3TimestampLo
-                            ? o3TimestampLo
-                            : o3TimestampLo + 1;
-                    for (int p = 0; p < pieceCount; p++) {
-                        final long rowOffset = O3CompositeMergeStrategy.getRowOffset(bounds, p);
-                        if (rowOffset < columnTop && columnTop < rowOffset + O3CompositeMergeStrategy.getRowCount(bounds, p)) {
-                            applyCutResolved(bounds, p, cutTs, tsAddr, e, 0, 0, true);
-                            break;
-                        }
-                    }
-                }
-            } else if (isMerge) {
-                materializedTopColumnsOut.add(i);
-            }
-        }
-    }
-
-    /**
-     * Resolves the dedup output of each MERGE of the plan without writing anything: the rows it keeps, and whether it
-     * reproduces its piece, which makes it a KEEP. Each MERGE keeps the dedup merge index it was sized from, so the
-     * plan's execution merges with it instead of building it again; the caller frees what is left with
-     * {@link O3CompositeMergeStrategy.Plan#freeMergeIndexes()} on every path.
-     *
-     * @param nameTxn        the directory the pieces are in
-     * @param columnVersions the column versions its files are read with
-     * @param e              its physical extent
-     */
-    private static void projectDedupMerges(
-            Path pathToTable,
-            long partitionTimestamp,
-            long nameTxn,
-            ColumnVersionReader columnVersions,
-            long e,
-            LongList bounds,
-            O3CompositeMergeStrategy.Plan plan,
-            long sortedTimestampsAddr,
-            ReadOnlyObjList<? extends MemoryCR> oooColumns,
-            TableWriter tableWriter,
-            long dedupColSinkAddr
-    ) {
-        final Path partitionPath = Path.getThreadLocal(pathToTable);
-        TableUtils.setPathForNativePartition(partitionPath, tableWriter.getMetadata().getTimestampType(),
-                tableWriter.getPartitionBy(), partitionTimestamp, nameTxn);
-        try (Frame source = tableWriter.getFrameFactory().openRO(partitionPath, partitionTimestamp,
-                tableWriter.getMetadata(), columnVersions, e)) {
-            for (int i = 0; i < plan.actions.size(); i++) {
-                final O3CompositeMergeStrategy.Action action = plan.actions.getQuick(i);
-                if (action.type != O3CompositeMergeStrategy.ActionType.MERGE) {
-                    continue;
-                }
-                final long pieceLo = O3CompositeMergeStrategy.getRowOffset(bounds, action.pieceIndex);
-                final long pieceRows = O3CompositeMergeStrategy.getRowCount(bounds, action.pieceIndex);
-                final long pieceHi = pieceLo + pieceRows;
-                final long indexSize = (pieceRows + action.getO3RowCount()) * TIMESTAMP_MERGE_ENTRY_BYTES;
-                assert action.mergeIndexAddr == 0;
-                // Owned by the action from here on, so a throw below leaves it for the caller to free.
-                action.mergeIndexAddr = Unsafe.malloc(indexSize, MemoryTag.NATIVE_O3);
-                action.mergeIndexSize = indexSize;
-                final long indexAddr = action.mergeIndexAddr;
-                source.shift(pieceLo, pieceHi);
-                final FrameColumn timestampColumn = source.openColumn(tableWriter.getMetadata().getTimestampIndex());
-                try {
-                    action.projectedRows = getDedupRows(partitionTimestamp, nameTxn,
-                            columnVersions, timestampColumn.getContiguousDataAddr(pieceHi),
-                            pieceLo, pieceHi - 1, sortedTimestampsAddr, action.o3Lo, action.o3Hi,
-                            oooColumns, tableWriter.getDedupCommitAddresses(), dedupColSinkAddr,
-                            tableWriter, Path.getThreadLocal2(pathToTable), indexAddr);
-                    // SKIP discards the duplicates, so the merge reproduces the piece whatever values
-                    // they carry; UPSERT reproduces it only when they carry the stored values
-                    action.isProjectedNoop = action.projectedRows == pieceRows
-                            && (tableWriter.isCommitDedupSkipMode() || tableWriter.checkDedupCommitIdenticalToPartition(partitionTimestamp, nameTxn,
-                            columnVersions, pieceHi, pieceLo, pieceHi - 1, action.o3Lo, action.o3Hi, indexAddr, action.projectedRows));
-                } finally {
-                    source.releaseColumn(timestampColumn);
-                }
-            }
-        }
-    }
-
     private static void publishOpenColumnTaskContended(
             long cursor,
             int openColumnMode,
@@ -7247,7 +7041,6 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                             if (tableWriter.isCommitDedupSkipMode() || tableWriter.checkDedupCommitIdenticalToPartition(
                                     oldPartitionTimestamp,
                                     srcNameTxn,
-                                    tableWriter.getColumnVersionWriter(),
                                     srcDataOldPartitionSize,
                                     mergeDataLo,
                                     mergeDataHi,
@@ -7678,86 +7471,6 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             // This is not critical, the read error will be transient
             LOG.error().$("could not remove phantom partition dir, it may cause transient missing file read errors [errno=").$(ff.errno()).$(", path=").$(path).I$();
         }
-    }
-
-    /**
-     * Settles the column tops of a planned composite commit once its dedup outcome is known. The plain O3 merge leaves
-     * the partition as it is when every incoming row up to its last one replaces an identical row, and then writes no
-     * top as values. A MERGE that would write the rows of a top the plain O3 merge keeps as values, which only one
-     * whose incoming rows all follow its piece's rows does, becomes the APPEND it amounts to.
-     *
-     * @param columnVersions         the column tops of the files {@code bounds} describes
-     * @param materializedTopColumns the columns whose top {@link #planColumnTops} writes as values, cleared when the
-     *                               commit does not merge
-     * @return true when only a fresh version writes the plan as the plain O3 merge would: it writes a top as values, or
-     * appends to a piece in place of a MERGE
-     */
-    private static boolean settleColumnTops(
-            LongList bounds,
-            O3CompositeMergeStrategy.Plan plan,
-            long partitionTimestamp,
-            long sortedTimestampsAddr,
-            ColumnVersionReader columnVersions,
-            TableWriter tableWriter,
-            IntList materializedTopColumns
-    ) {
-        final ObjList<O3CompositeMergeStrategy.Action> actions = plan.actions;
-        final int pieceCount = bounds.size() / O3CompositeMergeStrategy.LONGS_PER_BOUND;
-        final boolean isDedup = tableWriter.isCommitDedupMode();
-        if (isDedup && materializedTopColumns.size() > 0) {
-            long maxTimestamp = Long.MIN_VALUE;
-            for (int p = 0; p < pieceCount; p++) {
-                if (O3CompositeMergeStrategy.getRowCount(bounds, p) > 0) {
-                    maxTimestamp = Math.max(maxTimestamp, O3CompositeMergeStrategy.getTsHi(bounds, p));
-                }
-            }
-            boolean isNoop = true;
-            for (int i = 0, n = actions.size(); i < n && isNoop; i++) {
-                final O3CompositeMergeStrategy.Action action = actions.getQuick(i);
-                switch (action.type) {
-                    case MERGE -> isNoop = action.isProjectedNoop;
-                    case NEW_PIECE -> isNoop = getTimestampIndexValue(sortedTimestampsAddr, action.o3Lo) > maxTimestamp;
-                    default -> {
-                    }
-                }
-            }
-            if (isNoop) {
-                materializedTopColumns.clear();
-            }
-        }
-
-        boolean isFresh = materializedTopColumns.size() > 0;
-        final TableRecordMetadata metadata = tableWriter.getMetadata();
-        for (int i = 0; i < actions.size(); i++) {
-            final O3CompositeMergeStrategy.Action action = actions.getQuick(i);
-            if (action.type != O3CompositeMergeStrategy.ActionType.MERGE || action.isProjectedNoop) {
-                continue;
-            }
-            final int piece = action.pieceIndex;
-            final long rowOffset = O3CompositeMergeStrategy.getRowOffset(bounds, piece);
-            final long rowCount = O3CompositeMergeStrategy.getRowCount(bounds, piece);
-            // Appended to the piece, rows that all follow its rows and that no dedup drops are what the merge writes.
-            if (getTimestampIndexValue(sortedTimestampsAddr, action.o3Lo) < O3CompositeMergeStrategy.getTsHi(bounds, piece)
-                    || (isDedup && action.projectedRows != rowCount + action.getO3RowCount())) {
-                continue;
-            }
-            boolean holdsKeptTop = false;
-            for (int c = 0, n = metadata.getColumnCount(); c < n && !holdsKeptTop; c++) {
-                if (isNoSentinelType(metadata.getColumnType(c)) && !materializedTopColumns.contains(c)) {
-                    // -1 when the column is absent from the partition: every row is in its top
-                    final long columnTop = columnVersions.getColumnTop(partitionTimestamp, c);
-                    holdsKeptTop = columnTop < 0 || rowOffset < columnTop;
-                }
-            }
-            if (!holdsKeptTop) {
-                continue;
-            }
-            // A fresh version copies the piece and then the rows, wherever the piece lies in the files.
-            action.freeMergeIndex();
-            action.setAppend(piece, action.o3Lo, action.o3Hi);
-            isFresh = true;
-        }
-        return isFresh;
     }
 
     /**
@@ -8263,8 +7976,6 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
         private final Path srcPath = new Path();
         // One instance, reused across every partition and table this worker plans.
         private final PartitionGeometry geometry = new PartitionGeometry();
-        // The columns whose top the plan writes as values, see planColumnTops().
-        private final IntList materializedTopColumns = new IntList();
         // Flat quads describing what the executor actually wrote: tsLo, tsHi, rowOffset, rowCount.
         private final LongList pieces = new LongList();
         // computeActions resets plan.actions itself so its pooled Action objects survive a shorter plan.
@@ -8280,7 +7991,6 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
         public void clear() {
             bounds.clear();
             cuts.clear();
-            materializedTopColumns.clear();
             pieces.clear();
         }
 

@@ -204,19 +204,8 @@ public class FrameAlgebra {
      *                           target; smaller for a COMPOSITE one, whose pieces have moved off part of its
      *                           extent. A column top describes a flat run from row 0, so it can only stand in
      *                           for the source's leading NULLs while the two agree - see below.
-     * @param isTopMaterialized  true to write the source's leading NULLs as values even where the target's column
-     *                           top could stand in for them, see {@link Frame#materializeColumnTop}
      */
-    public static void appendColumn(
-            FrameColumn targetColumn,
-            long targetRowCount,
-            long targetLiveRowCount,
-            boolean isTopMaterialized,
-            FrameColumn sourceColumn,
-            long sourceLo,
-            long sourceHi,
-            int commitMode
-    ) {
+    public static void appendColumn(FrameColumn targetColumn, long targetRowCount, long targetLiveRowCount, FrameColumn sourceColumn, long sourceLo, long sourceHi, int commitMode) {
         int columnType = sourceColumn.getColumnType();
         if (columnType != targetColumn.getColumnType()) {
             throw new UnsupportedOperationException();
@@ -230,7 +219,7 @@ public class FrameAlgebra {
             // (its top runs all the way to E), and every row below E is live. A COMPOSITE target fails the
             // second - the dead rows its pieces moved off sit between row 0 and E - and a top pushed past
             // them would claim to describe rows that are not this run's NULLs.
-            if (!isTopMaterialized && targetColTop == targetRowCount && targetRowCount == targetLiveRowCount) {
+            if (targetColTop == targetRowCount && targetRowCount == targetLiveRowCount) {
                 // Increase target column top
                 targetColumn.addTop(nullPaddingRowCount);
             } else {

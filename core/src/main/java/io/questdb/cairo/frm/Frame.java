@@ -100,12 +100,6 @@ public interface Frame extends Closeable {
     long getWindowLo();
 
     /**
-     * Writes the top rows of the sources appended to column {@code columnIndex} as NULL values, instead of extending
-     * the column's top over them, so that the column leaves this frame without a top. Scoped to the open that set it.
-     */
-    void materializeColumnTop(int columnIndex);
-
-    /**
      * Appends the MERGE of two sources to this frame's tail, interleaved by {@code mergeIndexAddr}.
      */
     void mergeColumns(

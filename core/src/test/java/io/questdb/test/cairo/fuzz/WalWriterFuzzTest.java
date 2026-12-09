@@ -372,6 +372,29 @@ public class WalWriterFuzzTest extends AbstractFuzzTest {
     }
 
     /**
+     * testConvertSplitAndCompositeNoSentinelWideningFuzz with seeds that widen a column over a day whose NULLs do not
+     * lead it, the shape that read stored values as NULL when a BYTE or SHORT column changed to INT, LONG or TIMESTAMP.
+     */
+    @Test
+    public void testConvertSplitAndCompositeNoSentinelWideningOverNonLeadingNulls() throws Exception {
+        replayPinnedSeedsWithoutVacuum();
+        runConvertSplitAndCompositeNoSentinelWideningFuzz(generateRandom(LOG, 714743377371743956L, 2795700442123086616L));
+        Assert.assertTrue(FuzzRunner.getCheckedNoSentinelWideningsOverNonLeadingNulls() > 0);
+    }
+
+    /**
+     * testConvertSplitAndCompositeNoSentinelWideningFuzz with seeds that change a BYTE column to FLOAT over a day whose
+     * NULLs do not lead it. The lazy change decodes the column at the width of BYTE, and read stored values as NULL
+     * when the decode took the column-top rows of a row group from its NULL count, as rows that lead it.
+     */
+    @Test
+    public void testConvertSplitAndCompositeNoSentinelWideningAtSourceWidthOverNonLeadingNulls() throws Exception {
+        replayPinnedSeedsWithoutVacuum();
+        runConvertSplitAndCompositeNoSentinelWideningFuzz(generateRandom(LOG, 860669443537073L, 1794047339980L));
+        Assert.assertTrue(FuzzRunner.getCheckedSourceWidthWideningsOverNonLeadingNulls() > 0);
+    }
+
+    /**
      * No TRUNCATE, TTL, and almost no DROP PARTITION, so older days keep collecting O3 splits and composite pieces.
      */
     @Test

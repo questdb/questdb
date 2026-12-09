@@ -24417,7 +24417,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
      *
      * @param partitionTimestamp timestamp of the partition to check
      * @param partitionNameTxn   transaction name of the partition to check
-     * @param columnVersions     the column versions the partition's files are read with
      * @param partitionRowCount  row count of the partition to check
      * @param partitionLo        starting row index of the partition to check
      * @param partitionHi        ending row index of the partition to check, inclusive
@@ -24430,7 +24429,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     boolean checkDedupCommitIdenticalToPartition(
             long partitionTimestamp,
             long partitionNameTxn,
-            ColumnVersionReader columnVersions,
             long partitionRowCount,
             long partitionLo,
             long partitionHi,
@@ -24441,7 +24439,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     ) {
         TableRecordMetadata metadata = getMetadata();
         FrameFactory frameFactory = engine.getFrameFactory();
-        try (Frame partitionFrame = frameFactory.openRO(path, partitionTimestamp, partitionNameTxn, partitionBy, metadata, columnVersions, partitionRowCount)) {
+        try (Frame partitionFrame = frameFactory.openRO(path, partitionTimestamp, partitionNameTxn, partitionBy, metadata, columnVersionWriter, partitionRowCount)) {
             try (Frame commitFrame = engine.getFrameFactory().openROFromMemoryColumns(o3Columns, this.metadata, commitRowCount)) {
                 for (int i = 0; i < metadata.getColumnCount(); i++) {
                     // Do not compare dedup keys, already a match

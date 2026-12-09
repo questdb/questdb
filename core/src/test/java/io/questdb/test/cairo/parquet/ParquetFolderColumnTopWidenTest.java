@@ -46,14 +46,13 @@ import java.util.List;
  * BOOLEAN, BYTE and SHORT have no NULL of their own: a row of such a column reads NULL only in a column top, and
  * native ALTER COLUMN TYPE to a type with a NULL reads the top rows as NULL and every stored value, 0 or false
  * included, as itself. CONVERT TO PARQUET of a split or a composite partition writes the folders, or the pieces, of a
- * row group one after another, each with its own top, so a row group of the split day holds stored values ahead of top
- * rows: its NULLs are not its leading rows, and its null count covers rows that hold values. The late row that makes
- * the composite day stores the top of b, as the plain O3 merge stores a top that a commit merges into, so that day
- * holds no NULL. The parquet table {@code pt} takes such a conversion, its native twin {@code tw} the same SQL without
- * it. The two must hold the same rows after the lazy ALTER, after a compaction rebuild of the parquet file, after a
- * late row that rewrites the row group, after CONVERT TO NATIVE and after a reopen. CONVERT TO NATIVE straight after
- * the lazy ALTER converts the file of the source type itself: INT, LONG and TIMESTAMP decode straight to the target,
- * the other targets at the width of the source, a STRING or VARCHAR target in Java.
+ * row group one after another, each with its own top, so a row group can hold stored values ahead of top rows: its
+ * NULLs are not its leading rows, and its null count covers rows that hold values. The parquet table {@code pt} takes
+ * such a conversion, its native twin {@code tw} the same SQL without it. The two must hold the same rows after the
+ * lazy ALTER, after a compaction rebuild of the parquet file, after a late row that rewrites the row group, after
+ * CONVERT TO NATIVE and after a reopen. CONVERT TO NATIVE straight after the lazy ALTER converts the file of the
+ * source type itself: INT, LONG and TIMESTAMP decode straight to the target, the other targets at the width of the
+ * source, a STRING or VARCHAR target in Java.
  * <p>
  * The tables are WAL tables: only they hold composite partitions, and a non-WAL table squashes a split day when it
  * moves on to the next day and cannot convert its last day, so it never converts a split day. Partition 2024-01-01
@@ -97,16 +96,16 @@ public class ParquetFolderColumnTopWidenTest extends AbstractCairoTest {
             createCompositePartition();
             final String keyRows = compositeKeyRows();
             twins("ALTER TABLE %s ALTER COLUMN b TYPE " + targetType);
-            assertTwins(COMPOSITE_KEYS, keyRows, 0);
+            assertTwins(COMPOSITE_KEYS, keyRows, 200_000);
             rebuildParquet();
-            assertTwins(COMPOSITE_KEYS, keyRows, 0);
+            assertTwins(COMPOSITE_KEYS, keyRows, 200_000);
 
             // a late row into row group 0 rewrites it
             twins("INSERT INTO %s (v, ts, b) VALUES (1_000_002, '2024-01-01T00:00:00.150000Z', " + targetLiteral(9) + ")");
             final String lateKeys = COMPOSITE_KEYS + ", 1_000_002";
-            final String lateRows = rows(1, 0, 2, 0, 99, 0, 200_000, 0, 1_000_000, 5, 1_000_002, 9);
-            assertTwins(lateKeys, lateRows, 0);
-            assertConvertToNativeAndReopen(lateKeys, lateRows, 0);
+            final String lateRows = rows(1, null, 2, null, 99, null, 200_000, null, 1_000_000, 5, 1_000_002, 9);
+            assertTwins(lateKeys, lateRows, 200_000);
+            assertConvertToNativeAndReopen(lateKeys, lateRows, 200_000);
         });
     }
 
@@ -118,11 +117,11 @@ public class ParquetFolderColumnTopWidenTest extends AbstractCairoTest {
             createCompositePartition();
             final String keyRows = compositeKeyRows();
             twins("ALTER TABLE %s ALTER COLUMN b TYPE " + targetType);
-            // the ALTER leaves the file in the source type: CONVERT TO NATIVE converts the stored rows of the base
-            // piece, which follow the late row in row group 0, as the parquet day reads them
-            assertRowGroup(0, 100, 0);
-            assertTwins(COMPOSITE_KEYS, keyRows, 0);
-            assertConvertToNativeAndReopen(COMPOSITE_KEYS, keyRows, 0);
+            // the ALTER leaves the file in the source type: CONVERT TO NATIVE converts the top of the base piece,
+            // which follows the late row in row group 0, as the parquet day reads it
+            assertRowGroup(0, 100, 99);
+            assertTwins(COMPOSITE_KEYS, keyRows, 200_000);
+            assertConvertToNativeAndReopen(COMPOSITE_KEYS, keyRows, 200_000);
         });
     }
 
@@ -232,7 +231,7 @@ public class ParquetFolderColumnTopWidenTest extends AbstractCairoTest {
     }
 
     private String compositeKeyRows() {
-        return rows(1, 0, 2, 0, 99, 0, 200_000, 0, 1_000_000, 5);
+        return rows(1, null, 2, null, 99, null, 200_000, null, 1_000_000, 5);
     }
 
     private void convertToParquet() throws Exception {
@@ -245,16 +244,15 @@ public class ParquetFolderColumnTopWidenTest extends AbstractCairoTest {
     }
 
     // the composite day: v 1..200_000, two every 100ms but v 1 alone at midnight, b added after them, and a late row
-    // with b 5, which merge-append writes as a piece of its own and the conversion puts between v 1 and v 2: it stores
-    // the top of b as 0 or false, as the plain O3 merge does
+    // with b 5, which merge-append writes as a piece of its own and the conversion puts between v 1 and v 2
     private void createCompositePartition() throws Exception {
         createTwins(" DEDUP UPSERT KEYS(ts, v)", "SELECT x, '2024-01-01'::TIMESTAMP + (x / 2) * 100_000L FROM long_sequence(200_000)");
         twins("ALTER TABLE %s ADD COLUMN b " + sourceType);
         twins("INSERT INTO %s (v, ts) VALUES (99, '2024-01-02')");
         twins("INSERT INTO %s (v, ts, b) VALUES (1_000_000, '2024-01-01T00:00:00.050000Z', " + literal(5) + ")");
         convertToParquet();
-        // row group 0: v 1, the late row and v 2..99, none of them NULL
-        assertRowGroup(0, 100, 0);
+        // row group 0: v 1, the late row and v 2..99, which the top of the base piece covers
+        assertRowGroup(0, 100, 99);
     }
 
     // the split day: v 1..1000, one a minute from 00:01, split by a late row after v 800, then b added and late rows
