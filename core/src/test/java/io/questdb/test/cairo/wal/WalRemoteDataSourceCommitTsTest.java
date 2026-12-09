@@ -40,7 +40,6 @@ import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.engine.ops.AlterOperation;
 import io.questdb.griffin.engine.ops.AlterOperationBuilder;
 import io.questdb.std.FilesFacade;
-import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.ReadOnlyObjList;
@@ -104,7 +103,7 @@ public class WalRemoteDataSourceCommitTsTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testCommitRemoteDataLegacyOverloadsDefaultToLongNull() throws Exception {
+    public void testCommitRemoteDataWithLongNullSourceCommitTs() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP, s SYMBOL, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
             final TableToken token = engine.verifyTableName("t");
@@ -123,7 +122,7 @@ public class WalRemoteDataSourceCommitTsTest extends AbstractCairoTest {
                 r1.putSym(1, "sym1");
                 r1.putInt(2, 1);
                 r1.append();
-                seqTxn1 = walWriter.commitRemoteData(10L, 100L);
+                seqTxn1 = walWriter.commitRemoteData(10L, 100L, Numbers.LONG_NULL);
             }
             drainWalQueue();
 
@@ -139,7 +138,14 @@ public class WalRemoteDataSourceCommitTsTest extends AbstractCairoTest {
                 r2.putSym(1, "sym2");
                 r2.putInt(2, 2);
                 r2.append();
-                seqTxn2 = walWriter.commitRemoteData(10L, 101L, rangeLo, rangeHi, WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE);
+                seqTxn2 = walWriter.commitRemoteData(
+                        10L,
+                        101L,
+                        Numbers.LONG_NULL,
+                        rangeLo,
+                        rangeHi,
+                        WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE
+                );
             }
 
             try (Path path = new Path();
@@ -327,75 +333,6 @@ public class WalRemoteDataSourceCommitTsTest extends AbstractCairoTest {
         });
     }
 
-    @Test
-    public void testDefaultSixArgExtensionDelegatesToFiveArg() {
-        final LongList recorded = new LongList();
-        final TableDefinitionExtension legacyExt = new TableDefinitionExtension() {
-            @Override
-            public void convertDefinitionFiles(
-                    FilesFacade ff,
-                    Path path,
-                    int dirLen,
-                    TableToken tableToken,
-                    @Nullable TableStructure structure,
-                    int commitMode
-            ) {
-            }
-
-            @Override
-            public ReadOnlyObjList<String> getDefinitionFileNames() {
-                return TableDefinitionExtension.NONE.getDefinitionFileNames();
-            }
-
-            @Override
-            public ReadOnlyObjList<String> getTablesColumnNames() {
-                return TableDefinitionExtension.NONE.getTablesColumnNames();
-            }
-
-            @Override
-            public boolean isTransactionLogForeign(TableToken tableToken) {
-                return false;
-            }
-
-            @Override
-            public Reader newReader() {
-                return Reader.NONE;
-            }
-
-            @Override
-            public void onRemoteSourceTxnApplied(
-                    TableToken tableToken,
-                    long localSeqTxn,
-                    long sourceEpoch,
-                    long sourceTxn,
-                    int commitMode
-            ) {
-                recorded.add(localSeqTxn);
-                recorded.add(sourceEpoch);
-                recorded.add(sourceTxn);
-                recorded.add(commitMode);
-            }
-
-            @Override
-            public void writeDefinitionFiles(
-                    FilesFacade ff,
-                    Path path,
-                    int dirLen,
-                    TableToken tableToken,
-                    TableStructure structure,
-                    int commitMode
-            ) {
-            }
-        };
-
-        legacyExt.onRemoteSourceTxnApplied(null, 5L, 2L, 99L, 123456789L, 1);
-        Assert.assertEquals(4, recorded.size());
-        Assert.assertEquals(5L, recorded.getQuick(0));
-        Assert.assertEquals(2L, recorded.getQuick(1));
-        Assert.assertEquals(99L, recorded.getQuick(2));
-        Assert.assertEquals(1L, recorded.getQuick(3));
-    }
-
     private static void segmentPath(Path path, TableToken tableToken, int walId) {
         path.of(configuration.getDbRoot())
                 .concat(tableToken)
@@ -435,11 +372,6 @@ public class WalRemoteDataSourceCommitTsTest extends AbstractCairoTest {
         @Override
         public ReadOnlyObjList<String> getTablesColumnNames() {
             return TableDefinitionExtension.NONE.getTablesColumnNames();
-        }
-
-        @Override
-        public boolean isTransactionLogForeign(TableToken tableToken) {
-            return false;
         }
 
         @Override

@@ -43,24 +43,26 @@ import org.junit.Test;
 
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 
 public class WalWriterPoolTest extends AbstractCairoTest {
 
     @Test
-    public void testDroppedTableWriterCloseWhenNotKeptDoesNotDoubleClose() throws Exception {
+    public void testDroppedTableWriterCloseWhenUnpoolableDoesNotDoubleClose() throws Exception {
         assertMemoryLeak(() -> {
             final CairoConfiguration config = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath());
-            try (KeepingEngine keepingEngine = new KeepingEngine(config)) {
-                keepingEngine.isKept = false;
-                keepingEngine.execute("CREATE TABLE w (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-                final TableToken token = keepingEngine.verifyTableName("w");
-                final WalWriter writer = keepingEngine.getWalWriter(token);
-                keepingEngine.execute("DROP TABLE w");
+            try (PoolingEngine poolingEngine = new PoolingEngine(config)) {
+                poolingEngine.shouldPool = false;
+                poolingEngine.execute("CREATE TABLE w (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final TableToken token = poolingEngine.verifyTableName("w");
+                final WalWriter writer = poolingEngine.getWalWriter(token);
+                poolingEngine.execute("DROP TABLE w");
                 writer.close();
                 Assert.assertFalse(writer.isOpen());
-                Assert.assertTrue(keepingEngine.lockWalWriters(token));
-                keepingEngine.unlockWalWriters(token);
+                Assert.assertTrue(poolingEngine.lockWalWriters(token));
+                poolingEngine.unlockWalWriters(token);
             }
         });
     }
@@ -71,12 +73,39 @@ public class WalWriterPoolTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testLockWalWritersFailsWhileNonKeptWriterCloses() throws Exception {
+    public void testLockWalWritersFailsWhileUnpoolableWriterCloses() throws Exception {
         assertLockWalWritersFailsDuringClose(false, false);
     }
 
     @Test
-    public void testNonKeptWriterCloseFailureStillReleasesPoolSlot() throws Exception {
+    public void testReleaseIdleUnpoolableWalWritersLeavesWriterInUse() throws Exception {
+        assertMemoryLeak(() -> {
+            final TableToken token = createWalTable();
+            try (PoolingEngine poolingEngine = new PoolingEngine()) {
+                final WalWriter idle = poolingEngine.getWalWriter(token);
+                final WalWriter busy = poolingEngine.getWalWriter(token);
+                Assert.assertEquals(1, idle.getWalId());
+                Assert.assertEquals(2, busy.getWalId());
+                idle.close();
+                Assert.assertTrue(idle.isOpen());
+
+                Assert.assertFalse(poolingEngine.releaseIdleUnpoolableWalWriters());
+                Assert.assertTrue(idle.isOpen());
+
+                poolingEngine.shouldPool = false;
+                Assert.assertTrue(poolingEngine.releaseIdleUnpoolableWalWriters());
+                Assert.assertFalse(idle.isOpen());
+                Assert.assertTrue(busy.isOpen());
+                appendRow(busy);
+                busy.commit();
+                busy.close();
+                Assert.assertFalse(busy.isOpen());
+            }
+        });
+    }
+
+    @Test
+    public void testUnpoolableWriterCloseFailureStillReleasesPoolSlot() throws Exception {
         assertMemoryLeak(() -> {
             final TableToken token = createWalTable();
             final AtomicBoolean failClose = new AtomicBoolean();
@@ -96,9 +125,9 @@ public class WalWriterPoolTest extends AbstractCairoTest {
                     return failingFf;
                 }
             };
-            try (KeepingEngine keepingEngine = new KeepingEngine(config)) {
-                keepingEngine.isKept = false;
-                final WalWriter writer = keepingEngine.getWalWriter(token);
+            try (PoolingEngine poolingEngine = new PoolingEngine(config)) {
+                poolingEngine.shouldPool = false;
+                final WalWriter writer = poolingEngine.getWalWriter(token);
                 appendRow(writer);
                 writer.commit();
                 failClose.set(true);
@@ -109,9 +138,9 @@ public class WalWriterPoolTest extends AbstractCairoTest {
                     TestUtils.assertContains(e.getFlyweightMessage(), "simulated close failure");
                 }
                 Assert.assertFalse(writer.isOpen());
-                Assert.assertTrue(keepingEngine.lockWalWriters(token));
-                keepingEngine.unlockWalWriters(token);
-                try (WalWriter next = keepingEngine.getWalWriter(token)) {
+                Assert.assertTrue(poolingEngine.lockWalWriters(token));
+                poolingEngine.unlockWalWriters(token);
+                try (WalWriter next = poolingEngine.getWalWriter(token)) {
                     Assert.assertNotSame(writer, next);
                     Assert.assertEquals(2, next.getWalId());
                 }
@@ -120,18 +149,18 @@ public class WalWriterPoolTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testNonKeptWriterCloseWhenAnotherThreadBorrowsBeforeTakeBack() throws Exception {
+    public void testUnpoolableWriterCloseWhenAnotherThreadBorrowsBeforeTakeBack() throws Exception {
         assertMemoryLeak(() -> {
             final TableToken token = createWalTable();
-            try (KeepingEngine keepingEngine = new KeepingEngine()) {
-                final WalWriter writer = keepingEngine.getWalWriter(token);
+            try (PoolingEngine poolingEngine = new PoolingEngine()) {
+                final WalWriter writer = poolingEngine.getWalWriter(token);
                 final CountDownLatch borrowed = new CountDownLatch(1);
                 final CountDownLatch allowHelperClose = new CountDownLatch(1);
                 final AtomicReference<WalWriter> helperWriter = new AtomicReference<>();
                 final AtomicReference<Throwable> helperError = new AtomicReference<>();
                 final Thread helper = new Thread(() -> {
                     try {
-                        helperWriter.set(keepingEngine.getWalWriter(token));
+                        helperWriter.set(poolingEngine.getWalWriter(token));
                         borrowed.countDown();
                         TestUtils.await(allowHelperClose);
                         final WalWriter borrowedWriter = helperWriter.get();
@@ -144,17 +173,27 @@ public class WalWriterPoolTest extends AbstractCairoTest {
                     }
                 });
 
-                keepingEngine.isKept = false;
-                keepingEngine.onIsIdleWalWriterKept = () -> {
-                    keepingEngine.onIsIdleWalWriterKept = null;
-                    helper.start();
-                    TestUtils.await(borrowed);
+                final Thread returnThread = Thread.currentThread();
+                final AtomicInteger returnCalls = new AtomicInteger();
+                poolingEngine.onShouldPoolWalWriter = () -> {
+                    if (Thread.currentThread() == returnThread) {
+                        if (returnCalls.getAndIncrement() == 0) {
+                            return true;
+                        }
+                        poolingEngine.shouldPool = false;
+                        poolingEngine.onShouldPoolWalWriter = null;
+                        helper.start();
+                        TestUtils.await(borrowed);
+                        return false;
+                    }
+                    return poolingEngine.shouldPool;
                 };
 
                 try {
                     writer.close();
+                    Assert.assertEquals(2, returnCalls.get());
                     Assert.assertSame(writer, helperWriter.get());
-                    Assert.assertTrue("takeBack must not close a writer borrowed by another thread", writer.isOpen());
+                    Assert.assertTrue("takeBackAndClose must not close a writer borrowed by another thread", writer.isOpen());
                 } finally {
                     allowHelperClose.countDown();
                     helper.join();
@@ -163,98 +202,87 @@ public class WalWriterPoolTest extends AbstractCairoTest {
                     throw new AssertionError(helperError.get());
                 }
                 Assert.assertFalse(writer.isOpen());
-                Assert.assertTrue(keepingEngine.lockWalWriters(token));
-                keepingEngine.unlockWalWriters(token);
+                Assert.assertTrue(poolingEngine.lockWalWriters(token));
+                poolingEngine.unlockWalWriters(token);
             }
         });
     }
 
     @Test
-    public void testNonKeptWriterCloseWhenAnotherThreadReleasesBeforeTakeBack() throws Exception {
+    public void testUnpoolableWriterCloseWhenAnotherThreadReleasesBeforeTakeBack() throws Exception {
         assertMemoryLeak(() -> {
             final TableToken token = createWalTable();
-            try (KeepingEngine keepingEngine = new KeepingEngine()) {
-                final WalWriter writer = keepingEngine.getWalWriter(token);
+            try (PoolingEngine poolingEngine = new PoolingEngine()) {
+                final WalWriter writer = poolingEngine.getWalWriter(token);
+                final AtomicBoolean evictedByHelper = new AtomicBoolean();
                 final AtomicReference<Throwable> helperError = new AtomicReference<>();
 
-                keepingEngine.isKept = false;
-                keepingEngine.onIsIdleWalWriterKept = () -> {
-                    keepingEngine.onIsIdleWalWriterKept = null;
-                    final Thread helper = new Thread(() -> {
-                        try {
-                            keepingEngine.releaseIdleWalWriters();
-                        } catch (Throwable th) {
-                            helperError.set(th);
+                final Thread returnThread = Thread.currentThread();
+                final AtomicInteger returnCalls = new AtomicInteger();
+                poolingEngine.onShouldPoolWalWriter = () -> {
+                    if (Thread.currentThread() == returnThread) {
+                        if (returnCalls.getAndIncrement() == 0) {
+                            return true;
                         }
-                    });
-                    helper.start();
-                    try {
-                        helper.join();
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        throw new AssertionError(e);
+                        poolingEngine.shouldPool = false;
+                        poolingEngine.onShouldPoolWalWriter = null;
+                        final Thread helper = new Thread(() -> {
+                            try {
+                                evictedByHelper.set(poolingEngine.releaseIdleUnpoolableWalWriters());
+                            } catch (Throwable th) {
+                                helperError.set(th);
+                            }
+                        });
+                        helper.start();
+                        try {
+                            helper.join();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new AssertionError(e);
+                        }
+                        return false;
                     }
+                    return poolingEngine.shouldPool;
                 };
 
                 writer.close();
                 if (helperError.get() != null) {
                     throw new AssertionError(helperError.get());
                 }
+                Assert.assertEquals(2, returnCalls.get());
+                Assert.assertTrue(evictedByHelper.get());
                 Assert.assertFalse(writer.isOpen());
-                Assert.assertTrue(keepingEngine.lockWalWriters(token));
-                keepingEngine.unlockWalWriters(token);
+                Assert.assertTrue(poolingEngine.lockWalWriters(token));
+                poolingEngine.unlockWalWriters(token);
             }
         });
     }
 
     @Test
-    public void testReleaseIdleWalWritersLeavesWriterInUse() throws Exception {
+    public void testWriterTheEngineDoesNotPoolClosesOnReturn() throws Exception {
         assertMemoryLeak(() -> {
             final TableToken token = createWalTable();
-            try (KeepingEngine keepingEngine = new KeepingEngine()) {
-                final WalWriter idle = keepingEngine.getWalWriter(token);
-                final WalWriter busy = keepingEngine.getWalWriter(token);
-                Assert.assertEquals(1, idle.getWalId());
-                Assert.assertEquals(2, busy.getWalId());
-                idle.close();
-                Assert.assertTrue(idle.isOpen());
-
-                keepingEngine.releaseIdleWalWriters();
-                Assert.assertFalse(idle.isOpen());
-                Assert.assertTrue(busy.isOpen());
-                appendRow(busy);
-                busy.commit();
-                busy.close();
-                Assert.assertTrue(busy.isOpen());
-            }
-        });
-    }
-
-    @Test
-    public void testWriterTheEngineDoesNotKeepClosesOnReturn() throws Exception {
-        assertMemoryLeak(() -> {
-            final TableToken token = createWalTable();
-            try (KeepingEngine keepingEngine = new KeepingEngine()) {
-                final WalWriter writer = keepingEngine.getWalWriter(token);
+            try (PoolingEngine poolingEngine = new PoolingEngine()) {
+                final WalWriter writer = poolingEngine.getWalWriter(token);
                 Assert.assertEquals(1, writer.getWalId());
                 writer.close();
                 Assert.assertTrue(writer.isOpen());
 
-                keepingEngine.isKept = false;
-                Assert.assertSame(writer, keepingEngine.getWalWriter(token));
+                poolingEngine.shouldPool = false;
+                Assert.assertSame(writer, poolingEngine.getWalWriter(token));
                 appendRow(writer);
                 writer.commit();
                 writer.close();
                 Assert.assertFalse(writer.isOpen());
-                try (WalWriter next = keepingEngine.getWalWriter(token)) {
+                try (WalWriter next = poolingEngine.getWalWriter(token)) {
                     Assert.assertEquals(2, next.getWalId());
                 }
 
-                keepingEngine.isKept = true;
-                try (WalWriter next = keepingEngine.getWalWriter(token)) {
+                poolingEngine.shouldPool = true;
+                try (WalWriter next = poolingEngine.getWalWriter(token)) {
                     Assert.assertEquals(3, next.getWalId());
                 }
-                try (WalWriter next = keepingEngine.getWalWriter(token)) {
+                try (WalWriter next = poolingEngine.getWalWriter(token)) {
                     Assert.assertEquals(3, next.getWalId());
                 }
             }
@@ -267,7 +295,7 @@ public class WalWriterPoolTest extends AbstractCairoTest {
         row.append();
     }
 
-    private static void assertLockWalWritersFailsDuringClose(boolean isKept, boolean dropTable) throws Exception {
+    private static void assertLockWalWritersFailsDuringClose(boolean shouldPool, boolean dropTable) throws Exception {
         assertMemoryLeak(() -> {
             final CairoConfiguration config = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath());
             final CountDownLatch inDoClose = new CountDownLatch(1);
@@ -275,20 +303,20 @@ public class WalWriterPoolTest extends AbstractCairoTest {
             final AtomicBoolean sawCloseEvent = new AtomicBoolean();
             final short expectedEvent = dropTable ? PoolListener.EV_DROPPED : PoolListener.EV_OUT_OF_POOL_CLOSE;
             final PausingWalLocker locker = new PausingWalLocker(inDoClose, allowUnlock);
-            try (KeepingEngine keepingEngine = new KeepingEngine(config, locker)) {
-                keepingEngine.isKept = isKept;
-                keepingEngine.execute("CREATE TABLE w (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-                final TableToken token = keepingEngine.verifyTableName("w");
-                keepingEngine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
+            try (PoolingEngine poolingEngine = new PoolingEngine(config, locker)) {
+                poolingEngine.shouldPool = shouldPool;
+                poolingEngine.execute("CREATE TABLE w (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final TableToken token = poolingEngine.verifyTableName("w");
+                poolingEngine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
                     if (factoryType == PoolListener.SRC_WAL_WRITER && event == expectedEvent) {
                         sawCloseEvent.set(true);
                     }
                 });
-                final WalWriter writer = keepingEngine.getWalWriter(token);
+                final WalWriter writer = poolingEngine.getWalWriter(token);
                 appendRow(writer);
                 writer.commit();
                 if (dropTable) {
-                    keepingEngine.execute("DROP TABLE w");
+                    poolingEngine.execute("DROP TABLE w");
                 }
 
                 final AtomicReference<Throwable> closerError = new AtomicReference<>();
@@ -305,9 +333,9 @@ public class WalWriterPoolTest extends AbstractCairoTest {
                 closer.start();
                 try {
                     TestUtils.await(inDoClose);
-                    isLockedDuringClose = keepingEngine.lockWalWriters(token);
+                    isLockedDuringClose = poolingEngine.lockWalWriters(token);
                     if (isLockedDuringClose) {
-                        keepingEngine.unlockWalWriters(token);
+                        poolingEngine.unlockWalWriters(token);
                     }
                 } finally {
                     allowUnlock.countDown();
@@ -323,8 +351,8 @@ public class WalWriterPoolTest extends AbstractCairoTest {
                 );
                 Assert.assertFalse(writer.isOpen());
                 Assert.assertTrue(sawCloseEvent.get());
-                Assert.assertTrue(keepingEngine.lockWalWriters(token));
-                keepingEngine.unlockWalWriters(token);
+                Assert.assertTrue(poolingEngine.lockWalWriters(token));
+                poolingEngine.unlockWalWriters(token);
             }
         });
     }
@@ -334,29 +362,29 @@ public class WalWriterPoolTest extends AbstractCairoTest {
         return engine.verifyTableName("w");
     }
 
-    private static class KeepingEngine extends CairoEngine {
-        volatile boolean isKept = true;
-        volatile Runnable onIsIdleWalWriterKept;
+    private static class PoolingEngine extends CairoEngine {
+        volatile BooleanSupplier onShouldPoolWalWriter;
+        volatile boolean shouldPool = true;
 
-        KeepingEngine() {
+        PoolingEngine() {
             super(AbstractCairoTest.configuration);
         }
 
-        KeepingEngine(CairoConfiguration configuration) {
+        PoolingEngine(CairoConfiguration configuration) {
             super(configuration);
         }
 
-        KeepingEngine(CairoConfiguration configuration, WalLocker walLocker) {
+        PoolingEngine(CairoConfiguration configuration, WalLocker walLocker) {
             super(configuration, walLocker);
         }
 
         @Override
-        public boolean isIdleWalWriterKept(TableToken tableToken) {
-            final Runnable hook = onIsIdleWalWriterKept;
+        public boolean shouldPoolWalWriter(TableToken tableToken) {
+            final BooleanSupplier hook = onShouldPoolWalWriter;
             if (hook != null) {
-                hook.run();
+                return hook.getAsBoolean();
             }
-            return isKept;
+            return shouldPool;
         }
     }
 

@@ -38,8 +38,6 @@ import io.questdb.tasks.TelemetryWalTask;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
-import java.lang.invoke.VarHandle;
-
 public class WalWriterPool extends AbstractMultiTenantPool<WalWriterPool.WalWriterTenant> {
 
     private final CairoEngine engine;
@@ -75,22 +73,6 @@ public class WalWriterPool extends AbstractMultiTenantPool<WalWriterPool.WalWrit
                 engine.getRecentWriteTracker(),
                 engine.getTelemetryWal()
         );
-    }
-
-    @Override
-    protected boolean returnToPool(WalWriterTenant tenant) {
-        final Entry<WalWriterTenant> e = tenant.getEntry();
-        if (!super.returnToPool(tenant)) {
-            return false;
-        }
-        // Orders the release of the slot before the read of the engine's state: an engine that stops keeping idle
-        // writers changes that state first, then releases them, so either it finds this writer idle or this return
-        // sees the change.
-        VarHandle.fullFence();
-        if (!engine.isIdleWalWriterKept(tenant.getTableToken())) {
-            takeBackAndClose(tenant, e);
-        }
-        return true;
     }
 
     @Override

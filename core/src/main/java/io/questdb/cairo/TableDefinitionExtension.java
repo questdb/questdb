@@ -72,11 +72,6 @@ public interface TableDefinitionExtension {
         }
 
         @Override
-        public boolean isTransactionLogForeign(TableToken tableToken) {
-            return false;
-        }
-
-        @Override
         public Reader newReader() {
             return Reader.NONE;
         }
@@ -184,17 +179,6 @@ public interface TableDefinitionExtension {
     ReadOnlyObjList<String> getTablesColumnNames();
 
     /**
-     * Whether the WAL table follows the transaction log of a table in another database rather than keeping its
-     * own. The TTL and the renames that log carries belong to that other table: the table's writer applies
-     * neither, so the table keeps its partitions and its name. That database may run a later version, so the WAL
-     * apply reads an event of any type this version does not know as an unknown event, which
-     * {@link io.questdb.cairo.wal.WalTxnTypeHandler#applyUnknownWalTxn} gets, rather than refuse it as a corrupt
-     * record: only the downstream range is unknown otherwise, see
-     * {@link io.questdb.cairo.wal.WalTxnType#isDownstreamType}. The writer asks once, when it opens the table.
-     */
-    boolean isTransactionLogForeign(TableToken tableToken);
-
-    /**
      * Creates a reader of the definitions. Its owner, such as a cursor, keeps it for as long as it lives,
      * reads any number of tables with it, and closes it when it closes itself.
      */
@@ -213,19 +197,9 @@ public interface TableDefinitionExtension {
             long localSeqTxn,
             long sourceEpoch,
             long sourceTxn,
-            int commitMode
-    ) {
-    }
-
-    default void onRemoteSourceTxnApplied(
-            TableToken tableToken,
-            long localSeqTxn,
-            long sourceEpoch,
-            long sourceTxn,
             long sourceCommitTs,
             int commitMode
     ) {
-        onRemoteSourceTxnApplied(tableToken, localSeqTxn, sourceEpoch, sourceTxn, commitMode);
     }
 
     /**

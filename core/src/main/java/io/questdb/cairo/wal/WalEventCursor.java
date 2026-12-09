@@ -519,8 +519,7 @@ public class WalEventCursor {
     /**
      * Whether a record of a type this version does not know, below the downstream range too,
      * reads as an unknown event rather than as a corrupt record: the WAL of a table that another
-     * database writes may hold events of its later version, see
-     * {@link WalTxnTypeHandler#isUnknownWalTxnTypeAccepted}.
+     * database writes may hold events of its later version.
      */
     void setUnknownTypeAccepted(boolean isUnknownTypeAccepted) {
         this.isUnknownTypeAccepted = isUnknownTypeAccepted;

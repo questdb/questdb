@@ -564,16 +564,8 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         );
     }
 
-    public long commitRemoteData(long sourceEpoch, long sourceTxn) {
-        return commitRemoteData(sourceEpoch, sourceTxn, Numbers.LONG_NULL, 0, 0, WAL_DEDUP_MODE_DEFAULT);
-    }
-
     public long commitRemoteData(long sourceEpoch, long sourceTxn, long sourceCommitTs) {
         return commitRemoteData(sourceEpoch, sourceTxn, sourceCommitTs, 0, 0, WAL_DEDUP_MODE_DEFAULT);
-    }
-
-    public long commitRemoteData(long sourceEpoch, long sourceTxn, long replaceRangeLowTs, long replaceRangeHiTs, byte dedupMode) {
-        return commitRemoteData(sourceEpoch, sourceTxn, Numbers.LONG_NULL, replaceRangeLowTs, replaceRangeHiTs, dedupMode);
     }
 
     public long commitRemoteData(
@@ -602,14 +594,6 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             rollSegmentOnNextRow = false;
         }
         return lastSeqTxn;
-    }
-
-    public void appendSymbolKeyRaw(int columnIndex, int localKey) {
-        rollSegmentIfNeeded();
-        if (localKey == SymbolTable.VALUE_IS_NULL) {
-            markSymbolMapNull(columnIndex);
-        }
-        getDataColumn(columnIndex).putInt(localKey);
     }
 
     public void finishRemoteColumnarWrite(long rowCount, long minTimestamp, long maxTimestamp, boolean outOfOrder) {
@@ -690,10 +674,6 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     public MemoryMA getDesignatedTimestampMemory() {
         rollSegmentIfNeeded();
         return getDataColumn(timestampIndex);
-    }
-
-    public void markColumnWrittenForRemote(int columnIndex, long lastWrittenRow) {
-        rowValueIsNotNull.setQuick(columnIndex, lastWrittenRow);
     }
 
     public int resolveSymbolForRemote(int columnIndex, CharSequence symbol) {
@@ -3545,7 +3525,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
      * Marks a symbol column as containing a NULL value. Package-private for
      * columnar appender so the WAL event includes the null flag change.
      */
-    public void markSymbolMapNull(int columnIndex) {
+    void markSymbolMapNull(int columnIndex) {
         if (!symbolMapNullFlags.get(columnIndex)) {
             symbolMapNullFlags.set(columnIndex, true);
             symbolMapNullFlagsChanged.set(columnIndex, true);
