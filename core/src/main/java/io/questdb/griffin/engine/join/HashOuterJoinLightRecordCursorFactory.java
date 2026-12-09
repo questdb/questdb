@@ -33,6 +33,7 @@ import io.questdb.cairo.map.MapFactory;
 import io.questdb.cairo.map.MapKey;
 import io.questdb.cairo.map.MapRecordCursor;
 import io.questdb.cairo.map.MapValue;
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -318,7 +319,7 @@ public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCur
                 RecordCursor cursor = swapped ? masterCursor : slaveCursor;
                 st = cursor.newSymbolTable(columnIndex - columnSplit);
             }
-            return wrapNullExtendedNewSymbolTable(st);
+            return NullIncludingSymbolTable.wrapOwned(st);
         }
 
         @Override

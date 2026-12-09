@@ -30,6 +30,13 @@ public interface StaticSymbolTable extends SymbolTable, SymbolLookup {
 
     boolean containsNullValue();
 
+    @Override
+    default StaticSymbolTable getStaticSymbolTable() {
+        return this;
+    }
+
+    int getSymbolCount();
+
     /**
      * Returns a stable generation for the key-to-value mapping. Implementations increment the
      * generation whenever an existing key may resolve to a different value. Implementations that
@@ -38,8 +45,6 @@ public interface StaticSymbolTable extends SymbolTable, SymbolLookup {
     default long getSymbolTableGeneration() {
         return NO_SYMBOL_TABLE_GENERATION;
     }
-
-    int getSymbolCount();
 
     /**
      * Resolves {@code value} like {@link #keyOf(CharSequence)}. {@code cachedKey} is the key an

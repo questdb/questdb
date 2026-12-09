@@ -51,6 +51,11 @@ public interface SymbolMapReader extends StaticSymbolTable {
      */
     void copySortedKeysTo(IntList keys);
 
+    @Override
+    default SymbolMapReader getBackingSymbolMapReader() {
+        return this;
+    }
+
     int getSymbolCapacity();
 
     // Mapped memory to the .o file

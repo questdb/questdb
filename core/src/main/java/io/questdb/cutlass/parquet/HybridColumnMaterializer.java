@@ -29,12 +29,10 @@ import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.StringTypeDriver;
 import io.questdb.cairo.SymbolMapReader;
-import io.questdb.cairo.SymbolMapReaderImpl;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.VarcharTypeDriver;
 import io.questdb.cairo.arr.ArrayTypeDriver;
 import io.questdb.cairo.sql.Function;
-import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
@@ -50,12 +48,8 @@ import io.questdb.cairo.vm.api.MemoryR;
 import io.questdb.griffin.PriorityMetadata;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.columns.ColumnFunction;
-import io.questdb.griffin.engine.functions.columns.SymbolColumn;
 import io.questdb.griffin.engine.functions.constants.NullConstant;
-import io.questdb.griffin.engine.functions.memoization.MemoizerFunction;
-import io.questdb.griffin.engine.groupby.MapSymbolColumn;
 import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
 import io.questdb.griffin.engine.table.parquet.ParquetDecoder;
 import io.questdb.griffin.engine.table.parquet.RowGroupBuffers;
@@ -156,44 +150,19 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
         if (!ColumnType.isSymbol(metadata.getColumnType(columnIndex)) || !metadata.isSymbolTableStatic(columnIndex)) {
             return null;
         }
-        SymbolTable symbolTable;
+        final SymbolTable symbolTable;
         try {
             symbolTable = cursor.getSymbolTable(columnIndex);
         } catch (UnsupportedOperationException e) {
             // a cursor that serves no symbol tables
             return null;
         }
-        while (true) {
-            if (symbolTable instanceof SymbolMapReader symbolMapReader) {
-                return symbolMapReader.getSymbolValuesColumn() != null && symbolMapReader.getSymbolOffsetsColumn() != null
-                        ? symbolMapReader
-                        : null;
-            }
-            if (symbolTable instanceof NullIncludingSymbolTable nullIncluding) {
-                symbolTable = nullIncluding.getDelegate();
-                continue;
-            }
-            final SymbolMapReaderImpl viewedReader = SymbolMapReaderImpl.getViewedReader(symbolTable);
-            if (viewedReader != null) {
-                symbolTable = viewedReader;
-                continue;
-            }
-            if (!(symbolTable instanceof SymbolFunction symbolFunction) || !symbolFunction.isSymbolTableStatic()) {
-                return null;
-            }
-            if (symbolFunction instanceof MemoizerFunction memoizerFunction) {
-                final Function arg = memoizerFunction.getArg();
-                // a memoizer reports a static symbol table only for a SymbolFunction argument
-                assert arg instanceof SymbolTable;
-                symbolTable = (SymbolTable) arg;
-            } else if (symbolFunction instanceof SymbolColumn symbolColumn) {
-                symbolTable = symbolColumn.getSourceSymbolTable();
-            } else if (symbolFunction instanceof MapSymbolColumn mapSymbolColumn) {
-                symbolTable = mapSymbolColumn.getSourceSymbolTable();
-            } else {
-                return null;
-            }
-        }
+        final SymbolMapReader symbolMapReader = symbolTable != null ? symbolTable.getBackingSymbolMapReader() : null;
+        return symbolMapReader != null
+                && symbolMapReader.getSymbolValuesColumn() != null
+                && symbolMapReader.getSymbolOffsetsColumn() != null
+                ? symbolMapReader
+                : null;
     }
 
     private static boolean isTypePreservingParquetPassThrough(int sourceColumnType, int outputColumnType) {

@@ -24,21 +24,81 @@
 
 package io.questdb.cairo.sql;
 
+import io.questdb.cairo.SymbolMapReader;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Decorates a {@link StaticSymbolTable} to report {@link #containsNullValue()} as {@code true}
  * for operators and functions that can synthesize {@link SymbolTable#VALUE_IS_NULL}, such as
- * {@code lag}/{@code lead}, symbol aggregates over empty windows, or {@code SAMPLE BY ... FILL}.
+ * {@code lag}/{@code lead}, symbol aggregates over empty windows, outer/temporal joins, or
+ * {@code SAMPLE BY ... FILL}.
  */
 public final class NullIncludingSymbolTable implements StaticSymbolTable, QuietCloseable {
     private final StaticSymbolTable delegate;
     private final boolean isOwned;
+    private final boolean isPassThrough;
 
     public NullIncludingSymbolTable(StaticSymbolTable delegate, boolean isOwned) {
+        this(delegate, isOwned, false);
+    }
+
+    public NullIncludingSymbolTable(StaticSymbolTable delegate, boolean isOwned, boolean isPassThrough) {
         this.delegate = delegate;
         this.isOwned = isOwned;
+        this.isPassThrough = isPassThrough;
+    }
+
+    /**
+     * Returns a borrowed symbol table that reports {@link StaticSymbolTable#containsNullValue()} as
+     * {@code true}, caching the wrapper in {@code cache} at {@code columnIndex} to avoid per-call
+     * allocations. Preserves {@link SymbolTable#getBackingSymbolMapReader()} only when the input
+     * symbol table itself exposes a backing reader.
+     */
+    public static @Nullable SymbolTable wrapBorrowed(
+            @Nullable SymbolTable symbolTable,
+            int columnIndex,
+            ObjList<NullIncludingSymbolTable> cache
+    ) {
+        if (symbolTable == null) {
+            return null;
+        }
+        final StaticSymbolTable staticTable = symbolTable.getStaticSymbolTable();
+        if (staticTable == null || staticTable.containsNullValue()) {
+            return symbolTable;
+        }
+        final boolean isPassThrough = symbolTable.getBackingSymbolMapReader() != null;
+        NullIncludingSymbolTable wrapped = cache.getQuiet(columnIndex);
+        if (wrapped == null || wrapped.delegate != staticTable || wrapped.isPassThrough != isPassThrough) {
+            wrapped = new NullIncludingSymbolTable(staticTable, false, isPassThrough);
+            cache.extendAndSet(columnIndex, wrapped);
+        }
+        return wrapped;
+    }
+
+    /**
+     * Wraps an owned {@link StaticSymbolTable} returned from {@code newSymbolTable()} when it does
+     * not already report {@link StaticSymbolTable#containsNullValue()}, preserving pass-through
+     * status from {@code symbolTable}. Non-{@link StaticSymbolTable} instances (such as closeable
+     * {@code SymbolFunction}s) are returned as-is so ownership is never dropped.
+     */
+    public static @Nullable SymbolTable wrapOwned(@Nullable SymbolTable symbolTable) {
+        return wrapOwned(symbolTable, symbolTable != null && symbolTable.getBackingSymbolMapReader() != null);
+    }
+
+    /**
+     * Wraps an owned {@link StaticSymbolTable} returned from {@code newSymbolTable()} when it does
+     * not already report {@link StaticSymbolTable#containsNullValue()}, using the explicit
+     * {@code isPassThrough} flag. Non-{@link StaticSymbolTable} instances are returned as-is so
+     * ownership is never dropped.
+     */
+    public static @Nullable SymbolTable wrapOwned(@Nullable SymbolTable symbolTable, boolean isPassThrough) {
+        if (symbolTable instanceof StaticSymbolTable staticTable && !staticTable.containsNullValue()) {
+            return new NullIncludingSymbolTable(staticTable, true, isPassThrough);
+        }
+        return symbolTable;
     }
 
     @Override
@@ -51,6 +111,11 @@ public final class NullIncludingSymbolTable implements StaticSymbolTable, QuietC
     @Override
     public boolean containsNullValue() {
         return true;
+    }
+
+    @Override
+    public @Nullable SymbolMapReader getBackingSymbolMapReader() {
+        return isPassThrough ? delegate.getBackingSymbolMapReader() : null;
     }
 
     public StaticSymbolTable getDelegate() {
@@ -73,6 +138,11 @@ public final class NullIncludingSymbolTable implements StaticSymbolTable, QuietC
     }
 
     @Override
+    public int keyOf(CharSequence value, int cachedKey) {
+        return delegate.keyOf(value, cachedKey);
+    }
+
+    @Override
     public CharSequence valueBOf(int key) {
         return delegate.valueBOf(key);
     }
@@ -80,5 +150,32 @@ public final class NullIncludingSymbolTable implements StaticSymbolTable, QuietC
     @Override
     public CharSequence valueOf(int key) {
         return delegate.valueOf(key);
+    }
+
+    @Override
+    public CharSequence valueOfOnce(int key) {
+        return delegate.valueOfOnce(key);
+    }
+
+    /**
+     * Single-column cache slot for non-pass-through computed functions (aggregates, window
+     * functions) that borrow a {@link StaticSymbolTable} and wrap it when it lacks NULL.
+     */
+    public static final class Slot {
+        private NullIncludingSymbolTable cached;
+
+        public void clear() {
+            cached = null;
+        }
+
+        public @Nullable StaticSymbolTable getOrWrap(@Nullable StaticSymbolTable table) {
+            if (table == null || table.containsNullValue()) {
+                return table;
+            }
+            if (cached == null || cached.delegate != table) {
+                cached = new NullIncludingSymbolTable(table, false, false);
+            }
+            return cached;
+        }
     }
 }

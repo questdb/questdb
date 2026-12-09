@@ -58,7 +58,7 @@ public abstract class AbstractAsOfJoinFastRecordCursor implements NoRandomAccess
     protected final int slaveTimestampIndex;
     // Scale factor for slave timestamps to normalize to nanoseconds.
     protected final long slaveTimestampScale;
-    private final ObjList<NullIncludingSymbolTable> nullSymbolTables = new ObjList<>();
+    private final ObjList<NullIncludingSymbolTable> nullSymbolTables = new ObjList<>(0);
     // Flag for forward/backward scan through slave's time frames.
     protected boolean isSlaveForwardScan;
     // Flag indicating if slave open is pending.
@@ -154,7 +154,6 @@ public abstract class AbstractAsOfJoinFastRecordCursor implements NoRandomAccess
     public void close() {
         masterCursor = Misc.free(masterCursor);
         slaveTimeFrameCursor = Misc.free(slaveTimeFrameCursor);
-        nullSymbolTables.clear();
     }
 
     @Override
@@ -173,10 +172,10 @@ public abstract class AbstractAsOfJoinFastRecordCursor implements NoRandomAccess
             return masterCursor.getSymbolTable(columnIndex);
         }
         final int slaveCol = columnIndex - columnSplit;
-        return AbstractJoinCursor.wrapNullExtendedSymbolTable(
-                nullSymbolTables,
+        return NullIncludingSymbolTable.wrapBorrowed(
+                slaveTimeFrameCursor.getSymbolTable(slaveCol),
                 slaveCol,
-                slaveTimeFrameCursor.getSymbolTable(slaveCol)
+                nullSymbolTables
         );
     }
 
@@ -185,7 +184,7 @@ public abstract class AbstractAsOfJoinFastRecordCursor implements NoRandomAccess
         if (columnIndex < columnSplit) {
             return masterCursor.newSymbolTable(columnIndex);
         }
-        return AbstractJoinCursor.wrapNullExtendedNewSymbolTable(
+        return NullIncludingSymbolTable.wrapOwned(
                 slaveTimeFrameCursor.newSymbolTable(columnIndex - columnSplit)
         );
     }

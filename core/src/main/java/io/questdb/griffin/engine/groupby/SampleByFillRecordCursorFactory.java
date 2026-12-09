@@ -51,12 +51,10 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
-import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.griffin.engine.functions.constants.ArrayConstant;
 import io.questdb.griffin.engine.functions.constants.NullConstant;
@@ -491,7 +489,7 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
         // runs with no fixed-size PREV source.
         private final SimpleMapValue nonKeyedPrevCache;
         // Cached NullIncludingSymbolTable wrappers per output column whose gap rows can synthesize NULL.
-        private final ObjList<NullIncludingSymbolTable> nullSymbolTables = new ObjList<>();
+        private final ObjList<NullIncludingSymbolTable> nullSymbolTables = new ObjList<>(0);
         private final IntList outputColToKeyPos = new IntList();
         // Per output column: MapValue slot for the cached fixed-size PREV value,
         // or -1 if not slot-eligible (variable-width sources fall back to PREV_SLOT).
@@ -619,7 +617,6 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
             baseCursor = null;
             baseRecord = null;
             prevRecord = null;
-            nullSymbolTables.clear();
             Throwable failure = Misc.freeBestEffort(null, recordChain);
             if (recordChain != null) {
                 recordChain.setMemoryTracker(null);
@@ -640,19 +637,7 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
         @Override
         public SymbolTable getSymbolTable(int columnIndex) {
             final SymbolTable st = sourceCursor.getSymbolTable(columnIndex);
-            if (canSynthesizeNull(columnIndex)) {
-                final StaticSymbolTable staticTable = st instanceof StaticSymbolTable s ? s
-                        : st instanceof SymbolFunction sf ? sf.getStaticSymbolTable() : null;
-                if (staticTable != null && !staticTable.containsNullValue()) {
-                    NullIncludingSymbolTable wrapped = nullSymbolTables.getQuiet(columnIndex);
-                    if (wrapped == null || wrapped.getDelegate() != staticTable) {
-                        wrapped = new NullIncludingSymbolTable(staticTable, false);
-                        nullSymbolTables.extendAndSet(columnIndex, wrapped);
-                    }
-                    return wrapped;
-                }
-            }
-            return st;
+            return canSynthesizeNull(columnIndex) ? NullIncludingSymbolTable.wrapBorrowed(st, columnIndex, nullSymbolTables) : st;
         }
 
         @Override
@@ -779,12 +764,7 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
         @Override
         public SymbolTable newSymbolTable(int columnIndex) {
             final SymbolTable st = sourceCursor.newSymbolTable(columnIndex);
-            if (canSynthesizeNull(columnIndex)
-                    && st instanceof StaticSymbolTable staticTable
-                    && !staticTable.containsNullValue()) {
-                return new NullIncludingSymbolTable(staticTable, true);
-            }
-            return st;
+            return canSynthesizeNull(columnIndex) ? NullIncludingSymbolTable.wrapOwned(st) : st;
         }
 
         private boolean canSynthesizeNull(int columnIndex) {

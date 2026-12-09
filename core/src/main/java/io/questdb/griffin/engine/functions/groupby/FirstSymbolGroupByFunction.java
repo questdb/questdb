@@ -47,10 +47,10 @@ import org.jetbrains.annotations.TestOnly;
 
 public class FirstSymbolGroupByFunction extends SymbolFunction implements GroupByFunction, UnaryFunction {
     protected final SymbolFunction arg;
+    private final NullIncludingSymbolTable.Slot staticSymbolTable = new NullIncludingSymbolTable.Slot();
     protected int valueIndex;
     // A view of its own: first(s) and last(s) would otherwise resolve through the one reader of
     // column s and rebind each other's values inside nullif(first(s), last(s)) and alike.
-    private NullIncludingSymbolTable staticSymbolTable;
     private SymbolTable symbolTable;
 
     public FirstSymbolGroupByFunction(@NotNull SymbolFunction arg) {
@@ -60,7 +60,7 @@ public class FirstSymbolGroupByFunction extends SymbolFunction implements GroupB
     @Override
     public void close() {
         UnaryFunction.super.close();
-        staticSymbolTable = null;
+        staticSymbolTable.clear();
         symbolTable = Misc.freeIfCloseable(symbolTable);
     }
 
@@ -103,15 +103,8 @@ public class FirstSymbolGroupByFunction extends SymbolFunction implements GroupB
 
     @Override
     public @Nullable StaticSymbolTable getStaticSymbolTable() {
-        final StaticSymbolTable table = arg.getStaticSymbolTable();
-        if (table == null) {
-            return null;
-        }
         // Empty windows, empty aggregates and SAMPLE BY FILL(NULL) synthesize NULL even when the source has none.
-        if (staticSymbolTable == null || staticSymbolTable.getDelegate() != table) {
-            staticSymbolTable = new NullIncludingSymbolTable(table, false);
-        }
-        return staticSymbolTable;
+        return staticSymbolTable.getOrWrap(arg.getStaticSymbolTable());
     }
 
     @Override
@@ -181,10 +174,7 @@ public class FirstSymbolGroupByFunction extends SymbolFunction implements GroupB
         // this implementation does not have its own symbol table
         // it fully relies on the argument
         final SymbolTable table = arg.newSymbolTable();
-        if (arg.isSymbolTableStatic() && table instanceof StaticSymbolTable staticTable) {
-            return new NullIncludingSymbolTable(staticTable, true);
-        }
-        return table;
+        return arg.isSymbolTableStatic() ? NullIncludingSymbolTable.wrapOwned(table, false) : table;
     }
 
     @Override

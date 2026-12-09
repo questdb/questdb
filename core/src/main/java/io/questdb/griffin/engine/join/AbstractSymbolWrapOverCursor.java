@@ -39,7 +39,7 @@ public abstract class AbstractSymbolWrapOverCursor implements NoRandomAccessReco
     protected final long masterTimestampScale;
     protected final long slaveTimestampScale;
     private final ColumnFilter masterTableKeyColumns;
-    private final ObjList<NullIncludingSymbolTable> nullSymbolTables = new ObjList<>();
+    private final ObjList<NullIncludingSymbolTable> nullSymbolTables = new ObjList<>(0);
     private final IntList slaveColumnIndex;
     private final int slaveWrappedOverMaster;
     protected RecordCursor masterCursor;
@@ -68,7 +68,6 @@ public abstract class AbstractSymbolWrapOverCursor implements NoRandomAccessReco
     public void close() {
         masterCursor = Misc.free(masterCursor);
         slaveCursor = Misc.free(slaveCursor);
-        nullSymbolTables.clear();
     }
 
     @Override
@@ -84,7 +83,7 @@ public abstract class AbstractSymbolWrapOverCursor implements NoRandomAccessReco
         } else {
             st = slaveCursor.getSymbolTable(slaveColumnIndex.getQuick(slaveCol));
         }
-        return AbstractJoinCursor.wrapNullExtendedSymbolTable(nullSymbolTables, slaveCol, st);
+        return NullIncludingSymbolTable.wrapBorrowed(st, slaveCol, nullSymbolTables);
     }
 
     @Override
@@ -109,6 +108,6 @@ public abstract class AbstractSymbolWrapOverCursor implements NoRandomAccessReco
         } else {
             st = slaveCursor.newSymbolTable(slaveColumnIndex.getQuick(slaveCol));
         }
-        return AbstractJoinCursor.wrapNullExtendedNewSymbolTable(st);
+        return NullIncludingSymbolTable.wrapOwned(st);
     }
 }

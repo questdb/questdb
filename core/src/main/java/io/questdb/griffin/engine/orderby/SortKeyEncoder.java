@@ -30,6 +30,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.SymbolMapReader;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.VarcharTypeDriver;
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.PartitionFormat;
@@ -42,7 +43,6 @@ import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.engine.LimitOverflowException;
 import io.questdb.griffin.engine.RecordComparator;
-import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.std.Chars;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
@@ -182,7 +182,13 @@ public class SortKeyEncoder implements QuietCloseable {
             return;
         }
         rankMap.setCapacity(symbolCount);
-        if (sst instanceof SymbolMapReader reader) {
+        // Unwrap NullIncludingSymbolTable only; SymbolTableView views must stay on the local sort path
+        // because copySortedKeysTo() mutates per-reader state on the reader's owning thread.
+        StaticSymbolTable unwrapped = sst;
+        while (unwrapped instanceof NullIncludingSymbolTable wrapped) {
+            unwrapped = wrapped.getDelegate();
+        }
+        if (unwrapped instanceof SymbolMapReader reader) {
             rankMap.clear();
             reader.copySortedKeysTo(rankMap);
         } else {
@@ -761,11 +767,9 @@ public class SortKeyEncoder implements QuietCloseable {
     }
 
     private static StaticSymbolTable getStaticSymbolTable(SymbolTable symbolTable) {
-        if (symbolTable instanceof StaticSymbolTable sst) {
+        final StaticSymbolTable sst = symbolTable != null ? symbolTable.getStaticSymbolTable() : null;
+        if (sst != null) {
             return sst;
-        }
-        if (symbolTable instanceof SymbolFunction sf) {
-            return sf.getStaticSymbolTable();
         }
         throw new AssertionError("Failed to get static symbol table from " + symbolTable);
     }

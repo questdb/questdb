@@ -25,6 +25,7 @@
 package io.questdb.cairo;
 
 import io.questdb.cairo.idx.ConcurrentBitmapIndexFwdReader;
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.RowCursor;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
@@ -148,13 +149,25 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
 
     /**
      * Returns true when {@code view} came from {@link #newSymbolTableView()} of the reader that
-     * {@code symbolTable} reads, which is either that reader or another of its views. A view reads its
-     * reader's current state on every call, so a caller can keep it across executions for as long as
-     * its symbol table stays on the same reader, and create a new one only when the reader changes.
+     * {@code symbolTable} reads, unwrapping any {@link NullIncludingSymbolTable} wrappers on
+     * either side. A view reads its reader's current state on every call, so a caller can keep
+     * it across executions for as long as its symbol table stays on the same reader, and create
+     * a new one only when the reader changes.
      */
     public static boolean isViewOfSameReader(@Nullable SymbolTable view, @Nullable SymbolTable symbolTable) {
-        final SymbolMapReaderImpl reader = getViewedReader(view);
-        return reader != null && (reader == symbolTable || reader == getViewedReader(symbolTable));
+        SymbolTable unwrappedView = view;
+        while (unwrappedView instanceof NullIncludingSymbolTable wrapped) {
+            unwrappedView = wrapped.getDelegate();
+        }
+        final SymbolMapReaderImpl reader = getViewedReader(unwrappedView);
+        if (reader == null || symbolTable == null) {
+            return false;
+        }
+        SymbolTable target = symbolTable;
+        while (target instanceof NullIncludingSymbolTable wrapped) {
+            target = wrapped.getDelegate();
+        }
+        return reader == target.getBackingSymbolMapReader();
     }
 
     @Override
@@ -605,6 +618,11 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
         @Override
         public boolean containsNullValue() {
             return nullValue;
+        }
+
+        @Override
+        public SymbolMapReader getBackingSymbolMapReader() {
+            return SymbolMapReaderImpl.this;
         }
 
         @Override

@@ -37,6 +37,7 @@ import io.questdb.cairo.map.MapRecord;
 import io.questdb.cairo.map.MapRecordCursor;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -500,7 +501,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                 RecordCursor cursor = swapped ? masterCursor : slaveCursor;
                 st = cursor.newSymbolTable(columnIndex - columnSplit);
             }
-            return wrapNullExtendedNewSymbolTable(st);
+            return NullIncludingSymbolTable.wrapOwned(st);
         }
 
         @Override

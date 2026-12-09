@@ -24,7 +24,9 @@
 
 package io.questdb.cairo.sql;
 
+import io.questdb.cairo.SymbolMapReader;
 import io.questdb.std.Numbers;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * A table to store symbols (repetitive strings) as integers
@@ -33,6 +35,25 @@ import io.questdb.std.Numbers;
 public interface SymbolTable {
     int VALUE_IS_NULL = Numbers.INT_NULL;
     int VALUE_NOT_FOUND = -2;
+
+    /**
+     * Returns the table's {@link SymbolMapReader} when this symbol table reads or passes through
+     * a table column's symbol keys directly, such as a {@link SymbolMapReader}, a view from
+     * {@link SymbolMapReader#newSymbolTableView()}, a pass-through column reference, or a
+     * pass-through wrapper. Computed symbol functions, aggregates, casts, unions, and synthetic
+     * or overlay symbol tables return {@code null}.
+     */
+    default @Nullable SymbolMapReader getBackingSymbolMapReader() {
+        return null;
+    }
+
+    /**
+     * Returns the underlying {@link StaticSymbolTable} when this symbol table is static or wraps
+     * one, or {@code null} otherwise.
+     */
+    default @Nullable StaticSymbolTable getStaticSymbolTable() {
+        return null;
+    }
 
     /**
      * Returns true when a consumer that wants a row's symbol should read the row's integer key

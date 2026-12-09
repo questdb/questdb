@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.functions.columns;
 
+import io.questdb.cairo.SymbolMapReader;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
@@ -31,6 +32,7 @@ import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.SymbolFunction;
+import org.jetbrains.annotations.Nullable;
 
 final class BindableSymbolColumn extends SymbolFunction implements BindableColumn {
     private final boolean isSymbolTableStatic;
@@ -49,6 +51,11 @@ final class BindableSymbolColumn extends SymbolFunction implements BindableColum
         if (column != null) {
             column.close();
         }
+    }
+
+    @Override
+    public @Nullable SymbolMapReader getBackingSymbolMapReader() {
+        return isSymbolTableStatic && column != null ? column.getBackingSymbolMapReader() : null;
     }
 
     @Override

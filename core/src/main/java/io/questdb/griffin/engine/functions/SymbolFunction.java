@@ -210,8 +210,8 @@ public abstract class SymbolFunction implements Function, SymbolTable {
         throw new UnsupportedOperationException();
     }
 
-    @Nullable
-    public StaticSymbolTable getStaticSymbolTable() {
+    @Override
+    public @Nullable StaticSymbolTable getStaticSymbolTable() {
         return null;
     }
 

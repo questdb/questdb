@@ -52,7 +52,7 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
     private final SymbolFunction arg;
     private final GroupByLongLongHashMap mapA;
     private final GroupByLongLongHashMap mapB;
-    private NullIncludingSymbolTable staticSymbolTable;
+    private final NullIncludingSymbolTable.Slot staticSymbolTable = new NullIncludingSymbolTable.Slot();
     private int valueIndex;
 
     public ModeSymbolGroupByFunction(@NotNull CairoConfiguration configuration, @NotNull SymbolFunction arg) {
@@ -72,7 +72,7 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
     @Override
     public void close() {
         UnaryFunction.super.close();
-        staticSymbolTable = null;
+        staticSymbolTable.clear();
     }
 
     @Override
@@ -138,15 +138,8 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
 
     @Override
     public @Nullable StaticSymbolTable getStaticSymbolTable() {
-        final StaticSymbolTable table = arg.getStaticSymbolTable();
-        if (table == null) {
-            return null;
-        }
         // Empty windows, empty aggregates and SAMPLE BY FILL(NULL) synthesize NULL even when the source has none.
-        if (staticSymbolTable == null || staticSymbolTable.getDelegate() != table) {
-            staticSymbolTable = new NullIncludingSymbolTable(table, false);
-        }
-        return staticSymbolTable;
+        return staticSymbolTable.getOrWrap(arg.getStaticSymbolTable());
     }
 
     @Override
@@ -220,10 +213,7 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
         // function's. Returning "this" handed the caller something it can free, and freeing it
         // closed the argument this function is still reading through.
         final SymbolTable table = arg.newSymbolTable();
-        if (arg.isSymbolTableStatic() && table instanceof StaticSymbolTable staticTable) {
-            return new NullIncludingSymbolTable(staticTable, true);
-        }
-        return table;
+        return arg.isSymbolTableStatic() ? NullIncludingSymbolTable.wrapOwned(table, false) : table;
     }
 
     @Override

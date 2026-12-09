@@ -28,11 +28,15 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.EmptySymbolMapReader;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.IndexType;
+import io.questdb.cairo.SymbolMapReader;
+import io.questdb.cairo.SymbolMapReaderImpl;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.vm.MemoryCARWImpl;
 import io.questdb.cairo.vm.api.MemoryR;
@@ -41,6 +45,7 @@ import io.questdb.griffin.engine.functions.columns.SymbolColumn;
 import io.questdb.griffin.engine.groupby.MapSymbolColumn;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.Misc;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
@@ -89,10 +94,97 @@ public class HybridColumnMaterializerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testComputedSymbolFunctionUnderLeftJoinExportsAsString() throws Exception {
+        // A LEFT JOIN wraps a null-free static symbol table on its null-extended side in
+        // NullIncludingSymbolTable. Pass-through table columns keep isPassThrough=true so Parquet
+        // export stays SYMBOL, while computed symbol functions like lag(sym, 0) and first(sym)
+        // set isPassThrough=false and export as STRING.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE l (id INT)");
+            execute("INSERT INTO l VALUES (1), (2), (3)");
+            execute("CREATE TABLE r (id INT, sym SYMBOL)");
+            execute("INSERT INTO r VALUES (1, 'aa'), (2, 'bb')");
+
+            try (
+                    HybridColumnMaterializer materializer = new HybridColumnMaterializer();
+                    RecordCursorFactory passThroughFactory = select("SELECT l.id, r.sym FROM l LEFT JOIN r ON (l.id = r.id)");
+                    RecordCursor passThroughCursor = passThroughFactory.getCursor(sqlExecutionContext)
+            ) {
+                final SymbolTable st = passThroughCursor.getSymbolTable(1);
+                Assert.assertNotNull(st.getStaticSymbolTable());
+                Assert.assertTrue(st.getStaticSymbolTable().containsNullValue());
+                Assert.assertNotNull(st.getBackingSymbolMapReader());
+                materializer.setUp(passThroughFactory.getMetadata(), passThroughCursor);
+                Assert.assertEquals(ColumnType.SYMBOL, materializer.getAdjustedMetadata().getColumnType(1));
+                Assert.assertNotNull(materializer.getCursorSymbolMap(1));
+            }
+
+            final String[] computedQueries = {
+                    "SELECT l.id, w.g FROM l LEFT JOIN (SELECT id, lag(sym, 0) OVER (ORDER BY id) g FROM r) w ON (l.id = w.id)",
+                    "SELECT l.id, w.g FROM l LEFT JOIN (SELECT id, first(sym) g FROM r GROUP BY id) w ON (l.id = w.id)"
+            };
+            for (String sql : computedQueries) {
+                try (
+                        HybridColumnMaterializer materializer = new HybridColumnMaterializer();
+                        RecordCursorFactory factory = select(sql);
+                        RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+                ) {
+                    final SymbolTable st = cursor.getSymbolTable(1);
+                    Assert.assertNotNull(st.getStaticSymbolTable());
+                    Assert.assertTrue(st.getStaticSymbolTable().containsNullValue());
+                    Assert.assertNull(sql, st.getBackingSymbolMapReader());
+                    materializer.setUp(factory.getMetadata(), cursor);
+                    Assert.assertEquals(sql, ColumnType.STRING, materializer.getAdjustedMetadata().getColumnType(1));
+                    Assert.assertNull(sql, materializer.getCursorSymbolMap(1));
+                }
+            }
+        });
+    }
+
+    @Test
     public void testCursorWithoutSymbolTablesExportsSymbolAsString() throws Exception {
         // A cursor that serves no symbol tables gives the export no symbol map to resolve keys through, so the export
         // writes its static SYMBOL column as STRING, from the text of each row.
         assertMemoryLeak(() -> assertSymbolWrittenAsText(null));
+    }
+
+    @Test
+    public void testNullIncludingSymbolTablePassThroughFlag() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (sym SYMBOL)");
+            execute("INSERT INTO t VALUES ('a'), ('b')");
+            try (
+                    RecordCursorFactory factory = select("SELECT sym FROM t");
+                    RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+            ) {
+                final SymbolMapReader reader = (SymbolMapReader) cursor.getSymbolTable(0);
+                final NullIncludingSymbolTable passThrough = new NullIncludingSymbolTable(reader, false, true);
+                Assert.assertSame(reader, passThrough.getBackingSymbolMapReader());
+                assertSymbolKept(passThrough, reader);
+
+                final NullIncludingSymbolTable nonPassThrough = new NullIncludingSymbolTable(reader, false, false);
+                Assert.assertNull(nonPassThrough.getBackingSymbolMapReader());
+                assertSymbolWrittenAsText(nonPassThrough);
+
+                final NullIncludingSymbolTable defaultWrapped = new NullIncludingSymbolTable(reader, false);
+                Assert.assertNull(defaultWrapped.getBackingSymbolMapReader());
+
+                final StaticSymbolTable view = reader.newSymbolTableView();
+                Assert.assertSame(reader, view.getBackingSymbolMapReader());
+                final SymbolTable owned = NullIncludingSymbolTable.wrapOwned(view);
+                try {
+                    Assert.assertTrue(owned instanceof NullIncludingSymbolTable);
+                    Assert.assertSame(reader, owned.getBackingSymbolMapReader());
+                    Assert.assertTrue(SymbolMapReaderImpl.isViewOfSameReader(owned, reader));
+                    Assert.assertTrue(SymbolMapReaderImpl.isViewOfSameReader(owned, nonPassThrough));
+                    Assert.assertFalse(SymbolMapReaderImpl.isViewOfSameReader(passThrough, reader));
+                    Assert.assertEquals("a", owned.valueOfOnce(0).toString());
+                    Assert.assertEquals(0, ((StaticSymbolTable) owned).keyOf("a", 0));
+                } finally {
+                    Misc.freeIfCloseable(owned);
+                }
+            }
+        });
     }
 
     @Test

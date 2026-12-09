@@ -25,12 +25,18 @@
 package io.questdb.test.griffin.engine.window;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.SymbolMapReader;
+import io.questdb.cairo.SymbolMapReaderImpl;
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.engine.join.SymbolJoinKeyMapping;
+import io.questdb.griffin.engine.orderby.SortKeyEncoder;
+import io.questdb.std.DirectIntList;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
@@ -745,6 +751,76 @@ public class LagLeadSymbolTableTest extends AbstractCairoTest {
                 final String asofOracle = "SELECT p.price, w.tag FROM prices_v p ASOF JOIN (" + oracleSub + ") w ON (p.k = w.k)";
                 assertSqlCursors(asofOracle, asofSql);
             }
+        });
+    }
+
+    @Test
+    public void testOrderByOuterJoinedSymbolUsesReaderOrderAndSkipsViews() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE l (id INT)");
+            execute("INSERT INTO l VALUES (1), (2), (3), (4)");
+            execute("CREATE TABLE r (id INT, sym SYMBOL)");
+            execute("INSERT INTO r VALUES (1, 'cc'), (2, 'aa'), (3, 'bb')");
+
+            // Direct SortKeyEncoder.buildRankMap check: unwraps NullIncludingSymbolTable over a
+            // SymbolMapReader (reusing cached reader sort order), but leaves a wrapped
+            // SymbolTableView on the local sort path.
+            try (
+                    RecordCursorFactory factory = select("SELECT sym FROM r");
+                    RecordCursor cursor = factory.getCursor(sqlExecutionContext);
+                    DirectIntList rankMap = new DirectIntList(8, MemoryTag.NATIVE_DEFAULT, true)
+            ) {
+                final SymbolMapReader reader = (SymbolMapReader) cursor.getSymbolTable(0);
+                final SymbolTable wrappedView = NullIncludingSymbolTable.wrapOwned(reader.newSymbolTableView());
+                SymbolMapReaderImpl.isKeySortCounterEnabled = true;
+                try {
+                    SymbolMapReaderImpl.testKeySorts.set(0);
+                    SortKeyEncoder.buildRankMap(wrappedView, rankMap);
+                    Assert.assertEquals(0, SymbolMapReaderImpl.testKeySorts.get());
+                    Assert.assertEquals(3, rankMap.size());
+                    Assert.assertEquals(3, rankMap.get(0)); // 'cc'
+                    Assert.assertEquals(1, rankMap.get(1)); // 'aa'
+                    Assert.assertEquals(2, rankMap.get(2)); // 'bb'
+
+                    final NullIncludingSymbolTable wrappedReader = new NullIncludingSymbolTable(reader, false, true);
+                    SortKeyEncoder.buildRankMap(wrappedReader, rankMap);
+                    SortKeyEncoder.buildRankMap(wrappedReader, rankMap);
+                    Assert.assertEquals(1, SymbolMapReaderImpl.testKeySorts.get());
+                    Assert.assertEquals(3, rankMap.size());
+                    Assert.assertEquals(3, rankMap.get(0));
+                    Assert.assertEquals(1, rankMap.get(1));
+                    Assert.assertEquals(2, rankMap.get(2));
+                } finally {
+                    SymbolMapReaderImpl.isKeySortCounterEnabled = false;
+                    Misc.freeIfCloseable(wrappedView);
+                }
+            }
+
+            final String ascSql = "SELECT l.id, r.sym FROM l LEFT OUTER JOIN r ON (l.id = r.id) ORDER BY r.sym ASC, l.id ASC";
+            final String ascOracle = "SELECT l.id, r.sym::VARCHAR sym FROM l LEFT OUTER JOIN r ON (l.id = r.id) ORDER BY sym ASC, l.id ASC";
+            assertSqlCursors(ascOracle, "SELECT id, sym::VARCHAR sym FROM (" + ascSql + ")");
+            assertQuery(ascSql)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tsym
+                            4\t
+                            2\taa
+                            3\tbb
+                            1\tcc
+                            """);
+
+            final String descSql = "SELECT l.id, r.sym FROM l LEFT OUTER JOIN r ON (l.id = r.id) ORDER BY r.sym DESC, l.id ASC";
+            final String descOracle = "SELECT l.id, r.sym::VARCHAR sym FROM l LEFT OUTER JOIN r ON (l.id = r.id) ORDER BY sym DESC, l.id ASC";
+            assertSqlCursors(descOracle, "SELECT id, sym::VARCHAR sym FROM (" + descSql + ")");
+            assertQuery(descSql)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tsym
+                            1\tcc
+                            3\tbb
+                            2\taa
+                            4\t
+                            """);
         });
     }
 
