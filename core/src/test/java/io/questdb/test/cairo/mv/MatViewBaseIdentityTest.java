@@ -617,8 +617,11 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
     @Test
     public void testBootLoadReadsUnappliedEventsDownToNewestDefinition() throws Exception {
         // Above 10,000 applied refresh commits, the boot load reads the events of the unapplied transactions newest first,
-        // down to the newest definition event, and no applied transaction's event. The state scan reads the newest
-        // unapplied view state event, as a reload of the view states shows, and the rest are the boot load's.
+        // down to the newest definition event, and no applied transaction's event. A promote reload scans all five
+        // unapplied transactions in loadMatViewUnappliedWal (walking past MAT_VIEW_DEFINITION so unapplied REFRESH LIMIT
+        // changes and backfills stay visible, while opening zero applied transactions) and opens the newest unapplied
+        // view state event once in WalUtils.readMatViewState (6 opens total); bootLoad() stops at the newest definition
+        // event (1 + expectedEventOpens[round]).
         setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
         final AtomicBoolean isCounting = new AtomicBoolean();
         final AtomicInteger eventOpens = new AtomicInteger();
@@ -649,7 +652,7 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
 
                 eventOpens.set(0);
                 restartCountingViewEventOpens(isCounting);
-                Assert.assertEquals(1, eventOpens.get());
+                Assert.assertEquals(6, eventOpens.get());
                 Assert.assertEquals(-1, viewState().getPendingDefinitionSeqTxn());
 
                 eventOpens.set(0);
@@ -1380,8 +1383,9 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
     @Test
     public void testLoadOpensUnappliedTxnsDownToStateEvent() throws Exception {
         // Above 10,000 applied refresh commits, an unapplied view state event and three unapplied commits without view
-        // state above it: the load opens the three commits' events and the state event's, takes the state and the id
-        // from the state event, and opens no applied transaction's event.
+        // state above it: a promote reload opens the four unapplied transactions once in loadMatViewUnappliedWal and
+        // again in WalUtils.readMatViewState (8 opens total), takes the state and id from the state event, and opens no
+        // applied transaction's event.
         setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
         final AtomicBoolean isCounting = new AtomicBoolean();
         final AtomicInteger eventOpens = new AtomicInteger();
@@ -1395,7 +1399,7 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
             Assert.assertEquals(10_006, viewSeqTxn());
 
             restartCountingViewEventOpens(isCounting);
-            Assert.assertEquals(4, eventOpens.get());
+            Assert.assertEquals(8, eventOpens.get());
             Assert.assertTrue(viewState().isInvalid());
             Assert.assertEquals("test reason", viewState().getInvalidationReasonForReport());
             Assert.assertEquals(1, viewState().getLastRefreshBaseTxn());
@@ -1406,8 +1410,10 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
 
     @Test
     public void testLoadStopsAtNewestAppliedTxnBelowUnappliedTxnsWithoutState() throws Exception {
-        // Above 10,000 applied refresh commits, three unapplied commits without view state: the load opens their three
-        // events and the newest applied refresh commit's, which gives the state, and no other applied transaction's.
+        // Above 10,000 applied refresh commits, three unapplied commits without view state: a promote reload opens the
+        // three unapplied transactions once in loadMatViewUnappliedWal and opens those three plus the newest applied
+        // refresh commit in WalUtils.readMatViewState (7 opens total), taking the state from the newest applied commit
+        // and opening no other applied transaction's event.
         setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
         final AtomicBoolean isCounting = new AtomicBoolean();
         final AtomicInteger eventOpens = new AtomicInteger();
@@ -1417,7 +1423,7 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
             Assert.assertEquals(10_005, viewSeqTxn());
 
             restartCountingViewEventOpens(isCounting);
-            Assert.assertEquals(4, eventOpens.get());
+            Assert.assertEquals(7, eventOpens.get());
             Assert.assertFalse(viewState().isInvalid());
             Assert.assertEquals(1, viewState().getLastRefreshBaseTxn());
             Assert.assertEquals(9_999, viewState().getLastRefreshFinishTimestampUs());

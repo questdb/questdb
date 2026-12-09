@@ -46,6 +46,7 @@ import io.questdb.cairo.wal.ApplyWal2TableJob;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
+import io.questdb.cairo.wal.seq.TransactionLogCursor;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.groupby.TimestampSampler;
 import io.questdb.mp.WorkerPool;
@@ -79,6 +80,7 @@ import java.nio.ByteOrder;
 import java.nio.file.Paths;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -3734,6 +3736,628 @@ public class MatViewBackfillStateFileTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testBootZeroLimitSingleUnreadableAboveDefinitionSetsNoRefreshWalBarrier() throws Exception {
+        // Boot on a REFRESH LIMIT == 0 view with [DATA(REPLACE_RANGE), MAT_VIEW_DEFINITION, unreadable MAT_VIEW_INVALIDATE]:
+        // walk continues past MAT_VIEW_DEFINITION because unreadSeqTxn >= 0, finds no SQL or second unreadable below,
+        // and leaves pendingRefreshWalSeqTxn == -1 while still recording pendingDefinitionSeqTxn and pendingRefreshLimitSeqTxn.
+        final AtomicBoolean failInvOnce = new AtomicBoolean();
+        final AtomicReference<String> invSuffix = new AtomicReference<>();
+        final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                final String target = invSuffix.get();
+                if (target != null && Utf8s.endsWithAscii(name, target) && failInvOnce.compareAndSet(true, false)) {
+                    return -1;
+                }
+                return super.openRO(name);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createBase("('a', 1.0, '2024-09-10T10:00'), ('a', 2.0, '2024-09-10T12:00')");
+            execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL DEFERRED AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            drainWalQueue();
+            setClock("2024-09-10T12:30:00");
+
+            final long defSeqTxn;
+            final long invSeqTxn;
+            try (WalWriter writer = engine.getWalWriter(viewToken())) {
+                demote();
+                final long rowTs = ts("2024-09-10T12:00:00");
+                final TableWriter.Row row = writer.newRow(rowTs);
+                row.putSym(0, "a");
+                row.putDouble(1, 2.0);
+                row.append();
+                writer.commitWithParams(rowTs, ts("2024-09-10T13:00:00"), WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE);
+                writer.rollSegment();
+                defSeqTxn = writer.appendMatViewDefinition("base_price", VIEW_SQL, false, MatViewState.BASE_TABLE_ID_UNKNOWN, 0);
+                writer.rollSegment();
+                writer.resetMatViewState(1, 77, true, "test invalidation", Numbers.LONG_NULL, null, -1, 12_345);
+                invSeqTxn = engine.getTableSequencerAPI().lastTxn(viewToken());
+            }
+            Assert.assertEquals(defSeqTxn + 1, invSeqTxn);
+            final String defFile = eventFileSuffixForSeqTxn(defSeqTxn);
+            final String invFile = eventFileSuffixForSeqTxn(invSeqTxn);
+            Assert.assertNotEquals(defFile, invFile);
+            invSuffix.set(invFile);
+            failInvOnce.set(true);
+
+            restartEngine((restarted, context) -> {
+                Assert.assertFalse(failInvOnce.get());
+                final MatViewState state = restarted.getMatViewStateStore().getViewState(restarted.verifyTableName("price_1h"));
+                Assert.assertNotNull(state);
+                Assert.assertEquals(defSeqTxn, state.getPendingDefinitionSeqTxn());
+                Assert.assertEquals(-1, state.getPendingRefreshWalSeqTxn());
+                Assert.assertTrue(state.isBackfillOpening());
+            });
+        });
+    }
+
+    @Test
+    public void testBootZeroLimitSqlBelowDefinitionAndUnreadableBackfillDefersAndPreservesBackfill() throws Exception {
+        // Boot on a REFRESH LIMIT == 0 view with [SQL(0->1h), MAT_VIEW_DEFINITION, unreadable DATA(backfill)]:
+        // walk must not break early at MAT_VIEW_DEFINITION when unreadSeqTxn >= 0; hitting SQL below folds
+        // unreadSeqTxn into pendingRefreshWalSeqTxn so the backfill survives after recovery.
+        final AtomicBoolean failBackfillOnce = new AtomicBoolean();
+        final AtomicReference<String> backfillSuffix = new AtomicReference<>();
+        final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                final String target = backfillSuffix.get();
+                if (target != null && Utf8s.endsWithAscii(name, target) && failBackfillOnce.compareAndSet(true, false)) {
+                    return -1;
+                }
+                return super.openRO(name);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createBase("('a', 1.0, '2024-09-10T10:00'), ('a', 2.0, '2024-09-10T12:00')");
+            execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL DEFERRED AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            drainWalQueue();
+            setClock("2024-09-10T12:30:00");
+
+            final long sqlSeqTxn;
+            final long defSeqTxn;
+            final long backfillSeqTxn;
+            try (WalWriter writer = engine.getWalWriter(viewToken())) {
+                demote();
+                execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+                sqlSeqTxn = engine.getTableSequencerAPI().lastTxn(viewToken());
+                defSeqTxn = writer.appendMatViewDefinition("base_price", VIEW_SQL, false, MatViewState.BASE_TABLE_ID_UNKNOWN, 0);
+                writer.rollSegment();
+                appendViewRow(writer, "b", "2024-09-10T10:20:00");
+                writer.commit();
+                backfillSeqTxn = engine.getTableSequencerAPI().lastTxn(viewToken());
+            }
+            final String sqlFile = eventFileSuffixForSeqTxn(sqlSeqTxn);
+            final String defFile = eventFileSuffixForSeqTxn(defSeqTxn);
+            final String backfillFile = eventFileSuffixForSeqTxn(backfillSeqTxn);
+            Assert.assertNotEquals(sqlFile, defFile);
+            Assert.assertNotEquals(defFile, backfillFile);
+            Assert.assertNotEquals(sqlFile, backfillFile);
+            backfillSuffix.set(backfillFile);
+            failBackfillOnce.set(true);
+
+            restartEngine((restarted, context) -> {
+                Assert.assertFalse(failBackfillOnce.get());
+                final TableToken token = restarted.verifyTableName("price_1h");
+                final MatViewState state = restarted.getMatViewStateStore().getViewState(token);
+                Assert.assertNotNull(state);
+                Assert.assertEquals(defSeqTxn, state.getPendingDefinitionSeqTxn());
+                Assert.assertEquals(backfillSeqTxn, state.getPendingRefreshWalSeqTxn());
+                Assert.assertEquals(Long.MIN_VALUE, state.getAcceptedBackfillFrontier());
+
+                restarted.getMatViewStateStore().enqueueFullRefresh(token);
+                drainMatViewQueue(restarted);
+                Assert.assertNotNull(state.getPendingFullRefreshOwnerForTesting());
+                Assert.assertEquals(backfillSeqTxn, restarted.getTableSequencerAPI().lastTxn(token));
+
+                drainWalQueue(restarted);
+                drainMatViewQueue(restarted);
+                drainWalQueue(restarted);
+                Assert.assertFalse(state.isDefinitionPending());
+                Assert.assertEquals(-1, state.getPendingRefreshWalSeqTxn());
+                Assert.assertNull(state.getPendingFullRefreshOwnerForTesting());
+                Assert.assertEquals(1, state.getViewDefinition().getRefreshLimitHoursOrMonths());
+                Assert.assertEquals(ts("2024-09-10T12:00:00"), state.getBackfillFrontier());
+                assertQuery("price_1h ORDER BY ts, sym").withEngine(restarted).withContext(context)
+                        .timestamp("ts").noLeakCheck().expectSize().returns(replaceTs("""
+                                sym\tprice\tts
+                                b\t99.0\t2024-09-10T10:20:00.000000Z
+                                a\t2.0\t2024-09-10T12:00:00.000000Z
+                                """));
+            });
+        });
+    }
+
+    @Test
+    public void testBootZeroLimitSqlThenUnreadableBackfillDefersAndPreservesBackfill() throws Exception {
+        // Boot on a REFRESH LIMIT == 0 view with [SQL(0->1h), unreadable DATA(backfill)]:
+        // the single NONE above SQL does not set the barrier, then SQL folds unreadSeqTxn so the barrier
+        // covers the trailing unreadable backfill (not just sqlSeqTxn).
+        final AtomicBoolean failBackfillOnce = new AtomicBoolean();
+        final AtomicReference<String> backfillSuffix = new AtomicReference<>();
+        final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                final String target = backfillSuffix.get();
+                if (target != null && Utf8s.endsWithAscii(name, target) && failBackfillOnce.compareAndSet(true, false)) {
+                    return -1;
+                }
+                return super.openRO(name);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createBase("('a', 1.0, '2024-09-10T10:00'), ('a', 2.0, '2024-09-10T12:00')");
+            execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL DEFERRED AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            drainWalQueue();
+            setClock("2024-09-10T12:30:00");
+
+            final long sqlSeqTxn;
+            final long backfillSeqTxn;
+            try (WalWriter writer = engine.getWalWriter(viewToken())) {
+                demote();
+                execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+                sqlSeqTxn = engine.getTableSequencerAPI().lastTxn(viewToken());
+                appendViewRow(writer, "b", "2024-09-10T10:20:00");
+                writer.commit();
+                backfillSeqTxn = engine.getTableSequencerAPI().lastTxn(viewToken());
+            }
+            Assert.assertNotEquals(eventFileSuffixForSeqTxn(sqlSeqTxn), eventFileSuffixForSeqTxn(backfillSeqTxn));
+            backfillSuffix.set(eventFileSuffixForSeqTxn(backfillSeqTxn));
+            failBackfillOnce.set(true);
+
+            restartEngine((restarted, context) -> {
+                Assert.assertFalse(failBackfillOnce.get());
+                final TableToken token = restarted.verifyTableName("price_1h");
+                final MatViewState state = restarted.getMatViewStateStore().getViewState(token);
+                Assert.assertNotNull(state);
+                Assert.assertEquals(backfillSeqTxn, state.getPendingRefreshWalSeqTxn());
+                Assert.assertEquals(Long.MIN_VALUE, state.getAcceptedBackfillFrontier());
+
+                restarted.execute("REFRESH MATERIALIZED VIEW price_1h FULL", context);
+                drainMatViewQueue(restarted);
+                Assert.assertNotNull(state.getPendingFullRefreshOwnerForTesting());
+                Assert.assertEquals(backfillSeqTxn, restarted.getTableSequencerAPI().lastTxn(token));
+
+                drainWalQueue(restarted);
+                drainMatViewQueue(restarted);
+                drainWalQueue(restarted);
+                Assert.assertEquals(-1, state.getPendingRefreshWalSeqTxn());
+                Assert.assertNull(state.getPendingFullRefreshOwnerForTesting());
+                Assert.assertEquals(1, state.getViewDefinition().getRefreshLimitHoursOrMonths());
+                Assert.assertEquals(ts("2024-09-10T12:00:00"), state.getBackfillFrontier());
+                assertQuery("price_1h ORDER BY ts, sym").withEngine(restarted).withContext(context)
+                        .timestamp("ts").noLeakCheck().expectSize().returns(replaceTs("""
+                                sym\tprice\tts
+                                b\t99.0\t2024-09-10T10:20:00.000000Z
+                                a\t2.0\t2024-09-10T12:00:00.000000Z
+                                """));
+            });
+        });
+    }
+
+    @Test
+    public void testBootZeroLimitTwoUnreadableRecordsDefersAndPreservesBackfill() throws Exception {
+        // Boot on a REFRESH LIMIT == 0 view with [unreadable SQL(0->1h), unreadable DATA(backfill)]:
+        // the second NONE observes hasPriorUnread == true and sets pendingRefreshWalSeqTxn = backfillSeqTxn.
+        final AtomicBoolean failSqlOnce = new AtomicBoolean();
+        final AtomicBoolean failBackfillOnce = new AtomicBoolean();
+        final AtomicReference<String> sqlSuffix = new AtomicReference<>();
+        final AtomicReference<String> backfillSuffix = new AtomicReference<>();
+        final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                final String s = sqlSuffix.get();
+                if (s != null && Utf8s.endsWithAscii(name, s) && failSqlOnce.compareAndSet(true, false)) {
+                    return -1;
+                }
+                final String b = backfillSuffix.get();
+                if (b != null && Utf8s.endsWithAscii(name, b) && failBackfillOnce.compareAndSet(true, false)) {
+                    return -1;
+                }
+                return super.openRO(name);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createBase("('a', 1.0, '2024-09-10T10:00'), ('a', 2.0, '2024-09-10T12:00')");
+            execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL DEFERRED AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            drainWalQueue();
+            setClock("2024-09-10T12:30:00");
+
+            final long sqlSeqTxn;
+            final long backfillSeqTxn;
+            try (WalWriter writer = engine.getWalWriter(viewToken())) {
+                demote();
+                execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+                sqlSeqTxn = engine.getTableSequencerAPI().lastTxn(viewToken());
+                appendViewRow(writer, "b", "2024-09-10T10:20:00");
+                writer.commit();
+                backfillSeqTxn = engine.getTableSequencerAPI().lastTxn(viewToken());
+            }
+            final String sqlFile = eventFileSuffixForSeqTxn(sqlSeqTxn);
+            final String backfillFile = eventFileSuffixForSeqTxn(backfillSeqTxn);
+            Assert.assertNotEquals(sqlFile, backfillFile);
+            sqlSuffix.set(sqlFile);
+            backfillSuffix.set(backfillFile);
+            failSqlOnce.set(true);
+            failBackfillOnce.set(true);
+
+            restartEngine((restarted, context) -> {
+                Assert.assertFalse(failSqlOnce.get());
+                Assert.assertFalse(failBackfillOnce.get());
+                final TableToken token = restarted.verifyTableName("price_1h");
+                final MatViewState state = restarted.getMatViewStateStore().getViewState(token);
+                Assert.assertNotNull(state);
+                Assert.assertEquals(backfillSeqTxn, state.getPendingRefreshWalSeqTxn());
+                Assert.assertEquals(Long.MIN_VALUE, state.getAcceptedBackfillFrontier());
+
+                restarted.execute("REFRESH MATERIALIZED VIEW price_1h FULL", context);
+                drainMatViewQueue(restarted);
+                Assert.assertNotNull(state.getPendingFullRefreshOwnerForTesting());
+                Assert.assertEquals(backfillSeqTxn, restarted.getTableSequencerAPI().lastTxn(token));
+
+                drainWalQueue(restarted);
+                drainMatViewQueue(restarted);
+                drainWalQueue(restarted);
+                Assert.assertEquals(-1, state.getPendingRefreshWalSeqTxn());
+                Assert.assertNull(state.getPendingFullRefreshOwnerForTesting());
+                Assert.assertEquals(1, state.getViewDefinition().getRefreshLimitHoursOrMonths());
+                Assert.assertEquals(ts("2024-09-10T12:00:00"), state.getBackfillFrontier());
+                assertQuery("price_1h ORDER BY ts, sym").withEngine(restarted).withContext(context)
+                        .timestamp("ts").noLeakCheck().expectSize().returns(replaceTs("""
+                                sym\tprice\tts
+                                b\t99.0\t2024-09-10T10:20:00.000000Z
+                                a\t2.0\t2024-09-10T12:00:00.000000Z
+                                """));
+            });
+        });
+    }
+
+    @Test
+    public void testBootZeroLimitUnreadableSqlBelowDefinitionAndUnreadableBackfillDefersAndPreservesBackfill() throws Exception {
+        // Boot on a REFRESH LIMIT == 0 view with [unreadable SQL(0->1h), MAT_VIEW_DEFINITION, unreadable DATA(backfill)]:
+        // covers hasPriorUnread == true with hasPendingDefinition == true across MAT_VIEW_DEFINITION.
+        final AtomicBoolean failSqlOnce = new AtomicBoolean();
+        final AtomicBoolean failBackfillOnce = new AtomicBoolean();
+        final AtomicReference<String> sqlSuffix = new AtomicReference<>();
+        final AtomicReference<String> backfillSuffix = new AtomicReference<>();
+        final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                final String s = sqlSuffix.get();
+                if (s != null && Utf8s.endsWithAscii(name, s) && failSqlOnce.compareAndSet(true, false)) {
+                    return -1;
+                }
+                final String b = backfillSuffix.get();
+                if (b != null && Utf8s.endsWithAscii(name, b) && failBackfillOnce.compareAndSet(true, false)) {
+                    return -1;
+                }
+                return super.openRO(name);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createBase("('a', 1.0, '2024-09-10T10:00'), ('a', 2.0, '2024-09-10T12:00')");
+            execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL DEFERRED AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            drainWalQueue();
+            setClock("2024-09-10T12:30:00");
+
+            final long sqlSeqTxn;
+            final long defSeqTxn;
+            final long backfillSeqTxn;
+            try (WalWriter writer = engine.getWalWriter(viewToken())) {
+                demote();
+                execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+                sqlSeqTxn = engine.getTableSequencerAPI().lastTxn(viewToken());
+                defSeqTxn = writer.appendMatViewDefinition("base_price", VIEW_SQL, false, MatViewState.BASE_TABLE_ID_UNKNOWN, 0);
+                writer.rollSegment();
+                appendViewRow(writer, "b", "2024-09-10T10:20:00");
+                writer.commit();
+                backfillSeqTxn = engine.getTableSequencerAPI().lastTxn(viewToken());
+            }
+            final String sqlFile = eventFileSuffixForSeqTxn(sqlSeqTxn);
+            final String defFile = eventFileSuffixForSeqTxn(defSeqTxn);
+            final String backfillFile = eventFileSuffixForSeqTxn(backfillSeqTxn);
+            Assert.assertNotEquals(sqlFile, defFile);
+            Assert.assertNotEquals(defFile, backfillFile);
+            Assert.assertNotEquals(sqlFile, backfillFile);
+            sqlSuffix.set(sqlFile);
+            backfillSuffix.set(backfillFile);
+            failSqlOnce.set(true);
+            failBackfillOnce.set(true);
+
+            restartEngine((restarted, context) -> {
+                Assert.assertFalse(failSqlOnce.get());
+                Assert.assertFalse(failBackfillOnce.get());
+                final TableToken token = restarted.verifyTableName("price_1h");
+                final MatViewState state = restarted.getMatViewStateStore().getViewState(token);
+                Assert.assertNotNull(state);
+                Assert.assertEquals(defSeqTxn, state.getPendingDefinitionSeqTxn());
+                Assert.assertEquals(backfillSeqTxn, state.getPendingRefreshWalSeqTxn());
+                Assert.assertEquals(Long.MIN_VALUE, state.getAcceptedBackfillFrontier());
+
+                restarted.getMatViewStateStore().enqueueFullRefresh(token);
+                drainMatViewQueue(restarted);
+                Assert.assertNotNull(state.getPendingFullRefreshOwnerForTesting());
+                Assert.assertEquals(backfillSeqTxn, restarted.getTableSequencerAPI().lastTxn(token));
+
+                drainWalQueue(restarted);
+                drainMatViewQueue(restarted);
+                drainWalQueue(restarted);
+                Assert.assertFalse(state.isDefinitionPending());
+                Assert.assertEquals(-1, state.getPendingRefreshWalSeqTxn());
+                Assert.assertNull(state.getPendingFullRefreshOwnerForTesting());
+                Assert.assertEquals(1, state.getViewDefinition().getRefreshLimitHoursOrMonths());
+                Assert.assertEquals(ts("2024-09-10T12:00:00"), state.getBackfillFrontier());
+                assertQuery("price_1h ORDER BY ts, sym").withEngine(restarted).withContext(context)
+                        .timestamp("ts").noLeakCheck().expectSize().returns(replaceTs("""
+                                sym\tprice\tts
+                                b\t99.0\t2024-09-10T10:20:00.000000Z
+                                a\t2.0\t2024-09-10T12:00:00.000000Z
+                                """));
+            });
+        });
+    }
+
+    @Test
+    public void testBootZeroLimitUnreadableSqlBelowReadableBackfillDefersAndPreservesBackfill() throws Exception {
+        // Boot on a REFRESH LIMIT == 0 view with [unreadable SQL(0->1h), readable DATA(backfill)]:
+        // the backward walk records newestBackfillSeqTxn on DATA, then NONE sees newestBackfillSeqTxn > -1
+        // and sets pendingRefreshWalSeqTxn = backfillSeqTxn.
+        final AtomicBoolean failSqlOnce = new AtomicBoolean();
+        final AtomicReference<String> sqlSuffix = new AtomicReference<>();
+        final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                final String target = sqlSuffix.get();
+                if (target != null && Utf8s.endsWithAscii(name, target) && failSqlOnce.compareAndSet(true, false)) {
+                    return -1;
+                }
+                return super.openRO(name);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createBase("('a', 1.0, '2024-09-10T10:00'), ('a', 2.0, '2024-09-10T12:00')");
+            execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL DEFERRED AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            drainWalQueue();
+            setClock("2024-09-10T12:30:00");
+
+            final long sqlSeqTxn;
+            final long backfillSeqTxn;
+            try (WalWriter writer = engine.getWalWriter(viewToken())) {
+                demote();
+                execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+                sqlSeqTxn = engine.getTableSequencerAPI().lastTxn(viewToken());
+                appendViewRow(writer, "b", "2024-09-10T10:20:00");
+                writer.commit();
+                backfillSeqTxn = engine.getTableSequencerAPI().lastTxn(viewToken());
+            }
+            final String sqlFile = eventFileSuffixForSeqTxn(sqlSeqTxn);
+            Assert.assertNotEquals(sqlFile, eventFileSuffixForSeqTxn(backfillSeqTxn));
+            sqlSuffix.set(sqlFile);
+            failSqlOnce.set(true);
+
+            restartEngine((restarted, context) -> {
+                Assert.assertFalse(failSqlOnce.get());
+                final TableToken token = restarted.verifyTableName("price_1h");
+                final MatViewState state = restarted.getMatViewStateStore().getViewState(token);
+                Assert.assertNotNull(state);
+                Assert.assertEquals(backfillSeqTxn, state.getPendingRefreshWalSeqTxn());
+                Assert.assertEquals(Long.MIN_VALUE, state.getAcceptedBackfillFrontier());
+
+                restarted.execute("REFRESH MATERIALIZED VIEW price_1h FULL", context);
+                drainMatViewQueue(restarted);
+                Assert.assertNotNull(state.getPendingFullRefreshOwnerForTesting());
+                Assert.assertEquals(backfillSeqTxn, restarted.getTableSequencerAPI().lastTxn(token));
+
+                drainWalQueue(restarted);
+                drainMatViewQueue(restarted);
+                drainWalQueue(restarted);
+                Assert.assertEquals(-1, state.getPendingRefreshWalSeqTxn());
+                Assert.assertNull(state.getPendingFullRefreshOwnerForTesting());
+                Assert.assertEquals(1, state.getViewDefinition().getRefreshLimitHoursOrMonths());
+                Assert.assertEquals(ts("2024-09-10T12:00:00"), state.getBackfillFrontier());
+                assertQuery("price_1h ORDER BY ts, sym").withEngine(restarted).withContext(context)
+                        .timestamp("ts").noLeakCheck().expectSize().returns(replaceTs("""
+                                sym\tprice\tts
+                                b\t99.0\t2024-09-10T10:20:00.000000Z
+                                a\t2.0\t2024-09-10T12:00:00.000000Z
+                                """));
+            });
+        });
+    }
+
+    @Test
+    public void testPromoteZeroLimitConcurrentSqlApplyPurgeAndTrailingBackfillSyncsDefinition() throws Exception {
+        // Concurrency test on promote (isRecordingPendingDefinition == false) for a REFRESH LIMIT == 0 view:
+        // while hydrateMatViewStateStore pauses at openRO of the single unapplied SQL(SET REFRESH LIMIT 1 HOUR),
+        // a worker commits a trailing frozen-zone backfill, applies both transactions against NoOpMatViewStateStore
+        // (updating dependentViewGraph and _mv.s while dropping store definition update), and removes SQL's _event
+        // file so hydrate observes a single WalTxnType.NONE. Promote must still set pendingRefreshWalSeqTxn so
+        // reconcilePendingRefreshWal syncs state.viewDefinition to 1 HOUR, preserves the backfill, and accepts new ones.
+        final AtomicBoolean pauseOnce = new AtomicBoolean();
+        final AtomicReference<String> sqlSuffix = new AtomicReference<>();
+        final AtomicReference<Thread> hydrateThreadRef = new AtomicReference<>();
+        final CountDownLatch hydrateAtEventOpen = new CountDownLatch(1);
+        final CountDownLatch workerDone = new CountDownLatch(1);
+        final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                final String target = sqlSuffix.get();
+                if (target != null
+                        && Thread.currentThread() == hydrateThreadRef.get()
+                        && Utf8s.endsWithAscii(name, target)
+                        && pauseOnce.compareAndSet(true, false)) {
+                    hydrateAtEventOpen.countDown();
+                    try {
+                        Assert.assertTrue("timed out waiting for worker", workerDone.await(30, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new RuntimeException(e);
+                    }
+                }
+                return super.openRO(name);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createBase("('a', 1.0, '2024-09-10T10:00'), ('a', 2.0, '2024-09-10T12:00')");
+            execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL DEFERRED AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            drainWalQueue();
+            setClock("2024-09-10T12:30:00");
+
+            demote();
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+            final long sqlSeqTxn = engine.getTableSequencerAPI().lastTxn(viewToken());
+            final String sqlFile = eventFileSuffixForSeqTxn(sqlSeqTxn);
+            sqlSuffix.set(sqlFile);
+
+            final MatViewStateStoreImpl target = new MatViewStateStoreImpl(engine);
+            final AtomicReference<Throwable> workerError = new AtomicReference<>();
+            final AtomicReference<Throwable> hydrateError = new AtomicReference<>();
+
+            final Thread worker = new Thread(() -> {
+                try {
+                    Assert.assertTrue("timed out waiting for hydrate", hydrateAtEventOpen.await(30, TimeUnit.SECONDS));
+                    // Commit a trailing frozen-zone backfill in a new segment after hydrate read lastTxn == sqlSeqTxn.
+                    try (WalWriter writer = engine.getWalWriter(viewToken())) {
+                        writer.rollSegment();
+                        appendViewRow(writer, "b", "2024-09-10T10:20:00");
+                        writer.commit();
+                    }
+                    final long backfillSeqTxn = engine.getTableSequencerAPI().lastTxn(viewToken());
+                    Assert.assertEquals(sqlSeqTxn + 1, backfillSeqTxn);
+                    Assert.assertNotEquals(sqlFile, eventFileSuffixForSeqTxn(backfillSeqTxn));
+                    // Apply both SQL and trailing backfill while NoOpMatViewStateStore is still installed.
+                    drainWalQueue();
+                    // Simulate WalPurgeJob purging SQL's applied segment so hydrate's openRO returns -1 (WalTxnType.NONE).
+                    try (Path path = new Path()) {
+                        path.of(configuration.getDbRoot()).concat(sqlFile);
+                        Assert.assertTrue(configuration.getFilesFacade().removeQuiet(path.$()));
+                    }
+                } catch (Throwable th) {
+                    workerError.set(th);
+                } finally {
+                    workerDone.countDown();
+                    Path.clearThreadLocals();
+                }
+            });
+
+            final Thread hydrate = new Thread(() -> {
+                try {
+                    engine.hydrateMatViewStateStore(target);
+                } catch (Throwable th) {
+                    hydrateError.set(th);
+                } finally {
+                    Path.clearThreadLocals();
+                }
+            });
+            hydrateThreadRef.set(hydrate);
+            pauseOnce.set(true);
+
+            worker.start();
+            hydrate.start();
+            hydrate.join(30_000);
+            worker.join(30_000);
+            Assert.assertFalse("hydrate thread still alive", hydrate.isAlive());
+            Assert.assertFalse("worker thread still alive", worker.isAlive());
+            if (workerError.get() != null) {
+                throw new AssertionError("worker failed", workerError.get());
+            }
+            if (hydrateError.get() != null) {
+                throw new AssertionError("hydrate failed", hydrateError.get());
+            }
+            Assert.assertFalse("hydrate hook must fire", pauseOnce.get());
+
+            final MatViewState hydratedState = target.getViewState(viewToken());
+            Assert.assertNotNull(hydratedState);
+            Assert.assertEquals(sqlSeqTxn, hydratedState.getPendingRefreshWalSeqTxn());
+            Assert.assertEquals(0, hydratedState.getViewDefinition().getRefreshLimitHoursOrMonths());
+            install(target);
+
+            // FULL refresh reconciles pendingRefreshWalSeqTxn, syncs state.viewDefinition to 1 HOUR, and keeps b.
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            drainMatViewQueue(engine);
+            drainWalQueue();
+            Assert.assertEquals(-1, viewState().getPendingRefreshWalSeqTxn());
+            Assert.assertEquals(1, viewState().getViewDefinition().getRefreshLimitHoursOrMonths());
+            Assert.assertEquals(ts("2024-09-10T12:00:00"), viewState().getBackfillFrontier());
+            assertViewRows("""
+                    sym\tprice\tts
+                    b\t99.0\t2024-09-10T10:20:00.000000Z
+                    a\t2.0\t2024-09-10T12:00:00.000000Z
+                    """);
+
+            // MatViewBackfillValidator must accept a new frozen-zone backfill under the synced 1 HOUR definition.
+            insertBackfill("b2", "2024-09-10T10:25:00");
+            drainWalQueue();
+            assertViewRows("""
+                    sym\tprice\tts
+                    b\t99.0\t2024-09-10T10:20:00.000000Z
+                    b2\t99.0\t2024-09-10T10:25:00.000000Z
+                    a\t2.0\t2024-09-10T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testPromoteZeroLimitSingleUnreadableSqlTransientOpenFailureSetsBarrierAndSyncs() throws Exception {
+        // Promote on a REFRESH LIMIT == 0 view with a single unapplied SQL(SET REFRESH LIMIT 1 HOUR) whose _event
+        // suffers a transient openRO failure (WalTxnType.NONE): promote sets pendingRefreshWalSeqTxn, refresh defers
+        // until WAL apply, and reconcilePendingRefreshWal syncs state.viewDefinition to 1 HOUR so backfills succeed.
+        final AtomicBoolean failSqlOnce = new AtomicBoolean();
+        final AtomicReference<String> sqlSuffix = new AtomicReference<>();
+        final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                final String target = sqlSuffix.get();
+                if (target != null && Utf8s.endsWithAscii(name, target) && failSqlOnce.compareAndSet(true, false)) {
+                    return -1;
+                }
+                return super.openRO(name);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createBase("('a', 1.0, '2024-09-10T10:00'), ('a', 2.0, '2024-09-10T12:00')");
+            execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL DEFERRED AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            drainWalQueue();
+            setClock("2024-09-10T12:30:00");
+
+            demote();
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+            final long sqlSeqTxn = engine.getTableSequencerAPI().lastTxn(viewToken());
+            sqlSuffix.set(eventFileSuffixForSeqTxn(sqlSeqTxn));
+
+            final MatViewStateStoreImpl target = new MatViewStateStoreImpl(engine);
+            failSqlOnce.set(true);
+            engine.hydrateMatViewStateStore(target);
+            Assert.assertFalse(failSqlOnce.get());
+            install(target);
+
+            Assert.assertEquals(sqlSeqTxn, viewState().getPendingRefreshWalSeqTxn());
+            Assert.assertEquals(0, viewState().getViewDefinition().getRefreshLimitHoursOrMonths());
+
+            execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL");
+            drainMatViewQueue(engine);
+            Assert.assertTrue(viewState().hasDeferredRefreshWalForTesting());
+
+            drainWalQueue();
+            drainMatViewQueue(engine);
+            drainWalQueue();
+            Assert.assertEquals(-1, viewState().getPendingRefreshWalSeqTxn());
+            Assert.assertFalse(viewState().hasDeferredRefreshWalForTesting());
+            Assert.assertEquals(1, viewState().getViewDefinition().getRefreshLimitHoursOrMonths());
+
+            insertBackfill("b", "2024-09-10T10:20:00");
+            drainWalQueue();
+            Assert.assertEquals(ts("2024-09-10T12:00:00"), viewState().getBackfillFrontier());
+            assertViewRows("""
+                    sym\tprice\tts
+                    b\t99.0\t2024-09-10T10:20:00.000000Z
+                    a\t2.0\t2024-09-10T12:00:00.000000Z
+                    """);
+        });
+    }
+
     private static WorkerPool newFiberHostPool() {
         return new WorkerPool(new WorkerPoolConfiguration() {
             @Override
@@ -3890,6 +4514,17 @@ public class MatViewBackfillStateFileTest extends AbstractCairoTest {
     // The node stops refreshing views: its WAL apply runs on no view state, as on a replica.
     private void demote() {
         Misc.free(forwardingStore.swapDelegate(NoOpMatViewStateStore.INSTANCE));
+    }
+
+    private String eventFileSuffixForSeqTxn(long seqTxn) {
+        try (TransactionLogCursor cursor = engine.getTableSequencerAPI().getCursor(viewToken(), seqTxn - 1)) {
+            Assert.assertTrue(cursor.hasNext());
+            Assert.assertEquals(seqTxn, cursor.getTxn());
+            return viewToken().getDirName() + Files.SEPARATOR
+                    + WalUtils.WAL_NAME_BASE + cursor.getWalId() + Files.SEPARATOR
+                    + cursor.getSegmentId() + Files.SEPARATOR
+                    + WalUtils.EVENT_FILE_NAME;
+        }
     }
 
     private void insertBackfill(String sym, String ts) throws Exception {

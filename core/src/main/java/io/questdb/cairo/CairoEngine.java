@@ -5593,6 +5593,14 @@ public class CairoEngine implements Closeable, WriterSource {
     // - at boot, the newest SQL transaction or MAT_VIEW_DEFINITION event, as a pending REFRESH LIMIT, see
     //   MatViewState#isBackfillOpening(): every SQL transaction of a view's WAL is an ALTER, which may set a REFRESH
     //   LIMIT, and the event stands for the ALTERs below it, which the walk does not read. A promote claims none.
+    // - when wall-clock mode is off, a pending refresh WAL barrier, see MatViewState#getPendingRefreshWalSeqTxn():
+    //   an unapplied SQL transaction may add or change REFRESH LIMIT, so it sets the barrier to cover itself and any
+    //   user backfill or unreadable record above it. An unreadable record (WalTxnType.NONE) clears candidate seeding
+    //   and sets the barrier on promote (where concurrent WAL apply updates dependentViewGraph against a no-op store,
+    //   so reconcilePendingRefreshWal() must re-sync state.viewDefinition after install) and at boot whenever a
+    //   REFRESH LIMIT is active, a user backfill sits above it, or a second unreadable record appears. At boot on a
+    //   REFRESH LIMIT == 0 view, a single unreadable record with no SQL, user backfill, or second unreadable record
+    //   leaves the barrier unset so refreshes can still commit into a suspended WAL.
     // It reads the sequencer's log, whose open drops a torn tail whose seqTxns later commits take, and opens the event
     // files of each segment once, for its newest transaction that the walk reads. A record whose log entry or event
     // cannot be read, or whose event is not its own, claims no pending definition: the consumers of the pending
@@ -5729,10 +5737,12 @@ public class CairoEngine implements Closeable, WriterSource {
                         }
                     }
                     if (type == WalTxnType.NONE) {
+                        final boolean hasPriorUnread = unreadSeqTxn > -1;
                         unreadSeqTxn = Math.max(unreadSeqTxn, seqTxn);
                         candidateMaxBucketEnd = Long.MIN_VALUE;
-                        if (!isWallClockEnabled) {
-                            pendingRefreshWalSeqTxn = Math.max(pendingRefreshWalSeqTxn, Math.max(seqTxn, newestBackfillSeqTxn));
+                        if (!isWallClockEnabled
+                                && (!isRecordingPendingDefinition || refreshLimitHoursOrMonths != 0 || newestBackfillSeqTxn > -1 || hasPriorUnread)) {
+                            pendingRefreshWalSeqTxn = Math.max(pendingRefreshWalSeqTxn, Math.max(unreadSeqTxn, newestBackfillSeqTxn));
                         }
                         if (hasPendingDefinition) {
                             break;
@@ -5747,7 +5757,10 @@ public class CairoEngine implements Closeable, WriterSource {
                     if (type == WalTxnType.SQL) {
                         candidateMaxBucketEnd = Long.MIN_VALUE;
                         if (!isWallClockEnabled) {
-                            pendingRefreshWalSeqTxn = Math.max(pendingRefreshWalSeqTxn, Math.max(seqTxn, newestBackfillSeqTxn));
+                            pendingRefreshWalSeqTxn = Math.max(
+                                    pendingRefreshWalSeqTxn,
+                                    Math.max(seqTxn, Math.max(newestBackfillSeqTxn, unreadSeqTxn))
+                            );
                         }
                         if (hasPendingDefinition) {
                             break;
@@ -5787,8 +5800,8 @@ public class CairoEngine implements Closeable, WriterSource {
                                 .$(", definitionSeqTxn=").$(seqTxn)
                                 .$(", appliedSeqTxn=").$(appliedSeqTxn)
                                 .I$();
-                        if (newestBackfillSeqTxn < 0) {
-                            // every refresh waits for this definition, and no backfill sits above it
+                        if (newestBackfillSeqTxn < 0 && unreadSeqTxn < 0) {
+                            // every refresh waits for this definition, and no backfill or unreadable record sits above it
                             break;
                         }
                     }
