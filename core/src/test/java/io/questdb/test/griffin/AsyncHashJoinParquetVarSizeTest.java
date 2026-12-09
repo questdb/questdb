@@ -37,6 +37,8 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.QueryProgress;
+import io.questdb.griffin.engine.StaleViewCheckFactory;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.join.HashJoinPayloadSource;
 import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
@@ -227,6 +229,14 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
             createTables();
             sqlExecutionContext.changePageFrameSizes(5, 5);
 
+            // Baseline: an unwrapped scan has no SelectedRecord beneath the outer SELECT projection.
+            try (RecordCursorFactory unwrapped = select("SELECT t.v, d.w FROM t LEFT JOIN dp d ON t.k = d.k AND d.vc <> t.note")) {
+                final RecordCursorFactory inner = unwrapOuterProjection(unwrapped);
+                final String innerPlan = plan(inner, sqlExecutionContext);
+                Assert.assertFalse("unwrapped scan unexpectedly had SelectedRecord:\n" + innerPlan, innerPlan.contains("SelectedRecord"));
+                Assert.assertEquals(0, findAll(inner, sqlExecutionContext, SelectedRecordCursorFactory.class).size());
+            }
+
             // 1. Column-aliasing subquery over dn, dp, read_parquet('d.parquet'): all 4 var-size
             // types fall back to the ordinary plan for Parquet builds, while fixed-size predicates
             // and probe-only var-size predicates keep Async Hash Join.
@@ -293,12 +303,12 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
                         + "SELECT t.v, v2.vc FROM t LEFT JOIN v2 ON t.k = v2.dk AND v2.w > t.v";
                 if (isParquet) {
                     assertOrdinaryPlanWithWrapper(singleCte, "SelectedRecord", SelectedRecordCursorFactory.class);
-                    assertOrdinaryPlanWithWrapper(chainedCte, "SelectedRecord", SelectedRecordCursorFactory.class);
+                    assertOrdinaryPlanWithWrapper(chainedCte, "SelectedRecord", SelectedRecordCursorFactory.class, 2);
                 } else {
                     assertParallelHashJoinWithWrapper(singleCte, "SelectedRecord", SelectedRecordCursorFactory.class);
-                    assertParallelHashJoinWithWrapper(chainedCte, "SelectedRecord", SelectedRecordCursorFactory.class);
+                    assertParallelHashJoinWithWrapper(chainedCte, "SelectedRecord", SelectedRecordCursorFactory.class, 2);
                 }
-                assertParallelHashJoinWithWrapper(chainedCteFixed, "SelectedRecord", SelectedRecordCursorFactory.class);
+                assertParallelHashJoinWithWrapper(chainedCteFixed, "SelectedRecord", SelectedRecordCursorFactory.class, 2);
 
                 // 4. Stolen filter over wrapped build: predicate references both the spliced NULL
                 // column sw and w, so SqlOptimiser cannot push it below ExtraNullColumnRecord and
@@ -1262,7 +1272,16 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
             String wrapperNode,
             Class<T> wrapperClass
     ) throws SqlException {
-        assertWrapperPresent(sql, wrapperNode, wrapperClass);
+        assertOrdinaryPlanWithWrapper(sql, wrapperNode, wrapperClass, 1);
+    }
+
+    private static <T extends RecordCursorFactory> void assertOrdinaryPlanWithWrapper(
+            String sql,
+            String wrapperNode,
+            Class<T> wrapperClass,
+            int minChainDepth
+    ) throws SqlException {
+        assertWrapperPresent(sql, wrapperNode, wrapperClass, minChainDepth);
         assertOrdinaryPlan(sql, sqlExecutionContext);
     }
 
@@ -1271,9 +1290,17 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
             String wrapperNode,
             Class<T> wrapperClass
     ) throws SqlException {
+        return assertParallelHashJoinWithWrapper(sql, wrapperNode, wrapperClass, 1);
+    }
+
+    private static <T extends RecordCursorFactory> String assertParallelHashJoinWithWrapper(
+            String sql,
+            String wrapperNode,
+            Class<T> wrapperClass,
+            int minChainDepth
+    ) throws SqlException {
         final String plan = assertParallelHashJoin(sql, sqlExecutionContext);
-        Assert.assertTrue(sql + "\nmissing " + wrapperNode + " in:\n" + plan, plan.contains(wrapperNode));
-        assertWrapperPresent(sql, wrapperNode, wrapperClass);
+        assertWrapperPresent(sql, wrapperNode, wrapperClass, minChainDepth);
         return plan;
     }
 
@@ -1282,12 +1309,52 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
             String wrapperNode,
             Class<T> wrapperClass
     ) throws SqlException {
+        assertWrapperPresent(sql, wrapperNode, wrapperClass, 1);
+    }
+
+    private static RecordCursorFactory unwrapOuterProjection(RecordCursorFactory factory) {
+        RecordCursorFactory inner = factory;
+        if (inner instanceof QueryProgress) {
+            inner = inner.getBaseFactory();
+        }
+        if (inner instanceof StaleViewCheckFactory && inner.getBaseFactory() != null) {
+            inner = inner.getBaseFactory();
+        } else if (inner instanceof SelectedRecordCursorFactory) {
+            inner = inner.getBaseFactory();
+        }
+        return inner;
+    }
+
+    private static <T extends RecordCursorFactory> void assertWrapperPresent(
+            String sql,
+            String wrapperNode,
+            Class<T> wrapperClass,
+            int minChainDepth
+    ) throws SqlException {
         try (RecordCursorFactory factory = select(sql)) {
-            final String plan = plan(factory, sqlExecutionContext);
-            Assert.assertTrue(sql + "\nmissing " + wrapperNode + " in:\n" + plan, plan.contains(wrapperNode));
-            Assert.assertFalse(
-                    sql + "\nmissing " + wrapperClass.getSimpleName() + " in:\n" + plan,
-                    findAll(factory, sqlExecutionContext, wrapperClass).size() == 0
+            final RecordCursorFactory inner = unwrapOuterProjection(factory);
+            Assert.assertNotNull(sql + "\nouter projection had null base factory", inner);
+            final String plan = plan(inner, sqlExecutionContext);
+            Assert.assertTrue(sql + "\nmissing " + wrapperNode + " beneath outer projection in:\n" + plan, plan.contains(wrapperNode));
+            final ObjList<T> found = findAll(inner, sqlExecutionContext, wrapperClass);
+            int maxChainDepth = 0;
+            for (int i = 0, n = found.size(); i < n; i++) {
+                final T wrapper = found.getQuick(i);
+                if (!wrapper.supportsPageFrameCursor()) {
+                    continue;
+                }
+                int depth = 0;
+                for (RecordCursorFactory f = wrapper; wrapperClass.isInstance(f) && f.supportsPageFrameCursor(); f = f.getBaseFactory()) {
+                    depth++;
+                }
+                if (depth > maxChainDepth) {
+                    maxChainDepth = depth;
+                }
+            }
+            Assert.assertTrue(
+                    sql + "\nexpected page-frame " + wrapperClass.getSimpleName() + " chain depth >= " + minChainDepth
+                            + " beneath outer projection, got " + maxChainDepth + " in:\n" + plan,
+                    maxChainDepth >= minChainDepth
             );
         }
     }
