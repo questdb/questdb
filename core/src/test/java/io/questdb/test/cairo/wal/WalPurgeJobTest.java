@@ -29,6 +29,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.TxnScoreboard;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.wal.DefaultWalDirectoryPolicy;
 import io.questdb.cairo.wal.QdbrWalLocker;
@@ -360,6 +361,35 @@ public class WalPurgeJobTest extends AbstractCairoTest {
             removePendingFile(tableToken);
             drainPurgeJob();
             assertExistence(false, tableToken);
+        });
+    }
+
+    @Test
+    public void testDroppedTablePurgeRemovesTxnScoreboard() throws Exception {
+        assertMemoryLeak(() -> {
+            String tableName = testName.getMethodName();
+            execute("create table " + tableName + " (x long, ts timestamp) timestamp(ts) partition by DAY WAL");
+            execute("insert into " + tableName + " values (1, '2022-02-24T00:00:00.000000Z')");
+            execute("insert into " + tableName + " values (2, '2022-02-24T00:00:01.000000Z')");
+            execute("insert into " + tableName + " values (3, '2022-02-24T00:00:02.000000Z')");
+            drainWalQueue();
+
+            // Populate the pooled scoreboard with max txn >= 3.
+            assertQuery("select count() from " + tableName).noLeakCheck().noRandomAccess().expectSize().returns("count\n3\n");
+            TableToken tableToken = engine.verifyTableName(tableName);
+
+            execute("drop table " + tableName);
+            drainWalQueue();
+            engine.releaseAllWalWriters();
+            drainPurgeJob();
+            assertExistence(false, tableToken);
+
+            // Re-acquiring the scoreboard for the same dirName without releaseInactive()
+            // must yield a fresh scoreboard that admits txn=1 instead of timing out readers.
+            try (TxnScoreboard scoreboard = engine.getTxnScoreboardPool().getTxnScoreboard(tableToken)) {
+                Assert.assertTrue("dropped WAL table left stale TxnScoreboard in pool", scoreboard.acquireTxn(0, 1, 1));
+                scoreboard.releaseTxn(0, 1);
+            }
         });
     }
 

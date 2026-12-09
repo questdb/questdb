@@ -1185,8 +1185,13 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                     txnMinTimestamp = Long.MAX_VALUE;
                     txnMaxTimestamp = -1;
                     txnOutOfOrder = false;
-                    isRemoteColumnarDirty = false;
-                    resetSymbolMaps();
+                    // Only raw remote columnar/symbol writes reset symbol maps here; normal row rollbacks
+                    // intentionally preserve interned symbol keys in the transaction's symbol maps (see
+                    // rollbackToSavepoint() and LiveViewRuntimeRestoreTest).
+                    if (isRemoteColumnarDirty) {
+                        isRemoteColumnarDirty = false;
+                        resetSymbolMaps();
+                    }
                 } else if (hasDirtySymbolMaps()) {
                     resetSymbolMaps();
                 }

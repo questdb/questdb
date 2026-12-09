@@ -174,6 +174,11 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
                     if (isWriteRefused(forceWalBypass)) {
                         throw CairoException.readOnlyAccess();
                     }
+                    if (forceWalBypass) {
+                        // Re-authorize under the role-switch fence against the live security context
+                        // in case a concurrent PRIMARY -> REPLICA switch occurred after initial authorize().
+                        operation.reauthorize();
+                    }
                     OperationFutureImpl future = futurePool.pop();
                     // The future is responsible for closing the operation from here on, so this method
                     // must not close it too: of() calls close() from its catch block, the caller closes
@@ -280,6 +285,13 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
             // interleave (its write acquire waits), while other commits share the read side.
             if (isWriteRefused(forceWalBypass)) {
                 throw CairoException.readOnlyAccess();
+            }
+            if (forceWalBypass) {
+                // Re-authorize under the role-switch fence against the live security context:
+                // the initial authorize() ran before getTableWriter() and this lock, so a
+                // concurrent PRIMARY -> REPLICA switch could have changed the security context
+                // (for example, requiring replica force-alter ACL enforcement).
+                operation.reauthorize();
             }
             firePreApplyObserver();
             return apply(operation, writer);

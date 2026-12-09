@@ -73,6 +73,18 @@ public abstract class AbstractOperation implements AsyncWriterCommand, QuietClos
     }
 
     /**
+     * Clears any cached authorization result and re-authorizes the operation against the current
+     * security context. Used inside the role-switch fence for WAL-bypass operations whose initial
+     * authorization ran before the fence, so a concurrent role switch is enforced against the live
+     * security context.
+     */
+    public final void reauthorize() {
+        isAuthorized = false;
+        authorize0();
+        isAuthorized = true;
+    }
+
+    /**
      * Performs the operation-specific authorization check against {@link #securityContext}.
      */
     protected abstract void authorize0();

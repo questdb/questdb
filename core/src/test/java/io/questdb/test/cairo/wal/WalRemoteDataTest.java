@@ -2294,7 +2294,8 @@ public class WalRemoteDataTest extends AbstractCairoTest {
         final MemoryMA auxMem = writer.getColumnSecondaryMemory(colIdx);
         switch (colIdx) {
             case 1 -> StringTypeDriver.appendValue(auxMem, dataMem, value);
-            case 2 -> auxMem.putLong(dataMem.putBin(new ByteArrayBin(value != null ? value.getBytes() : new byte[]{1})));
+            case 2 ->
+                    auxMem.putLong(dataMem.putBin(new ByteArrayBin(value != null ? value.getBytes() : new byte[]{1})));
             case 3 -> VarcharTypeDriver.appendValue(auxMem, dataMem, value != null ? new Utf8String(value) : null);
             case 4 -> ArrayTypeDriver.appendValue(auxMem, dataMem, arr);
             default -> throw new IllegalArgumentException("unexpected colIdx: " + colIdx);

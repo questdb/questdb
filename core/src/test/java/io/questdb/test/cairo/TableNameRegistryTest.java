@@ -1802,6 +1802,108 @@ public class TableNameRegistryTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testWalRenameAndConcurrentDropNeverLeavesDroppedTokenInTableIdMap() throws Exception {
+        assertMemoryLeak(() -> {
+            final TableNameRegistryRW registry = (TableNameRegistryRW) engine.getTableNameRegistry();
+
+            // Interleaving A1: DROP TABLE t2 runs during WAL rename I/O window before rename(T1, T2).
+            final int id1 = 2_100;
+            final TableToken t1 = registry.lockTableName("rd_t1", "rd_t1~2100", id1, true, false, true);
+            registry.registerName(t1);
+            final TableToken t2 = registry.addTableAlias("rd_t2", t1);
+            Assert.assertNotNull(t2);
+            Assert.assertTrue(registry.dropTable(t2));
+            // Late rename finishes after dropTable(t2): must NOT resurrect dirName or re-insert into tableId map.
+            registry.rename(t1, t2);
+            Assert.assertNull(registry.getTableToken("rd_t1"));
+            Assert.assertNull(registry.getTableToken("rd_t2"));
+            Assert.assertTrue(registry.isTableDropped(t2));
+            Assert.assertNull("dropped token must not remain in tableIdToTableTokenMap", registry.getTableTokenByTableId(id1));
+
+            // Interleaving A2: DROP + purgeToken both complete before late rename(T1, T2).
+            final int id2 = 2_101;
+            final TableToken p1 = registry.lockTableName("rd_p1", "rd_p1~2101", id2, true, false, true);
+            registry.registerName(p1);
+            final TableToken p2 = registry.addTableAlias("rd_p2", p1);
+            Assert.assertNotNull(p2);
+            Assert.assertTrue(registry.dropTable(p2));
+            registry.purgeToken(p2);
+            registry.rename(p1, p2);
+            Assert.assertNull(registry.getTableToken("rd_p1"));
+            Assert.assertNull(registry.getTableToken("rd_p2"));
+            Assert.assertNull("purged token must not be re-inserted into tableIdToTableTokenMap", registry.getTableTokenByTableId(id2));
+
+            // Interleaving A3: Real on-disk WAL table where DROP(t2) precedes late rename(t1, t2);
+            // reload() must not resurrect old name t1 or new name t2 while directory remains on disk.
+            final TableToken real1 = createTableWal("rd_real1");
+            final TableToken real2 = registry.addTableAlias("rd_real2", real1);
+            Assert.assertNotNull(real2);
+            Assert.assertTrue(registry.dropTable(real2));
+            registry.rename(real1, real2);
+            Assert.assertNull(registry.getTableToken("rd_real1"));
+            Assert.assertNull(registry.getTableToken("rd_real2"));
+            Assert.assertTrue(registry.isTableDropped(real2));
+            Assert.assertNull("dropped real table must not remain in tableIdToTableTokenMap", registry.getTableTokenByTableId(real1.getTableId()));
+
+            // Reload must not resurrect any of the dropped tables from tables.d.
+            registry.reload();
+            Assert.assertNull(registry.getTableToken("rd_t1"));
+            Assert.assertNull(registry.getTableToken("rd_t2"));
+            Assert.assertNull(registry.getTableToken("rd_p1"));
+            Assert.assertNull(registry.getTableToken("rd_p2"));
+            Assert.assertNull(registry.getTableToken("rd_real1"));
+            Assert.assertNull(registry.getTableToken("rd_real2"));
+            Assert.assertTrue(registry.isTableDropped(real1));
+            Assert.assertNull(registry.getTableTokenByTableId(id1));
+            Assert.assertNull(registry.getTableTokenByTableId(id2));
+            Assert.assertNull(registry.getTableTokenByTableId(real1.getTableId()));
+
+            // Concurrent race stress: rename(oldToken, newToken) vs dropTable(newToken) (+ optional purge).
+            final AtomicReference<Throwable> workerError = new AtomicReference<>();
+            for (int round = 0; round < 200; round++) {
+                final int tableId = 2_200 + round;
+                final String oldName = "race_old_" + round;
+                final String newName = "race_new_" + round;
+                final String dirName = oldName + "~" + tableId;
+                final TableToken oldToken = registry.lockTableName(oldName, dirName, tableId, true, false, true);
+                registry.registerName(oldToken);
+                final TableToken newToken = registry.addTableAlias(newName, oldToken);
+                Assert.assertNotNull(newToken);
+                final boolean doPurge = (round & 1) == 0;
+
+                final CyclicBarrier barrier = new CyclicBarrier(2);
+                final Thread dropper = new Thread(() -> {
+                    try {
+                        barrier.await();
+                        Assert.assertTrue(registry.dropTable(newToken));
+                        if (doPurge) {
+                            registry.purgeToken(newToken);
+                        }
+                    } catch (Throwable t) {
+                        workerError.set(t);
+                    } finally {
+                        Path.clearThreadLocals();
+                    }
+                });
+                dropper.start();
+                barrier.await();
+                registry.rename(oldToken, newToken);
+                dropper.join();
+
+                if (workerError.get() != null) {
+                    throw new RuntimeException(workerError.get());
+                }
+                Assert.assertNull("round " + round + ": old name leaked", registry.getTableToken(oldName));
+                Assert.assertNull("round " + round + ": new name leaked", registry.getTableToken(newName));
+                Assert.assertNull(
+                        "round " + round + ": dropped token stuck in tableIdToTableTokenMap",
+                        registry.getTableTokenByTableId(tableId)
+                );
+            }
+        });
+    }
+
     private static void createTableNonWal(String tableName) throws SqlException {
         execute("create table " + tableName + " (x int, ts timestamp) timestamp(ts) Partition by DAY BYPASS WAL");
     }

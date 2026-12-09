@@ -4075,6 +4075,7 @@ public class CairoEngine implements Closeable, WriterSource {
     public void removeTableToken(TableToken tableToken) {
         tableNameRegistry.purgeToken(tableToken);
         tableSequencerAPI.purgeTxnTracker(tableToken.getDirName());
+        scoreboardPool.remove(tableToken);
         notifyPoolsTableDropped(tableToken, true);
         PoolListener listener = getPoolListener();
         if (listener != null) {
@@ -4335,6 +4336,19 @@ public class CairoEngine implements Closeable, WriterSource {
 
     public void unlockTableName(TableToken tableToken) {
         tableNameRegistry.unlockTableName(tableToken);
+    }
+
+    /**
+     * Releases all four engine pools (reader, writer, sequencer metadata, and table metadata) for
+     * {@code tableToken} without re-verifying the token against the table name registry. Intended
+     * for cleanup paths (such as a {@code finally} block after {@link #lockAll}) that already hold
+     * those locks and must release them even if a concurrent drop or rename invalidated the token.
+     */
+    public void unlockTableUnsafe(TableToken tableToken, @Nullable TableWriter writer, boolean newTable) {
+        readerPool.unlock(tableToken);
+        writerPool.unlock(tableToken, writer, newTable);
+        sequencerMetadataPool.unlock(tableToken);
+        tableMetadataPool.unlock(tableToken);
     }
 
     public void unlockTableWriter(TableToken tableToken) {
@@ -6224,13 +6238,6 @@ public class CairoEngine implements Closeable, WriterSource {
                     .I$();
             throw rethrow;
         }
-    }
-
-    private void unlockTableUnsafe(TableToken tableToken, TableWriter writer, boolean newTable) {
-        readerPool.unlock(tableToken);
-        writerPool.unlock(tableToken, writer, newTable);
-        sequencerMetadataPool.unlock(tableToken);
-        tableMetadataPool.unlock(tableToken);
     }
 
     private void validNameOrThrow(CharSequence tableName) {
