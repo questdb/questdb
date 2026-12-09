@@ -93,6 +93,7 @@ header is. A reader mmaps the 32-byte header prefix, reads `PARQUET_META_FILE_SI
                  |  ...                           |
                  | (out-of-line stats)            |
                  | (bloom filter bitsets)         |
+                 | (dedup boundary keys)          |
                  +--------------------------------+
                  | ROW GROUP BLOCK 1              |
                  |  ...                           |
@@ -219,7 +220,7 @@ file otherwise. Feature sections are ordered by bit position.
 | 0   | SEQ_TXN            | 8 bytes: `i64` per-snapshot apply-time `seqTxn`. Set when ≠ -1.                                                                                  |
 | 1   | SCRATCHPAD         | Variable size: `[u32 entry_count][(u32 code, u32 length, u8[length] content)*]`. Opaque TLV. Capped at `MAX_SCRATCHPAD_SIZE` (1 MiB) per footer. |
 | 2   | HEADER_ASCII_VALID | None. Readers trust the `IS_ASCII` column flags of the header for every row group of this snapshot. See "ASCII flags" below.                     |
-| 3   | DEDUP_SORT_VERSION | `[u32 key_end; 2 * ROW_GROUP_COUNT][u8 keys][i64 dedup_sort_version; ROW_GROUP_COUNT]`. See "Dedup sort version" below.                     |
+| 3   | DEDUP_SORT_VERSION | `12 * ROW_GROUP_COUNT` bytes: `[u32 key_offset_shifted; ROW_GROUP_COUNT][i64 dedup_sort_version; ROW_GROUP_COUNT]`. Shifted (`>> 3`) offsets into `_pm` (`0` = absent). See "Dedup sort version" below. |
 | 32  | INDEX_ROW_MAP      | Required. `8 + 8 * ROW_GROUP_COUNT` bytes: `[u64 index_row_count][u64 index_row_lo; ROW_GROUP_COUNT]`. See "Index row map" below.               |
 
 Header bit 2 (SORTING_IS_DTS_ASC) indicates that the partition's sorting order is implicitly the designated timestamp column in ascending order. The
@@ -235,12 +236,19 @@ file-level `column_top` metadata.
 
 Entry `i` claims that the rows of row group `i` are in dedup key order within each designated timestamp.
 
-- Layout: `[u32 key_end; 2 * ROW_GROUP_COUNT][u8 keys][i64 dedup_sort_version; ROW_GROUP_COUNT]`.
-  - The key ends are cumulative offsets into `keys`: the end of the first key, then of the last key, of each row
-    group in turn. The last end is the size of `keys`.
-  - `keys` holds the dedup keys of the first and the last row of each row group, encoded by `dedup_key.rs` so
-    that the bytes compare like the keys. An empty first or last key means none is stored for that row group.
-  - The versions end the section, so a reader that needs only them finds them without parsing the keys.
+- Layout: `[u32 key_offset_shifted; ROW_GROUP_COUNT][i64 dedup_sort_version; ROW_GROUP_COUNT]` (`12 * ROW_GROUP_COUNT` bytes).
+  - Each `key_offset_shifted` stores the absolute `_pm` byte offset right-shifted by 3 (`actual = value << 3`) of the
+    row group's out-of-line boundary keys entry, or `0` when the row group stores no keys. In-place updates reuse the
+    prior offset for kept row groups without copying their key bytes.
+  - Each out-of-line entry sits at an 8-byte-aligned offset immediately after the row group block's out-of-line region
+    (stats and inlined bloom filters): `[u32 first_len][u32 last_len][u8 first[first_len]][u8 last[last_len]]`. Both
+    lengths must be non-zero, and the entry must fall within `[32, footer_offset)`.
+  - `first` and `last` hold the dedup keys of the first and the last row of the row group, encoded by `dedup_key.rs` so
+    that the bytes compare like the keys. Writers omit both keys (writing offset `0`) when the row group's dedup sort
+    version is `-1`, when either key is empty, or when either encoded key exceeds `MAX_DEDUP_SORT_KEY_BYTES` (4096 bytes /
+    4 KiB).
+  - The versions follow the offset table at `section_start + 4 * ROW_GROUP_COUNT`, so a reader that needs only them
+    reads them directly without reading any out-of-line keys.
 - Value: the table's dedup version (`_meta` offset 64) the rows were sorted under; `-1` makes no claim. A footer
   without the section makes no claim for any row group.
 - Order: the non-timestamp keys in column id order, compared as WAL apply compares them: fixed-width values as
@@ -413,8 +421,10 @@ Blocks must be aligned to 8 bytes so that the offset in the footer can be stored
 
 For types > 8 bytes (LONG128, UUID, LONG256), min/max stat values are stored out-of-line immediately after the column
 chunks. When inlined bloom filters are present (feature flag bit 0 set, bit 1 clear), bloom filter bitsets follow the
-out-of-line stats, each padded to 8-byte alignment. All out-of-line data is part of the row group block and written
-together with it. References to the bitsets are in the footer feature section, not in the column chunk struct.
+out-of-line stats, each padded to 8-byte alignment. When a row group stores dedup boundary keys, an 8-byte-aligned
+`[u32 first_len][u32 last_len][first][last]` entry follows after the out-of-line region. All out-of-line data is part
+of the row group block and written together with it. References to the bitsets and dedup boundary keys live in the
+corresponding footer feature sections, not in the column chunk struct.
 
 #### Row group block
 

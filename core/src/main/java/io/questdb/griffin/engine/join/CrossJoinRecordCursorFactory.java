@@ -223,6 +223,19 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
         }
 
         @Override
+        public long sizeUpperBound() {
+            final long sizeA = masterCursor != null ? masterCursor.sizeUpperBound() : -1;
+            final long sizeB = slaveCursor != null ? slaveCursor.sizeUpperBound() : -1;
+            if (sizeA < 0 || sizeB < 0) {
+                return -1;
+            }
+            if (sizeA == 0 || sizeB == 0) {
+                return 0;
+            }
+            return sizeA > Long.MAX_VALUE / sizeB ? Long.MAX_VALUE : sizeA * sizeB;
+        }
+
+        @Override
         public void skipRows(Counter rowCount, long maxRowsAfterSkip) {
             if (rowCount.get() == 0) {
                 return;

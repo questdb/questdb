@@ -108,6 +108,16 @@ class UnionAllRecordCursor extends AbstractUnionSymbolSourceCursor implements No
     }
 
     @Override
+    public long sizeUpperBound() {
+        final long sizeA = cursorA != null ? cursorA.sizeUpperBound() : -1;
+        final long sizeB = cursorB != null ? cursorB.sizeUpperBound() : -1;
+        if (sizeA < 0 || sizeB < 0) {
+            return -1;
+        }
+        return sizeA > Long.MAX_VALUE - sizeB ? Long.MAX_VALUE : sizeA + sizeB;
+    }
+
+    @Override
     public void skipRows(Counter rowCount, long maxRowsAfterSkip) {
         // Each leg clamps against its own post-skip output, never the joint output.
         // The skip reaches B only when it exhausts A (rowCount still > 0); in that

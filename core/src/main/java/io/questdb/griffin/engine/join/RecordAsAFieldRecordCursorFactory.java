@@ -184,6 +184,11 @@ public class RecordAsAFieldRecordCursorFactory extends AbstractRecordCursorFacto
         }
 
         @Override
+        public long sizeUpperBound() {
+            return baseCursor.sizeUpperBound();
+        }
+
+        @Override
         public void toTop() {
             baseCursor.toTop();
         }

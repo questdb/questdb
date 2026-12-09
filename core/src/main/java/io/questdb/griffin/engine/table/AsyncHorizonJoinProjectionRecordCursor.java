@@ -345,6 +345,15 @@ class AsyncHorizonJoinProjectionRecordCursor implements NoRandomAccessRecordCurs
     }
 
     @Override
+    public long sizeUpperBound() {
+        if (isMasterFiltered || frameSequence == null) {
+            return -1;
+        }
+        final long masterSize = frameSequence.sizeUpperBound();
+        return masterSize >= 0 && masterSize <= Long.MAX_VALUE / offsetCount ? masterSize * offsetCount : -1;
+    }
+
+    @Override
     public void toTop() {
         collectCursor(false);
         frameSequence.toTop();

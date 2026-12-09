@@ -569,6 +569,15 @@ public class LiveViewPageFrameCursor implements TablePageFrameCursor {
     }
 
     @Override
+    public long sizeUpperBound() {
+        if (diskRoutedRows >= 0) {
+            return diskRoutedRows + LiveViewIntervalBands.countRows(slotBands);
+        }
+        final long ub = base.sizeUpperBound();
+        return ub < 0 ? -1 : ub + LiveViewIntervalBands.countRows(slotBands);
+    }
+
+    @Override
     public boolean supportsSizeCalculation() {
         return base.supportsSizeCalculation();
     }

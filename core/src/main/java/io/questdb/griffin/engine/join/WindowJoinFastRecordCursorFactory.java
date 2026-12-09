@@ -843,6 +843,11 @@ public class WindowJoinFastRecordCursorFactory extends AbstractRecordCursorFacto
         }
 
         @Override
+        public long sizeUpperBound() {
+            return masterCursor != null ? masterCursor.sizeUpperBound() : -1;
+        }
+
+        @Override
         public void toTop() {
             masterCursor.toTop();
             slaveTimeFrameHelper.toTop();
@@ -1214,6 +1219,11 @@ public class WindowJoinFastRecordCursorFactory extends AbstractRecordCursorFacto
         @Override
         public long sizeEstimate() {
             return masterCursor != null ? masterCursor.sizeEstimate() : -1;
+        }
+
+        @Override
+        public long sizeUpperBound() {
+            return masterCursor != null ? masterCursor.sizeUpperBound() : -1;
         }
 
         @Override

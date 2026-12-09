@@ -320,6 +320,11 @@ public class AsOfJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
         }
 
         @Override
+        public long sizeUpperBound() {
+            return masterCursor != null ? masterCursor.sizeUpperBound() : -1;
+        }
+
+        @Override
         public void toTop() {
             joinKeyToRowId.clear();
             slaveTimestamp = Long.MIN_VALUE;

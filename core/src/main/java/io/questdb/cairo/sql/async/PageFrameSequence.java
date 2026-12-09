@@ -829,6 +829,10 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         return frameCursor != null ? frameCursor.sizeEstimate() : -1;
     }
 
+    public long sizeUpperBound() {
+        return frameCursor != null ? frameCursor.sizeUpperBound() : -1;
+    }
+
     /**
      * Prepares page frame sequence for retrieving the same data set again. The method
      * is not thread-safe.

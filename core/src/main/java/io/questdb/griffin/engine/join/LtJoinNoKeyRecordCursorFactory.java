@@ -190,6 +190,11 @@ public class LtJoinNoKeyRecordCursorFactory extends AbstractJoinRecordCursorFact
         }
 
         @Override
+        public long sizeUpperBound() {
+            return masterCursor != null ? masterCursor.sizeUpperBound() : -1;
+        }
+
+        @Override
         public void toTop() {
             slaveATimestamp = Long.MIN_VALUE;
             slaveBTimestamp = Long.MIN_VALUE;

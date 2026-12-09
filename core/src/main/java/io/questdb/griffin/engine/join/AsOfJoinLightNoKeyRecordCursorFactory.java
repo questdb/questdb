@@ -191,6 +191,11 @@ public class AsOfJoinLightNoKeyRecordCursorFactory extends AbstractJoinRecordCur
         }
 
         @Override
+        public long sizeUpperBound() {
+            return masterCursor != null ? masterCursor.sizeUpperBound() : -1;
+        }
+
+        @Override
         public void toTop() {
             slaveATimestamp = Long.MIN_VALUE;
             slaveBTimestamp = Long.MIN_VALUE;

@@ -670,6 +670,21 @@ public class LiveViewRecordCursor implements RecordCursor {
     }
 
     @Override
+    public long sizeUpperBound() {
+        if (diskCursor == null) {
+            return -1;
+        }
+        if (isRoutingEligible()) {
+            final long diskUb = routingMode == ROUTING_SEAM ? diskRoutedRows : diskCursor.sizeUpperBound();
+            if (diskUb < 0) {
+                return -1;
+            }
+            return diskUb + LiveViewIntervalBands.countRows(slotBands);
+        }
+        return diskCursor.sizeUpperBound();
+    }
+
+    @Override
     public void skipRows(Counter rowCount, long maxRowsAfterSkip) {
         if (!isRoutingEligible()) {
             // Disk-only: the read is a pure pass-through of the disk cursor, so

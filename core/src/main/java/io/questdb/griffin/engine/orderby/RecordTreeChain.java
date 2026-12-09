@@ -435,6 +435,11 @@ public class RecordTreeChain implements Closeable, Mutable, Reopenable {
         }
 
         @Override
+        public long sizeUpperBound() {
+            return baseCursor != null ? baseCursor.sizeUpperBound() : -1;
+        }
+
+        @Override
         public void toTop() {
             long p = root;
             if (p != -1) {

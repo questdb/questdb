@@ -540,6 +540,11 @@ public class WindowJoinRecordCursorFactory extends AbstractRecordCursorFactory {
         }
 
         @Override
+        public long sizeUpperBound() {
+            return masterCursor != null ? masterCursor.sizeUpperBound() : -1;
+        }
+
+        @Override
         public void toTop() {
             masterCursor.toTop();
             slaveTimeFrameHelper.toTop();

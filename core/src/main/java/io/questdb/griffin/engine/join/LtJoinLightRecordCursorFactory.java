@@ -306,6 +306,11 @@ public class LtJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFact
         }
 
         @Override
+        public long sizeUpperBound() {
+            return masterCursor != null ? masterCursor.sizeUpperBound() : -1;
+        }
+
+        @Override
         public void toTop() {
             joinKeyMap.clear();
             slaveTimestamp = Long.MIN_VALUE;

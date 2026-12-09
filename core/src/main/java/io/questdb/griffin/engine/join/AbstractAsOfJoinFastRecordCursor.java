@@ -212,6 +212,11 @@ public abstract class AbstractAsOfJoinFastRecordCursor implements NoRandomAccess
     }
 
     @Override
+    public long sizeUpperBound() {
+        return masterCursor != null ? masterCursor.sizeUpperBound() : -1;
+    }
+
+    @Override
     public void skipRows(Counter rowCount, long maxRowsAfterSkip) {
         masterCursor.skipRows(rowCount, maxRowsAfterSkip);
     }

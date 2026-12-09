@@ -1327,7 +1327,7 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
             final int smallGroupSize = 20;
             final int hugeGroupSize = 150_000; // 300,000 longs = 2.4 MB > 2 MiB retain cap
             final long retainBytes = 256L * 1024 * Long.BYTES;
-            final int frame0Rows = mediumGroupSize + smallGroupSize;
+            final int frame0Rows = mediumGroupSize + 2 * smallGroupSize;
             final int rows = hugeGroupSize;
             final long frame0State = allocCustomFrameState(frame0Rows, PartitionFrameState.WINDOW_HAS_DELTA | PartitionFrameState.WINDOW_ROW_COUNT_INEXACT);
             final long frame1State = allocCustomFrameState(rows, PartitionFrameState.WINDOW_HAS_DELTA | PartitionFrameState.WINDOW_ROW_COUNT_INEXACT);
@@ -1361,6 +1361,15 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
                     Unsafe.getUnsafe().putLong(frame0TsBuf + (long) row * Long.BYTES, 2000L);
                     final long ref = (i & 1) == 0 ? (smallGroupSize - i) : (-100L - i);
                     Unsafe.getUnsafe().putLong(frame0RefsBuf + (long) row * Long.BYTES, ref);
+                }
+
+                // Frame 0, group 3 (rows 220..239, ts=2500): positive refs 1..20, all below group 1's
+                // sorted index-20 entry (ref=40, row=160) so searching for 40 lands at lo == count < cap.
+                for (int i = 0; i < smallGroupSize; i++) {
+                    final int row = mediumGroupSize + smallGroupSize + i;
+                    Unsafe.getUnsafe().putLong(baseBuf + (long) row * Long.BYTES, 200L + smallGroupSize + i);
+                    Unsafe.getUnsafe().putLong(frame0TsBuf + (long) row * Long.BYTES, 2500L);
+                    Unsafe.getUnsafe().putLong(frame0RefsBuf + (long) row * Long.BYTES, smallGroupSize - i);
                 }
 
                 // Frame 1 (rows 0..hugeGroupSize-1, ts=3000): oversized tie group exceeding the 2 MiB retain cap.
@@ -1416,11 +1425,13 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
                     Assert.assertEquals(usedBeforeSort + mediumBytes, tracker.getUsed());
                     Assert.assertEquals(tagBaseline + mediumBytes, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER));
 
-                    // Binary search handles min/max unsigned, missing, and duplicate refs via findNext.
+                    // Binary search handles min/max unsigned, missing, and duplicate refs via findNext,
+                    // including lo == count when count == cap (past the max unsigned entry -1L at row 199).
                     Assert.assertEquals(0, resolver0.find(1000L, 0L));
                     Assert.assertEquals(5, resolver0.find(1000L, dupRef));
                     Assert.assertEquals(150, resolver0.findNext(1000L, dupRef, 5));
                     Assert.assertEquals(-1, resolver0.findNext(1000L, dupRef, 150));
+                    Assert.assertEquals(-1, resolver0.findNext(1000L, -1L, 199));
                     Assert.assertEquals(-1, resolver0.find(1000L, 999_999L));
 
                     // Switching to a smaller tie group inside the same frame reuses the buffer with no realloc.
@@ -1433,6 +1444,13 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
                     Assert.assertEquals(usedBeforeSort + mediumBytes, tracker.getUsed());
                     Assert.assertEquals(mediumGroupSize + 19, resolver0.find(2000L, -119L));
                     Assert.assertEquals(-1, resolver0.find(2000L, 999_999L));
+
+                    // Group 3 (count=20 < cap=200) leaves group 1's sorted entry (ref=40, row=160) at
+                    // index 20; searching for 40 hits lo == count < cap and must return -1, not stale row 160.
+                    Assert.assertEquals(mediumGroupSize + smallGroupSize, resolver0.find(2500L, smallGroupSize));
+                    Assert.assertEquals(mediumGroupSize + 2 * smallGroupSize - 1, resolver0.find(2500L, 1L));
+                    Assert.assertEquals(-1, resolver0.find(2500L, 40L));
+                    Assert.assertEquals(reallocsBeforeSmall, Unsafe.getReallocCount());
 
                     // Navigating to another frame with a group under the retain cap reuses the same shared buffer with no realloc.
                     decoder.activeFrame = 2;

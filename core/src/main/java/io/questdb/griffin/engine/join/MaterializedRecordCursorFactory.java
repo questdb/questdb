@@ -381,6 +381,11 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
         }
 
         @Override
+        public long sizeUpperBound() {
+            return baseCursor != null ? baseCursor.sizeUpperBound() : -1;
+        }
+
+        @Override
         public void skipRows(Counter rowCount, long maxRowsAfterSkip) {
             while (state != STATE_STREAMING && rowCount.get() > 0 && hasNext()) {
                 rowCount.dec();
@@ -579,6 +584,11 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
         @Override
         public long sizeEstimate() {
             return baseCursor != null ? baseCursor.sizeEstimate() : -1;
+        }
+
+        @Override
+        public long sizeUpperBound() {
+            return baseCursor != null ? baseCursor.sizeUpperBound() : -1;
         }
 
         @Override

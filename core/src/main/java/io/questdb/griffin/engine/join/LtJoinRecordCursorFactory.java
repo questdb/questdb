@@ -318,6 +318,11 @@ public class LtJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory {
         }
 
         @Override
+        public long sizeUpperBound() {
+            return masterCursor != null ? masterCursor.sizeUpperBound() : -1;
+        }
+
+        @Override
         public void toTop() {
             currentJoinKeyMap.clear();
             currentJoinKeyMap = joinKeyMapA;

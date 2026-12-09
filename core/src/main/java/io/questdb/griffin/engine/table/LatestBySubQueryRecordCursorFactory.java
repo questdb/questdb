@@ -261,6 +261,11 @@ public class LatestBySubQueryRecordCursorFactory extends AbstractTreeSetRecordCu
         }
 
         @Override
+        public long sizeUpperBound() {
+            return delegate != null ? delegate.sizeUpperBound() : -1;
+        }
+
+        @Override
         public void skipRows(Counter rowCount, long maxRowsAfterSkip) {
             if (baseCursor != null) {
                 buildSymbolKeys();

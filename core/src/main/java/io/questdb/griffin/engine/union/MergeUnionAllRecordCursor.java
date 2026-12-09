@@ -188,6 +188,20 @@ class MergeUnionAllRecordCursor extends AbstractSetRecordCursor implements NoRan
     }
 
     @Override
+    public long sizeUpperBound() {
+        long size = 0;
+        for (int i = 0, n = sourceCursors.size(); i < n; i++) {
+            final RecordCursor cursor = sourceCursors.getQuick(i);
+            final long sourceSize = cursor != null ? cursor.sizeUpperBound() : -1;
+            if (sourceSize < 0) {
+                return -1;
+            }
+            size = size > Long.MAX_VALUE - sourceSize ? Long.MAX_VALUE : size + sourceSize;
+        }
+        return size;
+    }
+
+    @Override
     public void toTop() {
         for (int i = 0, n = sourceCursors.size(); i < n; i++) {
             sourceCursors.getQuick(i).toTop();

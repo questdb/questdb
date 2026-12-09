@@ -153,6 +153,11 @@ class SortedLightRecordCursor implements DelegatingRecordCursor {
     }
 
     @Override
+    public long sizeUpperBound() {
+        return baseCursor != null ? baseCursor.sizeUpperBound() : -1;
+    }
+
+    @Override
     public void toTop() {
         chainCursor.toTop();
     }

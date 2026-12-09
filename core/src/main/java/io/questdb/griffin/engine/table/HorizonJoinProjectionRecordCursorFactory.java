@@ -358,6 +358,12 @@ public class HorizonJoinProjectionRecordCursorFactory extends AbstractRecordCurs
         }
 
         @Override
+        public long sizeUpperBound() {
+            final long masterSize = masterCursor != null ? masterCursor.sizeUpperBound() : -1;
+            return masterSize >= 0 && masterSize <= Long.MAX_VALUE / offsetCount ? masterSize * offsetCount : -1;
+        }
+
+        @Override
         public void toTop() {
             masterCursor.toTop();
             for (int s = 0; s < initializedSlaveFilterCount; s++) {
