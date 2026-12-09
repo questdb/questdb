@@ -1681,11 +1681,19 @@ public abstract class AbstractColumnarRowAppender implements ColumnarRowAppender
                 }
             }
         } else {
+            // A row names a dictionary entry, of the block or of the connection: each entry resolves once.
+            sourceSymbolKeys.clear();
             for (int row = 0; row < rowCount; row++) {
                 cursor.advanceRow();
                 if (cursor.isNull()) {
                     dataMem.putInt(SymbolTable.VALUE_IS_NULL);
                     markSymbolMapNull(columnIndex);
+                    continue;
+                }
+                final int symbolIndex = cursor.getSymbolIndex();
+                final int cachedKey = sourceSymbolKeys.get(symbolIndex);
+                if (cachedKey >= 0) {
+                    dataMem.putInt(cachedKey);
                     continue;
                 }
 
@@ -1704,6 +1712,10 @@ public abstract class AbstractColumnarRowAppender implements ColumnarRowAppender
                 }
                 int symbolKey = resolveSymbol(columnIndex, symbolValue, symbolMapReader);
                 dataMem.putInt(symbolKey);
+                // Bound lookup scratch independently of the dictionary size.
+                if (sourceSymbolKeys.size() < 4096) {
+                    sourceSymbolKeys.put(symbolIndex, symbolKey);
+                }
             }
         }
 
