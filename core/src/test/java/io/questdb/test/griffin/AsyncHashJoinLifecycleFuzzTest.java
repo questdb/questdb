@@ -87,6 +87,8 @@ import static io.questdb.test.griffin.ParallelHashJoinTestUtils.*;
 public class AsyncHashJoinLifecycleFuzzTest extends AbstractCairoTest {
     // The query whose LIMIT reads the bind variable $1, which each of its executions sets.
     private static final int BIND_LIMIT_QUERY = 9;
+    // The query with a negative LIMIT, whose LimitRecordCursor.toTop() skips leading rows.
+    private static final int NEGATIVE_LIMIT_QUERY = 6;
     private static final int DEFAULT_EXECUTIONS = 200;
     // The rows that a bulk insert adds to d, whose keys meet no row of t: more than t ever holds, so
     // that d is the larger table until it is truncated, and the joins of two table scans swap.
@@ -307,6 +309,19 @@ public class AsyncHashJoinLifecycleFuzzTest extends AbstractCairoTest {
             Assert.assertEquals(label, 0, db.getBusyReaderCount());
         }
 
+        // After toTop() on a cursor that does not skip rows during toTop() (i.e. not a negative LIMIT),
+        // every parallel hash join releases all ring native memory.
+        private void assertRingReleasedAfterToTop(int query, boolean isNegativeLimit, String label) {
+            if (isNegativeLimit) {
+                return;
+            }
+            final ObjList<AsyncHashJoinRecordCursorFactory> joins = findAll(factories.getQuick(query), context);
+            Assert.assertTrue(label, joins.size() > 0);
+            for (int i = 0, n = joins.size(); i < n; i++) {
+                Assert.assertEquals(label + ", ring bytes after toTop()", 0, joins.getQuick(i).getAtom().getRing().getAllocatedBytes());
+            }
+        }
+
         // Cancels the query before it returns its first row: the join checks its breaker before it
         // builds, so the cancellation always lands.
         private void cancelBeforeTheFirstRow(int query) throws Exception {
@@ -354,14 +369,17 @@ public class AsyncHashJoinLifecycleFuzzTest extends AbstractCairoTest {
         // is stale, and compares what it returns with the ordinary plan's rows.
         private void execute(int query, int op) throws Exception {
             executionCount++;
+            boolean isNegativeLimit = query == NEGATIVE_LIMIT_QUERY;
             if (query == BIND_LIMIT_QUERY) {
                 // A LIMIT of some rows, of none, of more rows than the join has, or from the end.
-                bindVariableService.setLong(0, switch (rnd.nextInt(4)) {
+                final long limit = switch (rnd.nextInt(4)) {
                     case 0 -> 0;
                     case 1 -> 1_000_000;
                     case 2 -> -(1 + rnd.nextInt(20));
                     default -> 1 + rnd.nextInt(50);
-                });
+                };
+                bindVariableService.setLong(0, limit);
+                isNegativeLimit = limit < 0;
             }
             final ObjList<String> rows = expectedRows(query);
             final int rowCount = rows.size();
@@ -398,6 +416,7 @@ public class AsyncHashJoinLifecycleFuzzTest extends AbstractCairoTest {
                         Assert.assertEquals(label + ", count after " + readFirst + " rows", rowCount - readFirst, counter.get());
                         Assert.assertFalse(label, cursor.hasNext());
                         cursor.toTop();
+                        assertRingReleasedAfterToTop(query, isNegativeLimit, label + ", after count and toTop()");
                         readToEnd(cursor, metadata, rows, 0, label + ", after a count and toTop()");
                     }
                     case OP_COUNT_THEN_READ -> {
@@ -405,14 +424,17 @@ public class AsyncHashJoinLifecycleFuzzTest extends AbstractCairoTest {
                         cursor.calculateSize(context.getCircuitBreaker(), counter);
                         Assert.assertEquals(label + ", count", rowCount, counter.get());
                         cursor.toTop();
+                        assertRingReleasedAfterToTop(query, isNegativeLimit, label + ", after count and toTop()");
                         read(cursor, metadata, rows, 0, readFirst, label + ", after a count");
                     }
                     case OP_READ_PART -> read(cursor, metadata, rows, 0, readFirst, label);
                     case OP_TO_TOP -> {
                         read(cursor, metadata, rows, 0, readFirst, label);
                         cursor.toTop();
+                        assertRingReleasedAfterToTop(query, isNegativeLimit, label + ", after first toTop()");
                         read(cursor, metadata, rows, 0, rnd.nextInt(rowCount + 1), label + ", after toTop()");
                         cursor.toTop();
+                        assertRingReleasedAfterToTop(query, isNegativeLimit, label + ", after second toTop()");
                         readToEnd(cursor, metadata, rows, 0, label + ", after a second toTop()");
                     }
                     default -> throw new AssertionError(op);

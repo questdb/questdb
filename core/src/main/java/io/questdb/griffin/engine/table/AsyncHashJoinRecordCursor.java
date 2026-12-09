@@ -398,8 +398,15 @@ class AsyncHashJoinRecordCursor implements NoRandomAccessRecordCursor {
     @Override
     public void toTop() {
         collectCursor(false);
-        atom.toTop();
+        if (frameLimit > -1) {
+            // Rewinding discards dispatched-ahead frames: cancel queued tasks before awaiting,
+            // matching close(). frameLimit > -1 guarantees frameCount > 0, so frameSequence.toTop()
+            // always awaits and resets cancellation.
+            frameSequence.cancel(SqlExecutionCircuitBreaker.STATE_OK);
+        }
         frameSequence.toTop();
+        atom.getRing().releaseAll();
+        atom.toTop();
         resetFrames();
     }
 

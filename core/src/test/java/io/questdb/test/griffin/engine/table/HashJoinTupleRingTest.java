@@ -488,6 +488,139 @@ public class HashJoinTupleRingTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testReleaseAll() throws Exception {
+        // Unbound ring (entryCount == 0): releaseAll() is a no-op.
+        try (HashJoinTupleRing unbound = new HashJoinTupleRing(configuration, STAGE_COUNT)) {
+            Assert.assertEquals(0, unbound.getEntryCount());
+            unbound.releaseAll();
+            Assert.assertEquals(0, unbound.getEntryCount());
+            Assert.assertEquals(0, unbound.getAllocatedBytes());
+        }
+
+        // Bound ring in both narrow (4-byte) and wide (8-byte) layouts:
+        // 8 entries, ringBudget = 4 * 10 tuples -> share = 5 tuples per entry.
+        for (boolean isNarrow : new boolean[]{true, false}) {
+            final int expectedTupleBytes = TUPLE_STRIDE * (isNarrow ? Integer.BYTES : Long.BYTES);
+            final long ringBudget = 4L * FRAME_ROWS * expectedTupleBytes;
+            assertMemoryLeak(() -> withRing(null, 8, ringBudget, -1, "t", (engine, compiler, context, sequence, factory) -> {
+                try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(0)) {
+                    final long tagBytes = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP);
+                    context.setMemoryTracker(tracker);
+                    sequence.of(factory, context, sequence.getAtom().collectSubSeq, ORDER_ASC);
+                    try {
+                        sequence.prepareForDispatch();
+                        try (HashJoinTupleRing ring = new HashJoinTupleRing(engine.getConfiguration(), STAGE_COUNT)) {
+                            final long maxLocator = isNarrow ? 100L : Integer.MAX_VALUE + 1L;
+                            ring.of(sequence, true, false, maxLocator, 0L);
+                            Assert.assertEquals(isNarrow, ring.isNarrow());
+                            Assert.assertEquals(expectedTupleBytes, ring.getTupleBytes());
+                            Assert.assertEquals(8, ring.getEntryCount());
+                            Assert.assertEquals(4, ring.getDispatchLimit());
+                            Assert.assertEquals(0, ring.getAllocatedBytes());
+
+                            // Bound ring with 0 allocated bytes: releaseAll() preserves binding state.
+                            ring.releaseAll();
+                            Assert.assertEquals(isNarrow, ring.isNarrow());
+                            Assert.assertEquals(expectedTupleBytes, ring.getTupleBytes());
+                            Assert.assertEquals(8, ring.getEntryCount());
+                            Assert.assertEquals(4, ring.getDispatchLimit());
+                            Assert.assertEquals(0, ring.getAllocatedBytes());
+                            Assert.assertEquals(0, tracker.getUsed());
+
+                            // Entry 0: 16 tuples (> share of 5), released -> closed by release(0),
+                            // narrowing dispatchLimit from 4 to ringBudget / (16 * tupleBytes) = 2.
+                            final HashJoinTupleList t0 = ring.openTuples(0, 16);
+                            for (int r = 0; r < 16; r++) {
+                                t0.put(r % FRAME_ROWS, new long[]{r + 10L, r + 20L});
+                            }
+                            ring.setResumePosition(0, 10, 7);
+                            ring.release(0);
+                            Assert.assertEquals(2, ring.getDispatchLimit());
+                            Assert.assertEquals(0, t0.getCapacityBytes());
+
+                            // Entry 1: 1 tuple (<= share of 5), released -> kept allocated within its share.
+                            final HashJoinTupleList t1 = ring.openTuples(1, 1);
+                            t1.put(3, new long[]{31L, 32L});
+                            ring.setResumePosition(1, 4, -1);
+                            ring.release(1);
+                            Assert.assertEquals(expectedTupleBytes, t1.getCapacityBytes());
+
+                            // Entry 2: uncollected oversized entry (20 tuples), never released.
+                            final HashJoinTupleList t2 = ring.openTuples(2, 20);
+                            for (int r = 0; r < 20; r++) {
+                                t2.put(r % FRAME_ROWS, new long[]{r + 100L, r + 200L});
+                            }
+                            ring.setResumePosition(2, 9, 5);
+                            // Entries 3..7 remain unopened (NO_FRAME).
+                            final long bytesBeforeReleaseAll = expectedTupleBytes + 20L * expectedTupleBytes;
+                            Assert.assertEquals(bytesBeforeReleaseAll, ring.getAllocatedBytes());
+                            Assert.assertEquals(bytesBeforeReleaseAll, tracker.getUsed());
+
+                            // releaseAll() frees every entry and clears per-frame metadata while preserving
+                            // the learned window and layout; repeating it is idempotent (no double-free).
+                            ring.releaseAll();
+                            ring.releaseAll();
+
+                            Assert.assertEquals(0, ring.getAllocatedBytes());
+                            Assert.assertEquals(0, tracker.getUsed());
+                            Assert.assertEquals(tagBytes, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP));
+                            Assert.assertEquals(2, ring.getDispatchLimit());
+                            Assert.assertEquals(8, ring.getEntryCount());
+                            Assert.assertEquals(isNarrow, ring.isNarrow());
+                            Assert.assertEquals(expectedTupleBytes, ring.getTupleBytes());
+
+                            for (int staleFrame : new int[]{0, 1, 2}) {
+                                final String msg = "frame " + staleFrame + " shares ring entry " + staleFrame + " with frame -1";
+                                assertFails(() -> ring.getTuples(staleFrame), msg);
+                                assertFails(() -> ring.getKeptRowCount(staleFrame), msg);
+                                assertFails(() -> ring.getResumePosition(staleFrame), msg);
+                            }
+
+                            // Pass 2: reopen entries, write hand-computed tuples, and verify exact reads.
+                            final HashJoinTupleList pass2Frame0 = ring.openTuples(0, 2);
+                            pass2Frame0.put(2, new long[]{501L, 502L});
+                            pass2Frame0.put(6, new long[]{601L, 602L});
+                            ring.setResumePosition(0, 8, 3);
+
+                            final HashJoinTupleList pass2Frame2 = ring.openTuples(2, 1);
+                            pass2Frame2.put(9, new long[]{901L, 902L});
+                            ring.setResumePosition(2, -1, -1);
+
+                            Assert.assertEquals(3L * expectedTupleBytes, ring.getAllocatedBytes());
+                            Assert.assertEquals(3L * expectedTupleBytes, tracker.getUsed());
+
+                            final HashJoinTupleList read0 = ring.getTuples(0);
+                            Assert.assertEquals(2, read0.size());
+                            Assert.assertEquals(2, read0.getProbeRow(read0.getTupleAddress(0)));
+                            Assert.assertEquals(501L, read0.getEntry(read0.getTupleAddress(0), 0));
+                            Assert.assertEquals(502L, read0.getEntry(read0.getTupleAddress(0), 1));
+                            Assert.assertEquals(6, read0.getProbeRow(read0.getTupleAddress(1)));
+                            Assert.assertEquals(601L, read0.getEntry(read0.getTupleAddress(1), 0));
+                            Assert.assertEquals(602L, read0.getEntry(read0.getTupleAddress(1), 1));
+                            Assert.assertEquals(8, ring.getKeptRowCount(0));
+                            Assert.assertEquals(3, ring.getResumePosition(0));
+
+                            final HashJoinTupleList read2 = ring.getTuples(2);
+                            Assert.assertEquals(1, read2.size());
+                            Assert.assertEquals(9, read2.getProbeRow(read2.getTupleAddress(0)));
+                            Assert.assertEquals(901L, read2.getEntry(read2.getTupleAddress(0), 0));
+                            Assert.assertEquals(902L, read2.getEntry(read2.getTupleAddress(0), 1));
+                            Assert.assertEquals(-1, ring.getKeptRowCount(2));
+                            Assert.assertEquals(-1, ring.getResumePosition(2));
+                        }
+                        Assert.assertEquals(0, tracker.getUsed());
+                        Assert.assertEquals(tagBytes, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP));
+                    } finally {
+                        context.setMemoryTracker(null);
+                        sequence.await();
+                        sequence.reset();
+                    }
+                }
+            }));
+        }
+    }
+
+    @Test
     public void testRingBudgetBoundsTheWindowOnOwnerAlone() throws Exception {
         assertRingBudgetBoundsTheWindow(null);
     }

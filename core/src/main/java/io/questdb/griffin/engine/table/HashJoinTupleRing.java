@@ -437,6 +437,21 @@ public class HashJoinTupleRing implements Mutable, QuietCloseable {
     }
 
     /**
+     * Releases every entry's native memory and clears its per-frame state while keeping the ring
+     * bound with its learned window for the next pass after {@code toTop()}. The owner calls it
+     * once {@link PageFrameSequence#toTop()} has drained every in-flight task, so no worker touches
+     * the entries.
+     */
+    public void releaseAll() {
+        for (int i = 0; i < entryCount; i++) {
+            entries.getQuick(i).close();
+            entryFrameIndexes.setQuick(i, NO_FRAME);
+            keptRowCounts.setQuick(i, -1);
+            resumePositions.setQuick(i, -1);
+        }
+    }
+
+    /**
      * Records how far the frame's task got: its kept-row count, -1 without a probe filter, and the
      * kept row a continuation resumes at, -1 when the task joined every kept row.
      */
