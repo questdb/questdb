@@ -156,6 +156,12 @@ public final class FilteredAsOfJoinNoKeyFastRecordCursorFactory extends Abstract
         CairoException.rethrowCleanupFailure(failure);
     }
 
+    // The cursor calls this from close() to release what slaveRecordFilter.init() built. _close()
+    // nulls the filter before it closes the cursor.
+    private void filterCursorClosed() {
+        CairoException.rethrowCleanupFailure(Function.cursorClosedBestEffort(null, slaveRecordFilter));
+    }
+
     private class FilteredAsOfJoinKeyedFastRecordCursor extends AbstractAsOfJoinFastRecordCursor {
         private SqlExecutionCircuitBreaker circuitBreaker;
         private Record filterRecord;
@@ -173,6 +179,12 @@ public final class FilteredAsOfJoinNoKeyFastRecordCursorFactory extends Abstract
                 int lookahead
         ) {
             super(columnSplit, nullRecord, masterTimestampIndex, masterTimestampType, slaveTimestampIndex, slaveTimestampType, lookahead);
+        }
+
+        @Override
+        public void close() {
+            super.close();
+            filterCursorClosed();
         }
 
         @Override

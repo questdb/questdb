@@ -137,6 +137,24 @@ public class MiscTest {
     }
 
     @Test
+    public void testFoldCleanupFailurePreferringErrorPromotesError() {
+        final RuntimeException first = new RuntimeException("first");
+        final RuntimeException second = new RuntimeException("second");
+        final Error firstError = new AssertionError("firstError");
+        final Error secondError = new AssertionError("secondError");
+
+        Assert.assertSame(first, Misc.foldCleanupFailurePreferringError(null, first));
+        Assert.assertSame(first, Misc.foldCleanupFailurePreferringError(first, second));
+        Assert.assertSame(firstError, Misc.foldCleanupFailurePreferringError(first, firstError));
+        Assert.assertArrayEquals(new Throwable[]{first}, firstError.getSuppressed());
+
+        // Once primary is an Error, later failures attach in arrival order (and self-fold is a no-op).
+        Assert.assertSame(firstError, Misc.foldCleanupFailurePreferringError(firstError, secondError));
+        Assert.assertSame(firstError, Misc.foldCleanupFailurePreferringError(firstError, firstError));
+        Assert.assertArrayEquals(new Throwable[]{first, secondError}, firstError.getSuppressed());
+    }
+
+    @Test
     public void testFreeBestEffortHandlesNullAndExistingPrimary() {
         Assert.assertNull(Misc.freeBestEffort(null, null));
 
