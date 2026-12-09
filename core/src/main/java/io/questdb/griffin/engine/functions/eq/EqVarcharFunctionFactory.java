@@ -111,6 +111,11 @@ public class EqVarcharFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_STRING_EQ, UnaryFunction.super.getComplexity());
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val(arg);
             if (negated) {
@@ -135,6 +140,11 @@ public class EqVarcharFunctionFactory implements FunctionFactory {
                 return negated != (b == null);
             }
             return negated != Utf8s.equals(a, b);
+        }
+
+        @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_STRING_EQ, super.getComplexity());
         }
 
         @Override
@@ -163,6 +173,11 @@ public class EqVarcharFunctionFactory implements FunctionFactory {
                 return negated != (a == b);
             }
             return negated != Utf8s.equals(a, a.zeroPaddedSixPrefix(), b, cachedSixPrefix);
+        }
+
+        @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_STRING_EQ, super.getComplexity());
         }
 
         @Override

@@ -106,6 +106,7 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
     private boolean hasCoveredFrames;
     private boolean hasCustomFrames;
     private boolean hasDecodedFrames;
+    private long maxFrameRowCount;
 
     public PageFrameAddressCache() {
         this.auxPageAddresses = new DirectLongList(ADDRESS_LIST_INITIAL_CAPACITY, MemoryTag.NATIVE_DEFAULT, true);
@@ -197,6 +198,7 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
         external = false;
         hasCoveredFrames = false;
         hasDecodedFrames = false;
+        maxFrameRowCount = 0;
     }
 
     @Override
@@ -429,6 +431,10 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
         return hasDecodedFrames;
     }
 
+    public long getMaxFrameRowCount() {
+        return maxFrameRowCount;
+    }
+
     /**
      * Whether column {@code col} of {@code frameIndex} is served from the
      * posting-index sidecar (matches {@code PageFrame#getColumnSource(col) ==
@@ -653,6 +659,9 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
             hasDecodedFrames = true;
         }
         final long frameSize = frame.getPartitionHi() - frame.getPartitionLo();
+        if (frameSize > maxFrameRowCount) {
+            maxFrameRowCount = frameSize;
+        }
         final ParquetDecoder decoder = frame.getParquetDecoder();
         assert (decoder != null && decoder.getFileSize() > 0) || format != PartitionFormat.PARQUET;
         final long rowIdOffset = Rows.toRowID(frame.getPartitionIndex(), frame.getPartitionLo());

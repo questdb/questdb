@@ -193,7 +193,7 @@ public class LatestByCompiledFilter extends BooleanFunction implements UnaryFunc
             }
         }
         if (filteredRows.getCapacity() < rowCount) {
-            filteredRows.setCapacity(rowCount);
+            filteredRows.setCapacityDiscard(rowCount);
         }
         long hi = compiledFilter.call(
                 dataAddresses.getAddress(),

@@ -98,6 +98,7 @@ import org.junit.Test;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static io.questdb.PropertyKey.CAIRO_PAGE_FRAME_SHARD_COUNT;
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ANY;
@@ -852,6 +853,242 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBatchedLimitDispatch() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 10);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 10);
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 16);
+
+        final AtomicLong minSeenX = new AtomicLong(Long.MAX_VALUE);
+        final AtomicLong maxSeenX = new AtomicLong(Long.MIN_VALUE);
+        final AtomicLong matchThresholdMin = new AtomicLong(1);
+        final AtomicLong matchThresholdMax = new AtomicLong(Long.MAX_VALUE);
+
+        TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+            @Override
+            public boolean onGet(Record rec, int count) {
+                final long x = rec.getLong(0);
+                minSeenX.accumulateAndGet(x, Math::min);
+                maxSeenX.accumulateAndGet(x, Math::max);
+                return x >= matchThresholdMin.get() && x <= matchThresholdMax.get();
+            }
+        });
+
+        try {
+            assertMemoryLeak(() -> TestUtils.execute(new TestWorkerPool(4, WorkerPoolMode.FIBER_HOST), (engine, compiler, context) -> {
+                context.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+                engine.execute("DROP TABLE IF EXISTS x", context);
+                engine.execute(
+                        "CREATE TABLE x AS (SELECT x, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(300)) TIMESTAMP(ts)",
+                        context
+                );
+
+                final StringSink actual = new StringSink();
+
+                // 1. LIMIT 5 satisfied in frame 0: batch 1 dispatches only frame 0 (rows 1..10),
+                //    and toTop() resets batching so re-execution also dispatches only frame 0.
+                try (RecordCursorFactory factory = compiler.compile(
+                        "SELECT x FROM x WHERE test_latched_counter() LIMIT 5",
+                        context
+                ).getRecordCursorFactory();
+                     RecordCursor cursor = factory.getCursor(context)) {
+                    Assert.assertTrue(containsFactory(factory, AsyncFilteredRecordCursorFactory.class));
+                    for (int pass = 0; pass < 2; pass++) {
+                        maxSeenX.set(Long.MIN_VALUE);
+                        if (pass > 0) {
+                            cursor.toTop();
+                        }
+                        actual.clear();
+                        CursorPrinter.println(cursor, factory.getMetadata(), actual, true, false);
+                        Assert.assertEquals("x\n1\n2\n3\n4\n5\n", actual.toString());
+                        Assert.assertTrue("pass " + pass + " dispatched past frame 0: maxX=" + maxSeenX.get(), maxSeenX.get() <= 10);
+                    }
+                }
+
+                // 2. Frames 0 and 1 match 0 rows, frame 2 matches: batch 1 = [0], batch 2 = [1, 2].
+                //    Frame 3+ must never be dispatched (maxX <= 30).
+                matchThresholdMin.set(21);
+                maxSeenX.set(Long.MIN_VALUE);
+                try (RecordCursorFactory factory = compiler.compile(
+                        "SELECT x FROM x WHERE test_latched_counter() LIMIT 5",
+                        context
+                ).getRecordCursorFactory();
+                     RecordCursor cursor = factory.getCursor(context)) {
+                    actual.clear();
+                    CursorPrinter.println(cursor, factory.getMetadata(), actual, true, false);
+                    Assert.assertEquals("x\n21\n22\n23\n24\n25\n", actual.toString());
+                    Assert.assertTrue("dispatched past frame 2: maxX=" + maxSeenX.get(), maxSeenX.get() <= 30);
+                }
+
+                // 3. Low-selectivity ramp past full dispatchLimit (1 + 2 + 4 + 8 = 15 frames -> steady-state 16).
+                matchThresholdMin.set(171);
+                try (RecordCursorFactory factory = compiler.compile(
+                        "SELECT x FROM x WHERE test_latched_counter() LIMIT 5",
+                        context
+                ).getRecordCursorFactory();
+                     RecordCursor cursor = factory.getCursor(context)) {
+                    actual.clear();
+                    CursorPrinter.println(cursor, factory.getMetadata(), actual, true, false);
+                    Assert.assertEquals("x\n171\n172\n173\n174\n175\n", actual.toString());
+                }
+
+                // 4. Large LIMIT (50 rows = 5 frames): minTasksNeeded dispatches 5 frames immediately
+                //    without dispatching frame 5+ (maxX <= 50).
+                matchThresholdMin.set(1);
+                maxSeenX.set(Long.MIN_VALUE);
+                try (RecordCursorFactory factory = compiler.compile(
+                        "SELECT x FROM x WHERE test_latched_counter() LIMIT 50",
+                        context
+                ).getRecordCursorFactory();
+                     RecordCursor cursor = factory.getCursor(context)) {
+                    int count = 0;
+                    while (cursor.hasNext()) {
+                        count++;
+                        Assert.assertEquals(count, cursor.getRecord().getLong(0));
+                    }
+                    Assert.assertEquals(50, count);
+                    Assert.assertTrue("dispatched past frame 4: maxX=" + maxSeenX.get(), maxSeenX.get() <= 50);
+                }
+
+                // 4b. Very large LIMIT exceeding dispatchLimit (200 rows = 20 frames > 16) and exceeding table size (500 rows)
+                //     on both the 30-frame table and a small 3-frame table (where taskCount < dispatchLimit).
+                for (int limit : new int[]{200, 500}) {
+                    final int expectedRows = Math.min(limit, 300);
+                    try (RecordCursorFactory factory = compiler.compile(
+                            "SELECT x FROM x WHERE test_latched_counter() LIMIT " + limit,
+                            context
+                    ).getRecordCursorFactory();
+                         RecordCursor cursor = factory.getCursor(context)) {
+                        int count = 0;
+                        while (cursor.hasNext()) {
+                            count++;
+                            Assert.assertEquals(count, cursor.getRecord().getLong(0));
+                        }
+                        Assert.assertEquals(expectedRows, count);
+                    }
+                }
+                engine.execute("DROP TABLE IF EXISTS x_small", context);
+                engine.execute(
+                        "CREATE TABLE x_small AS (SELECT x, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(25)) TIMESTAMP(ts)",
+                        context
+                );
+                try (RecordCursorFactory factory = compiler.compile(
+                        "SELECT x FROM x_small WHERE test_latched_counter() LIMIT 500",
+                        context
+                ).getRecordCursorFactory();
+                     RecordCursor cursor = factory.getCursor(context)) {
+                    int count = 0;
+                    while (cursor.hasNext()) {
+                        count++;
+                        Assert.assertEquals(count, cursor.getRecord().getLong(0));
+                    }
+                    Assert.assertEquals(25, count);
+                }
+
+                // 5. LIMIT lo, hi (skipRows + limit): stays within frame 0; also check negative and Long.MAX_VALUE bounds.
+                maxSeenX.set(Long.MIN_VALUE);
+                try (RecordCursorFactory factory = compiler.compile(
+                        "SELECT x FROM x WHERE test_latched_counter() LIMIT 2, 7",
+                        context
+                ).getRecordCursorFactory();
+                     RecordCursor cursor = factory.getCursor(context)) {
+                    actual.clear();
+                    CursorPrinter.println(cursor, factory.getMetadata(), actual, true, false);
+                    Assert.assertEquals("x\n3\n4\n5\n6\n7\n", actual.toString());
+                    Assert.assertTrue("LIMIT 2, 7 dispatched past frame 0: maxX=" + maxSeenX.get(), maxSeenX.get() <= 10);
+                }
+
+                try (RecordCursorFactory factory = compiler.compile(
+                        "SELECT x FROM x WHERE test_latched_counter() LIMIT -5, -2",
+                        context
+                ).getRecordCursorFactory();
+                     RecordCursor cursor = factory.getCursor(context)) {
+                    actual.clear();
+                    CursorPrinter.println(cursor, factory.getMetadata(), actual, true, false);
+                    Assert.assertEquals("x\n296\n297\n298\n", actual.toString());
+                }
+
+                try (RecordCursorFactory factory = compiler.compile(
+                        "SELECT x FROM x WHERE test_latched_counter() LIMIT 297, -1",
+                        context
+                ).getRecordCursorFactory();
+                     RecordCursor cursor = factory.getCursor(context)) {
+                    actual.clear();
+                    CursorPrinter.println(cursor, factory.getMetadata(), actual, true, false);
+                    Assert.assertEquals("x\n298\n299\n", actual.toString());
+                }
+
+                try (RecordCursorFactory factory = compiler.compile(
+                        "SELECT x FROM x WHERE test_latched_counter() LIMIT 298, 9223372036854775807",
+                        context
+                ).getRecordCursorFactory();
+                     RecordCursor cursor = factory.getCursor(context)) {
+                    actual.clear();
+                    CursorPrinter.println(cursor, factory.getMetadata(), actual, true, false);
+                    Assert.assertEquals("x\n299\n300\n", actual.toString());
+                }
+
+                // 6. Outer LIMIT calling expectLimitedIteration() (projection over async filter).
+                maxSeenX.set(Long.MIN_VALUE);
+                try (RecordCursorFactory factory = compiler.compile(
+                        "SELECT x + 1 y FROM x WHERE test_latched_counter() LIMIT 5",
+                        context
+                ).getRecordCursorFactory();
+                     RecordCursor cursor = factory.getCursor(context)) {
+                    actual.clear();
+                    CursorPrinter.println(cursor, factory.getMetadata(), actual, true, false);
+                    Assert.assertEquals("y\n2\n3\n4\n5\n6\n", actual.toString());
+                    Assert.assertTrue("expectLimitedIteration dispatched past frame 0: maxX=" + maxSeenX.get(), maxSeenX.get() <= 10);
+                }
+
+                // 7. Negative LIMIT -5 (AsyncFilteredNegativeLimitRecordCursor): backward scan starts at last frame (291..300)
+                //    and dispatches only 1 frame (minX >= 291).
+                minSeenX.set(Long.MAX_VALUE);
+                try (RecordCursorFactory factory = compiler.compile(
+                        "SELECT x FROM x WHERE test_latched_counter() LIMIT -5",
+                        context
+                ).getRecordCursorFactory();
+                     RecordCursor cursor = factory.getCursor(context)) {
+                    actual.clear();
+                    CursorPrinter.println(cursor, factory.getMetadata(), actual, true, false);
+                    Assert.assertEquals("x\n296\n297\n298\n299\n300\n", actual.toString());
+                    Assert.assertTrue("LIMIT -5 dispatched more than 1 frame: minX=" + minSeenX.get(), minSeenX.get() >= 291);
+                }
+
+                // 8. Negative LIMIT -5 where last 2 frames have 0 matches: dispatches only 3 frames (minX >= 271).
+                matchThresholdMax.set(280);
+                minSeenX.set(Long.MAX_VALUE);
+                try (RecordCursorFactory factory = compiler.compile(
+                        "SELECT x FROM x WHERE test_latched_counter() LIMIT -5",
+                        context
+                ).getRecordCursorFactory();
+                     RecordCursor cursor = factory.getCursor(context)) {
+                    actual.clear();
+                    CursorPrinter.println(cursor, factory.getMetadata(), actual, true, false);
+                    Assert.assertEquals("x\n276\n277\n278\n279\n280\n", actual.toString());
+                    Assert.assertTrue("LIMIT -5 (sparse) dispatched more than 3 frames: minX=" + minSeenX.get(), minSeenX.get() >= 271);
+                }
+
+                // 9. Large negative LIMIT -200 (ramps past dispatchLimit=16 into steady state).
+                matchThresholdMax.set(Long.MAX_VALUE);
+                try (RecordCursorFactory factory = compiler.compile(
+                        "SELECT x FROM x WHERE test_latched_counter() LIMIT -200",
+                        context
+                ).getRecordCursorFactory();
+                     RecordCursor cursor = factory.getCursor(context)) {
+                    int count = 0;
+                    while (cursor.hasNext()) {
+                        Assert.assertEquals(101 + count, cursor.getRecord().getLong(0));
+                        count++;
+                    }
+                    Assert.assertEquals(200, count);
+                }
+            }, configuration, LOG));
+        } finally {
+            TestLatchedCounterFunctionFactory.reset(null);
+        }
+    }
+
+    @Test
     public void testPerFrameErrorPastLimitDoesNotFailQuery() throws Exception {
         // A per-frame non-critical error in a prefetched later frame (frame 2) must not fail an Async Filter LIMIT
         // satisfied by frame 0, even when frame 2 fails before the owner collects frame 0. When a larger LIMIT
@@ -862,17 +1099,18 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
 
         final String expectedLimit5 = """
                 x
-                1
-                2
-                3
-                4
-                5
+                11
+                12
+                13
+                14
+                15
                 """;
         for (WorkerPoolMode mode : new WorkerPoolMode[]{WorkerPoolMode.FIBER_HOST, WorkerPoolMode.LEGACY}) {
             final AtomicBoolean isFrame2Failing = new AtomicBoolean();
             final AtomicBoolean isFrame1Failing = new AtomicBoolean();
             final AtomicBoolean isFrame2Failed = new AtomicBoolean();
             final AtomicBoolean isFrame1Failed = new AtomicBoolean();
+            final AtomicBoolean isSkipFrame0 = new AtomicBoolean();
             PageFrameSequence.setPerFrameErrorHookForTesting(taskIndex -> {
                 if (taskIndex == 2) {
                     isFrame2Failed.set(true);
@@ -881,7 +1119,10 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                 }
             });
             PageFrameSequence.setReducedCheckHookForTesting(taskIndex -> {
-                if (taskIndex == 0) {
+                // In query 1, frame 0 produces 0 rows so batch 2 dispatches frames 1 and 2 together;
+                // wait on task 1 until prefetched frame 2 fails. In query 2 (LIMIT 25), batch 1
+                // dispatches frames 0, 1, 2 together; wait on task 0 until both fail.
+                if (isSkipFrame0.get() ? taskIndex == 1 : taskIndex == 0) {
                     final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
                     while (isFrame2Failing.get() && !isFrame2Failed.get()) {
                         if (System.nanoTime() > deadline) {
@@ -901,6 +1142,9 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                 @Override
                 public boolean onGet(Record rec, int count) {
                     final long x = rec.getLong(0);
+                    if (isSkipFrame0.get() && x <= 10) {
+                        return false;
+                    }
                     if (isFrame2Failing.get() && x == 21) {
                         throw CairoException.nonCritical().put("frame 2 failed");
                     }
@@ -930,6 +1174,7 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                     ).getRecordCursorFactory();
                          RecordCursor cursor = factory.getCursor(context)) {
                         Assert.assertTrue(containsFactory(factory, AsyncFilteredRecordCursorFactory.class));
+                        isSkipFrame0.set(true);
                         isFrame2Failing.set(true);
                         try {
                             for (int i = 0; i < 4; i++) {
@@ -944,11 +1189,12 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                             }
                         } finally {
                             isFrame2Failing.set(false);
+                            isSkipFrame0.set(false);
                         }
                     }
 
                     try (RecordCursorFactory factory = compiler.compile(
-                            "SELECT * FROM x WHERE test_latched_counter() LIMIT 15",
+                            "SELECT * FROM x WHERE test_latched_counter() LIMIT 25",
                             context
                     ).getRecordCursorFactory();
                          RecordCursor cursor = factory.getCursor(context)) {

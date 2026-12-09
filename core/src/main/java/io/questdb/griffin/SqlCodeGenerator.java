@@ -82,6 +82,7 @@ import io.questdb.griffin.engine.RecordComparator;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.PerWorkerFunctionList;
 import io.questdb.griffin.engine.functions.SymbolFunction;
+import io.questdb.griffin.engine.functions.bool.BooleanFilterReorderer;
 import io.questdb.griffin.engine.functions.bool.BooleanSubQueryFunction;
 import io.questdb.griffin.engine.functions.cast.CastByteToCharFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastByteToDecimalFunctionFactory;
@@ -833,7 +834,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     ) throws SqlException {
         final Function filter = functionParser.parseFunction(expr, metadata, executionContext);
         if (isBoolean(filter.getType())) {
-            return filter;
+            return BooleanFilterReorderer.reorder(filter);
         }
         // a scalar boolean sub-query used directly as a predicate evaluates once per execution
         final Function coerced = BooleanSubQueryFunction.maybeWrap(filter, expr.position);

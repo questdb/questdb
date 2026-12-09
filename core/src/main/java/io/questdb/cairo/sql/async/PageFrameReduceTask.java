@@ -164,12 +164,18 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
         filteredRowCount = 0;
         subFrameCount = 0;
         isCountOnly = false;
-        filteredRows.resetCapacity();
+        if (filteredRows.getCapacity() > 0) {
+            filteredRows.resetCapacity();
+        }
         accumulatedRows.close();
         subFrameRowCounts.clear();
         subFrameRowOffsets.clear();
-        dataAddresses.resetCapacity();
-        auxAddresses.resetCapacity();
+        if (dataAddresses.getCapacity() > 0) {
+            dataAddresses.resetCapacity();
+        }
+        if (auxAddresses.getCapacity() > 0) {
+            auxAddresses.resetCapacity();
+        }
         frameMemoryPool.clear();
     }
 
@@ -295,10 +301,8 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
             frameMemoryPool.of(frameSequence.getPageFrameAddressCache());
         }
         frameMemory = null;
-        // A result slot frees its lists between queries, see releaseMemory().
-        filteredRows.reopen();
-        dataAddresses.reopen();
-        auxAddresses.reopen();
+        // A result slot frees its lists between queries (see releaseMemory()); let callers
+        // allocate them on demand so count-only and JIT paths avoid wasted reopen+resize cycles.
         filteredRows.clear();
         accumulatedRows.clear();
         subFrameRowCounts.clear();
@@ -336,7 +340,9 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
         if (!isCountOnly) {
             final long rowCount = getFrameRowCount();
             if (filteredRows.getCapacity() < rowCount) {
-                filteredRows.setCapacity(rowCount);
+                final long maxRowCount = frameSequence.getPageFrameAddressCache().getMaxFrameRowCount();
+                assert maxRowCount >= rowCount;
+                filteredRows.setCapacityDiscard(Math.min(maxRowCount, Math.max(rowCount, filteredRows.getCapacity() << 1)));
             }
         }
     }
@@ -377,7 +383,7 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
                 // Grow-only: the sub-frames of a split run have varying match counts, so an unconditional
                 // setCapacity would shrink-then-grow (realloc) on every collect. Match populateJitData.
                 if (filteredRows.getCapacity() < len) {
-                    filteredRows.setCapacity(len);
+                    filteredRows.setCapacityDiscard(len);
                 }
                 Vect.memcpy(filteredRows.getAddress(), accumulatedRows.getAddress() + (offset << 3), len << 3);
                 filteredRows.setPos(len);
