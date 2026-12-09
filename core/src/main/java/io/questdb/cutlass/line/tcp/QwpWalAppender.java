@@ -42,6 +42,7 @@ import io.questdb.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.cutlass.qwp.protocol.QwpDecimalColumnCursor;
 import io.questdb.cutlass.qwp.protocol.QwpFixedWidthColumnCursor;
 import io.questdb.cutlass.qwp.protocol.QwpGeoHashColumnCursor;
+import io.questdb.cutlass.qwp.protocol.QwpNullBitmap;
 import io.questdb.cutlass.qwp.protocol.QwpParseException;
 import io.questdb.cutlass.qwp.protocol.QwpStringColumnCursor;
 import io.questdb.cutlass.qwp.protocol.QwpSymbolColumnCursor;
@@ -51,6 +52,7 @@ import io.questdb.std.Decimals;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
+import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.cutlass.qwp.protocol.QwpConstants.*;
@@ -337,6 +339,15 @@ public class QwpWalAppender implements QuietCloseable {
     }
 
     /**
+     * Returns true when {@code qwpType} can write directly into a designated timestamp column.
+     * Accepts only 8-byte timestamp wire types and legacy {@code TYPE_LONG}, matching the
+     * 8-byte stride that {@link ColumnarRowAppender#putTimestampColumn} reads.
+     */
+    private static boolean isDesignatedTimestampWireType(byte qwpType) {
+        return qwpType == TYPE_TIMESTAMP || qwpType == TYPE_TIMESTAMP_NANOS || qwpType == TYPE_LONG;
+    }
+
+    /**
      * Checks whether a fixed-width wire type can be coerced to the target column type.
      * Only types within the same family are allowed (e.g., integer↔integer, float↔float),
      * plus integer→float/double cross-family coercion.
@@ -562,35 +573,55 @@ public class QwpWalAppender implements QuietCloseable {
             if (timestampColumnInBlock >= 0) {
                 boolean hasNullTimestamps = false;
                 QwpColumnCursor tsCursor = tableBlock.getColumn(timestampColumnInBlock);
-                tsCursor.resetRowPosition();
-                for (int row = 0; row < rowCount; row++) {
-                    tsCursor.advanceRow();
-                    if (!tsCursor.isNull()) {
-                        long ts;
-                        if (tsCursor instanceof QwpTimestampColumnCursor realTsCursor) {
-                            ts = realTsCursor.getTimestamp();
-                        } else {
-                            ts = ((QwpFixedWidthColumnCursor) tsCursor).getTimestamp();
-                        }
-                        // Apply same precision conversion that will be applied during write
-                        if (needsNanosToMicros) {
-                            ts = ts / 1000;
-                        } else if (needsMicrosToNanos) {
-                            if (ts > Long.MAX_VALUE / 1000 || ts < Long.MIN_VALUE / 1000) {
-                                throw CairoException.schemaMismatch()
-                                        .put("timestamp overflow converting micros to nanos: ").put(ts);
+                if (tsCursor instanceof QwpTimestampColumnCursor realTsCursor) {
+                    realTsCursor.resetRowPosition();
+                    for (int row = 0; row < rowCount; row++) {
+                        realTsCursor.advanceRow();
+                        if (!realTsCursor.isNull()) {
+                            long ts = realTsCursor.getTimestamp();
+                            // Apply same precision conversion that will be applied during write
+                            if (needsNanosToMicros) {
+                                ts = ts / 1000;
+                            } else if (needsMicrosToNanos) {
+                                if (ts > Long.MAX_VALUE / 1000 || ts < Long.MIN_VALUE / 1000) {
+                                    throw CairoException.schemaMismatch()
+                                            .put("timestamp overflow converting micros to nanos: ").put(ts);
+                                }
+                                ts = ts * 1000;
                             }
-                            ts = ts * 1000;
+                            if (ts < minTimestamp) minTimestamp = ts;
+                            if (ts > maxTimestamp) maxTimestamp = ts;
+                            if (ts < prevTimestamp) outOfOrder = true;
+                            prevTimestamp = ts;
+                        } else {
+                            hasNullTimestamps = true;
                         }
-                        if (ts < minTimestamp) minTimestamp = ts;
-                        if (ts > maxTimestamp) maxTimestamp = ts;
-                        if (ts < prevTimestamp) outOfOrder = true;
-                        prevTimestamp = ts;
-                    } else {
-                        hasNullTimestamps = true;
+                    }
+                    realTsCursor.resetRowPosition();
+                } else {
+                    assert qwpTypes[timestampColumnInBlock] == TYPE_LONG
+                            && tsCursor instanceof QwpFixedWidthColumnCursor fixed
+                            && fixed.getValueSize() == Long.BYTES
+                            : "unexpected designated timestamp wire type: " + qwpTypes[timestampColumnInBlock];
+                    QwpFixedWidthColumnCursor fixedTsCursor = (QwpFixedWidthColumnCursor) tsCursor;
+                    // Match putTimestampColumn: only bitmap-null rows receive serverTimestamp;
+                    // an explicit Long.MIN_VALUE without a null bitmap fails bounds validation in Pass 2.
+                    long nullBitmapAddress = fixedTsCursor.getNullBitmapAddress();
+                    long valuesAddress = fixedTsCursor.getValuesAddress();
+                    int valueIdx = 0;
+                    for (int row = 0; row < rowCount; row++) {
+                        if (nullBitmapAddress != 0 && QwpNullBitmap.isNull(nullBitmapAddress, row)) {
+                            hasNullTimestamps = true;
+                        } else {
+                            long ts = Unsafe.getLong(valuesAddress + (long) valueIdx * Long.BYTES);
+                            valueIdx++;
+                            if (ts < minTimestamp) minTimestamp = ts;
+                            if (ts > maxTimestamp) maxTimestamp = ts;
+                            if (ts < prevTimestamp) outOfOrder = true;
+                            prevTimestamp = ts;
+                        }
                     }
                 }
-                tsCursor.resetRowPosition();
                 // Assign server time for null designated timestamps (mixed at/atNow batches)
                 if (hasNullTimestamps) {
                     serverTimestamp = tud.getTimestampDriver().getTicks();
@@ -638,7 +669,12 @@ public class QwpWalAppender implements QuietCloseable {
                                     tsCursor.getValueCount(), tsCursor.getNullBitmapAddress(),
                                     rowCount, serverTimestamp);
                         }
-                    } else if (cursor instanceof QwpFixedWidthColumnCursor fixedCursor) {
+                    } else {
+                        assert qwpType == TYPE_LONG
+                                && cursor instanceof QwpFixedWidthColumnCursor fixed
+                                && fixed.getValueSize() == Long.BYTES
+                                : "unexpected designated timestamp wire type: " + qwpType;
+                        QwpFixedWidthColumnCursor fixedCursor = (QwpFixedWidthColumnCursor) cursor;
                         appender.putTimestampColumn(columnIndex, fixedCursor.getValuesAddress(),
                                 fixedCursor.getValueCount(), fixedCursor.getNullBitmapAddress(),
                                 rowCount, serverTimestamp);
@@ -1108,6 +1144,18 @@ public class QwpWalAppender implements QuietCloseable {
         // A deferred missing column (-1) is created later, so it leaves the schema unresolved.
         boolean isResolved = schema != null;
         boolean hasArrayColumn = false;
+
+        // Validate any named designated timestamp column before addColumn() mutates the table.
+        for (int i = 0; i < columnCount; i++) {
+            QwpColumnDef colDef = tableBlock.getColumnDef(i);
+            int columnWriterIndex = metadata.getColumnIndexQuiet(colDef.getName());
+            if (columnWriterIndex >= 0 && columnWriterIndex == timestampIndex) {
+                byte colType = colDef.getTypeCode();
+                if (!isDesignatedTimestampWireType(colType)) {
+                    throw coercionNotSupportedException(colType, metadata.getColumnType(timestampIndex), tableBlock, i);
+                }
+            }
+        }
 
         // Phase 1: Resolve column indices and create missing columns
         int timestampColumnInBlock = -1;
