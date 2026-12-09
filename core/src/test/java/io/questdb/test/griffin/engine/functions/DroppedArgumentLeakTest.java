@@ -31,9 +31,9 @@ import org.junit.Assert;
 import org.junit.Test;
 
 /**
- * Each test passes json_extract() as an argument that either the factory or the function it
- * returns must close. json_extract() owns native memory, so the memory leak check catches an
- * argument that nobody closes.
+ * Each test passes json_extract() as an argument that the factory, the function it returns, or
+ * the parser on a failed compile must close. json_extract() owns native memory, so the memory
+ * leak check catches an argument that nobody closes.
  */
 public class DroppedArgumentLeakTest extends AbstractCairoTest {
 
@@ -43,9 +43,21 @@ public class DroppedArgumentLeakTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBindVariableTypeErrorClosesArguments() throws Exception {
+        // the parser fails to type the bind variable that coalesce() takes as a variadic argument
+        assertFailsWithoutLeak("coalesce(json_extract(v, '$.a'), $1)", "$1", "coalesce cannot be used with bind variables");
+    }
+
+    @Test
     public void testControlKeptArgument() throws Exception {
         // the factory keeps json_extract() inside the function it returns
         assertNoLeak("left(json_extract(v, '$.a'), 2)", "ab");
+    }
+
+    @Test
+    public void testDateConversionErrorClosesArguments() throws Exception {
+        // the parser fails to read the literal as the DATE that '<' takes
+        assertFailsWithoutLeak("json_extract(v, '$.t')::date < 'not-a-date'", "'not-a-date'", "Invalid date");
     }
 
     @Test
@@ -216,6 +228,16 @@ public class DroppedArgumentLeakTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTimestampConversionErrorClosesArguments() throws Exception {
+        // the parser fails to read the literal as the TIMESTAMP that datediff() takes
+        assertFailsWithoutLeak(
+                "datediff('d', json_extract(v, '$.t')::timestamp, 'not-a-timestamp')",
+                "'not-a-timestamp'",
+                "Invalid date"
+        );
+    }
+
+    @Test
     public void testTimestampSequenceStep() throws Exception {
         assertNoLeak("timestamp_sequence(0, json_extract(v, '$.i')::long)", "1970-01-01T00:00:00.000000Z", false);
     }
@@ -224,6 +246,17 @@ public class DroppedArgumentLeakTest extends AbstractCairoTest {
     // until the factory closes, which is more than the cursor may keep after it closes.
     private void assertAggregateNoLeak(String expression, String expectedValue) throws Exception {
         assertNoLeak(expression, expectedValue, false, false);
+    }
+
+    private void assertFailsWithoutLeak(String expression, String offendingToken, String message) throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (v VARCHAR)");
+            execute("""
+                    INSERT INTO x VALUES ('{"t":"2020-01-01T00:00:00.000000Z"}')
+                    """);
+            final String sql = "SELECT " + expression + " r FROM x";
+            assertQuery(sql).noLeakCheck().fails(sql.indexOf(offendingToken), message);
+        });
     }
 
     private void assertNoLeak(String expression, String expectedValue) throws Exception {

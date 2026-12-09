@@ -146,12 +146,21 @@ public class ViewWalWriter extends WalWriterBase {
     private void doClose(boolean truncate) {
         if (open) {
             open = false;
+            Throwable closeError = null;
             if (events != null) {
-                events.close(truncate, Vm.TRUNCATE_TO_POINTER);
+                try {
+                    events.close(truncate, Vm.TRUNCATE_TO_POINTER);
+                } catch (Throwable th) {
+                    closeError = th;
+                }
             }
 
             if (minSegmentLocked > -1) {
-                notifySegmentClosure(lastSegmentTxn, minSegmentLocked);
+                try {
+                    notifySegmentClosure(lastSegmentTxn, minSegmentLocked);
+                } catch (Throwable th) {
+                    closeError = closeError != null ? closeError : th;
+                }
                 minSegmentLocked = -1;
             }
 
@@ -162,7 +171,13 @@ public class ViewWalWriter extends WalWriterBase {
                 LOG.info().$("closed [view=").$(tableToken).I$();
             }
             // must happen after the WAL lock is released
-            notifyWalClosure();
+            try {
+                notifyWalClosure();
+            } catch (Throwable th) {
+                closeError = closeError != null ? closeError : th;
+            }
+            sequencer.handleDataSyncFailure(closeError);
+            CairoException.rethrowCleanupFailure(closeError);
         }
     }
 

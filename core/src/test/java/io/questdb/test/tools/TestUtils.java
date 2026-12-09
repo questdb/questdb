@@ -1744,7 +1744,6 @@ public final class TestUtils {
         }
         path.of(engine.getConfiguration().getDbRoot()).concat(token);
         TableUtils.createTable(engine.getConfiguration(), memory, engine.getTelemetry(), path, structure, ColumnType.VERSION, tableId, token.getDirName());
-        engine.registerTableToken(token);
         // Publish the generation-zero epoch anchor, as CairoEngine's create path does before it registers
         // the sequencer. Otherwise only TableWriter writes the anchor, so a table built here and never written
         // to has none, and RecoveryCoordinator refuses to fall back to live state for an adaptive table without
@@ -1765,6 +1764,8 @@ public final class TestUtils {
         if (structure.isWalEnabled()) {
             engine.getTableSequencerAPI().registerTable(tableId, structure, token);
         }
+        // Last, as in CairoEngine: once the name resolves, the WAL apply job can open the table and its sequencer.
+        engine.registerTableToken(token);
         return token;
     }
 
