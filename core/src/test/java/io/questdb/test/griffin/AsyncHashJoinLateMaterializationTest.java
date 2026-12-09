@@ -587,6 +587,70 @@ public class AsyncHashJoinLateMaterializationTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDefaultRowGroupSparseProbeFilteredRowCappedFrames() throws Exception {
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100_000);
+            setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "lz4_raw");
+            // 1 Parquet row group of 100,000 rows plus a 1-row native partition whose key misses d.
+            // WHERE f < 10 keeps 10,000 non-contiguous rows (> LIMIT 100), so decodeConsumerColumns()
+            // passes keptRows directly to populateRemainingColumns(..., true). Under ORDER BY ts DESC
+            // LIMIT 100, the native row misses d so the capped Parquet frame stops at 99 rows and
+            // continueFrame() reads the 100th row from the same fill-with-nulls buffers.
+            execute("""
+                    CREATE TABLE pf AS (
+                        SELECT
+                            x id,
+                            (x % 100)::INT f,
+                            (x % 4)::INT k,
+                            x v,
+                            (CASE WHEN x % 7 = 0 THEN NULL WHEN x % 11 = 0 THEN '' ELSE 'vé😀' || x END)::VARCHAR vc,
+                            (CASE WHEN x % 5 = 0 THEN NULL ELSE 'str' || x END)::STRING str,
+                            ARRAY[x::DOUBLE, x / 2.0] arr,
+                            timestamp_sequence('2024-01-01', 864_000) ts
+                        FROM long_sequence(100_000)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("INSERT INTO pf VALUES (100_001, -1, 999, 100_001, 'nat', 'nstr', ARRAY[1.0, 2.0], '2024-01-02T00:00:00.000000Z')");
+            execute("ALTER TABLE pf CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-02'");
+            execute("CREATE TABLE d AS (SELECT (x - 1)::INT k, (x * 10)::INT w FROM long_sequence(4))");
+
+            final StringSink actual = new StringSink();
+            final String[] queries = {
+                    "SELECT pf.id, pf.v, pf.vc, pf.str, pf.arr, d.w FROM (SELECT * FROM pf WHERE f < 10) pf JOIN d ON pf.k = d.k LIMIT 100",
+                    "SELECT pf.id, pf.v, pf.vc, pf.str, pf.arr, d.w FROM (SELECT * FROM pf WHERE f < 10) pf JOIN d ON pf.k = d.k ORDER BY pf.ts DESC LIMIT 100",
+            };
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                sqlExecutionContext.setJitMode(jitMode);
+                for (String sql : queries) {
+                    final boolean isBackward = sql.contains("ORDER BY pf.ts DESC");
+                    if (isBackward) {
+                        TestUtils.assertContains(assertParallelHashJoin(sql, sqlExecutionContext), "Frame backward scan on: pf");
+                    }
+                    final String expected = ordinaryRows(sql, sqlExecutionContext);
+                    try (RecordCursorFactory factory = select(sql)) {
+                        final AsyncHashJoinRecordCursorFactory join = find(factory);
+                        Assert.assertNotNull(sql, join);
+                        final AsyncHashJoinAtom atom = join.getAtom();
+                        final int probeColumns = join.getSpec().getLeftInput().getMetadata().getColumnCount();
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            printRows(cursor, factory.getMetadata(), actual, -1);
+                            Assert.assertEquals(sql, expected, actual.toString());
+                            if (isBackward) {
+                                Assert.assertTrue(sql, atom.getContinuationCount() > 0);
+                            }
+                            Assert.assertEquals(sql, 1, atom.getParquetProbeFrameCount());
+                            Assert.assertEquals(sql, 1, atom.getLateMaterializedParquetFrameCount());
+                            Assert.assertEquals(sql, probeColumns, atom.getDecodedProbeColumnCount());
+                            Assert.assertEquals(sql, 0, atom.getConsumerProbeRowCount());
+                            Assert.assertTrue(sql, probeFilterContext(join, atom).getFilteredRows(-1).getCapacity() <= configuration.getPageFrameReduceRowIdListCapacity());
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testDefaultRowGroupUnfilteredNoSelectivityPoisoning() throws Exception {
         assertMemoryLeak(() -> {
             setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100_000);
