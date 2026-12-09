@@ -46,22 +46,34 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.cairo.sql.async.PageFrameReduceTask;
+import io.questdb.griffin.HashJoinGroupByKeys;
+import io.questdb.griffin.HashJoinKeyLayout;
+import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.join.FrozenHashJoinBuild;
 import io.questdb.griffin.engine.join.HashJoinPayloadSource;
 import io.questdb.griffin.engine.join.IntHashJoinBuild;
+import io.questdb.griffin.engine.join.JoinRecordMetadata;
 import io.questdb.griffin.engine.join.MapHashJoinBuild;
+import io.questdb.griffin.engine.table.AsyncFilterContext;
+import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
+import io.questdb.griffin.engine.table.AsyncHashJoinSpec;
 import io.questdb.griffin.engine.table.HashJoinBuildFrames;
 import io.questdb.griffin.engine.table.HashJoinBuildStage;
+import io.questdb.griffin.engine.table.HashJoinInput;
+import io.questdb.griffin.engine.table.HashJoinStageSpec;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimals;
+import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Long256;
 import io.questdb.std.Long256Impl;
 import io.questdb.std.LongHashSet;
 import io.questdb.std.LongList;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
@@ -1414,6 +1426,226 @@ public class HashJoinBuildFramesTest extends AbstractCairoTest {
                 }
             } finally {
                 sqlExecutionContext.restoreToDefaultPageFrameSizes();
+            }
+        });
+    }
+
+    @Test
+    public void testProbeColumnSetProjectionAndAssertions() throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 50);
+        setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 512 * 1024);
+        assertMemoryLeak(() -> {
+            // 2 non-active Parquet daily partitions (8 row groups of 50 rows = 400 rows) + 1 active
+            // native row in day 3, so both Parquet and native paths are covered.
+            execute("CREATE TABLE proj AS (" +
+                    "SELECT x::INT k, (x % 10)::INT x, " +
+                    "('sr' || (x % 5))::SYMBOL s_ref, ('su' || (x % 7))::SYMBOL s_unused, " +
+                    "rpad('v' || x, 1000, 'x')::VARCHAR v, " +
+                    "timestamp_sequence('2024-01-01', 432_000_000) ts FROM long_sequence(401)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("ALTER TABLE proj CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-03'");
+
+            try (RecordCursorFactory factory = select("proj")) {
+                final RecordMetadata metadata = factory.getMetadata();
+                // payloadColumns: x(1), s_ref(2), s_unused(3), v(4) -- key k(0) and ts(5) excluded.
+                final IntList payloadCols = ints(1, 2, 3, 4);
+
+                // 1. Invalid probeColumnSet containing column not in payloadColumns triggers AssertionError.
+                final IntHashSet invalidProbeCols = new IntHashSet();
+                invalidProbeCols.add(0); // k is not in payloadCols
+                Assert.assertThrows(AssertionError.class, () -> {
+                    try (HashJoinBuildFrames ignored = new HashJoinBuildFrames(configuration, payloadCols, metadata, 4, invalidProbeCols)) {
+                        Assert.fail("expected AssertionError for probe column outside payload");
+                    }
+                });
+
+                // 2. Null probeColumnSet falls back to full payloadColumnSet on probe readers.
+                try (HashJoinBuildFrames nullProbeFrames = new HashJoinBuildFrames(configuration, payloadCols, metadata, 4, null);
+                     HashJoinPayloadSource.Reader reader = nullProbeFrames.newReader()) {
+                    final IntHashSet proj = HashJoinBuildFrames.getReaderProjection(reader);
+                    Assert.assertEquals(4, proj.size());
+                    Assert.assertTrue(proj.contains(1) && proj.contains(2) && proj.contains(3) && proj.contains(4));
+                }
+
+                // 3. Empty probeColumnSet: probe reader projects nothing, output reader projects all payload,
+                // and reading any column on the probe reader triggers AssertionError.
+                try (HashJoinBuildFrames emptyProbeFrames = new HashJoinBuildFrames(configuration, ints(1, 2), metadata, 4, new IntHashSet());
+                     IntHashJoinBuild build = new IntHashJoinBuild(true, 2, 16)) {
+                    final FrozenHashJoinBuild.IntKeyed frozen = FrameBuilds.buildInt(configuration, build, emptyProbeFrames, factory, 0, sqlExecutionContext);
+                    try (FrozenHashJoinBuild.IntProbe probe = frozen.newProbe()) {
+                        final HashJoinPayloadSource.Reader probeReader = (HashJoinPayloadSource.Reader) probe.getRecord();
+                        Assert.assertEquals(0, HashJoinBuildFrames.getReaderProjection(probeReader).size());
+                        probe.find(1);
+                        Assert.assertTrue(probe.hasNext());
+                        probe.next();
+                        Assert.assertThrows(AssertionError.class, () -> probeReader.getInt(0));
+                        Assert.assertThrows(AssertionError.class, () -> probeReader.getSymA(1));
+                        Assert.assertThrows(AssertionError.class, () -> probeReader.getSymbolTable(1));
+                    }
+                    emptyProbeFrames.setOutputReaders(true);
+                    try (FrozenHashJoinBuild.IntProbe outProbe = frozen.newProbe()) {
+                        final HashJoinPayloadSource.Reader outputReader = (HashJoinPayloadSource.Reader) outProbe.getRecord();
+                        final IntHashSet outProj = HashJoinBuildFrames.getReaderProjection(outputReader);
+                        Assert.assertEquals(2, outProj.size());
+                        Assert.assertTrue(outProj.contains(1) && outProj.contains(2));
+                    } finally {
+                        emptyProbeFrames.setOutputReaders(false);
+                    }
+                    // Copy pass still copies all fixed-size payload columns (using payloadColumnSet).
+                    emptyProbeFrames.copyPayload(frozen, sqlExecutionContext.getCircuitBreaker());
+                    Assert.assertEquals(401L * emptyProbeFrames.getCopyRowSize(), emptyProbeFrames.getCopySize());
+                }
+
+                // 4. Subset probeColumnSet {x(1), s_ref(2)}: defensive copy, Parquet decode exclusion,
+                // symbol-table pre-load filtering, and AssertionError on out-of-projection reads on both
+                // Parquet and native frames, in both ORDER_ASC and ORDER_DESC build scans.
+                final IntHashSet probeCols = new IntHashSet();
+                probeCols.add(1); // x
+                probeCols.add(2); // s_ref
+                try (HashJoinBuildFrames frames = new HashJoinBuildFrames(configuration, payloadCols, metadata, 4, probeCols);
+                     IntHashJoinBuild build = new IntHashJoinBuild(true, 2, 16)) {
+                    // Mutating caller's set does not alter frames' internal probeColumnSet.
+                    probeCols.add(4);
+                    for (int order : new int[]{ORDER_ASC, ORDER_DESC}) {
+                        frames.open(factory, order, sqlExecutionContext);
+                        frames.loadFrames();
+                        final FrozenHashJoinBuild.IntKeyed frozen = FrameBuilds.buildIntSerial(
+                                configuration, build, frames, 0, null, order, null, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER
+                        );
+                        Assert.assertEquals(401, frozen.getRowCount());
+                        try (FrozenHashJoinBuild.IntProbe probe = frozen.newProbe()) {
+                            final HashJoinPayloadSource.Reader probeReader = (HashJoinPayloadSource.Reader) probe.getRecord();
+                            final IntHashSet probeProj = HashJoinBuildFrames.getReaderProjection(probeReader);
+                            Assert.assertEquals(2, probeProj.size());
+                            Assert.assertTrue(probeProj.contains(1) && probeProj.contains(2));
+                            Assert.assertFalse(probeProj.contains(3));
+                            Assert.assertFalse(probeProj.contains(4));
+
+                            // Scattered lookups across all 401 rows (400 Parquet across 8 row groups + 1 native).
+                            for (int i = 0; i < 800; i++) {
+                                final int key = (i * 53) % 401 + 1;
+                                probe.find(key);
+                                Assert.assertTrue(probe.hasNext());
+                                probe.next();
+                                Assert.assertEquals(key % 10, probeReader.getInt(0));
+                                TestUtils.assertEquals("sr" + (key % 5), probeReader.getSymA(1));
+                                Assert.assertNotNull(probeReader.getSymbolTable(1));
+                            }
+                            Assert.assertTrue(
+                                    "order=" + order + " probe cachedBytes=" + HashJoinBuildFrames.getReaderCachedBytes(probeReader),
+                                    HashJoinBuildFrames.getReaderCachedBytes(probeReader) < 32 * 1024
+                            );
+                            Assert.assertTrue(
+                                    "order=" + order + " probe decodes=" + HashJoinBuildFrames.getReaderFrameDecodeCount(probeReader),
+                                    HashJoinBuildFrames.getReaderFrameDecodeCount(probeReader) <= 8
+                            );
+
+                            // Out-of-projection reads fail with AssertionError on Parquet row (key 1)
+                            // and on native row (key 401).
+                            for (int key : new int[]{1, 401}) {
+                                probe.find(key);
+                                Assert.assertTrue(probe.hasNext());
+                                probe.next();
+                                Assert.assertThrows(AssertionError.class, () -> probeReader.getSymA(2));
+                                Assert.assertThrows(AssertionError.class, () -> probeReader.getSymbolTable(2));
+                                Assert.assertThrows(AssertionError.class, () -> probeReader.getVarcharA(3));
+                            }
+                        }
+
+                        // Output reader gets full payloadColumnSet and full budget, decoding v across all 8 row groups.
+                        frames.setOutputReaders(true);
+                        try (FrozenHashJoinBuild.IntProbe outProbe = frozen.newProbe()) {
+                            final HashJoinPayloadSource.Reader outputReader = (HashJoinPayloadSource.Reader) outProbe.getRecord();
+                            final IntHashSet outProj = HashJoinBuildFrames.getReaderProjection(outputReader);
+                            Assert.assertEquals(4, outProj.size());
+                            for (int col : new int[]{1, 2, 3, 4}) {
+                                Assert.assertTrue(outProj.contains(col));
+                            }
+                            for (int key = 1; key <= 401; key++) {
+                                outProbe.find(key);
+                                Assert.assertTrue(outProbe.hasNext());
+                                outProbe.next();
+                                Assert.assertEquals(key % 10, outputReader.getInt(0));
+                                TestUtils.assertEquals("sr" + (key % 5), outputReader.getSymA(1));
+                                TestUtils.assertEquals("su" + (key % 7), outputReader.getSymA(2));
+                                Assert.assertEquals(1000, outputReader.getVarcharSize(3));
+                            }
+                            Assert.assertTrue(
+                                    "order=" + order + " output cachedBytes=" + HashJoinBuildFrames.getReaderCachedBytes(outputReader),
+                                    HashJoinBuildFrames.getReaderCachedBytes(outputReader) >= 350 * 1024
+                            );
+                        } finally {
+                            frames.setOutputReaders(false);
+                        }
+                        build.close();
+                        frames.clear();
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testNewStageProbeColumnsNullFallbackOnUnrecordedFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_left AS (SELECT x::INT k, x v FROM long_sequence(10))");
+            execute("CREATE TABLE t_right AS (SELECT x::INT k, (x % 5)::INT x, ('v' || x)::VARCHAR v FROM long_sequence(10))");
+
+            // Hand-constructed stage whose ON residual has no recorded filter columns (setOnFilterColumns not called):
+            // newStageProbeColumns(0, false) must return null, and AsyncHashJoinRecordCursorFactory falls back to
+            // decoding all payload columns on probe readers.
+            final RecordCursorFactory left = select("t_left");
+            final RecordCursorFactory right = select("t_right");
+            final RecordMetadata leftMeta = left.getMetadata();
+            final RecordMetadata rightMeta = right.getMetadata();
+            final HashJoinGroupByKeys keys = new HashJoinGroupByKeys();
+            Assert.assertTrue(keys.add(0, leftMeta.getColumnType(0), 0, rightMeta.getColumnType(0)));
+            final IntList leftCols = ints(0, 1);
+            final IntList rightCols = ints(0, 1, 2);
+            final HashJoinKeyLayout keyLayout = new HashJoinKeyLayout(
+                    configuration, new BytecodeAssembler(), keys,
+                    "t_left", leftMeta, leftCols, "t_right", rightMeta, rightCols
+            );
+            final JoinRecordMetadata joinMeta = new JoinRecordMetadata(configuration, leftCols.size() + rightCols.size());
+            joinMeta.copyColumnMetadataFrom("t_left", leftMeta);
+            joinMeta.copyColumnMetadataFrom("t_right", rightMeta);
+            final HashJoinStageSpec stage = new HashJoinStageSpec(
+                    new HashJoinInput(right, rightCols, new AsyncFilterContext(configuration, null, null, null, null, null, null, 1, 0, 0, 0)),
+                    keyLayout,
+                    true,
+                    "t_left.k=t_right.k",
+                    joinMeta,
+                    BooleanConstant.TRUE,
+                    null
+            );
+            // Unrecorded ON residual columns -> newStageProbeColumns returns null.
+            final AsyncHashJoinSpec spec = new AsyncHashJoinSpec(
+                    new HashJoinInput(left, leftCols, new AsyncFilterContext(configuration, null, null, null, null, null, null, 1, 0, 0, 0)),
+                    stage,
+                    joinMeta,
+                    left.followedOrderByAdvice(),
+                    left.getScanDirection()
+            );
+            Assert.assertNull(spec.newStageProbeColumns(0, false));
+            try (AsyncHashJoinRecordCursorFactory join = new AsyncHashJoinRecordCursorFactory(
+                    engine,
+                    configuration,
+                    engine.getMessageBus(),
+                    spec,
+                    () -> new PageFrameReduceTask(configuration, MemoryTag.NATIVE_OFFLOAD),
+                    1
+            )) {
+                try (RecordCursor cursor = join.getCursor(sqlExecutionContext)) {
+                    int count = 0;
+                    while (cursor.hasNext()) {
+                        count++;
+                    }
+                    Assert.assertEquals(10, count);
+                    final HashJoinPayloadSource.Reader ownerReader = join.getAtom().getStage(0).getPayloadReader(-1);
+                    Assert.assertNotNull(ownerReader);
+                    final IntHashSet proj = HashJoinBuildFrames.getReaderProjection(ownerReader);
+                    Assert.assertEquals(3, proj.size());
+                    Assert.assertTrue(proj.contains(0) && proj.contains(1) && proj.contains(2));
+                }
             }
         });
     }

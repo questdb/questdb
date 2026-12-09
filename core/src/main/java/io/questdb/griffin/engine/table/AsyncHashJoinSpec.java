@@ -382,6 +382,57 @@ public final class AsyncHashJoinSpec implements QuietCloseable {
     }
 
     /**
+     * The build-scan frame columns of the given stage that probe tasks read in the given
+     * orientation, as opposed to the payload columns that only the consumer's output reader reads:
+     * the stage's build columns that the ON residuals and post-join filters of stages from
+     * {@code stage} onward read off the joined row, plus, for a swapped first stage
+     * ({@code isSwapped == true}), the left input's columns that later stages' swap key layouts
+     * read as their probe keys. Worker and owner probe readers decode these columns of a Parquet
+     * build frame alone, while the consumer's output reader decodes every payload column; see
+     * {@link HashJoinBuildFrames}.
+     *
+     * @param stage     zero-based stage index
+     * @param isSwapped true for the swapped first stage (which hashes {@code leftInput}); false
+     *                  for the query-orientation stages
+     * @return a new set of build-scan frame column indexes (possibly empty when no probe task
+     * reads any column of this stage), or null when a stage has a filter whose columns the planner
+     * did not record, so that probe readers fall back to decoding all payload columns
+     */
+    @Nullable
+    public IntHashSet newStageProbeColumns(int stage, boolean isSwapped) {
+        assert stage >= 0 && stage < stages.size();
+        assert !isSwapped || (stage == 0 && isSwapCandidate);
+        final IntHashSet filterColumns = new IntHashSet();
+        for (int j = stage, n = stages.size(); j < n; j++) {
+            if (!stages.getQuick(j).addFilterColumns(filterColumns)) {
+                return null;
+            }
+        }
+        final IntHashSet columns = new IntHashSet();
+        final IntList sources = isSwapped ? columnSourcesB : columnSources;
+        final IntList indexes = isSwapped ? columnIndexesB : columnIndexes;
+        final IntList payloadColumns = isSwapped ? leftInput.getColumnMap() : stages.getQuick(stage).getPayloadColumns();
+        final int targetSource = stage + 1;
+        for (int i = 0, n = filterColumns.size(); i < n; i++) {
+            final int column = filterColumns.get(i);
+            if (sources.getQuick(column) == targetSource) {
+                columns.add(payloadColumns.getQuick(indexes.getQuick(column)));
+            }
+        }
+        if (isSwapped) {
+            for (int j = 1, n = stages.size(); j < n; j++) {
+                final HashJoinKeyLayout swapKeySourceLayout = stages.getQuick(j).getSwapKeySourceLayout();
+                assert swapKeySourceLayout != null;
+                final IntList probeKeyColumns = swapKeySourceLayout.getProbeKeyColumns();
+                for (int i = 0, m = probeKeyColumns.size(); i < m; i++) {
+                    columns.add(payloadColumns.getQuick(probeKeyColumns.getQuick(i)));
+                }
+            }
+        }
+        return columns;
+    }
+
+    /**
      * True when the left input or a stage's build input reads data from outside the database.
      */
     public boolean usesExternalDataSource() {

@@ -24,21 +24,46 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
+import io.questdb.griffin.engine.join.HashJoinPayloadSource;
 import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
+import io.questdb.griffin.engine.table.HashJoinBuildFrames;
+import io.questdb.griffin.engine.table.HashJoinBuildStage;
+import io.questdb.griffin.engine.table.HashJoinInput;
+import io.questdb.griffin.engine.table.parquet.ParquetCompression;
+import io.questdb.griffin.engine.table.parquet.ParquetVersion;
 import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
 import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
+import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.Files;
+import io.questdb.std.IntHashSet;
+import io.questdb.std.IntList;
+import io.questdb.std.MemoryTracker;
+import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import io.questdb.std.str.Path;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
+
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static io.questdb.test.griffin.ParallelHashJoinTestUtils.*;
 
@@ -77,6 +102,7 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
     @After
     public void restorePageFrameSizes() {
         sqlExecutionContext.restoreToDefaultPageFrameSizes();
+        TestLatchedCounterFunctionFactory.reset(null);
     }
 
     @Test
@@ -198,6 +224,621 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
                 assertParallelHashJoin("SELECT l.v, r.w, e.ew FROM (SELECT * FROM " + l + " WHERE v > 1) l JOIN r ON l.k = r.k JOIN e ON l.vc = e.vc", sqlExecutionContext);
             }
         });
+    }
+
+    @Test
+    public void testProbeReadersExcludeUnreferencedVarSizeColumns() throws Exception {
+        // 8 Parquet row groups of 50 rows each = 400 Parquet build rows across 2 non-active daily
+        // partitions (plus 1 trailing active-partition row so both days convert to Parquet).
+        // b.v is 1000-byte VARCHAR (~400 KiB total across 8 row groups, ~50 KiB per row group).
+        // b.x / b.lk / b.z are INT (4 bytes/row = 1.6 KiB across all 8 row groups).
+        // Budget 512 KiB -> output reader gets 512 KiB (holds all 8 row groups),
+        // probe reader gets max(512/readerCount, 512/4) = 128 KiB.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 50);
+        setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 512 * 1024);
+        assertMemoryLeak(() -> {
+            createWideParquetTables();
+
+            // Normal stage 0: INNER JOIN + post-join WHERE
+            assertProbeDecodeBounds(
+                    "SELECT * FROM a JOIN b ON a.k = b.k WHERE a.y > b.x",
+                    false, 8, 32 * 1024, 350 * 1024, false, "x"
+            );
+            // Normal stage 0: LEFT JOIN + ON residual
+            assertProbeDecodeBounds(
+                    "SELECT a.id, b.v FROM a LEFT JOIN b ON a.k = b.k AND a.y > b.x",
+                    false, 8, 32 * 1024, 350 * 1024, false, "x"
+            );
+            // Normal stage 0: LEFT JOIN + post-join WHERE (IS NULL)
+            assertProbeDecodeBounds(
+                    "SELECT a.id, b.v FROM a LEFT JOIN b ON a.k = b.k WHERE b.x IS NULL OR a.y > b.x",
+                    false, 8, 32 * 1024, 350 * 1024, false, "x"
+            );
+            // Swapped 3-table star join: stage 1 later key reads swapStage fixed-size b.lk
+            assertProbeDecodeBounds(
+                    "SELECT b.v, a.id, c.ew FROM b JOIN a ON b.k = a.k JOIN c ON b.lk = c.lk",
+                    true, 8, 32 * 1024, 350 * 1024, false, "lk"
+            );
+            // 3-table multi-stage join: stage 1 ON residual reads stage 0 Parquet fixed-size b.x
+            assertProbeDecodeBounds(
+                    "SELECT a.id, b.v, c.ew FROM a LEFT JOIN b ON a.k = b.k LEFT JOIN c ON a.lk = c.lk AND b.x > c.ew",
+                    false, 8, 32 * 1024, 350 * 1024, false, "x"
+            );
+            // Swapped 2-table join: stage 0 postFilter reads swapped left input b.x
+            assertProbeDecodeBounds(
+                    "SELECT b.v, a.id FROM b JOIN a ON b.k = a.k WHERE b.x > a.y",
+                    true, 8, 32 * 1024, 350 * 1024, false, "x"
+            );
+            // Swapped 3-table join: stage 1 ON residual reads swapped left input b.x + later key b.lk
+            assertProbeDecodeBounds(
+                    "SELECT b.v, a.id, c.ew FROM b JOIN a ON b.k = a.k LEFT JOIN c ON b.lk = c.lk AND b.x > c.ew",
+                    true, 8, 32 * 1024, 350 * 1024, false, "lk", "x"
+            );
+            // Swapped 3-table join: stage 1 postFilter reads swapped left input b.x + later key b.lk
+            assertProbeDecodeBounds(
+                    "SELECT b.v, a.id, c.ew FROM b JOIN a ON b.k = a.k JOIN c ON b.lk = c.lk WHERE b.x > c.ew",
+                    true, 8, 32 * 1024, 350 * 1024, false, "lk", "x"
+            );
+            // Subquery projection (reordered and duplicated columns) on normal build
+            assertProbeDecodeBounds(
+                    "SELECT a.id, s.v, s.x, s.x2 FROM a LEFT JOIN (SELECT v, x, k, x AS x2, lk FROM b) s ON a.k = s.k AND a.y > s.x2",
+                    false, 8, 32 * 1024, 350 * 1024, false, "x2"
+            );
+            // Subquery projection (reordered and duplicated columns) on swapped left input
+            assertProbeDecodeBounds(
+                    "SELECT s.v, a.id, c.ew, s.lk FROM (SELECT v, lk, x, k, lk AS lk2 FROM b) s JOIN a ON s.k = a.k JOIN c ON s.lk2 = c.lk WHERE s.x > a.y",
+                    true, 8, 32 * 1024, 350 * 1024, false, "lk2", "x"
+            );
+            // Backward probe scan (ORDER BY a.ts DESC)
+            assertProbeDecodeBounds(
+                    "SELECT a.id, b.v FROM a LEFT JOIN b ON a.k = b.k AND a.y > b.x ORDER BY a.ts DESC",
+                    false, 8, 32 * 1024, 350 * 1024, false, "x"
+            );
+            // No probe filter reading stage 0: probe projection is empty, zero probe decodes
+            assertProbeDecodeBounds(
+                    "SELECT a.id, b.v FROM a LEFT JOIN b ON a.k = b.k",
+                    false, 0, 1, 350 * 1024, false
+            );
+            // Count-only query: probe decodes only b.x, outputReader decodes nothing
+            assertProbeDecodeBounds(
+                    "SELECT count(*) FROM a JOIN b ON a.k = b.k WHERE a.y > b.x",
+                    false, 8, 32 * 1024, 0, true, "x"
+            );
+        });
+    }
+
+    @Test
+    public void testAllVarSizeTypesAndFixedSizePredicates() throws Exception {
+        // 8 row groups of 50 rows each across 2 non-active daily partitions (plus 1 row in day 3);
+        // 4 unreferenced ~1000-byte var-size columns (VARCHAR, STRING, BINARY, DOUBLE[]) plus a
+        // column-top VARCHAR added after day 1, and fixed-size columns covering every supported
+        // type plus referenced and unreferenced SYMBOL.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 50);
+        setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 2_560 * 1024);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a_t AS (" +
+                    "SELECT x id, ((x * 53) % 400 + 1)::INT k, (x % 10)::INT y, " +
+                    "(x % 10)::LONG yl, (x % 10)::DOUBLE yd, ('sr' || (x % 5))::SYMBOL ys, " +
+                    "('10.0.0.' || (x % 10 + 1))::IPV4 yip, (x % 10)::DECIMAL(18,2) ydec, " +
+                    "timestamp_sequence('2024-01-01', 60_000_000) ts FROM long_sequence(800)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE b_t (" +
+                    "k INT, i INT, l LONG, d DOUBLE, s_ref SYMBOL, s_unused SYMBOL, " +
+                    "u UUID, ip IPV4, dec DECIMAL(18,2), l256 LONG256, geo GEOHASH(6c), " +
+                    "vc VARCHAR, str STRING, bin BINARY, arr DOUBLE[], bts TIMESTAMP" +
+                    ") TIMESTAMP(bts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO b_t
+                    SELECT x::INT k,
+                        CASE WHEN x % 17 = 0 THEN NULL WHEN x % 17 = 1 THEN 0 WHEN x % 17 = 2 THEN -2_147_483_647
+                             WHEN x % 17 = 3 THEN 2_147_483_647 ELSE (x % 10)::INT END i,
+                        CASE WHEN x % 19 = 0 THEN NULL WHEN x % 19 = 1 THEN -9_223_372_036_854_775_807L
+                             WHEN x % 19 = 2 THEN 9_223_372_036_854_775_807L ELSE (x % 10)::LONG END l,
+                        CASE WHEN x % 13 = 0 THEN NULL WHEN x % 13 = 1 THEN -0.0 ELSE (x % 10)::DOUBLE END d,
+                        CASE WHEN x % 11 = 0 THEN NULL ELSE ('sr' || (x % 5))::SYMBOL END s_ref,
+                        CASE WHEN x % 7 = 0 THEN NULL ELSE ('su' || (x % 6))::SYMBOL END s_unused,
+                        CASE WHEN x % 9 = 0 THEN NULL ELSE rnd_uuid4() END u,
+                        CASE WHEN x % 8 = 0 THEN NULL ELSE ('10.0.0.' || (x % 10 + 1))::IPV4 END ip,
+                        CASE WHEN x % 12 = 0 THEN NULL ELSE (x % 10)::DECIMAL(18,2) END dec,
+                        CASE WHEN x % 15 = 0 THEN NULL ELSE rnd_long256() END l256,
+                        CASE WHEN x % 14 = 0 THEN NULL ELSE rnd_geohash(30) END geo,
+                        CASE WHEN x % 23 = 0 THEN NULL WHEN x % 23 = 1 THEN '' WHEN x % 23 = 2 THEN '\uD83D\uDE00' || rpad('v' || x, 996, 'v')
+                             ELSE rpad('v' || x, 1000, 'v') END::VARCHAR vc,
+                        CASE WHEN x % 23 = 0 THEN NULL WHEN x % 23 = 1 THEN '' WHEN x % 23 = 2 THEN '\uD83D\uDE00' || rpad('s' || x, 996, 's')
+                             ELSE rpad('s' || x, 1000, 's') END::STRING str,
+                        CASE WHEN x % 23 = 0 THEN NULL WHEN x % 23 = 1 THEN from_base64('')
+                             ELSE rnd_bin(1000, 1000, 0) END bin,
+                        CASE WHEN x % 23 = 0 THEN NULL::DOUBLE[] WHEN x % 23 = 1 THEN ARRAY[]::DOUBLE[]
+                             ELSE array_build(1, 128, x::DOUBLE) END arr,
+                        timestamp_sequence('2024-01-01', 432_000_000) bts
+                    FROM long_sequence(200)
+                    """);
+            execute("ALTER TABLE b_t ADD COLUMN top_vc VARCHAR");
+            execute("""
+                    INSERT INTO b_t
+                    SELECT (200 + x)::INT k,
+                        (x % 10)::INT i,
+                        (x % 10)::LONG l,
+                        (x % 10)::DOUBLE d,
+                        ('sr' || (x % 5))::SYMBOL s_ref,
+                        ('su' || (x % 6))::SYMBOL s_unused,
+                        rnd_uuid4() u,
+                        ('10.0.0.' || (x % 10 + 1))::IPV4 ip,
+                        (x % 10)::DECIMAL(18,2) dec,
+                        rnd_long256() l256,
+                        rnd_geohash(30) geo,
+                        rpad('v' || (200 + x), 1000, 'v')::VARCHAR vc,
+                        rpad('s' || (200 + x), 1000, 's')::STRING str,
+                        rnd_bin(1000, 1000, 0) bin,
+                        array_build(1, 128, (200 + x)::DOUBLE) arr,
+                        timestamp_sequence('2024-01-02', 432_000_000) bts,
+                        rpad('top' || x, 1000, 't')::VARCHAR top_vc
+                    FROM long_sequence(201)
+                    """);
+            execute("ALTER TABLE b_t CONVERT PARTITION TO PARQUET WHERE bts < '2024-01-03'");
+
+            final String selectList = "SELECT a_t.id, b_t.s_unused, b_t.vc, b_t.str, b_t.bin, b_t.arr, b_t.top_vc "
+                    + "FROM a_t LEFT JOIN b_t ON a_t.k = b_t.k AND ";
+            final String[][] predicates = {
+                    {"a_t.y > b_t.i", "i"},
+                    {"a_t.yl > b_t.l", "l"},
+                    {"a_t.yd > b_t.d", "d"},
+                    {"a_t.ts < b_t.bts", "bts"},
+                    {"a_t.ys <> b_t.s_ref", "s_ref"},
+                    {"b_t.u IS NOT NULL AND a_t.y > 0", "u"},
+                    {"a_t.yip <> b_t.ip", "ip"},
+                    {"a_t.ydec > b_t.dec", "dec"},
+                    {"b_t.l256 IS NOT NULL AND a_t.y > 0", "l256"},
+                    {"b_t.geo IS NOT NULL AND a_t.y > 0", "geo"},
+            };
+            for (String[] entry : predicates) {
+                // Only the referenced fixed-size column decodes on probe slots (< 32 KiB, <= 8 decodes/slot),
+                // while outputReader decodes all 4 var-size columns + column-top (> 1.5 MiB).
+                assertProbeDecodeBounds(selectList + entry[0], false, 8, 32 * 1024, 1_500_000, false, entry[1]);
+            }
+        });
+    }
+
+    @Test
+    public void testSwappedStarJoinWithSymbolLaterKey() throws Exception {
+        // Swapped 3-table star join over Parquet left input b whose later-stage join key is SYMBOL
+        // in both SYMBOL=SYMBOL (INT layout) and SYMBOL=VARCHAR (staged isSymbolAsString calling
+        // swapStage Reader.getSymA), while b also has unreferenced SYMBOL s_unused and VARCHAR v.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 50);
+        setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 512 * 1024);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a AS (" +
+                    "SELECT x id, ((x * 53) % 400 + 1)::INT k, " +
+                    "timestamp_sequence('2024-01-01', 60_000_000) ts FROM long_sequence(800)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE b AS (" +
+                    "SELECT x::INT k, " +
+                    "CASE WHEN x % 17 = 0 THEN NULL ELSE 'sym' || (x % 5) END::SYMBOL s, " +
+                    "('unused' || (x % 7))::SYMBOL s_unused, " +
+                    "rpad('v' || x, 1000, 'x')::VARCHAR v, " +
+                    "timestamp_sequence('2024-01-01', 432_000_000) bts FROM long_sequence(401)) TIMESTAMP(bts) PARTITION BY DAY");
+            execute("ALTER TABLE b CONVERT PARTITION TO PARQUET WHERE bts < '2024-01-03'");
+            execute("CREATE TABLE c AS (" +
+                    "SELECT ('sym' || (x % 5))::SYMBOL s, ('sym' || (x % 5))::VARCHAR vc, (x * 10)::INT ew FROM long_sequence(6))");
+
+            // SYMBOL = SYMBOL (INT key layout): swapStage probe projects only b.s, excluding b.s_unused and b.v
+            assertProbeDecodeBounds(
+                    "SELECT b.v, b.s_unused, a.id, c.ew FROM b JOIN a ON b.k = a.k JOIN c ON b.s = c.s",
+                    true, 8, 32 * 1024, 350 * 1024, false, "s"
+            );
+            // SYMBOL = VARCHAR (staged isSymbolAsString calling swapStage Reader.getSymA)
+            assertProbeDecodeBounds(
+                    "SELECT b.v, b.s_unused, a.id, c.ew FROM b JOIN a ON b.k = a.k JOIN c ON b.s = c.vc",
+                    true, 8, 32 * 1024, 350 * 1024, false, "s"
+            );
+        });
+    }
+
+    @Test
+    public void testAbandonedBuildOnFilterRetainsProbeColumns() throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 50);
+        setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 512 * 1024);
+        assertMemoryLeak(() -> {
+            createWideParquetTables();
+            final String sql = "SELECT a.id, b.v FROM a LEFT JOIN b ON a.k = b.k AND test_latched_counter() AND b.x > 0 AND a.y > b.z";
+            final AtomicBoolean isFailing = new AtomicBoolean(false);
+            TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                @Override
+                public boolean onGet(Record rec, int count) {
+                    if (isFailing.get() && isOnStack("applyAbandonableBuildOnFilter")) {
+                        throw CairoException.nonCritical().put("test abandon buildOnFilter");
+                    }
+                    return true;
+                }
+            });
+            final String expected = ordinary(sql, sqlExecutionContext);
+            try (RecordCursorFactory factory = select(sql)) {
+                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                Assert.assertNotNull(sql, join);
+                final int workerCount = sqlExecutionContext.getSharedQueryWorkerCount();
+                for (boolean abandon : new boolean[]{false, true}) {
+                    isFailing.set(abandon);
+                    final String label = sql + " abandon=" + abandon;
+                    assertCursorResultAndCheck(factory, sqlExecutionContext, expected, label, false, () -> {
+                        final HashJoinBuildStage stage = join.getAtom().getStage(0);
+                        Assert.assertEquals(label, !abandon, stage.isBuildOnFilterApplied());
+                        assertStageDecodeBounds(label, join, workerCount, 8, 32 * 1024, 350 * 1024, false, "x", "z");
+                    });
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testFrameContinuationOwnerSlotProjection() throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 50);
+        setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 512 * 1024);
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_TASK_OUTPUT_MAX_ROWS, 1);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a AS (" +
+                    "SELECT x id, ((x * 17) % 40 + 1)::INT k, (x % 10)::INT y, " +
+                    "timestamp_sequence('2024-01-01', 60_000_000) ts FROM long_sequence(800)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE b AS (" +
+                    "SELECT (x % 40 + 1)::INT k, (x % 10)::INT x, rpad('v' || x, 1000, 'x')::VARCHAR v, " +
+                    "timestamp_sequence('2024-01-01', 432_000_000) bts FROM long_sequence(401)) TIMESTAMP(bts) PARTITION BY DAY");
+            execute("ALTER TABLE b CONVERT PARTITION TO PARQUET WHERE bts < '2024-01-03'");
+
+            final String sql = "SELECT a.id, b.v FROM a JOIN b ON a.k = b.k WHERE a.y > b.x";
+            final String expected = ordinary(sql, sqlExecutionContext);
+            try (RecordCursorFactory factory = select(sql)) {
+                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                Assert.assertNotNull(sql, join);
+                assertCursorResultAndCheck(factory, sqlExecutionContext, expected, sql, false, () -> {
+                    Assert.assertTrue(sql + " expected continuations", join.getAtom().getContinuationCount() > 0);
+                    final HashJoinBuildStage stage = join.getAtom().getStage(0);
+                    final HashJoinPayloadSource.Reader ownerReader = stage.getPayloadReader(-1);
+                    Assert.assertNotNull(sql + " owner reader", ownerReader);
+                    final int xCol = join.getSpec().getStage(0).getBuildInput().getFactory().getMetadata().getColumnIndex("x");
+                    assertIntSetEquals(sql + " owner projection", new int[]{xCol}, HashJoinBuildFrames.getReaderProjection(ownerReader));
+                    Assert.assertTrue(
+                            sql + " owner cachedBytes=" + HashJoinBuildFrames.getReaderCachedBytes(ownerReader),
+                            HashJoinBuildFrames.getReaderCachedBytes(ownerReader) < 32 * 1024
+                    );
+                    Assert.assertTrue(
+                            sql + " owner decodes=" + HashJoinBuildFrames.getReaderFrameDecodeCount(ownerReader),
+                            HashJoinBuildFrames.getReaderFrameDecodeCount(ownerReader) <= 8
+                    );
+                    assertStageDecodeBounds(sql, join, sqlExecutionContext.getSharedQueryWorkerCount(), 8, 32 * 1024, 350 * 1024, false, "x");
+                });
+            }
+        });
+    }
+
+    @Test
+    public void testExecutionModesAndDataShapes() throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 50);
+        setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 512 * 1024);
+        assertMemoryLeak(() -> {
+            createWideParquetTables();
+
+            // 1. read_parquet() over an 8-row-group Parquet file
+            execute("CREATE TABLE b_single AS (" +
+                    "SELECT x::INT k, (x % 10)::INT x, rpad('v' || x, 1000, 'x')::VARCHAR v, " +
+                    "timestamp_sequence('2024-01-01', 60_000_000) bts FROM long_sequence(400)) TIMESTAMP(bts) PARTITION BY DAY");
+            encodeTablePartitionToParquet("b_single", "b_wide.parquet", 50);
+            assertProbeDecodeBounds(
+                    "SELECT a.id, bp.v FROM a LEFT JOIN read_parquet('b_wide.parquet') bp ON a.k = bp.k AND a.y > bp.x",
+                    false, 8, 32 * 1024, 350 * 1024, false, "x"
+            );
+
+            // 2. Mixed Parquet + native partitions
+            execute("CREATE TABLE b_mixed AS (" +
+                    "SELECT x::INT k, (x % 10)::INT x, rpad('v' || x, 1000, 'x')::VARCHAR v, " +
+                    "timestamp_sequence('2024-01-01', 432_000_000) bts FROM long_sequence(800)) TIMESTAMP(bts) PARTITION BY DAY");
+            execute("ALTER TABLE b_mixed CONVERT PARTITION TO PARQUET WHERE bts < '2024-01-03'");
+            assertProbeDecodeBounds(
+                    "SELECT a.id, b_mixed.v FROM a LEFT JOIN b_mixed ON a.k = b_mixed.k AND a.y > b_mixed.x",
+                    false, 8, 32 * 1024, 350 * 1024, false, "x"
+            );
+
+            // 3. Cached factory compiled while native, then converted to Parquet before re-execution
+            execute("CREATE TABLE b_conv AS (" +
+                    "SELECT x::INT k, (x % 10)::INT x, rpad('v' || x, 1000, 'x')::VARCHAR v, " +
+                    "timestamp_sequence('2024-01-01', 432_000_000) bts FROM long_sequence(401)) TIMESTAMP(bts) PARTITION BY DAY");
+            final String convSql = "SELECT a.id, b_conv.v FROM a LEFT JOIN b_conv ON a.k = b_conv.k AND a.y > b_conv.x";
+            final String convExpected = ordinary(convSql, sqlExecutionContext);
+            try (RecordCursorFactory factory = select(convSql)) {
+                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                Assert.assertNotNull(convSql, join);
+                Assert.assertEquals(convExpected, result(factory, sqlExecutionContext));
+                execute("ALTER TABLE b_conv CONVERT PARTITION TO PARQUET WHERE bts < '2024-01-03'");
+                assertCursorResultAndCheck(factory, sqlExecutionContext, convExpected, convSql, false, () ->
+                        assertStageDecodeBounds(convSql, join, sqlExecutionContext.getSharedQueryWorkerCount(), 8, 32 * 1024, 350 * 1024, false, "x")
+                );
+            }
+
+            // 4. Edge data shapes: empty build, single row Parquet, all-NULL var-size column
+            execute("CREATE TABLE b_empty (k INT, x INT, v VARCHAR, bts TIMESTAMP) TIMESTAMP(bts) PARTITION BY DAY");
+            assertParallelHashJoin("SELECT a.id, b_empty.v FROM a LEFT JOIN b_empty ON a.k = b_empty.k AND a.y > b_empty.x", sqlExecutionContext);
+
+            execute("CREATE TABLE b_one AS (" +
+                    "SELECT 1::INT k, -1::INT x, rpad('one', 1000, 'x')::VARCHAR v, " +
+                    "'2024-01-01T00:00:00.000000Z'::TIMESTAMP bts FROM long_sequence(1)) TIMESTAMP(bts) PARTITION BY DAY");
+            encodeTablePartitionToParquet("b_one", "b_one.parquet", 50);
+            assertProbeDecodeBounds(
+                    "SELECT a.id, bp.v FROM a LEFT JOIN read_parquet('b_one.parquet') bp ON a.k = bp.k AND a.y > bp.x",
+                    false, 1, 32 * 1024, 1_000, false, "x"
+            );
+
+            execute("CREATE TABLE b_nulls AS (" +
+                    "SELECT x::INT k, (x % 10)::INT x, NULL::VARCHAR v, " +
+                    "timestamp_sequence('2024-01-01', 432_000_000) bts FROM long_sequence(401)) TIMESTAMP(bts) PARTITION BY DAY");
+            execute("ALTER TABLE b_nulls CONVERT PARTITION TO PARQUET WHERE bts < '2024-01-03'");
+            assertProbeDecodeBounds(
+                    "SELECT a.id, b_nulls.v FROM a LEFT JOIN b_nulls ON a.k = b_nulls.k AND a.y > b_nulls.x",
+                    false, 8, 32 * 1024, 0, false, "x"
+            );
+        });
+    }
+
+    @Test
+    public void testMultiWorkerMemoryLimitAndOomRecovery() throws Exception {
+        // 8 row groups of 50 rows each = 400 Parquet rows; 2000-byte VARCHAR (~800 KiB decoded total).
+        // Parquet cache budget = 1 MiB -> outputReader gets 1 MiB (~800 KiB), each of 5 probe slots
+        // (4 workers + owner) gets 256 KiB. Without probeColumnSet, 5 * ~256 KiB + ~800 KiB > 2 MiB;
+        // with probeColumnSet, probe slots decode only b.x (~1.6 KiB each), so a tight 1_400 KiB
+        // limit passes cleanly with 0 leak, while a tighter limit fails with OOM and 0 leak.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 50);
+        setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 1024 * 1024);
+        for (WorkerPoolMode mode : new WorkerPoolMode[]{WorkerPoolMode.FIBER_HOST, WorkerPoolMode.LEGACY}) {
+            assertMemoryLeak(() -> executeOnWorkers(mode, 4, null, configuration, LOG, (db, context) -> {
+                context.setParallelHashJoinEnabled(true);
+                context.changePageFrameSizes(50, 50);
+                db.execute("DROP TABLE IF EXISTS a", context);
+                db.execute("DROP TABLE IF EXISTS b", context);
+                db.execute("CREATE TABLE a AS (" +
+                        "SELECT x id, ((x * 53) % 400 + 1)::INT k, (x % 10)::INT y, " +
+                        "timestamp_sequence('2024-01-01', 60_000_000) ts FROM long_sequence(800)) TIMESTAMP(ts) PARTITION BY DAY", context);
+                db.execute("CREATE TABLE b AS (" +
+                        "SELECT x::INT k, (x % 10)::INT x, rpad('v' || x, 2000, 'x')::VARCHAR v, " +
+                        "timestamp_sequence('2024-01-01', 432_000_000) bts FROM long_sequence(401)) TIMESTAMP(bts) PARTITION BY DAY", context);
+                db.execute("ALTER TABLE b CONVERT PARTITION TO PARQUET WHERE bts < '2024-01-03'", context);
+
+                final String sql = "SELECT a.id, b.v FROM a LEFT JOIN b ON a.k = b.k AND a.y > b.x";
+                final String expected = ordinary(sql, context);
+                try (RecordCursorFactory factory = db.select(sql, context)) {
+                    final AsyncHashJoinRecordCursorFactory join = find(factory);
+                    Assert.assertNotNull(mode + ": " + sql, join);
+
+                    // Tight per-query memory limit: holds build + 1 outputReader (~800 KiB) + 5 small
+                    // worker b.x caches (~8 KiB), far below (W + 1) * buildSize.
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1_400 * 1024);
+                    final MemoryTracker[] observedTracker = new MemoryTracker[1];
+                    assertCursorResultAndCheck(factory, context, expected, mode + ": " + sql, false, () -> {
+                        observedTracker[0] = context.getMemoryTracker();
+                        Assert.assertNotNull(mode + ": expected query memory tracker", observedTracker[0]);
+                        assertStageDecodeBounds(mode + ": " + sql, join, 4, 8, 32 * 1024, 700 * 1024, false, "x");
+                    });
+                    Assert.assertEquals(mode + ": leaked memory", 0, observedTracker[0].getUsed());
+
+                    // Even tighter limit triggers per-query OOM cleanly with zero leak, then recovery succeeds.
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 256 * 1024);
+                    MemoryTracker oomTracker = null;
+                    try (RecordCursor cursor = factory.getCursor(context)) {
+                        oomTracker = context.getMemoryTracker();
+                        while (cursor.hasNext()) {
+                            cursor.getRecord().getVarcharA(1);
+                        }
+                        Assert.fail(mode + ": expected OOM under 256 KiB limit");
+                    } catch (CairoException e) {
+                        Assert.assertTrue(mode + ": " + e.getMessage(), e.isOutOfMemory());
+                        TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                    }
+                    if (oomTracker != null) {
+                        Assert.assertEquals(mode + ": leaked memory after OOM", 0, oomTracker.getUsed());
+                    }
+
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1_400 * 1024);
+                    assertCursorResultAndCheck(factory, context, expected, mode + ": recovery", false, () ->
+                            observedTracker[0] = context.getMemoryTracker()
+                    );
+                    Assert.assertEquals(mode + ": leaked memory after recovery", 0, observedTracker[0].getUsed());
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                }
+            }));
+        }
+    }
+
+    private static void assertIntSetEquals(String label, int[] expected, IntHashSet actual) {
+        Assert.assertEquals(label + " size: " + actual, expected.length, actual.size());
+        for (int col : expected) {
+            Assert.assertTrue(label + " missing col " + col + " in " + actual, actual.contains(col));
+        }
+    }
+
+    private static void assertCursorResultAndCheck(
+            RecordCursorFactory factory,
+            SqlExecutionContext context,
+            String expected,
+            String label,
+            boolean checkToTop,
+            Runnable checkWhileOpen
+    ) throws SqlException {
+        final RecordMetadata metadata = factory.getMetadata();
+        final ObjList<SymbolTable> freshTables = new ObjList<>();
+        try (RecordCursor cursor = factory.getCursor(context)) {
+            final int columnCount = metadata.getColumnCount();
+            final ObjList<SymbolTable> sharedTables = new ObjList<>();
+            for (int c = 0; c < columnCount; c++) {
+                if (ColumnType.isSymbol(metadata.getColumnType(c))) {
+                    sharedTables.extendAndSet(c, cursor.getSymbolTable(c));
+                    freshTables.extendAndSet(c, cursor.newSymbolTable(c));
+                }
+            }
+            Assert.assertEquals(label, expected, drainCursor(cursor, metadata, sharedTables, freshTables));
+            checkWhileOpen.run();
+            if (checkToTop) {
+                cursor.toTop();
+                Assert.assertEquals(label + " (toTop)", expected, drainCursor(cursor, metadata, sharedTables, freshTables));
+                checkWhileOpen.run();
+            }
+        } finally {
+            Misc.freeObjListIfCloseable(freshTables);
+        }
+    }
+
+    private static String drainCursor(
+            RecordCursor cursor,
+            RecordMetadata metadata,
+            ObjList<SymbolTable> sharedTables,
+            ObjList<SymbolTable> freshTables
+    ) {
+        final StringSink sink = new StringSink();
+        sink.put("timestamp: ").put(metadata.getTimestampIndex()).put('\n');
+        CursorPrinter.println(metadata, sink);
+        final int columnCount = metadata.getColumnCount();
+        final Record record = cursor.getRecord();
+        while (cursor.hasNext()) {
+            CursorPrinter.println(record, metadata, sink, true);
+            for (int c = 0; c < columnCount; c++) {
+                final int type = metadata.getColumnType(c);
+                if (ColumnType.isSymbol(type)) {
+                    final CharSequence value = record.getSymA(c);
+                    sink.put(" sym ").put(c).put(':');
+                    if (value != null) {
+                        final int key = record.getInt(c);
+                        sink.put(sharedTables.getQuick(c).valueOf(key)).put('/').put(freshTables.getQuick(c).valueOf(key));
+                    }
+                    sink.put('/').put(record.getSymB(c));
+                } else if (ColumnType.isString(type)) {
+                    sink.put(" strB ").put(c).put(':').put(record.getStrB(c)).put('/').put(record.getStrA(c));
+                } else if (ColumnType.isVarchar(type)) {
+                    sink.put(" varcharB ").put(c).put(':').put(record.getVarcharB(c)).put('/').put(record.getVarcharA(c));
+                }
+            }
+            sink.put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static void assertProbeDecodeBounds(
+            String sql,
+            boolean isSwapped,
+            long maxDecodesPerSlot,
+            long maxProbeCachedBytes,
+            long minOutputCachedBytes,
+            boolean isCountOnly,
+            String... expectedProbeColumns
+    ) throws SqlException {
+        final String expected = ordinary(sql, sqlExecutionContext);
+        try (RecordCursorFactory factory = select(sql)) {
+            final AsyncHashJoinRecordCursorFactory join = find(factory);
+            Assert.assertNotNull(sql, join);
+            final int workerCount = sqlExecutionContext.getSharedQueryWorkerCount();
+            // First execution + toTop() reuse + second execution must match ordinary() in order.
+            assertCursorResultAndCheck(factory, sqlExecutionContext, expected, sql, true, () -> {
+                Assert.assertEquals(sql, isSwapped, join.getAtom().isSwapped());
+                assertStageDecodeBounds(sql, join, workerCount, maxDecodesPerSlot, maxProbeCachedBytes, minOutputCachedBytes, isCountOnly, expectedProbeColumns);
+            });
+            assertCursorResultAndCheck(factory, sqlExecutionContext, expected, sql + " (re-exec)", false, () -> {
+                Assert.assertEquals(sql + " (re-exec)", isSwapped, join.getAtom().isSwapped());
+                assertStageDecodeBounds(sql + " (re-exec)", join, workerCount, maxDecodesPerSlot, maxProbeCachedBytes, minOutputCachedBytes, isCountOnly, expectedProbeColumns);
+            });
+        }
+    }
+
+    private static void assertStageDecodeBounds(
+            String label,
+            AsyncHashJoinRecordCursorFactory join,
+            int workerCount,
+            long maxDecodesPerSlot,
+            long maxProbeCachedBytes,
+            long minOutputCachedBytes,
+            boolean isCountOnly,
+            String... expectedProbeColumns
+    ) {
+        final HashJoinBuildStage stage = join.getAtom().getStage(0);
+        final HashJoinInput buildInput = join.getAtom().isSwapped()
+                ? join.getSpec().getLeftInput()
+                : join.getSpec().getStage(0).getBuildInput();
+        final RecordMetadata buildMeta = buildInput.getFactory().getMetadata();
+        final int[] expectedProbeProjection = new int[expectedProbeColumns.length];
+        for (int i = 0; i < expectedProbeColumns.length; i++) {
+            expectedProbeProjection[i] = buildMeta.getColumnIndex(expectedProbeColumns[i]);
+        }
+        final IntList colMap = buildInput.getColumnMap();
+        final IntHashSet expectedOutputSet = new IntHashSet();
+        for (int i = 0, n = colMap.size(); i < n; i++) {
+            expectedOutputSet.add(colMap.getQuick(i));
+        }
+        final int[] expectedOutputProjection = new int[expectedOutputSet.size()];
+        for (int i = 0, n = expectedOutputSet.size(); i < n; i++) {
+            expectedOutputProjection[i] = expectedOutputSet.get(i);
+        }
+        for (int slot = -1; slot < workerCount; slot++) {
+            final HashJoinPayloadSource.Reader reader = stage.getPayloadReader(slot);
+            if (reader == null) {
+                continue;
+            }
+            assertIntSetEquals(label + " slot=" + slot + " projection", expectedProbeProjection, HashJoinBuildFrames.getReaderProjection(reader));
+            final long cached = HashJoinBuildFrames.getReaderCachedBytes(reader);
+            final long decodes = HashJoinBuildFrames.getReaderFrameDecodeCount(reader);
+            Assert.assertTrue(
+                    label + " slot=" + slot + " cachedBytes=" + cached + " limit=" + maxProbeCachedBytes,
+                    cached < maxProbeCachedBytes
+            );
+            Assert.assertTrue(
+                    label + " slot=" + slot + " decodes=" + decodes + " limit=" + maxDecodesPerSlot,
+                    decodes <= maxDecodesPerSlot
+            );
+        }
+        final HashJoinPayloadSource.Reader output = stage.getPayloadReader(workerCount);
+        if (output != null) {
+            assertIntSetEquals(label + " output projection", expectedOutputProjection, HashJoinBuildFrames.getReaderProjection(output));
+            final long outputCached = HashJoinBuildFrames.getReaderCachedBytes(output);
+            final long outputDecodes = HashJoinBuildFrames.getReaderFrameDecodeCount(output);
+            if (isCountOnly) {
+                Assert.assertEquals(label + " count-only output cachedBytes", 0, outputCached);
+                Assert.assertEquals(label + " count-only output decodes", 0, outputDecodes);
+            } else if (minOutputCachedBytes > 0) {
+                Assert.assertTrue(
+                        label + " output cachedBytes=" + outputCached + " expected>=" + minOutputCachedBytes,
+                        outputCached >= minOutputCachedBytes
+                );
+            }
+        }
+    }
+
+    private static void createWideParquetTables() throws Exception {
+        execute("CREATE TABLE a AS (" +
+                "SELECT x id, ((x * 53) % 400 + 1)::INT k, (x % 4)::INT lk, (x % 10)::INT y, " +
+                "timestamp_sequence('2024-01-01', 60_000_000) ts FROM long_sequence(800)) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("CREATE TABLE b AS (" +
+                "SELECT x::INT k, (x % 4)::INT lk, (x % 10)::INT x, ((x + 3) % 10)::INT z, " +
+                "rpad('v' || x, 1000, 'x')::VARCHAR v, " +
+                "timestamp_sequence('2024-01-01', 432_000_000) bts FROM long_sequence(401)) TIMESTAMP(bts) PARTITION BY DAY");
+        execute("ALTER TABLE b CONVERT PARTITION TO PARQUET WHERE bts < '2024-01-03'");
+        execute("CREATE TABLE c AS (SELECT (x % 4)::INT lk, (x % 5)::INT ew FROM long_sequence(8))");
+    }
+
+    private static void encodeTablePartitionToParquet(String tableName, String fileName, long rowGroupSize) {
+        try (
+                Path path = new Path();
+                PartitionDescriptor descriptor = new PartitionDescriptor();
+                TableReader reader = engine.getReader(tableName)
+        ) {
+            path.of(root).concat(fileName);
+            engine.getConfiguration().getFilesFacade().remove(path.$());
+            PartitionEncoder.populateFromTableReader(reader, descriptor, 0);
+            PartitionEncoder.encodeWithOptions(
+                    descriptor, path, ParquetCompression.COMPRESSION_SNAPPY,
+                    true, false, rowGroupSize, 0, ParquetVersion.PARQUET_VERSION_V1, 0.0
+            );
+            Assert.assertTrue(Files.exists(path.$()));
+        }
+    }
+
+    private static boolean isOnStack(String methodName) {
+        for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
+            if (frame.getMethodName().equals(methodName)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // Asserts that the query runs the operator with the given stages, under an ordinary join for each

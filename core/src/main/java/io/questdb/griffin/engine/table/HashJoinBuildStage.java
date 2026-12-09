@@ -58,6 +58,7 @@ import io.questdb.griffin.engine.join.SymbolKeyTranslatingRecord;
 import io.questdb.griffin.engine.join.SymbolKeyTranslator;
 import io.questdb.jit.CompiledFilter;
 import io.questdb.std.DirectLongList;
+import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTracker;
@@ -296,14 +297,15 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
             int workerCount
     ) {
         this(configuration, buildFactory, buildFilterContext, buildOnFilter, workerBuildOnFilters, false, keyLayout,
-                payloadBuildColumns, probeColumnCount, null, 0, isKeyCapacityPresized, false, ORDER_ASC, workerCount, 0);
+                payloadBuildColumns, null, probeColumnCount, null, 0, isKeyCapacityPresized, false, ORDER_ASC, workerCount, 0);
     }
 
     /**
      * The stage of a parallel hash join without an ON filter on build columns alone: it builds in the
      * build input's scan order, decides in every execution whether the key table is presized, see
      * {@link #isKeyCapacityPresizedFor}, and keeps an output slot for the join's consumer, see
-     * {@link #getOutputSlot()}. Every build column is a payload column.
+     * {@link #getOutputSlot()}. Every build column is a payload column; {@code probeBuildColumns}
+     * names the subset that probe tasks read, or null when probe readers decode every payload column.
      *
      * @param buildOrder the build input's scan order, {@code ORDER_ASC} or {@code ORDER_DESC}
      */
@@ -313,17 +315,18 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
             AsyncFilterContext buildFilterContext,
             HashJoinKeyLayout keyLayout,
             IntList payloadBuildColumns,
+            @Nullable IntHashSet probeBuildColumns,
             int probeColumnCount,
             int buildOrder,
             int workerCount
     ) {
         this(configuration, buildFactory, buildFilterContext, null, null, false, keyLayout, payloadBuildColumns,
-                probeColumnCount, null, 0, false, true, buildOrder, workerCount, 1);
+                probeBuildColumns, probeColumnCount, null, 0, false, true, buildOrder, workerCount, 1);
     }
 
     /**
      * A stage of a parallel hash join, as
-     * {@link #HashJoinBuildStage(CairoConfiguration, RecordCursorFactory, AsyncFilterContext, HashJoinKeyLayout, IntList, int, int, int)}
+     * {@link #HashJoinBuildStage(CairoConfiguration, RecordCursorFactory, AsyncFilterContext, HashJoinKeyLayout, IntList, IntHashSet, int, int, int)}
      * takes its arguments, with the leading conjuncts of a LEFT join's ON residual that read the build
      * alone, which an execution may run over the build's rows, see {@link #isBuildOnFilterApplied()},
      * and, for a later stage of a join whose first join may swap its inputs, the key layout of the
@@ -336,6 +339,8 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
      *                                 safe or absent
      * @param isBuildOnFilterSized     true when an execution runs them over the build's rows only when
      *                                 it presizes the key table
+     * @param probeBuildColumns        the build-scan frame columns that probe tasks read, or null to
+     *                                 decode all payload columns on probe readers
      * @param swapKeySourceLayout      the keys with the probe side read from the second key source:
      *                                 the same build keys, of the same types; null for a stage with
      *                                 one key source
@@ -350,6 +355,7 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
             boolean isBuildOnFilterSized,
             HashJoinKeyLayout keyLayout,
             IntList payloadBuildColumns,
+            @Nullable IntHashSet probeBuildColumns,
             int probeColumnCount,
             @Nullable HashJoinKeyLayout swapKeySourceLayout,
             int swapKeySourceColumnCount,
@@ -357,7 +363,7 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
             int workerCount
     ) {
         this(configuration, buildFactory, buildFilterContext, buildOnFilter, workerBuildOnFilters, isBuildOnFilterSized, keyLayout,
-                payloadBuildColumns, probeColumnCount, swapKeySourceLayout, swapKeySourceColumnCount, false, true, buildOrder, workerCount, 1);
+                payloadBuildColumns, probeBuildColumns, probeColumnCount, swapKeySourceLayout, swapKeySourceColumnCount, false, true, buildOrder, workerCount, 1);
     }
 
     private HashJoinBuildStage(
@@ -369,6 +375,7 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
             boolean isBuildOnFilterSized,
             HashJoinKeyLayout keyLayout,
             IntList payloadBuildColumns,
+            @Nullable IntHashSet probeBuildColumns,
             int probeColumnCount,
             @Nullable HashJoinKeyLayout swapKeySourceLayout,
             int swapKeySourceColumnCount,
@@ -404,7 +411,8 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
                 configuration,
                 payloadBuildColumns,
                 buildFactory.getMetadata(),
-                roundSlotCount + outputSlotCount
+                roundSlotCount + outputSlotCount,
+                probeBuildColumns
         );
         this.probeKeyColumn = isKeyStaged ? -1 : keyLayout.getProbeKeyColumn();
         this.buildKeyColumn = isKeyStaged ? -1 : keyLayout.getBuildKeyColumn();

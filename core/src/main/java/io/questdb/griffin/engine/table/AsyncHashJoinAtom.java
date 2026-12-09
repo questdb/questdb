@@ -320,6 +320,7 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
                     stageSpec.isBuildOnFilterSized(),
                     keyLayout,
                     stageSpec.getPayloadColumns(),
+                    spec.newStageProbeColumns(k, false),
                     probeColumnCount,
                     stageSpec.getSwapKeySourceLayout(),
                     leftPayloadColumnCount,
@@ -348,6 +349,7 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
                     leftInput.getFilterContext(),
                     swapKeyLayout,
                     leftInput.getColumnMap(),
+                    spec.newStageProbeColumns(0, true),
                     rightInput.getMetadata().getColumnCount(),
                     leftInput.getOrder(),
                     workerCount
