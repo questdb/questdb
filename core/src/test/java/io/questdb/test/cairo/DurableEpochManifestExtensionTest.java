@@ -69,6 +69,7 @@ public class DurableEpochManifestExtensionTest extends AbstractCairoTest {
             new AtomicReference<>(TableDefinitionExtension.NONE);
     private static final int BODY_SIZE = 104;
     private static final String EXT_FILE = "_ext_state";
+    private static final String EXT_FILE_ABSENT = "_ext_state_opt";
     private static final int OFFSET_CV_SIZE = 64;
     private static final int OFFSET_EXT_SIZE = 20;
     private static final int OFFSET_FORMAT_VERSION = 8;
@@ -174,6 +175,71 @@ public class DurableEpochManifestExtensionTest extends AbstractCairoTest {
                             2025-01-01T00:00:00.000000Z\t1
                             2025-01-02T00:00:00.000000Z\t2
                             """);
+        });
+    }
+
+    @Test
+    public void testExtensionWritesExactV3WhenSnapshotFilesAbsent() throws Exception {
+        assertMemoryLeak(() -> {
+            final RecordingExtension ext = new RecordingExtension(EXT_FILE);
+            ACTIVE_EXTENSION.set(ext);
+            node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "adaptive");
+            node1.setProperty(PropertyKey.CAIRO_ADAPTIVE_EPOCH_FLUSH_ON_CLOSE, "true");
+
+            execute("CREATE TABLE ext_absent_v3 (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken token = engine.verifyTableName("ext_absent_v3");
+            final DurableEpochManifest.Candidate[] createCands = loadCandidates(token);
+            Assert.assertEquals(1, createCands.length);
+            Assert.assertEquals(DurableEpochManifest.FORMAT_VERSION_V3, createCands[0].formatVersion);
+
+            execute("INSERT INTO ext_absent_v3 VALUES ('2025-01-01T00:00:00.000000Z', 42)");
+            drainWalQueue();
+            engine.releaseInactive();
+
+            final DurableEpochManifest.Candidate[] candidates = loadCandidates(token);
+            Assert.assertTrue("at least one manifest must exist", candidates.length >= 1);
+            for (DurableEpochManifest.Candidate candidate : candidates) {
+                Assert.assertEquals(DurableEpochManifest.FORMAT_VERSION_V3, candidate.formatVersion);
+                final java.nio.file.Path manifestPath = manifestPath(token, candidate.generation);
+                final byte[] bytes = Files.readAllBytes(manifestPath);
+                Assert.assertEquals(DurableEpochManifest.FORMAT_VERSION_V3, readIntLE(bytes, OFFSET_FORMAT_VERSION));
+                Assert.assertEquals(0, readIntLE(bytes, OFFSET_EXT_SIZE));
+                final long expectedLen = DurableEpochManifest.FILE_SIZE
+                        + readLongLE(bytes, OFFSET_TXN_SIZE)
+                        + readLongLE(bytes, OFFSET_CV_SIZE)
+                        + readLongLE(bytes, OFFSET_META_SIZE);
+                Assert.assertEquals(expectedLen, bytes.length);
+            }
+
+            try (Path p = new Path()) {
+                p.of(configuration.getDbRoot()).concat(token);
+                Assert.assertTrue(
+                        "v3 manifest must satisfy required format when no snapshot file exists on disk",
+                        DurableEpochManifest.hasCurrentFormatCandidate(
+                                configuration.getFilesFacade(),
+                                p,
+                                p.size(),
+                                token.getTableId(),
+                                ext
+                        )
+                );
+            }
+
+            // Reopening TableWriter must not trigger a v3 -> v4 upgrade rewrite.
+            node1.setProperty(PropertyKey.CAIRO_ADAPTIVE_EPOCH_FLUSH_ON_CLOSE, "false");
+            final long advancesBeforeReopen = TestUtils.getMetricValue(engine, "questdb_wal_adaptive_epoch_advances_total");
+            try (TableWriter writer = getWriter(token)) {
+                Assert.assertNotNull(writer);
+            }
+            engine.releaseInactive();
+            Assert.assertEquals(
+                    "reopening non-remote v3 table must not rewrite manifests",
+                    advancesBeforeReopen,
+                    TestUtils.getMetricValue(engine, "questdb_wal_adaptive_epoch_advances_total")
+            );
+            for (DurableEpochManifest.Candidate candidate : loadCandidates(token)) {
+                Assert.assertEquals(DurableEpochManifest.FORMAT_VERSION_V3, candidate.formatVersion);
+            }
         });
     }
 
@@ -463,7 +529,7 @@ public class DurableEpochManifestExtensionTest extends AbstractCairoTest {
     @Test
     public void testV4WriteValidateRestorePresentAndAbsent() throws Exception {
         assertMemoryLeak(() -> {
-            final RecordingExtension ext = new RecordingExtension(EXT_FILE);
+            final RecordingExtension ext = new RecordingExtension(EXT_FILE, EXT_FILE_ABSENT);
             ACTIVE_EXTENSION.set(ext);
             node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "adaptive");
             node1.setProperty(PropertyKey.CAIRO_ADAPTIVE_EPOCH_FLUSH_ON_CLOSE, "true");
@@ -472,8 +538,11 @@ public class DurableEpochManifestExtensionTest extends AbstractCairoTest {
             final TableToken token = engine.verifyTableName("ext_v4");
             final java.nio.file.Path tableDir = Paths.get(configuration.getDbRoot(), token.getDirName());
             final java.nio.file.Path extPath = tableDir.resolve(EXT_FILE);
+            final java.nio.file.Path extAbsentPath = tableDir.resolve(EXT_FILE_ABSENT);
 
-            // Step 1: Save point with _ext_state ABSENT.
+            // Step 1: Save point with _ext_state PRESENT (payload A) and _ext_state_opt ABSENT.
+            final byte[] payloadA = "payload-alpha-v1".getBytes(StandardCharsets.UTF_8);
+            Files.write(extPath, payloadA);
             execute("INSERT INTO ext_v4 VALUES ('2025-01-01T00:00:00.000000Z', 1)");
             drainWalQueue();
             engine.releaseInactive();
@@ -481,34 +550,25 @@ public class DurableEpochManifestExtensionTest extends AbstractCairoTest {
             final DurableEpochManifest.Candidate[] absentCands = loadCandidates(token);
             Assert.assertTrue(absentCands.length >= 1);
             Assert.assertEquals(DurableEpochManifest.FORMAT_VERSION_V4, absentCands[0].formatVersion);
-            Assert.assertFalse(Files.exists(extPath));
+            Assert.assertTrue(Files.exists(extPath));
+            Assert.assertFalse(Files.exists(extAbsentPath));
 
-            // Clean restart with ABSENT matching disk -> 0 recovery events.
+            // Clean restart with PRESENT + ABSENT matching disk -> 0 recovery events.
             final long eventsBeforeCleanAbsent = recoveryEvents();
             new RecoveryCoordinator(engine).recover();
             Assert.assertEquals(eventsBeforeCleanAbsent, recoveryEvents());
-
-            // Simulate tentative creation after save point -> recovery removes _ext_state and counts 1 event.
-            Files.write(extPath, "post-savepoint-init".getBytes(StandardCharsets.UTF_8));
-            Assert.assertTrue(Files.exists(extPath));
-            final long eventsBeforeAbsentRestore = recoveryEvents();
-            new RecoveryCoordinator(engine).recover();
-            Assert.assertFalse("recovery must remove file recorded ABSENT in v4 manifest", Files.exists(extPath));
-            Assert.assertEquals(eventsBeforeAbsentRestore + 1, recoveryEvents());
-
-            // Step 2: Save point with _ext_state PRESENT (payload A).
-            final byte[] payloadA = "payload-alpha-v1".getBytes(StandardCharsets.UTF_8);
-            Files.write(extPath, payloadA);
-            execute("INSERT INTO ext_v4 VALUES ('2025-01-02T00:00:00.000000Z', 2)");
-            drainWalQueue();
-            engine.releaseInactive();
-
-            // Clean restart with PRESENT matching disk -> 0 recovery events.
-            final long eventsBeforeCleanPresent = recoveryEvents();
-            new RecoveryCoordinator(engine).recover();
-            Assert.assertEquals(eventsBeforeCleanPresent, recoveryEvents());
             Assert.assertArrayEquals(payloadA, Files.readAllBytes(extPath));
 
+            // Simulate tentative creation of ABSENT entry after save point -> recovery removes it and counts 1 event.
+            Files.write(extAbsentPath, "post-savepoint-init".getBytes(StandardCharsets.UTF_8));
+            Assert.assertTrue(Files.exists(extAbsentPath));
+            final long eventsBeforeAbsentRestore = recoveryEvents();
+            new RecoveryCoordinator(engine).recover();
+            Assert.assertFalse("recovery must remove file recorded ABSENT in v4 manifest", Files.exists(extAbsentPath));
+            Assert.assertArrayEquals(payloadA, Files.readAllBytes(extPath));
+            Assert.assertEquals(eventsBeforeAbsentRestore + 1, recoveryEvents());
+
+            // Step 2: PRESENT mutations on _ext_state.
             // Case 2a: Mutated payload B -> restored to payload A.
             Files.write(extPath, "payload-beta-mutated-longer".getBytes(StandardCharsets.UTF_8));
             final long evBeforeMut = recoveryEvents();

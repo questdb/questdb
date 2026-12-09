@@ -507,6 +507,9 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     WHILE_TRANSACTION_CURSOR:
                     while (!isTerminating && ((finishedAll = microClock.getTicks() <= timeLimit) || firstRun) && transactionLogCursor.hasNext()) {
                         firstRun = false;
+                        if (writer.isAdaptiveFormatUpgradeNeeded()) {
+                            writer.completeAdaptiveFormatUpgrade();
+                        }
                         final int walId = transactionLogCursor.getWalId();
                         final int segmentId = transactionLogCursor.getSegmentId();
                         final long segmentTxn = transactionLogCursor.getSegmentTxn();

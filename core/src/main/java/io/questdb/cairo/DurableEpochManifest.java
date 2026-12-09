@@ -81,9 +81,40 @@ public final class DurableEpochManifest {
     }
 
     /**
-     * Whether at least one header-valid save point generation on disk carries the format version that
-     * {@code extension} requires ({@link #FORMAT_VERSION_V4} when the extension snapshots adaptive definition
-     * files, {@link #FORMAT_VERSION_V3} otherwise). Leaves the path at {@code rootLen}.
+     * Whether at least one adaptive-tracked definition file named by {@code extension} currently exists
+     * in {@code tablePath}. Leaves {@code tablePath} at {@code rootLen}.
+     */
+    public static boolean hasAdaptiveSnapshotFiles(
+            FilesFacade ff,
+            Path tablePath,
+            int rootLen,
+            @Nullable TableDefinitionExtension extension
+    ) {
+        if (extension == null) {
+            return false;
+        }
+        final ReadOnlyObjList<String> extFiles = extension.getAdaptiveSnapshotFileNames();
+        final int count = extFiles.size();
+        if (count == 0) {
+            return false;
+        }
+        try {
+            for (int i = 0; i < count; i++) {
+                if (ff.exists(tablePath.trimTo(rootLen).concat(extFiles.getQuick(i)).$())) {
+                    return true;
+                }
+            }
+            return false;
+        } finally {
+            tablePath.trimTo(rootLen);
+        }
+    }
+
+    /**
+     * Whether at least one header-valid save point generation exists on disk and every valid generation carries
+     * at least the format version that {@code extension} requires for {@code tablePath}
+     * ({@link #FORMAT_VERSION_V4} when an adaptive-tracked definition file exists in {@code tablePath},
+     * {@link #FORMAT_VERSION_V3} otherwise). Leaves the path at {@code rootLen}.
      */
     public static boolean hasCurrentFormatCandidate(
             FilesFacade ff,
@@ -92,14 +123,17 @@ public final class DurableEpochManifest {
             int tableId,
             @Nullable TableDefinitionExtension extension
     ) {
-        final int requiredVersion = requiredFormatVersion(extension);
+        final int requiredVersion = requiredFormatVersion(ff, tablePath, rootLen, extension);
         final Candidate[] candidates = loadCandidates(ff, tablePath, rootLen, tableId);
+        if (candidates.length == 0) {
+            return false;
+        }
         for (int i = 0; i < candidates.length; i++) {
-            if (candidates[i].formatVersion >= requiredVersion) {
-                return true;
+            if (candidates[i].formatVersion < requiredVersion) {
+                return false;
             }
         }
-        return false;
+        return true;
     }
 
     /**
@@ -248,8 +282,19 @@ public final class DurableEpochManifest {
         return publishBaseline(configuration, tableToken, tableDirPath, timestampType, partitionBy, extension);
     }
 
-    public static int requiredFormatVersion(@Nullable TableDefinitionExtension extension) {
-        return extension != null && extension.getAdaptiveSnapshotFileNames().size() > 0
+    /**
+     * Format version required for {@code tablePath}: {@link #FORMAT_VERSION_V4} when at least one
+     * adaptive-tracked definition file named by {@code extension} exists in {@code tablePath}, and
+     * {@link #FORMAT_VERSION_V3} otherwise so tables without such files remain byte-exact v3 and
+     * rollback-compatible with v3 releases. Leaves {@code tablePath} at {@code rootLen}.
+     */
+    public static int requiredFormatVersion(
+            FilesFacade ff,
+            Path tablePath,
+            int rootLen,
+            @Nullable TableDefinitionExtension extension
+    ) {
+        return hasAdaptiveSnapshotFiles(ff, tablePath, rootLen, extension)
                 ? FORMAT_VERSION_V4
                 : FORMAT_VERSION_V3;
     }
@@ -566,7 +611,7 @@ public final class DurableEpochManifest {
             offset = writeSection(ff, tablePath, rootLen, TableUtils.META_FILE_NAME, fd, offset, header, OFFSET_META_SIZE);
             final int formatVersion;
             final int extSize;
-            if (extFiles.size() > 0) {
+            if (requiredFormatVersion(ff, tablePath, rootLen, ext) == FORMAT_VERSION_V4) {
                 extSize = writeExtensionSection(ff, tablePath, rootLen, extFiles, fd, offset);
                 formatVersion = FORMAT_VERSION_V4;
             } else {

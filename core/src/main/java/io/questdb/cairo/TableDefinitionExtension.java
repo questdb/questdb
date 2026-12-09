@@ -167,8 +167,8 @@ public interface TableDefinitionExtension {
     );
 
     /**
-     * Names of extension definition files snapshotted inside {@link DurableEpochManifest} save points.
-     * Empty in open-source QuestDB.
+     * Names of extension definition files snapshotted inside {@link DurableEpochManifest} v4 save points
+     * when at least one of those files exists in the table directory. Empty in open-source QuestDB.
      */
     default ReadOnlyObjList<String> getAdaptiveSnapshotFileNames() {
         return NONE.getDefinitionFileNames();

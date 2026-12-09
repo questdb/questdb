@@ -502,6 +502,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     // The instance runs ADAPTIVE but this table has no valid save point: it needs a durable baseline published
     // at the live cut before a single commit may be applied lazily.
     private boolean adaptiveEnrollmentPending;
+    // Set when a lazy remote definition write (e.g. ACTION_INIT on an existing v3 table) created an adaptive
+    // snapshot file while on-disk manifests are still below FORMAT_VERSION_V4; upgraded before the next txn.
+    private boolean adaptiveFormatUpgradeNeeded;
+    // Cached steady-state flag: true once every on-disk manifest candidate is confirmed >= required format
+    // version after a remote commit, avoiding per-commit disk probes.
+    private boolean adaptiveV4CoverageConfirmed;
     // The CairoEngine.getLocalDurabilityPolicyVersion() this writer last brought its table's durable-epoch
     // anchor in line with; -1 until it first does. See reconcileDurableEpochAnchor().
     private long adaptiveAnchorPolicyVersion = -1;
@@ -5797,12 +5803,41 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         updateMatViewDefinition(newDefinition);
     }
 
+    /**
+     * Upgrades surviving adaptive save point generations to the required format version (e.g. v3 -> v4 after
+     * a lazy {@code ACTION_INIT} created an adaptive extension file on a previously v3 table) before the next
+     * WAL transaction mutates the table.
+     */
+    public void completeAdaptiveFormatUpgrade() {
+        if (!adaptiveFormatUpgradeNeeded) {
+            return;
+        }
+        if (!enrolledAdaptive || !defersPartitionMoves()) {
+            adaptiveFormatUpgradeNeeded = false;
+            return;
+        }
+        completeDurableEpochAfter("adaptive format upgrade", true);
+        if (engine.getLocalDurabilityPolicy().isLocalDurabilityEnabled()) {
+            adaptiveFormatUpgradeNeeded = false;
+            adaptiveV4CoverageConfirmed = true;
+        }
+    }
+
+    public boolean isAdaptiveFormatUpgradeNeeded() {
+        return adaptiveFormatUpgradeNeeded;
+    }
+
     private void enrollTableInAdaptiveMode() {
         assert TableSequencerImpl.assertNoWriteLocksHeld();
         // Version before policy, as CairoEngine.getLocalDurabilityPolicyVersion() requires: a policy change
         // after this read shows up as a newer version on the next apply batch, which then reconciles again.
         final long policyVersion = engine.getLocalDurabilityPolicyVersion();
-        final int requiredVersion = DurableEpochManifest.requiredFormatVersion(engine.getTableDefinitionExtension());
+        final int requiredVersion = DurableEpochManifest.requiredFormatVersion(
+                ff,
+                path.trimTo(pathSize),
+                pathSize,
+                engine.getTableDefinitionExtension()
+        );
         boolean hasLegacyCandidate = false;
         final DurableEpochManifest.Candidate[] priorCandidates = DurableEpochManifest.loadCandidates(
                 ff,
@@ -5864,7 +5899,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         )) {
             return;
         }
-        final int requiredVersion = DurableEpochManifest.requiredFormatVersion(engine.getTableDefinitionExtension());
+        final int requiredVersion = DurableEpochManifest.requiredFormatVersion(
+                ff,
+                path.trimTo(pathSize),
+                pathSize,
+                engine.getTableDefinitionExtension()
+        );
         boolean hasLegacyCandidate = false;
         final DurableEpochManifest.Candidate[] priorCandidates = DurableEpochManifest.loadCandidates(
                 ff,
@@ -5903,6 +5943,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 LOG.info().$("removed adaptive durable epoch anchor, local durability is disabled [table=")
                         .$(tableToken).I$();
             }
+            adaptiveFormatUpgradeNeeded = false;
+            adaptiveV4CoverageConfirmed = false;
             // Also covers an anchor the demote clear removed from under this writer, which still holds its pin.
             if (engine.getTableSequencerAPI().getTxnTracker(tableToken).getPinnedEpochTxn() >= 0) {
                 releaseEpochPin();
@@ -5980,7 +6022,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     private boolean isAdaptiveBaselineValidAtLiveCut() {
         final long expectedSeqTxn = getSeqTxn();
         final long expectedTxn = getTxn();
-        final int requiredVersion = DurableEpochManifest.requiredFormatVersion(engine.getTableDefinitionExtension());
+        final int requiredVersion = DurableEpochManifest.requiredFormatVersion(
+                ff,
+                path.trimTo(pathSize),
+                pathSize,
+                engine.getTableDefinitionExtension()
+        );
         boolean valid = false;
         // Built from this writer's own root: a writer can be opened against a different root (CopyImportTask
         // builds one under the COPY work directory). `path` is already root + tableToken.
@@ -8945,6 +8992,19 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     private void clearPendingRemoteCommitAfterTxPublish(boolean flushed) {
         if (flushed) {
             clearPendingRemoteCommit();
+            if (enrolledAdaptive && !adaptiveV4CoverageConfirmed) {
+                if (DurableEpochManifest.hasCurrentFormatCandidate(
+                        ff,
+                        path.trimTo(pathSize),
+                        pathSize,
+                        tableToken.getTableId(),
+                        engine.getTableDefinitionExtension()
+                )) {
+                    adaptiveV4CoverageConfirmed = true;
+                } else {
+                    adaptiveFormatUpgradeNeeded = true;
+                }
+            }
         }
     }
 
@@ -11137,7 +11197,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 && enrolledAdaptive) {
             try {
                 final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(tableToken);
-                if (tracker.isDurableEpochOwed()
+                if (adaptiveFormatUpgradeNeeded) {
+                    completeDurableEpochAfter("writer close", false);
+                    adaptiveFormatUpgradeNeeded = false;
+                    adaptiveV4CoverageConfirmed = true;
+                } else if (tracker.isDurableEpochOwed()
                         || (configuration.getAdaptiveEpochIntervalMs() >= 0
                         && (txWriter.getCommittedSeqTxn() > tracker.getDurableEpochSeqTxn() || getTxn() != tracker.getPinnedEpochTxn()))) {
                     advanceDurableEpoch(configuration.getMicrosecondClock().getTicks() / 1000L);
@@ -23621,7 +23685,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     // fully validated covering image must exist; an absent tracker, pin or manifest never certifies completion.
     private boolean hasDurableEpochCoverage(long txn) {
         try {
-            final int requiredVersion = DurableEpochManifest.requiredFormatVersion(engine.getTableDefinitionExtension());
+            final int requiredVersion = DurableEpochManifest.requiredFormatVersion(
+                    ff,
+                    path.trimTo(pathSize),
+                    pathSize,
+                    engine.getTableDefinitionExtension()
+            );
             final DurableEpochManifest.Candidate[] saved = DurableEpochManifest.loadCandidates(ff, path.trimTo(pathSize), pathSize, tableToken.getTableId());
             boolean hasValidCover = false;
             for (DurableEpochManifest.Candidate candidate : saved) {
