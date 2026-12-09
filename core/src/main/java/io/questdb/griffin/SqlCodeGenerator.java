@@ -10216,6 +10216,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         if (recordCursorFactory.followedOrderByAdvice() && !isRowIdSortRequired) {
             return recordCursorFactory;
         }
+        // A limited sort factory takes over the LIMIT functions, and the code that builds it nulls
+        // these locals; every other plan leaves them unused, and the finally block frees them.
+        Function loFunc = null;
+        Function hiFunc = null;
         try {
             final LowerCaseCharSequenceIntHashMap orderByColumnNameToIndexMap = model.getOrderHash();
             final ObjList<CharSequence> orderByColumnNames = orderByColumnNameToIndexMap.keys();
@@ -10292,8 +10296,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     orderedMetadata = GenericRecordMetadata.copyOfSansTimestamp(metadata);
                     orderedMetadata.setTimestampIndex(orderedByTimestampIndex);
                 }
-                final Function loFunc = getLoFunction(model, executionContext);
-                final Function hiFunc = getHiFunction(model, executionContext);
+                loFunc = getLoFunction(model, executionContext);
+                hiFunc = getHiFunction(model, executionContext);
                 final boolean isEncodedSortSupported = configuration.isSqlOrderBySortEnabled()
                         && SortKeyEncoder.isSupported(metadata, listColumnFilterA);
 
@@ -10383,8 +10387,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         }
 
                         final int baseCursorTimestampIndex = preSortedByTs ? timestampIndex : -1;
+                        final RecordCursorFactory limitedSort;
                         if (isEncodedSortSupported) {
-                            return new EncodedSortLimitedLightRecordCursorFactory(
+                            limitedSort = new EncodedSortLimitedLightRecordCursorFactory(
                                     configuration,
                                     orderedMetadata,
                                     recordCursorFactory,
@@ -10396,18 +10401,22 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     null,
                                     configuration.getSqlSortValueMaxBytes()
                             );
+                        } else {
+                            limitedSort = new LimitedSizeSortedLightRecordCursorFactory(
+                                    configuration,
+                                    orderedMetadata,
+                                    recordCursorFactory,
+                                    recordComparatorCompiler.newInstance(metadata, listColumnFilterA),
+                                    loFunc,
+                                    hiFunc,
+                                    getLimitPosition(model),
+                                    listColumnFilterA.copy(),
+                                    baseCursorTimestampIndex
+                            );
                         }
-                        return new LimitedSizeSortedLightRecordCursorFactory(
-                                configuration,
-                                orderedMetadata,
-                                recordCursorFactory,
-                                recordComparatorCompiler.newInstance(metadata, listColumnFilterA),
-                                loFunc,
-                                hiFunc,
-                                getLimitPosition(model),
-                                listColumnFilterA.copy(),
-                                baseCursorTimestampIndex
-                        );
+                        loFunc = null;
+                        hiFunc = null;
+                        return limitedSort;
                     } else {
                         if (isEncodedSortSupported) {
                             return new EncodedSortLightRecordCursorFactory(
@@ -10483,7 +10492,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 if (isEncodedSortSupported) {
                     if (canSortAndLimitBeOptimized(model, executionContext, loFunc, hiFunc)) {
                         // copies only the rows that can enter the LIMIT window
-                        return new EncodedSortLimitedLightRecordCursorFactory(
+                        final RecordCursorFactory limitedSort = new EncodedSortLimitedLightRecordCursorFactory(
                                 configuration,
                                 orderedMetadata,
                                 recordCursorFactory,
@@ -10497,6 +10506,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 RecordSinkFactory.getInstance(configuration, asm, orderedMetadata, entityColumnFilter),
                                 sortValueMaxBytes(recordCursorFactory)
                         );
+                        loFunc = null;
+                        hiFunc = null;
+                        return limitedSort;
                     }
                     return new EncodedSortRecordCursorFactory(
                             configuration,
@@ -10537,6 +10549,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             // ownership before throwing; Misc.free is null-safe.
             Misc.free(recordCursorFactory);
             throw e;
+        } finally {
+            Misc.free(loFunc);
+            Misc.free(hiFunc);
         }
     }
 
