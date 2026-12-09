@@ -529,26 +529,26 @@ public class SecurityTest extends AbstractCairoTest {
                 final String explainLiveViewSql = "EXPLAIN " + createLiveViewSql;
 
                 try (SqlExecutionContext denyCtx = denyColumnContext(deniedColumn, SqlJitMode.JIT_MODE_DISABLED)) {
-                    try {
-                        engine.execute(createLiveViewSql, denyCtx);
-                        Assert.fail("CREATE LIVE VIEW must deny " + deniedColumn + " for: " + selectSql);
-                    } catch (Exception e) {
-                        TestUtils.assertContains(e.getMessage(), expectedError);
-                    }
+                    assertQuery(createLiveViewSql)
+                            .noLeakCheck()
+                            .withContext(denyCtx)
+                            .failsWith(expectedError);
                     Assert.assertNull(engine.getLiveViewRegistry().getViewInstance("lv_folded"));
 
-                    try {
-                        TestUtils.printSql(engine, denyCtx, explainLiveViewSql, sink);
-                        Assert.fail("EXPLAIN CREATE LIVE VIEW must deny " + deniedColumn + " for: " + selectSql);
-                    } catch (Exception e) {
-                        TestUtils.assertContains(e.getMessage(), expectedError);
-                    }
+                    assertQuery(explainLiveViewSql)
+                            .noLeakCheck()
+                            .withContext(denyCtx)
+                            .failsWith(expectedError);
                     Assert.assertNull(engine.getLiveViewRegistry().getViewInstance("lv_folded"));
                 }
 
                 // Authorized principal can create and explain the live view.
-                TestUtils.printSql(engine, sqlExecutionContext, explainLiveViewSql, sink);
-                TestUtils.assertContains(sink, "Create live view");
+                assertQuery(explainLiveViewSql)
+                        .noLeakCheck()
+                        .returns("""
+                                QUERY PLAN
+                                Create live view [name=lv_folded]
+                                """);
                 execute(createLiveViewSql);
                 Assert.assertNotNull(engine.getLiveViewRegistry().getViewInstance("lv_folded"));
                 execute("DROP LIVE VIEW lv_folded");

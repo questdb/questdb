@@ -88,6 +88,90 @@ public class LateralCorrelationTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLeftLateralProjectedSymbolCastPreservesSymbolTypeAndMatchesOracle() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT)");
+            execute("INSERT INTO o VALUES (1, 1), (2, 2), (3, 99)");
+            execute("CREATE TABLE i (k INT, v INT)");
+            execute("INSERT INTO i VALUES (1, 10), (1, 20), (2, 30)");
+
+            final String sql = "SELECT o.id, lat.v, lat.x FROM o LEFT JOIN LATERAL (SELECT i.v, ('p_' || o.id)::SYMBOL x FROM i WHERE i.k = o.k) lat ON true ORDER BY o.id, lat.v";
+            final String oracle = "SELECT o.id, lat.v, lat.x FROM o LEFT JOIN LATERAL (SELECT i.v, ('p_' || o.id)::VARCHAR x FROM i WHERE i.k = o.k) lat ON true ORDER BY o.id, lat.v";
+            try (RecordCursorFactory factory = select(sql)) {
+                Assert.assertEquals(ColumnType.SYMBOL, factory.getMetadata().getColumnType(2));
+            }
+            assertSqlCursors(oracle, "SELECT id, v, x::VARCHAR x FROM (" + sql + ")");
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tv\tx
+                            1\t10\tp_1
+                            1\t20\tp_1
+                            2\t30\tp_2
+                            3\tnull\t
+                            """);
+
+            final String groupedSql = "SELECT lat.x, count() c FROM o LEFT JOIN LATERAL (SELECT i.v, ('p_' || o.id)::SYMBOL x FROM i WHERE i.k = o.k) lat ON true GROUP BY lat.x ORDER BY lat.x";
+            final String groupedOracle = "SELECT lat.x, count() c FROM o LEFT JOIN LATERAL (SELECT i.v, ('p_' || o.id)::VARCHAR x FROM i WHERE i.k = o.k) lat ON true GROUP BY lat.x ORDER BY lat.x";
+            assertSqlCursors(groupedOracle, "SELECT x::VARCHAR x, c FROM (" + groupedSql + ")");
+            assertQuery(groupedSql)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x\tc
+                            \t1
+                            p_1\t2
+                            p_2\t1
+                            """);
+        });
+    }
+
+    @Test
+    public void testScalarLateralConstantInConstantSensitiveFunctions() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT, d DECIMAL(10,3), ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO o VALUES
+                    (1, 1, 1.234m, '2024-01-01T00:00:00Z'),
+                    (2, 2, 2.345m, '2024-01-01T01:00:00Z'),
+                    (3, 99, 3.456m, '2024-01-01T02:00:00Z')
+                    """);
+            execute("CREATE TABLE t (k INT, v INT)");
+            execute("INSERT INTO t VALUES (1, 10), (2, 20)");
+
+            final String roundSql = """
+                    SELECT o.id, round(o.d, lat.s) r, typeOf(round(o.d, lat.s)) t
+                    FROM o
+                    JOIN LATERAL (SELECT count() c, 2 AS s FROM t WHERE t.k = o.k) lat
+                    ORDER BY o.id
+                    """;
+            assertQuery(roundSql)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tr\tt
+                            1\t1.230\tDECIMAL(11,3)
+                            2\t2.350\tDECIMAL(11,3)
+                            3\t3.460\tDECIMAL(11,3)
+                            """);
+
+            final String datediffSql = """
+                    SELECT o.id, datediff(lat.p, o.ts, o.ts) diff
+                    FROM o
+                    JOIN LATERAL (SELECT count() c, '!' AS p FROM t WHERE t.k = o.k) lat
+                    ORDER BY o.id
+                    """;
+            assertQuery(datediffSql)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tdiff
+                            1\tnull
+                            2\tnull
+                            3\tnull
+                            """);
+        });
+    }
+
+    @Test
     public void testAggregateProjectionAliases() throws Exception {
         assertMemoryLeak(() -> {
             assertQuery("""

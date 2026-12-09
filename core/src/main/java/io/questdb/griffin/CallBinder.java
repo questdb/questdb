@@ -27,6 +27,7 @@ package io.questdb.griffin;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.ObjList;
 
@@ -90,4 +91,10 @@ public interface CallBinder {
      * {@link #bindCall(CharSequence, int, int, OutputSchema, SqlExecutionContext)}.
      */
     ObjList<BoundExpression> getCallArguments();
+
+    /**
+     * Returns true when {@code call}'s factory still accepts its current arguments and resolves the same
+     * bound data type after an expression rewrite (such as substituting a constant for a column).
+     */
+    boolean preservesBoundCall(FunctionExpression call, OutputSchema input, SqlExecutionContext executionContext);
 }

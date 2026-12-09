@@ -87,6 +87,7 @@ public final class IntervalExtractor implements Mutable {
     }
 
     public RuntimeIntrinsicIntervalModel build(int partitionBy) {
+        assert timestampType != 0 : "interval extractor not initialized";
         intervals.of(timestampType, partitionBy, configuration);
         return intervals.hasIntervalFilters() ? intervals.build() : null;
     }
@@ -149,6 +150,7 @@ public final class IntervalExtractor implements Mutable {
      * {@link RuntimeIntervalModelBuilder#merge(TimestampDriver, LongList, long, long)}.
      */
     public void merge(LongList masterIntervals, long lo, long hi) {
+        assert timestampType != 0 : "interval extractor not initialized";
         intervals.merge(ColumnType.getTimestampDriver(timestampType), masterIntervals, lo, hi);
         isIntrinsicFalse |= intervals.isEmptySet();
     }
@@ -163,6 +165,7 @@ public final class IntervalExtractor implements Mutable {
      * Intersects the timestamp range the execution context imposes on the table, such as a mat view refresh range.
      */
     public void override(TableToken tableToken, SqlExecutionContext executionContext) {
+        assert timestampType != 0 : "interval extractor not initialized";
         executionContext.overrideWhereIntervals(tableToken, intervals, timestampType);
         isIntrinsicFalse |= intervals.isEmptySet();
     }

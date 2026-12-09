@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.ParanoiaState;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
@@ -96,6 +97,55 @@ public class HashJoinGroupByRuntimeConstantTest extends AbstractCairoTest {
                         Assert.assertEquals(sql, expected, result(factory, context));
                     }
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testProjectedConstantChangingBoundFunctionSemanticsDeclinesFusion() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT, d DECIMAL(10,3), ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE u (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    (1, 1.234m, '2024-01-01T00:00:00Z'),
+                    (1, 2.345m, '2024-01-01T01:00:00Z'),
+                    (2, 3.456m, '2024-01-01T02:00:00Z')
+                    """);
+            execute("""
+                    INSERT INTO u VALUES
+                    (1, '2024-01-01T00:00:00Z'),
+                    (2, '2024-01-01T00:00:00Z')
+                    """);
+
+            final String[] queries = {
+                    "SELECT k, sum(round(d, s)) v FROM (SELECT t.k, t.d, 2 AS s FROM t JOIN u ON t.k = u.k) GROUP BY k ORDER BY k",
+                    "SELECT k, sum(floor(d, s)) v FROM (SELECT t.k, t.d, 1 AS s FROM t JOIN u ON t.k = u.k) GROUP BY k ORDER BY k",
+                    "SELECT k, sum(ceil(d, s)) v FROM (SELECT t.k, t.d, 1 AS s FROM t JOIN u ON t.k = u.k) GROUP BY k ORDER BY k",
+                    "SELECT k, sum(ceiling(d, s)) v FROM (SELECT t.k, t.d, 1 AS s FROM t JOIN u ON t.k = u.k) GROUP BY k ORDER BY k",
+                    "SELECT k, sum(round_half_even(d, s)) v FROM (SELECT t.k, t.d, 1 AS s FROM t JOIN u ON t.k = u.k) GROUP BY k ORDER BY k",
+                    "SELECT k, sum(round_down(d, s)) v FROM (SELECT t.k, t.d, 1 AS s FROM t JOIN u ON t.k = u.k) GROUP BY k ORDER BY k",
+                    "SELECT k, sum(round_up(d, s)) v FROM (SELECT t.k, t.d, 1 AS s FROM t JOIN u ON t.k = u.k) GROUP BY k ORDER BY k",
+                    "SELECT round(d, s) r, count() c FROM (SELECT t.k, t.d, 2 AS s FROM t JOIN u ON t.k = u.k) GROUP BY round(d, s) ORDER BY r",
+                    "SELECT k, count() c FROM (SELECT t.k, t.d, 2 AS s FROM t JOIN u ON t.k = u.k) WHERE round(d, s) > 2m GROUP BY k ORDER BY k",
+                    "SELECT k, sum(datediff(p, t_ts, u_ts)) v FROM (SELECT t.k, t.ts t_ts, u.ts u_ts, '!' AS p FROM t JOIN u ON t.k = u.k) GROUP BY k ORDER BY k"
+            };
+
+            final boolean savedParanoia = ParanoiaState.PLAN_PARANOIA_MODE;
+            final SqlExecutionContextImpl context = bindingContext();
+            try {
+                for (boolean paranoia : new boolean[]{true, false}) {
+                    ParanoiaState.PLAN_PARANOIA_MODE = paranoia;
+                    for (String sql : queries) {
+                        final String expected = ordinary(engine, sql, context);
+                        try (RecordCursorFactory factory = engine.select(sql, context)) {
+                            Assert.assertEquals(sql, expected, result(factory, context));
+                            Assert.assertFalse("EXPLAIN must succeed for " + sql, plan(factory, context).isEmpty());
+                        }
+                    }
+                }
+            } finally {
+                ParanoiaState.PLAN_PARANOIA_MODE = savedParanoia;
             }
         });
     }

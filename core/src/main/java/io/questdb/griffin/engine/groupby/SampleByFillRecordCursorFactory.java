@@ -621,6 +621,7 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
             baseRecord = null;
             prevRecord = null;
             fillSymbolTables.clear();
+            nullSymbolTables.clear();
             Throwable failure = Misc.freeBestEffort(null, recordChain);
             if (recordChain != null) {
                 recordChain.setMemoryTracker(null);

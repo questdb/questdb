@@ -702,12 +702,14 @@ final class ScanFactoryGenerator {
         final int timestampIndex = scan.getOutput().getColumnIndexById(scan.getNativeTimestampColumnId());
         final RecordCursorFactory factory;
         try {
+            IntervalExtractor scanIntervals = null;
             if (timestampIndex >= 0 && isIntervalExtractionRequired(scan)) {
                 frame.intervals.extract(predicate, scan.getOutput().getColumnId(timestampIndex), scan.getOutput(), intervalBounds,
                         expressionRewriter, scan.getDepth(), executionContext);
+                scanIntervals = frame.intervals;
             }
             final int placementLo = frame.placementMark();
-            final RecordCursorFactory scanFactory = generateScan(frame, scan, executionContext, frame.intervals, null, stolenFilter);
+            final RecordCursorFactory scanFactory = generateScan(frame, scan, executionContext, scanIntervals, null, stolenFilter);
             final BoundExpression residual = scan.getResidual();
             // Rows the live view serves from memory bypass the wrapped scan, so only intervals go below it.
             factory = scan.getTableToken().isLiveView() && residual != null
@@ -757,11 +759,13 @@ final class ScanFactoryGenerator {
         }
         final RecordCursorFactory factory;
         try {
+            IntervalExtractor scanIntervals = null;
             if (scan.getOutput().getColumnIndexById(scan.getNativeTimestampColumnId()) >= 0 && isIntervalExtractionRequired(scan)) {
                 frame.intervals.extract(filter.getPredicate(), scan.getNativeTimestampColumnId(), scan.getOutput(), intervalBounds,
                         expressionRewriter, scan.getDepth(), executionContext);
+                scanIntervals = frame.intervals;
             }
-            factory = generateScan(frame, scan, executionContext, frame.intervals, latest, null);
+            factory = generateScan(frame, scan, executionContext, scanIntervals, latest, null);
         } catch (Throwable th) {
             Misc.clear(frame.intervals, th);
             throw th;
@@ -778,14 +782,16 @@ final class ScanFactoryGenerator {
         final BoundExpression predicate = aggregate.getChild() instanceof FilterPlan filter ? filter.getPredicate() : null;
         final RecordCursorFactory factory;
         try {
-            if (predicate != null && isIntervalExtractionRequired(scan)) {
+            IntervalExtractor scanIntervals = null;
+            if (predicate != null && scan.getOutput().getColumnIndexById(scan.getNativeTimestampColumnId()) >= 0 && isIntervalExtractionRequired(scan)) {
                 frame.intervals.extract(predicate, scan.getNativeTimestampColumnId(), scan.getOutput(), intervalBounds,
                         expressionRewriter, scan.getDepth(), executionContext);
+                scanIntervals = frame.intervals;
             }
             final PlanTable table = planTables.of(scan);
             frame.placeScan(scan, table);
             //noinspection resource
-            factory = generatePostingDistinctScan(aggregate, scan, predicate == null ? null : frame.intervals, table);
+            factory = generatePostingDistinctScan(aggregate, scan, scanIntervals, table);
         } catch (Throwable th) {
             Misc.clear(frame.intervals, th);
             throw th;

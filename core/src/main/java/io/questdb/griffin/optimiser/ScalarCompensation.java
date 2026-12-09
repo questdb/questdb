@@ -301,6 +301,14 @@ final class ScalarCompensation implements Mutable {
         }
     }
 
+    private static boolean isCompensatedConstant(BoundExpression expression, int columnType) {
+        if ((expression.getFunctionFlags() & BoundExpression.CONSTANT) == 0) {
+            return false;
+        }
+        return !(expression instanceof ConstantExpression constant && constant.isNull()
+                && !ColumnType.isNoNullSentinelFixedType(columnType));
+    }
+
     /**
      * Gives a column of a join input a fresh id, so a projection over the join can define the old one.
      */
@@ -354,6 +362,12 @@ final class ScalarCompensation implements Mutable {
                 return restoredValue(planNodes.columns.next().of(project.getOutput().getColumnId(index), column.getDataType(), column.getPosition()),
                         emptyGroupValue, project, input);
             }
+        }
+        if ((expression.getFunctionFlags() & BoundExpression.CONSTANT) != 0) {
+            if (!isCompensatedConstant(expression, project.getOutput().getColumnType(index))) {
+                return null;
+            }
+            return markedConstantValue(project, index, expression, input);
         }
         final int columnBase = tmpColumnIds.size();
         ctx.collectColumnIds(expression, tmpColumnIds);
@@ -443,6 +457,25 @@ final class ScalarCompensation implements Mutable {
      * Reads true where the row marker of the scalar projection shows that the LEFT join found no row of it, and
      * {@code value} otherwise: the LEFT join reads a BOOLEAN as false where it has no row.
      */
+    private BoundExpression markedConstantValue(ProjectPlan project, int index, BoundExpression value, OutputSchema input) throws SqlException {
+        final int position = value.getPosition();
+        final int markerIndex = markedScalars.indexOf(project);
+        assert markerIndex > -1 : "the scalar projection carries no row marker";
+        final OutputSchema output = project.getOutput();
+        final BoundExpression column = planNodes.columns.next().of(output.getColumnId(index), output.getColumnType(index), position);
+        final BoundExpression result = ctx.caseWhen(
+                planNodes.columns.next().of(scalarMarkerIds.getQuick(markerIndex), ColumnType.BOOLEAN, position),
+                column,
+                value,
+                input,
+                position
+        );
+        if (ColumnType.isSymbol(value.getDataType()) && !ColumnType.isSymbol(result.getDataType())) {
+            return context.bindCall("cast", position, result, planNodes.types.next().of(ColumnType.SYMBOL, position), input);
+        }
+        return result;
+    }
+
     private BoundExpression markedValue(ColumnExpression value, ProjectPlan project, OutputSchema input) throws SqlException {
         final int position = value.getPosition();
         final int index = markedScalars.indexOf(project);
@@ -1037,7 +1070,8 @@ final class ScalarCompensation implements Mutable {
         boolean isMarkerRead = false;
         for (int i = 0, n = output.getColumnCount(); i < n; i++) {
             final BoundExpression expression = project.getExpressions().getQuick(i);
-            isMarkerRead |= readsAggregateOf(expression, aggregate, EmptyGroupValue.TRUE);
+            isMarkerRead |= readsAggregateOf(expression, aggregate, EmptyGroupValue.TRUE)
+                    || isCompensatedConstant(expression, output.getColumnType(i));
             if (expression instanceof ColumnExpression || isNullOnEmpty(expression, aggregate)) {
                 continue;
             }

@@ -38,6 +38,7 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.DomainReadPlan;
+import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
@@ -190,6 +191,10 @@ final class OptimiserContext implements Mutable {
      */
     boolean isNullRejecting(BoundExpression predicate) {
         return instantiator.isNullRejecting(predicate, executionContext);
+    }
+
+    boolean preservesBoundCall(FunctionExpression call, OutputSchema input) {
+        return callBinder.preservesBoundCall(call, input, executionContext);
     }
 
     /**

@@ -40,13 +40,19 @@ public final class NullIncludingSymbolTable implements StaticSymbolTable, QuietC
     private final StaticSymbolTable delegate;
     private final boolean isOwned;
     private final boolean isPassThrough;
+    private final SymbolTable source;
 
     public NullIncludingSymbolTable(StaticSymbolTable delegate, boolean isOwned) {
-        this(delegate, isOwned, false);
+        this(delegate, delegate, isOwned, false);
     }
 
     public NullIncludingSymbolTable(StaticSymbolTable delegate, boolean isOwned, boolean isPassThrough) {
+        this(delegate, delegate, isOwned, isPassThrough);
+    }
+
+    private NullIncludingSymbolTable(StaticSymbolTable delegate, SymbolTable source, boolean isOwned, boolean isPassThrough) {
         this.delegate = delegate;
+        this.source = source;
         this.isOwned = isOwned;
         this.isPassThrough = isPassThrough;
     }
@@ -62,6 +68,18 @@ public final class NullIncludingSymbolTable implements StaticSymbolTable, QuietC
             int columnIndex,
             ObjList<NullIncludingSymbolTable> cache
     ) {
+        final NullIncludingSymbolTable wrapped = cache.getQuiet(columnIndex);
+        if (wrapped != null && wrapped.source == symbolTable) {
+            return wrapped;
+        }
+        return wrapBorrowedSlow(symbolTable, columnIndex, cache);
+    }
+
+    private static @Nullable SymbolTable wrapBorrowedSlow(
+            @Nullable SymbolTable symbolTable,
+            int columnIndex,
+            ObjList<NullIncludingSymbolTable> cache
+    ) {
         if (symbolTable == null) {
             return null;
         }
@@ -70,11 +88,8 @@ public final class NullIncludingSymbolTable implements StaticSymbolTable, QuietC
             return symbolTable;
         }
         final boolean isPassThrough = symbolTable.getBackingSymbolMapReader() != null;
-        NullIncludingSymbolTable wrapped = cache.getQuiet(columnIndex);
-        if (wrapped == null || wrapped.delegate != staticTable || wrapped.isPassThrough != isPassThrough) {
-            wrapped = new NullIncludingSymbolTable(staticTable, false, isPassThrough);
-            cache.extendAndSet(columnIndex, wrapped);
-        }
+        final NullIncludingSymbolTable wrapped = new NullIncludingSymbolTable(staticTable, symbolTable, false, isPassThrough);
+        cache.extendAndSet(columnIndex, wrapped);
         return wrapped;
     }
 

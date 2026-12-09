@@ -132,6 +132,8 @@ class SampleByFillNoneRecordCursor extends AbstractVirtualRecordSampleByCursor i
 
     @Override
     public void close() {
+        nullSymbolTables.clear();
+        fillSymbolTables.clear();
         if (isOpen) {
             map.close();
             super.close();

@@ -194,12 +194,9 @@ public class FunctionResultTypeContractTest extends AbstractCairoTest {
                             true
                             """);
 
-            try {
-                assertQuery("SELECT round(x, 'a') FROM t").noLeakCheck().returns("");
-                Assert.fail("expected ImplicitCastException");
-            } catch (ImplicitCastException e) {
-                Assert.assertTrue(e.getMessage().contains("inconvertible value"));
-            }
+            assertQuery("SELECT round(x, 'a') FROM t")
+                    .noLeakCheck()
+                    .failsWith("inconvertible value");
         });
     }
 

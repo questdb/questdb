@@ -572,6 +572,16 @@ public class LagLeadSymbolTableTest extends AbstractCairoTest {
                     ('2026-05-12T00:00:00.800000Z', 't2', 23)
                     """);
             execute("CREATE TABLE prices_v AS (SELECT ts, k::VARCHAR k, price FROM prices) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("CREATE TABLE prices_after (ts TIMESTAMP, k SYMBOL, price LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO prices_after VALUES
+                    ('2026-05-12T00:00:10.000000Z', NULL, 7),
+                    ('2026-05-12T00:00:10.100000Z', 'aa', 11),
+                    ('2026-05-12T00:00:10.200000Z', 'bb', 13),
+                    ('2026-05-12T00:00:10.300000Z', 'cc', 17),
+                    ('2026-05-12T00:00:10.400000Z', 'dd', 19)
+                    """);
+            execute("CREATE TABLE prices_after_v AS (SELECT ts, k::VARCHAR k, price FROM prices_after) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
 
             final String dynSlave = "((SELECT ts, k, tag FROM q1 UNION ALL SELECT ts, k, tag FROM q2 ORDER BY ts) TIMESTAMP(ts))";
             for (String joinType : List.of("ASOF JOIN", "LT JOIN")) {
@@ -617,13 +627,21 @@ public class LagLeadSymbolTableTest extends AbstractCairoTest {
                 assertSqlCursors(winOracle, winSql);
 
                 // Downstream ASOF JOIN with wrapped join on slave side must match NULL to NULL.
-                final String asofSql = "SELECT p.price, w.id FROM prices p ASOF JOIN (" +
+                final String asofSql = "SELECT p.price, w.id FROM prices_after p ASOF JOIN (" +
                         "SELECT m.ts, m.id, s.k sk FROM m_sym m " + joinType + " " + dynSlave + " s ON (m.k = s.k)) w " +
                         "ON (p.k = w.sk)";
-                final String asofOracle = "SELECT p.price, w.id FROM prices_v p ASOF JOIN (" +
+                final String asofOracle = "SELECT p.price, w.id FROM prices_after_v p ASOF JOIN (" +
                         "SELECT m.ts, m.id, s.k::VARCHAR sk FROM m_sym m " + joinType + " " + dynSlave + " s ON (m.k = s.k)) w " +
                         "ON (p.k = w.sk)";
                 assertSqlCursors(asofOracle, asofSql);
+                assertQuery("SELECT count() c FROM (" + asofSql + ") WHERE price = 7 AND id IS NOT NULL")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("""
+                                c
+                                1
+                                """);
             }
         });
     }
@@ -654,6 +672,16 @@ public class LagLeadSymbolTableTest extends AbstractCairoTest {
                     ('2026-05-12T00:00:00.400000Z', 'dd', 19)
                     """);
             execute("CREATE TABLE prices_v AS (SELECT ts, k::VARCHAR k, price FROM prices) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("CREATE TABLE prices_after (ts TIMESTAMP, k SYMBOL, price LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO prices_after VALUES
+                    ('2026-05-12T00:00:10.000000Z', NULL, 7),
+                    ('2026-05-12T00:00:10.100000Z', 'aa', 11),
+                    ('2026-05-12T00:00:10.200000Z', 'bb', 13),
+                    ('2026-05-12T00:00:10.300000Z', 'cc', 17),
+                    ('2026-05-12T00:00:10.400000Z', 'dd', 19)
+                    """);
+            execute("CREATE TABLE prices_after_v AS (SELECT ts, k::VARCHAR k, price FROM prices_after) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
 
             // INNER JOIN must keep containsNullValue() == false on both sides.
             try (RecordCursorFactory factory = select("SELECT l.k lk, r.k rk FROM l INNER JOIN r ON (l.id = r.id)");
@@ -687,8 +715,8 @@ public class LagLeadSymbolTableTest extends AbstractCairoTest {
                             "SELECT r.ts, r.id tag, l.k::VARCHAR k FROM l RIGHT OUTER JOIN r ON (l.id = r.id AND l.id > 1) ORDER BY r.ts"
                     },
                     {
-                            "SELECT r.ts, r.id tag, l.k k FROM l RIGHT OUTER JOIN r ON (l.id < r.id AND l.id = 1) ORDER BY r.ts",
-                            "SELECT r.ts, r.id tag, l.k::VARCHAR k FROM l RIGHT OUTER JOIN r ON (l.id < r.id AND l.id = 1) ORDER BY r.ts"
+                            "SELECT r.ts, r.id tag, l.k k FROM l RIGHT OUTER JOIN r ON (l.id < r.id AND l.id = 2) ORDER BY r.ts",
+                            "SELECT r.ts, r.id tag, l.k::VARCHAR k FROM l RIGHT OUTER JOIN r ON (l.id < r.id AND l.id = 2) ORDER BY r.ts"
                     },
                     {
                             "SELECT coalesce(l.ts, r.ts) ts, coalesce(l.id, r.id) tag, r.k k FROM l FULL OUTER JOIN r ON (l.id = r.id) ORDER BY ts",
@@ -703,8 +731,8 @@ public class LagLeadSymbolTableTest extends AbstractCairoTest {
                             "SELECT coalesce(l.ts, r.ts) ts, coalesce(l.id, r.id) tag, l.k::VARCHAR k FROM l FULL OUTER JOIN r ON (l.id = r.id AND l.id > 1) ORDER BY ts"
                     },
                     {
-                            "SELECT coalesce(l.ts, r.ts) ts, coalesce(l.id, r.id) tag, l.k k FROM l FULL OUTER JOIN r ON (l.id < r.id AND l.id = 1) ORDER BY ts",
-                            "SELECT coalesce(l.ts, r.ts) ts, coalesce(l.id, r.id) tag, l.k::VARCHAR k FROM l FULL OUTER JOIN r ON (l.id < r.id AND l.id = 1) ORDER BY ts"
+                            "SELECT coalesce(l.ts, r.ts) ts, coalesce(l.id, r.id) tag, l.k k FROM l FULL OUTER JOIN r ON (l.id < r.id AND l.id = 2) ORDER BY ts",
+                            "SELECT coalesce(l.ts, r.ts) ts, coalesce(l.id, r.id) tag, l.k::VARCHAR k FROM l FULL OUTER JOIN r ON (l.id < r.id AND l.id = 2) ORDER BY ts"
                     },
                     {
                             "SELECT l.ts, l.id tag, s.k k FROM l LEFT JOIN LATERAL (SELECT r.k FROM r WHERE r.id = l.id) s ON true ORDER BY l.ts",
@@ -731,6 +759,10 @@ public class LagLeadSymbolTableTest extends AbstractCairoTest {
                             "SELECT l.ts, l.id tag, r.k::VARCHAR k FROM l LT JOIN r ON (l.k = r.k)"
                     },
                     {
+                            "SELECT r.ts, r.id tag, l.k k FROM l RIGHT OUTER JOIN (SELECT ts, id, k FROM r UNION ALL SELECT ts, id, k FROM r WHERE id > 100) r ON (l.id = r.id) ORDER BY r.ts",
+                            "SELECT r.ts, r.id tag, l.k::VARCHAR k FROM l RIGHT OUTER JOIN (SELECT ts, id, k FROM r UNION ALL SELECT ts, id, k FROM r WHERE id > 100) r ON (l.id = r.id) ORDER BY r.ts"
+                    },
+                    {
                             "SELECT l.ts, l.id tag, r.k k FROM l LT JOIN r",
                             "SELECT l.ts, l.id tag, r.k::VARCHAR k FROM l LT JOIN r"
                     }
@@ -747,9 +779,18 @@ public class LagLeadSymbolTableTest extends AbstractCairoTest {
                         "RANGE BETWEEN 1 DAY PRECEDING AND 0 FOLLOWING EXCLUDE PREVAILING";
                 assertSqlCursors(winOracle, winSql);
 
-                final String asofSql = "SELECT p.price, w.tag FROM prices p ASOF JOIN (" + sub + ") w ON (p.k = w.k)";
-                final String asofOracle = "SELECT p.price, w.tag FROM prices_v p ASOF JOIN (" + oracleSub + ") w ON (p.k = w.k)";
+                final String asofSql = "SELECT p.price, w.tag FROM prices_after p ASOF JOIN (" + sub + ") w ON (p.k = w.k)";
+                final String asofOracle = "SELECT p.price, w.tag FROM prices_after_v p ASOF JOIN (" + oracleSub + ") w ON (p.k = w.k)";
                 assertSqlCursors(asofOracle, asofSql);
+                // Ensure the NULL key row actually matched a NULL-extended joined row (price=7 has k=NULL).
+                assertQuery("SELECT count() c FROM (" + asofSql + ") WHERE price = 7 AND tag IS NOT NULL")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("""
+                                c
+                                1
+                                """);
             }
         });
     }

@@ -27,9 +27,11 @@ package io.questdb.cairo;
 import io.questdb.cairo.arr.ArrayTypeDriver;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.arr.BorrowedArray;
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.WindowSPI;
 import io.questdb.cairo.vm.MemoryCARWImpl;
@@ -67,6 +69,7 @@ public class RecordChain implements Closeable, RecordCursor, RecordSinkSPI, Wind
     protected final RecordSink recordSink;
     protected final long varOffset;
     private final long[] columnOffsets;
+    private final ObjList<SymbolTable> symbolTables = new ObjList<>(0);
     protected long recordOffset;
     protected long varAppendOffset = 0L;
     private long nextRecordOffset = -1L;
@@ -174,6 +177,7 @@ public class RecordChain implements Closeable, RecordCursor, RecordSinkSPI, Wind
         Misc.free(mem);
         nextRecordOffset = -1L;
         varAppendOffset = 0L;
+        symbolTables.clear();
     }
 
     @Override
@@ -440,6 +444,7 @@ public class RecordChain implements Closeable, RecordCursor, RecordSinkSPI, Wind
 
     public void setSymbolTableResolver(SymbolTableSource resolver) {
         this.symbolTableResolver = resolver;
+        this.symbolTables.clear();
     }
 
     @Override
@@ -472,6 +477,21 @@ public class RecordChain implements Closeable, RecordCursor, RecordSinkSPI, Wind
     private void putNull() {
         mem.putLong(rowToDataOffset(recordOffset), TableUtils.NULL_LEN);
         recordOffset += 8;
+    }
+
+    private SymbolTable resolveSymbolTable(int col) {
+        SymbolTable st = symbolTables.getQuiet(col);
+        if (st != null) {
+            return st;
+        }
+        st = symbolTableResolver.getSymbolTable(col);
+        while (st instanceof NullIncludingSymbolTable wrapped) {
+            st = wrapped.getDelegate();
+        }
+        if (st != null) {
+            symbolTables.extendAndSet(col, st);
+        }
+        return st;
     }
 
     protected RecordChainRecord newChainRecord() {
@@ -695,12 +715,12 @@ public class RecordChain implements Closeable, RecordCursor, RecordSinkSPI, Wind
 
         @Override
         public CharSequence getSymA(int col) {
-            return symbolTableResolver.getSymbolTable(col).valueOf(getInt(col));
+            return resolveSymbolTable(col).valueOf(getInt(col));
         }
 
         @Override
         public CharSequence getSymB(int col) {
-            return symbolTableResolver.getSymbolTable(col).valueBOf(getInt(col));
+            return resolveSymbolTable(col).valueBOf(getInt(col));
         }
 
         @Override

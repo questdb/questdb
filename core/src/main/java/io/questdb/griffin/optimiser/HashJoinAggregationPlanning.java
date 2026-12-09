@@ -92,6 +92,7 @@ final class HashJoinAggregationPlanning implements Mutable {
     private final ObjList<ProjectPlan> projections = new ObjList<>();
     private final ObjList<BoundExpression> rowFilters = new ObjList<>();
     private BoundExpression gate;
+    private boolean hasConstantSubstitution;
     private OutputSchema masterOutput;
     private BoundExpression onFilter;
     private IntList payloadColumns;
@@ -119,6 +120,7 @@ final class HashJoinAggregationPlanning implements Mutable {
         rowFilters.clear();
         joined.clearAndTrim();
         gate = null;
+        hasConstantSubstitution = false;
         masterOutput = null;
         onFilter = null;
         payloadColumns = null;
@@ -417,17 +419,22 @@ final class HashJoinAggregationPlanning implements Mutable {
      */
     private BoundExpression resolve(BoundExpression expression) {
         final BoundExpressionRewriter rewriter = context.getRewriter();
+        hasConstantSubstitution = false;
         for (int i = 0, n = projections.size(); i < n; i++) {
             projection = projections.getQuick(i);
             if (!expression.walk(castsKept)) {
                 return null;
             }
             final OutputSchema output = projection.getOutput();
+            final ObjList<BoundExpression> expressions = projection.getExpressions();
             projectedIds.clear();
             for (int j = 0, m = output.getColumnCount(); j < m; j++) {
                 projectedIds.add(output.getColumnId(j));
+                if ((expressions.getQuick(j).getFunctionFlags() & BoundExpression.CONSTANT) != 0) {
+                    hasConstantSubstitution = true;
+                }
             }
-            expression = rewriter.substituteColumns(expression, projectedIds, projection.getExpressions());
+            expression = rewriter.substituteColumns(expression, projectedIds, expressions);
         }
         return expression.walk(frameReads) ? expression : null;
     }
@@ -450,6 +457,9 @@ final class HashJoinAggregationPlanning implements Mutable {
             if (index < 0 || column.isCast() && output.getColumnType(index) != column.getDataType()) {
                 return TreeWalk.STOP;
             }
+        } else if (hasConstantSubstitution && node instanceof FunctionExpression call
+                && !context.preservesBoundCall(call, joined)) {
+            return TreeWalk.STOP;
         }
         return TreeWalk.CONTINUE;
     }
@@ -558,6 +568,10 @@ final class HashJoinAggregationPlanning implements Mutable {
         }
         masterOutput = HashJoinAggregation.frameOutput(master);
         slaveOutput = HashJoinAggregation.frameOutput(slave);
+        joined.copyFrom(masterOutput);
+        for (int i = 0, n = slaveOutput.getColumnCount(); i < n; i++) {
+            joined.addColumnFrom(slaveOutput, i);
+        }
         if (!planFilters(join)) {
             return null;
         }

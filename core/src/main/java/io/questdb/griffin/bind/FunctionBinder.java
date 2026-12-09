@@ -602,6 +602,9 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     public boolean isSymbolTableStatic(BoundExpression expression) {
         if (expression instanceof ColumnExpression column) {
             final OutputSchema input = frame.input;
+            if (input == null) {
+                return false;
+            }
             final int index = input.getColumnIndexById(column.getColumnId());
             return index >= 0 && input.isSymbolTableStatic(index);
         }
@@ -614,6 +617,27 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     @Override
     public ConstantExpression nextConstant() {
         return ctx.planNodes.constants.next();
+    }
+
+    @Override
+    public boolean preservesBoundCall(FunctionExpression call, OutputSchema input, SqlExecutionContext executionContext) {
+        final FunctionFactory factory = call.getOverload().getFactory();
+        final ObjList<BoundExpression> args = call.getArguments();
+        final IntList argPositions = call.getArgumentPositions();
+        final int position = call.getPosition();
+        final CairoConfiguration config = resolver.getConfiguration();
+        enterFrame(null, input, null, executionContext);
+        try {
+            final BoundExpression simplified = factory.bindCall(position, args, argPositions, config, this);
+            if (simplified != null) {
+                return simplified.getDataType() == call.getDataType();
+            }
+            return factory.resolveResultType(position, args, argPositions, config, this) == call.getDataType();
+        } catch (SqlException | ImplicitCastException | CairoException e) {
+            return false;
+        } finally {
+            exitFrame();
+        }
     }
 
     /**

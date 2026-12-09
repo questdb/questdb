@@ -2895,15 +2895,21 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                             Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) <= defaultMemBefore
                     );
 
-                    // Skip the bad row via bind variable and confirm the cached factory/cursor can still execute cleanly.
+                    // Skip the bad row via bind variable and confirm the cached factory/cursor matches a fresh compile.
                     bindVariableService.setLong(0, 2L);
+                    final StringSink reusedOutput = new StringSink();
+                    final StringSink expectedOutput = new StringSink();
                     try (RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                        long count = 0;
-                        while (cursor.hasNext()) {
-                            count++;
-                        }
-                        Assert.assertTrue("expected rows from cached cursor reuse", count > 0);
+                        CursorPrinter.println(cursor, factory.getBaseFactory().getMetadata(), reusedOutput, true, false);
                     }
+                    try (
+                            RecordCursorFactory freshFactory = select(sql);
+                            RecordCursor freshCursor = freshFactory.getBaseFactory().getCursor(sqlExecutionContext)
+                    ) {
+                        CursorPrinter.println(freshCursor, freshFactory.getBaseFactory().getMetadata(), expectedOutput, true, false);
+                    }
+                    Assert.assertTrue("expected non-empty rows from cached cursor reuse", reusedOutput.length() > "id\ts\tpayload\n".length());
+                    TestUtils.assertEquals(expectedOutput, reusedOutput);
                     Assert.assertEquals(0L, tracker.getUsed());
                 } finally {
                     sqlExecutionContext.setMemoryTracker(null);

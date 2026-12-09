@@ -154,6 +154,7 @@ public abstract class AbstractAsOfJoinFastRecordCursor implements NoRandomAccess
     public void close() {
         masterCursor = Misc.free(masterCursor);
         slaveTimeFrameCursor = Misc.free(slaveTimeFrameCursor);
+        nullSymbolTables.clear();
     }
 
     @Override
