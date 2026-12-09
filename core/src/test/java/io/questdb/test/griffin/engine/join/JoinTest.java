@@ -9737,6 +9737,33 @@ public class JoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSpliceJoinCoveringIndexSerialStableResidualLacksRandomAccess() throws Exception {
+        // A covering-index scan offers no random access, and a SPLICE JOIN side without ORDER BY got it from the parallel
+        // filter over the scan. A residual that is unstable within an execution now runs serially in its place, so its
+        // serial filter copies the rows it passes. A stable residual that runs serially for another reason - over
+        // several keys under a negative LIMIT, keyed by a bind variable, which leaves the scan without page frames, or
+        // with parallel filters disabled - copies nothing, and its side lacks random access, as it did before unstable
+        // filters ran serially.
+        assertMemoryLeak(() -> {
+            createRowIdJoinTables();
+            final String splice = "SELECT * FROM (SELECT * FROM ci WHERE %s) w SPLICE JOIN quotes q ON (w.sym = q.sym)";
+            final String limited = splice.formatted("sym IN ('A', 'B') AND price > 0 LIMIT -2");
+            assertExceptionNoLeakCheck(limited, limited.indexOf("SPLICE"), "left side of splice join doesn't support random access");
+
+            final String bound = splice.formatted("sym = $1 AND price > 0");
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "A");
+            assertExceptionNoLeakCheck(bound, bound.indexOf("SPLICE"), "left side of splice join doesn't support random access");
+            bindVariableService.clear();
+
+            final String serial = splice.formatted("sym = 'A' AND price > 0");
+            sqlExecutionContext.setParallelFilterEnabled(false);
+            assertExceptionNoLeakCheck(serial, serial.indexOf("SPLICE"), "left side of splice join doesn't support random access");
+            sqlExecutionContext.setParallelFilterEnabled(true);
+        });
+    }
+
+    @Test
     public void testSpliceJoinCoveringIndexSideKeepsParallelFilter() throws Exception {
         // A covering-index scan offers page frames but no random access. The parallel filter above the ORDER BY
         // reads those page frames and supplies the random access, so ORDER BY keeps skipping its sort.
@@ -9872,8 +9899,10 @@ public class JoinTest extends AbstractCairoTest {
                     bo BOOLEAN, by BYTE, sh SHORT, ch CHAR, i INT, l LONG, f FLOAT, d DOUBLE, dt DATE, t TIMESTAMP,
                     tn TIMESTAMP_NS, u UUID, ip IPv4, l256 LONG256, g1 GEOHASH(5b), g2 GEOHASH(2c), g4 GEOHASH(6c),
                     g8 GEOHASH(12c), v VARCHAR, s STRING, s2 SYMBOL, bin BINARY, arr DOUBLE[], arr2 DOUBLE[][],
-                    dec18 DECIMAL(18,3), dec38 DECIMAL(38,6), dec76 DECIMAL(76,10)""";
-            final String covered = "bo, by, sh, ch, i, l, f, d, dt, t, tn, u, ip, l256, g1, g2, g4, g8, v, s, s2, bin, arr, arr2, dec18, dec38, dec76";
+                    dec2 DECIMAL(2,1), dec4 DECIMAL(4,2), dec9 DECIMAL(9,3), dec18 DECIMAL(18,3), dec38 DECIMAL(38,6),
+                    dec76 DECIMAL(76,10)""";
+            final String covered = "bo, by, sh, ch, i, l, f, d, dt, t, tn, u, ip, l256, g1, g2, g4, g8, v, s, s2, bin, arr, arr2, "
+                    + "dec2, dec4, dec9, dec18, dec38, dec76";
             final String splice = "SELECT * FROM (SELECT ts, sym, " + covered + " FROM %s WHERE sym = 'A' AND rnd_double() < 2) w "
                     + "SPLICE JOIN quotes q ON (w.sym = q.sym)";
             for (String timestampType : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
@@ -9891,6 +9920,7 @@ public class JoinTest extends AbstractCairoTest {
                              '00000000-0000-0000-0000-000000000001', '10.0.0.1',
                              0x0a0b0c0d0e0f00010203040506070809, #y, #yz, #yzbc12, #yzbc1234zbcd, 'va', 'sa', 'ka',
                              rnd_bin(4, 8, 0), ARRAY[1.0, 2.0], ARRAY[[1.0], [2.0]],
+                             '1.5'::DECIMAL(2,1), '-99.99'::DECIMAL(4,2), '123456.789'::DECIMAL(9,3),
                              '123456789012345.678'::DECIMAL(18,3), '12345678901234567890123456789012.123456'::DECIMAL(38,6),
                              '123456789012345678901234567890123456789012345678901234567890123456.0123456789'::DECIMAL(76,10)),
                             ('2024-01-01T09:00:20.000000Z', 'B', true, 1, 2, 'y', 3, 4, 5.5, 6.5,
@@ -9898,6 +9928,7 @@ public class JoinTest extends AbstractCairoTest {
                              '00000000-0000-0000-0000-000000000002', '10.0.0.2',
                              0x1a1b1c1d1e1f10111213141516171819, #z, #zb, #zbc123, #zbc1234zbcde, 'vb', 'sb', 'kb',
                              rnd_bin(4, 8, 0), ARRAY[3.0], ARRAY[[3.0]],
+                             '-9.9'::DECIMAL(2,1), '99.99'::DECIMAL(4,2), '-999999.999'::DECIMAL(9,3),
                              '1.000'::DECIMAL(18,3), '2.000000'::DECIMAL(38,6), '3.0000000000'::DECIMAL(76,10))""");
                 // a row of A that is NULL in every covered column
                 execute("INSERT INTO plain (ts, sym) VALUES ('2024-01-01T09:00:10.000000Z', 'A')");
@@ -10836,7 +10867,8 @@ public class JoinTest extends AbstractCairoTest {
             // Without parallel filters no WHERE supplies random access, so the side keeps its plain filter. A covering-index
             // side still lacks random access then, as it does without a filter, keyed by a bind variable, behind only a
             // runtime-constant WHERE, or with a stable residual and a negative LIMIT over several keys; it did so before
-            // unstable filters ran serially, and those sides stay out of these tests.
+            // unstable filters ran serially. testSpliceJoinCoveringIndexSerialStableResidualLacksRandomAccess pins the
+            // sides whose stable residual runs serially.
             final String parallelRows = queryResult(noRowIds.formatted("trades"));
             sqlExecutionContext.setParallelFilterEnabled(false);
             assertQuery(noRowIds.formatted("trades"))

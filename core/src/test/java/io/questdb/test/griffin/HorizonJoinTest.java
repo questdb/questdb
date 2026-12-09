@@ -537,8 +537,9 @@ public class HorizonJoinTest extends AbstractCairoTest {
     public void testHorizonJoinCoveringIndexSubQueryResidualMatView() throws Exception {
         // A materialized view over a HORIZON JOIN whose covering-index left-hand side has a sub-query residual. The
         // residual may count as unstable, and then its serial filter copies the rows it passes for the single-threaded
-        // HORIZON JOIN. The view is created and holds the rows of its query over the unindexed table, after the first
-        // refresh, after an incremental one, and after a full one that reads the covering index itself.
+        // HORIZON JOIN. The view is created, stays valid and holds the rows of its query over the unindexed table,
+        // after the first refresh, after an incremental one, and after a full and an incremental one that read the
+        // covering index themselves.
         assertMemoryLeak(() -> {
             final String leftType = leftTableTimestampType.getTypeName();
             final String rightType = rightTableTimestampType.getTypeName();
@@ -576,18 +577,24 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     ) TIMESTAMP(ts) SAMPLE BY 1h""";
             execute("CREATE MATERIALIZED VIEW mv WITH BASE ci AS (" + query.formatted("ci") + ") PARTITION BY DAY");
             drainWalAndMatViewQueues();
-            assertViewMatchesQuery(query.formatted("trades"));
+            assertViewValidAndMatchesQuery(query.formatted("trades"));
 
             final String later = "INSERT INTO %s VALUES ('2024-01-01T09:00:20.000000Z', 'A', 6.0), ('2024-01-03T09:00:00.000000Z', 'A', 7.0)";
             execute(later.formatted("trades"));
             execute(later.formatted("ci"));
             drainWalAndMatViewQueues();
-            assertViewMatchesQuery(query.formatted("trades"));
+            assertViewValidAndMatchesQuery(query.formatted("trades"));
 
             setProperty(PropertyKey.CAIRO_MAT_VIEW_COVERING_INDEX_ENABLED, "true");
             execute("REFRESH MATERIALIZED VIEW mv FULL");
             drainWalAndMatViewQueues();
-            assertViewMatchesQuery(query.formatted("trades"));
+            assertViewValidAndMatchesQuery(query.formatted("trades"));
+
+            final String latest = "INSERT INTO %s VALUES ('2024-01-03T10:00:00.000000Z', 'A', 8.0)";
+            execute(latest.formatted("trades"));
+            execute(latest.formatted("ci"));
+            drainWalAndMatViewQueues();
+            assertViewValidAndMatchesQuery(query.formatted("trades"));
         });
     }
 
@@ -10318,11 +10325,16 @@ public class HorizonJoinTest extends AbstractCairoTest {
         Assert.assertEquals(plan, copies, copyCount);
     }
 
-    // Asserts that the materialized view mv holds the rows of the query.
-    private void assertViewMatchesQuery(String query) throws Exception {
+    // Asserts that the materialized view mv is valid and holds the rows of the query. A refresh whose query fails to
+    // compile marks the view invalid and keeps the rows it had, so the rows alone do not show that the last one ran.
+    private void assertViewValidAndMatchesQuery(String query) throws Exception {
         final String expected = queryResult(query);
         Assert.assertTrue(expected, expected.split("\n").length > 2);
         // A nested leak check would clear the engine and, with it, the view's refresh state.
+        assertQuery("SELECT view_status, invalidation_reason FROM materialized_views() WHERE view_name = 'mv'")
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns("view_status\tinvalidation_reason\nvalid\t\n");
         assertQuery("mv").noLeakCheck().expectSize().timestamp("ts").returns(expected);
     }
 
