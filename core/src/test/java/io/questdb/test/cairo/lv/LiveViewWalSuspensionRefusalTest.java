@@ -28,12 +28,12 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.ErrorTag;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewState;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.Numbers;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
@@ -41,7 +41,6 @@ import org.junit.Before;
 import org.junit.Test;
 
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.regex.Pattern;
 
 /**
  * A refresh turn that passed the hold of a paused view before an operator's SUSPEND WAL (or the
@@ -56,14 +55,12 @@ import java.util.regex.Pattern;
  * a one-shot observer runs what the statement runs right before the next commit to the view's WAL.
  */
 public class LiveViewWalSuspensionRefusalTest extends AbstractLiveViewTxTest {
-    private static final String PAUSE_LINE = "live view refresh paused, its WAL is suspended [view=lv";
-    private static final String RESTART_REBUILD_RETRY_LINE = "live view restart rebuild hit a retryable fault, retrying [view=lv";
-    private static final LogCapture capture = new LogCapture();
+    private static final LiveViewEventRecorder events = new LiveViewEventRecorder();
 
     @After
     public void tearDownSuspension() {
         CairoEngine.setRoleSwitchMintObserver(null);
-        capture.stop();
+        events.stop();
         setCurrentMicros(-1);
     }
 
@@ -71,7 +68,7 @@ public class LiveViewWalSuspensionRefusalTest extends AbstractLiveViewTxTest {
     public void setUpSuspension() {
         setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
         setCurrentMicros(0);
-        capture.start();
+        events.start();
     }
 
     @Test
@@ -147,10 +144,9 @@ public class LiveViewWalSuspensionRefusalTest extends AbstractLiveViewTxTest {
                 Assert.assertEquals(1, instance.getRefreshFaultCount());
                 Assert.assertEquals("a recovered fault is charged to the duration budget only", 0, instance.getFlushRetryCount());
                 Assert.assertNotEquals(Numbers.LONG_NULL, instance.getFlushRetryStartUs());
-                capture.drain();
-                capture.assertLogged("live view restored its runtime from the checkpoint timeline [view=lv, cause=mid-drain refresh failure");
-                capture.assertLogged("live view refresh failed, window state recovered, retrying [view=lv");
-                capture.assertNotLogged(PAUSE_LINE);
+                events.assertLogged(LiveViewEvent.RUNTIME_RESTORED, "[view=lv, cause=mid-drain refresh failure");
+                events.assertLogged(LiveViewEvent.REFRESH_FAILED_WINDOW_STATE_RECOVERED, "[view=lv");
+                events.assertNotLogged(LiveViewEvent.REFRESH_PAUSED_WAL_SUSPENDED);
 
                 Assert.assertFalse(drivePass(job));
                 Assert.assertFalse(drivePass(job));
@@ -340,7 +336,7 @@ public class LiveViewWalSuspensionRefusalTest extends AbstractLiveViewTxTest {
                 assertPausedUncharged(instance, 1);
                 Assert.assertFalse(instance.isCheckpointRecoveryBlocked());
                 Assert.assertTrue(instance.isWindowStateDirty());
-                capture.assertOnlyOnce(Pattern.quote(RESTART_REBUILD_RETRY_LINE));
+                events.assertOnlyOnce(LiveViewEvent.RESTART_REBUILD_RETRYING);
                 Assert.assertFalse(drivePass(job));
                 Assert.assertFalse(drivePass(job));
                 resumeAndConverge(job);
@@ -406,15 +402,13 @@ public class LiveViewWalSuspensionRefusalTest extends AbstractLiveViewTxTest {
                 assertViewMatchesRecompute();
                 Assert.assertFalse(drivePass(job));
 
-                capture.drain();
-                final int restores = capture.countOccurrences("live view restored its runtime from the checkpoint timeline");
+                final int restores = events.count(LiveViewEvent.RUNTIME_RESTORED);
                 execute("ALTER LIVE VIEW lv RESUME WAL");
                 driveRefreshToQuiescence(job);
                 Assert.assertEquals(0, instance.getLeadRowCount());
                 assertViewMatchesRecompute();
-                capture.drain();
                 Assert.assertEquals("no runtime restore after a pause that left no debt", restores,
-                        capture.countOccurrences("live view restored its runtime from the checkpoint timeline"));
+                        events.count(LiveViewEvent.RUNTIME_RESTORED));
                 Assert.assertEquals("no fault after the refusal", 1, instance.getRefreshFaultCount());
             }
         });
@@ -479,10 +473,9 @@ public class LiveViewWalSuspensionRefusalTest extends AbstractLiveViewTxTest {
                 }
                 Assert.assertTrue(fault.hasFired());
                 Assert.assertFalse("the restore's repair must meet the suspension", isArmed.get());
-                capture.drain();
-                capture.assertLoggedRE("live view O3 replay \\[view=lv, lateRowTs=");
-                capture.assertLogged("live view could not restore its runtime from the checkpoint timeline, retrying [view=lv, cause=mid-drain refresh failure");
-                capture.assertNotLogged("live view could not restore its runtime from the checkpoint timeline, rebuilding from the applied base");
+                events.assertLoggedRE(LiveViewEvent.O3_REPLAY, "\\[view=lv, lateRowTs=");
+                events.assertLogged(LiveViewEvent.RUNTIME_RESTORE_RETRYING, "[view=lv, cause=mid-drain refresh failure");
+                events.assertNotLogged(LiveViewEvent.RUNTIME_RESTORE_FAILED_REBUILDING);
                 assertPausedUncharged(instance, 1);
                 Assert.assertEquals(0, instance.getCheckpointRebuildAttempts());
                 Assert.assertTrue(instance.isWindowStateDirty());
@@ -510,10 +503,9 @@ public class LiveViewWalSuspensionRefusalTest extends AbstractLiveViewTxTest {
                 }
                 Assert.assertFalse("the restore's repair must meet the suspension", isArmed.get());
                 final LiveViewInstance instance = instance();
-                capture.drain();
-                capture.assertLoggedRE("live view O3 replay \\[view=lv, lateRowTs=");
-                capture.assertLogged("could not restore live view from checkpoint timeline, retrying [view=lv");
-                capture.assertNotLogged("could not restore live view from checkpoint timeline, rebuilding derived state");
+                events.assertLoggedRE(LiveViewEvent.O3_REPLAY, "\\[view=lv, lateRowTs=");
+                events.assertLogged(LiveViewEvent.TIMELINE_RESTORE_RETRYING, "[view=lv");
+                events.assertNotLogged(LiveViewEvent.TIMELINE_RESTORE_FAILED);
                 assertPausedUncharged(instance, 1);
                 Assert.assertEquals(0, instance.getCheckpointRebuildAttempts());
                 Assert.assertTrue(instance.isWindowStateDirty());
@@ -552,8 +544,7 @@ public class LiveViewWalSuspensionRefusalTest extends AbstractLiveViewTxTest {
                 final int retries = instance.getFlushRetryCount();
                 final long streakStartUs = instance.getFlushRetryStartUs();
                 final long faults = instance.getRefreshFaultCount();
-                capture.drain();
-                capture.assertNotLogged(PAUSE_LINE);
+                events.assertNotLogged(LiveViewEvent.REFRESH_PAUSED_WAL_SUSPENDED);
 
                 final AtomicBoolean isArmed = suspendAtNextLiveViewCommit();
                 advanceClockToNextRefreshPass();
@@ -564,9 +555,8 @@ public class LiveViewWalSuspensionRefusalTest extends AbstractLiveViewTxTest {
                 Assert.assertEquals(streakStartUs, instance.getFlushRetryStartUs());
                 Assert.assertEquals(faults + 1, instance.getRefreshFaultCount());
                 Assert.assertTrue("the debt stands until a recovery settles it", instance.isWindowStateDirty());
-                capture.drain();
-                Assert.assertEquals(1, capture.countOccurrences(PAUSE_LINE));
-                capture.assertNotLogged("budget exhausted");
+                Assert.assertEquals(1, events.count(LiveViewEvent.REFRESH_PAUSED_WAL_SUSPENDED, "[view=lv"));
+                events.assertNotLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_SEED_RESUME, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_REFUSED_RESTORE, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_FAILED_RESTORE);
                 Assert.assertFalse(drivePass(job));
                 Assert.assertFalse(drivePass(job));
                 resumeAndConverge(job);
@@ -595,8 +585,7 @@ public class LiveViewWalSuspensionRefusalTest extends AbstractLiveViewTxTest {
                 fault.armTimelineOpenUntilDisarmed(13);
                 final LiveViewInstance instance = instance();
                 final int maxRetry = configuration.getLiveViewFlushRetryMax();
-                capture.drain();
-                final int pausesBefore = capture.countOccurrences(PAUSE_LINE);
+                final int pausesBefore = events.count(LiveViewEvent.REFRESH_PAUSED_WAL_SUSPENDED, "[view=lv");
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                     driveRefreshToQuiescence(job);
                     Assert.assertTrue(label + ": the restart's restore must have been failed", fault.getTimelineOpenFailures() > 0);
@@ -615,10 +604,9 @@ public class LiveViewWalSuspensionRefusalTest extends AbstractLiveViewTxTest {
                     Assert.assertFalse(label + ": the last resort must not invalidate the view [reason=" + instance.getInvalidationReason() + ']', instance.isInvalid());
                     Assert.assertFalse(label, instance.hasPendingInvalidationReason());
                     Assert.assertFalse(label, instance.isCheckpointRecoveryBlocked());
-                    capture.drain();
-                    capture.assertLogged("live view refresh budget exhausted retrying a failed restore, rebuilding from the applied base [view=lv");
-                    capture.assertNotLogged("live view refresh budget exhausted, invalidating");
-                    Assert.assertEquals(label, pausesBefore + (isSuspended ? 1 : 0), capture.countOccurrences(PAUSE_LINE));
+                    events.assertLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_FAILED_RESTORE, "[view=lv");
+                    events.assertNotLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED);
+                    Assert.assertEquals(label, pausesBefore + (isSuspended ? 1 : 0), events.count(LiveViewEvent.REFRESH_PAUSED_WAL_SUSPENDED, "[view=lv"));
                     if (isSuspended) {
                         Assert.assertTrue(label + ": the debt stands for the turn after RESUME", instance.isWindowStateDirty());
                         Assert.assertFalse(label, drivePass(job));
@@ -662,9 +650,8 @@ public class LiveViewWalSuspensionRefusalTest extends AbstractLiveViewTxTest {
                 shutdown();
                 removeBaseWal("tx");
                 engine.buildViewGraphs();
-                capture.drain();
-                final int pausesBefore = capture.countOccurrences(PAUSE_LINE);
-                final int recompilesBefore = capture.countOccurrences("live view re-derive found the base metadata changed, recompiling once [view=lv");
+                final int pausesBefore = events.count(LiveViewEvent.REFRESH_PAUSED_WAL_SUSPENDED, "[view=lv");
+                final int recompilesBefore = events.count(LiveViewEvent.REDERIVE_RECOMPILING, "[view=lv");
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                     final AtomicBoolean isFailureArmed = new AtomicBoolean();
                     if (isDrifted) {
@@ -696,21 +683,20 @@ public class LiveViewWalSuspensionRefusalTest extends AbstractLiveViewTxTest {
                         drainJob(job);
                     }
                     Assert.assertTrue(label + ": the re-derive must have met the armed failure", isFailureArmed.get());
-                    capture.drain();
-                    capture.assertNotLogged("live view re-derived from the applied base after base WAL loss");
+                    events.assertNotLogged(LiveViewEvent.REDERIVED_AFTER_WAL_LOSS, LiveViewEvent.REDERIVED_AFTER_WAL_LOSS_AND_METADATA_CHANGE);
                     Assert.assertEquals(label, recompilesBefore + (isDrifted ? 1 : 0),
-                            capture.countOccurrences("live view re-derive found the base metadata changed, recompiling once [view=lv"));
+                            events.count(LiveViewEvent.REDERIVE_RECOMPILING, "[view=lv"));
                     if (!isRefused) {
                         Assert.assertTrue(label + ": the applied scan must have been failed", fault.hasAppliedScanFired());
                         Assert.assertTrue(label + ": a re-derive that fails must invalidate the view", instance.isInvalid());
                         TestUtils.assertEquals("flush retry budget exhausted", instance.getInvalidationReason());
-                        Assert.assertEquals(label, pausesBefore, capture.countOccurrences(PAUSE_LINE));
+                        Assert.assertEquals(label, pausesBefore, events.count(LiveViewEvent.REFRESH_PAUSED_WAL_SUSPENDED, "[view=lv"));
                     } else {
                         Assert.assertFalse(label + ": a refused re-derive must not invalidate the view [reason=" + instance.getInvalidationReason() + ']', instance.isInvalid());
                         Assert.assertFalse(label, instance.hasPendingInvalidationReason());
                         Assert.assertFalse(label, instance.isCheckpointRecoveryBlocked());
-                        Assert.assertEquals(label, pausesBefore + 1, capture.countOccurrences(PAUSE_LINE));
-                        capture.assertNotLogged("live view refresh budget exhausted, invalidating");
+                        Assert.assertEquals(label, pausesBefore + 1, events.count(LiveViewEvent.REFRESH_PAUSED_WAL_SUSPENDED, "[view=lv"));
+                        events.assertNotLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED);
                         Assert.assertFalse(label, drivePass(job));
 
                         hooks(job).setSimulateBaseApplyDuringRederive(null);
@@ -787,9 +773,8 @@ public class LiveViewWalSuspensionRefusalTest extends AbstractLiveViewTxTest {
                     Assert.assertEquals(label, 1, instance.getFlushRetryCount());
                     Assert.assertEquals(label, streakStartUs, instance.getFlushRetryStartUs());
                     Assert.assertEquals(label, rebuildAttempts, instance.getCheckpointRebuildAttempts());
-                    capture.drain();
-                    capture.assertNotLogged("budget exhausted");
-                    Assert.assertEquals(label, variant + 1, capture.countOccurrences(PAUSE_LINE));
+                    events.assertNotLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_SEED_RESUME, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_REFUSED_RESTORE, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_FAILED_RESTORE);
+                    Assert.assertEquals(label, variant + 1, events.count(LiveViewEvent.REFRESH_PAUSED_WAL_SUSPENDED, "[view=lv"));
 
                     if (isResumed) {
                         Assert.assertTrue(label + ": the resumed view must be driven", drivePass(job));
@@ -808,11 +793,10 @@ public class LiveViewWalSuspensionRefusalTest extends AbstractLiveViewTxTest {
     }
 
     private static void assertPausedLogs(int expectedPauses) {
-        capture.drain();
-        capture.assertNotLogged("live view refresh failed");
-        capture.assertNotLogged("budget exhausted");
-        capture.assertNotLogged("live view restart applied-base rebuild failed");
-        Assert.assertEquals("pause lines", expectedPauses, capture.countOccurrences(PAUSE_LINE));
+        events.assertNotLogged(LiveViewEvent.REFRESH_FAILED_RECOVERY_ADVANCED, LiveViewEvent.REFRESH_FAILED_WINDOW_STATE_RECOVERED, LiveViewEvent.REFRESH_FAILED);
+        events.assertNotLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_SEED_RESUME, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_REFUSED_RESTORE, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_FAILED_RESTORE);
+        events.assertNotLogged(LiveViewEvent.RESTART_REBUILD_FAILED);
+        Assert.assertEquals("pause lines", expectedPauses, events.count(LiveViewEvent.REFRESH_PAUSED_WAL_SUSPENDED, "[view=lv"));
     }
 
     private static void assertPausedUncharged(LiveViewInstance instance, int expectedPauses) {
@@ -825,8 +809,7 @@ public class LiveViewWalSuspensionRefusalTest extends AbstractLiveViewTxTest {
     }
 
     private static int countPauses() {
-        capture.drain();
-        return capture.countOccurrences(PAUSE_LINE);
+        return events.count(LiveViewEvent.REFRESH_PAUSED_WAL_SUSPENDED, "[view=lv");
     }
 
     // One pass with the clock moved past the refresh-retry back-off and FLUSH EVERY.
