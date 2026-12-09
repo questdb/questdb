@@ -3238,7 +3238,8 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
     // <p>
     // A pauseAtRow of 0 or more sleeps pauseMillis before that row, holding the cursor's tier
     // pin across whatever the refresh worker does meanwhile. A read that routed through the tier
-    // counts into routedReads, when given. Returns the rows it checked.
+    // counts into routedReads, when given. whilePinned, when given, runs once the cursor is open,
+    // before its first row. Returns the rows it checked.
     private long readAnchoredViewOnce(
             long[] tsv,
             int[] symIdx,
@@ -3247,7 +3248,8 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
             long[] dayCounts,
             int pauseAtRow,
             int pauseMillis,
-            @Nullable AtomicLong routedReads
+            @Nullable AtomicLong routedReads,
+            @Nullable Runnable whilePinned
     ) throws Exception {
         try (
                 SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine);
@@ -3257,6 +3259,9 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
         ) {
             if (routedReads != null && cursor.isRoutingEligible()) {
                 routedReads.incrementAndGet();
+            }
+            if (whilePinned != null) {
+                whilePinned.run();
             }
             final Record record = cursor.getRecord();
             long prevTs = Long.MIN_VALUE;
@@ -4720,7 +4725,7 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                     try {
                         barrier.await(REFRESH_TICK_WAIT_NANOS, TimeUnit.NANOSECONDS);
                         while (isRunning.get() && errors.isEmpty()) {
-                            checkedRows.addAndGet(readAnchoredViewOnce(tsv, symIdx, null, iv, dayCounts, -1, 0, null));
+                            checkedRows.addAndGet(readAnchoredViewOnce(tsv, symIdx, null, iv, dayCounts, -1, 0, null, null));
                         }
                     } catch (Throwable th) {
                         errors.add(th);
@@ -5230,6 +5235,11 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
     // its tier pin - for a few milliseconds part-way through. Every thread starts on one
     // barrier.
     // <p>
+    // Whether a reader's pin meets a recovery is down to timing, and some seeds leave it rare.
+    // Until a rewind was refused, the driver holds a cursor of its own whenever the lead holds
+    // rows: it opens it on the slot that lists them, runs its ticks until a flush commits them,
+    // then checks the rows it kept. A recovery that strands those ids meanwhile meets its pin.
+    // <p>
     // The driver stops the writers once SYMBOL_SOAK_REFUSALS rewinds were refused, or the
     // dataset runs out, so a run lasts as long as the race takes. The soak's evidence, from the
     // concurrent phase alone: faults fired, rewinds attempted and refused, reads routed through
@@ -5300,6 +5310,7 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
         final AtomicLong firedFaults = new AtomicLong();
         final AtomicLong checkedRows = new AtomicLong();
         final AtomicLong routedReads = new AtomicLong();
+        final AtomicLong pinnedLeads = new AtomicLong();
         final long driverSeed = rnd.nextLong();
         try {
             final CyclicBarrier barrier = new CyclicBarrier(2 + 1 + numReaders);
@@ -5323,43 +5334,63 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
             final int writerThreadCount = threads.size();
             threads.add(new Thread(() -> {
                 final Rnd driverRnd = new Rnd(driverSeed, driverSeed >>> 1);
+                final Runnable tick = () -> {
+                    // A fraction of FLUSH EVERY per tick, so a flush lands every few ticks
+                    // and the ticks between leave the lead resident for the fault to discard.
+                    setCurrentMicros(currentMicros + CLOCK_ADVANCE_MICROS / 6);
+                    drainWalQueue();
+                    // Armed for these turns alone: the base's own apply and the final oracle
+                    // read the same files, and must never meet the fault. Either fault
+                    // discards the lead the earlier ticks drained, with the interned values
+                    // no flush committed, once the failing turn has fed rows of its own. The
+                    // WAL read fault fails a later WAL read of the drain, after it fed the
+                    // commits before it. The applied scan fault fails the out-of-order
+                    // repair's read of the applied base, after the hand-off dropped the lead.
+                    // Each recovery restores the runtime from the timeline, which commits
+                    // nothing, and its tier rebuild tries the rewind.
+                    final boolean isArmed = driverRnd.nextInt(3) == 0;
+                    if (isArmed) {
+                        if (driverRnd.nextInt(4) != 0) {
+                            fault.arm(1 + driverRnd.nextInt(3));
+                        } else {
+                            fault.armAppliedScan();
+                        }
+                    }
+                    drainJob(job);
+                    if (isArmed) {
+                        if (fault.hasFired() || fault.hasAppliedScanFired()) {
+                            firedFaults.incrementAndGet();
+                        }
+                        fault.disarmAll();
+                    }
+                    drainWalQueue();
+                    // The driver is the job's own thread, so it reads the job's stats.
+                    if (job.getStatsForTest().get(LiveViewRefreshStats.SYMBOL_REWIND_REFUSAL_COUNT) >= SYMBOL_SOAK_REFUSALS) {
+                        isStopRequested.set(true);
+                    }
+                    refreshTicks.incrementAndGet();
+                };
                 try {
                     barrier.await(REFRESH_TICK_WAIT_NANOS, TimeUnit.NANOSECONDS);
                     while (isRunning.get() && errors.isEmpty()) {
-                        // A fraction of FLUSH EVERY per tick, so a flush lands every few ticks
-                        // and the ticks between leave the lead resident for the fault to discard.
-                        setCurrentMicros(currentMicros + CLOCK_ADVANCE_MICROS / 6);
-                        drainWalQueue();
-                        // Armed for these turns alone: the base's own apply and the final oracle
-                        // read the same files, and must never meet the fault. Either fault
-                        // discards the lead the earlier ticks drained, with the interned values
-                        // no flush committed, once the failing turn has fed rows of its own. The
-                        // WAL read fault fails a later WAL read of the drain, after it fed the
-                        // commits before it. The applied scan fault fails the out-of-order
-                        // repair's read of the applied base, after the hand-off dropped the lead.
-                        // Each recovery restores the runtime from the timeline, which commits
-                        // nothing, and its tier rebuild tries the rewind.
-                        final boolean isArmed = driverRnd.nextInt(3) == 0;
-                        if (isArmed) {
-                            if (driverRnd.nextInt(4) != 0) {
-                                fault.arm(1 + driverRnd.nextInt(3));
-                            } else {
-                                fault.armAppliedScan();
-                            }
+                        if (job.getStatsForTest().get(LiveViewRefreshStats.SYMBOL_REWIND_REFUSAL_COUNT) > 0
+                                || instance.getLeadRowCount() == 0) {
+                            tick.run();
+                            continue;
                         }
-                        drainJob(job);
-                        if (isArmed) {
-                            if (fault.hasFired() || fault.hasAppliedScanFired()) {
-                                firedFaults.incrementAndGet();
-                            }
-                            fault.disarmAll();
-                        }
-                        drainWalQueue();
-                        // The driver is the job's own thread, so it reads the job's stats.
-                        if (job.getStatsForTest().get(LiveViewRefreshStats.SYMBOL_REWIND_REFUSAL_COUNT) >= SYMBOL_SOAK_REFUSALS) {
-                            isStopRequested.set(true);
-                        }
-                        refreshTicks.incrementAndGet();
+                        pinnedLeads.incrementAndGet();
+                        final long lastFlushTimeUs = instance.getLastFlushTimeUs();
+                        checkedRows.addAndGet(readAnchoredViewOnce(
+                                tsv, symIdx, symbols, iv, dayCounts, -1, 0, null,
+                                () -> {
+                                    do {
+                                        tick.run();
+                                    } while (isRunning.get()
+                                            && errors.isEmpty()
+                                            && instance.getLastFlushTimeUs() == lastFlushTimeUs
+                                            && job.getStatsForTest().get(LiveViewRefreshStats.SYMBOL_REWIND_REFUSAL_COUNT) == 0);
+                                }
+                        ));
                     }
                 } catch (Throwable th) {
                     errors.add(th);
@@ -5381,7 +5412,7 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                             // fast as they read.
                             final int pauseAtRow = readerRnd.nextInt(4) == 0 ? readerRnd.nextInt(64) : -1;
                             checkedRows.addAndGet(readAnchoredViewOnce(
-                                    tsv, symIdx, symbols, iv, dayCounts, pauseAtRow, 1 + readerRnd.nextInt(3), routedReads
+                                    tsv, symIdx, symbols, iv, dayCounts, pauseAtRow, 1 + readerRnd.nextInt(3), routedReads, null
                             ));
                         }
                     } catch (Throwable th) {
@@ -5415,6 +5446,7 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
             LOG.info().$("LV concurrency symbol recovery soak done: refreshTicks=").$(refreshTicks.get())
                     .$(", firedFaults=").$(firedFaults.get()).$(", refreshFaults=").$(instance.getRefreshFaultCount())
                     .$(", rewindAttempts=").$(rewindAttempts).$(", rewindRefusals=").$(rewindRefusals)
+                    .$(", pinnedLeads=").$(pinnedLeads.get())
                     .$(", routedReads=").$(routedReads.get()).$(", checkedRows=").$(checkedRows.get()).$();
             Assert.assertTrue("mid-drain faults must have fired", firedFaults.get() > 0);
             Assert.assertTrue("recoveries must have tried to take stranded symbol ids back", rewindAttempts > 0);

@@ -3649,6 +3649,18 @@ public class CairoEngine implements Closeable, WriterSource {
         return tableNameRegistry.lockTableName(tableNameStr, dirName, tableId, isView, isMatView, isLiveView, isWal);
     }
 
+    /**
+     * Locks the table's writer pool entry, closing a pooled writer, so that no writer opens until
+     * {@link #unlockTableWriter(TableToken)}. See {@link WriterPool#lock(TableToken, String)}.
+     *
+     * @return null when locked, otherwise the reason it could not lock: the reason of the thread that owns the
+     * entry, or {@link WriterPool#OWNERSHIP_REASON_MISSING} when the table lock file cannot be locked
+     * @throws io.questdb.cairo.pool.ex.PoolClosedException when the pool has closed
+     */
+    public String lockTableWriter(TableToken tableToken, String lockReason) {
+        return writerPool.lock(tableToken, lockReason);
+    }
+
     public boolean lockWalWriters(TableToken tableToken) {
         return walWriterPool.lock(tableToken);
     }
@@ -3932,6 +3944,23 @@ public class CairoEngine implements Closeable, WriterSource {
     @TestOnly
     public int releaseCrashOrphanedWalWriters() {
         return walWriterPool.releaseCrashOrphanedTenants() + viewWalWriterPool.releaseCrashOrphanedTenants();
+    }
+
+    public boolean releaseIdleUnpoolableWalWriters() {
+        boolean isRemoved = false;
+        Throwable failure = null;
+        try {
+            isRemoved = walWriterPool.releaseIdleUnpoolable();
+        } catch (Throwable th) {
+            failure = th;
+        }
+        try {
+            isRemoved |= viewWalWriterPool.releaseIdleUnpoolable();
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailurePreferringError(failure, th);
+        }
+        CairoException.rethrowCleanupFailure(failure);
+        return isRemoved;
     }
 
     public boolean releaseInactive() {
@@ -4242,6 +4271,10 @@ public class CairoEngine implements Closeable, WriterSource {
         this.walLocker = walLocker;
     }
 
+    public boolean shouldPoolWalWriter(TableToken tableToken) {
+        return true;
+    }
+
     public void signalClose() {
         closing = true;
 
@@ -4298,6 +4331,10 @@ public class CairoEngine implements Closeable, WriterSource {
 
     public void unlockTableName(TableToken tableToken) {
         tableNameRegistry.unlockTableName(tableToken);
+    }
+
+    public void unlockTableWriter(TableToken tableToken) {
+        writerPool.unlock(tableToken);
     }
 
     public void unlockWalPurgeJob() {
@@ -5628,8 +5665,8 @@ public class CairoEngine implements Closeable, WriterSource {
         final String newDirName;
         if (suppliedDir != null) {
             // Replica variant: adopt the primary's dir (and the tableId encoded in it) verbatim so both
-            // nodes converge on the same identity. The id generator is not consulted - replicated tables
-            // always take their id from the primary, never from the local generator.
+            // nodes converge on the same identity; the local table-id generator is floored to at least
+            // newTableId once validation and rename succeed below.
             try {
                 newTableId = TableUtils.getTableIdFromTableDir(suppliedDir);
             } catch (NumericException e) {
@@ -5732,6 +5769,9 @@ public class CairoEngine implements Closeable, WriterSource {
                 // unconditional because the swap's durability is. A crash before it leaves the old table live,
                 // with the new directory as a duplicate-name orphan.
                 TableUtils.fsyncDirDurable(ff, dst.of(root).$());
+                if (suppliedDir != null) {
+                    tableIdGenerator.ensureAtLeast(newTableId);
+                }
 
                 // Drop the old table and register the rebuilt directory in one durable step (one tables.d sync in
                 // logSwapTable), so a power loss cannot leave the old table dropped and the new one unregistered.
