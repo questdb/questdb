@@ -567,7 +567,7 @@ public final class MatViewBackfillValidator implements WalPreCommitValidator {
             // through and rely on the gate to have caught real backfills.
             return;
         }
-        final MatViewDefinition def = state.getViewDefinition();
+        final MatViewDefinition def = engine.syncMatViewDefinition(matViewToken, state);
         if (def == null) {
             return;
         }

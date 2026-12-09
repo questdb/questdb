@@ -1459,11 +1459,14 @@ public class MatViewBackfillValidatorTest extends AbstractCairoTest {
             final MatViewDefinition definition = state.getViewDefinition();
             Assert.assertFalse(engine.isBackfillableMatView(viewToken));
             Assert.assertFalse(engine.isMatViewBackfillOpening(viewToken));
-            state.setViewDefinition(definition.updateRefreshLimit(1));
+            final MatViewDefinition updated = definition.updateRefreshLimit(1);
+            engine.getDependentViewGraph().updateViewDefinition(viewToken, updated);
+            state.setViewDefinition(updated);
             try {
                 Assert.assertTrue(engine.isMatViewBackfillOpening(viewToken));
                 Assert.assertEquals(-1, state.getPendingRefreshLimitSeqTxnForTesting());
             } finally {
+                engine.getDependentViewGraph().updateViewDefinition(viewToken, definition);
                 state.setViewDefinition(definition);
             }
             Assert.assertFalse(engine.isMatViewBackfillOpening(viewToken));

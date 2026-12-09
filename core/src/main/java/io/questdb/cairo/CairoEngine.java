@@ -3460,8 +3460,8 @@ public class CairoEngine implements Closeable, WriterSource {
         if (state == null) {
             return false;
         }
-        final MatViewDefinition def = state.getViewDefinition();
-        return def != null && def.getRefreshLimitHoursOrMonths() != 0;
+        final MatViewDefinition def = syncMatViewDefinition(matViewToken, state);
+        return def.getRefreshLimitHoursOrMonths() != 0;
     }
 
     /**
@@ -3478,7 +3478,11 @@ public class CairoEngine implements Closeable, WriterSource {
             return false;
         }
         final MatViewState state = matViewStateStore.getViewState(matViewToken);
-        return state != null && state.isBackfillOpening();
+        if (state == null) {
+            return false;
+        }
+        syncMatViewDefinition(matViewToken, state);
+        return state.isBackfillOpening();
     }
 
     public boolean isClosing() {
@@ -4387,6 +4391,33 @@ public class CairoEngine implements Closeable, WriterSource {
 
     public void snapshotCreate(SqlExecutionCircuitBreaker circuitBreaker) throws SqlException {
         checkpointAgent.checkpointCreate(circuitBreaker, true, false);
+    }
+
+    /**
+     * Reconciles {@code state}'s cached {@link MatViewDefinition} against {@code dependentViewGraph}
+     * when they differ. After a role-promote Window P2 race where {@code ApplyWal2TableJob} applies
+     * an {@code ALTER MATERIALIZED VIEW} ({@code WalTxnType.SQL} or {@code WalTxnType.MAT_VIEW_DEFINITION})
+     * against {@code NoOpMatViewStateStore} before {@code ForwardingMatViewStateStore.swapDelegate(target)},
+     * {@code dependentViewGraph} holds the applied definition while {@code state.viewDefinition} remains
+     * stale even when {@code pendingRefreshWalSeqTxn == -1} (for example, {@code MAT_VIEW_DEFINITION} on
+     * promote or a transaction that replicates after {@code loadMatViewUnappliedWal()} returns early).
+     * <p>
+     * In steady state ({@code graphDef == stateDef}), this method performs one lock-free map lookup and a
+     * reference-equality check with zero allocation and zero calls to
+     * {@link MatViewStateStore#syncViewDefinition}. When they differ, updating {@code state.viewDefinition}
+     * via CAS publishes the newer definition before the caller uses it (preserving
+     * {@code MatViewRefreshJob.readFullRefreshDefinition()} and {@code findRefreshIntervals()} Dekker
+     * ordering) while leaving {@code pendingRefreshWalSeqTxn} intact so the next refresh still overlays
+     * {@code _mv.s}.
+     */
+    public @NotNull MatViewDefinition syncMatViewDefinition(@NotNull TableToken viewToken, @NotNull MatViewState state) {
+        final MatViewDefinition stateDef = state.getViewDefinition();
+        final MatViewDefinition graphDef = dependentViewGraph.getViewDefinition(viewToken);
+        if (graphDef != null && graphDef != stateDef) {
+            matViewStateStore.syncViewDefinition(viewToken, state, stateDef, graphDef);
+            return state.getViewDefinition();
+        }
+        return stateDef;
     }
 
     public boolean tryLockWalPurgeJob(long timeout, TimeUnit timeUnit) {

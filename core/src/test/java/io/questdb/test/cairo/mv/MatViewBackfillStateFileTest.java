@@ -34,6 +34,7 @@ import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.file.BlockFileReader;
 import io.questdb.cairo.file.BlockFileUtils;
 import io.questdb.cairo.mv.ForwardingMatViewStateStore;
+import io.questdb.cairo.mv.MatViewBackfillValidator;
 import io.questdb.cairo.mv.MatViewDefinition;
 import io.questdb.cairo.mv.MatViewRefreshJob;
 import io.questdb.cairo.mv.MatViewState;
@@ -81,6 +82,7 @@ import java.nio.file.Paths;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -4424,6 +4426,988 @@ public class MatViewBackfillStateFileTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testPromoteWindowP2BackfillLimitFortyEightHoursToOneHour() throws Exception {
+        // Window P2 limit shrink (48 HOURS -> 1 HOUR): backfill at now-2h must succeed under the applied 1 HOUR
+        // definition instead of failing with managedZoneRefusal under stale 48 HOURS, while pendingRefreshWalSeqTxn
+        // remains intact until the subsequent refresh runs.
+        assertMemoryLeak(() -> {
+            createBase("('a', 1.0, '2024-09-10T12:00'), ('a', 2.0, '2024-09-13T12:00')");
+            execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL DEFERRED AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 48 HOURS");
+            drainWalQueue();
+            setClock("2024-09-13T12:30:00");
+
+            demote();
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+
+            final MatViewStateStoreImpl target = new MatViewStateStoreImpl(engine);
+            engine.hydrateMatViewStateStore(target);
+            // Window P2: SQL applies against NoOpMatViewStateStore before swapDelegate(target).
+            drainWalQueue();
+            install(target);
+
+            final long pending = viewState().getPendingRefreshWalSeqTxn();
+            Assert.assertTrue(pending > 0);
+            Assert.assertEquals(1, engine.getDependentViewGraph().getViewDefinition(viewToken()).getRefreshLimitHoursOrMonths());
+
+            // 10:30 bucket [10:00, 11:00) is frozen under applied 1 HOUR (floor 11:00), managed under stale 48 HOURS.
+            insertBackfill("b", "2024-09-13T10:30:00");
+            Assert.assertEquals(1, viewState().getViewDefinition().getRefreshLimitHoursOrMonths());
+            Assert.assertEquals(pending, viewState().getPendingRefreshWalSeqTxn());
+
+            drainWalQueue();
+            assertStateFileRecords(ts("2024-09-13T12:00:00"), ts("2024-09-13T11:00:00"));
+
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            drainMatViewQueue(engine);
+            drainWalQueue();
+            Assert.assertEquals(-1, viewState().getPendingRefreshWalSeqTxn());
+            assertViewRows("""
+                    sym\tprice\tts
+                    b\t99.0\t2024-09-13T10:30:00.000000Z
+                    a\t2.0\t2024-09-13T12:00:00.000000Z
+                    """);
+
+            restartEngine((restarted, context) -> {
+                final MatViewState restartedState = restarted.getMatViewStateStore().getViewState(restarted.verifyTableName("price_1h"));
+                Assert.assertNotNull(restartedState);
+                Assert.assertEquals(ts("2024-09-13T12:00:00"), restartedState.getBackfillFrontier());
+                Assert.assertEquals(ts("2024-09-13T11:00:00"), restartedState.getBackfillBucketEnd());
+            });
+        });
+    }
+
+    @Test
+    public void testPromoteWindowP2BackfillLimitOneHourToFortyEightHours() throws Exception {
+        // Window P2 limit increase (1 HOUR -> 48 HOURS): managed-zone backfill at now-2h must be rejected with
+        // managedZoneRefusal without corrupting _mv.s, while a genuine frozen-zone backfill under 48 HOURS succeeds
+        // and survives REFRESH FULL and restart.
+        assertMemoryLeak(() -> {
+            createBase("('a', 1.0, '2024-09-10T12:00'), ('a', 2.0, '2024-09-13T12:00')");
+            execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL DEFERRED AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+            drainWalQueue();
+            setClock("2024-09-13T12:30:00");
+
+            demote();
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 48 HOURS");
+
+            final MatViewStateStoreImpl target = new MatViewStateStoreImpl(engine);
+            engine.hydrateMatViewStateStore(target);
+            // Window P2: SQL applies against NoOpMatViewStateStore before swapDelegate(target).
+            drainWalQueue();
+            install(target);
+
+            final long pending = viewState().getPendingRefreshWalSeqTxn();
+            Assert.assertTrue(pending > 0);
+            Assert.assertEquals(48, engine.getDependentViewGraph().getViewDefinition(viewToken()).getRefreshLimitHoursOrMonths());
+
+            try {
+                insertBackfill("b_bad", "2024-09-13T10:30:00");
+                Assert.fail("Managed-zone backfill at now-2h must fail under applied 48 HOURS limit");
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isManagedZoneRefusal());
+            }
+            Assert.assertEquals(48, viewState().getViewDefinition().getRefreshLimitHoursOrMonths());
+            Assert.assertEquals(pending, viewState().getPendingRefreshWalSeqTxn());
+            assertStateFileAbsentOrEmptyFrontier();
+
+            restartEngine((restarted, context) -> {
+                final MatViewState restartedState = restarted.getMatViewStateStore().getViewState(restarted.verifyTableName("price_1h"));
+                Assert.assertNotNull(restartedState);
+                Assert.assertEquals(Long.MIN_VALUE, restartedState.getBackfillFrontier());
+                Assert.assertEquals(Long.MIN_VALUE, restartedState.getBackfillBucketEnd());
+            });
+
+            // Genuine frozen-zone backfill under 48 HOURS (floor 2024-09-11T12:00) succeeds.
+            insertBackfill("b", "2024-09-10T18:00:00");
+            drainWalQueue();
+            assertStateFileRecords(ts("2024-09-12T19:00:00"), ts("2024-09-10T19:00:00"));
+
+            refreshFullBehindOldClock();
+            Assert.assertEquals(-1, viewState().getPendingRefreshWalSeqTxn());
+            assertViewRows("""
+                    sym\tprice\tts
+                    b\t99.0\t2024-09-10T18:00:00.000000Z
+                    a\t2.0\t2024-09-13T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testPromoteWindowP2BackfillLimitOneHourToZero() throws Exception {
+        // Window P2 limit removal (1 HOUR -> 0):
+        // 1. Entry-point gates (isBackfillableMatView and isMatViewBackfillOpening) sync to 0 and return false,
+        //    leaving pendingRefreshWalSeqTxn intact for the next refresh.
+        // 2. A pre-opened WalWriter that bypassed the entry-point gate hits MatViewBackfillValidator.precheck and
+        //    validate, syncing to 0 and throwing non-retriable schemaMismatch (managedZoneRefusal == false).
+        assertMemoryLeak(() -> {
+            createBase("('a', 1.0, '2024-09-10T12:00'), ('a', 2.0, '2024-09-13T12:00')");
+            execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL DEFERRED AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+            drainWalQueue();
+            setClock("2024-09-13T12:30:00");
+
+            // Case 1: gates sync before any validator call.
+            demote();
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 0 HOURS");
+            final MatViewStateStoreImpl target1 = new MatViewStateStoreImpl(engine);
+            engine.hydrateMatViewStateStore(target1);
+            drainWalQueue();
+            install(target1);
+
+            final long pending1 = viewState().getPendingRefreshWalSeqTxn();
+            Assert.assertTrue(pending1 > 0);
+            Assert.assertEquals(0, engine.getDependentViewGraph().getViewDefinition(viewToken()).getRefreshLimitHoursOrMonths());
+            assertQuery("SELECT refresh_limit FROM materialized_views() WHERE view_name = 'price_1h'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            refresh_limit
+                            0
+                            """);
+
+            Assert.assertFalse(engine.isBackfillableMatView(viewToken()));
+            Assert.assertFalse(engine.isMatViewBackfillOpening(viewToken()));
+            Assert.assertEquals(0, viewState().getViewDefinition().getRefreshLimitHoursOrMonths());
+            Assert.assertEquals(pending1, viewState().getPendingRefreshWalSeqTxn());
+            assertExceptionNoLeakCheck("INSERT INTO price_1h VALUES ('b', 99.0, '2024-09-13T10:30:00')", 12, "cannot modify materialized view");
+
+            // Case 2: pre-opened WalWriter hits checkBackfill directly without calling isBackfillableMatView first.
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+            drainWalQueue();
+            try (WalWriter writer = engine.getWalWriter(viewToken())) {
+                demote();
+                execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 0 HOURS");
+                final MatViewStateStoreImpl target2 = new MatViewStateStoreImpl(engine);
+                engine.hydrateMatViewStateStore(target2);
+                drainWalQueue();
+                install(target2);
+
+                final long pending2 = viewState().getPendingRefreshWalSeqTxn();
+                Assert.assertTrue(pending2 > 0);
+                // Confirm state is still stale before validator runs.
+                Assert.assertEquals(1, viewState().getViewDefinition().getRefreshLimitHoursOrMonths());
+
+                appendViewRow(writer, "b", "2024-09-13T10:30:00");
+                try {
+                    writer.validateUncommittedUserRows();
+                    Assert.fail("precheck must reject backfill after Window P2 1 HOUR -> 0");
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.isSchemaMismatch());
+                    Assert.assertFalse(e.isManagedZoneRefusal());
+                }
+                Assert.assertEquals(0, viewState().getViewDefinition().getRefreshLimitHoursOrMonths());
+                Assert.assertEquals(pending2, viewState().getPendingRefreshWalSeqTxn());
+
+                try {
+                    writer.commit();
+                    Assert.fail("validate must reject backfill after Window P2 1 HOUR -> 0");
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.isSchemaMismatch());
+                    Assert.assertFalse(e.isManagedZoneRefusal());
+                }
+                writer.rollback();
+            }
+
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            drainMatViewQueue(engine);
+            drainWalQueue();
+            Assert.assertEquals(-1, viewState().getPendingRefreshWalSeqTxn());
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t1.0\t2024-09-10T12:00:00.000000Z
+                    a\t2.0\t2024-09-13T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testPromoteWindowP2BackfillLimitZeroToOneHour() throws Exception {
+        // Window P2 limit addition (0 -> 1 HOUR):
+        // 1. Calling isMatViewBackfillOpening first syncs state.viewDefinition and returns true.
+        // 2. Calling isBackfillableMatView first in a separate Window P2 cycle also syncs and returns true.
+        // 3. Backfill succeeds before any refresh and survives REFRESH FULL and restart.
+        assertMemoryLeak(() -> {
+            createBase("('a', 1.0, '2024-09-10T12:00'), ('a', 2.0, '2024-09-13T12:00')");
+            execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL DEFERRED AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            drainWalQueue();
+            setClock("2024-09-13T12:30:00");
+
+            // Cycle 1: exercise isMatViewBackfillOpening BEFORE isBackfillableMatView.
+            demote();
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+            final MatViewStateStoreImpl target1 = new MatViewStateStoreImpl(engine);
+            engine.hydrateMatViewStateStore(target1);
+            drainWalQueue();
+            install(target1);
+
+            final long pending1 = viewState().getPendingRefreshWalSeqTxn();
+            Assert.assertTrue(pending1 > 0);
+            Assert.assertEquals(0, viewState().getViewDefinition().getRefreshLimitHoursOrMonths());
+            Assert.assertTrue(engine.isMatViewBackfillOpening(viewToken()));
+            Assert.assertEquals(1, viewState().getViewDefinition().getRefreshLimitHoursOrMonths());
+            Assert.assertEquals(pending1, viewState().getPendingRefreshWalSeqTxn());
+            Assert.assertTrue(engine.isBackfillableMatView(viewToken()));
+
+            // Cycle 2: exercise isBackfillableMatView BEFORE isMatViewBackfillOpening on a fresh Window P2 0 -> 1 HOUR.
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 0 HOURS");
+            drainWalQueue();
+            demote();
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+            final MatViewStateStoreImpl target2 = new MatViewStateStoreImpl(engine);
+            engine.hydrateMatViewStateStore(target2);
+            drainWalQueue();
+            install(target2);
+
+            final long pending2 = viewState().getPendingRefreshWalSeqTxn();
+            Assert.assertTrue(pending2 > 0);
+            Assert.assertEquals(0, viewState().getViewDefinition().getRefreshLimitHoursOrMonths());
+            Assert.assertTrue(engine.isBackfillableMatView(viewToken()));
+            Assert.assertEquals(1, viewState().getViewDefinition().getRefreshLimitHoursOrMonths());
+            Assert.assertEquals(pending2, viewState().getPendingRefreshWalSeqTxn());
+
+            insertBackfill("b", "2024-09-13T10:30:00");
+            drainWalQueue();
+            assertStateFileRecords(ts("2024-09-13T12:00:00"), ts("2024-09-13T11:00:00"));
+
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            drainMatViewQueue(engine);
+            drainWalQueue();
+            Assert.assertEquals(-1, viewState().getPendingRefreshWalSeqTxn());
+            assertViewRows("""
+                    sym\tprice\tts
+                    b\t99.0\t2024-09-13T10:30:00.000000Z
+                    a\t2.0\t2024-09-13T12:00:00.000000Z
+                    """);
+
+            restartEngine((restarted, context) -> {
+                final MatViewState restartedState = restarted.getMatViewStateStore().getViewState(restarted.verifyTableName("price_1h"));
+                Assert.assertNotNull(restartedState);
+                Assert.assertEquals(ts("2024-09-13T12:00:00"), restartedState.getBackfillFrontier());
+                Assert.assertEquals(ts("2024-09-13T11:00:00"), restartedState.getBackfillBucketEnd());
+            });
+        });
+    }
+
+    @Test
+    public void testPromoteWindowP2BackfillMonthsPeriodModesAndPrePromoteStateOverlay() throws Exception {
+        // Covers:
+        // 1. MONTHS limit transition (1 HOUR -> 2 MONTHS -> 0) on a TIMER view in Window P2.
+        // 2. PERIOD length transition (non-period -> PERIOD (LENGTH 1d)) on an invalid view in Window P2.
+        // 3. Pre-promote backfill applied in Window P2: syncing viewDefinition on a subsequent backfill check leaves
+        //    pendingRefreshWalSeqTxn intact so the later REFRESH FULL overlays _mv.s and keeps the pre-promote backfill.
+        assertMemoryLeak(() -> {
+            createBase("('a', 1.0, '2024-07-01T12:00'), ('a', 2.0, '2024-09-13T12:00')");
+            execute("CREATE MATERIALIZED VIEW price_1h REFRESH EVERY 1h DEFERRED START '2024-09-13T00:00:00.000000Z' AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+            drainWalQueue();
+            setClock("2024-09-13T12:30:00");
+
+            // 1. 1 HOUR -> 2 MONTHS in Window P2: row at 2024-09-01 is managed under 2 MONTHS, frozen under stale 1 HOUR.
+            demote();
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 2 MONTHS");
+            final MatViewStateStoreImpl target1 = new MatViewStateStoreImpl(engine);
+            engine.hydrateMatViewStateStore(target1);
+            drainWalQueue();
+            install(target1);
+
+            try {
+                insertBackfill("b_bad", "2024-09-01T10:30:00");
+                Assert.fail("Row inside 2 MONTHS managed zone must be rejected");
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isManagedZoneRefusal());
+            }
+            Assert.assertEquals(-2, viewState().getViewDefinition().getRefreshLimitHoursOrMonths());
+
+            // 2 MONTHS -> 0 in Window P2: gates reject.
+            demote();
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 0 HOURS");
+            final MatViewStateStoreImpl target2 = new MatViewStateStoreImpl(engine);
+            engine.hydrateMatViewStateStore(target2);
+            drainWalQueue();
+            install(target2);
+            Assert.assertFalse(engine.isBackfillableMatView(viewToken()));
+            Assert.assertEquals(0, viewState().getViewDefinition().getRefreshLimitHoursOrMonths());
+
+            // 2. Invalid view + Window P2 adding PERIOD (LENGTH 1d) with 1 HOUR limit:
+            //    row at 2024-09-13T10:30 is inside the 1d period [2024-09-13T00:00, 2024-09-14T00:00) and must be refused.
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH MANUAL");
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+            drainWalQueue();
+            engine.getMatViewStateStore().enqueueInvalidate(viewToken(), "test invalidation");
+            drainMatViewQueue(engine);
+            drainWalQueue();
+            Assert.assertTrue(viewState().isInvalid());
+
+            demote();
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH MANUAL PERIOD (LENGTH 1d)");
+            final MatViewStateStoreImpl target3 = new MatViewStateStoreImpl(engine);
+            engine.hydrateMatViewStateStore(target3);
+            drainWalQueue();
+            install(target3);
+            Assert.assertTrue(viewState().isInvalid());
+
+            try {
+                insertBackfill("b_period", "2024-09-13T10:30:00");
+                Assert.fail("Row inside applied PERIOD (LENGTH 1d) must be refused");
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isManagedZoneRefusal());
+            }
+            Assert.assertEquals(1, viewState().getViewDefinition().getPeriodLength());
+            Assert.assertEquals('d', viewState().getViewDefinition().getPeriodLengthUnit());
+
+            // 3. Pre-promote backfill applied in Window P2 alongside a limit change:
+            //    syncing on a post-promote gate/backfill check must NOT clear pendingRefreshWalSeqTxn so REFRESH FULL
+            //    overlays _mv.s and preserves the pre-promote backfill when clock moves back.
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH MANUAL");
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 48 HOURS");
+            drainWalQueue();
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            drainMatViewQueue(engine);
+            drainWalQueue();
+            Assert.assertFalse(viewState().isInvalid());
+
+            try (WalWriter writer = engine.getWalWriter(viewToken())) {
+                demote();
+                execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 48 HOURS");
+                appendViewRow(writer, "b_pre", "2024-09-10T18:00:00");
+                writer.commit();
+            }
+            final MatViewStateStoreImpl target4 = new MatViewStateStoreImpl(engine);
+            engine.hydrateMatViewStateStore(target4);
+            drainWalQueue();
+            install(target4);
+
+            final long pending4 = viewState().getPendingRefreshWalSeqTxn();
+            Assert.assertTrue(pending4 > 0);
+            Assert.assertEquals(Long.MIN_VALUE, viewState().getBackfillFrontier());
+            // Backfill gate syncs viewDefinition, yet leaves pendingRefreshWalSeqTxn intact.
+            Assert.assertTrue(engine.isBackfillableMatView(viewToken()));
+            Assert.assertEquals(pending4, viewState().getPendingRefreshWalSeqTxn());
+
+            // Move clock back behind b_pre's anchor and run FULL refresh: overlay of _mv.s keeps b_pre!
+            setClock("2024-09-11T12:00:00");
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            drainMatViewQueue(engine);
+            drainWalQueue();
+            Assert.assertEquals(-1, viewState().getPendingRefreshWalSeqTxn());
+            Assert.assertEquals(ts("2024-09-12T19:00:00"), viewState().getBackfillFrontier());
+            assertViewRows("""
+                    sym\tprice\tts
+                    b_pre\t99.0\t2024-09-10T18:00:00.000000Z
+                    a\t2.0\t2024-09-13T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testPromoteWindowP2BackfillWithBaseMatViewDefinition() throws Exception {
+        // Window P2 WalTxnType.MAT_VIEW_DEFINITION (ALTER ... WITH BASE base_new AS ...):
+        // loadMatViewUnappliedWal ignores MAT_VIEW_DEFINITION on promote, leaving pendingRefreshWalSeqTxn == -1.
+        // Backfill validation must still sync state.viewDefinition to base_new (even on a pre-opened WalWriter with a
+        // warm cachedBaseToken == base_price, and even after base_price is dropped so stale def0 would fall back to
+        // wall-clock now), rejecting managed-zone rows for base_new without corrupting _mv.s.
+        assertMemoryLeak(() -> {
+            createBase("('a', 1.0, '2024-09-13T12:00')");
+            execute("CREATE TABLE base_new (sym SYMBOL, price DOUBLE, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base_new VALUES ('n', 5.0, '2024-09-10T12:00')");
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL DEFERRED AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+            drainWalQueue();
+            setClock("2024-09-13T12:30:00");
+
+            // Subcase A: pre-opened WalWriter warmed on base_price, then Window P2 switches base to base_new.
+            try (WalWriter writer = engine.getWalWriter(viewToken())) {
+                // Warm cachedBaseToken == base_price with a valid frozen-zone row far in the past.
+                appendViewRow(writer, "b0", "2024-09-09T10:30:00");
+                writer.commit();
+                drainWalQueue();
+                assertStateFileRecords(ts("2024-09-09T12:00:00"), ts("2024-09-09T11:00:00"));
+
+                execute("ALTER MATERIALIZED VIEW price_1h WITH BASE base_new AS (SELECT sym, last(price) AS price, ts FROM base_new SAMPLE BY 1h)");
+                demote();
+                final MatViewStateStoreImpl target = new MatViewStateStoreImpl(engine);
+                engine.hydrateMatViewStateStore(target);
+                Assert.assertEquals(-1, target.getViewState(viewToken()).getPendingRefreshWalSeqTxn());
+                drainWalQueue();
+                install(target);
+
+                // State is stale on base_price with pendingRefreshWalSeqTxn == -1; graph holds base_new.
+                Assert.assertEquals("base_price", viewState().getViewDefinition().getBaseTableName());
+                Assert.assertEquals("base_new", engine.getDependentViewGraph().getViewDefinition(viewToken()).getBaseTableName());
+                Assert.assertEquals(-1, viewState().getPendingRefreshWalSeqTxn());
+
+                // 2024-09-13T10:30 is frozen under stale base_price (max 09-13T12:00), but 3 days inside managed zone
+                // under applied base_new (max 09-10T12:00 -> floor 09-10T11:00).
+                appendViewRow(writer, "b_bad", "2024-09-13T10:30:00");
+                try {
+                    writer.commit();
+                    Assert.fail("Managed-zone backfill under applied base_new must be rejected");
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.isManagedZoneRefusal());
+                }
+                writer.rollback();
+
+                Assert.assertEquals("base_new", viewState().getViewDefinition().getBaseTableName());
+                // _mv.s must remain at b0's frontier, uncorrupted by b_bad.
+                assertStateFileRecords(ts("2024-09-09T12:00:00"), ts("2024-09-09T11:00:00"));
+
+                // Genuine frozen-zone row for base_new (2024-09-10T10:30 -> bucket end 11:00 <= floor 11:00) succeeds.
+                appendViewRow(writer, "b_ok", "2024-09-10T10:30:00");
+                writer.commit();
+            }
+            drainWalQueue();
+            assertStateFileRecords(ts("2024-09-10T12:00:00"), ts("2024-09-10T11:00:00"));
+
+            restartEngine((restarted, context) -> {
+                final MatViewState restartedState = restarted.getMatViewStateStore().getViewState(restarted.verifyTableName("price_1h"));
+                Assert.assertNotNull(restartedState);
+                Assert.assertEquals(ts("2024-09-10T12:00:00"), restartedState.getBackfillFrontier());
+                Assert.assertEquals(ts("2024-09-10T11:00:00"), restartedState.getBackfillBucketEnd());
+            });
+
+            // Subcase B: Window P2 switches base_new -> base_third AND drops base_new before backfill runs,
+            // so stale def0 would have fallen back to wall-clock now (2024-09-13T12:30).
+            execute("CREATE TABLE base_third (sym SYMBOL, price DOUBLE, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base_third VALUES ('t', 7.0, '2024-09-10T12:00')");
+            drainWalQueue();
+
+            execute("ALTER MATERIALIZED VIEW price_1h WITH BASE base_third AS (SELECT sym, last(price) AS price, ts FROM base_third SAMPLE BY 1h)");
+            demote();
+            final MatViewStateStoreImpl target2 = new MatViewStateStoreImpl(engine);
+            engine.hydrateMatViewStateStore(target2);
+            drainWalQueue();
+            execute("DROP TABLE base_new");
+            drainWalQueue();
+            install(target2);
+
+            Assert.assertEquals("base_new", viewState().getViewDefinition().getBaseTableName());
+            Assert.assertEquals(-1, viewState().getPendingRefreshWalSeqTxn());
+            try {
+                insertBackfill("b_bad2", "2024-09-13T10:30:00");
+                Assert.fail("Managed-zone backfill under base_third must be rejected even after old base was dropped");
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isManagedZoneRefusal());
+            }
+            Assert.assertEquals("base_third", viewState().getViewDefinition().getBaseTableName());
+            assertStateFileRecords(ts("2024-09-10T12:00:00"), ts("2024-09-10T11:00:00"));
+        });
+    }
+
+    @Test
+    public void testPromoteWindowP2DekkerOrderingWithFullRefresh() throws Exception {
+        // Verifies Dekker ordering between MatViewBackfillValidator.checkBackfill (with syncMatViewDefinition) and
+        // MatViewRefreshJob.readFullRefreshDefinition across a Window P2 0 -> 1 HOUR transition:
+        // Part A1: FULL publishes RUNNING_REFRESH_FLOOR_ALL_ROWS before checkBackfill reads it -> backfill is refused
+        //          with managedZoneRefusal, and FULL re-reads 1 HOUR and skips truncate.
+        // Part A2: checkBackfill syncs 0 -> 1 HOUR and pauses in onBackfillCheckedForTesting before FULL enters
+        //          readFullRefreshDefinition -> FULL sees 1 HOUR, skips truncate, and never deletes an accepted row.
+        // Part B:  Multi-round CyclicBarrier race between checkBackfill and MatViewRefreshJob (reconcilePendingRefreshWal
+        //          -> readFullRefreshDefinition -> FULL) across Window P2 0 -> 1 HOUR (pendingRefreshWalSeqTxn > -1).
+        assertMemoryLeak(() -> {
+            createBase("('a', 1.0, '2024-09-10T12:00'), ('a', 2.0, '2024-09-13T12:00')");
+            execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL DEFERRED AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            drainWalQueue();
+            setClock("2024-09-13T12:30:00");
+
+            // Part A1: late-applied SQL (pendingRefreshWalSeqTxn == -1) so FULL runs readFullRefreshDefinition directly
+            // with stale viewDefinition == 0 while dependentViewGraph holds 1 HOUR.
+            demote();
+            final MatViewStateStoreImpl targetA1 = new MatViewStateStoreImpl(engine);
+            engine.hydrateMatViewStateStore(targetA1);
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+            drainWalQueue();
+            install(targetA1);
+            Assert.assertEquals(-1, viewState().getPendingRefreshWalSeqTxn());
+            Assert.assertEquals(0, viewState().getViewDefinition().getRefreshLimitHoursOrMonths());
+
+            final CountDownLatch floorPublished = new CountDownLatch(1);
+            final CountDownLatch backfillDone = new CountDownLatch(1);
+            final AtomicReference<Throwable> refreshErrorA1 = new AtomicReference<>();
+            final AtomicInteger allRowsPublicationsA1 = new AtomicInteger();
+
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            try (MatViewRefreshJob job = new MatViewRefreshJob(engine, 0)) {
+                job.setOnAllRowsRunningRefreshFloorPublishedForTesting(() -> {
+                    allRowsPublicationsA1.incrementAndGet();
+                    floorPublished.countDown();
+                    try {
+                        Assert.assertTrue("timed out waiting for backfill", backfillDone.await(30, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(e);
+                    }
+                });
+                final Thread refreshThread = new Thread(() -> {
+                    try {
+                        while (job.run()) {
+                            // drain refresh
+                        }
+                    } catch (Throwable th) {
+                        refreshErrorA1.set(th);
+                    } finally {
+                        floorPublished.countDown();
+                        Path.clearThreadLocals();
+                    }
+                });
+                refreshThread.start();
+                try {
+                    Assert.assertTrue("timed out waiting for all-rows floor", floorPublished.await(30, TimeUnit.SECONDS));
+                    try (WalWriter writer = engine.getWalWriter(viewToken())) {
+                        appendViewRow(writer, "b_refused", "2024-09-13T10:30:00");
+                        try {
+                            writer.commit();
+                            Assert.fail("Backfill must be refused while RUNNING_REFRESH_FLOOR_ALL_ROWS is published");
+                        } catch (CairoException e) {
+                            Assert.assertTrue(e.isManagedZoneRefusal());
+                        }
+                        writer.rollback();
+                    } finally {
+                        backfillDone.countDown();
+                    }
+                    refreshThread.join(30_000);
+                    Assert.assertFalse("refresh thread still alive", refreshThread.isAlive());
+                } finally {
+                    backfillDone.countDown();
+                    refreshThread.join(30_000);
+                }
+            }
+            if (refreshErrorA1.get() != null) {
+                throw new AssertionError("Part A1 refresh failed", refreshErrorA1.get());
+            }
+            Assert.assertEquals(1, allRowsPublicationsA1.get());
+            Assert.assertEquals(1, viewState().getViewDefinition().getRefreshLimitHoursOrMonths());
+            drainWalQueue();
+            // FULL re-read 1 HOUR, skipped truncate, and populated only the managed bucket (12:00), not 09-10T12:00.
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t2.0\t2024-09-13T12:00:00.000000Z
+                    """);
+
+            // Part A2: checkBackfill syncs 0 -> 1 HOUR and pauses at onBackfillCheckedForTesting before FULL runs
+            // readFullRefreshDefinition. FULL observes 1 HOUR immediately (0 all-rows floor publications), pauses
+            // before publishing its own floor, backfill records acceptedBackfillFrontier and completes, then FULL
+            // folds acceptedBackfillFrontier and keeps the accepted backfill row.
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 0 HOURS");
+            drainWalQueue();
+            demote();
+            final MatViewStateStoreImpl targetA2 = new MatViewStateStoreImpl(engine);
+            engine.hydrateMatViewStateStore(targetA2);
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+            drainWalQueue();
+            install(targetA2);
+            Assert.assertEquals(-1, viewState().getPendingRefreshWalSeqTxn());
+            Assert.assertEquals(0, viewState().getViewDefinition().getRefreshLimitHoursOrMonths());
+
+            final CountDownLatch backfillChecked = new CountDownLatch(1);
+            final CountDownLatch refreshAtFloorPublish = new CountDownLatch(1);
+            final CountDownLatch releaseBackfill = new CountDownLatch(1);
+            final CountDownLatch releaseRefresh = new CountDownLatch(1);
+            final AtomicInteger allRowsPublicationsA2 = new AtomicInteger();
+            final AtomicReference<Throwable> refreshErrorA2 = new AtomicReference<>();
+            final AtomicReference<Throwable> backfillErrorA2 = new AtomicReference<>();
+
+            try (MatViewRefreshJob job = new MatViewRefreshJob(engine, 0)) {
+                job.setOnAllRowsRunningRefreshFloorPublishedForTesting(allRowsPublicationsA2::incrementAndGet);
+                job.setOnBeforeRunningRefreshFloorPublishForTesting(() -> {
+                    refreshAtFloorPublish.countDown();
+                    try {
+                        Assert.assertTrue("timed out waiting to release refresh", releaseRefresh.await(30, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(e);
+                    }
+                });
+
+                final Thread backfillThread = new Thread(() -> {
+                    try (WalWriter writer = engine.getWalWriter(viewToken())) {
+                        final MatViewBackfillValidator validator = new MatViewBackfillValidator(engine, viewToken());
+                        validator.setOnBackfillCheckedForTesting(() -> {
+                            backfillChecked.countDown();
+                            try {
+                                Assert.assertTrue("timed out waiting to release backfill", releaseBackfill.await(30, TimeUnit.SECONDS));
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new AssertionError(e);
+                            }
+                        });
+                        writer.setPreCommitValidator(validator);
+                        appendViewRow(writer, "b_kept", "2024-09-13T10:30:00");
+                        writer.commit();
+                    } catch (Throwable th) {
+                        backfillErrorA2.set(th);
+                    } finally {
+                        backfillChecked.countDown();
+                        Path.clearThreadLocals();
+                    }
+                });
+
+                final Thread refreshThread = new Thread(() -> {
+                    try {
+                        while (job.run()) {
+                            // drain refresh
+                        }
+                    } catch (Throwable th) {
+                        refreshErrorA2.set(th);
+                    } finally {
+                        refreshAtFloorPublish.countDown();
+                        Path.clearThreadLocals();
+                    }
+                });
+
+                backfillThread.start();
+                try {
+                    Assert.assertTrue("timed out waiting for backfill check", backfillChecked.await(30, TimeUnit.SECONDS));
+                    // Backfill already CAS-synced viewDefinition to 1 HOUR.
+                    Assert.assertEquals(1, viewState().getViewDefinition().getRefreshLimitHoursOrMonths());
+                    execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+                    refreshThread.start();
+                    Assert.assertTrue("timed out waiting for refresh before floor publish", refreshAtFloorPublish.await(30, TimeUnit.SECONDS));
+                    // Let backfill record acceptedBackfillFrontier and commit before FULL publishes its floor.
+                    releaseBackfill.countDown();
+                    backfillThread.join(30_000);
+                    Assert.assertFalse("backfill thread still alive", backfillThread.isAlive());
+                    releaseRefresh.countDown();
+                    refreshThread.join(30_000);
+                    Assert.assertFalse("refresh thread still alive", refreshThread.isAlive());
+                } finally {
+                    releaseBackfill.countDown();
+                    releaseRefresh.countDown();
+                    backfillThread.join(30_000);
+                    refreshThread.join(30_000);
+                }
+            }
+            if (backfillErrorA2.get() != null) {
+                throw new AssertionError("Part A2 backfill failed", backfillErrorA2.get());
+            }
+            if (refreshErrorA2.get() != null) {
+                throw new AssertionError("Part A2 refresh failed", refreshErrorA2.get());
+            }
+            Assert.assertEquals(0, allRowsPublicationsA2.get());
+            drainWalQueue();
+            assertViewRows("""
+                    sym\tprice\tts
+                    b_kept\t99.0\t2024-09-13T10:30:00.000000Z
+                    a\t2.0\t2024-09-13T12:00:00.000000Z
+                    """);
+
+            // Part B: Multi-round CyclicBarrier race between checkBackfill (syncMatViewDefinition) and
+            // MatViewRefreshJob (reconcilePendingRefreshWal -> readFullRefreshDefinition -> FULL) across Window P2
+            // 0 -> 1 HOUR (pendingRefreshWalSeqTxn > -1). Every accepted backfill must survive FULL, and any refusal
+            // must be managedZoneRefusal (never schemaMismatch).
+            for (int round = 0; round < 5; round++) {
+                execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 0 HOURS");
+                drainWalQueue();
+                execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+                drainMatViewQueue(engine);
+                drainWalQueue();
+
+                demote();
+                execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+                final MatViewStateStoreImpl target = new MatViewStateStoreImpl(engine);
+                engine.hydrateMatViewStateStore(target);
+                drainWalQueue();
+                install(target);
+                Assert.assertTrue(viewState().getPendingRefreshWalSeqTxn() > 0);
+                Assert.assertEquals(0, viewState().getViewDefinition().getRefreshLimitHoursOrMonths());
+
+                final String sym = "r" + round;
+                final CyclicBarrier barrier = new CyclicBarrier(2);
+                final AtomicBoolean accepted = new AtomicBoolean();
+                final AtomicReference<Throwable> t1Err = new AtomicReference<>();
+                final AtomicReference<Throwable> t2Err = new AtomicReference<>();
+
+                execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+                try (MatViewRefreshJob job = new MatViewRefreshJob(engine, 0)) {
+                    final Thread refreshThread = new Thread(() -> {
+                        try {
+                            barrier.await(30, TimeUnit.SECONDS);
+                            while (job.run()) {
+                                // drain refresh
+                            }
+                        } catch (Throwable th) {
+                            t1Err.set(th);
+                        } finally {
+                            Path.clearThreadLocals();
+                        }
+                    });
+                    final Thread backfillThread = new Thread(() -> {
+                        try (WalWriter writer = engine.getWalWriter(viewToken())) {
+                            appendViewRow(writer, sym, "2024-09-13T10:30:00");
+                            barrier.await(30, TimeUnit.SECONDS);
+                            try {
+                                writer.commit();
+                                accepted.set(true);
+                            } catch (CairoException e) {
+                                Assert.assertTrue("Expected managedZoneRefusal, got: " + e.getMessage(), e.isManagedZoneRefusal());
+                                Assert.assertFalse(e.isSchemaMismatch());
+                                writer.rollback();
+                            }
+                        } catch (Throwable th) {
+                            t2Err.set(th);
+                        } finally {
+                            Path.clearThreadLocals();
+                        }
+                    });
+                    refreshThread.start();
+                    backfillThread.start();
+                    refreshThread.join(30_000);
+                    backfillThread.join(30_000);
+                    Assert.assertFalse("refresh thread alive in round " + round, refreshThread.isAlive());
+                    Assert.assertFalse("backfill thread alive in round " + round, backfillThread.isAlive());
+                }
+                if (t1Err.get() != null) {
+                    throw new AssertionError("Part B refresh failed in round " + round, t1Err.get());
+                }
+                if (t2Err.get() != null) {
+                    throw new AssertionError("Part B backfill failed in round " + round, t2Err.get());
+                }
+                drainWalQueue();
+                Assert.assertEquals(1, viewState().getViewDefinition().getRefreshLimitHoursOrMonths());
+                Assert.assertEquals(-1, viewState().getPendingRefreshWalSeqTxn());
+                if (accepted.get()) {
+                    assertQuery("SELECT count() FROM price_1h WHERE sym = '" + sym + "'").noLeakCheck().noRandomAccess().expectSize().returns("""
+                            count
+                            1
+                            """);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testPromoteWindowP2LateAppliedSqlWithNoPendingRefreshWal() throws Exception {
+        // When a SQL ALTER arrives and applies in Window P2 AFTER loadMatViewUnappliedWal returned early (no unapplied
+        // WAL existed during hydration), pendingRefreshWalSeqTxn == -1 yet state.viewDefinition is stale.
+        // All four REFRESH LIMIT transitions must still sync accurately on gates and validator.
+        assertMemoryLeak(() -> {
+            createBase("('a', 1.0, '2024-09-10T12:00'), ('a', 2.0, '2024-09-13T12:00')");
+            execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL DEFERRED AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+            drainWalQueue();
+            setClock("2024-09-13T12:30:00");
+
+            // 1. 1 HOUR -> 0 with pendingRefreshWalSeqTxn == -1.
+            demote();
+            final MatViewStateStoreImpl t1 = new MatViewStateStoreImpl(engine);
+            engine.hydrateMatViewStateStore(t1);
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 0 HOURS");
+            drainWalQueue();
+            install(t1);
+            Assert.assertEquals(-1, viewState().getPendingRefreshWalSeqTxn());
+            Assert.assertFalse(engine.isBackfillableMatView(viewToken()));
+            Assert.assertFalse(engine.isMatViewBackfillOpening(viewToken()));
+            Assert.assertEquals(0, viewState().getViewDefinition().getRefreshLimitHoursOrMonths());
+
+            // 2. 0 -> 1 HOUR with pendingRefreshWalSeqTxn == -1.
+            demote();
+            final MatViewStateStoreImpl t2 = new MatViewStateStoreImpl(engine);
+            engine.hydrateMatViewStateStore(t2);
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+            drainWalQueue();
+            install(t2);
+            Assert.assertEquals(-1, viewState().getPendingRefreshWalSeqTxn());
+            Assert.assertTrue(engine.isMatViewBackfillOpening(viewToken()));
+            Assert.assertTrue(engine.isBackfillableMatView(viewToken()));
+            Assert.assertEquals(1, viewState().getViewDefinition().getRefreshLimitHoursOrMonths());
+
+            // 3. 1 HOUR -> 48 HOURS with pendingRefreshWalSeqTxn == -1.
+            demote();
+            final MatViewStateStoreImpl t3 = new MatViewStateStoreImpl(engine);
+            engine.hydrateMatViewStateStore(t3);
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 48 HOURS");
+            drainWalQueue();
+            install(t3);
+            Assert.assertEquals(-1, viewState().getPendingRefreshWalSeqTxn());
+            try {
+                insertBackfill("b_bad", "2024-09-13T10:30:00");
+                Assert.fail("Managed-zone backfill must be rejected under late-applied 48 HOURS");
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isManagedZoneRefusal());
+            }
+            Assert.assertEquals(48, viewState().getViewDefinition().getRefreshLimitHoursOrMonths());
+            assertStateFileAbsentOrEmptyFrontier();
+
+            // 4. 48 HOURS -> 1 HOUR with pendingRefreshWalSeqTxn == -1.
+            demote();
+            final MatViewStateStoreImpl t4 = new MatViewStateStoreImpl(engine);
+            engine.hydrateMatViewStateStore(t4);
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+            drainWalQueue();
+            install(t4);
+            Assert.assertEquals(-1, viewState().getPendingRefreshWalSeqTxn());
+            insertBackfill("b_ok", "2024-09-13T10:30:00");
+            drainWalQueue();
+            Assert.assertEquals(1, viewState().getViewDefinition().getRefreshLimitHoursOrMonths());
+            assertStateFileRecords(ts("2024-09-13T12:00:00"), ts("2024-09-13T11:00:00"));
+        });
+    }
+
+    @Test
+    public void testSyncMatViewDefinitionCallCountAndEdgeCases() throws Exception {
+        // Verifies:
+        // 1. Steady-state backfill gates, precheck, and commits perform 0 syncViewDefinition calls.
+        // 2. Window P2 SQL drift and MAT_VIEW_DEFINITION drift each trigger exactly 1 syncViewDefinition call on the
+        //    first backfill check, followed by 0 calls on subsequent steady-state checks and commits.
+        // 3. Window P2 with SQL still unapplied (graphDef == stateDef) triggers 0 syncViewDefinition calls.
+        // 4. Edge cases: demoted NoOp store (state == null), non-mat-view token, and wall-clock mode enabled.
+        assertMemoryLeak(() -> {
+            createBase("('a', 1.0, '2024-09-10T12:00'), ('a', 2.0, '2024-09-13T12:00')");
+            execute("CREATE TABLE base_alt (sym SYMBOL, price DOUBLE, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base_alt VALUES ('x', 5.0, '2024-09-13T12:00')");
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL DEFERRED AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+            drainWalQueue();
+            setClock("2024-09-13T12:30:00");
+
+            final AtomicInteger syncCalls = new AtomicInteger();
+            final MatViewStateStoreImpl inner = new MatViewStateStoreImpl(engine);
+            engine.hydrateMatViewStateStore(inner);
+            final ForwardingMatViewStateStore countingDelegate = new ForwardingMatViewStateStore(inner) {
+                @Override
+                public void syncViewDefinition(
+                        TableToken matViewToken,
+                        MatViewState state,
+                        MatViewDefinition expected,
+                        MatViewDefinition updated
+                ) {
+                    syncCalls.incrementAndGet();
+                    super.syncViewDefinition(matViewToken, state, expected, updated);
+                }
+            };
+            install(countingDelegate);
+
+            // 1. Steady-state: 0 syncViewDefinition calls across gates, INSERT, precheck, and multiple WalWriter commits.
+            Assert.assertTrue(engine.isBackfillableMatView(viewToken()));
+            Assert.assertTrue(engine.isMatViewBackfillOpening(viewToken()));
+            insertBackfill("b1", "2024-09-13T10:10:00");
+            try (WalWriter writer = engine.getWalWriter(viewToken())) {
+                appendViewRow(writer, "b2", "2024-09-13T10:15:00");
+                writer.validateUncommittedUserRows();
+                writer.commit();
+                appendViewRow(writer, "b3", "2024-09-13T10:20:00");
+                writer.validateUncommittedUserRows();
+                writer.commit();
+            }
+            drainWalQueue();
+            Assert.assertEquals(0, syncCalls.get());
+
+            // 2a. Window P2 SQL drift: exactly 1 syncViewDefinition call, then 0 on subsequent calls.
+            demote();
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 2 HOURS");
+            final MatViewStateStoreImpl innerSql = new MatViewStateStoreImpl(engine);
+            engine.hydrateMatViewStateStore(innerSql);
+            drainWalQueue();
+            install(new ForwardingMatViewStateStore(innerSql) {
+                @Override
+                public void syncViewDefinition(
+                        TableToken matViewToken,
+                        MatViewState state,
+                        MatViewDefinition expected,
+                        MatViewDefinition updated
+                ) {
+                    syncCalls.incrementAndGet();
+                    super.syncViewDefinition(matViewToken, state, expected, updated);
+                }
+            });
+            Assert.assertTrue(engine.isBackfillableMatView(viewToken()));
+            Assert.assertEquals(1, syncCalls.get());
+            Assert.assertTrue(engine.isBackfillableMatView(viewToken()));
+            Assert.assertTrue(engine.isMatViewBackfillOpening(viewToken()));
+            insertBackfill("b4", "2024-09-13T09:10:00");
+            drainWalQueue();
+            Assert.assertEquals(1, syncCalls.get());
+
+            // 2b. Window P2 MAT_VIEW_DEFINITION drift: exactly 1 syncViewDefinition call, then 0 on subsequent calls.
+            execute("ALTER MATERIALIZED VIEW price_1h WITH BASE base_alt AS (SELECT sym, last(price) AS price, ts FROM base_alt SAMPLE BY 1h)");
+            demote();
+            final MatViewStateStoreImpl innerDef = new MatViewStateStoreImpl(engine);
+            engine.hydrateMatViewStateStore(innerDef);
+            drainWalQueue();
+            install(new ForwardingMatViewStateStore(innerDef) {
+                @Override
+                public void syncViewDefinition(
+                        TableToken matViewToken,
+                        MatViewState state,
+                        MatViewDefinition expected,
+                        MatViewDefinition updated
+                ) {
+                    syncCalls.incrementAndGet();
+                    super.syncViewDefinition(matViewToken, state, expected, updated);
+                }
+            });
+            insertBackfill("b5", "2024-09-13T09:20:00");
+            Assert.assertEquals(2, syncCalls.get());
+            Assert.assertEquals("base_alt", viewState().getViewDefinition().getBaseTableName());
+            insertBackfill("b6", "2024-09-13T09:25:00");
+            drainWalQueue();
+            Assert.assertEquals(2, syncCalls.get());
+
+            // 3. Unapplied SQL (graphDef == stateDef, pendingRefreshWalSeqTxn > -1): 0 syncViewDefinition calls.
+            demote();
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 0 HOURS");
+            final MatViewStateStoreImpl innerUnapplied = new MatViewStateStoreImpl(engine);
+            engine.hydrateMatViewStateStore(innerUnapplied);
+            install(new ForwardingMatViewStateStore(innerUnapplied) {
+                @Override
+                public void syncViewDefinition(
+                        TableToken matViewToken,
+                        MatViewState state,
+                        MatViewDefinition expected,
+                        MatViewDefinition updated
+                ) {
+                    syncCalls.incrementAndGet();
+                    super.syncViewDefinition(matViewToken, state, expected, updated);
+                }
+            });
+            Assert.assertTrue(viewState().getPendingRefreshWalSeqTxn() > 0);
+            Assert.assertTrue(engine.isBackfillableMatView(viewToken()));
+            Assert.assertEquals(2, syncCalls.get());
+            drainWalQueue();
+
+            // 4. Edge cases: non-mat-view token, demoted NoOp store (state == null), and wall-clock mode enabled.
+            Assert.assertFalse(engine.isBackfillableMatView(engine.verifyTableName("base_price")));
+            Assert.assertFalse(engine.isMatViewBackfillOpening(engine.verifyTableName("base_price")));
+
+            demote();
+            Assert.assertFalse(engine.isBackfillableMatView(viewToken()));
+            Assert.assertFalse(engine.isMatViewBackfillOpening(viewToken()));
+
+            promote();
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+            drainWalQueue();
+            node1.setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_LIMIT_WALL_CLOCK_ENABLED, true);
+            Assert.assertFalse(engine.isBackfillableMatView(viewToken()));
+            Assert.assertFalse(engine.isMatViewBackfillOpening(viewToken()));
+            try (WalWriter writer = engine.getWalWriter(viewToken())) {
+                appendViewRow(writer, "b_wc", "2024-09-13T09:30:00");
+                try {
+                    writer.commit();
+                    Assert.fail("Validator must reject backfill when wall-clock mode is enabled");
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.isSchemaMismatch());
+                    Assert.assertFalse(e.isManagedZoneRefusal());
+                }
+                writer.rollback();
+            }
+
+            // 5. Concurrent DROP MATERIALIZED VIEW (graphDef == null): syncMatViewDefinition returns stateDef safely.
+            node1.setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_LIMIT_WALL_CLOCK_ENABLED, false);
+            final TableToken droppedToken = viewToken();
+            final MatViewState savedState = viewState();
+            final MatViewDefinition savedDef = savedState.getViewDefinition();
+            execute("DROP MATERIALIZED VIEW price_1h");
+            drainWalQueue();
+            Assert.assertNull(engine.getDependentViewGraph().getViewDefinition(droppedToken));
+            Assert.assertSame(savedDef, engine.syncMatViewDefinition(droppedToken, savedState));
+            Assert.assertEquals(2, syncCalls.get());
+        });
+    }
+
     private static WorkerPool newFiberHostPool() {
         return new WorkerPool(new WorkerPoolConfiguration() {
             @Override
@@ -4538,6 +5522,17 @@ public class MatViewBackfillStateFileTest extends AbstractCairoTest {
             Assert.assertEquals(ts("2024-09-12T19:00:00"), restartedState.getBackfillFrontier());
             Assert.assertEquals(ts("2024-09-10T19:00:00"), restartedState.getBackfillBucketEnd());
         });
+    }
+
+    private void assertStateFileAbsentOrEmptyFrontier() {
+        try (Path path = new Path()) {
+            path.of(configuration.getDbRoot()).concat(viewToken()).concat(MatViewState.MAT_VIEW_STATE_FILE_NAME);
+            if (configuration.getFilesFacade().exists(path.$())) {
+                final MatViewStateReader file = readStateFile();
+                Assert.assertEquals(Long.MIN_VALUE, file.getBackfillFrontier());
+                Assert.assertEquals(Long.MIN_VALUE, file.getBackfillBucketEnd());
+            }
+        }
     }
 
     private void assertStateFileRecords(long frontier, long bucketEnd) {
