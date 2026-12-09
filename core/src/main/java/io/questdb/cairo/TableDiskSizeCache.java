@@ -133,16 +133,32 @@ public class TableDiskSizeCache {
             }
 
             long now = 0;
-            final DirectUtf8StringList sealedDirNames = scratch.sealedDirNames;
-            if (sealedDirNames.size() > 0) {
+            final IntList sealedDirIndexes = scratch.sealedDirIndexes;
+            final int sealedCount = sealedDirIndexes.size();
+            if (sealedCount > 0) {
+                final DirectUtf8StringList dirNames = scratch.dirNames;
                 final LongList dirModifiedTimes = scratch.dirModifiedTimes;
                 dirModifiedTimes.clear();
-                for (int i = 0, n = sealedDirNames.size(); i < n; i++) {
-                    dirModifiedTimes.add(ff.getLastModified(path.trimTo(rootLen).concat(sealedDirNames.getQuick(i)).$()));
+                final boolean isObservingRevisions = hasDirRevisions(tableToken, txReader);
+                final DirectUtf8StringList sealedDirNames = scratch.sealedDirNames;
+                if (isObservingRevisions) {
+                    if (sealedDirNames.offsetsPtr() == 0) {
+                        sealedDirNames.reopen();
+                    } else {
+                        sealedDirNames.clear();
+                    }
+                }
+                for (int i = 0; i < sealedCount; i++) {
+                    final DirectUtf8Sequence dirName = dirNames.getQuick(sealedDirIndexes.getQuick(i));
+                    if (isObservingRevisions) {
+                        sealedDirNames.put(dirName);
+                    }
+                    dirModifiedTimes.add(ff.getLastModified(path.trimTo(rootLen).concat(dirName).$()));
                     circuitBreaker.statefulThrowExceptionIfTripped();
                 }
                 path.trimTo(rootLen);
-                final boolean hasDirRevisions = observeDirRevisions(tableToken, txReader, sealedDirNames, scratch.dirRevisions);
+                final boolean hasDirRevisions = isObservingRevisions
+                        && observeDirRevisions(tableToken, txReader, sealedDirNames, scratch.dirRevisions);
 
                 lock(entry, tableToken, circuitBreaker);
                 try {
@@ -194,7 +210,18 @@ public class TableDiskSizeCache {
     }
 
     /**
+     * Reports whether this cache wants {@link #observeDirRevisions} called for the table's sealed partitions.
+     * Returning {@code false} skips copying sealed directory names and skips calling {@link #observeDirRevisions}.
+     * Subclasses that override {@link #observeDirRevisions} must also return {@code true} here when revisions
+     * should be queried.
+     */
+    protected boolean hasDirRevisions(@NotNull TableToken tableToken, @NotNull TxReader txReader) {
+        return false;
+    }
+
+    /**
      * Observes extra per-directory change revisions outside {@code _txn} and directory modification times.
+     * {@link #getDiskSize} calls this method only when {@link #hasDirRevisions} returns {@code true}.
      * Subclasses override this to populate {@code dirRevisions} with one revision per entry of {@code dirNames}
      * and return {@code true}; returning {@code false} treats every directory's extra revision as {@code 0}.
      */
@@ -347,13 +374,11 @@ public class TableDiskSizeCache {
             syncPartitions(tableToken, txReader, timestampType, partitionBy, scratch.nameSink);
             final int lastTxnIndex = txReader.getPartitionCount() - 1;
             final DirectUtf8StringList dirNames = scratch.dirNames;
-            final DirectUtf8StringList sealedDirNames = scratch.sealedDirNames;
             final IntList sealedDirIndexes = scratch.sealedDirIndexes;
             final ObjList<PartitionEntry> sealedPartitions = scratch.sealedPartitions;
             final IntList walkedDirIndexes = scratch.walkedDirIndexes;
             final ObjList<PartitionEntry> walkedPartitions = scratch.walkedPartitions;
             final LongList walkedChangeCounts = scratch.walkedChangeCounts;
-            sealedDirNames.clear();
             sealedDirIndexes.clear();
             sealedPartitions.clear();
             walkedDirIndexes.clear();
@@ -364,10 +389,6 @@ public class TableDiskSizeCache {
                 final int keyIndex = partitions.keyIndex(dirName);
                 final PartitionEntry partition = keyIndex < 0 ? partitions.valueAtQuick(keyIndex) : null;
                 if (partition != null && partition.txnIndex != lastTxnIndex) {
-                    if (sealedDirNames.offsetsPtr() == 0) {
-                        sealedDirNames.reopen();
-                    }
-                    sealedDirNames.put(dirName);
                     sealedDirIndexes.add(i);
                     sealedPartitions.add(partition);
                 } else {
@@ -448,8 +469,7 @@ public class TableDiskSizeCache {
             if (!sameSync) {
                 syncPartitions(tableToken, txReader, timestampType, partitionBy, scratch.nameSink);
             }
-            final int lastTxnIndex = txReader.getPartitionCount() - 1;
-            final DirectUtf8StringList sealedDirNames = scratch.sealedDirNames;
+            final DirectUtf8StringList dirNames = scratch.dirNames;
             final IntList sealedDirIndexes = scratch.sealedDirIndexes;
             final ObjList<PartitionEntry> sealedPartitions = scratch.sealedPartitions;
             final LongList dirModifiedTimes = scratch.dirModifiedTimes;
@@ -458,31 +478,30 @@ public class TableDiskSizeCache {
             final ObjList<PartitionEntry> walkedPartitions = scratch.walkedPartitions;
             final LongList walkedChangeCounts = scratch.walkedChangeCounts;
             long total = 0;
-            for (int i = 0, n = sealedDirNames.size(); i < n; i++) {
+            for (int i = 0, n = sealedDirIndexes.size(); i < n; i++) {
                 final PartitionEntry partition;
                 if (sameSync) {
                     partition = sealedPartitions.getQuick(i);
                 } else {
-                    final int keyIndex = partitions.keyIndex(sealedDirNames.getQuick(i));
-                    final PartitionEntry candidate = keyIndex < 0 ? partitions.valueAtQuick(keyIndex) : null;
-                    partition = candidate != null && candidate.txnIndex != lastTxnIndex ? candidate : null;
+                    final int keyIndex = partitions.keyIndex(dirNames.getQuick(sealedDirIndexes.getQuick(i)));
+                    assert keyIndex < 0;
+                    partition = partitions.valueAtQuick(keyIndex);
+                    assert partition.txnIndex != txReader.getPartitionCount() - 1;
                 }
-                final long size = partition != null
-                        ? measurePartition(
+                final long size = measurePartition(
                         partition,
                         txReader,
                         dirModifiedTimes.getQuick(i),
                         hasDirRevisions ? dirRevisions.get(i) : 0,
                         now,
                         ttl
-                )
-                        : WALK;
+                );
                 if (size > -1) {
                     total += size;
                 } else {
                     walkedDirIndexes.add(sealedDirIndexes.getQuick(i));
                     walkedPartitions.add(size == WALK_AND_KEEP ? partition : null);
-                    walkedChangeCounts.add(partition != null ? partition.changeCount : 0);
+                    walkedChangeCounts.add(partition.changeCount);
                 }
                 circuitBreaker.statefulThrowExceptionIfTripped();
             }

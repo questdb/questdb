@@ -50,9 +50,11 @@ import io.questdb.std.Chars;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
+import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.str.DirectUtf8StringList;
 import io.questdb.std.str.LPSZ;
@@ -729,6 +731,118 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSkipsSealedDirNamesAllocationWithoutDirRevisions() throws Exception {
+        assertMemoryLeak(() -> {
+            createDailyTable("x", false);
+            engine.releaseAllWriters();
+            final TableToken tableToken = token("x");
+            final long expectedSize;
+            try (
+                    Path path = new Path();
+                    TxReader txReader = new TxReader(configuration.getFilesFacade());
+                    TableDiskSizeCache.DiskSizeScratch scratch = new TableDiskSizeCache.DiskSizeScratch()
+            ) {
+                expectedSize = Files.getDirSize(tableDir(path, "x"));
+                TableUtils.setTxReaderPath(txReader, tableDir(path, "x"), ColumnType.TIMESTAMP, PartitionBy.DAY);
+                TableUtils.safeReadTxn(txReader, configuration.getMillisecondClock(), configuration.getSpinLockTimeout());
+
+                final long memBeforeGetDiskSize = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+                final long actualSize = engine.getTableDiskSizeCache().getDiskSize(
+                        tableToken,
+                        txReader,
+                        ColumnType.TIMESTAMP,
+                        PartitionBy.DAY,
+                        path,
+                        scratch,
+                        SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER
+                );
+                Assert.assertEquals(expectedSize, actualSize);
+                // Default TableDiskSizeCache has no dir revisions, so sealedDirNames stays closed
+                // and adds zero NATIVE_DIRECT_UTF8_SINK memory beyond dirNames.
+                Assert.assertEquals(memBeforeGetDiskSize, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK));
+
+                // A subclass whose hasDirRevisions returns false skips both sealedDirNames and observeDirRevisions.
+                final AtomicInteger skippedObserveCalls = new AtomicInteger();
+                final TableDiskSizeCache disabledCache = new TableDiskSizeCache(engine) {
+                    @Override
+                    protected boolean observeDirRevisions(
+                            @NotNull TableToken token,
+                            @NotNull TxReader reader,
+                            @NotNull DirectUtf8StringList dirNames,
+                            @NotNull DirectLongList dirRevisions
+                    ) {
+                        skippedObserveCalls.incrementAndGet();
+                        return true;
+                    }
+                };
+                Assert.assertEquals(expectedSize, disabledCache.getDiskSize(
+                        tableToken,
+                        txReader,
+                        ColumnType.TIMESTAMP,
+                        PartitionBy.DAY,
+                        path,
+                        scratch,
+                        SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER
+                ));
+                Assert.assertEquals(0, skippedObserveCalls.get());
+                Assert.assertEquals(memBeforeGetDiskSize, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK));
+
+                // A subclass returning true from hasDirRevisions allocates sealedDirNames once,
+                // invokes observeDirRevisions with only sealed partitions, and reuses the buffer on later calls.
+                final ObjList<String> observedDirs = new ObjList<>();
+                final TableDiskSizeCache enabledCache = new TableDiskSizeCache(engine) {
+                    @Override
+                    protected boolean hasDirRevisions(@NotNull TableToken token, @NotNull TxReader reader) {
+                        return true;
+                    }
+
+                    @Override
+                    protected boolean observeDirRevisions(
+                            @NotNull TableToken token,
+                            @NotNull TxReader reader,
+                            @NotNull DirectUtf8StringList dirNames,
+                            @NotNull DirectLongList dirRevisions
+                    ) {
+                        observedDirs.clear();
+                        for (int i = 0, n = dirNames.size(); i < n; i++) {
+                            observedDirs.add(dirNames.getQuick(i).toString());
+                        }
+                        return super.observeDirRevisions(token, reader, dirNames, dirRevisions);
+                    }
+                };
+                Assert.assertEquals(expectedSize, enabledCache.getDiskSize(
+                        tableToken,
+                        txReader,
+                        ColumnType.TIMESTAMP,
+                        PartitionBy.DAY,
+                        path,
+                        scratch,
+                        SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER
+                ));
+                final long memAfterEnabled = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+                Assert.assertTrue(memAfterEnabled > memBeforeGetDiskSize);
+                Assert.assertEquals(4, observedDirs.size());
+                for (int i = 0, n = observedDirs.size(); i < n; i++) {
+                    Assert.assertFalse(observedDirs.getQuick(i).startsWith("2024-01-05"));
+                }
+
+                // Second call reuses the already-open sealedDirNames buffer via clear() with no extra allocation.
+                Assert.assertEquals(expectedSize, enabledCache.getDiskSize(
+                        tableToken,
+                        txReader,
+                        ColumnType.TIMESTAMP,
+                        PartitionBy.DAY,
+                        path,
+                        scratch,
+                        SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER
+                ));
+                Assert.assertEquals(memAfterEnabled, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK));
+                Assert.assertEquals(4, observedDirs.size());
+            }
+        });
+    }
+
+    @Test
     public void testSkipsStatAndRevisionsForNonSealedDirectories() throws Exception {
         final CacheFilesFacade ff = new CacheFilesFacade();
         final ObjList<String> observedRevisionDirs = new ObjList<>();
@@ -754,6 +868,11 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
                         @Override
                         protected @NotNull TableDiskSizeCache createTableDiskSizeCache() {
                             return new TableDiskSizeCache(this) {
+                                @Override
+                                protected boolean hasDirRevisions(@NotNull TableToken tableToken, @NotNull TxReader txReader) {
+                                    return true;
+                                }
+
                                 @Override
                                 protected boolean observeDirRevisions(
                                         @NotNull TableToken tableToken,
@@ -823,6 +942,11 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
                         @Override
                         protected @NotNull TableDiskSizeCache createTableDiskSizeCache() {
                             return new TableDiskSizeCache(this) {
+                                @Override
+                                protected boolean hasDirRevisions(@NotNull TableToken tableToken, @NotNull TxReader txReader) {
+                                    return true;
+                                }
+
                                 @Override
                                 protected boolean observeDirRevisions(
                                         @NotNull TableToken tableToken,
