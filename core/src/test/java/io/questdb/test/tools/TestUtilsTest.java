@@ -257,33 +257,33 @@ public final class TestUtilsTest extends AbstractCairoTest {
     @Test
     public void testAssertSqlCursorsLogsNonAsciiText() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE expected (\"é水🚀\" SYMBOL, s STRING)");
-            execute("INSERT INTO expected VALUES ('é水🚀', 'Ê»é')");
-            execute("CREATE TABLE actual (\"é水🚀\" SYMBOL, s STRING)");
-            execute("INSERT INTO actual VALUES ('x', 'Ê»é')");
+            execute("CREATE TABLE expected (\"é水🚀\" SYMBOL, s STRING, v VARCHAR)");
+            execute("INSERT INTO expected VALUES ('é水🚀', 'Ê»é', 'ʻ🚀')");
+            execute("CREATE TABLE actual (\"é水🚀\" SYMBOL, s STRING, v VARCHAR)");
+            execute("INSERT INTO actual VALUES ('x', 'Ê»é', 'ʻ🚀')");
             final StringSink logged = captureLog(log -> {
                 final ComparisonFailure failure = Assert.assertThrows(
                         ComparisonFailure.class,
                         () -> TestUtils.assertSqlCursors(engine, sqlExecutionContext, "expected", "actual", log)
                 );
                 Assert.assertEquals(
-                        "Row 1 column é水🚀[SYMBOL] expected:<[é水🚀]\tÊ»é> but was:<[x]\tÊ»é>",
+                        "Row 1 column é水🚀[SYMBOL] expected:<[é水🚀]\tÊ»é\tʻ🚀> but was:<[x]\tÊ»é\tʻ🚀>",
                         failure.getMessage()
                 );
                 Assert.assertEquals(0, failure.getSuppressed().length);
             });
-            TestUtils.assertContains(logged, "expected:<é水🚀\ts");
-            TestUtils.assertContains(logged, "é水🚀\tÊ»é");
-            TestUtils.assertContains(logged, "but was:<é水🚀\ts");
-            TestUtils.assertContains(logged, "x\tÊ»é");
+            TestUtils.assertContains(logged, "expected:<é水🚀\ts\tv");
+            TestUtils.assertContains(logged, "é水🚀\tÊ»é\tʻ🚀");
+            TestUtils.assertContains(logged, "but was:<é水🚀\ts\tv");
+            TestUtils.assertContains(logged, "x\tÊ»é\tʻ🚀");
         });
     }
 
     @Test
     public void testCursorPrinterLogsNonAsciiHeader() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t (\"é水🚀\" SYMBOL, s STRING)");
-            execute("INSERT INTO t VALUES ('é水🚀', 'Ê»é')");
+            execute("CREATE TABLE t (\"é水🚀\" SYMBOL, s STRING, v VARCHAR)");
+            execute("INSERT INTO t VALUES ('é水🚀', 'Ê»é', 'ʻ🚀')");
             final StringSink logged = captureLog(log -> {
                 try (
                         RecordCursorFactory factory = select("t");
@@ -292,7 +292,7 @@ public final class TestUtilsTest extends AbstractCairoTest {
                     CursorPrinter.println(cursor, factory.getMetadata(), true, log);
                 }
             });
-            TestUtils.assertEquals("é水🚀\ts" + Misc.EOL + "é水🚀\tÊ»é" + Misc.EOL, logged);
+            TestUtils.assertEquals("é水🚀\ts\tv" + Misc.EOL + "é水🚀\tÊ»é\tʻ🚀" + Misc.EOL, logged);
         });
     }
 

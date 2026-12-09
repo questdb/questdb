@@ -27,6 +27,7 @@ package io.questdb.cairo;
 import io.questdb.log.LogRecord;
 import io.questdb.std.str.Sinkable;
 import io.questdb.std.str.Utf16Sink;
+import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -79,6 +80,12 @@ public class LogRecordSinkAdapter implements Utf16Sink {
     @Override
     public Utf16Sink put(@Nullable Sinkable sinkable) {
         line.$(sinkable);
+        return this;
+    }
+
+    @Override
+    public Utf16Sink put(@Nullable Utf8Sequence us) {
+        line.$safe(us);
         return this;
     }
 

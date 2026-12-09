@@ -1229,6 +1229,40 @@ public class Utf8sTest {
     }
 
     @Test
+    public void testPutSafeFourByteSequence() {
+        final byte[][] sources = {
+                {b(0xF0), b(0x90), b(0x80), b(0x80)},
+                {b('a'), b(0xF0), b(0x9F), b(0x98), b(0x80), b('b')},
+                {b(0xF4), b(0x8F), b(0xBF), b(0xBF)},
+                {b(0xF0), b(0x8F), b(0xBF), b(0xBF)},
+                {b(0xF4), b(0x90), b(0x80), b(0x80)},
+        };
+        final String[] expected = {
+                "\uD800\uDC00",
+                "a\uD83D\uDE00b",
+                "\uDBFF\uDFFF",
+                "\\xF0\\x8F\\xBF\\xBF",
+                "\\xF4\\x90\\x80\\x80",
+        };
+        try (DirectUtf8Sink source = new DirectUtf8Sink(8)) {
+            final Utf8StringSink sink = new Utf8StringSink();
+            for (int i = 0; i < sources.length; i++) {
+                source.clear();
+                for (byte b : sources[i]) {
+                    source.putAny(b);
+                }
+                sink.clear();
+                Utf8s.putSafe(source, sink);
+                Assert.assertEquals(expected[i], sink.toString());
+
+                sink.clear();
+                Utf8s.putSafe(source.lo(), source.hi(), sink);
+                Assert.assertEquals(expected[i], sink.toString());
+            }
+        }
+    }
+
+    @Test
     public void testPutSafeInvalid() {
         final Utf8StringSink source = new Utf8StringSink();
         final Utf8StringSink sink = new Utf8StringSink();
@@ -1372,25 +1406,6 @@ public class Utf8sTest {
             }
         } finally {
             Unsafe.free(buf, 128, MemoryTag.NATIVE_DEFAULT);
-        }
-    }
-
-    @Test
-    public void testPutSafeValidFourByteSequence() {
-        // Valid 4-byte UTF-8 sequence (emoji) via putSafe - exercises put4ByteSafe valid path.
-        // put4ByteSafe emits highSurrogate/lowSurrogate chars, but Utf8Sink.put(char) replaces
-        // lone surrogates with '?', so the output is "??" — this is expected behavior.
-        try (DirectUtf8Sink source = new DirectUtf8Sink(8)) {
-            source.put("\uD83D\uDE00"); // U+1F600 grinning face: F0 9F 98 80
-
-            Utf8StringSink sink = new Utf8StringSink();
-            Utf8s.putSafe(source, sink);
-            Assert.assertEquals("??", sink.toString());
-
-            // Also via pointer path
-            sink.clear();
-            Utf8s.putSafe(source.lo(), source.hi(), sink);
-            Assert.assertEquals("??", sink.toString());
         }
     }
 
