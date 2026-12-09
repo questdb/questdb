@@ -3737,6 +3737,72 @@ public class MatViewBackfillStateFileTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBootNonZeroLimitSingleUnreadableBackfillDefersAndPreservesBackfill() throws Exception {
+        // Boot on a REFRESH LIMIT 1 HOUR view whose only unapplied WAL txn is a single unreadable DATA(backfill):
+        // loadMatViewUnappliedWal() observes WalTxnType.NONE with newestBackfillSeqTxn == -1 and hasPriorUnread == false,
+        // so refreshLimitHoursOrMonths != 0 sets pendingRefreshWalSeqTxn = backfillSeqTxn and defers FULL refresh
+        // until the backfill applies.
+        final AtomicBoolean failBackfillOnce = new AtomicBoolean();
+        final AtomicReference<String> backfillSuffix = new AtomicReference<>();
+        final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                final String target = backfillSuffix.get();
+                if (target != null && Utf8s.endsWithAscii(name, target) && failBackfillOnce.compareAndSet(true, false)) {
+                    return -1;
+                }
+                return super.openRO(name);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createBase("('a', 1.0, '2024-09-10T10:00'), ('a', 2.0, '2024-09-10T12:00')");
+            execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL DEFERRED AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+            drainWalQueue();
+            setClock("2024-09-10T12:30:00");
+
+            final long appliedSeqTxn = engine.getTableSequencerAPI().lastTxn(viewToken());
+            insertBackfill("b", "2024-09-10T10:20:00");
+            final long backfillSeqTxn = engine.getTableSequencerAPI().lastTxn(viewToken());
+            Assert.assertEquals(appliedSeqTxn + 1, backfillSeqTxn);
+
+            backfillSuffix.set(eventFileSuffixForSeqTxn(backfillSeqTxn));
+            failBackfillOnce.set(true);
+
+            restartEngine((restarted, context) -> {
+                Assert.assertFalse(failBackfillOnce.get());
+                final TableToken token = restarted.verifyTableName("price_1h");
+                final MatViewState state = restarted.getMatViewStateStore().getViewState(token);
+                Assert.assertNotNull(state);
+                Assert.assertEquals(1, state.getViewDefinition().getRefreshLimitHoursOrMonths());
+                Assert.assertEquals(backfillSeqTxn, state.getPendingRefreshWalSeqTxn());
+                Assert.assertEquals(Long.MIN_VALUE, state.getAcceptedBackfillFrontier());
+
+                // Move the clock behind b's bucket so a premature FULL refresh would overwrite b.
+                setClock("2024-09-10T10:30:00");
+                restarted.execute("REFRESH MATERIALIZED VIEW price_1h FULL", context);
+                drainMatViewQueue(restarted);
+                Assert.assertNotNull(state.getPendingFullRefreshOwnerForTesting());
+                Assert.assertEquals(backfillSeqTxn, restarted.getTableSequencerAPI().lastTxn(token));
+
+                drainWalQueue(restarted);
+                drainMatViewQueue(restarted);
+                drainWalQueue(restarted);
+                Assert.assertEquals(-1, state.getPendingRefreshWalSeqTxn());
+                Assert.assertNull(state.getPendingFullRefreshOwnerForTesting());
+                Assert.assertEquals(1, state.getViewDefinition().getRefreshLimitHoursOrMonths());
+                Assert.assertEquals(ts("2024-09-10T12:00:00"), state.getBackfillFrontier());
+                assertQuery("price_1h ORDER BY ts, sym").withEngine(restarted).withContext(context)
+                        .timestamp("ts").noLeakCheck().expectSize().returns(replaceTs("""
+                                sym\tprice\tts
+                                b\t99.0\t2024-09-10T10:20:00.000000Z
+                                a\t2.0\t2024-09-10T12:00:00.000000Z
+                                """));
+            });
+        });
+    }
+
+    @Test
     public void testBootZeroLimitSingleUnreadableAboveDefinitionSetsNoRefreshWalBarrier() throws Exception {
         // Boot on a REFRESH LIMIT == 0 view with [DATA(REPLACE_RANGE), MAT_VIEW_DEFINITION, unreadable MAT_VIEW_INVALIDATE]:
         // walk continues past MAT_VIEW_DEFINITION because unreadSeqTxn >= 0, finds no SQL or second unreadable below,
