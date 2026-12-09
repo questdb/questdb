@@ -99,6 +99,17 @@ public final class InsertRowImpl implements QuietCloseable {
         Misc.free(virtualRecord);
     }
 
+    /**
+     * Passes {@link Function#cursorClosed()} on to the functions of this row, releasing what
+     * {@link #initContext(SqlExecutionContext)} built in them.
+     */
+    public void cursorClosed() {
+        Function.cursorClosed(virtualRecord.getFunctions());
+        if (timestampFunction != null) {
+            timestampFunction.cursorClosed();
+        }
+    }
+
     public void initContext(SqlExecutionContext executionContext) throws SqlException {
         final ObjList<? extends Function> functions = virtualRecord.getFunctions();
         Function.init(functions, null, executionContext, null);
