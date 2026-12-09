@@ -78,18 +78,28 @@ public class FilterOnSubQueryRecordCursorFactory extends AbstractPageFrameRecord
         this.recordCursorFactory = recordCursorFactory;
         this.filter = filter;
         this.func = func;
-        cursorFactories = new ObjList<>();
-        cursorFactoriesIdx = new int[]{0};
-        rowCursorFactory = new HeapRowCursorFactory(cursorFactories, cursorFactoriesIdx);
-        final PageFrameRecordCursorImpl pageFrameRecordCursor = new PageFrameRecordCursorImpl(
-                configuration,
-                metadata,
-                rowCursorFactory,
-                false,
-                filter
-        );
-        cursor = new PageFrameRecordCursorWrapper(pageFrameRecordCursor);
         this.columnIndex = columnIndex;
+        try {
+            cursorFactories = new ObjList<>();
+            cursorFactoriesIdx = new int[]{0};
+            rowCursorFactory = new HeapRowCursorFactory(cursorFactories, cursorFactoriesIdx);
+            final PageFrameRecordCursorImpl pageFrameRecordCursor = new PageFrameRecordCursorImpl(
+                    configuration,
+                    metadata,
+                    rowCursorFactory,
+                    false,
+                    filter
+            );
+            try {
+                cursor = new PageFrameRecordCursorWrapper(pageFrameRecordCursor);
+            } catch (Throwable th) {
+                Misc.free(pageFrameRecordCursor, th);
+                throw th;
+            }
+        } catch (Throwable th) {
+            Misc.free(this, th);
+            throw th;
+        }
     }
 
     @Override

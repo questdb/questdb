@@ -48,6 +48,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.GroupByFunction;
+import io.questdb.griffin.engine.functions.PerWorkerFunctionList;
 import io.questdb.griffin.engine.groupby.FlyweightPackedMapValue;
 import io.questdb.griffin.engine.groupby.GroupByFunctionsUpdater;
 import io.questdb.griffin.engine.groupby.GroupByRecordCursorFactory;
@@ -103,18 +104,22 @@ public class AsyncStreamGroupByRecordCursorFactory extends AbstractRecordCursorF
         order = isDescending ? ORDER_DESC : ORDER_ASC;
         // The first window holds a frame for each worker, which the parallel filter limit counts, and one for the
         // owner. The limit may be Integer.MAX_VALUE.
-        final int dispatchLimit = Math.max(1, configuration.getSqlParallelFilterDispatchLimit());
-        final int initialDispatchLimit = dispatchLimit < Integer.MAX_VALUE ? dispatchLimit + 1 : dispatchLimit;
+        boolean isAtomEntered = false;
         try {
+            final int dispatchLimit = Math.max(1, configuration.getSqlParallelFilterDispatchLimit());
+            final int initialDispatchLimit = dispatchLimit < Integer.MAX_VALUE ? dispatchLimit + 1 : dispatchLimit;
+            final int maxDispatchLimit = messageBus.getPageFrameReduceQueue(0).getCycle();
+            final RecordMetadata baseMetadata = base.getMetadata();
+            isAtomEntered = true;
             frameSequence = new PageFrameSequence<>(
                     engine,
                     configuration,
                     messageBus,
-                    new AsyncStreamGroupByAtom(configuration, asm, base.getMetadata(), columnFilter, keyTypes, valueTypes, streamKeyIndex,
+                    new AsyncStreamGroupByAtom(configuration, asm, baseMetadata, columnFilter, keyTypes, valueTypes, streamKeyIndex,
                             keyFunction, keyFunctions, perWorkerKeys, groupByFunctions, perWorkerFunctions,
                             filterResources, workerCount,
                             isDescending, initialDispatchLimit,
-                            messageBus.getPageFrameReduceQueue(0).getCycle()),
+                            maxDispatchLimit),
                     AsyncStreamGroupByRecordCursorFactory::aggregate,
                     reduceTaskFactory,
                     workerCount,
@@ -125,7 +130,13 @@ public class AsyncStreamGroupByRecordCursorFactory extends AbstractRecordCursorF
                     frameSequence.getAtom().getCollectorMap(),
                     configuration.getFactoryProvider().getWorkStealingStrategy(configuration, workerCount, frameSequence.getAtom()));
         } catch (Throwable th) {
+            if (!isAtomEntered) {
+                Misc.freeObjList(keyFunctions, th);
+                PerWorkerFunctionList.closePerWorker(th, perWorkerKeys);
+                PerWorkerFunctionList.closePerWorker(th, perWorkerFunctions);
+            }
             Misc.free(this, th);
+            Misc.free(filterResources, th);
             throw th;
         }
     }

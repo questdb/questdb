@@ -40,6 +40,38 @@ public class TimestampSequenceFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDateStart() throws Exception {
+        assertQuery("SELECT timestamp_sequence_ns(CAST('2024-01-01' AS DATE), 1) ts FROM long_sequence(2)")
+                .noRandomAccess()
+                .expectSize()
+                .returns("""
+                        ts
+                        2024-01-01T00:00:00.000000000Z
+                        2024-01-01T00:00:00.000000001Z
+                        """);
+
+        assertQuery("SELECT timestamp_sequence_ns(CAST('2300-01-01' AS DATE), 1) ts FROM long_sequence(1)")
+                .fails(0, "inconvertible value: 10413792000000 [DATE -> TIMESTAMP_NS]");
+
+        assertQuery("SELECT timestamp_sequence_ns(NULL::DATE, 1) ts FROM long_sequence(2)")
+                .expectSize()
+                .returns("""
+                        ts
+
+
+                        """);
+
+        assertQuery("SELECT timestamp_sequence(CAST('2024-01-01' AS DATE), 1) ts FROM long_sequence(2)")
+                .noRandomAccess()
+                .expectSize()
+                .returns("""
+                        ts
+                        2024-01-01T00:00:00.000000Z
+                        2024-01-01T00:00:00.000001Z
+                        """);
+    }
+
+    @Test
     public void testInitCall() throws Exception {
         final String expected = """
                 ts

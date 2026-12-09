@@ -151,6 +151,58 @@ public class HashJoinGroupByRuntimeConstantTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testProjectedConstantSubstitutedConstnessAndSimplification() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (k INT, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE b (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO a VALUES
+                    (1, 10, '2024-01-01T00:00:00Z'),
+                    (1, 20, '2024-01-01T01:00:00Z'),
+                    (2, 30, '2024-01-01T02:00:00Z')
+                    """);
+            execute("""
+                    INSERT INTO b VALUES
+                    (1, '2024-01-01T00:00:00Z'),
+                    (2, '2024-01-01T00:00:00Z')
+                    """);
+
+            final String[] queries = {
+                    "SELECT a_k, sum(x + y) s FROM (SELECT a.k AS a_k, a.x, null::int AS y FROM a JOIN b ON a.k = b.k) GROUP BY a_k ORDER BY a_k",
+                    "SELECT a_k, sum(x + y) s FROM (SELECT a.k AS a_k, a.x, null::int AS y FROM a LEFT JOIN b ON a.k = b.k) GROUP BY a_k ORDER BY a_k",
+                    "SELECT a_k, sum(CASE flg WHEN true THEN 1 WHEN false THEN 2 ELSE x END) s FROM (SELECT a.k AS a_k, a.x, true AS flg FROM a JOIN b ON a.k = b.k) GROUP BY a_k ORDER BY a_k",
+                    "SELECT a_k, sum(CASE flg WHEN true THEN 1 WHEN false THEN 2 ELSE x END) s FROM (SELECT a.k AS a_k, a.x, false AS flg FROM a JOIN b ON a.k = b.k) GROUP BY a_k ORDER BY a_k"
+            };
+            final String todayQuery = "SELECT a_k, sum(CASE WHEN ts IN '$today' THEN 1 ELSE 0 END) n FROM (SELECT a.k AS a_k, '2024-01-01'::timestamp AS ts FROM a JOIN b ON a.k = b.k) GROUP BY a_k ORDER BY a_k";
+            final String todayFilterQuery = "SELECT a_k, count() n FROM (SELECT a.k AS a_k, '2024-01-01'::timestamp AS ts FROM a JOIN b ON a.k = b.k) WHERE ts IN '$today' GROUP BY a_k ORDER BY a_k";
+
+            final boolean savedParanoia = ParanoiaState.PLAN_PARANOIA_MODE;
+            try (SqlExecutionContextImpl context = bindingContext()) {
+                for (boolean paranoia : new boolean[]{true, false}) {
+                    ParanoiaState.PLAN_PARANOIA_MODE = paranoia;
+                    for (String sql : queries) {
+                        final String expected = ordinary(engine, sql, context);
+                        try (RecordCursorFactory factory = engine.select(sql, context)) {
+                            Assert.assertEquals(sql, expected, result(factory, context));
+                            Assert.assertEquals(sql, expected, result(factory, context));
+                        }
+                    }
+                    for (String sql : new String[]{todayQuery, todayFilterQuery}) {
+                        setNow(context, "2024-01-01T12:00:00.000000Z");
+                        try (RecordCursorFactory factory = engine.select(sql, context)) {
+                            assertExecution(sql, factory, context);
+                            setNow(context, "2024-01-02T12:00:00.000000Z");
+                            assertExecution(sql, factory, context);
+                        }
+                    }
+                }
+            } finally {
+                ParanoiaState.PLAN_PARANOIA_MODE = savedParanoia;
+            }
+        });
+    }
+
+    @Test
     public void testProjectedConstantTextComparesAsLiteral() throws Exception {
         // The fused plan reads a text constant that a projection over the join computes in place of the projected
         // column, and the plan the fusion is off for reads the column on every row; compared with a DATE, TIMESTAMP or

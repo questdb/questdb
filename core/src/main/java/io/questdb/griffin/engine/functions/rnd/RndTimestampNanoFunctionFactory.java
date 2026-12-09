@@ -94,11 +94,9 @@ public class RndTimestampNanoFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
-        Function arg = args.getQuick(0);
-        Function arg2 = args.getQuick(1);
-        TimestampDriver driver = NanosTimestampDriver.INSTANCE;
-        final long lo = driver.from(arg.getTimestamp(null), arg.getType());
-        final long hi = driver.from(arg2.getTimestamp(null), arg2.getType());
+        final TimestampDriver driver = NanosTimestampDriver.INSTANCE;
+        final long lo = SharedRandom.asTimestamp(args.getQuick(0), driver);
+        final long hi = SharedRandom.asTimestamp(args.getQuick(1), driver);
         final int nanRate = args.getQuick(2).getInt(null);
 
         if (nanRate < 0) {

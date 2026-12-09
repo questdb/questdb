@@ -59,7 +59,7 @@ public class ReplaceVarcharFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) {
-        if (args.getQuick(2) instanceof ConstantExpression replaceWith && replaceWith.isNull()) {
+        if (args.getQuick(2) instanceof ConstantExpression replaceWith && replaceWith.getUtf8() == null) {
             return bindContext.nullConstant(ColumnType.VARCHAR, position);
         }
         if (args.getQuick(1) instanceof ConstantExpression lookFor) {
@@ -71,8 +71,8 @@ public class ReplaceVarcharFunctionFactory implements FunctionFactory {
                 return args.getQuick(0);
             }
         }
-        if (args.getQuick(0) instanceof ConstantExpression value && value.isNull()) {
-            return value;
+        if (args.getQuick(0) instanceof ConstantExpression value && value.getUtf8() == null) {
+            return bindContext.nullConstant(ColumnType.VARCHAR, position);
         }
         return null;
     }
@@ -127,11 +127,8 @@ public class ReplaceVarcharFunctionFactory implements FunctionFactory {
         if (value.isConstant()) {
             final Utf8Sequence valueValue = value.getVarcharA(null);
             if (valueValue == null) {
-                args.setQuick(1, null);
-                Misc.free(lookFor);
-                args.setQuick(2, null);
-                Misc.free(replaceWith);
-                return value;
+                CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, args));
+                return VarcharConstant.NULL;
             }
 
             if (lookFor.isConstant() && replaceWith.isConstant()) {

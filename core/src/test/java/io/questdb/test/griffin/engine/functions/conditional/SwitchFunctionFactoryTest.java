@@ -3069,6 +3069,59 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTimestampSymbolBranches() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts_ns TIMESTAMP_NS, ts TIMESTAMP)");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2024-01-01T00:00:00.000000000Z', '2024-01-01T00:00:00.000000Z'),
+                        ('1970-01-01T00:00:01.000000000Z', '1970-01-01T00:00:01.000000Z'),
+                        ('1970-01-01T00:16:40.000000000Z', '1970-01-01T00:16:40.000000Z')
+                    """);
+
+            assertQuery("SELECT CASE ts_ns WHEN '2024-01-01'::symbol THEN 1 END k FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k
+                            1
+                            null
+                            null
+                            """);
+
+            assertQuery("SELECT CASE ts_ns WHEN '1970-01-01T00:00:01'::symbol THEN 1 WHEN '1970-01-01T00:16:40'::timestamp_ns THEN 2 ELSE 0 END k FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k
+                            0
+                            1
+                            2
+                            """);
+
+            assertQuery("SELECT CASE ts WHEN '2024-01-01'::symbol THEN 1 ELSE 0 END k FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k
+                            1
+                            0
+                            0
+                            """);
+
+            assertQuery("SELECT CASE ts_ns WHEN '1970-01-01T00:00:01'::symbol THEN 1 WHEN '1970-01-01T00:00:01'::timestamp_ns THEN 2 END k FROM t")
+                    .noLeakCheck()
+                    .fails(86, "duplicate branch");
+            assertQuery("SELECT CASE ts WHEN '2024-01-01'::symbol THEN 1 WHEN '2024-01-01'::timestamp THEN 2 END k FROM t")
+                    .noLeakCheck()
+                    .fails(65, "duplicate branch");
+            assertQuery("SELECT CASE ts WHEN '2024-01-01'::timestamp THEN 1 WHEN '2024-01-01'::symbol THEN 2 END k FROM t")
+                    .noLeakCheck()
+                    .fails(68, "duplicate branch");
+        });
+    }
+
+    @Test
     public void testTooFewArguments() throws Exception {
         assertMemoryLeak(() -> {
             assertExceptionNoLeakCheck("SELECT switch()", 7, "switch can be used with 2 or more arguments");

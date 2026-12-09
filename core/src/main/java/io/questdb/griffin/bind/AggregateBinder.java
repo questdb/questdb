@@ -1583,7 +1583,7 @@ final class AggregateBinder implements Mutable {
             }
         }
         final BoundExpression key = ctx.functionBinder.bindValue(argument, input.getOutput(), sourceAlias(source), executionContext);
-        if (ColumnType.isArray(key.getDataType())) {
+        if (ColumnType.isArray(key.getDataType()) || !LogicalPlans.isStableWithinExecution(key)) {
             return false;
         }
         BoundExpression predicate = ctx.functionBinder.bindCall("!=", 0, ctx.planNodes.constants.next().ofNull(0).markLiteral(),

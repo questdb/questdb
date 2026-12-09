@@ -36,6 +36,8 @@ import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.PlanExpressionVisitor;
 import io.questdb.griffin.plan.logical.PlanRewriter;
+import io.questdb.griffin.plan.logical.PlanVisitor;
+import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
@@ -44,7 +46,7 @@ import io.questdb.std.ObjectPool;
  * When the leading cross input is fixed, nests each run that reads no input ordered before it as one input of the join, which
  * a CROSS step joins. A run starts at an INNER or CROSS step that reads no earlier input and takes each following INNER
  * or CROSS step that reads an input of the run and none before it; every step of a run is
- * {@link LogicalPlans#isStableJoinStep stable}. In the left-deep order every later step of the run joins again for each
+ * {@link LogicalPlans#isStableJoinStep stable} and read by no {@link SourceReadPlan} of a later step. In the left-deep order every later step of the run joins again for each
  * row of the inputs before the run; nested, the run is the one slave of a nested loop, which operator planning lets
  * copy its rows once. Runs after filter pushdown, which derives and pushes the join's conjuncts along the left-deep
  * order.
@@ -54,6 +56,13 @@ final class JoinNesting implements OptimiserPass {
     private final ObjectPool<FilterPlan> filters;
     private final ObjectPool<JoinInput> joinInputs;
     private final ObjectPool<JoinPlan> joins;
+    private final ObjList<JoinInput> sourceReadTargets = new ObjList<>();
+    private final PlanVisitor sourceReads = plan -> {
+        if (plan instanceof SourceReadPlan read && sourceReadTargets.indexOf(read.getSource()) < 0) {
+            sourceReadTargets.add(read.getSource());
+        }
+        return TreeWalk.CONTINUE;
+    };
     private int maxReadPosition;
     private int minReadPosition;
     private JoinPlan readJoin;
@@ -94,6 +103,7 @@ final class JoinNesting implements OptimiserPass {
     @Override
     public void clear() {
         readJoin = null;
+        sourceReadTargets.clear();
     }
 
     @Override
@@ -102,7 +112,8 @@ final class JoinNesting implements OptimiserPass {
     }
 
     private boolean isRunStep(JoinInput step) {
-        return !step.getJoinType().isBarrier() && LogicalPlans.isStableJoinStep(step, context.isParallelGroupByEnabled(), null);
+        return !step.getJoinType().isBarrier() && sourceReadTargets.indexOf(step) < 0
+                && LogicalPlans.isStableJoinStep(step, context.isParallelGroupByEnabled(), null);
     }
 
     /**
@@ -145,26 +156,39 @@ final class JoinNesting implements OptimiserPass {
         if (!(plan instanceof JoinPlan join) || !join.isLeadingCrossJoinFixed()) {
             return plan;
         }
+        sourceReadTargets.clear();
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
-        for (int start = 1; start < ordered.size() - 1; start++) {
-            if (!isRunStep(ordered.getQuick(start))) {
-                continue;
-            }
-            readStep(join, start);
-            if (maxReadPosition >= 0) {
-                continue;
-            }
-            int end = start;
-            while (end + 1 < ordered.size() && isRunStep(ordered.getQuick(end + 1))) {
-                readStep(join, end + 1);
-                if (minReadPosition < start || maxReadPosition < start) {
-                    break;
+        if (context.hasSharedSources()) {
+            for (int i = 1, n = ordered.size(); i < n; i++) {
+                final LogicalPlan input = ordered.getQuick(i).getInput();
+                if (input != null) {
+                    input.walkTopDown(sourceReads);
                 }
-                end++;
             }
-            if (end > start) {
-                nest(join, start, end);
+        }
+        try {
+            for (int start = 1; start < ordered.size() - 1; start++) {
+                if (!isRunStep(ordered.getQuick(start))) {
+                    continue;
+                }
+                readStep(join, start);
+                if (maxReadPosition >= 0) {
+                    continue;
+                }
+                int end = start;
+                while (end + 1 < ordered.size() && isRunStep(ordered.getQuick(end + 1))) {
+                    readStep(join, end + 1);
+                    if (minReadPosition < start || maxReadPosition < start) {
+                        break;
+                    }
+                    end++;
+                }
+                if (end > start) {
+                    nest(join, start, end);
+                }
             }
+        } finally {
+            sourceReadTargets.clear();
         }
         return join;
     }

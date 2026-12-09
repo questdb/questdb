@@ -25,6 +25,7 @@
 package io.questdb.griffin.optimiser;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.TimestampDriver;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SymbolKeyExtractor;
@@ -51,6 +52,7 @@ import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanRewriter;
+import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
@@ -63,6 +65,8 @@ import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
+import io.questdb.std.Numbers;
+import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
 
@@ -250,6 +254,12 @@ final class FilterPushdown implements OptimiserPass {
         return column.getColumnId();
     }
 
+    private static boolean hasFixedFillSpan(FillPlan fill) {
+        final int timestampIndex = fill.getOutput().getColumnIndexById(fill.getTimestampColumnId());
+        final int timestampType = fill.getOutput().getColumnType(timestampIndex);
+        return isNonNullTimestampBound(fill.getFrom(), timestampType) && isNonNullTimestampBound(fill.getTo(), timestampType);
+    }
+
     private static boolean hasInputTimestamp(ProjectPlan project) {
         final int timestampId = project.getChild().getOutput().getTimestampColumnId();
         for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
@@ -274,6 +284,28 @@ final class FilterPushdown implements OptimiserPass {
         }
         final ColumnExpression column = transitiveFilterColumn(predicate);
         return column != null && !LogicalPlans.readsColumn(call.argumentAt(call.argumentAt(0) == column ? 1 : 0));
+    }
+
+    private static boolean isNonNullTimestampBound(BoundExpression bound, int timestampType) {
+        if (!(bound instanceof ConstantExpression constant) || constant.isNull()) {
+            return false;
+        }
+        final int tag = ColumnType.tagOf(constant.getDataType());
+        if (tag == ColumnType.TIMESTAMP || tag == ColumnType.DATE || tag == ColumnType.LONG) {
+            return true;
+        }
+        if (tag == ColumnType.STRING || tag == ColumnType.VARCHAR || tag == ColumnType.SYMBOL) {
+            try {
+                final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
+                final long ts = tag == ColumnType.VARCHAR
+                        ? driver.parseImplicitCast(constant.getVarcharValue())
+                        : driver.parseImplicitCast(constant.getText());
+                return ts != Numbers.LONG_NULL;
+            } catch (NumericException ignored) {
+                return false;
+            }
+        }
+        return false;
     }
 
     /**
@@ -997,12 +1029,12 @@ final class FilterPushdown implements OptimiserPass {
     }
 
     /**
-     * Moves the conjuncts over the keys of the aggregate a keyed fill fills below the aggregate: the fill emits the same
-     * buckets for each key that survives.
+     * Moves the conjuncts over the keys of the aggregate a keyed fill fills below the aggregate when explicit constant
+     * FROM and TO bounds fix the fill span: the fill then emits the same buckets for each key that survives.
      */
     private LogicalPlan pushDownFilterBelowFill(LogicalPlan result, UnaryPlan parent, FilterPlan filter, FillPlan fill) throws SqlException {
         final LogicalPlan fillInput = fill.inputAt(0);
-        if (!(fillInput instanceof AggregatePlan aggregate) || !mapGroupingKeys(aggregate)
+        if (!(fillInput instanceof AggregatePlan aggregate) || !hasFixedFillSpan(fill) || !mapGroupingKeys(aggregate)
                 || !LogicalPlans.isOrderIndependent(filter.getPredicate())) {
             return result;
         }
@@ -1020,7 +1052,8 @@ final class FilterPushdown implements OptimiserPass {
     /**
      * Moves the conjunct that selects keys of the LATEST BY, see {@link #latestKeySelector}, below it, unless the filter
      * crossed a sort on its way. Without one, the filter stays, and a sort the filter crossed through a column
-     * projection by the designated timestamp ascending, which LATEST BY already emits, reads the filter directly.
+     * projection by the designated timestamp ascending, which an unfiltered LATEST BY table scan already emits, reads
+     * the filter directly.
      */
     private LogicalPlan pushDownFilterBelowLatestBy(
             LogicalPlan result,
@@ -1032,7 +1065,8 @@ final class FilterPushdown implements OptimiserPass {
     ) throws SqlException {
         final BoundExpression selector = isOrderCrossed ? null : latestKeySelector(latest, filter, result);
         if (selector == null) {
-            if (parent instanceof SortPlan sort && crossedProject != null && crossedProject.getChild() == sort) {
+            if (parent instanceof SortPlan sort && crossedProject != null && crossedProject.getChild() == sort
+                    && latest.getChild() instanceof ScanPlan && PlanToFactoryRules.latestByScan(latest) != null) {
                 if (sort.getColumnIds().size() == 1
                         && sort.getColumnIds().getQuick(0) == latest.getOutput().getTimestampColumnId()
                         && sort.getDirections().getQuick(0) == SortDirection.ASCENDING) {

@@ -52,8 +52,7 @@ public class TimestampSequenceNanoFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) {
-        if (args.getQuick(0) instanceof ConstantExpression c
-                && NanosTimestampDriver.INSTANCE.from(c.getLong(), ColumnType.getTimestampType(c.getDataType())) == Numbers.LONG_NULL) {
+        if (args.getQuick(0) instanceof ConstantExpression c && asNanos(c) == Numbers.LONG_NULL) {
             return bindContext.nullConstant(ColumnType.TIMESTAMP_NANO, position);
         }
         return null;
@@ -95,7 +94,7 @@ public class TimestampSequenceNanoFunctionFactory implements FunctionFactory {
         int timestampType = ColumnType.TIMESTAMP_NANO;
         Function arg = args.getQuick(0);
         if (arg.isConstant()) {
-            final long start = NanosTimestampDriver.INSTANCE.from(arg.getTimestamp(null), arg.getType());
+            final long start = asNanos(arg);
             if (start == Numbers.LONG_NULL) {
                 CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, args));
                 return NanosTimestampDriver.INSTANCE.getTimestampConstantNull();
@@ -110,5 +109,23 @@ public class TimestampSequenceNanoFunctionFactory implements FunctionFactory {
     @Override
     public boolean supportsRandomAccess() {
         return false;
+    }
+
+    private static long asNanos(ConstantExpression expr) {
+        final int type = expr.getDataType();
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.NULL -> Numbers.LONG_NULL;
+            case ColumnType.DATE -> NanosTimestampDriver.INSTANCE.fromDate(expr.getLongValue());
+            case ColumnType.TIMESTAMP -> NanosTimestampDriver.INSTANCE.from(expr.getLongValue(), type);
+            default -> expr.getLong();
+        };
+    }
+
+    private static long asNanos(Function arg) {
+        final int type = arg.getType();
+        if (ColumnType.tagOf(type) == ColumnType.DATE) {
+            return NanosTimestampDriver.INSTANCE.fromDate(arg.getDate(null));
+        }
+        return NanosTimestampDriver.INSTANCE.from(arg.getTimestamp(null), ColumnType.getTimestampType(type));
     }
 }

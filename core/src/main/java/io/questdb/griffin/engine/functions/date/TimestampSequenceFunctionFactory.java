@@ -57,8 +57,7 @@ public class TimestampSequenceFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) {
-        if (args.getQuick(0) instanceof ConstantExpression c
-                && MicrosTimestampDriver.INSTANCE.from(c.getLong(), ColumnType.getTimestampType(c.getDataType())) == Numbers.LONG_NULL) {
+        if (args.getQuick(0) instanceof ConstantExpression c && asMicros(c) == Numbers.LONG_NULL) {
             return bindContext.nullConstant(ColumnType.TIMESTAMP_MICRO, position);
         }
         return null;
@@ -100,7 +99,7 @@ public class TimestampSequenceFunctionFactory implements FunctionFactory {
         int timestampType = ColumnType.TIMESTAMP_MICRO;
         Function arg = args.getQuick(0);
         if (arg.isConstant()) {
-            final long start = MicrosTimestampDriver.INSTANCE.from(arg.getTimestamp(null), arg.getType());
+            final long start = asMicros(arg);
             if (start == Numbers.LONG_NULL) {
                 CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, args));
                 return MicrosTimestampDriver.INSTANCE.getTimestampConstantNull();
@@ -115,6 +114,24 @@ public class TimestampSequenceFunctionFactory implements FunctionFactory {
     @Override
     public boolean supportsRandomAccess() {
         return false;
+    }
+
+    private static long asMicros(ConstantExpression expr) {
+        final int type = expr.getDataType();
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.NULL -> Numbers.LONG_NULL;
+            case ColumnType.DATE -> MicrosTimestampDriver.INSTANCE.fromDate(expr.getLongValue());
+            case ColumnType.TIMESTAMP -> MicrosTimestampDriver.INSTANCE.from(expr.getLongValue(), type);
+            default -> expr.getLong();
+        };
+    }
+
+    private static long asMicros(Function arg) {
+        final int type = arg.getType();
+        if (ColumnType.tagOf(type) == ColumnType.DATE) {
+            return MicrosTimestampDriver.INSTANCE.fromDate(arg.getDate(null));
+        }
+        return MicrosTimestampDriver.INSTANCE.from(arg.getTimestamp(null), ColumnType.getTimestampType(type));
     }
 
     public static class TimestampSequenceFunction extends TimestampFunction {

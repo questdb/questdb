@@ -226,6 +226,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     private final VacuumColumnVersions vacuumColumnVersions;
     protected CharSequence sqlText;
     private boolean closed = false;
+    private boolean isLastGeneratedSelectCacheable;
     // True when the wildcard of the last materialized view query parsed by compileMatViewQuery() is one the
     // parser added to a query written without SELECT, such as `base WHERE v > 0`.
     private boolean isMatViewWildcardArtificial;
@@ -635,7 +636,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         QueryModel queryModel = initialQueryModel;
         for (; ; ) {
             try {
-                return generateSelectOneShot(queryModel, null, executionContext, generateProgressLogger);
+                final boolean cacheable = queryModel.isCacheable();
+                final RecordCursorFactory factory = generateSelectOneShot(queryModel, null, executionContext, generateProgressLogger);
+                isLastGeneratedSelectCacheable = cacheable;
+                return factory;
             } catch (TableReferenceOutOfDateException e) {
                 consumeRecompileAttempt(e);
                 LOG.info().$("retrying plan [q=`").$(queryModel).$("`, fd=").$(executionContext.getRequestFd()).I$();
@@ -4058,14 +4062,13 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         final ExpiryReadPolicy previousExpiryReadPolicy = executionContext.getExpiryReadPolicy();
         final CharSequence previousMaterializingViewName = executionContext.getExpiryMaterializingViewName();
         if (createMatViewOp != null) {
+            createMatViewOp.resetDerivedMetadata();
             executionContext.pushTimestampRequiredFlag(createTableOp.isTimestampRequired());
         }
         try {
             if (createMatViewOp != null) {
                 executionContext.setAllowNonDeterministicFunction(false);
                 executionContext.setExpiryReadPolicy(ExpiryReadPolicy.REJECT, createMatViewOp.getTableName());
-                // Armed through generateSelectWithRetries() too: a retry binds the query again, and the calls
-                // recorded have to come from the pass that builds the factory.
                 planner.setBareNoArgCallRecording(true);
             } else {
                 planner.setViewDefinitionDependencies(((CreateViewOperation) op).getViewDefinition().getDependencies());
@@ -4116,14 +4119,16 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             } catch (Throwable th) {
                 // Rejecting the query after binding returned leaves the cursor functions it
                 // instantiated for FROM/JOIN table functions unowned: generation, which takes them over,
-                // has not run yet. Freeing after generateSelectWithRetries below would be a double free.
+                // has not run yet. Freeing after generation below would be a double free.
                 planner.freePlanningResources(th);
                 throw th;
             }
 
             try {
                 if (createMatViewOp != null) {
-                    compiledQuery.ofSelect(generateSelectWithRetries(queryModel, executionContext, false), cacheable);
+                    // A table out of date reaches executeCreateMatView(), which compiles the SELECT again,
+                    // re-running wildcard capture, deferred checks and plan metadata validation.
+                    compiledQuery.ofSelect(generateSelectWithoutRetries(queryModel, executionContext, false), cacheable);
                 } else {
                     // A table out of date reaches executeCreateView(), which compiles the SELECT again, its dependency
                     // map included.
@@ -4562,6 +4567,14 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         }
     }
 
+    private ExplainModel compileExplainExecutionModel(SqlExecutionContext executionContext) throws SqlException {
+        final ExecutionModel executionModel = compileExecutionModel(executionContext);
+        if (executionModel.getModelType() != ExecutionModel.EXPLAIN) {
+            throw SqlException.position(0).put("EXPLAIN query expected");
+        }
+        return (ExplainModel) executionModel;
+    }
+
     private RecordCursorFactory compileExplainWithExpiryPolicyRetries(
             ExplainModel initialExplainModel,
             SqlExecutionContext executionContext,
@@ -4571,7 +4584,18 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         long expiryPolicyVersion = initialExpiryPolicyVersion;
         int remainingRetries = maxRecompileAttempts;
         for (; ; ) {
-            final RecordCursorFactory factory = generateExplain(explainModel, executionContext);
+            final RecordCursorFactory factory;
+            try {
+                factory = generateExplain(explainModel, executionContext);
+            } catch (TableReferenceOutOfDateException e) {
+                consumeRecompileAttempt(e);
+                LOG.info().$("retrying explain [fd=").$(executionContext.getRequestFd()).I$();
+                clearExceptSqlText();
+                lexer.restart();
+                expiryPolicyVersion = engine.getMetadataCache().getExpiryPolicyVersion();
+                explainModel = compileExplainExecutionModel(executionContext);
+                continue;
+            }
             final long currentExpiryPolicyVersion = engine.getMetadataCache().getExpiryPolicyVersion();
             if (expiryPolicyVersion == currentExpiryPolicyVersion) {
                 return factory;
@@ -4586,11 +4610,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             clearExceptSqlText();
             lexer.restart();
             expiryPolicyVersion = engine.getMetadataCache().getExpiryPolicyVersion();
-            final ExecutionModel executionModel = compileExecutionModel(executionContext);
-            if (executionModel.getModelType() != ExecutionModel.EXPLAIN) {
-                throw SqlException.position(0).put("EXPLAIN query expected");
-            }
-            explainModel = (ExplainModel) executionModel;
+            explainModel = compileExplainExecutionModel(executionContext);
         }
     }
 
@@ -5190,15 +5210,12 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         long expiryPolicyVersion = initialExpiryPolicyVersion;
         int remainingRetries = maxRecompileAttempts;
         for (; ; ) {
-            // Read the flag before generating: generateSelectWithRetries() recompiles the execution
-            // model on a retry, and clearExceptSqlText() recycles this one back into the model pool.
-            // Only binding sets the flag, and it has already run, so the value is final here.
-            final boolean cacheable = queryModel.isCacheable();
             final RecordCursorFactory factory = generateSelectWithRetries(
                     queryModel,
                     executionContext,
                     generateProgressLogger
             );
+            final boolean cacheable = isLastGeneratedSelectCacheable;
             final long currentExpiryPolicyVersion = engine.getMetadataCache().getExpiryPolicyVersion();
             if (expiryPolicyVersion == currentExpiryPolicyVersion) {
                 compiledQuery.ofSelect(factory, cacheable);
@@ -5209,7 +5226,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             if (--remainingRetries < 0) {
                 throw SqlException.position(0).put("too many row-expiry policy changes during compilation");
             }
-            LOG.info().$("retrying plan after row-expiry policy change [q=`").$(queryModel)
+            LOG.info().$("retrying plan after row-expiry policy change [q=`").$(sqlText)
                     .$("`, fd=").$(executionContext.getRequestFd()).I$();
             clearExceptSqlText();
             lexer.restart();
@@ -5415,6 +5432,15 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         compiledQuery.ofTruncate();
     }
 
+    private QueryModel compileUpdateExecutionModel(SqlExecutionContext executionContext) throws SqlException {
+        final ExecutionModel executionModel = compileExecutionModel(executionContext);
+        if (executionModel.getModelType() != ExecutionModel.UPDATE) {
+            throw SqlException.position(0).put("UPDATE query expected");
+        }
+        checkVisibleViewModification(executionModel, executionContext);
+        return (QueryModel) executionModel;
+    }
+
     private UpdateOperation compileUpdateWithExpiryPolicyRetries(
             QueryModel initialUpdateQueryModel,
             SqlExecutionContext executionContext,
@@ -5424,10 +5450,23 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         long expiryPolicyVersion = initialExpiryPolicyVersion;
         int remainingRetries = maxRecompileAttempts;
         for (; ; ) {
-            final TableToken tableToken = executionContext.getTableToken(updateQueryModel.getTableName());
             final UpdateOperation updateOperation;
-            try (TableRecordMetadata metadata = executionContext.getMetadataForWrite(tableToken)) {
-                updateOperation = generateUpdate(updateQueryModel, executionContext);
+            try {
+                final TableToken tableToken = executionContext.getTableToken(updateQueryModel.getTableName());
+                try (TableRecordMetadata metadata = executionContext.getMetadataForWrite(tableToken)) {
+                    updateOperation = generateUpdate(updateQueryModel, executionContext);
+                }
+            } catch (TableReferenceOutOfDateException e) {
+                if (executionContext.isWalApplication()) {
+                    throw e;
+                }
+                consumeRecompileAttempt(e);
+                LOG.info().$("retrying update [fd=").$(executionContext.getRequestFd()).I$();
+                clearExceptSqlText();
+                lexer.restart();
+                expiryPolicyVersion = engine.getMetadataCache().getExpiryPolicyVersion();
+                updateQueryModel = compileUpdateExecutionModel(executionContext);
+                continue;
             }
             final long currentExpiryPolicyVersion = engine.getMetadataCache().getExpiryPolicyVersion();
             if (expiryPolicyVersion == currentExpiryPolicyVersion) {
@@ -5443,11 +5482,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             clearExceptSqlText();
             lexer.restart();
             expiryPolicyVersion = engine.getMetadataCache().getExpiryPolicyVersion();
-            final ExecutionModel executionModel = compileExecutionModel(executionContext);
-            if (executionModel.getModelType() != ExecutionModel.UPDATE) {
-                throw SqlException.position(0).put("UPDATE query expected");
-            }
-            updateQueryModel = (QueryModel) executionModel;
+            updateQueryModel = compileUpdateExecutionModel(executionContext);
         }
     }
 

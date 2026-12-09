@@ -81,6 +81,56 @@ public class LatestByPlanningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDerivedLatestByPreservesOrderByTsUnderOuterFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, k SYMBOL, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('2024-01-01T00:00:00Z', 'B', 1),
+                    ('2024-01-01T01:00:00Z', 'A', 2),
+                    ('2024-01-01T02:00:00Z', 'B', 3)
+                    """);
+            assertQuery("""
+                    SELECT * FROM (
+                        SELECT ts, k, v FROM (SELECT ts, k, v + 0 AS v FROM t) LATEST ON ts PARTITION BY k ORDER BY ts
+                    ) WHERE v > 0
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Encode sort", "LatestBy light")
+                    .inferTimestamp()
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .returns("""
+                            ts\tk\tv
+                            2024-01-01T01:00:00.000000Z\tA\t2
+                            2024-01-01T02:00:00.000000Z\tB\t3
+                            """);
+
+            execute("CREATE TABLE t_idx (ts TIMESTAMP, k SYMBOL INDEX) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t_idx VALUES
+                    ('2024-01-01T00:00:00Z', 'B'),
+                    ('2024-01-01T01:00:00Z', 'A'),
+                    ('2024-01-01T02:00:00Z', 'B')
+                    """);
+            assertQuery("""
+                    SELECT * FROM (
+                        SELECT ts, k FROM t_idx WHERE k IN ('B', 'A') LATEST ON ts PARTITION BY k ORDER BY ts
+                    ) WHERE ts > '2024-01-01T00:00:00Z'
+                    """)
+                    .noLeakCheck()
+                    .inferTimestamp()
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .returns("""
+                            ts\tk
+                            2024-01-01T01:00:00.000000Z\tA
+                            2024-01-01T02:00:00.000000Z\tB
+                            """);
+        });
+    }
+
+    @Test
     public void testDerivedTimestampOrderingAndAliases() throws Exception {
         assertMemoryLeak(() -> {
             createRows(false);

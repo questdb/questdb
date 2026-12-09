@@ -29,8 +29,10 @@ import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.FillMode;
 import io.questdb.griffin.plan.logical.FillPlan;
+import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
 import org.junit.Test;
@@ -42,10 +44,18 @@ public class FillRewriteTest extends AbstractCairoTest {
             createRows();
             final String hiddenSource = "SELECT ts,b FROM (SELECT ts,g,sum(v) a,count() b FROM lp_fill_prune"
                     + " SAMPLE BY 1h FILL(PREV,PREV(a)) ALIGN TO CALENDAR) WHERE g=1 AND b>1 ORDER BY ts";
-            assertFilledRows(hiddenSource, "ts\tb\n2024-01-01T01:00:00.000000Z\t10\n");
+            assertFilledRows(hiddenSource, """
+                    ts\tb
+                    2024-01-01T01:00:00.000000Z\t10
+                    2024-01-01T03:00:00.000000Z\t30
+                    """);
             final String visibleSource = "SELECT ts,a,b FROM (SELECT ts,g,sum(v) a,count() b FROM lp_fill_prune"
                     + " SAMPLE BY 1h FILL(PREV,PREV(a)) ALIGN TO CALENDAR) WHERE g=1 AND b>1 ORDER BY ts";
-            assertFilledRows(visibleSource, "ts\ta\tb\n2024-01-01T01:00:00.000000Z\t10\t10\n");
+            assertFilledRows(visibleSource, """
+                    ts\ta\tb
+                    2024-01-01T01:00:00.000000Z\t10\t10
+                    2024-01-01T03:00:00.000000Z\t30\t30
+                    """);
             assertFilledRows("SELECT b FROM (SELECT ts,sum(v) a,sum(v) b FROM lp_fill_prune"
                             + " SAMPLE BY 1h FILL(11,22) ALIGN TO CALENDAR) ORDER BY ts",
                     "b\n30\n22\n30\n40\n");
@@ -66,6 +76,94 @@ public class FillRewriteTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM " + table + " ORDER BY ts").timestamp("ts").expectSize().returns(
                     "ts\tn\n2024-01-01T00:00:00.000000Z\t2\n2024-01-01T01:00:00.000000Z\t2\n"
                             + "2024-01-01T02:00:00.000000Z\t1\n2024-01-01T03:00:00.000000Z\t1\n");
+        });
+    }
+
+    @Test
+    public void testKeyFilterPreservesGlobalFillSpan() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, k SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('2024-01-01T00:10:00Z', 'B', 10),
+                    ('2024-01-01T01:10:00Z', 'A', 20),
+                    ('2024-01-01T02:10:00Z', 'B', 30)
+                    """);
+            final String expectedZero = """
+                    ts\tk\ts
+                    2024-01-01T00:00:00.000000Z\tA\t0
+                    2024-01-01T01:00:00.000000Z\tA\t20
+                    2024-01-01T02:00:00.000000Z\tA\t0
+                    """;
+            final String expectedPrev = """
+                    ts\tk\ts
+                    2024-01-01T00:00:00.000000Z\tA\tnull
+                    2024-01-01T01:00:00.000000Z\tA\t20
+                    2024-01-01T02:00:00.000000Z\tA\t20
+                    """;
+
+            final String unboundedZero = "SELECT * FROM (SELECT ts, k, sum(v) AS s FROM t SAMPLE BY 1h FILL(0) ALIGN TO CALENDAR) WHERE k = 'A'";
+            assertQuery(unboundedZero)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .withPlanContaining("Filter", "Sample By Fill")
+                    .returns(expectedZero);
+            assertFilterAboveFill(unboundedZero, true);
+
+            assertQuery("SELECT * FROM (SELECT ts, k, sum(v) AS s FROM t SAMPLE BY 1h FILL(PREV) ALIGN TO CALENDAR) WHERE k = 'A'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .withPlanContaining("Filter", "Sample By Fill")
+                    .returns(expectedPrev);
+
+            assertQuery("SELECT * FROM (SELECT ts, k, sum(v) AS s FROM t SAMPLE BY 1h FROM '2024-01-01T00:00:00Z' FILL(0) ALIGN TO CALENDAR) WHERE k = 'A'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns(expectedZero);
+
+            assertQuery("SELECT * FROM (SELECT ts, k, sum(v) AS s FROM t SAMPLE BY 1h TO '2024-01-01T03:00:00Z' FILL(0) ALIGN TO CALENDAR) WHERE k = 'A'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns(expectedZero);
+
+            final String nullTo = "SELECT * FROM (SELECT ts, k, sum(v) AS s FROM t SAMPLE BY 1h FROM '2024-01-01T00:00:00Z' TO null::timestamp FILL(0) ALIGN TO CALENDAR) WHERE k = 'A'";
+            assertQuery(nullTo)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("ts\tk\ts\n");
+            assertFilterAboveFill(nullTo, true);
+
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, MicrosFormatUtils.parseTimestamp("2024-01-01T03:00:00.000000Z"));
+            final String bindTo = "SELECT * FROM (SELECT ts, k, sum(v) AS s FROM t SAMPLE BY 1h FROM '2024-01-01T00:00:00Z' TO $1 FILL(0) ALIGN TO CALENDAR) WHERE k = 'A'";
+            assertQuery(bindTo)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns(expectedZero);
+            assertFilterAboveFill(bindTo, true);
+            bindVariableService.clear();
+
+            final String boundedZero = "SELECT * FROM (SELECT ts, k, sum(v) AS s FROM t SAMPLE BY 1h FROM '2024-01-01T00:00:00Z' TO '2024-01-01T03:00:00Z' FILL(0) ALIGN TO CALENDAR) WHERE k = 'A'";
+            assertQuery(boundedZero)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .withPlanContaining("Sample By Fill")
+                    .returns(expectedZero);
+            assertFilterAboveFill(boundedZero, false);
+
+            assertQuery("SELECT * FROM (SELECT ts, k, sum(v) AS s FROM t SAMPLE BY 1h FROM '2024-01-01T00:00:00Z' TO '2024-01-01T03:00:00Z' FILL(PREV) ALIGN TO CALENDAR) WHERE k = 'A'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .withPlanContaining("Sample By Fill")
+                    .returns(expectedPrev);
         });
     }
 
@@ -120,6 +218,27 @@ public class FillRewriteTest extends AbstractCairoTest {
             fills += assertFillDependencies(plan.inputAt(i));
         }
         return fills;
+    }
+
+    private static boolean hasFilterAboveFill(LogicalPlan plan, boolean sawFilter) {
+        if (plan instanceof FillPlan) {
+            return sawFilter;
+        }
+        final boolean hasFilter = sawFilter || plan instanceof FilterPlan;
+        for (int i = 0, n = plan.inputCount(); i < n; i++) {
+            if (hasFilterAboveFill(plan.inputAt(i), hasFilter)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void assertFilterAboveFill(String sql, boolean expected) throws Exception {
+        try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+            try (RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                Assert.assertEquals(expected, hasFilterAboveFill(compiler.getPlanForTesting(), false));
+            }
+        }
     }
 
     private void assertFilledRows(String sql, String expected) throws Exception {

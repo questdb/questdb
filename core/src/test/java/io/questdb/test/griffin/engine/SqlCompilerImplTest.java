@@ -3202,6 +3202,289 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCreateMatViewRetriesOutOfDateTableFromScratch() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (k SYMBOL, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base VALUES ('a', 1, '2024-01-01T00:00:00.000000Z')");
+            drainWalQueue();
+
+            // Passthrough wildcard view: a concurrent ALTER TABLE between bind and codegen
+            // must propagate to executeCreateMatView() so wildcard capture and plan metadata
+            // validation re-run against the updated base schema.
+            final AtomicInteger passAttempts = new AtomicInteger();
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine) {
+                @Override
+                protected RecordCursorFactory generateSelectOneShot(
+                        QueryModel selectQueryModel,
+                        @Nullable Subquery subquery,
+                        SqlExecutionContext executionContext,
+                        boolean generateProgressLogger
+                ) throws SqlException {
+                    if (subquery == null && passAttempts.incrementAndGet() == 1) {
+                        engine.execute("ALTER TABLE base ADD COLUMN extra INT", executionContext);
+                        drainWalQueue();
+                    }
+                    return super.generateSelectOneShot(selectQueryModel, subquery, executionContext, generateProgressLogger);
+                }
+            }) {
+                final CompiledQuery cq = compiler.compile("CREATE MATERIALIZED VIEW mv_pass AS (SELECT * FROM base)", sqlExecutionContext);
+                Assert.assertEquals(CREATE_MAT_VIEW, cq.getType());
+                try (Operation op = cq.getOperation()) {
+                    Assert.assertTrue(compiler.execute(op, sqlExecutionContext));
+                }
+                Assert.assertEquals(2, passAttempts.get());
+            }
+
+            // Aggregating view with PERIOD (SAMPLE BY INTERVAL): resetDerivedMetadata() restores
+            // declared period and timestamp state before the retry re-validates the plan.
+            final AtomicInteger periodAttempts = new AtomicInteger();
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine) {
+                @Override
+                protected RecordCursorFactory generateSelectOneShot(
+                        QueryModel selectQueryModel,
+                        @Nullable Subquery subquery,
+                        SqlExecutionContext executionContext,
+                        boolean generateProgressLogger
+                ) throws SqlException {
+                    if (subquery == null && periodAttempts.incrementAndGet() == 1) {
+                        engine.execute("ALTER TABLE base ADD COLUMN extra2 INT", executionContext);
+                        drainWalQueue();
+                    }
+                    return super.generateSelectOneShot(selectQueryModel, subquery, executionContext, generateProgressLogger);
+                }
+            }) {
+                final CompiledQuery cq = compiler.compile(
+                        "CREATE MATERIALIZED VIEW mv_period REFRESH PERIOD (SAMPLE BY INTERVAL) AS (SELECT ts, count() c FROM base SAMPLE BY 1h) PARTITION BY DAY",
+                        sqlExecutionContext
+                );
+                Assert.assertEquals(CREATE_MAT_VIEW, cq.getType());
+                try (Operation op = cq.getOperation()) {
+                    Assert.assertTrue(compiler.execute(op, sqlExecutionContext));
+                }
+                Assert.assertEquals(2, periodAttempts.get());
+            }
+
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT * FROM mv_pass")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            k\tv\tts\textra
+                            a\t1\t2024-01-01T00:00:00.000000Z\tnull
+                            """);
+            assertQuery("SELECT * FROM mv_period")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tc
+                            2024-01-01T00:00:00.000000Z\t1
+                            """);
+        });
+    }
+
+    @Test
+    public void testExplainAndUpdateRetryOutOfDateTableDuringCodegen() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k SYMBOL, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("CREATE TABLE u (k SYMBOL, w LONG)");
+            execute("INSERT INTO t VALUES ('a', 1, '2024-01-01T00:00:00.000000Z'), ('b', 2, '2024-01-01T00:00:01.000000Z')");
+            execute("INSERT INTO u VALUES ('a', 10)");
+
+            // EXPLAIN SELECT retries when a referenced table changes before codegen.
+            try (SchemaChangingCompiler compiler = new SchemaChangingCompiler(engine, 1, "ALTER TABLE t ADD COLUMN extra1 INT")) {
+                final CompiledQuery cq = compiler.compile("EXPLAIN SELECT * FROM t", sqlExecutionContext);
+                Assert.assertEquals(EXPLAIN, cq.getType());
+                try (RecordCursorFactory factory = cq.getRecordCursorFactory(); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertTrue(cursor.hasNext());
+                }
+                Assert.assertEquals(2, compiler.generationCount);
+            }
+
+            // EXPLAIN UPDATE retries when the target table changes before codegen.
+            try (SchemaChangingCompiler compiler = new SchemaChangingCompiler(engine, 1, "ALTER TABLE t ADD COLUMN extra2 INT")) {
+                final CompiledQuery cq = compiler.compile("EXPLAIN UPDATE t SET v = v + 1", sqlExecutionContext);
+                Assert.assertEquals(EXPLAIN, cq.getType());
+                try (RecordCursorFactory factory = cq.getRecordCursorFactory(); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertTrue(cursor.hasNext());
+                }
+                Assert.assertEquals(2, compiler.generationCount);
+            }
+
+            // Non-WAL UPDATE retries when a joined/referenced table changes before codegen.
+            try (SchemaChangingCompiler compiler = new SchemaChangingCompiler(engine, 1, "ALTER TABLE u ADD COLUMN extra INT")) {
+                final CompiledQuery cq = compiler.compile("UPDATE t SET v = v + 10 WHERE k IN (SELECT k FROM u)", sqlExecutionContext);
+                Assert.assertEquals(UPDATE, cq.getType());
+                try (OperationFuture future = cq.execute(null)) {
+                    future.await();
+                }
+                Assert.assertEquals(2, compiler.generationCount);
+            }
+            assertQuery("SELECT k, v FROM t ORDER BY k")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tv
+                            a\t11
+                            b\t2
+                            """);
+
+            // WAL UPDATE retries when the target table changes before codegen.
+            execute("CREATE TABLE tw (k SYMBOL, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO tw VALUES ('a', 5, '2024-01-01T00:00:00.000000Z')");
+            drainWalQueue();
+            final AtomicInteger walAttempts = new AtomicInteger();
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine) {
+                @Override
+                protected RecordCursorFactory generateSelectOneShot(
+                        QueryModel selectQueryModel,
+                        @Nullable Subquery subquery,
+                        SqlExecutionContext executionContext,
+                        boolean generateProgressLogger
+                ) throws SqlException {
+                    if (subquery == null && walAttempts.incrementAndGet() == 1) {
+                        engine.execute("ALTER TABLE tw ADD COLUMN extra INT", executionContext);
+                        drainWalQueue();
+                    }
+                    return super.generateSelectOneShot(selectQueryModel, subquery, executionContext, generateProgressLogger);
+                }
+            }) {
+                final CompiledQuery cq = compiler.compile("UPDATE tw SET v = v + 7", sqlExecutionContext);
+                Assert.assertEquals(UPDATE, cq.getType());
+                try (OperationFuture future = cq.execute(null)) {
+                    future.await();
+                }
+                Assert.assertEquals(2, walAttempts.get());
+            }
+            drainWalQueue();
+            assertQuery("SELECT k, v FROM tw")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tv
+                            a\t12
+                            """);
+
+            // Exhausting recompile attempts fails cleanly with too many retries for both EXPLAIN and UPDATE.
+            final AtomicInteger colCounter = new AtomicInteger();
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine) {
+                @Override
+                protected RecordCursorFactory generateSelectOneShot(
+                        QueryModel selectQueryModel,
+                        @Nullable Subquery subquery,
+                        SqlExecutionContext executionContext,
+                        boolean generateProgressLogger
+                ) throws SqlException {
+                    if (subquery == null) {
+                        engine.execute("ALTER TABLE u ADD COLUMN c" + colCounter.incrementAndGet() + " INT", executionContext);
+                    }
+                    return super.generateSelectOneShot(selectQueryModel, subquery, executionContext, generateProgressLogger);
+                }
+            }) {
+                try {
+                    compiler.compile("EXPLAIN SELECT * FROM u", sqlExecutionContext);
+                    Assert.fail("expected retry exhaustion for EXPLAIN");
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "too many ");
+                }
+                try {
+                    compiler.compile("UPDATE t SET v = v + 1 WHERE k IN (SELECT k FROM u)", sqlExecutionContext);
+                    Assert.fail("expected retry exhaustion for UPDATE");
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "too many ");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSelectCacheableReflectsFinalModelAfterRetry() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE data (cat SYMBOL, val LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("CREATE TABLE names (cat SYMBOL)");
+            execute("INSERT INTO data VALUES ('a', 1, '2024-01-01T00:00:00.000000Z'), ('b', 2, '2024-01-01T00:00:01.000000Z')");
+            execute("INSERT INTO names VALUES ('a'), ('b')");
+            execute("CREATE VIEW v AS (SELECT cat, val FROM data)");
+
+            // Cacheable -> non-cacheable: view changes to a dynamic PIVOT IN (subquery) during retry.
+            final AtomicInteger toNonCacheableAttempts = new AtomicInteger();
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine) {
+                @Override
+                protected RecordCursorFactory generateSelectOneShot(
+                        QueryModel selectQueryModel,
+                        @Nullable Subquery subquery,
+                        SqlExecutionContext executionContext,
+                        boolean generateProgressLogger
+                ) throws SqlException {
+                    if (subquery == null && toNonCacheableAttempts.incrementAndGet() == 1) {
+                        engine.execute("ALTER VIEW v AS (SELECT * FROM data PIVOT (SUM(val) FOR cat IN (SELECT cat FROM names ORDER BY cat)))", executionContext);
+                        engine.execute("ALTER TABLE data ADD COLUMN extra1 INT", executionContext);
+                    }
+                    return super.generateSelectOneShot(selectQueryModel, subquery, executionContext, generateProgressLogger);
+                }
+            }) {
+                final CompiledQuery cq = compiler.compile("SELECT * FROM v", sqlExecutionContext);
+                Assert.assertEquals(SELECT, cq.getType());
+                try (RecordCursorFactory factory = cq.getRecordCursorFactory()) {
+                    Assert.assertFalse("retried dynamic PIVOT view query must not be marked cacheable", cq.isCacheable());
+                    Assert.assertEquals(2, toNonCacheableAttempts.get());
+                    final StringSink sink = new StringSink();
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        CursorPrinter.println(factory.getMetadata(), sink);
+                        final Record record = cursor.getRecord();
+                        while (cursor.hasNext()) {
+                            CursorPrinter.println(record, factory.getMetadata(), sink);
+                        }
+                    }
+                    TestUtils.assertEquals("""
+                            a\tb
+                            1\t2
+                            """, sink);
+                }
+            }
+
+            // Non-cacheable -> cacheable: dynamic PIVOT view changes back to a plain SELECT during retry.
+            final AtomicInteger toCacheableAttempts = new AtomicInteger();
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine) {
+                @Override
+                protected RecordCursorFactory generateSelectOneShot(
+                        QueryModel selectQueryModel,
+                        @Nullable Subquery subquery,
+                        SqlExecutionContext executionContext,
+                        boolean generateProgressLogger
+                ) throws SqlException {
+                    if (subquery == null && toCacheableAttempts.incrementAndGet() == 1) {
+                        engine.execute("ALTER VIEW v AS (SELECT cat, val FROM data)", executionContext);
+                        engine.execute("ALTER TABLE data ADD COLUMN extra2 INT", executionContext);
+                    }
+                    return super.generateSelectOneShot(selectQueryModel, subquery, executionContext, generateProgressLogger);
+                }
+            }) {
+                final CompiledQuery cq = compiler.compile("SELECT * FROM v", sqlExecutionContext);
+                Assert.assertEquals(SELECT, cq.getType());
+                try (RecordCursorFactory factory = cq.getRecordCursorFactory()) {
+                    Assert.assertTrue("retried plain view query must be marked cacheable", cq.isCacheable());
+                    Assert.assertEquals(2, toCacheableAttempts.get());
+                    final StringSink sink = new StringSink();
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        CursorPrinter.println(factory.getMetadata(), sink);
+                        final Record record = cursor.getRecord();
+                        while (cursor.hasNext()) {
+                            CursorPrinter.println(record, factory.getMetadata(), sink);
+                        }
+                    }
+                    TestUtils.assertEquals("""
+                            cat\tval
+                            a\t1
+                            b\t2
+                            """, sink);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testCompileBatchPostCompileRetryReparsesSameStatement() throws Exception {
         // t changes after the third statement compiled and before it runs, so the callback's
         // cursor open throws TableReferenceOutOfDateException. compileBatch() must recompile the

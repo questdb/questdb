@@ -51,18 +51,22 @@ public class SortedSymbolIndexRecordCursorFactory extends AbstractPageFrameRecor
             @NotNull IntList columnSizeShifts
     ) {
         super(metadata, partitionFrameCursorFactory, columnIndexes, columnSizeShifts);
-
-        cursor = new KeyOrderedPageFrameRecordCursor(
-                configuration,
-                metadata,
-                new SortedSymbolIndexRowCursorFactory(
-                        columnIndex,
-                        columnOrderAsc,
-                        indexDirection
-                ),
-                true,
-                null
-        );
+        try {
+            cursor = new KeyOrderedPageFrameRecordCursor(
+                    configuration,
+                    metadata,
+                    new SortedSymbolIndexRowCursorFactory(
+                            columnIndex,
+                            columnOrderAsc,
+                            indexDirection
+                    ),
+                    true,
+                    null
+            );
+        } catch (Throwable th) {
+            Misc.free(this, th);
+            throw th;
+        }
     }
 
     @Override

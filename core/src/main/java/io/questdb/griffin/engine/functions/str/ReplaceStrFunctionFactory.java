@@ -58,7 +58,7 @@ public class ReplaceStrFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) {
-        if (args.getQuick(2) instanceof ConstantExpression withWhat && withWhat.isNull()) {
+        if (args.getQuick(2) instanceof ConstantExpression withWhat && withWhat.getStr() == null) {
             return bindContext.nullConstant(ColumnType.STRING, position);
         }
         if (args.getQuick(1) instanceof ConstantExpression term) {
@@ -72,8 +72,13 @@ public class ReplaceStrFunctionFactory implements FunctionFactory {
         }
         if (args.getQuick(0) instanceof ConstantExpression value) {
             final CharSequence valText = value.getStr();
-            if (valText == null || valText.isEmpty()) {
-                return value;
+            if (valText == null) {
+                return bindContext.nullConstant(ColumnType.STRING, position);
+            }
+            if (valText.isEmpty()) {
+                return ColumnType.tagOf(value.getDataType()) == ColumnType.STRING
+                        ? value
+                        : bindContext.nextConstant().ofString("", position);
             }
         }
         return null;
@@ -126,7 +131,15 @@ public class ReplaceStrFunctionFactory implements FunctionFactory {
 
         if (value.isConstant()) {
             int len = value.getStrLen(null);
-            if (len < 1) {
+            if (len < 0) {
+                CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, args));
+                return StrConstant.NULL;
+            }
+            if (len == 0) {
+                if (ColumnType.tagOf(value.getType()) != ColumnType.STRING) {
+                    CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, args));
+                    return StrConstant.EMPTY;
+                }
                 args.setQuick(1, null);
                 Misc.free(term);
                 args.setQuick(2, null);

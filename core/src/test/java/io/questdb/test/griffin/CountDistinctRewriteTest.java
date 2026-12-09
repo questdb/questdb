@@ -498,6 +498,43 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNonDeterministicKeyIsNotRewritten() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE cd_rnd AS (SELECT x::INT x FROM long_sequence(50))");
+            assertQuery("SELECT count_distinct(rnd_int(0, 1, 1)) c FROM long_sequence(50)")
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .withPlanContaining("values: [count_distinct(rnd_int(0,1,1))]")
+                    .withPlanNotContaining("Count\n")
+                    .returns("""
+                            c
+                            2
+                            """);
+            assertQuery("SELECT count_distinct(rnd_int(0, 1, 1)) c FROM cd_rnd")
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .withPlanContaining("values: [count_distinct(rnd_int(0,1,1))]")
+                    .withPlanNotContaining("Count\n")
+                    .returns("""
+                            c
+                            2
+                            """);
+            assertQuery("SELECT count_distinct(CASE WHEN rnd_boolean() THEN 1 ELSE null END) c FROM cd_rnd")
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .withPlanContaining("values: [count_distinct(")
+                    .withPlanNotContaining("Count\n")
+                    .returns("""
+                            c
+                            1
+                            """);
+        });
+    }
+
+    @Test
     public void testRetainedComputedKeySurvivesCompilerReuseAndReopens() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE cd_lifetime (x INT)");

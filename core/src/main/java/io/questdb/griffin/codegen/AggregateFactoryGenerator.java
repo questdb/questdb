@@ -783,6 +783,7 @@ public final class AggregateFactoryGenerator {
             IntList outputIndexes,
             SqlExecutionContext executionContext
     ) throws SqlException {
+        ObjList<Function> sampleFunctions = null;
         ObjList<Function> keyFunctions = null;
         ObjList<Function> recordFunctions = null;
         ObjList<ObjList<GroupByFunction>> workerAggregates = null;
@@ -796,15 +797,10 @@ public final class AggregateFactoryGenerator {
             final ArrayColumnTypes valueTypes = new ArrayColumnTypes().add(ColumnType.BYTE);
             final ListColumnFilter columnFilter = new ListColumnFilter();
             final IntList keySlots = new IntList();
-            final ObjList<Function> sampleFunctions = new ObjList<>(plan.getOutput().getColumnCount());
+            sampleFunctions = new ObjList<>(plan.getOutput().getColumnCount());
             recordFunctions = new ObjList<>(plan.getOutput().getColumnCount() + 1);
-            try {
-                instantiateAggregates(plan, input, baseMetadata, functionInstantiator, executionContext, aggregates, sampleFunctions, valueTypes);
-                layOutColumnKeys(plan, input, baseMetadata, sampleFunctions, keyTypes, valueTypes, columnFilter, keySlots);
-            } catch (Throwable th) {
-                Misc.freeObjList(sampleFunctions, th);
-                throw th;
-            }
+            instantiateAggregates(plan, input, baseMetadata, functionInstantiator, executionContext, aggregates, sampleFunctions, valueTypes);
+            layOutColumnKeys(plan, input, baseMetadata, sampleFunctions, keyTypes, valueTypes, columnFilter, keySlots);
             final GenericRecordMetadata metadata = new GenericRecordMetadata();
             outputIndexes.setAll(sampleFunctions.size(), -1);
             for (int i = 0, n = sampleFunctions.size(); i < n; i++) {
@@ -812,6 +808,7 @@ public final class AggregateFactoryGenerator {
                 if (function != null) {
                     outputIndexes.setQuick(i, recordFunctions.size());
                     recordFunctions.add(function);
+                    sampleFunctions.setQuick(i, null);
                     metadata.add(sampleMetadata.getColumnMetadata(i));
                 }
             }
@@ -846,6 +843,7 @@ public final class AggregateFactoryGenerator {
             if (!isTransferred) {
                 closeWorkers(workerAggregates, th);
                 closeWorkers(workerKeys, th);
+                Misc.freeObjList(sampleFunctions, th);
                 Misc.freeObjList(recordFunctions, th);
                 Misc.freeObjList(keyFunctions, th);
                 Misc.free(base, th);

@@ -51,7 +51,9 @@ import io.questdb.griffin.plan.logical.ForwardingPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.GroupingPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
+import io.questdb.griffin.plan.logical.HorizonJoinSlave;
 import io.questdb.griffin.plan.logical.JoinInput;
+import io.questdb.griffin.plan.logical.JoinKey;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LatestByPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
@@ -64,6 +66,7 @@ import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.UniqueColumnNames;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
+import io.questdb.griffin.plan.logical.WindowJoinStep;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.std.Chars;
@@ -128,14 +131,19 @@ final class ProjectionFactoryGenerator {
         return false;
     }
 
+    private static void addColumnReference(GenerationFrame frame, int columnId, int count) {
+        if (columnId >= 0) {
+            frame.setReferenceCount(columnId, Math.min(2, frame.getReferenceCount(columnId) + count));
+        }
+    }
+
     /**
      * These operators consume their inputs independently of reads of their output records. A join passes
      * source columns through, so the projection above still counts their reads.
      */
     private static void setInputReferenceCounts(GenerationFrame frame, LogicalPlan plan) {
-        final boolean isJoin = plan instanceof JoinPlan;
+        final boolean isPassThrough = plan instanceof JoinPlan || plan instanceof WindowJoinPlan || plan instanceof HorizonJoinPlan;
         for (int i = 0, n = plan.inputCount(); i < n; i++) {
-            final boolean isPassThrough = isJoin && !(LogicalPlans.skipFilters(plan.inputAt(i)) instanceof ProjectPlan);
             final OutputSchema input = plan.inputAt(i).getOutput();
             for (int j = 0, m = input.getColumnCount(); j < m; j++) {
                 final int columnId = input.getColumnId(j);
@@ -146,8 +154,7 @@ final class ProjectionFactoryGenerator {
 
     private void addColumnReferences(GenerationFrame frame, BoundExpression expression, int count) {
         if (expression instanceof ColumnExpression column) {
-            final int columnId = column.getColumnId();
-            frame.setReferenceCount(columnId, Math.min(2, frame.getReferenceCount(columnId) + count));
+            addColumnReference(frame, column.getColumnId(), count);
         } else if (expression instanceof FunctionExpression function) {
             for (int i = 0, n = function.getArgumentCount(); i < n; i++) {
                 addColumnReferences(frame, function.argumentAt(i), count);
@@ -351,20 +358,88 @@ final class ProjectionFactoryGenerator {
                 }
             }
             case JoinPlan join -> {
-                setInputReferenceCounts(frame, join);
-                final ObjList<JoinInput> inputs = join.getInputs();
-                for (int i = 0, n = inputs.size(); i < n; i++) {
-                    final JoinInput step = inputs.getQuick(i);
+                final ObjList<JoinInput> ordered = join.getOrderedInputs();
+                for (int i = 1, n = ordered.size(); i < n; i++) {
+                    final JoinInput step = ordered.getQuick(i);
                     if (step.getUnnest() != null) {
                         final ObjList<BoundExpression> expressions = step.getUnnest().getExpressions();
                         for (int j = 0, m = expressions.size(); j < m; j++) {
                             addColumnReferences(frame, expressions.getQuick(j), 1);
                         }
                     }
+                    final ObjList<JoinKey> keys = step.getKeys();
+                    for (int j = 0, m = keys.size(); j < m; j++) {
+                        final JoinKey key = keys.getQuick(j);
+                        addColumnReference(frame, key.getMasterColumnId(), 1);
+                        addColumnReference(frame, key.getSlaveColumnId(), 1);
+                    }
+                    if (step.getJoinType().isTemporal()) {
+                        addColumnReference(frame, ordered.getQuick(i - 1).getOutput().getTimestampColumnId(), 1);
+                        addColumnReference(frame, step.getInput().getOutput().getTimestampColumnId(), 1);
+                    }
+                    addColumnReference(frame, step.getMarkoutTimestampColumnId(), 1);
+                    addColumnReference(frame, step.getMarkoutSequenceColumnId(), 1);
+                    if (step.getAlgorithm() != null) {
+                        if (step.getKeyCheck() != null) {
+                            addColumnReferences(frame, step.getKeyCheck(), 1);
+                        }
+                        if (step.getMatchFilter() != null) {
+                            addColumnReferences(frame, step.getMatchFilter(), 1);
+                        }
+                        if (step.getJoinedRowFilter() != null) {
+                            addColumnReferences(frame, step.getJoinedRowFilter(), 1);
+                        }
+                        if (step.getNullKeyCheck() != null) {
+                            addColumnReferences(frame, step.getNullKeyCheck(), 1);
+                        }
+                        if (step.getSlaveNullKeyCheck() != null) {
+                            addColumnReferences(frame, step.getSlaveNullKeyCheck(), 1);
+                        }
+                    }
                 }
+                setInputReferenceCounts(frame, join);
             }
-            case WindowJoinPlan _, HorizonJoinPlan _, DistinctPlan _, LatestByPlan _, FillPlan _ ->
-                    setInputReferenceCounts(frame, plan);
+            case WindowJoinPlan windowJoin -> {
+                addColumnReference(frame, windowJoin.getMaster().getOutput().getTimestampColumnId(), 1);
+                final ObjList<WindowJoinStep> steps = windowJoin.getSteps();
+                for (int i = 0, n = steps.size(); i < n; i++) {
+                    final WindowJoinStep step = steps.getQuick(i);
+                    addColumnReference(frame, step.getSlave().getOutput().getTimestampColumnId(), 1);
+                    if (step.getLoExpression() != null) {
+                        addColumnReferences(frame, step.getLoExpression(), 1);
+                    }
+                    if (step.getHiExpression() != null) {
+                        addColumnReferences(frame, step.getHiExpression(), 1);
+                    }
+                    if (step.getFilter() != null) {
+                        addColumnReferences(frame, step.getFilter(), 1);
+                    }
+                    final ObjList<FunctionExpression> aggregates = step.getAggregates();
+                    for (int j = 0, m = aggregates.size(); j < m; j++) {
+                        addColumnReferences(frame, aggregates.getQuick(j), 1);
+                    }
+                }
+                setInputReferenceCounts(frame, windowJoin);
+            }
+            case HorizonJoinPlan horizon -> {
+                addColumnReference(frame, horizon.getMaster().getOutput().getTimestampColumnId(), 1);
+                final ObjList<HorizonJoinSlave> slaves = horizon.getSlaves();
+                for (int i = 0, n = slaves.size(); i < n; i++) {
+                    final HorizonJoinSlave slave = slaves.getQuick(i);
+                    addColumnReference(frame, slave.getInput().getOutput().getTimestampColumnId(), 1);
+                    final ObjList<JoinKey> keys = slave.getKeys();
+                    for (int j = 0, m = keys.size(); j < m; j++) {
+                        final JoinKey key = keys.getQuick(j);
+                        addColumnReference(frame, key.getMasterColumnId(), 1);
+                        addColumnReference(frame, key.getSlaveColumnId(), 1);
+                    }
+                    if (slave.getKeyCheck() != null) {
+                        addColumnReferences(frame, slave.getKeyCheck(), 1);
+                    }
+                }
+                setInputReferenceCounts(frame, horizon);
+            }
+            case DistinctPlan _, LatestByPlan _, FillPlan _ -> setInputReferenceCounts(frame, plan);
             default -> {
             }
         }

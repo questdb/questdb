@@ -110,7 +110,7 @@ public class MemoizationTest extends AbstractCairoTest {
             assertRowsAndMemoizers("SELECT sum(v),min(v) FROM (SELECT d+1.0 AS v FROM lp_memo)", "sum\tmin\n9.0\t2.0\n", 1);
             assertRowsAndMemoizers("SELECT s,s AS second FROM (SELECT sum(d+1.0) AS s FROM lp_memo)", "s\tsecond\n9.0\t9.0\n", 0);
             assertRowsAndMemoizers("SELECT l.v,l.v AS second FROM (SELECT id,d+1.0 AS v FROM lp_memo) l JOIN lp_memo r ON(id)",
-                    "v\tsecond\n4.0\t4.0\n2.0\t2.0\n3.0\t3.0\nnull\tnull\n", 0);
+                    "v\tsecond\n4.0\t4.0\n2.0\t2.0\n3.0\t3.0\nnull\tnull\n", 1);
             assertRowsAndMemoizers("SELECT v FROM (SELECT d+1.0 AS v FROM lp_memo LIMIT 2) WHERE v>0.0", "v\n4.0\n2.0\n", 1);
             assertRowsAndMemoizers("SELECT v FROM (SELECT d+1.0 AS v FROM lp_memo LIMIT 2) ORDER BY v", "v\n2.0\n4.0\n", 1);
             assertRowsAndMemoizers("SELECT v,v AS second FROM ((SELECT d+1.0 AS v FROM lp_memo) UNION ALL (SELECT d+2.0 AS v FROM lp_memo))",
@@ -369,6 +369,54 @@ public class MemoizationTest extends AbstractCairoTest {
             assertRowsAndMemoizers("SELECT count() FROM (SELECT rnd_int(1, 1_000_000, 0) r, r r2 FROM lp_memo ORDER BY r) WHERE r <> r2", "count\n0\n", 1);
             assertRowsAndMemoizers("SELECT count() FROM (SELECT rnd_geohash(10) g, g g2 FROM lp_memo) WHERE g <> g2", "count\n0\n", 1);
             assertRowsAndMemoizers("SELECT v, v AS v2 FROM (SELECT d + 1.0 AS v FROM lp_memo)", "v\tv2\n4.0\t4.0\n2.0\t2.0\n3.0\t3.0\nnull\tnull\n", 0);
+        });
+    }
+
+    @Test
+    public void testVolatileMemoizationAcrossJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t1 AS (SELECT x::INT AS id FROM long_sequence(200))");
+            execute("CREATE TABLE t2 AS (SELECT x::INT AS id FROM long_sequence(3))");
+            execute("CREATE TABLE t2b AS (SELECT x::BYTE AS id FROM long_sequence(3))");
+
+            final String repeatProjectionSql = "SELECT a.r, a.r AS r2 FROM (SELECT id, rnd_byte(1, 100) AS r FROM t1) a JOIN t1 b ON a.id = b.id";
+            try (RecordCursorFactory factory = select(repeatProjectionSql);
+                 RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                assertMemoizerCount(factory, 1);
+                final Record record = cursor.getRecord();
+                int rowCount = 0;
+                while (cursor.hasNext()) {
+                    Assert.assertEquals(record.getByte(0), record.getByte(1));
+                    rowCount++;
+                }
+                Assert.assertEquals(200, rowCount);
+            }
+
+            final String joinKeySql = "SELECT a.r, b.id FROM (SELECT rnd_byte(1, 3) AS r FROM t1) a JOIN t2b b ON a.r = b.id";
+            try (RecordCursorFactory factory = select(joinKeySql);
+                 RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                assertMemoizerCount(factory, 1);
+                final Record record = cursor.getRecord();
+                int rowCount = 0;
+                while (cursor.hasNext()) {
+                    Assert.assertEquals(record.getByte(0), record.getByte(1));
+                    rowCount++;
+                }
+                Assert.assertEquals(200, rowCount);
+            }
+
+            assertRowsAndMemoizers(
+                    "SELECT count() FROM (SELECT a.r, b.id FROM (SELECT id, rnd_byte(1, 100) AS r FROM t1) a"
+                            + " LEFT JOIN t2 b ON a.id = b.id AND a.r > b.id) WHERE id IS NOT NULL AND r <= id",
+                    "count\n0\n",
+                    1
+            );
+            assertRowsAndMemoizers(
+                    "SELECT count() FROM (SELECT a.r, b.id FROM (SELECT id, rnd_byte(1, 100) AS r FROM t1) a"
+                            + " JOIN t1 b ON a.id = b.id AND a.r > b.id) WHERE r <= id",
+                    "count\n0\n",
+                    1
+            );
         });
     }
 

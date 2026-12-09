@@ -130,7 +130,7 @@ final class DecorrelationDomains implements Mutable {
     private LogicalPlan copyPrefix(JoinPlan prefix) {
         readInputs.clear();
         final ObjList<JoinInput> inputs = prefix.getInputs();
-        final ObjList<JoinInput> ordered = ctx.master().getOrderedInputs();
+        final ObjList<JoinInput> ordered = LogicalPlans.orderedSteps(ctx.master());
         final int stepOrder = ordered.indexOf(ctx.step());
         for (int i = 0, n = inputs.size(); i < n; i++) {
             final JoinInput input = inputs.getQuick(i);
@@ -147,25 +147,28 @@ final class DecorrelationDomains implements Mutable {
     }
 
     /**
-     * The master prefix of the first {@code inputCount} inputs as a join of the original inputs, for copying.
+     * The master prefix of the first {@code inputCount} ordered inputs as a join of the original inputs, for copying.
      */
     private JoinPlan prefix(int inputCount, int position) {
         final JoinPlan master = ctx.master();
+        final ObjList<JoinInput> ordered = LogicalPlans.orderedSteps(master);
         final JoinPlan prefix = planNodes.joins.next().of(position);
         for (int i = 0; i < inputCount; i++) {
-            prefix.getInputs().add(master.getInputs().getQuick(i));
+            prefix.getOrderedInputs().add(ordered.getQuick(i));
         }
-        for (int i = 0, n = master.getOrderedInputs().size(); i < n; i++) {
-            final JoinInput input = master.getOrderedInputs().getQuick(i);
-            if (master.getInputs().indexOf(input) < inputCount) {
-                prefix.getOrderedInputs().add(input);
+        final ObjList<JoinInput> masterInputs = master.getInputs();
+        for (int i = 0, n = masterInputs.size(); i < n; i++) {
+            final JoinInput input = masterInputs.getQuick(i);
+            if (prefix.getOrderedInputs().indexOf(input) > -1) {
+                prefix.getInputs().add(input);
             }
         }
         final OutputSchema output = prefix.getOutput();
-        for (int i = 0; i < inputCount; i++) {
-            final JoinInput input = master.getInputs().getQuick(i);
+        final ObjList<JoinInput> prefixInputs = prefix.getInputs();
+        for (int i = 0, n = prefixInputs.size(); i < n; i++) {
+            final JoinInput input = prefixInputs.getQuick(i);
             final OutputSchema source = input.getSourceOutput();
-            for (int c = 0, n = source.getColumnCount(); c < n; c++) {
+            for (int c = 0, m = source.getColumnCount(); c < m; c++) {
                 output.add(source.getColumnId(c), source.getColumnName(c), source.getColumnType(c), source.getMetadata(c),
                         source.isVisible(c), input.getBindingAlias());
                 output.setSymbolTableStatic(output.getColumnCount() - 1, source.isSymbolTableStatic(c));
@@ -181,7 +184,9 @@ final class DecorrelationDomains implements Mutable {
      */
     private AggregatePlan produce(int source, int position) {
         final JoinPlan prefix = source < 0 ? prefix(-source, position) : null;
-        final LogicalPlan input = prefix != null ? copyPrefix(prefix) : readSource(ctx.master().getInputs().getQuick(source), position);
+        final LogicalPlan input = prefix != null
+                ? copyPrefix(prefix)
+                : readSource(LogicalPlans.orderedSteps(ctx.master()).getQuick(source), position);
         final AggregatePlan domain = planNodes.aggregates.next().of(input, position);
         domain.setExplicitGrouping(true);
         final OutputSchema inputOutput = input.getOutput();
@@ -246,31 +251,35 @@ final class DecorrelationDomains implements Mutable {
     }
 
     /**
-     * The master input a domain of the outer columns {@link #outerIds} holds reads when one input defines them all,
-     * else minus the input count of the master prefix it copies: when they come from several inputs or from a
-     * decorrelated step, or when a step of the prefix can NULL-extend them. The prefix then reaches the last such step.
+     * The ordered position of the master input a domain of the outer columns {@link #outerIds} holds reads when one
+     * input defines them all, else minus the ordered input count of the master prefix it copies: when they come from
+     * several inputs or from a decorrelated step, or when a step of the prefix can NULL-extend them. The prefix then
+     * reaches the last such step in execution order.
      */
     private int sourceKey() {
+        final JoinPlan master = ctx.master();
+        final ObjList<JoinInput> ordered = LogicalPlans.orderedSteps(master);
         int firstInput = Integer.MAX_VALUE;
         int lastInput = -1;
         for (int i = 0, n = domainOuterIds.size(); i < n; i++) {
-            final int input = ctx.masterInput(domainOuterIds.getQuick(i));
+            final int input = ordered.indexOf(master.getInputs().getQuick(ctx.masterInput(domainOuterIds.getQuick(i))));
             firstInput = Math.min(firstInput, input);
             lastInput = Math.max(lastInput, input);
         }
-        final JoinPlan master = ctx.master();
         int prefixCount = lastInput + 1;
         boolean isNulled = false;
+        final int stepOrder = ordered.indexOf(ctx.step());
         for (int i = 0, n = domainOuterIds.size(); i < n; i++) {
-            final int input = ctx.masterInput(domainOuterIds.getQuick(i));
-            for (int step = input, stepIndex = ctx.stepIndex(); step < stepIndex; step++) {
-                if (LogicalPlans.isNullingStep(master, master.getInputs().getQuick(step), master.getInputs().getQuick(input))) {
+            final JoinInput sourceInput = master.getInputs().getQuick(ctx.masterInput(domainOuterIds.getQuick(i)));
+            final int input = ordered.indexOf(sourceInput);
+            for (int step = input; step < stepOrder; step++) {
+                if (LogicalPlans.isNullingStep(master, ordered.getQuick(step), sourceInput)) {
                     isNulled = true;
                     prefixCount = Math.max(prefixCount, step + 1);
                 }
             }
         }
-        final JoinInput last = master.getInputs().getQuick(lastInput);
+        final JoinInput last = ordered.getQuick(lastInput);
         return isNulled || firstInput != lastInput || last.getInput() == null || isDecorrelated(last) ? -prefixCount : lastInput;
     }
 

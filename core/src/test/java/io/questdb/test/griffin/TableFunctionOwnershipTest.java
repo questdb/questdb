@@ -36,6 +36,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.EmptyRecordMetadata;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.SqlCompilerFactory;
@@ -43,10 +44,12 @@ import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionRequirements;
+import io.questdb.griffin.StatementExpressionBinder;
 import io.questdb.griffin.engine.EmptyTableRecordCursor;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
 import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
+import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.plan.logical.Subquery;
 import io.questdb.std.IntList;
@@ -64,6 +67,8 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
@@ -1191,6 +1196,105 @@ public class TableFunctionOwnershipTest extends AbstractCairoTest {
                 assertEquals("the compile must retry once", 2, compiler.attemptCount);
                 assertEquals(2, factories.size());
                 assertEachClosedOnce(factories, 2);
+            } finally {
+                TableFunctionTestUtils.unregister(engine, FUNCTION_NAME);
+            }
+        });
+    }
+
+    @Test
+    public void testStatementExpressionBinderCloseFailureFreesAdoptedResult() throws Exception {
+        assertWithCloseFailures(fixture -> {
+            final QueryModel model = QueryModel.FACTORY.newInstance();
+            final String exprSql = "(SELECT a FROM ("
+                    + "SELECT x a, x = (SELECT count() FROM " + FAILING_FUNCTION_NAME + "()) b FROM long_sequence(1)"
+                    + ") UNION ALL SELECT count() FROM " + FUNCTION_NAME + "())";
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                final StatementExpressionBinder binder = compiler.getStatementExpressionBinderForTesting();
+                final ExpressionNode expr = compiler.testParseExpression(exprSql, model);
+                try {
+                    final Function function = binder.bindStatementExpression(
+                            expr,
+                            EmptyRecordMetadata.INSTANCE,
+                            ColumnType.UNDEFINED,
+                            sqlExecutionContext
+                    );
+                    Misc.free(function);
+                    fail("closing the unadopted table-function factory must fail bindStatementExpression()");
+                } catch (RuntimeException actual) {
+                    assertSame(fixture.closeFailure, actual);
+                }
+                assertEquals(1, fixture.failingFactories.size());
+                assertEquals(1, fixture.failingFactories.getQuick(0).getCloseCount());
+                assertEquals(1, fixture.factories.size());
+                assertEquals(1, fixture.factories.getQuick(0).getCloseCount());
+            }
+            assertEquals(1, fixture.failingFactories.getQuick(0).getCloseCount());
+            assertEquals(1, fixture.factories.getQuick(0).getCloseCount());
+        });
+    }
+
+    @Test
+    public void testStatementExpressionBinderClosesUnadoptedTableFunctionFactoryOnce() throws Exception {
+        assertMemoryLeak(() -> {
+            final ObjList<CloseCountingRecordCursorFactory> factories = new ObjList<>();
+            TableFunctionTestUtils.register(engine, FUNCTION_NAME, SqlExecutionRequirements.NONE, factories);
+            try {
+                final QueryModel model = QueryModel.FACTORY.newInstance();
+                final String prunedSql = "(SELECT a FROM (SELECT x a, x = (SELECT count() FROM " + FUNCTION_NAME + "()) b FROM long_sequence(1)))";
+                final String usedSql = "(SELECT count() FROM " + FUNCTION_NAME + "())";
+
+                try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                    final StatementExpressionBinder binder = compiler.getStatementExpressionBinderForTesting();
+
+                    // bindStatementExpression: pruned table-function source closes before return.
+                    model.clear();
+                    final ExpressionNode prunedExpr = compiler.testParseExpression(prunedSql, model);
+                    try (Function fn = binder.bindStatementExpression(prunedExpr, EmptyRecordMetadata.INSTANCE, ColumnType.UNDEFINED, sqlExecutionContext)) {
+                        assertNotNull(fn);
+                        assertEquals(1, factories.size());
+                        assertEquals(1, factories.getQuick(0).getCloseCount());
+                        try (RecordCursor cursor = fn.getRecordCursorFactory().getCursor(sqlExecutionContext)) {
+                            assertTrue(cursor.hasNext());
+                            assertEquals(1L, cursor.getRecord().getLong(0));
+                        }
+                    }
+                    assertEquals(1, factories.getQuick(0).getCloseCount());
+
+                    // bindStatementExpression: adopted table-function source stays open until Function closes.
+                    model.clear();
+                    final ExpressionNode usedExpr = compiler.testParseExpression(usedSql, model);
+                    try (Function fn = binder.bindStatementExpression(usedExpr, EmptyRecordMetadata.INSTANCE, ColumnType.UNDEFINED, sqlExecutionContext)) {
+                        assertNotNull(fn);
+                        assertEquals(2, factories.size());
+                        assertEquals(0, factories.getQuick(1).getCloseCount());
+                        try (RecordCursor cursor = fn.getRecordCursorFactory().getCursor(sqlExecutionContext)) {
+                            assertTrue(cursor.hasNext());
+                            assertEquals(0L, cursor.getRecord().getLong(0));
+                        }
+                    }
+                    assertEquals(1, factories.getQuick(1).getCloseCount());
+
+                    // bindStatementExpressionType (bindStatementInt): prepared source closes before return.
+                    model.clear();
+                    final ExpressionNode typeExpr = compiler.testParseExpression(usedSql, model);
+                    assertEquals(
+                            ColumnType.CURSOR,
+                            binder.bindStatementExpressionType(typeExpr, EmptyRecordMetadata.INSTANCE, sqlExecutionContext)
+                    );
+                    assertEquals(3, factories.size());
+                    assertEquals(1, factories.getQuick(2).getCloseCount());
+
+                    // isNullStatementExpression (bindStatementBoolean): prepared source closes before return.
+                    model.clear();
+                    final ExpressionNode nullExpr = compiler.testParseExpression(usedSql, model);
+                    assertFalse(binder.isNullStatementExpression(nullExpr, EmptyRecordMetadata.INSTANCE, sqlExecutionContext));
+                    assertEquals(4, factories.size());
+                    assertEquals(1, factories.getQuick(3).getCloseCount());
+                }
+
+                // Closing the compiler must not double-close any factory.
+                assertEachClosedOnce(factories, 4);
             } finally {
                 TableFunctionTestUtils.unregister(engine, FUNCTION_NAME);
             }

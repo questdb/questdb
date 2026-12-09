@@ -137,19 +137,19 @@ public class AsyncStreamGroupByAtom implements StatefulAtom, PerWorkerLockOwner,
     ) {
         this.configuration = configuration;
         this.initialDispatchLimit = initialDispatchLimit;
-        this.frameRecords = new ObjList<>(maxDispatchLimit);
-        this.frameRecords.setPos(maxDispatchLimit);
-        this.frameSegments = new long[maxDispatchLimit * SEGMENT_STRIDE];
-        this.frameValues = new ObjList<>(maxDispatchLimit);
-        this.frameValues.setPos(maxDispatchLimit);
         this.keyFunction = keyFunction;
         this.isDescending = isDescending;
-        this.keyFunctionIndex = streamKeyIndex - columnFilter.getColumnCount();
         this.keyFunctions = keyFunctions;
         this.perWorkerKeys = perWorkerKeys;
         this.groupByFunctions = groupByFunctions;
         this.perWorkerFunctions = perWorkerFunctions;
         try {
+            this.keyFunctionIndex = streamKeyIndex - columnFilter.getColumnCount();
+            this.frameRecords = new ObjList<>(maxDispatchLimit);
+            this.frameRecords.setPos(maxDispatchLimit);
+            this.frameSegments = new long[maxDispatchLimit * SEGMENT_STRIDE];
+            this.frameValues = new ObjList<>(maxDispatchLimit);
+            this.frameValues.setPos(maxDispatchLimit);
             filterContext = filterResources.getFilter() == null
                     ? null
                     : new AsyncFilterContext(configuration, filterResources, workerCount, workerCount, 0, 0);

@@ -7343,6 +7343,98 @@ public class LateralCorrelationTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testJoinNestingSkipsSourceReadTarget() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (id INT)");
+            execute("CREATE TABLE b (id INT, x INT)");
+            execute("CREATE TABLE c (id INT)");
+            execute("CREATE TABLE d (v INT)");
+            execute("INSERT INTO a VALUES (1), (2)");
+            execute("INSERT INTO b VALUES (1, 10), (1, 5), (2, 100), (3, 1)");
+            execute("INSERT INTO c VALUES (1), (2)");
+            execute("INSERT INTO d VALUES (10), (20), (50)");
+
+            final String sql = """
+                    SELECT a.id, gb.x, s.cnt
+                    FROM a
+                    CROSS JOIN (SELECT id, sum(x) AS x FROM b GROUP BY id) gb
+                    INNER JOIN c ON gb.id = c.id
+                    CROSS JOIN LATERAL (SELECT count() AS cnt FROM d WHERE d.v > gb.x) s
+                    ORDER BY a.id, gb.x
+                    """;
+            final String expected = """
+                    id\tx\tcnt
+                    1\t15\t2
+                    1\t100\t0
+                    2\t15\t2
+                    2\t100\t0
+                    """;
+
+            final boolean wasParallel = sqlExecutionContext.isParallelGroupByEnabled();
+            try {
+                for (boolean isParallel : new boolean[]{false, true}) {
+                    sqlExecutionContext.setParallelGroupByEnabled(isParallel);
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .returns(expected);
+                }
+            } finally {
+                sqlExecutionContext.setParallelGroupByEnabled(wasParallel);
+            }
+        });
+    }
+
+    @Test
+    public void testLateralDomainPrefixUsesExecutionOrder() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (id INT, x INT)");
+            execute("CREATE TABLE b (id INT, y INT)");
+            execute("CREATE TABLE c (aid INT, bid INT)");
+            execute("CREATE TABLE d (v INT)");
+            execute("INSERT INTO a VALUES (1, 10), (2, 20), (3, 30), (4, 200)");
+            execute("INSERT INTO b VALUES (10, 5), (20, 100), (30, 1)");
+            execute("INSERT INTO c VALUES (1, 10), (2, 20), (1, 20), (4, 10)");
+            execute("INSERT INTO d VALUES (10), (20), (50), (150)");
+
+            assertQuery("""
+                    SELECT a.id aid, b.id bid, s.cnt
+                    FROM a
+                    CROSS JOIN b
+                    INNER JOIN c ON c.aid = a.id AND c.bid = b.id
+                    CROSS JOIN LATERAL (SELECT count() AS cnt FROM d WHERE d.v > a.x + b.y) s
+                    ORDER BY aid, bid
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            aid\tbid\tcnt
+                            1\t10\t3
+                            1\t20\t1
+                            2\t20\t1
+                            4\t10\t0
+                            """);
+
+            assertQuery("""
+                    SELECT a.id aid, b.id bid, s.v
+                    FROM a
+                    CROSS JOIN b
+                    INNER JOIN c ON c.aid = a.id AND c.bid = b.id
+                    LEFT JOIN LATERAL (SELECT d.v FROM d WHERE d.v > a.x + b.y) s ON true
+                    ORDER BY aid, bid, s.v
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            aid\tbid\tv
+                            1\t10\t20
+                            1\t10\t50
+                            1\t10\t150
+                            1\t20\t150
+                            2\t20\t150
+                            4\t10\tnull
+                            """);
+        });
+    }
+
     private static void collectCarrierProjects(LogicalPlan plan, ObjList<ProjectPlan> carriers) {
         if (plan instanceof ProjectPlan project) {
             for (int i = 0; i < project.getExpressions().size(); i++) {

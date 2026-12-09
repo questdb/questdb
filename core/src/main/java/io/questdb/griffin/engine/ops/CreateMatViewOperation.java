@@ -121,6 +121,13 @@ public interface CreateMatViewOperation extends TableStructure, Operation {
     boolean isPassthrough();
 
     /**
+     * Restores declared metadata before a compile pass so a retry after a concurrent DDL
+     * does not retain state derived from a discarded plan.
+     */
+    default void resetDerivedMetadata() {
+    }
+
+    /**
      * Replaces the SQL text the view definition stores with {@code matViewSql}. CREATE calls it on every
      * compile pass with the query it rewrites: a passthrough view's top-level wildcard expanded into the
      * columns the view has, and bare zero-argument function names written as calls. Null stores the text

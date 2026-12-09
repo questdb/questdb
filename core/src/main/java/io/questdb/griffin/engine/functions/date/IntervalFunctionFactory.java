@@ -67,8 +67,8 @@ public class IntervalFunctionFactory implements FunctionFactory {
             final int timestampType = ColumnType.getImplicitTimestampType(loConst.getDataType(), hiConst.getDataType());
             final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
             final int intervalType = IntervalUtils.getIntervalType(timestampType);
-            final long lo = loConst.isNull() ? Numbers.LONG_NULL : driver.from(loConst.getLongValue(), leftTimestampType);
-            final long hi = hiConst.isNull() ? Numbers.LONG_NULL : driver.from(hiConst.getLongValue(), rightTimestampType);
+            final long lo = toTimestamp(loConst, driver, leftTimestampType);
+            final long hi = toTimestamp(hiConst, driver, rightTimestampType);
             if (lo == Numbers.LONG_NULL || hi == Numbers.LONG_NULL) {
                 return bindContext.nullConstant(intervalType, position);
             }
@@ -136,6 +136,16 @@ public class IntervalFunctionFactory implements FunctionFactory {
         } else {
             return new RightConvert(loFunc, hiFunc, intervalType, driver, rightTimestampType);
         }
+    }
+
+    private static long toTimestamp(ConstantExpression constant, TimestampDriver driver, int timestampType) {
+        if (constant.isNull()) {
+            return Numbers.LONG_NULL;
+        }
+        final long value = constant.getLongValue();
+        return ColumnType.tagOf(constant.getDataType()) == ColumnType.DATE
+                ? driver.fromDate(value)
+                : driver.from(value, timestampType);
     }
 
     private static class Func extends IntervalFunction implements BinaryFunction, FunctionExtension {

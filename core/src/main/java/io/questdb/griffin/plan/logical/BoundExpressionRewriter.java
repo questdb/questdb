@@ -474,10 +474,17 @@ public final class BoundExpressionRewriter implements Mutable {
             isConstant &= (argumentFlags & BoundExpression.CONSTANT) != 0;
             isFixed &= (argumentFlags & constness) != 0;
         }
-        if (isConstnessDeclared(call, arguments)) {
+        if (call.isAggregate()) {
+            final FunctionFactory factory = call.getOverload().getFactory();
+            if (isFixed && !isConstant && !factory.isGroupingSetIndicator()) {
+                flags |= BoundExpression.RUNTIME_CONSTANT;
+            } else {
+                flags &= ~BoundExpression.RUNTIME_CONSTANT;
+            }
+        } else if (isConstnessDeclared(call, arguments)) {
             assert !call.isWindow() : "a substitution rewrites a window call";
             flags &= ~constness;
-            flags |= call.getOverload().getFactory().getConstness().flagsOf(isConstant, isFixed);
+            flags |= call.getOverload().getFactory().getConstness(arguments).flagsOf(isConstant, isFixed);
         }
         return flags;
     }

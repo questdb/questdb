@@ -64,6 +64,7 @@ import io.questdb.griffin.engine.functions.cast.CastIPv4ToVarcharFunctionFactory
 import io.questdb.griffin.engine.functions.cast.CastIntToDecimalFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastIntToStrFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastIntToVarcharFunctionFactory;
+import io.questdb.griffin.engine.functions.cast.CastIntervalMicroToNanoFunction;
 import io.questdb.griffin.engine.functions.cast.CastIntervalToStrFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastLong256ToStrFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastLong256ToVarcharFunctionFactory;
@@ -85,7 +86,6 @@ import io.questdb.griffin.engine.functions.cast.CastUuidToStrFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastUuidToVarcharFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastVarcharToDecimalFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastVarcharToGeoHashFunctionFactory;
-import io.questdb.griffin.engine.functions.columns.IntervalColumn;
 import io.questdb.griffin.engine.functions.columns.StrColumn;
 import io.questdb.griffin.engine.functions.constants.NullConstant;
 import io.questdb.griffin.engine.functions.decimal.Decimal64LoaderFunctionFactory;
@@ -150,10 +150,6 @@ final class SetOperationFactoryGenerator {
             int toTag,
             int toType
     ) throws SqlException {
-        if (toTag == INTERVAL) {
-            // INTERVAL widens timestamp precision (micro -> nano) through the column reader's target type.
-            return IntervalColumn.newInstance(i, toType);
-        }
         final Function column = FunctionResolver.createColumn(0, i, castFromMetadata);
         return switch (toTag) {
             case BOOLEAN, BYTE, LONG256, BINARY -> column;
@@ -212,6 +208,7 @@ final class SetOperationFactoryGenerator {
                     castToDecimal(executionContext, column, fromTag, fromType, toType);
             case VARCHAR -> castToVarchar(column, fromTag, fromType);
             case ARRAY -> castToArray(column, fromTag, fromType, toType);
+            case INTERVAL -> castToInterval(column, fromTag, fromType, toType);
             default -> throw unvalidatedCast();
         };
     }
@@ -268,6 +265,19 @@ final class SetOperationFactoryGenerator {
             }
             default -> throw unvalidatedCast();
         };
+    }
+
+    private static Function castToInterval(Function column, int fromTag, int fromType, int toType) {
+        if (fromTag != INTERVAL) {
+            throw unvalidatedCast();
+        }
+        if (fromType == toType) {
+            return column;
+        }
+        if (fromType == INTERVAL_TIMESTAMP_MICRO && toType == INTERVAL_TIMESTAMP_NANO) {
+            return new CastIntervalMicroToNanoFunction(column);
+        }
+        throw unvalidatedCast();
     }
 
     private static Function castToString(Function column, int fromTag, int fromType) {

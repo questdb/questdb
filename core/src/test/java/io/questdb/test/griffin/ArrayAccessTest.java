@@ -149,6 +149,35 @@ public class ArrayAccessTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testChainedNullIndex() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE lp_array_access_nd (id INT, m DOUBLE[][], c DOUBLE[][][])");
+            execute("INSERT INTO lp_array_access_nd VALUES"
+                    + " (1, ARRAY[[1.0, 2.0], [3.0, 4.0]], ARRAY[[[1.0, 2.0], [3.0, 4.0]], [[5.0, 6.0], [7.0, 8.0]]]),"
+                    + " (2, NULL, NULL)");
+            assertQuery("SELECT id, m[NULL][1] d2, c[NULL][1][1] d3, c[1][NULL][1] d3_mid, c[1][1][NULL] d3_end FROM lp_array_access_nd ORDER BY id")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\td2\td3\td3_mid\td3_end
+                            1\tnull\tnull\tnull\tnull
+                            2\tnull\tnull\tnull\tnull
+                            """);
+            assertQuery("SELECT id, m[id][NULL] d2_dyn1, m[NULL][id] d2_dyn2, c[id][NULL][1] d3_dyn FROM lp_array_access_nd ORDER BY id")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\td2_dyn1\td2_dyn2\td3_dyn
+                            1\tnull\tnull\tnull
+                            2\tnull\tnull\tnull
+                            """);
+            assertQuery("SELECT c[1][2][3, 4] FROM lp_array_access_nd")
+                    .noLeakCheck()
+                    .fails(18, "too many array access arguments [nDims=3, nArgs=4]");
+        });
+    }
+
+    @Test
     public void testCompileDiagnosticsAndDiscardedNativeChildrenRecover() throws Exception {
         assertMemoryLeak(() -> {
             createRows();

@@ -608,7 +608,7 @@ public class SwitchFunctionFactory implements FunctionFactory {
                     case ColumnType.DATE -> MillisTimestampDriver.INSTANCE.implicitCast(text);
                     case ColumnType.TIMESTAMP -> ColumnType.getTimestampDriver(lookupType).from(
                             NanosTimestampDriver.INSTANCE.implicitCast(text, ColumnType.SYMBOL),
-                            ColumnType.TIMESTAMP_MICRO
+                            ColumnType.TIMESTAMP_NANO
                     );
                     default -> throw ImplicitCastException.inconvertibleValue(text, constantType, lookupType);
                 };

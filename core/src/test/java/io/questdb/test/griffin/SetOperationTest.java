@@ -24,10 +24,12 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.TextPlanSink;
+import io.questdb.griffin.engine.functions.columns.IntervalColumn;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
@@ -742,6 +744,114 @@ public class SetOperationTest extends AbstractCairoTest {
                             [3.0]
                             """
             );
+        });
+    }
+
+    @Test
+    public void testIntervalColumnCachesPerTypeAreImmutable() {
+        final IntervalColumn raw = IntervalColumn.newInstance(0, ColumnType.INTERVAL_RAW);
+        final IntervalColumn micro = IntervalColumn.newInstance(0, ColumnType.INTERVAL_TIMESTAMP_MICRO);
+        final IntervalColumn nano = IntervalColumn.newInstance(0, ColumnType.INTERVAL_TIMESTAMP_NANO);
+        Assert.assertNotSame(raw, micro);
+        Assert.assertNotSame(micro, nano);
+        Assert.assertNotSame(raw, nano);
+        Assert.assertEquals(ColumnType.INTERVAL_RAW, raw.getType());
+        Assert.assertEquals(ColumnType.INTERVAL_TIMESTAMP_MICRO, micro.getType());
+        Assert.assertEquals(ColumnType.INTERVAL_TIMESTAMP_NANO, nano.getType());
+        Assert.assertSame(raw, IntervalColumn.newInstance(0, ColumnType.INTERVAL_RAW));
+        Assert.assertSame(micro, IntervalColumn.newInstance(0, ColumnType.INTERVAL_TIMESTAMP_MICRO));
+        Assert.assertSame(nano, IntervalColumn.newInstance(0, ColumnType.INTERVAL_TIMESTAMP_NANO));
+    }
+
+    @Test
+    public void testIntervalMicroWidensToNanoAcrossSetOperations() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_micro (lo TIMESTAMP, hi TIMESTAMP)");
+            execute("""
+                    INSERT INTO t_micro VALUES
+                    ('2024-01-01T00:00:00.000001Z', '2024-01-01T00:00:01.000002Z'),
+                    ('2024-01-02T00:00:00.000000Z', '2024-01-02T00:00:05.000000Z'),
+                    (NULL, '2024-01-03T00:00:00.000000Z')
+                    """);
+            execute("CREATE TABLE t_nano (lo TIMESTAMP_NS, hi TIMESTAMP_NS)");
+            execute("""
+                    INSERT INTO t_nano VALUES
+                    ('2024-01-01T00:00:00.000001000Z', '2024-01-01T00:00:01.000002000Z'),
+                    ('2024-01-01T00:00:00.000001001Z', '2024-01-01T00:00:01.000002000Z'),
+                    (NULL, NULL)
+                    """);
+
+            final String microBranch = "SELECT interval(lo, hi) AS iv FROM t_micro";
+            final String nanoBranch = "SELECT interval(lo, hi) AS iv FROM t_nano";
+
+            try (RecordCursorFactory factory = compile(microBranch + " UNION ALL " + nanoBranch)) {
+                Assert.assertEquals(ColumnType.INTERVAL_TIMESTAMP_NANO, factory.getMetadata().getColumnType(0));
+            }
+
+            final String expectedUnionAll = """
+                    s\te
+                    \t
+                    \t
+                    2024-01-01T00:00:00.000001000Z\t2024-01-01T00:00:01.000002000Z
+                    2024-01-01T00:00:00.000001000Z\t2024-01-01T00:00:01.000002000Z
+                    2024-01-01T00:00:00.000001001Z\t2024-01-01T00:00:01.000002000Z
+                    2024-01-02T00:00:00.000000000Z\t2024-01-02T00:00:05.000000000Z
+                    """;
+            assertQuery("SELECT interval_start(iv) AS s, interval_end(iv) AS e FROM (" + microBranch + " UNION ALL " + nanoBranch + ") ORDER BY s, e")
+                    .noLeakCheck()
+                    .timestamp("s")
+                    .expectSize()
+                    .returns(expectedUnionAll);
+            assertQuery("SELECT interval_start(iv) AS s, interval_end(iv) AS e FROM (" + nanoBranch + " UNION ALL " + microBranch + ") ORDER BY s, e")
+                    .noLeakCheck()
+                    .timestamp("s")
+                    .expectSize()
+                    .returns(expectedUnionAll);
+
+            final String expectedUnion = """
+                    s\te
+                    \t
+                    2024-01-01T00:00:00.000001000Z\t2024-01-01T00:00:01.000002000Z
+                    2024-01-01T00:00:00.000001001Z\t2024-01-01T00:00:01.000002000Z
+                    2024-01-02T00:00:00.000000000Z\t2024-01-02T00:00:05.000000000Z
+                    """;
+            assertQuery("SELECT interval_start(iv) AS s, interval_end(iv) AS e FROM (" + microBranch + " UNION " + nanoBranch + ") ORDER BY s, e")
+                    .noLeakCheck()
+                    .timestamp("s")
+                    .returns(expectedUnion);
+            assertQuery("SELECT interval_start(iv) AS s, interval_end(iv) AS e FROM (" + nanoBranch + " UNION " + microBranch + ") ORDER BY s, e")
+                    .noLeakCheck()
+                    .timestamp("s")
+                    .returns(expectedUnion);
+
+            final String expectedIntersect = """
+                    s\te
+                    \t
+                    2024-01-01T00:00:00.000001000Z\t2024-01-01T00:00:01.000002000Z
+                    """;
+            assertQuery("SELECT interval_start(iv) AS s, interval_end(iv) AS e FROM (" + microBranch + " INTERSECT " + nanoBranch + ") ORDER BY s, e")
+                    .noLeakCheck()
+                    .timestamp("s")
+                    .returns(expectedIntersect);
+            assertQuery("SELECT interval_start(iv) AS s, interval_end(iv) AS e FROM (" + nanoBranch + " INTERSECT " + microBranch + ") ORDER BY s, e")
+                    .noLeakCheck()
+                    .timestamp("s")
+                    .returns(expectedIntersect);
+
+            assertQuery("SELECT interval_start(iv) AS s, interval_end(iv) AS e FROM (" + microBranch + " EXCEPT " + nanoBranch + ") ORDER BY s, e")
+                    .noLeakCheck()
+                    .timestamp("s")
+                    .returns("""
+                            s\te
+                            2024-01-02T00:00:00.000000000Z\t2024-01-02T00:00:05.000000000Z
+                            """);
+            assertQuery("SELECT interval_start(iv) AS s, interval_end(iv) AS e FROM (" + nanoBranch + " EXCEPT " + microBranch + ") ORDER BY s, e")
+                    .noLeakCheck()
+                    .timestamp("s")
+                    .returns("""
+                            s\te
+                            2024-01-01T00:00:00.000001001Z\t2024-01-01T00:00:01.000002000Z
+                            """);
         });
     }
 

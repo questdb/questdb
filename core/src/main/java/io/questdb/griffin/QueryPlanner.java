@@ -579,17 +579,18 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
             SqlExecutionContext executionContext
     ) throws SqlException {
         initStatementExpressionScope(metadata);
+        Throwable failure = null;
         try {
-            final boolean result = step.apply(expression, metadata, preferredType, executionContext);
-            clearExpressions();
-            return result;
+            return step.apply(expression, metadata, preferredType, executionContext);
         } catch (Throwable th) {
-            Throwable failure = closePrepared(th);
-            failure = clearExpressionsBestEffort(failure);
-            assert failure == th;
+            failure = th;
             throw th;
         } finally {
-            expressionScope.clearAndTrim();
+            final Throwable primary = failure;
+            failure = clearStatementExpression(failure);
+            if (primary == null) {
+                CairoException.rethrowCleanupFailure(failure);
+            }
         }
     }
 
@@ -607,18 +608,21 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     ) throws SqlException {
         initStatementExpressionScope(metadata);
         Function result = null;
+        Throwable failure = null;
         try {
             result = step.apply(expression, metadata, preferredType, executionContext);
-            clearExpressions();
             return result;
         } catch (Throwable th) {
+            failure = th;
             Misc.free(result, th);
-            Throwable failure = closePrepared(th);
-            failure = clearExpressionsBestEffort(failure);
-            assert failure == th;
             throw th;
         } finally {
-            expressionScope.clearAndTrim();
+            final Throwable primary = failure;
+            failure = clearStatementExpression(failure);
+            if (primary == null && failure != null) {
+                Misc.free(result, failure);
+                CairoException.rethrowCleanupFailure(failure);
+            }
         }
     }
 
@@ -634,17 +638,18 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
             SqlExecutionContext executionContext
     ) throws SqlException {
         initStatementExpressionScope(metadata);
+        Throwable failure = null;
         try {
-            final int result = step.apply(expression, metadata, preferredType, executionContext);
-            clearExpressions();
-            return result;
+            return step.apply(expression, metadata, preferredType, executionContext);
         } catch (Throwable th) {
-            Throwable failure = closePrepared(th);
-            failure = clearExpressionsBestEffort(failure);
-            assert failure == th;
+            failure = th;
             throw th;
         } finally {
-            expressionScope.clearAndTrim();
+            final Throwable primary = failure;
+            failure = clearStatementExpression(failure);
+            if (primary == null) {
+                CairoException.rethrowCleanupFailure(failure);
+            }
         }
     }
 
@@ -712,6 +717,15 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
         return failure;
     }
 
+    private Throwable clearStatementExpression(Throwable failure) {
+        failure = Misc.clearBestEffort(failure, functionSources);
+        compiledSubqueryModels.clear();
+        compiledSubqueries.clear();
+        failure = clearExpressionsBestEffort(failure);
+        expressionScope.clearAndTrim();
+        return failure;
+    }
+
     private Throwable clearPlan(Throwable failure) {
         bareNoArgCallNames.clear();
         bareNoArgCallPositions.clear();
@@ -776,6 +790,9 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
                                                     SqlExecutionContext executionContext) throws SqlException {
         final BoundExpression bound = binder.bindExpression(expression, expressionScope, preferredType, executionContext);
         optimiseSubqueries(0, executionContext);
+        for (int i = 0, n = subqueries.size(); i < n; i++) {
+            optimiser.planAccessPaths(subqueries.getQuick(i).getRoot(), codeGenerator.getGenerationDepth(), false, executionContext);
+        }
         return functionInstantiator.instantiate(bound, expressionScope, metadata, executionContext);
     }
 

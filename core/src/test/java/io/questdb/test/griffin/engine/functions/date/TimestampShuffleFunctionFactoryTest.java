@@ -34,6 +34,7 @@ public class TimestampShuffleFunctionFactoryTest extends AbstractFunctionFactory
 
     @Before
     public void setUp() {
+        super.setUp();
         sqlExecutionContext.setRandom(new Rnd() {
             boolean ran;
             long val;
@@ -46,6 +47,34 @@ public class TimestampShuffleFunctionFactoryTest extends AbstractFunctionFactory
                 }
                 return val;
             }
+        });
+    }
+
+    @Test
+    public void testDateWithNanoTimestamp() throws Exception {
+        assertMemoryLeak(() -> {
+            assertQuery("SELECT timestamp_shuffle(CAST('2300-01-01' AS DATE), '2024-01-01T00:00:00.000000000Z'::timestamp_ns) FROM long_sequence(1)")
+                    .noLeakCheck()
+                    .fails(0, "inconvertible value: 10413792000000 [DATE -> TIMESTAMP_NS]");
+
+            assertQuery("""
+                    SELECT
+                        ts >= '2024-01-01T00:00:00.000000000Z'::timestamp_ns
+                            AND ts < '2024-01-02T00:00:00.000000000Z'::timestamp_ns in_range,
+                        typeof(ts) ts_type
+                    FROM (
+                        SELECT timestamp_shuffle(CAST('2024-01-01' AS DATE), '2024-01-02T00:00:00.000000000Z'::timestamp_ns) ts
+                        FROM long_sequence(3)
+                    )
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            in_range\tts_type
+                            true\tTIMESTAMP_NS
+                            true\tTIMESTAMP_NS
+                            true\tTIMESTAMP_NS
+                            """);
         });
     }
 

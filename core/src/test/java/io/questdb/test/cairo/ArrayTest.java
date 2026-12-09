@@ -4286,6 +4286,61 @@ public class ArrayTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRndDoubleArrayBindVariableArgs() throws Exception {
+        assertMemoryLeak(() -> {
+            bindVariableService.setInt(0, 4);
+            assertQuery("SELECT dim_length(rnd_double_array(1, 0, $1), 1) <= 4 ok FROM long_sequence(5)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            ok
+                            true
+                            true
+                            true
+                            true
+                            true
+                            """);
+
+            bindVariableService.setInt(0, 3);
+            try (RecordCursorFactory factory = select("SELECT dim_length(rnd_double_array(1, 0, 0, $1), 1) len FROM long_sequence(2)")) {
+                TestUtils.assertEquals("len\n3\n3\n", printOrError(factory));
+                bindVariableService.setInt(0, 5);
+                TestUtils.assertEquals("len\n5\n5\n", printOrError(factory));
+                bindVariableService.setInt(0, -1);
+                TestUtils.assertEquals("44: invalid dimLength [dimLength=-1]", printOrError(factory));
+            }
+
+            bindVariableService.setInt(0, 0);
+            assertExceptionNoLeakCheck(
+                    "SELECT rnd_double_array(1, 0, $1) FROM long_sequence(1)",
+                    30,
+                    "maxDimLength must be a positive integer [maxDimLength=0]"
+            );
+
+            bindVariableService.setInt(0, -1);
+            assertExceptionNoLeakCheck(
+                    "SELECT rnd_double_array(1, 0, $1) FROM long_sequence(1)",
+                    30,
+                    "invalid maxDimLength [maxDimLength=-1]"
+            );
+
+            bindVariableService.clear();
+            assertExceptionNoLeakCheck(
+                    "SELECT rnd_double_array(1, 0, $1) FROM long_sequence(1)",
+                    30,
+                    "invalid maxDimLength [maxDimLength=null]"
+            );
+
+            assertExceptionNoLeakCheck(
+                    "SELECT rnd_double_array(1, 0, x) FROM long_sequence(1)",
+                    30,
+                    "constant expected"
+            );
+        });
+    }
+
+    @Test
     public void testRndDoubleArrayReleasesSubqueryArguments() throws Exception {
         assertQuery("""
                 SELECT dim_length(rnd_double_array(1, CASE WHEN NOT (SELECT max(x) > 2 FROM long_sequence(3)) THEN 1 ELSE 2 END, 0, 2), 1) len

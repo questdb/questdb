@@ -630,7 +630,13 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         try {
             final BoundExpression simplified = factory.bindCall(position, args, argPositions, config, this);
             if (simplified != null) {
-                return simplified.getDataType() == call.getDataType();
+                final int ignored = BoundExpression.DESIGNATED_TIMESTAMP
+                        | BoundExpression.ORDERED_INPUT
+                        | BoundExpression.STATIC_SYMBOL_TABLE;
+                final int expectedFlags = call.getFunctionFlags() & ~ignored;
+                final int actualFlags = simplified.getFunctionFlags() & ~ignored;
+                return simplified.getDataType() == call.getDataType()
+                        && (actualFlags & (expectedFlags | ~BoundExpression.STABLE_WITHIN_EXECUTION)) == expectedFlags;
             }
             return factory.resolveResultType(position, args, argPositions, config, this) == call.getDataType();
         } catch (SqlException | ImplicitCastException | CairoException e) {

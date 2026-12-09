@@ -26,8 +26,8 @@ package io.questdb.griffin.engine.functions.rnd;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
-import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.TimestampDriver;
+import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.CarrierLocal;
@@ -67,7 +67,7 @@ public class SharedRandom {
         return switch (ColumnType.tagOf(type)) {
             case ColumnType.NULL -> Numbers.LONG_NULL;
             case ColumnType.TIMESTAMP -> ColumnType.getTimestampDriver(type).toDate(expr.getLongValue());
-            default -> expr.getLongValue();
+            default -> expr.getLong();
         };
     }
 
@@ -77,8 +77,16 @@ public class SharedRandom {
             case ColumnType.NULL -> Numbers.LONG_NULL;
             case ColumnType.DATE -> driver.fromDate(expr.getLongValue());
             case ColumnType.TIMESTAMP -> driver.from(expr.getLongValue(), type);
-            default -> driver.from(expr.getLong(), MicrosTimestampDriver.INSTANCE.getTimestampType());
+            default -> expr.getLong();
         };
+    }
+
+    static long asTimestamp(Function arg, TimestampDriver driver) {
+        final int type = arg.getType();
+        if (ColumnType.tagOf(type) == ColumnType.DATE) {
+            return driver.fromDate(arg.getDate(null));
+        }
+        return driver.from(arg.getTimestamp(null), ColumnType.getTimestampType(type));
     }
 
     static void validateConvertibleToLong(ConstantExpression expr, int position) throws SqlException {

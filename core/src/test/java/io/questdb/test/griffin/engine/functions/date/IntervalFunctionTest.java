@@ -147,6 +147,89 @@ public class IntervalFunctionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testIntervalDateConstants() throws Exception {
+        assertMemoryLeak(() -> {
+            assertQuery("""
+                    SELECT
+                        interval('2024-01-01'::date, '2024-01-02'::date) i,
+                        interval_start(interval('2024-01-01'::date, '2024-01-02'::date)) s,
+                        interval_end(interval('2024-01-01'::date, '2024-01-02'::date)) e""")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            i\ts\te
+                            ('2024-01-01T00:00:00.000Z', '2024-01-02T00:00:00.000Z')\t2024-01-01T00:00:00.000000Z\t2024-01-02T00:00:00.000000Z
+                            """);
+
+            assertQuery("""
+                    SELECT
+                        interval_start(interval('2024-01-01'::date, '2024-01-02T00:00:00.000001Z'::timestamp)) s,
+                        interval_end(interval('2024-01-01'::date, '2024-01-02T00:00:00.000001Z'::timestamp)) e""")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            s\te
+                            2024-01-01T00:00:00.000000Z\t2024-01-02T00:00:00.000001Z
+                            """);
+
+            assertQuery("""
+                    SELECT
+                        interval_start(interval('2024-01-01T00:00:00.000001Z'::timestamp, '2024-01-02'::date)) s,
+                        interval_end(interval('2024-01-01T00:00:00.000001Z'::timestamp, '2024-01-02'::date)) e""")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            s\te
+                            2024-01-01T00:00:00.000001Z\t2024-01-02T00:00:00.000000Z
+                            """);
+
+            assertQuery("""
+                    SELECT
+                        interval_start(interval('2024-01-01'::date, '2024-01-02T00:00:00.000000001Z'::timestamp_ns)) s,
+                        interval_end(interval('2024-01-01'::date, '2024-01-02T00:00:00.000000001Z'::timestamp_ns)) e""")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            s\te
+                            2024-01-01T00:00:00.000000000Z\t2024-01-02T00:00:00.000000001Z
+                            """);
+
+            assertQuery("""
+                    SELECT
+                        interval_start(interval('2024-01-01T00:00:00.000000001Z'::timestamp_ns, '2024-01-02'::date)) s,
+                        interval_end(interval('2024-01-01T00:00:00.000000001Z'::timestamp_ns, '2024-01-02'::date)) e""")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            s\te
+                            2024-01-01T00:00:00.000000001Z\t2024-01-02T00:00:00.000000000Z
+                            """);
+
+            assertQuery("""
+                    SELECT
+                        interval(NULL::date, '2024-01-02'::date) a,
+                        interval('2024-01-01'::date, NULL::date) b,
+                        interval(NULL::date, '2024-01-02'::timestamp_ns) c""")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a\tb\tc
+                            \t\t
+                            """);
+
+            assertQuery("SELECT interval(1000::date, '1970-01-01T00:00:00.500Z'::timestamp)")
+                    .noLeakCheck()
+                    .fails(7, "invalid interval boundaries");
+            assertQuery("SELECT interval(1000::date, '1970-01-01T00:00:00.500000000Z'::timestamp_ns)")
+                    .noLeakCheck()
+                    .fails(7, "invalid interval boundaries");
+            assertQuery("SELECT interval('2024-01-02'::date, '2024-01-01'::date)")
+                    .noLeakCheck()
+                    .fails(7, "invalid interval boundaries");
+        });
+    }
+
+    @Test
     public void testIntervalMixedTimestampTypes() throws Exception {
         assertMemoryLeak(() -> {
             assertQuery("select interval(x::timestamp, (x+10_000_000)::timestamp_ns) from long_sequence(1)")

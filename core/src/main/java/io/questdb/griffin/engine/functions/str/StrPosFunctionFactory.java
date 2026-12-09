@@ -56,7 +56,7 @@ public class StrPosFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) {
-        if (args.getQuick(1) instanceof ConstantExpression c && c.isNull()) {
+        if (args.getQuick(1) instanceof ConstantExpression c && c.getStr() == null) {
             return bindContext.nullConstant(ColumnType.INT, position);
         }
         return null;

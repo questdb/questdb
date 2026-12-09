@@ -87,27 +87,35 @@ public class FilterOnExcludedValuesRecordCursorFactory extends AbstractPageFrame
         this.orderDirection = orderDirection;
         this.indexDirection = indexDirection;
         this.maxSymbolNotEqualsCount = maxSymbolNotEqualsCount;
-        keyExcludedValueFunctions.addAll(keyValues);
         this.columnIndex = columnIndex;
         this.filter = filter;
-        cursorFactoriesIdx = new int[]{0};
-        cursorFactories = new ObjList<>(keyValues.size());
-        // the bit set applies the filter to the merged rows
-        isKeyFiltered = filter != null && indexOrder != IndexOrder.TABLE_PER_FRAME;
-        cursor = PageFrameRecordCursorImpl.newIndexScanCursor(
-                configuration,
-                metadata,
-                indexOrder,
-                cursorFactories,
-                cursorFactoriesIdx,
-                indexDirection,
-                filter
-        );
-        followedOrderByAdvice = indexOrder.isRequested();
-        isTableOrder = indexOrder.isTableOrder();
+        try {
+            keyExcludedValueFunctions.addAll(keyValues);
+            cursorFactoriesIdx = new int[]{0};
+            cursorFactories = new ObjList<>(keyValues.size());
+            // the bit set applies the filter to the merged rows
+            isKeyFiltered = filter != null && indexOrder != IndexOrder.TABLE_PER_FRAME;
+            cursor = PageFrameRecordCursorImpl.newIndexScanCursor(
+                    configuration,
+                    metadata,
+                    indexOrder,
+                    cursorFactories,
+                    cursorFactoriesIdx,
+                    indexDirection,
+                    filter
+            );
+            followedOrderByAdvice = indexOrder.isRequested();
+            isTableOrder = indexOrder.isTableOrder();
 
-        comparator = this::compareStrFunctions;
-        comparatorDesc = this::compareStrFunctionsDesc;
+            comparator = this::compareStrFunctions;
+            comparatorDesc = this::compareStrFunctionsDesc;
+        } catch (Throwable th) {
+            for (int i = keyExcludedValueFunctions.size(), n = keyValues.size(); i < n; i++) {
+                Misc.free(keyValues.getQuick(i), th);
+            }
+            Misc.free(this, th);
+            throw th;
+        }
     }
 
     @Override

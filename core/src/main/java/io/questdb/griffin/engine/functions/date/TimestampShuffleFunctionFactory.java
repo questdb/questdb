@@ -57,8 +57,8 @@ public class TimestampShuffleFunctionFactory implements FunctionFactory {
         final ConstantExpression arg1 = (ConstantExpression) args.getQuick(1);
         final int timestampType = ColumnType.getImplicitTimestampType(arg0.getDataType(), arg1.getDataType());
         final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
-        final long start = driver.from(arg0.getLong(), ColumnType.getTimestampType(arg0.getDataType()));
-        final long end = driver.from(arg1.getLong(), ColumnType.getTimestampType(arg1.getDataType()));
+        final long start = asTimestamp(arg0, driver);
+        final long end = asTimestamp(arg1, driver);
         if (start == Numbers.LONG_NULL || end == Numbers.LONG_NULL) {
             return bindContext.nullConstant(timestampType, position);
         }
@@ -90,12 +90,10 @@ public class TimestampShuffleFunctionFactory implements FunctionFactory {
     ) {
         Function arg = args.getQuick(0);
         Function arg2 = args.getQuick(1);
-        int argType = ColumnType.getTimestampType(arg.getType());
-        int arg2Type = ColumnType.getTimestampType(arg2.getType());
         int timestampType = ColumnType.getImplicitTimestampType(arg.getType(), arg2.getType());
         TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
-        long start = driver.from(arg.getTimestamp(null), argType);
-        long end = driver.from(arg2.getTimestamp(null), arg2Type);
+        long start = asTimestamp(arg, driver);
+        long end = asTimestamp(arg2, driver);
         if (start == Numbers.LONG_NULL || end == Numbers.LONG_NULL) {
             final Function result = driver.getTimestampConstantNull();
             Misc.freeObjList(args);
@@ -109,6 +107,24 @@ public class TimestampShuffleFunctionFactory implements FunctionFactory {
             Misc.freeObjList(args);
             return new TimestampShuffleFunction(end, start, timestampType);
         }
+    }
+
+    private static long asTimestamp(ConstantExpression arg, TimestampDriver driver) {
+        final int type = arg.getDataType();
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.NULL -> Numbers.LONG_NULL;
+            case ColumnType.DATE -> driver.fromDate(arg.getLongValue());
+            case ColumnType.TIMESTAMP -> driver.from(arg.getLongValue(), type);
+            default -> arg.getLong();
+        };
+    }
+
+    private static long asTimestamp(Function arg, TimestampDriver driver) {
+        final int type = arg.getType();
+        if (ColumnType.tagOf(type) == ColumnType.DATE) {
+            return driver.fromDate(arg.getDate(null));
+        }
+        return driver.from(arg.getTimestamp(null), ColumnType.getTimestampType(type));
     }
 
     private static class TimestampShuffleFunction extends TimestampFunction {

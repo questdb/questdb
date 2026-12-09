@@ -68,21 +68,37 @@ public class DoubleArrayAccessFunctionFactory implements FunctionFactory {
         if (ColumnType.isArray(resultType)) {
             return null;
         }
-        boolean indexArgsAreConstant = true;
         boolean hasNullIndex = false;
         for (int i = 1, n = args.size(); i < n; i++) {
             final BoundExpression arg = args.getQuick(i);
             if (isIndexArg(arg.getDataType())) {
                 if (!(arg instanceof ConstantExpression constant)) {
-                    indexArgsAreConstant = false;
-                    break;
+                    return null;
                 }
                 if (constant.getLong() == Numbers.LONG_NULL) {
                     hasNullIndex = true;
                 }
             }
         }
-        if (indexArgsAreConstant && hasNullIndex) {
+        BoundExpression arrayExpr = args.getQuick(0);
+        while (arrayExpr instanceof FunctionExpression inner
+                && inner.getOverload() != null
+                && inner.getOverload().getFactory() instanceof DoubleArrayAccessFunctionFactory
+                && canInlineSlice(inner)) {
+            for (int i = 1, n = inner.getArgumentCount(); i < n; i++) {
+                final BoundExpression arg = inner.argumentAt(i);
+                if (isIndexArg(arg.getDataType())) {
+                    if (!(arg instanceof ConstantExpression constant)) {
+                        return null;
+                    }
+                    if (constant.getLong() == Numbers.LONG_NULL) {
+                        hasNullIndex = true;
+                    }
+                }
+            }
+            arrayExpr = inner.argumentAt(0);
+        }
+        if (hasNullIndex) {
             return bindContext.nullConstant(ColumnType.DOUBLE, position);
         }
         return null;
@@ -158,8 +174,9 @@ public class DoubleArrayAccessFunctionFactory implements FunctionFactory {
         }
         final int nArgs = argsCopy.size() - 1;
         if (nArgs > nDims) {
+            final int offendingArg = Math.min(nDims, argPositions.size() - 1);
             throw SqlException
-                    .position(argPositions.get(nDims))
+                    .position(argPositions.get(offendingArg))
                     .put("too many array access arguments [nDims=").put(nDims)
                     .put(", nArgs=").put(nArgs)
                     .put(']');
@@ -264,11 +281,11 @@ public class DoubleArrayAccessFunctionFactory implements FunctionFactory {
         validateBoundIndexArgs(args, argPositions);
         BoundExpression arrayExpr = args.getQuick(0);
         int extraArgs = 0;
-        if (arrayExpr instanceof FunctionExpression inner
+        while (arrayExpr instanceof FunctionExpression inner
                 && inner.getOverload() != null
                 && inner.getOverload().getFactory() instanceof DoubleArrayAccessFunctionFactory
                 && canInlineSlice(inner)) {
-            extraArgs = inner.getArgumentCount() - 1;
+            extraArgs += inner.getArgumentCount() - 1;
             arrayExpr = inner.argumentAt(0);
         }
         final int nDims = ColumnType.decodeWeakArrayDimensionality(arrayExpr.getDataType());

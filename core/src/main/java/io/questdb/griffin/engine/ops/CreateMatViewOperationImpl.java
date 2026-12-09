@@ -115,6 +115,12 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
     // PARTITION BY the CREATE statement declares, or NONE. updateMatViewTablePartitionBy() writes the
     // derived partitioning into the create-table operation, so each pass restores this value first.
     private final int declaredPartitionBy;
+    private final int declaredPeriodLength;
+    private final char declaredPeriodLengthUnit;
+    private final long declaredTimerStartUs;
+    private final String declaredTimerTimeZone;
+    private final String declaredTimestampColumnName;
+    private final int declaredTimestampColumnNamePosition;
     private final boolean deferred;
     private final ObjList<GroupingPlan> nestedSampleBys = new ObjList<>();
     private final LowerCaseCharSequenceHashSet passthroughTimestampColumnNames = new LowerCaseCharSequenceHashSet();
@@ -165,6 +171,12 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
         this.createTableOperation = createTableOperation;
         declaredColumnMetadata.putAll(createTableOperation.getAugmentedColumnMetadata());
         this.declaredPartitionBy = createTableOperation.getPartitionBy();
+        this.declaredTimestampColumnName = createTableOperation.getTimestampColumnName();
+        this.declaredTimestampColumnNamePosition = createTableOperation.getTimestampColumnNamePosition();
+        this.declaredPeriodLength = periodLength;
+        this.declaredPeriodLengthUnit = periodLengthUnit;
+        this.declaredTimerStartUs = timerStartUs;
+        this.declaredTimerTimeZone = timerTimeZone;
         this.refreshType = refreshType;
         this.deferred = deferred;
         this.baseTableName = baseTableName;
@@ -389,6 +401,25 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
     }
 
     @Override
+    public void resetDerivedMetadata() {
+        passthroughTimestampColumnNames.clear();
+        passthrough = false;
+        nonConstantAlignmentPosition = -1;
+        samplingInterval = 0;
+        samplingIntervalUnit = 0;
+        timeZone = null;
+        timeZoneOffset = ZERO_OFFSET;
+        periodLength = declaredPeriodLength;
+        periodLengthUnit = declaredPeriodLengthUnit;
+        timerStartUs = declaredTimerStartUs;
+        timerTimeZone = declaredTimerTimeZone;
+        matViewSql = null;
+        createTableOperation.setPartitionBy(declaredPartitionBy);
+        createTableOperation.setTimestampColumnName(declaredTimestampColumnName);
+        createTableOperation.setTimestampColumnNamePosition(declaredTimestampColumnNamePosition);
+    }
+
+    @Override
     public void setMatViewSql(@Nullable String matViewSql) {
         this.matViewSql = matViewSql;
     }
@@ -413,9 +444,7 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
         assert columns.getColumnCount() > 0;
         // We do not know types of columns at this stage.
         // Compiler must put table together using query metadata.
-        passthroughTimestampColumnNames.clear();
-        passthrough = false;
-        createTableOperation.setPartitionBy(declaredPartitionBy);
+        resetDerivedMetadata();
         createTableOperation.initColumnModels(createColumnModelMap, columns, positions, declaredColumnMetadata);
         final String timestamp = createTableOperation.getTimestampColumnName();
         final int selectTextPosition = createTableOperation.getSelectTextPosition();
