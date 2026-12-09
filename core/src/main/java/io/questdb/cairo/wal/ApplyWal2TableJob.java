@@ -875,6 +875,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             // These errors are important, so we want to always log the stacktrace (if we have it).
             logRecord.$(", error=").$(throwable).I$();
             engine.getTableSequencerAPI().suspendTable(tableToken, errorTag, errorMessage);
+            engine.getWalListener().tableSuspendedOnApplyFailure(tableToken, errorTag, errorMessage);
         } catch (CairoException e) {
             LOG.critical().$("could not suspend table [table=").$(tableToken)
                     .$(", error=").$safe(e.getFlyweightMessage())

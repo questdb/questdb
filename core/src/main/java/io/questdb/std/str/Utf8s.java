@@ -1884,13 +1884,12 @@ public final class Utf8s {
     }
 
     private static void put4ByteSafe(byte b1, byte b2, byte b3, byte b4, @NotNull Utf8Sink sink) {
-        if (!isMalformed4(b2, b3, b4)) {
-            final int codePoint = getUtf8Codepoint(b1, b2, b3, b4);
-            if (Character.isSupplementaryCodePoint(codePoint)) {
-                sink.put(Character.highSurrogate(codePoint));
-                sink.put(Character.lowSurrogate(codePoint));
-                return;
-            }
+        if (!isMalformed4(b2, b3, b4) && Character.isSupplementaryCodePoint(getUtf8Codepoint(b1, b2, b3, b4))) {
+            sink.put(b1);
+            sink.put(b2);
+            sink.put(b3);
+            sink.put(b4);
+            return;
         }
         putNonAsciiAsHex(sink, b1);
         putNonAsciiAsHex(sink, b2);
