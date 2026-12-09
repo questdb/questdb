@@ -909,6 +909,185 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
     }
 
     @Test
+    public void testALocalizedNoPrefixRepairsReplacementCommitFaultRestoresInPlaceOverALostMiddleDay() throws Exception {
+        // An EOF localized repair holding no capture whose output floor sits below every root has
+        // no prefix to keep and replays through the primary runtime (dirtying window state). It
+        // writes a pre-commit repair marker with the view's current seqTxn and defers retiring the
+        // timeline until after the replacement commit lands. A commit fault therefore leaves the
+        // timeline untouched and the marker stale under the unchanged seqTxn, so in-place recovery
+        // restores the runtime from the timeline instead of stranding the view in REBUILD_BLOCKED
+        // over the lost middle day.
+        final ReplacementCommitFault fault = new ReplacementCommitFault();
+        assertMemoryLeak(fault, () -> {
+            execute("CREATE TABLE tx (created_at TIMESTAMP, account_id SYMBOL, amount DOUBLE) "
+                    + "TIMESTAMP(created_at) PARTITION BY DAY WAL");
+            execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM '2025-12-25T00:00:00.000000Z' AS "
+                    + "SELECT created_at, account_id, sum(amount) OVER w AS cumulative_sum, "
+                    + "count(account_id) OVER w AS cumulative_count "
+                    + "FROM tx WINDOW w AS (PARTITION BY account_id ORDER BY created_at "
+                    + "RANGE BETWEEN 3 DAY PRECEDING AND CURRENT ROW)");
+            final String[] rows = {
+                    "'2026-01-01T09:00:00.000000Z', 'acct-1', 1.0",
+                    "'2026-01-01T09:10:00.000000Z', 'acct-2', 2.0",
+                    "'2026-01-02T09:00:00.000000Z', 'acct-1', 4.0",
+                    "'2026-01-02T09:10:00.000000Z', 'acct-1', 8.0",
+                    "'2026-01-03T09:00:00.000000Z', 'acct-1', 16.0",
+                    "'2026-01-03T09:10:00.000000Z', 'acct-2', 32.0"
+            };
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveSeedToCompletion(job, "lv");
+                for (String row : rows) {
+                    execute("INSERT INTO tx (created_at, account_id, amount) VALUES (" + row + ")");
+                    drainWalQueue();
+                    driveRefreshToQuiescence(job);
+                }
+            }
+            Assert.assertEquals("one boundary per commit", 6, countSealedBoundaries("lv"));
+            execute("ALTER TABLE tx DROP PARTITION LIST '2026-01-02'");
+            drainWalQueue();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+            }
+            setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_MAX_CHAINED_BOUNDARIES, 0);
+            final LiveViewInstance instance = instance("lv");
+            final TableToken lvToken = instance.getLiveViewToken();
+            final long processedBefore = instance.getLastProcessedSeqTxn();
+            final long generationBefore = newestGeneration(instance);
+            final long lvSeqTxnBefore = engine.getTableSequencerAPI().lastTxn(lvToken);
+            // With RANGE 3 DAY and START FROM 2025-12-25: L=2025-12-29T08:55 > START FROM,
+            // R=2026-01-01T08:55 < first root (09:00), and H=2026-01-04T08:55 > frontier
+            // (2026-01-03T09:10), so the repair is EOF localized and replays through the primary
+            // runtime while the dropped middle day keeps the restatement guard armed.
+            execute("INSERT INTO tx (created_at, account_id, amount) VALUES ('2026-01-01T08:55:00.000000Z', 'acct-1', 64.0)");
+            drainWalQueue();
+            final String expectedRowsAfterRepair = """
+                    created_at\taccount_id\tcumulative_sum\tcumulative_count
+                    2026-01-01T08:55:00.000000Z\tacct-1\t64.0\t1
+                    2026-01-01T09:00:00.000000Z\tacct-1\t65.0\t2
+                    2026-01-01T09:10:00.000000Z\tacct-2\t2.0\t1
+                    2026-01-03T09:00:00.000000Z\tacct-1\t81.0\t3
+                    2026-01-03T09:10:00.000000Z\tacct-2\t34.0\t2
+                    """;
+            final boolean[] isMarkerOnDiskAtFault = {false};
+            final long[] generationAtFault = {Numbers.LONG_NULL};
+            final long[] lvSeqTxnAtFault = {Numbers.LONG_NULL};
+            try (Path checkpoints = checkpointsDir(instance).slash()) {
+                final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+                fault.arm(() -> {
+                    isMarkerOnDiskAtFault[0] = LiveViewCheckpointRepairMarker.exists(ff, checkpoints);
+                    generationAtFault[0] = newestGeneration(instance);
+                    lvSeqTxnAtFault[0] = engine.getTableSequencerAPI().lastTxn(lvToken);
+                });
+                CairoEngine.setRoleSwitchMintObserver(fault::onMint);
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveRefreshToQuiescence(job);
+                } finally {
+                    CairoEngine.setRoleSwitchMintObserver(null);
+                }
+                Assert.assertTrue("the localized no-prefix repair must reach its marker-guarded commit", fault.hasFired());
+                Assert.assertTrue("the marker must be durable ahead of the commit", isMarkerOnDiskAtFault[0]);
+                Assert.assertEquals("nothing may publish or retire ahead of the commit", generationBefore, generationAtFault[0]);
+                Assert.assertEquals("the fault must land ahead of the commit", lvSeqTxnBefore, lvSeqTxnAtFault[0]);
+                capture.drain();
+                Assert.assertFalse("the view must keep refreshing", instance.isCheckpointRecoveryBlocked());
+                capture.assertLogged("live view restored its runtime from the checkpoint timeline [view=lv, cause=" + MID_DRAIN_CAUSE);
+                capture.assertNotLogged("live view rebuild from the applied base refused");
+                capture.assertLogged("live view O3 head miss declined the checkpoint splice, truncating instead [view=lv");
+                capture.assertLogged("localized=true");
+                capture.assertLogged("runtimeStatePreserved=false");
+                Assert.assertEquals(1, instance.getCheckpointRuntimeRestores());
+                Assert.assertEquals("the commit fault is the one fault", 1, instance.getRefreshFaultCount());
+                Assert.assertEquals("the retry must consume the correction", processedBefore + 1, instance.getLastProcessedSeqTxn());
+                Assert.assertFalse("the completed repair owes no marker", LiveViewCheckpointRepairMarker.exists(ff, checkpoints));
+                assertViewRows(expectedRowsAfterRepair);
+                shutdown();
+            }
+
+            restart();
+            assertRestoredFromTimeline("lv");
+            final LiveViewInstance restored = instance("lv");
+            Assert.assertFalse("the view must keep refreshing", restored.isCheckpointRecoveryBlocked());
+            Assert.assertEquals("the correction must stay consumed", processedBefore + 1, restored.getLastProcessedSeqTxn());
+            assertViewRows(expectedRowsAfterRepair);
+            assertNoRefreshFaults("lv");
+        });
+    }
+
+    @Test
+    public void testACrashAtALocalizedNoPrefixRepairsReplacementCommitRestoresOverALostMiddleDay() throws Exception {
+        // Same no-prefix localized window across a restart: the crash lands after the pre-commit
+        // marker is durable and before the replacement commit lands. Restart reads the marker as
+        // stale under the unchanged seqTxn, clears it, restores from the timeline, and retries the
+        // localized repair cleanly without losing the dropped middle day.
+        final ReplacementCommitFault fault = new ReplacementCommitFault();
+        assertMemoryLeak(fault, () -> failLocalizedNoPrefixReplacementCommitOverALostMiddleDay(fault));
+    }
+
+    @Test
+    public void testACrashBetweenALocalizedNoPrefixRepairsCommitAndItsRetireRebuildsBehindTheMarker() throws Exception {
+        // The post-commit side of the deferred retire on a localized repair with no surviving
+        // prefix: once the replacement commits, the view's WAL moves past the marker's recorded
+        // seqTxn while the timeline still stands on disk. A crash before the post-commit retire
+        // must leave the marker live so restart refuses to restore the stale roots.
+        final RetireAfterCommitWitness witness = new RetireAfterCommitWitness();
+        assertMemoryLeak(witness, () -> {
+            seedSixRows("");
+            setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_MAX_CHAINED_BOUNDARIES, 0);
+            final LiveViewInstance instance = instance("lv");
+            final TableToken lvToken = instance.getLiveViewToken();
+            final long generationBefore = newestGeneration(instance);
+            final long lvSeqTxnBefore = engine.getTableSequencerAPI().lastTxn(lvToken);
+            execute("INSERT INTO tx (created_at, account_id, amount) VALUES ('2026-01-01T08:55:00.000000Z', 'acct-1', 64.0)");
+            drainWalQueue();
+            final boolean[] isMarkerOnDiskAtCrash = {false};
+            final long[] generationAtCrash = {Numbers.LONG_NULL};
+            final long[] lvSeqTxnAtCrash = {Numbers.LONG_NULL};
+            try (
+                    Path crashImage = new Path().of(engine.getConfiguration().getDbRoot()).concat(CRASH_IMAGE_DIR_NAME).slash();
+                    Path checkpoints = checkpointsDir(instance).slash()
+            ) {
+                final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+                witness.arm(() -> {
+                    isMarkerOnDiskAtCrash[0] = LiveViewCheckpointRepairMarker.exists(ff, checkpoints);
+                    generationAtCrash[0] = newestGeneration(instance);
+                    lvSeqTxnAtCrash[0] = engine.getTableSequencerAPI().lastTxn(lvToken);
+                    TestUtils.copyDirectory(checkpoints, crashImage, engine.getConfiguration().getMkDirMode());
+                });
+                CairoEngine.setRoleSwitchMintObserver(witness::onMint);
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveRefreshToQuiescence(job);
+                } finally {
+                    CairoEngine.setRoleSwitchMintObserver(null);
+                }
+                Assert.assertTrue("the deferred retire must run after the replacement commit", witness.hasFired());
+                Assert.assertTrue("the pre-commit marker must still stand ahead of the retire", isMarkerOnDiskAtCrash[0]);
+                Assert.assertEquals("the timeline must stand at its pre-repair generation until retired", generationBefore, generationAtCrash[0]);
+                Assert.assertTrue("the replacement commit must have landed before the retire", lvSeqTxnAtCrash[0] > lvSeqTxnBefore);
+                shutdown();
+                Assert.assertTrue(ff.rmdir(checkpoints));
+                TestUtils.copyDirectory(crashImage, checkpoints, engine.getConfiguration().getMkDirMode());
+                Assert.assertTrue(ff.rmdir(crashImage));
+            }
+            restart();
+            capture.drain();
+            capture.assertLogged("live view restart rebuilding from applied base [view=lv, cause=prefix preservation repair marker present");
+            assertRebuiltFromAppliedBase("lv");
+            final LiveViewInstance restored = instance("lv");
+            Assert.assertFalse(restored.isCheckpointRecoveryBlocked());
+            assertViewRows("""
+                    created_at\taccount_id\tcumulative_sum\tcumulative_count
+                    2026-01-01T08:55:00.000000Z\tacct-1\t64.0\t1
+                    2026-01-01T09:00:00.000000Z\tacct-1\t65.0\t2
+                    2026-01-01T09:10:00.000000Z\tacct-2\t2.0\t1
+                    2026-01-02T09:00:00.000000Z\tacct-1\t4.0\t1
+                    2026-01-02T09:10:00.000000Z\tacct-1\t12.0\t2
+                    2026-01-03T09:00:00.000000Z\tacct-1\t16.0\t1
+                    2026-01-03T09:10:00.000000Z\tacct-2\t32.0\t1
+                    """);
+        });
+    }
+
+    @Test
     public void testATruncatingRepairsReplacementCommitFaultKeepsItsMarkerLive() throws Exception {
         // The truncating arm of the replacement commit fault. Its marker records the view's
         // seqTxn as the splice's does, and the view's WAL still ends there after the fault, but
@@ -1419,7 +1598,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             capture.assertLogged("live view O3 head-miss replay completed [view=lv");
             capture.assertLogged("localized=false");
             capture.assertLogged("live view out-of-order repair could not check whether the base lost rows the view keeps "
-                    + "[view=lv, error=table busy [reason=" + AbstractMultiTenantPool.POOL_SIZE + "]]");
+                    + "[view=lv, errno=" + CairoException.NON_CRITICAL + ", error=table busy [reason=" + AbstractMultiTenantPool.POOL_SIZE + "]]");
             capture.assertNotLogged("live view out-of-order repair recomputed the view over a base that lost rows");
             Assert.assertEquals("the repair must consume the correction", processedBefore + 1, instance.getLastProcessedSeqTxn());
             assertViewRows(UNLOCALIZED_CORRECTED_ROWS);
@@ -1447,7 +1626,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             final long processedBefore = failLostRowCheckOverALostMiddleDay(fault, false);
             final LiveViewInstance instance = instance("lv");
             capture.assertLogged("live view out-of-order repair could not check whether the base lost rows the view keeps "
-                    + "[view=lv, error=could not open read-only [file=");
+                    + "[view=lv, errno=" + TRANSIENT_ERRNO + ", error=could not open read-only [file=");
             capture.assertNotLogged("live view out-of-order repair recomputed the view over a base that lost rows");
             Assert.assertEquals("the repair must consume the correction", processedBefore + 1, instance.getLastProcessedSeqTxn());
             assertUnlocalizedViewMatchesItsSelectOverTheBase();
@@ -6080,6 +6259,86 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
         capture.assertLogged("live view O3 head-miss replay completed [view=lv");
         capture.assertLogged("localized=false");
         return processedBefore;
+    }
+
+    private void failLocalizedNoPrefixReplacementCommitOverALostMiddleDay(
+            ReplacementCommitFault fault
+    ) throws Exception {
+        seedSixRows("");
+        dropPartitionAndRefresh("2026-01-02");
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_MAX_CHAINED_BOUNDARIES, 0);
+        final LiveViewInstance instance = instance("lv");
+        final TableToken lvToken = instance.getLiveViewToken();
+        final long processedBefore = instance.getLastProcessedSeqTxn();
+        final long generationBefore = newestGeneration(instance);
+        final long lvSeqTxnBefore = engine.getTableSequencerAPI().lastTxn(lvToken);
+        execute("INSERT INTO tx (created_at, account_id, amount) VALUES ('2026-01-01T08:55:00.000000Z', 'acct-1', 64.0)");
+        drainWalQueue();
+        final String expectedRowsAfterRepair = """
+                created_at\taccount_id\tcumulative_sum\tcumulative_count
+                2026-01-01T08:55:00.000000Z\tacct-1\t64.0\t1
+                2026-01-01T09:00:00.000000Z\tacct-1\t65.0\t2
+                2026-01-01T09:10:00.000000Z\tacct-2\t2.0\t1
+                2026-01-02T09:00:00.000000Z\tacct-1\t4.0\t1
+                2026-01-02T09:10:00.000000Z\tacct-1\t12.0\t2
+                2026-01-03T09:00:00.000000Z\tacct-1\t16.0\t1
+                2026-01-03T09:10:00.000000Z\tacct-2\t32.0\t1
+                """;
+        final boolean[] isMarkerOnDiskAtFault = {false};
+        final long[] generationAtFault = {Numbers.LONG_NULL};
+        final long[] lvSeqTxnAtFault = {Numbers.LONG_NULL};
+        try (
+                Path crashImage = new Path().of(engine.getConfiguration().getDbRoot()).concat(CRASH_IMAGE_DIR_NAME).slash();
+                Path checkpoints = checkpointsDir(instance).slash()
+        ) {
+            final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+            fault.arm(() -> {
+                isMarkerOnDiskAtFault[0] = LiveViewCheckpointRepairMarker.exists(ff, checkpoints);
+                generationAtFault[0] = newestGeneration(instance);
+                lvSeqTxnAtFault[0] = engine.getTableSequencerAPI().lastTxn(lvToken);
+                TestUtils.copyDirectory(checkpoints, crashImage, engine.getConfiguration().getMkDirMode());
+            });
+            CairoEngine.setRoleSwitchMintObserver(fault::onMint);
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                for (int pass = 0; pass < REFRESH_QUIESCENCE_PASSES && !fault.hasFired(); pass++) {
+                    setCurrentMicros(currentMicros + CLOCK_ADVANCE_MICROS);
+                    drainWalQueue();
+                    job.processNotificationsForTest();
+                }
+            } finally {
+                CairoEngine.setRoleSwitchMintObserver(null);
+            }
+            Assert.assertTrue("the localized no-prefix repair must reach its marker-guarded commit", fault.hasFired());
+            Assert.assertTrue("the marker must be durable ahead of the commit", isMarkerOnDiskAtFault[0]);
+            Assert.assertEquals("nothing may publish or retire ahead of the commit", generationBefore, generationAtFault[0]);
+            Assert.assertEquals("the fault must land ahead of the commit", lvSeqTxnBefore, lvSeqTxnAtFault[0]);
+            capture.drain();
+            Assert.assertEquals(processedBefore, instance.getLastProcessedSeqTxn());
+            Assert.assertEquals(lvSeqTxnBefore, engine.getTableSequencerAPI().lastTxn(lvToken));
+            assertViewRows(ALL_ROWS);
+            shutdown();
+            Assert.assertTrue(ff.rmdir(checkpoints));
+            TestUtils.copyDirectory(crashImage, checkpoints, engine.getConfiguration().getMkDirMode());
+            Assert.assertTrue(ff.rmdir(crashImage));
+        }
+
+        restart();
+        final LiveViewInstance restored = instance("lv");
+        Assert.assertEquals(LiveViewCheckpointRecoveryPhase.ROUTE_TIMELINE_RESTORE, restored.getCheckpointRestoreRoute());
+        Assert.assertEquals(0L, restored.getCheckpointRebuildAttempts());
+        Assert.assertEquals(1L, restored.getCheckpointTimelineResets());
+        Assert.assertEquals(generationBefore, restored.getCheckpointRestoreGeneration());
+        Assert.assertNotEquals(Numbers.LONG_NULL, restored.getCheckpointRestoreCheckpointId());
+        Assert.assertFalse("the view must keep refreshing", restored.isCheckpointRecoveryBlocked());
+        Assert.assertEquals("the correction must be consumed", processedBefore + 1, restored.getLastProcessedSeqTxn());
+        assertViewRows(expectedRowsAfterRepair);
+        assertNoRefreshFaults("lv");
+        try (Path dir = checkpointsDir(restored)) {
+            Assert.assertFalse(
+                    "no repair marker may remain after recovery",
+                    LiveViewCheckpointRepairMarker.exists(engine.getConfiguration().getFilesFacade(), dir)
+            );
+        }
     }
 
     private void failUnlocalizedReplacementCommitOverALostMiddleDay(

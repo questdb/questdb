@@ -106,12 +106,12 @@ public interface PageFrameCursor extends QuietCloseable, SymbolTableSource {
      * Returns true when the cursor drops whole parquet row groups up front using pushed-down filter
      * conditions, so its iteration is not a 1:1 pass over the physical partition rows.
      * <p>
-     * A frame {@link #next(long)} returns for a skip may stand for a whole partition, counted by its
-     * physical rows; when pushdown pruning is active that count overstates the rows the cursor actually
-     * yields (a fully non-matching row group contributes zero output rows but non-zero physical rows).
-     * Callers that skip rows must then skip over the frames {@link #next()} returns, charging each its
-     * row count: pruning drops whole row groups and a frame never spans two, so every frame it returns
-     * holds only rows the scan yields. Defaults to false for cursors without pushdown.
+     * Partition-level metadata counts ({@link #size()} and {@link #calculateSize(RecordCursor.Counter)})
+     * include physical rows from pruned row groups, so callers must instead sum the frames
+     * {@link #next()} returns (pruning drops whole row groups and a frame never spans two, so every
+     * frame holds only rows the scan yields) and report an unknown upfront size. {@link #next(long)}
+     * itself respects pushdown pruning and never collapses a Parquet partition into a physical-row
+     * skip skeleton while a pushdown filter is active. Defaults to false for cursors without pushdown.
      */
     default boolean hasActivePushdownFilter() {
         return false;

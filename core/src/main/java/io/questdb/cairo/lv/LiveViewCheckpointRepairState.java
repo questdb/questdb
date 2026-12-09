@@ -321,9 +321,11 @@ public final class LiveViewCheckpointRepairState implements Closeable {
      * @param triggerBaseSeqTxn base {@code seqTxn} that triggered the repair; with
      *                          {@code E} it identifies the change set the repair
      *                          classified, including any apply-ahead range
-     * @param correctionTs      {@code C}, the floor roots are re-versioned from
+     * @param correctionTs      {@code C}, the correction/retire floor from the trigger
+     *                          and any apply-ahead range
      * @param replayLowTs       {@code L}, the lowest base row the replay reads
-     * @param outputLowTs       {@code R}, the lowest output row the replay emits
+     * @param outputLowTs       {@code R}, the lowest output row the replay emits and the
+     *                          floor roots are re-versioned from
      * @param highTsExclusive   {@code H}, or {@link Numbers#LONG_NULL} under
      *                          {@link HighBoundTag#EOF}
      */
@@ -403,7 +405,7 @@ public final class LiveViewCheckpointRepairState implements Closeable {
     }
 
     /**
-     * @return {@code C}, the correction floor the repair re-versions roots from
+     * @return {@code C}, the correction/retire floor from the trigger and any apply-ahead range
      */
     public long getCorrectionTs() {
         return correctionTs;

@@ -35,7 +35,10 @@ import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.PageFrame;
+import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
+import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -186,13 +189,57 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
                 Assert.assertTrue(ParquetRowGroupFilter.getRowGroupsSkipped() > 1);
                 Assert.assertTrue("pruned scan must yield a strict subset [walked=" + walked + ']', walked > 0 && walked < 5_001);
 
-                // calculateSize() must agree with the walk. Without the pushdown gate the
-                // metadata-only path reports every physical row, including the pruned ones.
+                // calculateSize() must agree with the walk and sum frame sizes without
+                // decoding parquet pages. Without the pushdown gate the partition-level
+                // metadata path reports every physical row, including the pruned ones.
                 final RecordCursor.Counter counter = new RecordCursor.Counter();
                 try (RecordCursor cursor = pageFrameFactory.getCursor(sqlExecutionContext)) {
                     cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), counter);
+                    Assert.assertEquals(walked, counter.get());
+                    Assert.assertEquals(
+                            "calculateSize() must not decode parquet frames under active pushdown",
+                            0,
+                            ((PageFrameRecordCursorImpl) cursor).getFrameMemoryPool().getCachedFrameCount()
+                    );
+                    // A second call on an already-exhausted cursor adds nothing.
+                    counter.clear();
+                    cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), counter);
+                    Assert.assertEquals(0, counter.get());
                 }
-                Assert.assertEquals(walked, counter.get());
+
+                // calculateSize() mid-frame after hasNext(), and after a bounded skipRows().
+                try (RecordCursor cursor = pageFrameFactory.getCursor(sqlExecutionContext)) {
+                    Assert.assertTrue(cursor.hasNext());
+                    counter.clear();
+                    cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), counter);
+                    Assert.assertEquals(walked - 1, counter.get());
+                }
+                if (walked > 3) {
+                    try (RecordCursor cursor = pageFrameFactory.getCursor(sqlExecutionContext)) {
+                        counter.set(1);
+                        cursor.skipRows(counter, 2);
+                        Assert.assertEquals(0, counter.get());
+                        counter.clear();
+                        cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), counter);
+                        Assert.assertEquals(2, counter.get());
+                    }
+                    try (RecordCursor cursor = pageFrameFactory.getCursor(sqlExecutionContext)) {
+                        counter.set(1);
+                        cursor.skipRows(counter, walked - 1);
+                        Assert.assertEquals(0, counter.get());
+                        counter.clear();
+                        cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), counter);
+                        Assert.assertEquals(walked - 1, counter.get());
+                    }
+                    try (RecordCursor cursor = pageFrameFactory.getCursor(sqlExecutionContext)) {
+                        counter.set(1);
+                        cursor.skipRows(counter, 0);
+                        Assert.assertEquals(0, counter.get());
+                        counter.clear();
+                        cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), counter);
+                        Assert.assertEquals(0, counter.get());
+                    }
+                }
 
                 // The same gate in skipRows(). The skip target must exceed the parquet
                 // partition's PHYSICAL row count (5000), because the pruning-blind
@@ -6710,16 +6757,22 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testSkipRowsUnderActivePushdownKeepsTheWalksDecodedFrames() throws Exception {
-        // A skip under the pushdown cuts frames where a walk of the same cursor cuts them, so it keeps the row groups the
-        // walk decoded, and it leaves no skip walk on record that would have a later skip drop them.
+    public void testSkipRowsUnderActivePushdownDropsWalkFramesAndReusesRepeatedSkip() throws Exception {
+        // With pushdown pruning handled inside next(skipTarget), native partitions keep O(1) skip
+        // skeletons, so a skip walk cuts frame ordinals differently from an ordinary walk. Switching
+        // from an ordinary walk to a skip walk therefore drops the walk's cached frames (keeping
+        // only the landing parquet frame decoded), repeating the same skip target from toTop()
+        // reuses the cached skip-walk frame, and a different skip target drops and decodes only
+        // its own landing frame. Putting a native partition ahead of the parquet partition pins
+        // that dropping the walk's cache keeps frame ordinals aligned.
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x (val LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("INSERT INTO x SELECT x, '2024-01-01T12:00:00.000000Z'::TIMESTAMP FROM long_sequence(300)");
-            execute("INSERT INTO x VALUES (5_000, '2024-01-02T00:00:00.000000Z')");
-            execute("ALTER TABLE x CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
-            final LongList vals = tieVals(300, 5_000);
+            execute("INSERT INTO x SELECT x, '2024-01-01T00:00:00.000000Z'::TIMESTAMP FROM long_sequence(20)");
+            execute("INSERT INTO x SELECT 20 + x, '2024-01-02T12:00:00.000000Z'::TIMESTAMP FROM long_sequence(300)");
+            execute("INSERT INTO x VALUES (5_000, '2024-01-03T00:00:00.000000Z')");
+            execute("ALTER TABLE x CONVERT PARTITION TO PARQUET LIST '2024-01-02'");
+            final LongList vals = tieVals(320, 5_000);
             try (RecordCursorFactory factory = select("SELECT val FROM x WHERE val > 0")) {
                 final RecordCursorFactory scan = pageFrameScan(factory);
                 final int valIndex = scan.getMetadata().getColumnIndex("val");
@@ -6728,13 +6781,20 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
                     assertTieVals(cursor, valIndex, vals, 0, "walk");
                     Assert.assertEquals(3, pool.getCachedFrameCount());
                     cursor.toTop();
-                    skipPushdownRows(cursor, 150);
-                    Assert.assertEquals(3, pool.getCachedFrameCount());
-                    assertTieVals(cursor, valIndex, vals, 150, "first skip");
+                    skipPushdownRows(cursor, 170);
+                    Assert.assertEquals(1, pool.getCachedFrameCount());
+                    assertTieVals(cursor, valIndex, vals, 170, "first skip");
+                    Assert.assertEquals(2, pool.getCachedFrameCount());
+                    // Repeating the exact same skip from toTop() reuses the skip walk's cached frames.
                     cursor.toTop();
-                    skipPushdownRows(cursor, 250);
-                    Assert.assertEquals(3, pool.getCachedFrameCount());
-                    assertTieVals(cursor, valIndex, vals, 250, "second skip");
+                    skipPushdownRows(cursor, 170);
+                    Assert.assertEquals(2, pool.getCachedFrameCount());
+                    assertTieVals(cursor, valIndex, vals, 170, "repeated skip");
+                    // A different skip target drops the prior skip walk's frames and decodes only its landing frame.
+                    cursor.toTop();
+                    skipPushdownRows(cursor, 270);
+                    Assert.assertEquals(1, pool.getCachedFrameCount());
+                    assertTieVals(cursor, valIndex, vals, 270, "second skip");
                 }
             }
         });
@@ -7508,6 +7568,47 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
             }
         }
         return rows;
+    }
+
+    @Test
+    public void testPageFrameCursorNextSkipTargetHonorsPushdownPruning() throws Exception {
+        // Direct contract test on Fwd/BwdTableReaderPageFrameCursor.next(skipTarget) with active
+        // pushdown over a mixed native + parquet table: native partitions keep O(1) skip skeletons,
+        // while parquet partitions prune row groups and never return physical-row skip skeletons.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, PUSHDOWN_SKIP_ROW_GROUP_SIZE);
+        assertMemoryLeak(() -> {
+            createPushdownSkipTable(false);
+            final ObjList<PushdownScanRow> fwdRows = pushdownSkipRows(PUSHDOWN_SKIP_DAYS_PRESENT, PUSHDOWN_SKIP_PARQUET_DAYS);
+            final long expectedTotalRows = fwdRows.size();
+            for (String query : new String[]{PUSHDOWN_SKIP_SELECT, PUSHDOWN_SKIP_SELECT + " ORDER BY ts DESC"}) {
+                ParquetRowGroupFilter.resetRowGroupsSkipped();
+                try (RecordCursorFactory factory = select(query)) {
+                    final RecordCursorFactory scan = pageFrameScan(factory);
+                    long totalRows = 0;
+                    int nativeSkeletons = 0;
+                    int parquetFrames = 0;
+                    try (PageFrameCursor pfc = scan.getPageFrameCursor(sqlExecutionContext, RecordCursorFactory.SCAN_DIRECTION_OTHER)) {
+                        Assert.assertTrue(pfc.hasActivePushdownFilter());
+                        PageFrame frame;
+                        while ((frame = pfc.next(Long.MAX_VALUE)) != null) {
+                            final long rows = frame.getPartitionHi() - frame.getPartitionLo();
+                            totalRows += rows;
+                            if (frame.getFormat() == PartitionFormat.PARQUET) {
+                                Assert.assertFalse("pruned parquet partition must not emit skip skeleton", frame.isSkipSkeleton());
+                                parquetFrames++;
+                            } else {
+                                Assert.assertTrue("native partition must keep O(1) skip skeleton", frame.isSkipSkeleton());
+                                nativeSkeletons++;
+                            }
+                        }
+                    }
+                    Assert.assertEquals(query, expectedTotalRows, totalRows);
+                    Assert.assertEquals(query, 2, nativeSkeletons);
+                    Assert.assertTrue(query + " must yield pruned parquet frames", parquetFrames > 0);
+                    Assert.assertTrue(query + " must prune row groups", ParquetRowGroupFilter.getRowGroupsSkipped() > 0);
+                }
+            }
+        });
     }
 
     private void assertPushdownSkipsLandOnTheWalk(boolean isWal) throws Exception {
