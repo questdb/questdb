@@ -81,6 +81,10 @@ public final class FuzzConfig {
     // of joined rows and bucket. On forConcurrency's tables that reaches tens of millions of
     // rows, more than the sort budget and QueryRunner's text copies of the result can take.
     private static final long MAX_JOIN_FILL_ROWS = 3_000_000;
+    // A keyed SAMPLE BY FILL emits one row per key and bucket. Keyed on a UUID or LONG256 at 5m,
+    // forConcurrency's tables give 1.6M rows, whose text copies in QueryRunner exhaust the heap of
+    // a hosted Windows agent. The default tables stay below this at every interval.
+    static final long MAX_KEYED_FILL_ROWS = 250_000;
 
     private final boolean isDiffFusedEnabled;
     private final boolean isDiffJitEnabled;
@@ -303,6 +307,16 @@ public final class FuzzConfig {
         // +2 for the partial buckets at both ends
         final long buckets = (long) rowsPerTable * stepMicros / intervalMicros + 2;
         return joinedRows * buckets > MAX_JOIN_FILL_ROWS;
+    }
+
+    /**
+     * Whether a keyed SAMPLE BY FILL at this interval over one of this config's tables can emit
+     * more than {@link #MAX_KEYED_FILL_ROWS} rows, taking every row to hold a key of its own.
+     */
+    public boolean isKeyedFillTooLarge(long intervalMicros) {
+        // +2 for the partial buckets at both ends
+        final long buckets = (long) rowsPerTable * stepMicros / intervalMicros + 2;
+        return rowsPerTable * buckets > MAX_KEYED_FILL_ROWS;
     }
 
     public boolean isLatestOnEnabled() {

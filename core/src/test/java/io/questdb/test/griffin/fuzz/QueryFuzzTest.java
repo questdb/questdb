@@ -335,6 +335,13 @@ public class QueryFuzzTest extends AbstractCairoTest {
                             QUERY_POOL_NAME + '_'
                     );
                     final FiberTask owner = new FiberTask() {
+                        // The runtime calls onDone() last on every exit, after onError(), so the
+                        // main thread cannot pass the latch before the error is recorded.
+                        @Override
+                        protected void onDone() {
+                            doneLatch.countDown();
+                        }
+
                         @Override
                         protected void onError(Throwable th) {
                             ownerError.compareAndSet(null, th);
@@ -342,33 +349,29 @@ public class QueryFuzzTest extends AbstractCairoTest {
 
                         @Override
                         protected boolean runStep() {
-                            try {
-                                final boolean[] parallelFlags = parallelFlags(context);
-                                for (int i = ownerIndex, n = queries.size(); i < n; i += ownerCount) {
-                                    final GeneratedQuery query = queries.getQuick(i);
-                                    runningSql.set(ownerIndex, query.sql());
-                                    final QueryRunner.Result result;
-                                    if (isSerial[i]) {
-                                        setParallelFlags(context, SERIAL_FLAGS);
-                                        try {
-                                            result = runner.run(query);
-                                        } finally {
-                                            setParallelFlags(context, parallelFlags);
-                                        }
-                                    } else {
+                            final boolean[] parallelFlags = parallelFlags(context);
+                            for (int i = ownerIndex, n = queries.size(); i < n; i += ownerCount) {
+                                final GeneratedQuery query = queries.getQuick(i);
+                                runningSql.set(ownerIndex, query.sql());
+                                final QueryRunner.Result result;
+                                if (isSerial[i]) {
+                                    setParallelFlags(context, SERIAL_FLAGS);
+                                    try {
                                         result = runner.run(query);
+                                    } finally {
+                                        setParallelFlags(context, parallelFlags);
                                     }
-                                    if (result.isFailed()) {
-                                        synchronized (failures) {
-                                            failures.add(result);
-                                        }
-                                    }
-                                    completedCount.incrementAndGet();
+                                } else {
+                                    result = runner.run(query);
                                 }
-                                runningSql.set(ownerIndex, null);
-                            } finally {
-                                doneLatch.countDown();
+                                if (result.isFailed()) {
+                                    synchronized (failures) {
+                                        failures.add(result);
+                                    }
+                                }
+                                completedCount.incrementAndGet();
                             }
+                            runningSql.set(ownerIndex, null);
                             return true;
                         }
                     };
@@ -397,6 +400,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
                 if (ownerError.get() != null) {
                     throw new AssertionError("query owner failed", ownerError.get());
                 }
+                Assert.assertEquals("queries completed", queries.size(), completedCount.get());
                 if (failures.size() > 0) {
                     throw QueryFuzzDriver.buildFailure(failures);
                 }
@@ -406,6 +410,43 @@ public class QueryFuzzTest extends AbstractCairoTest {
                 haltQuietly(writerPool);
                 Misc.freeObjList(contexts);
             }
+        });
+    }
+
+    @Test
+    public void testConcurrentSampleByFillFitsRowCap() throws Exception {
+        // The seeds of a Windows OOM: forConcurrency draws 1729-row tables, on which a 5m FILL
+        // keyed on a LONG256 returned 1.6M rows.
+        assertMemoryLeak(() -> {
+            final Rnd rnd = TestUtils.generateRandom(LOG, -5204114048172668191L, -5903897754277712655L);
+            final FuzzConfig config = FuzzConfig.forConcurrency(rnd);
+            Assert.assertEquals(1729, config.getRowsPerTable());
+            final ObjList<FuzzTable> tables = createTables(rnd, config, sqlExecutionContext);
+            int filledCount = 0;
+            long maxRows = 0;
+            for (int i = 0; i < 300; i++) {
+                final GeneratedQuery query = generateConcurrentQuery(rnd, tables, null, config);
+                if (query.shape() != QueryShape.SAMPLE_BY || !query.sql().contains(" FILL(")) {
+                    continue;
+                }
+                try (
+                        RecordCursorFactory factory = select(query.sql());
+                        RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+                ) {
+                    long rows = 0;
+                    while (cursor.hasNext()) {
+                        rows++;
+                    }
+                    Assert.assertTrue(query.sql() + " returned " + rows + " rows", rows <= FuzzConfig.MAX_KEYED_FILL_ROWS);
+                    maxRows = Math.max(maxRows, rows);
+                    filledCount++;
+                } catch (SqlException | CairoException ignore) {
+                    // a generated query the engine rejects returns no rows
+                }
+            }
+            Assert.assertTrue("filled SAMPLE BY queries run: " + filledCount, filledCount >= 20);
+            // The cap must not starve the shape: keyed fills still come close to it.
+            Assert.assertTrue("largest filled SAMPLE BY: " + maxRows, maxRows > FuzzConfig.MAX_KEYED_FILL_ROWS / 4);
         });
     }
 

@@ -138,7 +138,7 @@ public final class QueryGenerator {
             if (source.getTable().getTsColumnName() == null) {
                 return SimpleClause.generate(rnd, source, ctx, injectFaultFn);
             }
-            return SampleByClause.generate(rnd, source, ctx, injectFaultFn).withShape(QueryShape.SAMPLE_BY);
+            return SampleByClause.generate(rnd, source, ctx, injectFaultFn, config).withShape(QueryShape.SAMPLE_BY);
         }
         if (groupingSetsEnabled && pick >= 60 && pick < 65) {
             return GroupingSetsClause.generate(rnd, source, ctx, injectFaultFn).withShape(QueryShape.GROUPING_SETS);
