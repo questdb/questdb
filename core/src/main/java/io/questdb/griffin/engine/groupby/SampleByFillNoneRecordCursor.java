@@ -154,7 +154,9 @@ class SampleByFillNoneRecordCursor extends AbstractVirtualRecordSampleByCursor i
         }
         final CharSequence fillValue = nonNullSymbolFillValue(columnIndex);
         if (fillValue != null) {
-            return FillValueSymbolTable.wrapBorrowed(st, fillValue, columnIndex, fillSymbolTables);
+            return fillRecord.getResolvedSymbolFillKey(columnIndex) < 0
+                    ? FillValueSymbolTable.wrapBorrowed(st, fillValue, columnIndex, fillSymbolTables)
+                    : st;
         }
         return canSynthesizeNull(columnIndex)
                 ? NullIncludingSymbolTable.wrapBorrowed(st, columnIndex, nullSymbolTables) : st;
@@ -211,7 +213,9 @@ class SampleByFillNoneRecordCursor extends AbstractVirtualRecordSampleByCursor i
         }
         final CharSequence fillValue = nonNullSymbolFillValue(columnIndex);
         if (fillValue != null) {
-            return FillValueSymbolTable.wrapOwned(st, fillValue);
+            return fillRecord.getResolvedSymbolFillKey(columnIndex) < 0
+                    ? FillValueSymbolTable.wrapOwned(st, fillValue)
+                    : st;
         }
         return canSynthesizeNull(columnIndex) ? NullIncludingSymbolTable.wrapOwned(st) : st;
     }
@@ -258,6 +262,7 @@ class SampleByFillNoneRecordCursor extends AbstractVirtualRecordSampleByCursor i
         this.fillRecord = fillRecord;
         this.fillModes = fillModes;
         this.fillConstants = fillConstants;
+        fillRecord.resolveSymbolFillKeys();
         fillRecord.setActiveA();
         gapRowCount = 0;
         isFillStarted = false;

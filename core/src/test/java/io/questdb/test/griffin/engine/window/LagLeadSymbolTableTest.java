@@ -792,6 +792,43 @@ public class LagLeadSymbolTableTest extends AbstractCairoTest {
                                 1
                                 """);
             }
+
+            // Exercise AbstractAsOfJoinFastRecordCursor's getSymbolTable() and newSymbolTable()
+            // wraps directly and through a downstream AsOf Join Fast (not full-fat AsOf Join).
+            final String[][] fastAsofCases = {
+                    {
+                            "SELECT l.ts, l.id tag, r.k k FROM l ASOF JOIN r ON (l.k = r.k)",
+                            "SELECT l.ts, l.id tag, r.k::VARCHAR k FROM l ASOF JOIN r ON (l.k = r.k)",
+                            "2"
+                    },
+                    {
+                            "SELECT l.ts, l.id tag, r.k k FROM l ASOF JOIN r",
+                            "SELECT l.ts, l.id tag, r.k::VARCHAR k FROM l ASOF JOIN r",
+                            "1"
+                    }
+            };
+            for (String[] tc : fastAsofCases) {
+                assertQuery(tc[0])
+                        .noLeakCheck()
+                        .assertsPlanContaining("AsOf Join Fast");
+                try (RecordCursorFactory factory = select(tc[0]);
+                     RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertTrue(SymbolJoinKeyMapping.toStaticSymbolTable(cursor.getSymbolTable(2)).containsNullValue());
+                    assertClonedSymbolTableContainsNull(cursor, 2, true);
+                }
+
+                final String downstreamFastAsof = "SELECT w.tag, p.price FROM (" + tc[0] + ") w ASOF JOIN prices p ON (w.k = p.k)";
+                final String downstreamOracle = "SELECT w.tag, p.price FROM (" + tc[1] + ") w ASOF JOIN prices_v p ON (w.k = p.k)";
+                assertQuery(downstreamFastAsof)
+                        .noLeakCheck()
+                        .assertsPlanContaining("AsOf Join Fast", "AsOf Join Fast");
+                assertSqlCursors(downstreamOracle, downstreamFastAsof);
+                assertQuery("SELECT count() c FROM (" + downstreamFastAsof + ") WHERE price = 7")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("c\n" + tc[2] + "\n");
+            }
         });
     }
 

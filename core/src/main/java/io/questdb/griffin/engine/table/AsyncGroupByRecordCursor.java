@@ -125,7 +125,6 @@ class AsyncGroupByRecordCursor implements RecordCursor {
                 mapCursor = Misc.free(mapCursor);
                 Function.cursorClosed(nonGroupByFunctions);
                 isOpen = false;
-                Function.cursorClosed(nonGroupByFunctions);
             }
         }
     }

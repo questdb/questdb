@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.groupby;
 
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.engine.functions.constants.SymbolConstant;
 import io.questdb.std.Misc;
@@ -55,6 +56,20 @@ public final class FillValueSymbolTable implements SymbolTable, QuietCloseable {
 
     public static SymbolConstant newFillConstant(@Nullable CharSequence value) {
         return value == null ? SymbolConstant.NULL : new FillSymbolConstant(value);
+    }
+
+    /**
+     * Resolves an existing key for {@code fillValue} in {@code symbolTable} when it exposes a
+     * {@link StaticSymbolTable}, or {@link SymbolTable#VALUE_NOT_FOUND} when keys must be shifted.
+     */
+    static int resolveExistingKey(@Nullable SymbolTable symbolTable, @Nullable CharSequence fillValue) {
+        if (fillValue != null && symbolTable != null) {
+            final StaticSymbolTable staticTable = symbolTable.getStaticSymbolTable();
+            if (staticTable != null) {
+                return staticTable.keyOf(fillValue);
+            }
+        }
+        return SymbolTable.VALUE_NOT_FOUND;
     }
 
     static @Nullable SymbolTable wrapBorrowed(

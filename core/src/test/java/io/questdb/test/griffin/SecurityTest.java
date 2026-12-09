@@ -543,12 +543,18 @@ public class SecurityTest extends AbstractCairoTest {
                 }
 
                 // Authorized principal can create and explain the live view.
+                final String selectPlan = TestUtils.printSqlToString(engine, sqlExecutionContext, "EXPLAIN " + selectSql, sink);
+                final StringBuilder expectedExplain = new StringBuilder("QUERY PLAN\nCreate live view\n");
+                final String[] selectPlanLines = selectPlan.split("\n");
+                Assert.assertEquals("QUERY PLAN", selectPlanLines[0]);
+                for (int i = 1; i < selectPlanLines.length; i++) {
+                    expectedExplain.append("    ").append(selectPlanLines[i]).append('\n');
+                }
                 assertQuery(explainLiveViewSql)
                         .noLeakCheck()
-                        .returns("""
-                                QUERY PLAN
-                                Create live view [name=lv_folded]
-                                """);
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(expectedExplain.toString());
                 execute(createLiveViewSql);
                 Assert.assertNotNull(engine.getLiveViewRegistry().getViewInstance("lv_folded"));
                 execute("DROP LIVE VIEW lv_folded");

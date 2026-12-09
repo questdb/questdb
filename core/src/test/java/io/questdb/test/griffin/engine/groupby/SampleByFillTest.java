@@ -4575,6 +4575,76 @@ public class SampleByFillTest extends AbstractCairoTest {
                                 missing\t1
                                 """);
             }
+
+            // Existing fill literals (both key 0 and non-zero keys) reuse their existing key instead
+            // of splitting into duplicate groups under GROUP BY, DISTINCT, or count_distinct.
+            for (String literal : new String[]{"alpha", "beta"}) {
+                final String[] existingShapes = {
+                        "SELECT ts, k, last(s) AS f FROM t SAMPLE BY 1h FILL('" + literal + "')",
+                        "SELECT ts, last(s) AS f FROM t SAMPLE BY 1h FILL('" + literal + "')",
+                        "SELECT ts, last(s) AS f FROM t SAMPLE BY 1h FILL('" + literal + "') ALIGN TO FIRST OBSERVATION",
+                        "SELECT ts, k, last(s) AS f FROM t SAMPLE BY 1h FROM '2025-01-01T00:00:00Z' TO '2025-01-01T03:00:00Z' FILL('" + literal + "')",
+                        "SELECT ts, last(s) AS f FROM (SELECT ts, s FROM t) SAMPLE BY 1h FILL('" + literal + "')"
+                };
+                final String expectedGroupBy = "alpha".equals(literal)
+                        ? """
+                        f\tc
+                        alpha\t2
+                        beta\t1
+                        """
+                        : """
+                        f\tc
+                        alpha\t1
+                        beta\t2
+                        """;
+                for (String shape : existingShapes) {
+                    assertQuery("SELECT f, count() c FROM (" + shape + ") GROUP BY f ORDER BY f")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns(expectedGroupBy);
+                    assertQuery("SELECT DISTINCT f FROM (" + shape + ") ORDER BY f")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
+                                    f
+                                    alpha
+                                    beta
+                                    """);
+                    assertQuery("SELECT count_distinct(f) cd FROM (" + shape + ")")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("""
+                                    cd
+                                    2
+                                    """);
+                }
+            }
+
+            // Reusing a compiled factory across a new insert that introduces the fill literal must
+            // resolve the new symbol key on reopen so both existing and filled rows share one group.
+            final String reuseSql = "SELECT f, count() c FROM (SELECT ts, k, last(s) AS f FROM t SAMPLE BY 1h FILL('gamma')) GROUP BY f ORDER BY f";
+            try (RecordCursorFactory factory = select(reuseSql)) {
+                assertFactory(factory)
+                        .withContext(sqlExecutionContext)
+                        .expectSize()
+                        .returns("""
+                                f\tc
+                                alpha\t1
+                                beta\t1
+                                gamma\t1
+                                """);
+                execute("INSERT INTO t VALUES ('2025-01-01T04:00:00.000000Z', 'k1', 'gamma')");
+                assertFactory(factory)
+                        .withContext(sqlExecutionContext)
+                        .expectSize()
+                        .returns("""
+                                f\tc
+                                alpha\t1
+                                beta\t1
+                                gamma\t3
+                                """);
+            }
         });
     }
 

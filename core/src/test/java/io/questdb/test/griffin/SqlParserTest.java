@@ -11636,11 +11636,11 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             Hash Join
                               condition: x2.s=x1.s
                                 VirtualRecord
-                                  functions: [rnd_int(),rnd_symbol(4,4,4,2)]
+                                  functions: [rnd_int(),memoize(rnd_symbol(4,4,4,2))]
                                     long_sequence count: 10
                                 Hash
                                     VirtualRecord
-                                      functions: [rnd_int(),rnd_symbol(4,4,4,2)]
+                                      functions: [rnd_int(),memoize(rnd_symbol(4,4,4,2))]
                                         long_sequence count: 10
                         """);
     }

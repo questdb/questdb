@@ -57,8 +57,8 @@ public class TimestampSequenceFunctionFactoryTest extends AbstractCairoTest {
                 .expectSize()
                 .returns("""
                         ts
-
-
+                        
+                        
                         """);
 
         assertQuery("SELECT timestamp_sequence(CAST('2024-01-01' AS DATE), 1) ts FROM long_sequence(2)")

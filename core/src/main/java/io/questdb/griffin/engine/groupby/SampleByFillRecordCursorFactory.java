@@ -76,6 +76,8 @@ import io.questdb.std.str.CharSink;
 import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.Arrays;
+
 /**
  * Unified fill cursor for SAMPLE BY on the GROUP BY fast path. Two-pass
  * streaming design that handles keyed and non-keyed queries.
@@ -497,6 +499,7 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
         // or -1 if not slot-eligible (variable-width sources fall back to PREV_SLOT).
         private final IntList prevValueSlot;
         private final RecordChain recordChain;
+        private final int[] resolvedSymbolFillKeys;
         // Per output column SymbolTable cache, populated in of(); used by
         // getSymA/getSymB to skip the MapRecord setSymbolTableResolver chain.
         private final ObjList<SymbolTable> symbolCache = new ObjList<>();
@@ -611,6 +614,19 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
             }
 
             compileDispatchPlan(metadata.getColumnCount());
+            boolean hasNonNullSymbolFill = false;
+            for (int col = 0, n = metadata.getColumnCount(); col < n; col++) {
+                if (nonNullSymbolFillValue(col) != null) {
+                    hasNonNullSymbolFill = true;
+                    break;
+                }
+            }
+            if (hasNonNullSymbolFill) {
+                this.resolvedSymbolFillKeys = new int[metadata.getColumnCount()];
+                Arrays.fill(this.resolvedSymbolFillKeys, SymbolTable.VALUE_NOT_FOUND);
+            } else {
+                this.resolvedSymbolFillKeys = null;
+            }
         }
 
         @Override
@@ -648,7 +664,9 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
             final SymbolTable st = sourceCursor.getSymbolTable(columnIndex);
             final CharSequence fillValue = nonNullSymbolFillValue(columnIndex);
             if (fillValue != null) {
-                return FillValueSymbolTable.wrapBorrowed(st, fillValue, columnIndex, fillSymbolTables);
+                return shouldShiftSymbol(columnIndex)
+                        ? FillValueSymbolTable.wrapBorrowed(st, fillValue, columnIndex, fillSymbolTables)
+                        : st;
             }
             return canSynthesizeNull(columnIndex) ? NullIncludingSymbolTable.wrapBorrowed(st, columnIndex, nullSymbolTables) : st;
         }
@@ -779,7 +797,9 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
             final SymbolTable st = sourceCursor.newSymbolTable(columnIndex);
             final CharSequence fillValue = nonNullSymbolFillValue(columnIndex);
             if (fillValue != null) {
-                return FillValueSymbolTable.wrapOwned(st, fillValue);
+                return shouldShiftSymbol(columnIndex)
+                        ? FillValueSymbolTable.wrapOwned(st, fillValue)
+                        : st;
             }
             return canSynthesizeNull(columnIndex) ? NullIncludingSymbolTable.wrapOwned(st) : st;
         }
@@ -995,6 +1015,14 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
             this.sourceCursor = baseCursor;
             this.baseCursor = baseCursor;
             this.baseRecord = baseCursor.getRecord();
+            if (resolvedSymbolFillKeys != null) {
+                for (int col = 0, n = resolvedSymbolFillKeys.length; col < n; col++) {
+                    final CharSequence fillValue = nonNullSymbolFillValue(col);
+                    resolvedSymbolFillKeys[col] = fillValue != null
+                            ? FillValueSymbolTable.resolveExistingKey(baseCursor.getSymbolTable(col), fillValue)
+                            : SymbolTable.VALUE_NOT_FOUND;
+                }
+            }
             sampleBySource = isSampleBySource ? (SampleByFillSource) baseCursor : null;
             if (!isSampleBySource) {
                 outputRecord = fillRecord;
@@ -1004,6 +1032,7 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
                 if (sourceFillRecord == null) {
                     sourceFillRecord = ((AbstractVirtualRecordSampleByCursor) baseCursor).newFillRecord(gapSourceColumns(fillModes, timestampIndex), constantFills);
                 }
+                sourceFillRecord.resolveSymbolFillKeys();
                 sourceFillRecord.setActiveA();
                 isGapRow = false;
                 outputRecord = sourceFillRecord;
@@ -1258,6 +1287,12 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
             }
         }
 
+        private boolean shouldShiftSymbol(int columnIndex) {
+            return resolvedSymbolFillKeys != null
+                    && resolvedSymbolFillKeys[columnIndex] < 0
+                    && nonNullSymbolFillValue(columnIndex) != null;
+        }
+
         /**
          * Per-cell dispatch consumes the flat arrays compiled by
          * {@link #compileDispatchPlan}. The default null/0/NaN tail in each getter
@@ -1381,7 +1416,7 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
                     return getGapInt(col);
                 }
                 final int key = baseRecord.getInt(col);
-                return key != SymbolTable.VALUE_IS_NULL && nonNullSymbolFillValue(col) != null ? key + 1 : key;
+                return key != SymbolTable.VALUE_IS_NULL && shouldShiftSymbol(col) ? key + 1 : key;
             }
 
             @Override
@@ -1742,7 +1777,10 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
                     case DISPATCH_KEY_SLOT, DISPATCH_PREV_CACHE_SLOT -> keysMapRecord.getInt(dispatchSlot[col]);
                     case DISPATCH_PREV_SLOT ->
                             hasPrevForCurrentGap ? prevRecord.getInt(dispatchSlot[col]) : Numbers.INT_NULL;
-                    case DISPATCH_CONSTANT -> dispatchConstant.getQuick(col).getInt(null);
+                    case DISPATCH_CONSTANT -> {
+                        final int existingKey = resolvedSymbolFillKeys != null ? resolvedSymbolFillKeys[col] : SymbolTable.VALUE_NOT_FOUND;
+                        yield existingKey >= 0 ? existingKey : dispatchConstant.getQuick(col).getInt(null);
+                    }
                     default -> {
                         assert false : "unexpected dispatch code: " + fillDispatchCode[col];
                         yield Numbers.INT_NULL;

@@ -417,6 +417,15 @@ public class MemoizationTest extends AbstractCairoTest {
                     "count\n0\n",
                     1
             );
+
+            // A volatile join key in a full-fat Hash Join must be memoized on both sides so
+            // matched output rows agree with the keys hashed and probed.
+            assertRowsAndMemoizers(
+                    "SELECT count() FROM (WITH x AS (SELECT rnd_int() a, rnd_symbol(4,4,4,2) s FROM long_sequence(50)) "
+                            + "SELECT x1.s s1, x2.s s2 FROM x x1 JOIN x x2 ON (s)) WHERE s1 <> s2",
+                    "count\n0\n",
+                    2
+            );
         });
     }
 

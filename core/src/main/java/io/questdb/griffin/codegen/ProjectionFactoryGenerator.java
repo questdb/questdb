@@ -43,6 +43,7 @@ import io.questdb.griffin.engine.functions.memoization.MemoizerFunction;
 import io.questdb.griffin.engine.table.SelectedRecordCursorFactory;
 import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.BuildSide;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.FillPlan;
@@ -221,7 +222,7 @@ final class ProjectionFactoryGenerator {
                             != project.getOutput().getColumnType(i)) {
                         throw new IllegalStateException("UPDATE assignment output type has changed");
                     }
-                    function = memoizeProjectionFunction(function, frame.getReferenceCount(project.getOutput().getColumnId(i)));
+                    function = memoizeProjectionFunction(function, frame.getProjectionReferenceCount(project, i));
                 } catch (Throwable th) {
                     Misc.free(function, th);
                     throw th;
@@ -299,6 +300,7 @@ final class ProjectionFactoryGenerator {
                         addColumnReferences(frame, expression, frame.getReferenceCount(columnId));
                     }
                 }
+                frame.recordProjectionReferenceCounts(project);
             }
             case FilterPlan filter -> addColumnReferences(frame, filter.getPredicate(), 1);
             case SortPlan sort -> {
@@ -367,15 +369,29 @@ final class ProjectionFactoryGenerator {
                             addColumnReferences(frame, expressions.getQuick(j), 1);
                         }
                     }
+                    final JoinInput.Algorithm algorithm = step.getAlgorithm();
+                    final boolean isLightHash = algorithm == JoinInput.Algorithm.LIGHT_HASH;
+                    final boolean countMasterKey = !isLightHash || step.getBuildSide() != BuildSide.MASTER;
+                    final boolean countSlaveKey = isLightHash
+                            ? step.getBuildSide() == BuildSide.MASTER
+                            : algorithm != JoinInput.Algorithm.TEMPORAL
+                              && algorithm != JoinInput.Algorithm.TEMPORAL_TIME_FRAME
+                              && algorithm != JoinInput.Algorithm.TEMPORAL_STOLEN_FILTER;
                     final ObjList<JoinKey> keys = step.getKeys();
                     for (int j = 0, m = keys.size(); j < m; j++) {
                         final JoinKey key = keys.getQuick(j);
-                        addColumnReference(frame, key.getMasterColumnId(), 1);
-                        addColumnReference(frame, key.getSlaveColumnId(), 1);
+                        if (countMasterKey) {
+                            addColumnReference(frame, key.getMasterColumnId(), 1);
+                        }
+                        if (countSlaveKey) {
+                            addColumnReference(frame, key.getSlaveColumnId(), 1);
+                        }
                     }
                     if (step.getJoinType().isTemporal()) {
                         addColumnReference(frame, ordered.getQuick(i - 1).getOutput().getTimestampColumnId(), 1);
-                        addColumnReference(frame, step.getInput().getOutput().getTimestampColumnId(), 1);
+                        if (countSlaveKey) {
+                            addColumnReference(frame, step.getInput().getOutput().getTimestampColumnId(), 1);
+                        }
                     }
                     addColumnReference(frame, step.getMarkoutTimestampColumnId(), 1);
                     addColumnReference(frame, step.getMarkoutSequenceColumnId(), 1);

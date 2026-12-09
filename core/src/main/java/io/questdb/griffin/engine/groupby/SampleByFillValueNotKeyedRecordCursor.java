@@ -104,7 +104,9 @@ public class SampleByFillValueNotKeyedRecordCursor extends AbstractSampleByFillR
     public SymbolTable getSymbolTable(int columnIndex) {
         final SymbolTable st = super.getSymbolTable(columnIndex);
         final CharSequence fillValue = nonNullSymbolFillValue(columnIndex);
-        return fillValue != null ? FillValueSymbolTable.wrapBorrowed(st, fillValue, columnIndex, fillSymbolTables) : st;
+        return fillValue != null && record.getResolvedSymbolFillKey(columnIndex) < 0
+                ? FillValueSymbolTable.wrapBorrowed(st, fillValue, columnIndex, fillSymbolTables)
+                : st;
     }
 
     @Override
@@ -174,12 +176,15 @@ public class SampleByFillValueNotKeyedRecordCursor extends AbstractSampleByFillR
     public SymbolTable newSymbolTable(int columnIndex) {
         final SymbolTable st = super.newSymbolTable(columnIndex);
         final CharSequence fillValue = nonNullSymbolFillValue(columnIndex);
-        return fillValue != null ? FillValueSymbolTable.wrapOwned(st, fillValue) : st;
+        return fillValue != null && record.getResolvedSymbolFillKey(columnIndex) < 0
+                ? FillValueSymbolTable.wrapOwned(st, fillValue)
+                : st;
     }
 
     @Override
     public void of(RecordCursor baseCursor, SqlExecutionContext executionContext) throws SqlException {
         super.of(baseCursor, executionContext);
+        record.resolveSymbolFillKeys();
         endFill = false;
         gapFill = false;
         gapRowCount = 0;

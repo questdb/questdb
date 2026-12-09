@@ -38,10 +38,13 @@ import io.questdb.std.ObjList;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.Utf8Sequence;
 
+import java.util.Arrays;
+
 public class SampleByFillRecord implements Record {
     private final ObjList<? extends Function> functionsA;
     private final ObjList<? extends Function> functionsB;
     private final ObjList<InterpolationGroupByFunction> interpolations = new ObjList<>();
+    private final int[] resolvedSymbolFillKeys;
     private Record base;
     private ObjList<? extends Function> current;
 
@@ -50,11 +53,20 @@ public class SampleByFillRecord implements Record {
         this.functionsA = functionsA;
         this.functionsB = functionsB;
 
+        boolean hasSymbolFillConstants = false;
         for (int i = 0, n = functionsB.size(); i < n; i++) {
             Function f = functionsB.get(i);
             if (f instanceof InterpolationGroupByFunction) {
                 interpolations.add((InterpolationGroupByFunction) f);
+            } else if (FillValueSymbolTable.isFillConstant(f)) {
+                hasSymbolFillConstants = true;
             }
+        }
+        if (hasSymbolFillConstants) {
+            this.resolvedSymbolFillKeys = new int[functionsB.size()];
+            Arrays.fill(this.resolvedSymbolFillKeys, SymbolTable.VALUE_NOT_FOUND);
+        } else {
+            this.resolvedSymbolFillKeys = null;
         }
     }
 
@@ -164,9 +176,33 @@ public class SampleByFillRecord implements Record {
 
     @Override
     public int getInt(int col) {
-        final int value = getFunction(col).getInt(base);
-        return current == functionsA && value != SymbolTable.VALUE_IS_NULL
-                && FillValueSymbolTable.isFillConstant(functionsB.getQuick(col)) ? value + 1 : value;
+        if (resolvedSymbolFillKeys != null && FillValueSymbolTable.isFillConstant(functionsB.getQuick(col))) {
+            final int existingKey = resolvedSymbolFillKeys[col];
+            if (current == functionsA) {
+                final int value = functionsA.getQuick(col).getInt(base);
+                return existingKey < 0 && value != SymbolTable.VALUE_IS_NULL ? value + 1 : value;
+            }
+            return existingKey >= 0 ? existingKey : FillValueSymbolTable.FILL_KEY;
+        }
+        return getFunction(col).getInt(base);
+    }
+
+    int getResolvedSymbolFillKey(int col) {
+        return resolvedSymbolFillKeys != null ? resolvedSymbolFillKeys[col] : SymbolTable.VALUE_NOT_FOUND;
+    }
+
+    void resolveSymbolFillKeys() {
+        if (resolvedSymbolFillKeys == null) {
+            return;
+        }
+        for (int i = 0, n = functionsB.size(); i < n; i++) {
+            final Function fill = functionsB.getQuick(i);
+            if (FillValueSymbolTable.isFillConstant(fill)) {
+                final Function dataFn = functionsA.getQuick(i);
+                final SymbolTable st = dataFn instanceof SymbolTable symbolTable ? symbolTable : null;
+                resolvedSymbolFillKeys[i] = FillValueSymbolTable.resolveExistingKey(st, fill.getSymbol(null));
+            }
+        }
     }
 
     @Override

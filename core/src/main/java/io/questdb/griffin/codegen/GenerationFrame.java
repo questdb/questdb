@@ -49,6 +49,7 @@ import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanTable;
+import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.UniqueColumnNames;
 import io.questdb.std.BitSet;
@@ -125,6 +126,9 @@ final class GenerationFrame implements Closeable, Mutable {
      */
     private final IntList placements = new IntList();
     private final ObjList<PreparedFilter> preparedFilters = new ObjList<>();
+    private final IntList projectionReferenceCounts = new IntList();
+    private final IntList projectionReferenceOffsets = new IntList();
+    private final ObjList<ProjectPlan> projectionReferencePlans = new ObjList<>();
     private final ObjList<TableColumnMetadata> projectionSlotColumns = new ObjList<>();
     /**
      * The next shared id of the factory at each entry.
@@ -195,6 +199,9 @@ final class GenerationFrame implements Closeable, Mutable {
         schema.clearAndTrim();
         columnNames.clear();
         columnReferenceCounts.clearAndTrim(OutputSchema.MAX_RETAINED_CAPACITY);
+        projectionReferencePlans.clear();
+        projectionReferenceOffsets.clear();
+        projectionReferenceCounts.clearAndTrim(OutputSchema.MAX_RETAINED_CAPACITY);
         failure = freePendingProducers(failure);
         placements.clear();
         placedScans.clear();
@@ -348,6 +355,15 @@ final class GenerationFrame implements Closeable, Mutable {
         return SqlCodeGenerator.closeAfter(factory, empty);
     }
 
+    int getProjectionReferenceCount(ProjectPlan project, int columnIndex) {
+        for (int i = 0, n = projectionReferencePlans.size(); i < n; i++) {
+            if (projectionReferencePlans.getQuick(i) == project) {
+                return projectionReferenceCounts.getQuick(projectionReferenceOffsets.getQuick(i) + columnIndex);
+            }
+        }
+        return getReferenceCount(project.getOutput().getColumnId(columnIndex));
+    }
+
     int getReferenceCount(int columnId) {
         return columnId < columnReferenceCounts.size() ? columnReferenceCounts.getQuick(columnId) : 0;
     }
@@ -441,6 +457,15 @@ final class GenerationFrame implements Closeable, Mutable {
     @Nullable
     PreparedFilter pushPreparedFilter(boolean isFilterStolen) {
         return isFilterStolen ? pushPreparedFilter() : null;
+    }
+
+    void recordProjectionReferenceCounts(ProjectPlan project) {
+        projectionReferencePlans.add(project);
+        projectionReferenceOffsets.add(projectionReferenceCounts.size());
+        final OutputSchema output = project.getOutput();
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            projectionReferenceCounts.add(getReferenceCount(output.getColumnId(i)));
+        }
     }
 
     void setReferenceCount(int columnId, int count) {

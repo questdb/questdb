@@ -25,7 +25,6 @@
 package io.questdb.griffin.optimiser;
 
 import io.questdb.cairo.ColumnType;
-import io.questdb.cairo.TimestampDriver;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SymbolKeyExtractor;
@@ -65,8 +64,6 @@ import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
-import io.questdb.std.Numbers;
-import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
 
@@ -254,12 +251,6 @@ final class FilterPushdown implements OptimiserPass {
         return column.getColumnId();
     }
 
-    private static boolean hasFixedFillSpan(FillPlan fill) {
-        final int timestampIndex = fill.getOutput().getColumnIndexById(fill.getTimestampColumnId());
-        final int timestampType = fill.getOutput().getColumnType(timestampIndex);
-        return isNonNullTimestampBound(fill.getFrom(), timestampType) && isNonNullTimestampBound(fill.getTo(), timestampType);
-    }
-
     private static boolean hasInputTimestamp(ProjectPlan project) {
         final int timestampId = project.getChild().getOutput().getTimestampColumnId();
         for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
@@ -284,28 +275,6 @@ final class FilterPushdown implements OptimiserPass {
         }
         final ColumnExpression column = transitiveFilterColumn(predicate);
         return column != null && !LogicalPlans.readsColumn(call.argumentAt(call.argumentAt(0) == column ? 1 : 0));
-    }
-
-    private static boolean isNonNullTimestampBound(BoundExpression bound, int timestampType) {
-        if (!(bound instanceof ConstantExpression constant) || constant.isNull()) {
-            return false;
-        }
-        final int tag = ColumnType.tagOf(constant.getDataType());
-        if (tag == ColumnType.TIMESTAMP || tag == ColumnType.DATE || tag == ColumnType.LONG) {
-            return true;
-        }
-        if (tag == ColumnType.STRING || tag == ColumnType.VARCHAR || tag == ColumnType.SYMBOL) {
-            try {
-                final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
-                final long ts = tag == ColumnType.VARCHAR
-                        ? driver.parseImplicitCast(constant.getVarcharValue())
-                        : driver.parseImplicitCast(constant.getText());
-                return ts != Numbers.LONG_NULL;
-            } catch (NumericException ignored) {
-                return false;
-            }
-        }
-        return false;
     }
 
     /**
@@ -1029,12 +998,12 @@ final class FilterPushdown implements OptimiserPass {
     }
 
     /**
-     * Moves the conjuncts over the keys of the aggregate a keyed fill fills below the aggregate when explicit constant
-     * FROM and TO bounds fix the fill span: the fill then emits the same buckets for each key that survives.
+     * Moves the conjuncts over the keys of the aggregate a keyed fill fills below the aggregate: the fill emits the same
+     * buckets for each key that survives.
      */
     private LogicalPlan pushDownFilterBelowFill(LogicalPlan result, UnaryPlan parent, FilterPlan filter, FillPlan fill) throws SqlException {
         final LogicalPlan fillInput = fill.inputAt(0);
-        if (!(fillInput instanceof AggregatePlan aggregate) || !hasFixedFillSpan(fill) || !mapGroupingKeys(aggregate)
+        if (!(fillInput instanceof AggregatePlan aggregate) || !mapGroupingKeys(aggregate)
                 || !LogicalPlans.isOrderIndependent(filter.getPredicate())) {
             return result;
         }

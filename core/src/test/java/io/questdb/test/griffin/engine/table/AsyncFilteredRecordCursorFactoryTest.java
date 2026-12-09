@@ -1182,7 +1182,7 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                     Assert.assertTrue(toTopStarted.await(30, TimeUnit.SECONDS));
 
                     final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-                    while (toTopCalls.get() == 0 && !isInPageFrameSequenceAwait(toTopThread)) {
+                    while (!isInPageFrameSequenceAwait(toTopThread)) {
                         if (System.nanoTime() > deadline) {
                             releaseWorker.countDown();
                             toTopThread.join(TimeUnit.SECONDS.toMillis(10));

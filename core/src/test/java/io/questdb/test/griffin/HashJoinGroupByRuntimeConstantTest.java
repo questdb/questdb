@@ -140,7 +140,9 @@ public class HashJoinGroupByRuntimeConstantTest extends AbstractCairoTest {
                         final String expected = ordinary(engine, sql, context);
                         try (RecordCursorFactory factory = engine.select(sql, context)) {
                             Assert.assertEquals(sql, expected, result(factory, context));
-                            Assert.assertFalse("EXPLAIN must succeed for " + sql, plan(factory, context).isEmpty());
+                            final String actualPlan = plan(factory, context);
+                            Assert.assertFalse("EXPLAIN must succeed for " + sql, actualPlan.isEmpty());
+                            Assert.assertFalse("must not fuse into Hash Join Group By for " + sql + "\n" + actualPlan, actualPlan.contains("Hash Join Group By"));
                         }
                     }
                 }
