@@ -66,10 +66,10 @@ import java.util.concurrent.TimeUnit;
  * Benchmarks Tier 1 filter execution optimizations:
  * - #8: discard-resize of filter row-id lists across growing frames (jit_growing_frames)
  * - #21: batched dispatch for LIMIT / negative LIMIT scans (limit_early, limit_sparse,
- *        limit_large, neg_limit_early)
+ * limit_large, neg_limit_early)
  * - #3.1: static filter condition ordering (order_q21_clustered, order_q21_uniform, order_q22)
  * - #25: SWAR LIKE '%const%' rare-byte anchor and overlapping tail (like_dot_google,
- *        like_google, like_1b, like_short_str)
+ * like_google, like_1b, like_short_str)
  * - #27: AVX2 to_bits16 VEX fix on SHORT columns (jit_short_avx2)
  */
 @State(Scope.Benchmark)
@@ -211,7 +211,8 @@ public class FilterOptimizationsBenchmark {
                     };
                     factory = compiler.compile(sql, context).getRecordCursorFactory();
                 }
-                case "order_q21_clustered", "order_q21_uniform", "order_q22", "like_dot_google", "like_google", "like_1b" -> {
+                case "order_q21_clustered", "order_q21_uniform", "order_q22", "like_dot_google", "like_google",
+                     "like_1b" -> {
                     engine.execute(
                             """
                                     CREATE TABLE hits AS (
@@ -234,9 +235,12 @@ public class FilterOptimizationsBenchmark {
                             context
                     );
                     final String sql = switch (workload) {
-                        case "order_q21_clustered" -> "SELECT count() FROM hits WHERE url LIKE '%google%' AND search_phrase_clustered <> ''";
-                        case "order_q21_uniform" -> "SELECT count() FROM hits WHERE url LIKE '%google%' AND search_phrase <> ''";
-                        case "order_q22" -> "SELECT count() FROM hits WHERE url NOT LIKE '%.google.%' AND title LIKE '%Google%' AND search_phrase <> ''";
+                        case "order_q21_clustered" ->
+                                "SELECT count() FROM hits WHERE url LIKE '%google%' AND search_phrase_clustered <> ''";
+                        case "order_q21_uniform" ->
+                                "SELECT count() FROM hits WHERE url LIKE '%google%' AND search_phrase <> ''";
+                        case "order_q22" ->
+                                "SELECT count() FROM hits WHERE url NOT LIKE '%.google.%' AND title LIKE '%Google%' AND search_phrase <> ''";
                         case "like_dot_google" -> "SELECT count() FROM hits WHERE url LIKE '%.google.%'";
                         case "like_google" -> "SELECT count() FROM hits WHERE url LIKE '%google%'";
                         case "like_1b" -> "SELECT count() FROM hits WHERE url LIKE '%z%'";

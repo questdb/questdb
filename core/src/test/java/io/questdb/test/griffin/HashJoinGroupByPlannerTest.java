@@ -490,7 +490,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                             1\t2\t1\t10.0
                             2\t2\t1\t40.0
                             """},
-                    {"b.vc <> 'xa' AND b.v > 15", "buildOnFilter: (vc!='xa' and 15<v)", """
+                    {"b.vc <> 'xa' AND b.v > 15", "buildOnFilter: (15<v and vc!='xa')", """
                             k\tc\tm\ts
                             1\t2\t2\t50.0
                             2\t2\t1\t40.0
@@ -2867,16 +2867,20 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
             // after the join instead of emptying the query.
             final String constFalse = "0.366490 >= 29_062::SHORT";
             final String constTrue = "0.366490 <= 29_062::SHORT";
-            // Each spelling evaluates b's conjuncts in b's scan, in written order, and stops at the
-            // first false one; the fused plan's probe filter is that scan's filter. Each row holds a
-            // WHERE clause, optionally followed by GROUP BY, and the fused plan's probe filter, or
-            // null where the fused analysis must keep the ordinary plan. Every row puts a conjunct
-            // into b's scan, and the RIGHT spelling preserves b, so a filter on b reduces the rows
-            // that its ordinary plan hashes, and the RIGHT spelling keeps the ordinary plan for
-            // every row.
+            // Each spelling evaluates b's conjuncts in b's scan, cheaper ones first and equally costly
+            // ones in written order, and stops at the first false one; the fused plan's probe filter
+            // is that scan's filter. Each row holds a WHERE clause, optionally followed by GROUP BY,
+            // and the fused plan's probe filter, or null where the fused analysis must keep the
+            // ordinary plan. Every row puts a conjunct into b's scan, and the RIGHT spelling
+            // preserves b, so a filter on b reduces the rows that its ordinary plan hashes, and the
+            // RIGHT spelling keeps the ordinary plan for every row.
             final String[][] wheres = {
+                    // b.c1 > 5 costs less than the cast, so it runs first in either written order, and
+                    // it is false on every row of b, so the cast never runs.
                     {"b.c1 > 5 AND " + cast, "(5<c1 and " + castFilter + ")"},
-                    {cast + " AND b.c1 > 5", "(" + castFilter + " and 5<c1)"},
+                    {cast + " AND b.c1 > 5", "(5<c1 and " + castFilter + ")"},
+                    // The arithmetic costs more than the cast, so the cast runs first and throws.
+                    {cast + " AND b.c1 * b.c1 + b.c1 > 0", "(" + castFilter + " and 0<c1*c1+c1)"},
                     // The ordinary plan folds a filter above the join with a constant-false conjunct
                     // to false and evaluates none of its other conjuncts, so the analysis keeps the
                     // ordinary plan.

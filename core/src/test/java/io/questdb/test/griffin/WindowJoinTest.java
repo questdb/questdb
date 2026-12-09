@@ -10148,7 +10148,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                             "      functions: [sum+2,price+1,sym,ts]\n" +
                             "        Async Window Join workers: 1\n" +
                             "          vectorized: false\n" +
-                            "          join filter: (t.sym!=p.sym and 100<p.price)\n" +
+                            "          join filter: (100<p.price and t.sym!=p.sym)\n" +
                             "          window lo: " + (ColumnType.isTimestampMicro(leftTableTimestampType.getTimestampType()) ? "60000000" : "60000000000") + " preceding " + (includePrevailing ? "(include prevailing)\n" : "(exclude prevailing)\n") +
                             "          window hi: " + (ColumnType.isTimestampMicro(leftTableTimestampType.getTimestampType()) ? "60000000" : "60000000000") + " following\n" +
                             "            PageFrame\n" +
