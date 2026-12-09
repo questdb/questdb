@@ -167,6 +167,14 @@ public interface TableDefinitionExtension {
     );
 
     /**
+     * Names of extension definition files snapshotted inside {@link DurableEpochManifest} save points.
+     * Empty in open-source QuestDB.
+     */
+    default ReadOnlyObjList<String> getAdaptiveSnapshotFileNames() {
+        return NONE.getDefinitionFileNames();
+    }
+
+    /**
      * Names of the definition files the extension may keep for a table. The same names are used in the
      * table directory and in the sequencer directory; any of them may be absent in either.
      */
@@ -178,26 +186,40 @@ public interface TableDefinitionExtension {
      */
     ReadOnlyObjList<String> getTablesColumnNames();
 
-    /**
-     * Creates a reader of the definitions. Its owner, such as a cursor, keeps it for as long as it lives,
-     * reads any number of tables with it, and closes it when it closes itself.
-     */
-    Reader newReader();
-
     default boolean isRemoteSourceTxnAlreadyApplied(
             TableToken tableToken,
+            long committedSeqTxn,
             long sourceEpoch,
             long sourceTxn
     ) {
         return false;
     }
 
-    default void onRemoteSourceTxnApplied(
+    /**
+     * Creates a reader of the definitions. Its owner, such as a cursor, keeps it for as long as it lives,
+     * reads any number of tables with it, and closes it when it closes itself.
+     */
+    Reader newReader();
+
+    default void onBeforeRemoteSourceTxnCommit(
             TableToken tableToken,
+            long committedSeqTxn,
             long localSeqTxn,
             long sourceEpoch,
             long sourceTxn,
             long sourceCommitTs,
+            int commitMode
+    ) {
+    }
+
+    /**
+     * Rewinds any uncommitted tentative remote definition write ahead of {@code committedSeqTxn} before
+     * WAL transactions are skipped past {@code committedSeqTxn}.
+     */
+    default void onBeforeSkipWalTransactions(
+            TableToken tableToken,
+            long committedSeqTxn,
+            long skipEndSeqTxn,
             int commitMode
     ) {
     }
@@ -231,6 +253,38 @@ public interface TableDefinitionExtension {
             copyDefinitionFile(ff, srcDir, srcLen, dstDir, dstLen, tableToken, fileName);
             copyDefinitionFile(ff, srcDir, srcLen, dstSeqDir, dstSeqLen, tableToken, fileName);
         }
+    }
+
+    /**
+     * Reconciles adaptive-tracked definition files when recovering from a legacy v3 save point
+     * that predates extension-section snapshots. Implementations must leave {@code tablePath} at
+     * {@code rootLen}.
+     *
+     * @return true when any definition file on disk was modified
+     */
+    default boolean reconcileLegacyAdaptiveEpoch(
+            FilesFacade ff,
+            Path tablePath,
+            int rootLen,
+            TableToken tableToken,
+            long epochSeqTxn
+    ) {
+        return false;
+    }
+
+    /**
+     * Reconciles any uncommitted tentative write in the extension's adaptive-tracked definition files
+     * back to {@code seqTxn} before a save point snapshots them. Only rewrites a file when it holds
+     * a tentative write ahead of {@code seqTxn}. Leaves {@code tablePath} at {@code rootLen}.
+     */
+    default void reconcileUncommittedDefinitionFiles(
+            FilesFacade ff,
+            Path tablePath,
+            int rootLen,
+            TableToken tableToken,
+            long seqTxn,
+            int commitMode
+    ) {
     }
 
     /**

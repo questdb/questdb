@@ -260,7 +260,8 @@ public class WalUtils {
                     newToken,
                     dstDir.trimTo(dstLen),
                     timestampType,
-                    partitionBy
+                    partitionBy,
+                    definitionExtension
             );
             dstDir.trimTo(dstLen);
         }

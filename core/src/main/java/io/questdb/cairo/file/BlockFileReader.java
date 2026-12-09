@@ -57,9 +57,13 @@ public class BlockFileReader implements Closeable {
     private MemoryCR memory;
 
     public BlockFileReader(CairoConfiguration configuration) {
-        this.ff = configuration.getFilesFacade();
-        this.spinLockTimeoutMs = configuration.getSpinLockTimeout();
-        this.clock = configuration.getMillisecondClock();
+        this(configuration.getFilesFacade(), configuration.getMillisecondClock(), configuration.getSpinLockTimeout());
+    }
+
+    public BlockFileReader(FilesFacade ff, @NotNull MillisecondClock clock, long spinLockTimeoutMs) {
+        this.ff = ff;
+        this.clock = clock;
+        this.spinLockTimeoutMs = spinLockTimeoutMs;
     }
 
     @Override

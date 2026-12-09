@@ -556,16 +556,23 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                     writer.setSeqTxn(seqTxn);
                                     try {
                                         final TableMetadataChange metadataChangeOp = structuralChangeCursor.next();
-                                        metadataChangeOp.apply(writer, true);
-                                        if (metadataChangeOp instanceof AlterOperation alterOp && alterOp.getRemoteSourceTxn() >= 0) {
-                                            engine.getTableDefinitionExtension().onRemoteSourceTxnApplied(
-                                                    writer.getTableToken(),
+                                        final boolean hasRemoteAlter = metadataChangeOp instanceof AlterOperation alterOp
+                                                && alterOp.getRemoteSourceTxn() >= 0;
+                                        if (hasRemoteAlter) {
+                                            final AlterOperation alterOp = (AlterOperation) metadataChangeOp;
+                                            writer.stageRemoteSourceTxnCommit(
                                                     seqTxn,
                                                     alterOp.getRemoteSourceEpoch(),
                                                     alterOp.getRemoteSourceTxn(),
-                                                    Numbers.LONG_NULL,
-                                                    writer.getFlushCommitMode()
+                                                    Numbers.LONG_NULL
                                             );
+                                        }
+                                        try {
+                                            metadataChangeOp.apply(writer, true);
+                                        } finally {
+                                            if (hasRemoteAlter) {
+                                                writer.clearPendingRemoteCommit();
+                                            }
                                         }
                                         final String matViewInvalidationReason = metadataChangeOp.matViewInvalidationReason();
                                         if (matViewInvalidationReason != null) {
@@ -944,6 +951,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 final boolean isDuplicateRemoteTxn = walTxnType == REMOTE_DATA
                         && engine.getTableDefinitionExtension().isRemoteSourceTxnAlreadyApplied(
                         tableToken,
+                        writer.getCommittedSeqTxn(),
                         txnDetails.getMatViewRefreshTimestamp(seqTxn),
                         txnDetails.getMatViewRefreshTxn(seqTxn)
                 );
@@ -1048,40 +1056,6 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 // every node (primary or replica) runs that refresh-enabled worker and owns its own
                 // LV state, so doRun drops LV notifications and this global apply job never advances
                 // LV state itself; LV WAL is never replicated either.
-
-                if (!skipped) {
-                    long bestLocalSeqTxn = -1;
-                    long bestSourceEpoch = Long.MIN_VALUE;
-                    long bestSourceTxn = -1;
-                    long bestSourceCommitTs = Numbers.LONG_NULL;
-                    final long durableEndSeqTxn = Math.min(lastCommittedSeqTxn, writer.getSeqTxn());
-                    for (long s = seqTxn; s <= durableEndSeqTxn; s++) {
-                        if (txnDetails.getWalTxnType(s) == REMOTE_DATA) {
-                            final long sourceTxn = txnDetails.getMatViewRefreshTxn(s);
-                            if (sourceTxn >= 0) {
-                                final long sourceEpoch = txnDetails.getMatViewRefreshTimestamp(s);
-                                if (bestLocalSeqTxn < 0
-                                        || sourceEpoch > bestSourceEpoch
-                                        || (sourceEpoch == bestSourceEpoch && sourceTxn >= bestSourceTxn)) {
-                                    bestLocalSeqTxn = s;
-                                    bestSourceEpoch = sourceEpoch;
-                                    bestSourceTxn = sourceTxn;
-                                    bestSourceCommitTs = txnDetails.getMatViewPeriodHi(s);
-                                }
-                            }
-                        }
-                    }
-                    if (bestLocalSeqTxn >= 0) {
-                        engine.getTableDefinitionExtension().onRemoteSourceTxnApplied(
-                                writer.getTableToken(),
-                                bestLocalSeqTxn,
-                                bestSourceEpoch,
-                                bestSourceTxn,
-                                bestSourceCommitTs,
-                                writer.getFlushCommitMode()
-                        );
-                    }
-                }
 
                 return (int) (lastCommittedSeqTxn - seqTxn + 1);
             case SQL:

@@ -1954,8 +1954,8 @@ public class WalRemoteDataTest extends AbstractCairoTest {
     @Test
     public void testRemoteDataLagCrashSafety() throws Exception {
         // Server default: CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED=false allows WAL lag.
-        // Tagged REMOTE_DATA must durably commit _txn BEFORE onRemoteSourceTxnApplied fires,
-        // even when a subsequent O3 txn is already visible in lookahead.
+        // Tagged REMOTE_DATA must flush _remote strictly BEFORE _txn flips (write-ahead),
+        // and immediately commit _txn (never remaining uncommitted in WAL lag).
         setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
         setProperty(PropertyKey.CAIRO_WAL_APPLY_TABLE_TIME_QUOTA, 0);
         assertMemoryLeak(() -> {
@@ -1980,15 +1980,25 @@ public class WalRemoteDataTest extends AbstractCairoTest {
 
             Assert.assertEquals(1, EXTENSION.appliedEvents.size());
             Assert.assertEquals(
-                    "_txn on disk must be durably committed before onRemoteSourceTxnApplied fires",
-                    1L,
+                    "onBeforeRemoteSourceTxnCommit must fire strictly before _txn flips to txn 1",
+                    0L,
                     readerSeqTxnAtCallbacks.get(0).longValue()
             );
+            try (TableReader reader = getReader(token)) {
+                Assert.assertEquals("tagged REMOTE_DATA txn 1 must commit _txn immediately without staying in WAL lag", 1L, reader.getSeqTxn());
+            }
 
             runApplyOnce(token);
             drainWalQueue();
             Assert.assertEquals(2, EXTENSION.appliedEvents.size());
-            Assert.assertEquals(2L, readerSeqTxnAtCallbacks.get(1).longValue());
+            Assert.assertEquals(
+                    "onBeforeRemoteSourceTxnCommit must fire strictly before _txn flips to txn 2",
+                    1L,
+                    readerSeqTxnAtCallbacks.get(1).longValue()
+            );
+            try (TableReader reader = getReader(token)) {
+                Assert.assertEquals("tagged REMOTE_DATA txn 2 must commit _txn immediately", 2L, reader.getSeqTxn());
+            }
 
             // Releasing and reopening must preserve both committed rows.
             engine.releaseInactive();
@@ -2371,7 +2381,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
         }
 
         @Override
-        public boolean isRemoteSourceTxnAlreadyApplied(TableToken tableToken, long sourceEpoch, long sourceTxn) {
+        public boolean isRemoteSourceTxnAlreadyApplied(TableToken tableToken, long committedSeqTxn, long sourceEpoch, long sourceTxn) {
             alreadyAppliedChecks.incrementAndGet();
             if (sourceTxn <= 0) {
                 return false;
@@ -2389,8 +2399,9 @@ public class WalRemoteDataTest extends AbstractCairoTest {
         }
 
         @Override
-        public void onRemoteSourceTxnApplied(
+        public void onBeforeRemoteSourceTxnCommit(
                 TableToken tableToken,
+                long committedSeqTxn,
                 long localSeqTxn,
                 long sourceEpoch,
                 long sourceTxn,

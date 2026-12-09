@@ -380,8 +380,9 @@ public class WalRemoteDataSourceCommitTsTest extends AbstractCairoTest {
         }
 
         @Override
-        public void onRemoteSourceTxnApplied(
+        public void onBeforeRemoteSourceTxnCommit(
                 TableToken tableToken,
+                long committedSeqTxn,
                 long localSeqTxn,
                 long sourceEpoch,
                 long sourceTxn,

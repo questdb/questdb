@@ -5112,7 +5112,8 @@ public class CairoEngine implements Closeable, WriterSource {
                                             configuration,
                                             tableToken,
                                             timestampType,
-                                            struct.getPartitionBy()
+                                            struct.getPartitionBy(),
+                                            getTableDefinitionExtension()
                                     );
                                 } catch (Throwable e) {
                                     handleDataSyncFailure(e);

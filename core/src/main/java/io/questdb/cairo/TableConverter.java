@@ -248,7 +248,8 @@ public class TableConverter {
                                                     token,
                                                     path,
                                                     convertedTimestampType,
-                                                    convertedPartitionBy
+                                                    convertedPartitionBy,
+                                                    engine.getTableDefinitionExtension()
                                             );
                                             RecoveryCoordinator.pinPublishedBaseline(engine, token, baselineTxn);
                                         }

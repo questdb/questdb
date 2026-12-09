@@ -131,7 +131,9 @@ public class OperationExecutor implements Closeable {
                 return alterOp.matViewInvalidationReason();
             }
         } catch (SqlException ex) {
-            tableWriter.markSeqTxnCommitted(seqTxn);
+            if (ex.isWalRecoverable()) {
+                tableWriter.markSeqTxnCommitted(seqTxn);
+            }
             throw ex;
         }
     }

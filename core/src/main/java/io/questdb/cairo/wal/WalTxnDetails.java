@@ -334,7 +334,8 @@ public class WalTxnDetails implements QuietCloseable {
                 isCommitDedupMode,
                 budget,
                 TableDefinitionExtension.NONE,
-                null
+                null,
+                -1L
         );
     }
 
@@ -350,7 +351,8 @@ public class WalTxnDetails implements QuietCloseable {
             boolean isCommitDedupMode,
             @Nullable WalBlockBudget budget,
             @NotNull TableDefinitionExtension definitionExtension,
-            @Nullable TableToken tableToken
+            @Nullable TableToken tableToken,
+            long committedSeqTxn
     ) {
         int blockSize = 1;
         isLastBlockCutByRowLimit = false;
@@ -397,7 +399,7 @@ public class WalTxnDetails implements QuietCloseable {
                         }
                         if (blockMaxSourceTxn <= 0
                                 && tableToken != null
-                                && definitionExtension.isRemoteSourceTxnAlreadyApplied(tableToken, nextRemoteEpoch, nextRemoteSourceTxn)) {
+                                && definitionExtension.isRemoteSourceTxnAlreadyApplied(tableToken, committedSeqTxn, nextRemoteEpoch, nextRemoteSourceTxn)) {
                             break;
                         }
                     } else if (blockMaxSourceTxn >= 0) {

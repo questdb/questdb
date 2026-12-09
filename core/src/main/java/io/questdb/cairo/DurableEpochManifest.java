@@ -27,33 +27,43 @@ import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.QuietCloseable;
+import io.questdb.std.ReadOnlyObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import io.questdb.std.str.Path;
+import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 
 /**
  * One save point generation of one table, in one file: a {@link #FILE_SIZE}-byte header, then byte copies
- * (sections) of the live {@code _txn}, {@code _cv} and {@code _meta}, in that order. The header binds the
- * sections to one table and cut and carries the size and checksum of each, so every reader rejects a file whose
- * sections did not all land. A table has two generations, {@code 0} and {@code 1}. The table stands on one of
- * them, the current save point: the generation recovery selected, or the one its writer last published, which the
- * table's {@code SeqTxnTracker} records with the save point's pin; without a pin it is the valid generation with the
- * higher (seqTxn, txn). A new save point is always written into the other generation. The header is written last,
- * once the sections and the file's name are durable, so its fsync publishes the generation.
+ * (sections) of the live {@code _txn}, {@code _cv} and {@code _meta}, in that order, optionally followed (in
+ * {@link #FORMAT_VERSION_V4}) by a checksummed extension section carrying adaptive-tracked definition files
+ * (each recorded as present bytes or absent). The header binds the sections to one table and cut and carries
+ * the size and checksum of each, so every reader rejects a file whose sections did not all land. A table has
+ * two generations, {@code 0} and {@code 1}. The table stands on one of them, the current save point: the
+ * generation recovery selected, or the one its writer last published, which the table's {@code SeqTxnTracker}
+ * records with the save point's pin; without a pin it is the valid generation with the higher
+ * (seqTxn, txn, formatVersion). A new save point is always written into the other generation. The header is
+ * written last, once the sections and the file's name are durable, so its fsync publishes the generation.
  */
 public final class DurableEpochManifest {
     public static final String FILE_NAME = "_epoch.manifest";
     // The header; the sections follow it.
     public static final int FILE_SIZE = 120;
+    public static final int FORMAT_VERSION_V3 = 3;
+    public static final int FORMAT_VERSION_V4 = 4;
     private static final int BODY_SIZE = 104;
-    private static final int FORMAT_VERSION = 3;
+    private static final int EXT_MIN_SIZE = Integer.BYTES + 2 * Long.BYTES;
+    private static final int EXT_TRAILER_SIZE = 2 * Long.BYTES;
     private static final int HEADER_ABSENT = 0;
     private static final int HEADER_DAMAGED = 2;
     private static final int HEADER_UNPUBLISHED = 1;
     private static final int HEADER_VALID = 3;
     private static final Log LOG = LogFactory.getLog(DurableEpochManifest.class);
+    private static final int MAX_EXT_NAME_LEN = 255;
     private static final int OFFSET_CV_SIZE = 64;
+    private static final int OFFSET_EXT_SIZE = 20;
+    private static final int OFFSET_FORMAT_VERSION = 8;
     private static final int OFFSET_META_SIZE = 80;
     private static final int OFFSET_SEQ_TXN = 24;
     private static final int OFFSET_TXN = 32;
@@ -71,8 +81,31 @@ public final class DurableEpochManifest {
     }
 
     /**
-     * The generations whose header is valid, the current one (the higher seqTxn, then txn) first. Reads only the
-     * headers; {@link #validateSections} checks the rest. A {@code tableId} of {@code -1} accepts any table.
+     * Whether at least one header-valid save point generation on disk carries the format version that
+     * {@code extension} requires ({@link #FORMAT_VERSION_V4} when the extension snapshots adaptive definition
+     * files, {@link #FORMAT_VERSION_V3} otherwise). Leaves the path at {@code rootLen}.
+     */
+    public static boolean hasCurrentFormatCandidate(
+            FilesFacade ff,
+            Path tablePath,
+            int rootLen,
+            int tableId,
+            @Nullable TableDefinitionExtension extension
+    ) {
+        final int requiredVersion = requiredFormatVersion(extension);
+        final Candidate[] candidates = loadCandidates(ff, tablePath, rootLen, tableId);
+        for (int i = 0; i < candidates.length; i++) {
+            if (candidates[i].formatVersion >= requiredVersion) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * The generations whose header is valid, the current one (the higher seqTxn, then txn, then formatVersion)
+     * first. Reads only the headers; {@link #validateSections} checks the rest. A {@code tableId} of {@code -1}
+     * accepts any table.
      */
     public static Candidate[] loadCandidates(FilesFacade ff, Path tablePath, int rootLen, int tableId) {
         final long scratch = Unsafe.malloc(FILE_SIZE, MemoryTag.NATIVE_DEFAULT);
@@ -85,12 +118,15 @@ public final class DurableEpochManifest {
                     final Candidate candidate = new Candidate(
                             Unsafe.getUnsafe().getLong(scratch + OFFSET_SEQ_TXN),
                             Unsafe.getUnsafe().getLong(scratch + OFFSET_TXN),
-                            generation
+                            generation,
+                            Unsafe.getUnsafe().getInt(scratch + OFFSET_FORMAT_VERSION)
                     );
                     if (current == null) {
                         current = candidate;
                     } else if (candidate.epochSeqTxn > current.epochSeqTxn
-                            || (candidate.epochSeqTxn == current.epochSeqTxn && candidate.epochTxn > current.epochTxn)) {
+                            || (candidate.epochSeqTxn == current.epochSeqTxn
+                            && (candidate.epochTxn > current.epochTxn
+                            || (candidate.epochTxn == current.epochTxn && candidate.formatVersion > current.formatVersion)))) {
                         other = current;
                         current = candidate;
                     } else {
@@ -169,7 +205,17 @@ public final class DurableEpochManifest {
             int timestampType,
             int partitionBy
     ) {
-        publishBaseline(configuration, tableToken, null, timestampType, partitionBy);
+        publishBaseline(configuration, tableToken, null, timestampType, partitionBy, TableDefinitionExtension.NONE);
+    }
+
+    public static void publishInitial(
+            CairoConfiguration configuration,
+            TableToken tableToken,
+            int timestampType,
+            int partitionBy,
+            @Nullable TableDefinitionExtension extension
+    ) {
+        publishBaseline(configuration, tableToken, null, timestampType, partitionBy, extension);
     }
 
     /**
@@ -188,7 +234,24 @@ public final class DurableEpochManifest {
             int timestampType,
             int partitionBy
     ) {
-        return publishBaseline(configuration, tableToken, tableDirPath, timestampType, partitionBy);
+        return publishBaseline(configuration, tableToken, tableDirPath, timestampType, partitionBy, TableDefinitionExtension.NONE);
+    }
+
+    public static long publishInitialAt(
+            CairoConfiguration configuration,
+            TableToken tableToken,
+            Path tableDirPath,
+            int timestampType,
+            int partitionBy,
+            @Nullable TableDefinitionExtension extension
+    ) {
+        return publishBaseline(configuration, tableToken, tableDirPath, timestampType, partitionBy, extension);
+    }
+
+    public static int requiredFormatVersion(@Nullable TableDefinitionExtension extension) {
+        return extension != null && extension.getAdaptiveSnapshotFileNames().size() > 0
+                ? FORMAT_VERSION_V4
+                : FORMAT_VERSION_V3;
     }
 
     private static long publishBaseline(
@@ -196,9 +259,11 @@ public final class DurableEpochManifest {
             TableToken tableToken,
             @Nullable Path tableDirPath,
             int timestampType,
-            int partitionBy
+            int partitionBy,
+            @Nullable TableDefinitionExtension extension
     ) {
         final FilesFacade ff = configuration.getFilesFacade();
+        final TableDefinitionExtension ext = extension != null ? extension : TableDefinitionExtension.NONE;
         try (Path tablePath = new Path()) {
             // A staging clone publishes into its own (not yet renamed) dir; everything else into the live one.
             if (tableDirPath != null) {
@@ -259,8 +324,17 @@ public final class DurableEpochManifest {
                 throw CairoException.critical(0).put("initial adaptive baseline is not at sequencer transaction zero [table=")
                         .put(tableToken.getTableName()).put(", seqTxn=").put(seqTxn).put(']');
             }
+            ext.reconcileUncommittedDefinitionFiles(ff, tablePath, rootLen, tableToken, seqTxn, CommitMode.NOSYNC);
+            final ReadOnlyObjList<String> extFiles = ext.getAdaptiveSnapshotFileNames();
+            for (int i = 0, n = extFiles.size(); i < n; i++) {
+                final String fileName = extFiles.getQuick(i);
+                if (ff.exists(tablePath.trimTo(rootLen).concat(fileName).$())) {
+                    fsyncFile(configuration, tablePath, rootLen, fileName);
+                }
+                tablePath.trimTo(rootLen);
+            }
             // Durable, name included, before table-name/sequencer registration.
-            write(configuration, tableToken, tablePath, rootLen, 0, seqTxn, txn, columnVersion, metadataVersion);
+            write(configuration, tableToken, tablePath, rootLen, 0, seqTxn, txn, columnVersion, metadataVersion, ext);
             return txn;
         }
     }
@@ -316,18 +390,26 @@ public final class DurableEpochManifest {
             final long txnSize;
             final long cvSize;
             final long metaSize;
+            final int formatVersion;
+            final int extSize;
             final boolean txnDiffers;
             final boolean cvDiffers;
             final boolean metaDiffers;
+            boolean extDiffers = false;
             try (MemoryCMR mem = Vm.getCMRInstance(ff, manifest.$(), ff.length(manifest.$()), MemoryTag.MMAP_TABLE_READER)) {
+                formatVersion = mem.getInt(OFFSET_FORMAT_VERSION);
+                extSize = mem.getInt(OFFSET_EXT_SIZE);
                 txnSize = mem.getLong(OFFSET_TXN_SIZE);
                 cvSize = mem.getLong(OFFSET_CV_SIZE);
                 metaSize = mem.getLong(OFFSET_META_SIZE);
                 txnDiffers = !liveFileEquals(ff, tablePath, rootLen, TableUtils.TXN_FILE_NAME, mem.addressOf(FILE_SIZE), txnSize);
                 cvDiffers = !liveFileEquals(ff, tablePath, rootLen, TableUtils.COLUMN_VERSION_FILE_NAME, mem.addressOf(FILE_SIZE + txnSize), cvSize);
                 metaDiffers = !liveFileEquals(ff, tablePath, rootLen, TableUtils.META_FILE_NAME, mem.addressOf(FILE_SIZE + txnSize + cvSize), metaSize);
+                if (formatVersion == FORMAT_VERSION_V4) {
+                    extDiffers = extensionSectionDiffers(ff, tablePath, rootLen, mem.addressOf(FILE_SIZE + txnSize + cvSize + metaSize), extSize);
+                }
             }
-            if (!txnDiffers && !cvDiffers && !metaDiffers) {
+            if (!txnDiffers && !cvDiffers && !metaDiffers && !extDiffers) {
                 return false;
             }
             final long manifestFd = TableUtils.openRO(ff, manifest.$(), LOG);
@@ -341,6 +423,12 @@ public final class DurableEpochManifest {
                 }
                 if (cvDiffers) {
                     restoreSection(configuration, tableToken, tablePath, rootLen, TableUtils.COLUMN_VERSION_FILE_NAME, manifestFd, FILE_SIZE + txnSize, cvSize);
+                }
+                if (extDiffers) {
+                    final long extFileOffset = FILE_SIZE + txnSize + cvSize + metaSize;
+                    try (MemoryCMR mem = Vm.getCMRInstance(ff, manifest.$(), extFileOffset + extSize, MemoryTag.MMAP_TABLE_READER)) {
+                        restoreExtensionSection(configuration, tableToken, tablePath, rootLen, manifestFd, mem.addressOf(extFileOffset), extFileOffset, extSize);
+                    }
                 }
             } finally {
                 ff.close(manifestFd);
@@ -434,7 +522,24 @@ public final class DurableEpochManifest {
             long columnVersion,
             long metadataVersion
     ) {
+        write(configuration, tableToken, tablePath, rootLen, generation, seqTxn, txn, columnVersion, metadataVersion, TableDefinitionExtension.NONE);
+    }
+
+    public static void write(
+            CairoConfiguration configuration,
+            TableToken tableToken,
+            Path tablePath,
+            int rootLen,
+            int generation,
+            long seqTxn,
+            long txn,
+            long columnVersion,
+            long metadataVersion,
+            @Nullable TableDefinitionExtension extension
+    ) {
         final FilesFacade ff = configuration.getFilesFacade();
+        final TableDefinitionExtension ext = extension != null ? extension : TableDefinitionExtension.NONE;
+        final ReadOnlyObjList<String> extFiles = ext.getAdaptiveSnapshotFileNames();
         long fd = -1;
         long header = 0;
         // The finally trims the path back to rootLen: it belongs to the caller (TableWriter passes its own),
@@ -458,16 +563,26 @@ public final class DurableEpochManifest {
             long offset = FILE_SIZE;
             offset = writeSection(ff, tablePath, rootLen, TableUtils.TXN_FILE_NAME, fd, offset, header, OFFSET_TXN_SIZE);
             offset = writeSection(ff, tablePath, rootLen, TableUtils.COLUMN_VERSION_FILE_NAME, fd, offset, header, OFFSET_CV_SIZE);
-            writeSection(ff, tablePath, rootLen, TableUtils.META_FILE_NAME, fd, offset, header, OFFSET_META_SIZE);
+            offset = writeSection(ff, tablePath, rootLen, TableUtils.META_FILE_NAME, fd, offset, header, OFFSET_META_SIZE);
+            final int formatVersion;
+            final int extSize;
+            if (extFiles.size() > 0) {
+                extSize = writeExtensionSection(ff, tablePath, rootLen, extFiles, fd, offset);
+                formatVersion = FORMAT_VERSION_V4;
+            } else {
+                extSize = 0;
+                formatVersion = FORMAT_VERSION_V3;
+            }
             ff.fsync(fd);
             if (!nameDurable) {
                 fsyncDirectory(configuration, tablePath, rootLen);
             }
 
             Unsafe.getUnsafe().putLong(header, TableUtils.SNAPSHOT_CHECKSUM_MAGIC);
-            Unsafe.getUnsafe().putInt(header + 8, FORMAT_VERSION);
+            Unsafe.getUnsafe().putInt(header + OFFSET_FORMAT_VERSION, formatVersion);
             Unsafe.getUnsafe().putInt(header + 12, generation);
             Unsafe.getUnsafe().putInt(header + 16, tableToken.getTableId());
+            Unsafe.getUnsafe().putInt(header + OFFSET_EXT_SIZE, extSize);
             Unsafe.getUnsafe().putLong(header + BODY_SIZE, TableUtils.SNAPSHOT_CHECKSUM_MAGIC);
             Unsafe.getUnsafe().putLong(header + BODY_SIZE + 8, TableUtils.calculateCvAreaChecksum(header, BODY_SIZE));
             tablePath.trimTo(rootLen).concat(FILE_NAME).put('.').put(generation);
@@ -748,6 +863,40 @@ public final class DurableEpochManifest {
                 : ff.openRWExisting(path.$());
     }
 
+    private static boolean extensionSectionDiffers(FilesFacade ff, Path tablePath, int rootLen, long extBaseAddr, int extSize) {
+        final int entryCount = Unsafe.getUnsafe().getInt(extBaseAddr);
+        long pos = Integer.BYTES;
+        final StringSink nameSink = new StringSink();
+        try {
+            for (int i = 0; i < entryCount; i++) {
+                final int nameLen = Unsafe.getUnsafe().getInt(extBaseAddr + pos);
+                pos += Integer.BYTES;
+                nameSink.clear();
+                for (int c = 0; c < nameLen; c++) {
+                    nameSink.put((char) (Unsafe.getUnsafe().getByte(extBaseAddr + pos + c) & 0xFF));
+                }
+                pos += nameLen;
+                final long dataSize = Unsafe.getUnsafe().getLong(extBaseAddr + pos);
+                pos += Long.BYTES;
+                if (dataSize < 0) {
+                    if (ff.exists(tablePath.trimTo(rootLen).concat(nameSink).$())) {
+                        return true;
+                    }
+                    tablePath.trimTo(rootLen);
+                } else {
+                    if (!liveFileEquals(ff, tablePath, rootLen, nameSink, extBaseAddr + pos, dataSize)) {
+                        return true;
+                    }
+                    pos += dataSize;
+                }
+            }
+            assert pos == extSize - EXT_TRAILER_SIZE;
+            return false;
+        } finally {
+            tablePath.trimTo(rootLen);
+        }
+    }
+
     private static void fsyncFile(CairoConfiguration configuration, Path tablePath, int rootLen, String name) {
         final FilesFacade ff = configuration.getFilesFacade();
         tablePath.trimTo(rootLen).concat(name);
@@ -764,16 +913,25 @@ public final class DurableEpochManifest {
 
     // Whether the header at `addr` is whole and names this generation and table (any table for a tableId of -1).
     private static boolean isHeaderValid(long addr, int generation, int tableId) {
+        final int version = Unsafe.getUnsafe().getInt(addr + OFFSET_FORMAT_VERSION);
+        final int extSize = Unsafe.getUnsafe().getInt(addr + OFFSET_EXT_SIZE);
+        final boolean validVersion = (version == FORMAT_VERSION_V3 && extSize == 0)
+                || (version == FORMAT_VERSION_V4 && extSize >= EXT_MIN_SIZE);
         return Unsafe.getUnsafe().getLong(addr) == TableUtils.SNAPSHOT_CHECKSUM_MAGIC
-                && Unsafe.getUnsafe().getInt(addr + 8) == FORMAT_VERSION
+                && validVersion
                 && Unsafe.getUnsafe().getInt(addr + 12) == generation
                 && (tableId == -1 || Unsafe.getUnsafe().getInt(addr + 16) == tableId)
                 && Unsafe.getUnsafe().getLong(addr + BODY_SIZE) == TableUtils.SNAPSHOT_CHECKSUM_MAGIC
                 && Unsafe.getUnsafe().getLong(addr + BODY_SIZE + 8) == TableUtils.calculateCvAreaChecksum(addr, BODY_SIZE);
     }
 
+    private static boolean isValidExtFileNameByte(byte b) {
+        final int ch = b & 0xFF;
+        return ch >= 0x20 && ch <= 0x7E && ch != '/' && ch != '\\';
+    }
+
     // The restore's variant: any failure to compare sends the file down the restore.
-    private static boolean liveFileEquals(FilesFacade ff, Path tablePath, int rootLen, String name, long sectionAddr, long sectionSize) {
+    private static boolean liveFileEquals(FilesFacade ff, Path tablePath, int rootLen, CharSequence name, long sectionAddr, long sectionSize) {
         try {
             return liveFileEqualsOrFail(ff, tablePath, rootLen, name, sectionAddr, sectionSize);
         } catch (CairoException | CairoError e) {
@@ -782,7 +940,7 @@ public final class DurableEpochManifest {
     }
 
     // A read failure of the live file throws, so false is a definite difference; a missing live file differs.
-    private static boolean liveFileEqualsOrFail(FilesFacade ff, Path tablePath, int rootLen, String name, long sectionAddr, long sectionSize) {
+    private static boolean liveFileEqualsOrFail(FilesFacade ff, Path tablePath, int rootLen, CharSequence name, long sectionAddr, long sectionSize) {
         tablePath.trimTo(rootLen).concat(name);
         try {
             if (!ff.exists(tablePath.$())) {
@@ -794,6 +952,9 @@ public final class DurableEpochManifest {
             }
             if (length != sectionSize) {
                 return false;
+            }
+            if (sectionSize == 0) {
+                return true;
             }
             try (MemoryCMR live = Vm.getCMRInstance(ff, tablePath.$(), sectionSize, MemoryTag.MMAP_TABLE_READER)) {
                 return Vect.memeq(live.addressOf(0), sectionAddr, sectionSize);
@@ -855,7 +1016,7 @@ public final class DurableEpochManifest {
         }
         if (bytesRead < FILE_SIZE
                 || Unsafe.getUnsafe().getLong(scratch) != TableUtils.SNAPSHOT_CHECKSUM_MAGIC
-                || Unsafe.getUnsafe().getInt(scratch + 8) < FORMAT_VERSION) {
+                || Unsafe.getUnsafe().getInt(scratch + OFFSET_FORMAT_VERSION) < FORMAT_VERSION_V3) {
             return HEADER_UNPUBLISHED;
         }
         return isHeaderValid(scratch, generation, tableId) ? HEADER_VALID : HEADER_DAMAGED;
@@ -891,12 +1052,61 @@ public final class DurableEpochManifest {
         }
     }
 
+    private static void restoreExtensionSection(
+            CairoConfiguration configuration,
+            TableToken tableToken,
+            Path tablePath,
+            int rootLen,
+            long manifestFd,
+            long extBaseAddr,
+            long extFileOffset,
+            int extSize
+    ) {
+        final FilesFacade ff = configuration.getFilesFacade();
+        final int entryCount = Unsafe.getUnsafe().getInt(extBaseAddr);
+        long pos = Integer.BYTES;
+        final StringSink nameSink = new StringSink();
+        try {
+            for (int i = 0; i < entryCount; i++) {
+                final int nameLen = Unsafe.getUnsafe().getInt(extBaseAddr + pos);
+                pos += Integer.BYTES;
+                nameSink.clear();
+                for (int c = 0; c < nameLen; c++) {
+                    nameSink.put((char) (Unsafe.getUnsafe().getByte(extBaseAddr + pos + c) & 0xFF));
+                }
+                pos += nameLen;
+                final long dataSize = Unsafe.getUnsafe().getLong(extBaseAddr + pos);
+                pos += Long.BYTES;
+                if (dataSize < 0) {
+                    tablePath.trimTo(rootLen).concat(nameSink);
+                    if (ff.exists(tablePath.$()) && !ff.removeQuiet(tablePath.$())) {
+                        final int removeErrno = ff.errno();
+                        if (ff.exists(tablePath.$())) {
+                            throw CairoException.critical(removeErrno)
+                                    .put("adaptive epoch roll-forward could not remove [table=")
+                                    .put(tableToken.getTableName()).put(", path=").put(tablePath).put(']');
+                        }
+                    }
+                    tablePath.trimTo(rootLen);
+                } else {
+                    if (!liveFileEquals(ff, tablePath, rootLen, nameSink, extBaseAddr + pos, dataSize)) {
+                        restoreSection(configuration, tableToken, tablePath, rootLen, nameSink, manifestFd, extFileOffset + pos, dataSize);
+                    }
+                    pos += dataSize;
+                }
+            }
+            assert pos == extSize - EXT_TRAILER_SIZE;
+        } finally {
+            tablePath.trimTo(rootLen);
+        }
+    }
+
     private static void restoreSection(
             CairoConfiguration configuration,
             TableToken tableToken,
             Path tablePath,
             int rootLen,
-            String name,
+            CharSequence name,
             long manifestFd,
             long offset,
             long size
@@ -915,7 +1125,7 @@ public final class DurableEpochManifest {
                     .put(tableToken.getTableName()).put(", path=").put(tablePath).put(']');
         }
         try {
-            if (!ff.truncate(fd, 0) || ff.copyData(manifestFd, fd, offset, size) != size) {
+            if (!ff.truncate(fd, 0) || (size > 0 && ff.copyData(manifestFd, fd, offset, size) != size)) {
                 throw CairoException.critical(ff.errno()).put("adaptive epoch roll-forward failed to restore [table=")
                         .put(tableToken.getTableName()).put(", path=").put(tablePath).put(", size=").put(size).put(']');
             }
@@ -981,17 +1191,189 @@ public final class DurableEpochManifest {
                         || (checkVersions && (mem.getLong(40) != columnVersion || mem.getLong(96) != metadataVersion))) {
                     return false;
                 }
+                final int formatVersion = mem.getInt(OFFSET_FORMAT_VERSION);
+                final int extSize = mem.getInt(OFFSET_EXT_SIZE);
                 final long txnSize = mem.getLong(OFFSET_TXN_SIZE);
                 final long cvSize = mem.getLong(OFFSET_CV_SIZE);
                 final long metaSize = mem.getLong(OFFSET_META_SIZE);
                 if (txnSize <= 0 || cvSize <= 0 || metaSize <= 0
-                        || txnSize > fileSize || cvSize > fileSize || metaSize > fileSize
-                        || FILE_SIZE + txnSize + cvSize + metaSize != fileSize) {
+                        || txnSize > fileSize - FILE_SIZE) {
                     return false;
                 }
-                return TableUtils.calculateCvAreaChecksum(mem.addressOf(FILE_SIZE), txnSize) == mem.getLong(OFFSET_TXN_SIZE + 8)
-                        && TableUtils.calculateCvAreaChecksum(mem.addressOf(FILE_SIZE + txnSize), cvSize) == mem.getLong(OFFSET_CV_SIZE + 8)
-                        && TableUtils.calculateCvAreaChecksum(mem.addressOf(FILE_SIZE + txnSize + cvSize), metaSize) == mem.getLong(OFFSET_META_SIZE + 8);
+                final long afterTxn = FILE_SIZE + txnSize;
+                if (cvSize > fileSize - afterTxn) {
+                    return false;
+                }
+                final long afterCv = afterTxn + cvSize;
+                if (metaSize > fileSize - afterCv) {
+                    return false;
+                }
+                final long afterMeta = afterCv + metaSize;
+                final long remaining = fileSize - afterMeta;
+                if (formatVersion == FORMAT_VERSION_V3) {
+                    if (extSize != 0 || remaining != 0) {
+                        return false;
+                    }
+                } else if (formatVersion == FORMAT_VERSION_V4) {
+                    if (extSize < EXT_MIN_SIZE || remaining != extSize) {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+                if (TableUtils.calculateCvAreaChecksum(mem.addressOf(FILE_SIZE), txnSize) != mem.getLong(OFFSET_TXN_SIZE + 8)
+                        || TableUtils.calculateCvAreaChecksum(mem.addressOf(afterTxn), cvSize) != mem.getLong(OFFSET_CV_SIZE + 8)
+                        || TableUtils.calculateCvAreaChecksum(mem.addressOf(afterCv), metaSize) != mem.getLong(OFFSET_META_SIZE + 8)) {
+                    return false;
+                }
+                return formatVersion == FORMAT_VERSION_V3 || validateExtensionSection(mem.addressOf(afterMeta), extSize);
+            }
+        } finally {
+            tablePath.trimTo(rootLen);
+        }
+    }
+
+    private static boolean validateExtensionSection(long baseAddr, int extSize) {
+        if (extSize < EXT_MIN_SIZE) {
+            return false;
+        }
+        final int payloadLen = extSize - EXT_TRAILER_SIZE;
+        if (Unsafe.getUnsafe().getLong(baseAddr + payloadLen) != TableUtils.SNAPSHOT_CHECKSUM_MAGIC
+                || Unsafe.getUnsafe().getLong(baseAddr + payloadLen + Long.BYTES) != TableUtils.calculateCvAreaChecksum(baseAddr, payloadLen)) {
+            return false;
+        }
+        final int entryCount = Unsafe.getUnsafe().getInt(baseAddr);
+        final int maxEntries = (payloadLen - Integer.BYTES) / (Integer.BYTES + 1 + Long.BYTES);
+        if (entryCount <= 0 || entryCount > maxEntries) {
+            return false;
+        }
+        long pos = Integer.BYTES;
+        final long[] seenNameOffsets = entryCount > 1 ? new long[entryCount] : null;
+        final int[] seenNameLens = entryCount > 1 ? new int[entryCount] : null;
+        for (int i = 0; i < entryCount; i++) {
+            if (payloadLen - pos < Integer.BYTES) {
+                return false;
+            }
+            final int nameLen = Unsafe.getUnsafe().getInt(baseAddr + pos);
+            pos += Integer.BYTES;
+            if (nameLen <= 0 || nameLen > MAX_EXT_NAME_LEN || payloadLen - pos < nameLen + Long.BYTES) {
+                return false;
+            }
+            final long nameOffset = pos;
+            boolean allDots = true;
+            for (int c = 0; c < nameLen; c++) {
+                final byte b = Unsafe.getUnsafe().getByte(baseAddr + nameOffset + c);
+                if (!isValidExtFileNameByte(b)) {
+                    return false;
+                }
+                if (b != '.') {
+                    allDots = false;
+                }
+            }
+            if (allDots) {
+                return false;
+            }
+            if (seenNameOffsets != null) {
+                for (int prev = 0; prev < i; prev++) {
+                    if (seenNameLens[prev] == nameLen && Vect.memeq(baseAddr + seenNameOffsets[prev], baseAddr + nameOffset, nameLen)) {
+                        return false;
+                    }
+                }
+                seenNameOffsets[i] = nameOffset;
+                seenNameLens[i] = nameLen;
+            }
+            pos += nameLen;
+            final long dataSize = Unsafe.getUnsafe().getLong(baseAddr + pos);
+            pos += Long.BYTES;
+            if (dataSize < -1L || (dataSize > 0 && dataSize > payloadLen - pos)) {
+                return false;
+            }
+            if (dataSize > 0) {
+                pos += dataSize;
+            }
+        }
+        return pos == payloadLen;
+    }
+
+    private static int writeExtensionSection(
+            FilesFacade ff,
+            Path tablePath,
+            int rootLen,
+            ReadOnlyObjList<String> extFiles,
+            long fd,
+            long offset
+    ) {
+        final int count = extFiles.size();
+        final long[] sizes = new long[count];
+        long totalLen = Integer.BYTES + EXT_TRAILER_SIZE;
+        try {
+            for (int i = 0; i < count; i++) {
+                final String name = extFiles.getQuick(i);
+                final int nameLen = name.length();
+                if (nameLen <= 0 || nameLen > MAX_EXT_NAME_LEN) {
+                    throw CairoException.critical(0).put("invalid adaptive extension file name [name=").put(name).put(']');
+                }
+                tablePath.trimTo(rootLen).concat(name);
+                final long size;
+                if (!ff.exists(tablePath.$())) {
+                    size = -1L;
+                } else {
+                    size = ff.length(tablePath.$());
+                    if (size < 0) {
+                        throw CairoException.critical(ff.errno())
+                                .put("could not stat adaptive extension file [path=").put(tablePath).put(']');
+                    }
+                }
+                sizes[i] = size;
+                if (size > Integer.MAX_VALUE) {
+                    throw CairoException.critical(0).put("adaptive extension file exceeds maximum size [size=").put(size).put(']');
+                }
+                totalLen += Integer.BYTES + nameLen + Long.BYTES + Math.max(0L, size);
+                if (totalLen > Integer.MAX_VALUE) {
+                    throw CairoException.critical(0).put("adaptive extension section exceeds maximum size [size=").put(totalLen).put(']');
+                }
+            }
+            final int extSize = (int) totalLen;
+            final long buf = Unsafe.malloc(extSize, MemoryTag.NATIVE_TABLE_WRITER);
+            try {
+                long pos = 0;
+                Unsafe.getUnsafe().putInt(buf, count);
+                pos += Integer.BYTES;
+                for (int i = 0; i < count; i++) {
+                    final String name = extFiles.getQuick(i);
+                    final int nameLen = name.length();
+                    Unsafe.getUnsafe().putInt(buf + pos, nameLen);
+                    pos += Integer.BYTES;
+                    for (int c = 0; c < nameLen; c++) {
+                        final char ch = name.charAt(c);
+                        if (ch < 0x20 || ch > 0x7E || ch == '/' || ch == '\\') {
+                            throw CairoException.critical(0).put("non-ASCII adaptive extension file name [name=").put(name).put(']');
+                        }
+                        Unsafe.getUnsafe().putByte(buf + pos + c, (byte) ch);
+                    }
+                    pos += nameLen;
+                    final long size = sizes[i];
+                    Unsafe.getUnsafe().putLong(buf + pos, size);
+                    pos += Long.BYTES;
+                    if (size > 0) {
+                        tablePath.trimTo(rootLen).concat(name);
+                        try (MemoryCMR mem = Vm.getCMRInstance(ff, tablePath.$(), size, MemoryTag.MMAP_TABLE_READER)) {
+                            Vect.memcpy(buf + pos, mem.addressOf(0), size);
+                        }
+                        pos += size;
+                    }
+                }
+                final int payloadLen = extSize - EXT_TRAILER_SIZE;
+                assert pos == payloadLen;
+                Unsafe.getUnsafe().putLong(buf + payloadLen, TableUtils.SNAPSHOT_CHECKSUM_MAGIC);
+                Unsafe.getUnsafe().putLong(buf + payloadLen + Long.BYTES, TableUtils.calculateCvAreaChecksum(buf, payloadLen));
+                if (ff.write(fd, buf, extSize, offset) != extSize) {
+                    throw CairoException.critical(ff.errno())
+                            .put("could not write adaptive extension section [size=").put(extSize).put(']');
+                }
+                return extSize;
+            } finally {
+                Unsafe.free(buf, extSize, MemoryTag.NATIVE_TABLE_WRITER);
             }
         } finally {
             tablePath.trimTo(rootLen);
@@ -1049,12 +1431,14 @@ public final class DurableEpochManifest {
     public static final class Candidate {
         public final long epochSeqTxn;
         public final long epochTxn;
+        public final int formatVersion;
         public final int generation;
 
-        private Candidate(long epochSeqTxn, long epochTxn, int generation) {
+        private Candidate(long epochSeqTxn, long epochTxn, int generation, int formatVersion) {
             this.epochSeqTxn = epochSeqTxn;
             this.epochTxn = epochTxn;
             this.generation = generation;
+            this.formatVersion = formatVersion;
         }
     }
 
