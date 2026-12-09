@@ -158,8 +158,9 @@ import java.util.regex.Pattern;
  * two, the storage diff compares the second and third. Either divergence
  * fails the query, and the failure message names the axis.
  * <p>
- * Row-set comparison is a multiset (line-sorted) so parallel iteration
- * order does not produce false positives. {@code deterministic=false}
+ * Row-set comparison is a multiset comparison of row hashes (see
+ * {@link RowSetDigest}) so parallel iteration order does not produce false
+ * positives. {@code deterministic=false}
  * queries (LIMIT over parallel GROUP BY / hash join etc.) compare row
  * counts only.
  * <p>
@@ -193,6 +194,11 @@ import java.util.regex.Pattern;
  * </ul>
  */
 public class QueryRunner {
+    // Page sizes the map page axis tries on an equi-join GROUP BY query, against one on any other
+    // query. A RIGHT or FULL hash join grows its key map on the probe only when the build left the
+    // heap all but full, which happens at one build key count per doubling of the heap, so a page
+    // size catches it on roughly one build of N keys in N. Each page size moves those counts.
+    static final int MAP_PAGE_VARIANTS_HASH_JOIN = 12;
     // FP-column mask of an Outcome that never produced a projection (it threw).
     // reconcilePair only consults the masks when both sides succeeded, so this
     // is never read; it keeps the record's accessor total.
@@ -220,11 +226,6 @@ public class QueryRunner {
     // of a small heap, so the next lookup grows the map whatever the entry count.
     private static final int MAP_PAGE_SIZE_MIN = 8;
     private static final int MAP_PAGE_SIZE_RANGE = 505;
-    // Page sizes the map page axis tries on an equi-join GROUP BY query, against one on any other
-    // query. A RIGHT or FULL hash join grows its key map on the probe only when the build left the
-    // heap all but full, which happens at one build key count per doubling of the heap, so a page
-    // size catches it on roughly one build of N keys in N. Each page size moves those counts.
-    private static final int MAP_PAGE_VARIANTS_HASH_JOIN = 12;
     // A map page that cannot hold one entry fails the query with a configuration error. The axis
     // doubles the page up to this many times, so it runs with a page just above the entry size.
     private static final int MAP_PAGE_MAX_DOUBLINGS = 10;

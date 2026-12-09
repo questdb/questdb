@@ -52,6 +52,7 @@ import io.questdb.test.griffin.fuzz.expr.BindContext;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
+import org.junit.Assume;
 import org.junit.Test;
 
 import java.util.Arrays;
@@ -532,29 +533,21 @@ public class QueryFuzzTest extends AbstractCairoTest {
     @Test
     public void testFpTolerantRowSetComparisonMatchesNonFiniteCellsByText() {
         final boolean[] fpMask = {false, true};
-        for (String cell : new String[]{"null", "NaN", "Infinity", "-Infinity"}) {
-            Assert.assertTrue(cell, RowSetDigest.rowsetEqualsWithFpTolerance(
-                    rows(fpMask, row("a", cell), row("b", "1.0")),
-                    rows(fpMask, row("b", "1.0000000000000002"), row("a", cell)),
-                    fpMask
-            ));
+        for (double value : new double[]{Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY}) {
+            final String name = Double.toString(value);
+            final RowSetDigest a = rows(fpMask, row("b", "1.0"));
+            addNullRow(a, "a", value);
+            final RowSetDigest b = rows(fpMask);
+            addNullRow(b, "a", Double.NaN);
+            addRow(b, "b", "1.0000000000000002");
+            Assert.assertTrue(name, RowSetDigest.rowsetEqualsWithFpTolerance(a, b, fpMask));
             // Not a number on one side only.
-            Assert.assertFalse(cell, RowSetDigest.rowsetEqualsWithFpTolerance(
-                    rows(fpMask, row("a", cell)),
-                    rows(fpMask, row("a", "1.0")),
-                    fpMask
-            ));
+            for (String finite : new String[]{"1.0", "1.7976931348623157E308"}) {
+                final RowSetDigest nonFinite = rows(fpMask);
+                addNullRow(nonFinite, "a", value);
+                Assert.assertFalse(name, RowSetDigest.rowsetEqualsWithFpTolerance(nonFinite, rows(fpMask, row("a", finite)), fpMask));
+            }
         }
-        Assert.assertFalse(RowSetDigest.rowsetEqualsWithFpTolerance(
-                rows(fpMask, row("a", "Infinity")),
-                rows(fpMask, row("a", "-Infinity")),
-                fpMask
-        ));
-        Assert.assertFalse(RowSetDigest.rowsetEqualsWithFpTolerance(
-                rows(fpMask, row("a", "Infinity")),
-                rows(fpMask, row("a", "1.7976931348623157E308")),
-                fpMask
-        ));
     }
 
     @Test
@@ -612,162 +605,25 @@ public class QueryFuzzTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testRowSetComparisonPastKeptText() {
-        // Rows of 9 chars, so a budget of 36 keeps exactly the first four.
-        final int rowCount = 1_000;
-        final RowSetDigest forward = new RowSetDigest(36);
-        final RowSetDigest reversed = new RowSetDigest(36);
-        forward.of(new boolean[]{false, false});
-        reversed.of(new boolean[]{false, false});
-        for (int i = 0; i < rowCount; i++) {
-            addRow(forward, "k" + (1_000 + i), "v");
-            addRow(reversed, "k" + (1_000 + rowCount - 1 - i), "v");
+    public void testFpTolerantRowSetComparisonPairsEqualRowsFirst() {
+        // Past 2^17 the tolerance spans neighbouring integers, so a row could take its neighbour.
+        final boolean[] fpMask = {true};
+        final RowSetDigest ascending = new RowSetDigest();
+        final RowSetDigest descending = new RowSetDigest();
+        ascending.of(fpMask);
+        descending.of(fpMask);
+        for (int i = 0; i < 100; i++) {
+            addRow(ascending, (200_000 + i) + ".0");
+            addRow(descending, (200_099 - i) + ".0");
         }
-        Assert.assertEquals(rowCount, forward.getRowCount());
-        Assert.assertEquals(4, forward.getTextRowCount());
-        Assert.assertEquals("""
-                k1000\tv\t
-                k1001\tv\t
-                k1002\tv\t
-                k1003\tv\t
-                ... 996 more rows not kept, -Dquestdb.fuzz.rows.full=true keeps them
-                """, forward.toString());
-        Assert.assertTrue(RowSetDigest.rowsetEquals(forward, reversed));
-        // Rows past the kept text still decide the comparison.
-        final RowSetDigest changed = new RowSetDigest(36);
-        changed.of(new boolean[]{false, false});
-        for (int i = 0; i < rowCount; i++) {
-            addRow(changed, "k" + (1_000 + i), i == 900 ? "w" : "v");
-        }
-        Assert.assertFalse(RowSetDigest.rowsetEquals(forward, changed));
-        Assert.assertFalse(RowSetDigest.rowsetEqualsWithFpTolerance(forward, changed, new boolean[]{false, false}));
+        Assert.assertTrue(RowSetDigest.rowsetEqualsWithFpTolerance(ascending, descending, fpMask));
+        addRow(descending, "0.0");
         final StringSink diff = new StringSink();
-        RowSetDigest.appendDiff(diff, forward, "forward", changed, "changed");
+        RowSetDigest.appendDiff(diff, ascending, "A", descending, "B", fpMask);
         Assert.assertEquals("""
-                  rows only in forward (1):
-                    row 900, text not kept
-                  rows only in changed (1):
-                    row 900, text not kept
-                """, diff.toString());
-        // Every row kept, the rows that differ show their text, in row order.
-        final RowSetDigest a = new RowSetDigest();
-        final RowSetDigest b = new RowSetDigest();
-        a.of(new boolean[]{false});
-        b.of(new boolean[]{false});
-        for (String cell : new String[]{"x", "a\tb", "y", "c", "z"}) {
-            addRow(a, cell);
-        }
-        for (String cell : new String[]{"z", "d", "x", "y", "c", "e"}) {
-            addRow(b, cell);
-        }
-        diff.clear();
-        RowSetDigest.appendDiff(diff, a, "A", b, "B");
-        Assert.assertEquals("""
-                  rows only in A (1):
-                    a\\tb\t
-                  rows only in B (2):
-                    d\t
-                    e\t
-                """, diff.toString());
-    }
-
-    @Test
-    public void testRowSetDigestDropsLargeResult() {
-        final RowSetDigest digest = new RowSetDigest();
-        digest.of(new boolean[]{false, true});
-        for (int i = 0; i <= RowSetDigest.MAX_RETAINED_ROWS; i++) {
-            addRow(digest, "k" + i, "1.5");
-        }
-        Assert.assertTrue(digest.getRowCapacity() > RowSetDigest.MAX_RETAINED_ROWS);
-        Assert.assertTrue(digest.getFpCapacity() > RowSetDigest.MAX_RETAINED_ROWS);
-        Assert.assertEquals(RowSetDigest.MAX_RETAINED_ROWS + 1, digest.getRowCount());
-        CharSequence text = digest.getText();
-        digest.clear();
-        Assert.assertEquals(0, digest.getRowCount());
-        Assert.assertTrue(digest.getRowCapacity() < RowSetDigest.MAX_RETAINED_ROWS);
-        Assert.assertTrue(digest.getFpCapacity() < RowSetDigest.MAX_RETAINED_ROWS);
-        Assert.assertNotSame(text, digest.getText());
-
-        // Rows of 3 chars: the text of every row fits the budget, and keeps its buffer.
-        digest.of(new boolean[]{false});
-        for (int i = 0; i <= RowSetDigest.MAX_RETAINED_ROWS; i++) {
-            addRow(digest, "a");
-        }
-        Assert.assertEquals(RowSetDigest.MAX_RETAINED_ROWS + 1, digest.getTextRowCount());
-        Assert.assertTrue(digest.getTextRowCapacity() > RowSetDigest.MAX_RETAINED_ROWS);
-        text = digest.getText();
-        digest.clear();
-        Assert.assertTrue(digest.getTextRowCapacity() < RowSetDigest.MAX_RETAINED_ROWS);
-        Assert.assertSame(text, digest.getText());
-        // A small result keeps its arrays for the next one.
-        digest.of(new boolean[]{false});
-        addRow(digest, "a");
-        digest.clear();
-        addRow(digest, "b");
-        Assert.assertEquals(1, digest.getRowCount());
-        Assert.assertEquals("b\t\n", digest.toString());
-    }
-
-    @Test
-    public void testRowSetComparisonKeepsColumnPositions() {
-        for (boolean[] fpMask : new boolean[][]{{false, false}, {true, true}, {false, true}, {true, false}}) {
-            final String mask = Arrays.toString(fpMask);
-            Assert.assertTrue(mask, RowSetDigest.rowsetEquals(rows(fpMask, row("1", "2")), rows(fpMask, row("1", "2"))));
-            Assert.assertFalse(mask, RowSetDigest.rowsetEquals(rows(fpMask, row("1", "2")), rows(fpMask, row("2", "1"))));
-            Assert.assertFalse(mask, RowSetDigest.rowsetEqualsWithFpTolerance(
-                    rows(fpMask, row("1", "2")),
-                    rows(fpMask, row("2", "1")),
-                    fpMask
-            ));
-        }
-    }
-
-    @Test
-    public void testRowSetComparisonSortsOnlyRowsOutOfOrder() {
-        final boolean[] fpMask = {false, true};
-        RowSetDigest a = rows(fpMask, row("a", "1.5"), row("b", "2.5"));
-        RowSetDigest b = rows(fpMask, row("a", "1.5"), row("b", "2.5"));
-        Assert.assertTrue(RowSetDigest.rowsetEquals(a, b));
-        Assert.assertFalse(a.isSorted() || b.isSorted());
-        b = rows(fpMask, row("b", "2.5"), row("a", "1.5"));
-        Assert.assertTrue(RowSetDigest.rowsetEquals(a, b));
-        Assert.assertTrue(a.isSorted() && b.isSorted());
-    }
-
-    @Test
-    public void testRowSetDiffLeavesOutRowsWithinFpTolerance() {
-        final boolean[] fpMask = {false, true};
-        final RowSetDigest a = new RowSetDigest();
-        final RowSetDigest b = new RowSetDigest();
-        a.of(fpMask);
-        b.of(fpMask);
-        for (int i = 0; i < 10; i++) {
-            addRow(a, "k" + i, "1.0");
-            addRow(b, "k" + i, i == 5 ? "7.0" : "1.0000000000000002");
-        }
-        final StringSink diff = new StringSink();
-        RowSetDigest.appendDiff(diff, a, "A", b, "B", fpMask);
-        Assert.assertEquals("""
-                  rows only in A (1):
-                    k5\t1.0\t
+                  rows only in A (0):
                   rows only in B (1):
-                    k5\t7.0\t
-                """, diff.toString());
-        // Compared exactly, every row differs.
-        diff.clear();
-        RowSetDigest.appendDiff(diff, a, "A", b, "B");
-        TestUtils.assertContains(diff, "rows only in A (10):");
-        TestUtils.assertContains(diff, "rows only in B (10):");
-        // A row more on one side.
-        addRow(b, "k10", "1.0");
-        diff.clear();
-        RowSetDigest.appendDiff(diff, a, "A", b, "B", fpMask);
-        Assert.assertEquals("""
-                  rows only in A (1):
-                    k5\t1.0\t
-                  rows only in B (2):
-                    k5\t7.0\t
-                    k10\t1.0\t
+                    0.0\t
                 """, diff.toString());
     }
 
@@ -1165,6 +1021,218 @@ public class QueryFuzzTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRowSetComparisonKeepsColumnPositions() {
+        for (boolean[] fpMask : new boolean[][]{{false, false}, {true, true}, {false, true}, {true, false}}) {
+            final String mask = Arrays.toString(fpMask);
+            Assert.assertTrue(mask, RowSetDigest.rowsetEquals(rows(fpMask, row("1", "2")), rows(fpMask, row("1", "2"))));
+            Assert.assertFalse(mask, RowSetDigest.rowsetEquals(rows(fpMask, row("1", "2")), rows(fpMask, row("2", "1"))));
+            Assert.assertFalse(mask, RowSetDigest.rowsetEqualsWithFpTolerance(
+                    rows(fpMask, row("1", "2")),
+                    rows(fpMask, row("2", "1")),
+                    fpMask
+            ));
+        }
+    }
+
+    @Test
+    public void testRowSetComparisonOfDifferentRowCounts() {
+        for (boolean[] fpMask : new boolean[][]{{false}, {true}}) {
+            final String mask = Arrays.toString(fpMask);
+            final RowSetDigest once = rows(fpMask, row("1"));
+            final RowSetDigest twice = rows(fpMask, row("1"), row("1"));
+            Assert.assertFalse(mask, RowSetDigest.rowsetEquals(once, twice));
+            Assert.assertFalse(mask, RowSetDigest.rowsetEquals(twice, once));
+            Assert.assertFalse(mask, RowSetDigest.rowsetEqualsWithFpTolerance(once, twice, fpMask));
+            Assert.assertFalse(mask, RowSetDigest.rowsetEqualsWithFpTolerance(twice, once, fpMask));
+        }
+    }
+
+    @Test
+    public void testRowSetComparisonPastKeptText() {
+        // Rows of 9 chars, so a budget of 36 keeps exactly the first four.
+        final int rowCount = 1_000;
+        final RowSetDigest forward = new RowSetDigest(36);
+        final RowSetDigest reversed = new RowSetDigest(36);
+        forward.of(new boolean[]{false, false});
+        reversed.of(new boolean[]{false, false});
+        for (int i = 0; i < rowCount; i++) {
+            addRow(forward, "k" + (1_000 + i), "v");
+            addRow(reversed, "k" + (1_000 + rowCount - 1 - i), "v");
+        }
+        Assert.assertEquals(rowCount, forward.getRowCount());
+        Assert.assertEquals(4, forward.getTextRowCount());
+        Assert.assertEquals("""
+                k1000\tv\t
+                k1001\tv\t
+                k1002\tv\t
+                k1003\tv\t
+                ... 996 more rows not kept, -Dquestdb.fuzz.rows.full=true keeps them
+                """, forward.toString());
+        Assert.assertTrue(RowSetDigest.rowsetEquals(forward, reversed));
+        // Rows past the kept text still decide the comparison.
+        final RowSetDigest changed = new RowSetDigest(36);
+        changed.of(new boolean[]{false, false});
+        for (int i = 0; i < rowCount; i++) {
+            addRow(changed, "k" + (1_000 + i), i == 900 ? "w" : "v");
+        }
+        Assert.assertFalse(RowSetDigest.rowsetEquals(forward, changed));
+        Assert.assertFalse(RowSetDigest.rowsetEqualsWithFpTolerance(forward, changed, new boolean[]{false, false}));
+        final StringSink diff = new StringSink();
+        RowSetDigest.appendDiff(diff, forward, "forward", changed, "changed");
+        Assert.assertEquals("""
+                  rows only in forward (1):
+                    row 900, text not kept
+                  rows only in changed (1):
+                    row 900, text not kept
+                """, diff.toString());
+        // Every row kept, the rows that differ show their text, in row order.
+        final RowSetDigest a = new RowSetDigest();
+        final RowSetDigest b = new RowSetDigest();
+        a.of(new boolean[]{false});
+        b.of(new boolean[]{false});
+        for (String cell : new String[]{"x", "a\tb", "y", "c", "z"}) {
+            addRow(a, cell);
+        }
+        for (String cell : new String[]{"z", "d", "x", "y", "c", "e"}) {
+            addRow(b, cell);
+        }
+        diff.clear();
+        RowSetDigest.appendDiff(diff, a, "A", b, "B");
+        Assert.assertEquals("""
+                  rows only in A (1):
+                    a\\tb\t
+                  rows only in B (2):
+                    d\t
+                    e\t
+                """, diff.toString());
+    }
+
+    @Test
+    public void testRowSetComparisonSortsOnlyRowsOutOfOrder() {
+        final boolean[] fpMask = {false, true};
+        RowSetDigest a = rows(fpMask, row("a", "1.5"), row("b", "2.5"));
+        RowSetDigest b = rows(fpMask, row("a", "1.5"), row("b", "2.5"));
+        Assert.assertTrue(RowSetDigest.rowsetEquals(a, b));
+        Assert.assertFalse(a.isSorted() || b.isSorted());
+        b = rows(fpMask, row("b", "2.5"), row("a", "1.5"));
+        Assert.assertTrue(RowSetDigest.rowsetEquals(a, b));
+        Assert.assertTrue(a.isSorted() && b.isSorted());
+    }
+
+    @Test
+    public void testRowSetDiffCapsRenderedRows() {
+        final RowSetDigest a = new RowSetDigest();
+        a.of(new boolean[]{false});
+        final StringSink expected = new StringSink();
+        expected.put("  rows only in A (60):\n");
+        for (int i = 0; i < 60; i++) {
+            addRow(a, "r" + i);
+            if (i < 50) {
+                expected.put("    r").put(i).put("\t\n");
+            }
+        }
+        expected.put("    ... 10 more\n  rows only in B (0):\n");
+        final StringSink diff = new StringSink();
+        RowSetDigest.appendDiff(diff, a, "A", rows(new boolean[]{false}), "B");
+        TestUtils.assertEquals(expected, diff);
+    }
+
+    @Test
+    public void testRowSetDiffLeavesOutRowsWithinFpTolerance() {
+        final boolean[] fpMask = {false, true};
+        final RowSetDigest a = new RowSetDigest();
+        final RowSetDigest b = new RowSetDigest();
+        a.of(fpMask);
+        b.of(fpMask);
+        for (int i = 0; i < 10; i++) {
+            addRow(a, "k" + i, "1.0");
+            addRow(b, "k" + i, i == 5 ? "7.0" : "1.0000000000000002");
+        }
+        final StringSink diff = new StringSink();
+        RowSetDigest.appendDiff(diff, a, "A", b, "B", fpMask);
+        Assert.assertEquals("""
+                  rows only in A (1):
+                    k5\t1.0\t
+                  rows only in B (1):
+                    k5\t7.0\t
+                """, diff.toString());
+        // Compared exactly, every row differs.
+        diff.clear();
+        RowSetDigest.appendDiff(diff, a, "A", b, "B");
+        TestUtils.assertContains(diff, "rows only in A (10):");
+        TestUtils.assertContains(diff, "rows only in B (10):");
+        // A row more on one side.
+        addRow(b, "k10", "1.0");
+        diff.clear();
+        RowSetDigest.appendDiff(diff, a, "A", b, "B", fpMask);
+        Assert.assertEquals("""
+                  rows only in A (1):
+                    k5\t1.0\t
+                  rows only in B (2):
+                    k5\t7.0\t
+                    k10\t1.0\t
+                """, diff.toString());
+    }
+
+    @Test
+    public void testRowSetDigestDropsLargeResult() {
+        final RowSetDigest digest = new RowSetDigest();
+        digest.of(new boolean[]{false, true});
+        for (int i = 0; i <= RowSetDigest.MAX_RETAINED_ROWS; i++) {
+            addRow(digest, "k" + i, "1.5");
+        }
+        Assert.assertTrue(digest.getRowCapacity() > RowSetDigest.MAX_RETAINED_ROWS);
+        Assert.assertTrue(digest.getFpCapacity() > RowSetDigest.MAX_RETAINED_ROWS);
+        Assert.assertEquals(RowSetDigest.MAX_RETAINED_ROWS + 1, digest.getRowCount());
+        CharSequence text = digest.getText();
+        digest.clear();
+        Assert.assertEquals(0, digest.getRowCount());
+        Assert.assertTrue(digest.getRowCapacity() < RowSetDigest.MAX_RETAINED_ROWS);
+        Assert.assertTrue(digest.getFpCapacity() < RowSetDigest.MAX_RETAINED_ROWS);
+        Assert.assertNotSame(text, digest.getText());
+
+        // Rows of 3 chars: the text of every row fits the budget, and keeps its buffer.
+        digest.of(new boolean[]{false});
+        for (int i = 0; i <= RowSetDigest.MAX_RETAINED_ROWS; i++) {
+            addRow(digest, "a");
+        }
+        Assert.assertEquals(RowSetDigest.MAX_RETAINED_ROWS + 1, digest.getTextRowCount());
+        Assert.assertTrue(digest.getTextRowCapacity() > RowSetDigest.MAX_RETAINED_ROWS);
+        text = digest.getText();
+        digest.clear();
+        Assert.assertTrue(digest.getTextRowCapacity() < RowSetDigest.MAX_RETAINED_ROWS);
+        Assert.assertSame(text, digest.getText());
+        // A small result keeps its arrays for the next one.
+        digest.of(new boolean[]{false});
+        addRow(digest, "a");
+        digest.clear();
+        addRow(digest, "b");
+        Assert.assertEquals(1, digest.getRowCount());
+        Assert.assertEquals("b\t\n", digest.toString());
+    }
+
+    @Test
+    public void testRowSetDigestTrimsTextToDefaultBudget() {
+        Assume.assumeFalse(Boolean.getBoolean(RowSetDigest.FULL_TEXT_PROP));
+        final RowSetDigest digest = new RowSetDigest();
+        digest.of(new boolean[]{false});
+        int keptRows = 0;
+        int keptChars = 0;
+        for (int i = 0; i < 100_000; i++) {
+            final String cell = "row " + i;
+            addRow(digest, cell);
+            final int rowChars = cell.length() + 2;
+            if (keptRows == i && keptChars + rowChars <= RowSetDigest.DEFAULT_MAX_TEXT_CHARS) {
+                keptRows++;
+                keptChars += rowChars;
+            }
+        }
+        Assert.assertEquals(100_000, digest.getRowCount());
+        Assert.assertEquals(keptRows, digest.getTextRowCount());
+        Assert.assertEquals(keptChars, digest.getText().length());
+    }
+
+    @Test
     public void testRunnerReleasesResultsOnEveryAxis() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE ax_l AS (SELECT (x % 100)::INT k, x::DOUBLE v FROM long_sequence(1_000))");
@@ -1200,7 +1268,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
             expected.add(20);
             // the fused-off rows stay for the map page axis
             expected.add(20);
-            for (int i = 0; i < 2 * 12; i++) {
+            for (int i = 0; i < 2 * QueryRunner.MAP_PAGE_VARIANTS_HASH_JOIN; i++) {
                 expected.add(30);
             }
             // reference, bind with JIT off and on
@@ -1259,8 +1327,8 @@ public class QueryFuzzTest extends AbstractCairoTest {
                     CREATE TABLE div_shadow AS (
                         SELECT
                             x,
-                            CASE WHEN x = 500 THEN -1.0 ELSE x + x * 1e-13 END v,
-                            CASE WHEN x = 500 THEN x::FLOAT4 ELSE (x * 1.000001)::FLOAT4 END f
+                            CASE WHEN x = 500 THEN -1.0 WHEN x = 700 THEN x::DOUBLE ELSE x + x * 1e-13 END v,
+                            CASE WHEN x = 500 THEN x::FLOAT4 WHEN x = 700 THEN (-1.0)::FLOAT4 ELSE (x * 1.000001)::FLOAT4 END f
                         FROM long_sequence(1_000)
                     )""");
             final ObjList<FuzzTable> tables = new ObjList<>();
@@ -1270,13 +1338,15 @@ public class QueryFuzzTest extends AbstractCairoTest {
             final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext, false, true, false, false, null, true, tables, null);
             final QueryRunner.Result result = runner.run(new GeneratedQuery("SELECT x, v, f FROM div_primary", true));
             Assert.assertTrue(result.isFailed());
-            // every shadow row drifts within the tolerance but one
+            // every shadow row drifts within the tolerance but 500, in v, and 700, in f
             TestUtils.assertContains(result.getFailure().getMessage(), """
                     storage divergence:
-                      rows only in primary (1):
+                      rows only in primary (2):
                         500\t500.0\t500.0\t
-                      rows only in shadow  (1):
+                        700\t700.0\t700.0\t
+                      rows only in shadow  (2):
                         500\t-1.0\t500.0\t
+                        700\t700.0\t-1.0\t
                       primary: ok, 1000 rows:
                     """);
         });
@@ -1381,6 +1451,12 @@ public class QueryFuzzTest extends AbstractCairoTest {
         } catch (Throwable t) {
             LOG.error().$("worker pool halt failed: ").$(t).$();
         }
+    }
+
+    private static void addNullRow(RowSetDigest digest, String key, double value) {
+        digest.addCell(key, Double.NaN);
+        digest.addCell("null", value);
+        digest.endRow();
     }
 
     private static void addRow(RowSetDigest digest, String... cells) {
@@ -1500,7 +1576,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
         return cells;
     }
 
-    // A result of these rows, as QueryRunner.materialize() digests it.
+    // A result of these rows, each FLOAT/DOUBLE cell valued as its text parses.
     private static RowSetDigest rows(boolean[] fpColumnMask, String[]... rows) {
         final RowSetDigest digest = new RowSetDigest();
         digest.of(fpColumnMask);
