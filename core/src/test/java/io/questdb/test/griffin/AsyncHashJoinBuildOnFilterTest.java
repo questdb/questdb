@@ -25,19 +25,30 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableReader;
+import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
+import io.questdb.cairo.sql.BindVariableService;
+import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
-import io.questdb.cairo.sql.BindVariableService;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.functions.BinaryFunction;
+import io.questdb.griffin.engine.functions.IntFunction;
+import io.questdb.griffin.engine.functions.LongFunction;
+import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestThrowingFilterFunctionFactory;
 import io.questdb.griffin.engine.table.AsyncHashJoinAtom;
@@ -46,6 +57,9 @@ import io.questdb.griffin.engine.table.HashJoinBuildStage;
 import io.questdb.griffin.engine.table.MultiHashJoinRecord;
 import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
 import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
+import io.questdb.std.IntList;
+import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
@@ -252,34 +266,329 @@ public class AsyncHashJoinBuildOnFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBuildOnFilterDeepExpressions() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            // Chained column additions (D = 250 and D = 600), avoiding constant-RHS '+ 1' chains.
+            for (int depth : new int[]{250, 600}) {
+                final StringBuilder expr = new StringBuilder("d.k");
+                for (int i = 1; i < depth; i++) {
+                    expr.append(" + d.k");
+                }
+                final String sql = "SELECT t.k, t.v, d.w FROM t LEFT JOIN d ON t.k = d.k AND (" + expr + ") > 0";
+                final String plan = assertParallelHashJoin(sql, sqlExecutionContext);
+                TestUtils.assertContains(plan, "buildOnFilter: ");
+                Assert.assertFalse(plan, plan.contains(PUSHDOWN_RULE));
+            }
+
+            // Linear scoring formula (200 terms).
+            final StringBuilder scoring = new StringBuilder("d.w * 1");
+            for (int i = 2; i <= 200; i++) {
+                scoring.append(" + d.w * ").append(i);
+            }
+            final String scoringSql = "SELECT t.k, t.v, d.w FROM t LEFT JOIN d ON t.k = d.k AND (" + scoring + ") > 100000";
+            final String scoringPlan = assertParallelHashJoin(scoringSql, sqlExecutionContext);
+            TestUtils.assertContains(scoringPlan, "buildOnFilter: ");
+            Assert.assertFalse(scoringPlan, scoringPlan.contains(PUSHDOWN_RULE));
+
+            // Deep nested unary abs(...) (D = 1200) over a column with NULLs.
+            final String nestedAbs1200 = nestedUnary("abs", "d.k", 1200) + " > 0";
+            final String unarySql = "SELECT t.k, t.v, d.w FROM t LEFT JOIN d ON t.k = d.k AND " + nestedAbs1200;
+            final String unaryPlan = assertParallelHashJoin(unarySql, sqlExecutionContext);
+            TestUtils.assertContains(unaryPlan, "buildOnFilter: ");
+            Assert.assertFalse(unaryPlan, unaryPlan.contains(PUSHDOWN_RULE));
+
+            // GROUP BY LEFT JOIN with deep nested unary abs: D = 60 fused (buildRows > probeRows)
+            // and D = 400 fallback to parallel hash join.
+            execute("CREATE TABLE tp AS (SELECT (x % 5)::INT k, x v FROM long_sequence(10))");
+            final String fusedSql = "SELECT tp.k, count() FROM tp LEFT JOIN d ON tp.k = d.k AND "
+                    + nestedUnary("abs", "d.k", 60) + " > 0 GROUP BY tp.k ORDER BY tp.k";
+            final String fusedExpected = ordinary(fusedSql, sqlExecutionContext);
+            try (RecordCursorFactory factory = select(fusedSql)) {
+                TestUtils.assertContains(plan(factory, sqlExecutionContext), "Hash Join Group By");
+                Assert.assertEquals(fusedExpected, result(factory, sqlExecutionContext));
+            }
+            final String fallbackSql = "SELECT tp.k, count() FROM tp LEFT JOIN d ON tp.k = d.k AND "
+                    + nestedUnary("abs", "d.k", 400) + " > 0 GROUP BY tp.k ORDER BY tp.k";
+            final String fallbackPlan = assertParallelHashJoin(fallbackSql, sqlExecutionContext);
+            TestUtils.assertContains(fallbackPlan, "buildOnFilter: ");
+            Assert.assertFalse(fallbackPlan, fallbackPlan.contains("Hash Join Group By"));
+            Assert.assertFalse(fallbackPlan, fallbackPlan.contains(PUSHDOWN_RULE));
+        });
+    }
+
+    @Test
+    public void testBuildOnFilterParsesEachExpressionOnce() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            final AtomicInteger idCount = new AtomicInteger();
+            final AtomicInteger addCount = new AtomicInteger();
+            final var factories = engine.getFunctionFactoryCache().getFactories();
+            registerCountingIntUnary(factories, "test_id", idCount);
+            registerCountingIntBinary(factories, "test_add", addCount);
+            try {
+                final int depth = 200;
+                // (a) Plain LEFT JOIN with D = 200 nested unary test_id(...).
+                final String unarySql = "SELECT t.k, t.v, d.w FROM t LEFT JOIN d ON t.k = d.k AND "
+                        + nestedUnary("test_id", "d.k", depth) + " > 0";
+                final String unaryExpected = ordinary(unarySql, sqlExecutionContext);
+                idCount.set(0);
+                try (RecordCursorFactory factory = select(unarySql)) {
+                    final String plan = plan(factory, sqlExecutionContext);
+                    TestUtils.assertContains(plan, "Async Hash Join");
+                    TestUtils.assertContains(plan, "buildOnFilter: ");
+                    Assert.assertFalse(plan, plan.contains(PUSHDOWN_RULE));
+                    // Compiled once for onFilter and once for buildOnFilter (0 worker copies since thread-safe).
+                    Assert.assertEquals(2 * depth, idCount.get());
+                    Assert.assertEquals(unaryExpected, result(factory, sqlExecutionContext));
+                }
+
+                // (b) Plain LEFT JOIN with D = 200 left-nested binary test_add(...).
+                final String binarySql = "SELECT t.k, t.v, d.w FROM t LEFT JOIN d ON t.k = d.k AND "
+                        + nestedBinary("test_add", "d.k", depth) + " > 0";
+                final String binaryExpected = ordinary(binarySql, sqlExecutionContext);
+                addCount.set(0);
+                try (RecordCursorFactory factory = select(binarySql)) {
+                    final String plan = plan(factory, sqlExecutionContext);
+                    TestUtils.assertContains(plan, "Async Hash Join");
+                    TestUtils.assertContains(plan, "buildOnFilter: ");
+                    Assert.assertFalse(plan, plan.contains(PUSHDOWN_RULE));
+                    Assert.assertEquals(2 * depth, addCount.get());
+                    Assert.assertEquals(binaryExpected, result(factory, sqlExecutionContext));
+                }
+
+                // (c) Stacked multi-stage LEFT JOIN with D = 200 nested unary test_id(...) on stage 2.
+                final String stackedSql = "SELECT t.k, t.v, d.w, d2.w w2 FROM t LEFT JOIN d ON t.k = d.k"
+                        + " LEFT JOIN d d2 ON t.sym = d2.s AND " + nestedUnary("test_id", "d2.k", depth) + " > 0";
+                final String stackedExpected = ordinary(stackedSql, sqlExecutionContext);
+                idCount.set(0);
+                try (RecordCursorFactory factory = select(stackedSql)) {
+                    final String plan = plan(factory, sqlExecutionContext);
+                    TestUtils.assertContains(plan, "Async Hash Join");
+                    TestUtils.assertContains(plan, "buildOnFilter: ");
+                    Assert.assertFalse(plan, plan.contains(PUSHDOWN_RULE));
+                    Assert.assertEquals(2 * depth, idCount.get());
+                    Assert.assertEquals(stackedExpected, result(factory, sqlExecutionContext));
+                }
+
+                // (d) GROUP BY LEFT JOIN past depth 128 falls back to parallel hash join without quadratic re-parsing.
+                final String groupByFallbackSql = "SELECT t.sym, count() FROM t LEFT JOIN d ON t.k = d.k AND "
+                        + nestedUnary("test_id", "d.k", depth) + " > 0 GROUP BY t.sym ORDER BY t.sym";
+                final String groupByExpected = ordinary(groupByFallbackSql, sqlExecutionContext);
+                idCount.set(0);
+                try (RecordCursorFactory factory = select(groupByFallbackSql)) {
+                    final String plan = plan(factory, sqlExecutionContext);
+                    TestUtils.assertContains(plan, "Async Hash Join");
+                    TestUtils.assertContains(plan, "buildOnFilter: ");
+                    Assert.assertFalse(plan, plan.contains("Hash Join Group By"));
+                    Assert.assertFalse(plan, plan.contains(PUSHDOWN_RULE));
+                    Assert.assertEquals(2 * depth, idCount.get());
+                    Assert.assertEquals(groupByExpected, result(factory, sqlExecutionContext));
+                }
+            } finally {
+                factories.remove("test_id");
+                factories.remove("test_add");
+            }
+        });
+    }
+
+    @Test
+    public void testBuildOnFilterVarSizeClassification() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            execute("""
+                    CREATE TABLE dv AS (
+                        SELECT
+                            CASE WHEN x % 6 = 0 THEN NULL ELSE (x % 5)::INT END k,
+                            x w,
+                            ('s' || (5 - x % 5))::SYMBOL s,
+                            CASE WHEN x % 4 = 0 THEN NULL ELSE 'v' || x END::VARCHAR vch,
+                            CASE WHEN x % 3 = 0 THEN NULL ELSE 'str' || (x % 7) END str,
+                            CASE WHEN x % 5 = 0 THEN NULL ELSE rnd_bin(2, 6, 0) END bin,
+                            CASE WHEN x % 5 = 0 THEN NULL ELSE ARRAY[x::DOUBLE, 1.0] END arr,
+                            CASE WHEN x % 5 = 0 THEN NULL ELSE ARRAY[x::DOUBLE, 1.0] END arr2,
+                            timestamp_sequence('2023-12-31', 600_000_000) dts
+                        FROM long_sequence(20)
+                    ) TIMESTAMP(dts) PARTITION BY HOUR
+                    """);
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "ABC");
+
+            // Cheap cases (isSized = false): constant/bind-only var-size intermediates, direct var-size
+            // comparisons, computed var-size passed only to comparisons, flattened || chains, and
+            // cheap + non-cheap multi-conjunct combinations without var-size arguments.
+            final String[] cheapResiduals = {
+                    "d.w > length(lower('ABC'))",
+                    "d.w > length(lower($1))",
+                    "lower(d.s) = 's1'",
+                    "d.s::VARCHAR <> 's1'",
+                    "to_str(d.dts, 'yyyy') = '2023'",
+                    "ARRAY[d.w::DOUBLE, 1.0] = ARRAY[2.0, 1.0]",
+                    "d.bin IS NOT NULL",
+                    "d.arr = d.arr2",
+                    "d.arr != d.arr2",
+                    "(d.s || 'a') || 'b' = 's1ab'",
+                    "(d.s || 'a') || d.s = 's1as1'",
+                    "d.vch = 'v1' AND d.w % 2 = 0",
+                    "d.w % 2 = 0 AND d.vch = 'v1'",
+            };
+            for (String residual : cheapResiduals) {
+                assertPushdown("t", "dv", "t.k = d.k", residual, residual, false, 0);
+            }
+
+            // Expensive cases (isSized = true): var-size column in non-comparison, computed var-size
+            // passed to non-boolean consumer (regex, length, array_sum, CASE, concat), unflattened
+            // nested concat, and OR mixing var-size column with non-comparison.
+            final String[] expensiveResiduals = {
+                    "lower(d.s) ~ 's[12]'",
+                    "d.w::VARCHAR ~ '[12]'",
+                    "length(lower(d.s)) > 0",
+                    "array_sum(ARRAY[d.w::DOUBLE, 1.0]) > 0",
+                    "CASE WHEN d.w > 0 THEN lower(d.s) ELSE 'b' END = 'a'",
+                    "concat('a', 'b', lower(d.s)) = 'abs1'",
+                    "(lower(d.s) || 'a') || 'b' = 's1ab'",
+                    "concat(concat(d.s, 'a'), d.s) = 's1as1'",
+                    "length(d.bin) > 0",
+                    "d.arr = ARRAY[2.0, 1.0]",
+                    "array_sum(d.arr) > 0",
+                    "d.str ~ 'str[12]'",
+                    "d.vch = 'v1' AND d.w % 2 = 0 AND lower(d.s) ~ 's1'",
+                    "true AND lower(d.s) ~ 's1'",
+                    "(d.vch = 'v1' OR d.w % 2 = 0)",
+            };
+            for (String residual : expensiveResiduals) {
+                assertPushdown("t", "dv", "t.k = d.k", residual, residual, true, 0);
+            }
+        });
+    }
+
+    @Test
+    public void testCircuitBreakerDuringBuildOnFilterCompile() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine);
+            final AtomicBoolean armOnFirstCompile = new AtomicBoolean();
+            final AtomicInteger constructCount = new AtomicInteger();
+            final var factories = engine.getFunctionFactoryCache().getFactories();
+            final ObjList<FunctionFactoryDescriptor> descriptors = new ObjList<>();
+            descriptors.add(new FunctionFactoryDescriptor(new FunctionFactory() {
+                @Override
+                public String getSignature() {
+                    return "test_trip_cb(L)";
+                }
+
+                @Override
+                public Function newInstance(
+                        int position,
+                        ObjList<Function> args,
+                        IntList argPositions,
+                        CairoConfiguration configuration,
+                        SqlExecutionContext executionContext
+                ) {
+                    if (constructCount.incrementAndGet() == 1 && armOnFirstCompile.get()) {
+                        breaker.cancel();
+                    }
+                    final Function arg = args.getQuick(0);
+                    return new LongFunction() {
+                        @Override
+                        public long getLong(Record rec) {
+                            return arg.getLong(rec);
+                        }
+
+                        @Override
+                        public boolean isThreadSafe() {
+                            return true;
+                        }
+                    };
+                }
+            }));
+            Assert.assertNull(factories.get("test_trip_cb"));
+            factories.put("test_trip_cb", descriptors);
+            final SqlExecutionCircuitBreaker previous = sqlExecutionContext.getCircuitBreaker();
+            try {
+                final String[] sqls = {
+                        "SELECT t.k, t.v, d.w FROM t LEFT JOIN d ON t.k = d.k AND test_trip_cb(d.w) > 0 AND d.w < 30",
+                        "SELECT t.k, t.v, d.w, d2.w w2 FROM t LEFT JOIN d ON t.k = d.k"
+                                + " LEFT JOIN d d2 ON t.sym = d2.s AND test_trip_cb(d2.w) > 0 AND d2.w < 30",
+                };
+                for (String sql : sqls) {
+                    final String expected = ordinary(sql, sqlExecutionContext);
+                    breaker.reset();
+                    constructCount.set(0);
+                    armOnFirstCompile.set(true);
+                    ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
+                    try (RecordCursorFactory ignored = select(sql)) {
+                        Assert.fail("expected circuit breaker interruption during buildOnFilter compile: " + sql);
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.getMessage(), e.isInterruption());
+                        Assert.assertTrue(e.getMessage(), e.isCancellation());
+                    } finally {
+                        armOnFirstCompile.set(false);
+                        ((SqlExecutionContextImpl) sqlExecutionContext).with(previous);
+                    }
+                    // Interrupted before compileBooleanFilter(pushed, ...) ran.
+                    Assert.assertEquals(sql, 1, constructCount.get());
+
+                    // Subsequent compile and execution succeed without leaking.
+                    constructCount.set(0);
+                    try (RecordCursorFactory factory = select(sql)) {
+                        TestUtils.assertContains(plan(factory, sqlExecutionContext), "buildOnFilter: ");
+                        Assert.assertEquals(sql, 2, constructCount.get());
+                        Assert.assertEquals(sql, expected, result(factory, sqlExecutionContext));
+                    }
+                }
+            } finally {
+                ((SqlExecutionContextImpl) sqlExecutionContext).with(previous);
+                factories.remove("test_trip_cb");
+            }
+        });
+    }
+
+    @Test
+    public void testCompileBooleanFilterNonBooleanAndScalarSubquery() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            // Scalar boolean subquery predicate coerces via BooleanSubQueryFunction.maybeWrap.
+            assertQuery("SELECT count() FROM d WHERE (SELECT count() > 0 FROM u)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n40\n");
+            assertQuery("SELECT count() FROM d WHERE (SELECT count() < 0 FROM u)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n0\n");
+            // Non-boolean predicate is rejected with "boolean expression expected" and frees the parsed function.
+            assertExceptionNoLeakCheck(
+                    "SELECT t.k, t.v, d.w FROM t LEFT JOIN d ON t.k = d.k AND d.w",
+                    57,
+                    "boolean expression expected"
+            );
+        });
+    }
+
+    @Test
     public void testCompileFailuresReleaseTheFilters() throws Exception {
         // test_throwing_filter() throws only in dev mode.
         setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
         assertMemoryLeak(() -> {
             createTables();
-            // The residual's first conjunct reads d alone, and its cost check parses the text that the
-            // CASE computes for the regex, which constructs test_throwing_filter() once more; then the leading conjunct
-            // compiles against d's columns, and the rest of the residual against the joined rows, each
-            // with a worker's copy. Each construction of test_throwing_filter() in turn fails the
-            // compile and releases what the compile constructed before it, except the one of the cost
-            // check, which leaves the conjunct to the pairs.
+            // The residual's first conjunct reads d alone and compiles against d's columns, and the
+            // rest of the residual compiles against the joined rows, each with a worker's copy. Each
+            // construction of test_throwing_filter() in turn fails the compile and releases what the
+            // compile constructed before it.
             final String sql = "SELECT t.k, t.v, d.w FROM t LEFT JOIN d ON t.k = d.k"
                     + " AND CASE WHEN test_throwing_filter() THEN d.s::STRING END ~ 's[12]' AND (test_throwing_filter() OR d.w > t.v)";
             final String expected = ordinary(sql, sqlExecutionContext);
-            int unpushedCompiles = 0;
             int failures = 0;
             for (int call = 1; ; call++) {
                 TestThrowingFilterFunctionFactory.reset(call);
                 try (RecordCursorFactory factory = select(sql)) {
                     Assert.assertNotNull(find(factory));
-                    if (plan(factory, sqlExecutionContext).contains("buildOnFilter: ")) {
-                        Assert.assertEquals(expected, result(factory, sqlExecutionContext));
-                        break;
-                    }
-                    // The cost check failed: the compile went on without the pushdown.
-                    Assert.assertEquals(1, ++unpushedCompiles);
-                    Assert.assertEquals(call, TestThrowingFilterFunctionFactory.CONSTRUCT_COUNT.get());
+                    TestUtils.assertContains(plan(factory, sqlExecutionContext), "buildOnFilter: ");
                     Assert.assertEquals(expected, result(factory, sqlExecutionContext));
+                    break;
                 } catch (SqlException e) {
                     TestUtils.assertContains(e.getFlyweightMessage(), "test_throwing_filter: configured to throw on call " + call);
                     Assert.assertEquals(call, TestThrowingFilterFunctionFactory.CONSTRUCT_COUNT.get());
@@ -289,7 +598,6 @@ public class AsyncHashJoinBuildOnFilterTest extends AbstractCairoTest {
                     TestThrowingFilterFunctionFactory.reset(-1);
                 }
             }
-            Assert.assertEquals(1, unpushedCompiles);
             // The ordinary compile's residual and its worker copy, the pushed conjunct and its copy, the
             // rest of the residual and its copy.
             Assert.assertTrue(String.valueOf(failures), failures >= 6);
@@ -1801,6 +2109,141 @@ public class AsyncHashJoinBuildOnFilterTest extends AbstractCairoTest {
     private static boolean isOnStack(String methodName) {
         return StackWalker.getInstance().walk(frames -> frames.anyMatch(frame -> frame.getClassName().equals(HashJoinBuildStage.class.getName())
                 && frame.getMethodName().equals(methodName)));
+    }
+
+    private static String nestedBinary(String fnName, String leaf, int depth) {
+        final StringBuilder sb = new StringBuilder(leaf);
+        for (int i = 0; i < depth; i++) {
+            sb.insert(0, fnName + '(');
+            sb.append(", ").append(leaf).append(')');
+        }
+        return sb.toString();
+    }
+
+    private static String nestedUnary(String fnName, String leaf, int depth) {
+        final StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < depth; i++) {
+            sb.append(fnName).append('(');
+        }
+        sb.append(leaf);
+        for (int i = 0; i < depth; i++) {
+            sb.append(')');
+        }
+        return sb.toString();
+    }
+
+    private static void registerCountingIntBinary(
+            io.questdb.std.LowerCaseCharSequenceObjHashMap<ObjList<FunctionFactoryDescriptor>> factories,
+            String name,
+            AtomicInteger counter
+    ) throws SqlException {
+        final ObjList<FunctionFactoryDescriptor> descriptors = new ObjList<>();
+        descriptors.add(new FunctionFactoryDescriptor(new FunctionFactory() {
+            @Override
+            public String getSignature() {
+                return name + "(II)";
+            }
+
+            @Override
+            public Function newInstance(
+                    int position,
+                    ObjList<Function> args,
+                    IntList argPositions,
+                    CairoConfiguration configuration,
+                    SqlExecutionContext executionContext
+            ) {
+                counter.incrementAndGet();
+                final Function left = args.getQuick(0);
+                final Function right = args.getQuick(1);
+                return new CountingAddIntFunction(left, right);
+            }
+        }));
+        Assert.assertNull(factories.get(name));
+        factories.put(name, descriptors);
+    }
+
+    private static void registerCountingIntUnary(
+            io.questdb.std.LowerCaseCharSequenceObjHashMap<ObjList<FunctionFactoryDescriptor>> factories,
+            String name,
+            AtomicInteger counter
+    ) throws SqlException {
+        final ObjList<FunctionFactoryDescriptor> descriptors = new ObjList<>();
+        descriptors.add(new FunctionFactoryDescriptor(new FunctionFactory() {
+            @Override
+            public String getSignature() {
+                return name + "(I)";
+            }
+
+            @Override
+            public Function newInstance(
+                    int position,
+                    ObjList<Function> args,
+                    IntList argPositions,
+                    CairoConfiguration configuration,
+                    SqlExecutionContext executionContext
+            ) {
+                counter.incrementAndGet();
+                final Function arg = args.getQuick(0);
+                return new CountingIdIntFunction(arg);
+            }
+        }));
+        Assert.assertNull(factories.get(name));
+        factories.put(name, descriptors);
+    }
+
+    private static final class CountingAddIntFunction extends IntFunction implements BinaryFunction {
+        private final Function left;
+        private final Function right;
+
+        private CountingAddIntFunction(Function left, Function right) {
+            this.left = left;
+            this.right = right;
+        }
+
+        @Override
+        public int getInt(Record rec) {
+            final int l = left.getInt(rec);
+            final int r = right.getInt(rec);
+            return l == Numbers.INT_NULL || r == Numbers.INT_NULL ? Numbers.INT_NULL : l + r;
+        }
+
+        @Override
+        public Function getLeft() {
+            return left;
+        }
+
+        @Override
+        public Function getRight() {
+            return right;
+        }
+
+        @Override
+        public boolean isThreadSafe() {
+            return true;
+        }
+    }
+
+    private static final class CountingIdIntFunction extends IntFunction implements UnaryFunction {
+        private final Function arg;
+
+        private CountingIdIntFunction(Function arg) {
+            this.arg = arg;
+        }
+
+        @Override
+        public Function getArg() {
+            return arg;
+        }
+
+        @Override
+        public int getInt(Record rec) {
+            return arg.getInt(rec);
+        }
+
+        @Override
+        public boolean isThreadSafe() {
+            return true;
+        }
     }
 
     private static long ordinaryCount(String sql) throws SqlException {

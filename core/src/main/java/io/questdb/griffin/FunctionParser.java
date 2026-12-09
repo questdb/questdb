@@ -156,6 +156,9 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
     // order of values matters here, partial match must have greater value than fuzzy match
     private static final int MATCH_NO_MATCH = 0;
     private static final int MATCH_PARTIAL_MATCH = 2;
+    private static final int NODE_FLAG_HAS_COLUMN = 1;
+    private static final int NODE_FLAG_HAS_VAR_SIZE_ARG = 4;
+    private static final int NODE_FLAG_VAR_SIZE_CANDIDATE = 2;
     private final CairoConfiguration configuration;
     private final SqlExecutionRequirements executionRequirements = new SqlExecutionRequirements();
     private final FunctionFactoryCache functionFactoryCache;
@@ -164,6 +167,7 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
     private final ArrayDeque<RecordMetadata> metadataStack = new ArrayDeque<>();
     private final IntList mutableArgPositions = new IntList();
     private final ObjList<Function> mutableArgs = new ObjList<>();
+    private final IntStack nodeFlagsStack = new IntStack();
     private final IntStack positionStack = new IntStack();
     private final PostOrderTreeTraversalAlgo traverseAlgo = new PostOrderTreeTraversalAlgo();
     private final IntList undefinedVariables = new IntList();
@@ -172,6 +176,8 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
     // deferViewMetadataChecks()
     private SqlExecutionRequirements deferredViewMetadataRequirements;
     private int executionRequirementPosition = -1;
+    private boolean hasVarSizeArgument;
+    private boolean isTrackingVarSizeArgument;
     private String lastFunctionFactorySignature;
     private RecordMetadata metadata;
     private SqlCodeGenerator sqlCodeGenerator;
@@ -281,9 +287,12 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
         this.deferredViewMetadataRequirements = null;
         this.positionStack.clear();
         this.functionStack.clear();
+        this.nodeFlagsStack.clear();
         this.lastFunctionFactorySignature = null;
         this.sqlExecutionContext = null;
         this.cursorFunctionInstantiated = false;
+        this.isTrackingVarSizeArgument = false;
+        this.hasVarSizeArgument = false;
     }
 
     /**
@@ -344,6 +353,16 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
 
     public FunctionFactoryCache getFunctionFactoryCache() {
         return functionFactoryCache;
+    }
+
+    /**
+     * Whether the most recent {@link #parseFunctionTrackingVarSizeArgument} call parsed a
+     * non-boolean-operation node that took as an argument a variable-size value computed from a
+     * column. Resets to {@code false} on every {@link #parseFunction} call, failed parse, or
+     * {@link #clear()}.
+     */
+    public boolean hasVarSizeArgument() {
+        return hasVarSizeArgument;
     }
 
     /**
@@ -412,51 +431,20 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
             RecordMetadata metadata,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        this.sqlExecutionContext = executionContext;
-        this.lastFunctionFactorySignature = null;
-        // A sub-query operand re-enters this method through createCursorFunction() while the outer
-        // traversal still holds its pending operands on the same stacks.
-        final int functionDepth = functionStack.size();
-        final int positionDepth = positionStack.size();
+        return parseFunction(node, metadata, executionContext, false);
+    }
 
-        if (this.metadata != null) {
-            metadataStack.push(this.metadata);
-        }
-        try {
-            this.metadata = metadata;
-            if (node != null) {
-                node.reassociateConstants(configuration.getCairoSqlLegacyOperatorPrecedence());
-            }
-            try {
-                traverseAlgo.traverse(node, this);
-            } catch (Exception e) {
-                // Release the functions this call parsed best-effort: keep closing the rest even if one
-                // close() throws, and fold close failures into e as suppressed instead of masking it.
-                // Entries below the depths belong to the outer traversal. It frees them if the failure
-                // reaches it, and keeps parsing with them if a nested caller falls back instead.
-                for (int i = functionStack.size(); i > functionDepth; i--) {
-                    Misc.free(functionStack.poll(), e);
-                }
-                for (int i = positionStack.size(); i > positionDepth; i--) {
-                    positionStack.pop();
-                }
-                throw e;
-            }
-
-            final Function function = functionStack.poll();
-            positionStack.pop();
-            assert positionStack.size() == functionStack.size();
-            if (function != null && function.isConstant() && function.extendedOps() == null) {
-                return functionToConstant(function);
-            }
-            return function;
-        } finally {
-            if (metadataStack.isEmpty()) {
-                this.metadata = null;
-            } else {
-                this.metadata = metadataStack.poll();
-            }
-        }
+    /**
+     * Parses {@code node} identically to {@link #parseFunction(ExpressionNode, RecordMetadata, SqlExecutionContext)}
+     * while recording in a single pass whether any non-boolean operation takes as an argument a
+     * variable-size value computed from a column, readable via {@link #hasVarSizeArgument()}.
+     */
+    public Function parseFunctionTrackingVarSizeArgument(
+            ExpressionNode node,
+            RecordMetadata metadata,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        return parseFunction(node, metadata, executionContext, true);
     }
 
     public void resetCursorFunctionInstantiated() {
@@ -492,6 +480,9 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                     functionStack.push(createFunction(node, null, null));
                     break;
             }
+            if (isTrackingVarSizeArgument) {
+                nodeFlagsStack.push(node.type == ExpressionNode.LITERAL ? NODE_FLAG_HAS_COLUMN : 0);
+            }
         } else {
             mutableArgs.clear();
             mutableArgs.setPos(argCount);
@@ -502,9 +493,18 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
             // classes). Used below to fold runtime-constant subtrees at boundaries only.
             boolean allConstOrRuntimeConst = true;
             boolean anyRuntimeConst = false;
+            final boolean isBooleanOp = isTrackingVarSizeArgument && HashJoinGroupByCandidate.isBooleanOperation(node);
+            int nodeFlags = 0;
             for (int n = 0; n < argCount; n++) {
                 Function arg = functionStack.poll();
                 final int pos = positionStack.pop();
+                if (isTrackingVarSizeArgument) {
+                    final int childFlags = nodeFlagsStack.pop();
+                    nodeFlags |= childFlags & (NODE_FLAG_HAS_COLUMN | NODE_FLAG_HAS_VAR_SIZE_ARG);
+                    if (!isBooleanOp && (childFlags & NODE_FLAG_VAR_SIZE_CANDIDATE) != 0) {
+                        nodeFlags |= NODE_FLAG_HAS_VAR_SIZE_ARG;
+                    }
+                }
 
                 try {
                     if (arg != null && arg.isConstant() && arg.extendedOps() == null && !(arg instanceof TypeConstant)) {
@@ -546,7 +546,15 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                     }
                 }
             }
-            functionStack.push(createFunction(node, mutableArgs, mutableArgPositions));
+            final Function fn = createFunction(node, mutableArgs, mutableArgPositions);
+            functionStack.push(fn);
+            if (isTrackingVarSizeArgument) {
+                assert node.type != ExpressionNode.LITERAL;
+                if (!isBooleanOp && (nodeFlags & NODE_FLAG_HAS_COLUMN) != 0 && ColumnType.isVarSize(fn.getType())) {
+                    nodeFlags |= NODE_FLAG_VAR_SIZE_CANDIDATE;
+                }
+                nodeFlagsStack.push(nodeFlags);
+            }
         }
         positionStack.push(node.position);
     }
@@ -2059,6 +2067,74 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
         return match == MATCH_NO_MATCH ? MATCH_EXACT_MATCH
                 : match == MATCH_FUZZY_MATCH ? MATCH_PARTIAL_MATCH
                   : match;
+    }
+
+    private Function parseFunction(
+            ExpressionNode node,
+            RecordMetadata metadata,
+            SqlExecutionContext executionContext,
+            boolean isTracking
+    ) throws SqlException {
+        this.sqlExecutionContext = executionContext;
+        this.lastFunctionFactorySignature = null;
+        this.hasVarSizeArgument = false;
+        // A sub-query operand re-enters this method through createCursorFunction() while the outer
+        // traversal still holds its pending operands on the same stacks.
+        final int functionDepth = functionStack.size();
+        final int positionDepth = positionStack.size();
+        final int nodeFlagsDepth = nodeFlagsStack.size();
+        final boolean isPrevTracking = isTrackingVarSizeArgument;
+        isTrackingVarSizeArgument = isTracking;
+
+        if (this.metadata != null) {
+            metadataStack.push(this.metadata);
+        }
+        try {
+            this.metadata = metadata;
+            if (node != null) {
+                node.reassociateConstants(configuration.getCairoSqlLegacyOperatorPrecedence());
+            }
+            try {
+                traverseAlgo.traverse(node, this);
+            } catch (Exception e) {
+                // Release the functions this call parsed best-effort: keep closing the rest even if one
+                // close() throws, and fold close failures into e as suppressed instead of masking it.
+                // Entries below the depths belong to the outer traversal. It frees them if the failure
+                // reaches it, and keeps parsing with them if a nested caller falls back instead.
+                for (int i = functionStack.size(); i > functionDepth; i--) {
+                    Misc.free(functionStack.poll(), e);
+                }
+                for (int i = positionStack.size(); i > positionDepth; i--) {
+                    positionStack.pop();
+                }
+                this.hasVarSizeArgument = false;
+                throw e;
+            }
+
+            final Function function = functionStack.poll();
+            positionStack.pop();
+            assert positionStack.size() == functionStack.size();
+            final int rootFlags = isTracking && nodeFlagsStack.size() > nodeFlagsDepth ? nodeFlagsStack.pop() : 0;
+            assert !isTracking || nodeFlagsStack.size() == nodeFlagsDepth;
+            this.hasVarSizeArgument = false;
+            final Function result = function != null && function.isConstant() && function.extendedOps() == null
+                    ? functionToConstant(function)
+                    : function;
+            if (isTracking) {
+                this.hasVarSizeArgument = (rootFlags & NODE_FLAG_HAS_VAR_SIZE_ARG) != 0;
+            }
+            return result;
+        } finally {
+            isTrackingVarSizeArgument = isPrevTracking;
+            while (nodeFlagsStack.size() > nodeFlagsDepth) {
+                nodeFlagsStack.pop();
+            }
+            if (metadataStack.isEmpty()) {
+                this.metadata = null;
+            } else {
+                this.metadata = metadataStack.poll();
+            }
+        }
     }
 
     private Function parseIndexedParameter(int position, CharSequence name) throws SqlException {

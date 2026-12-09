@@ -35,13 +35,17 @@ import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryCache;
+import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.PostOrderTreeTraversalAlgo;
+import io.questdb.griffin.SqlCodeGenerator;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -93,6 +97,7 @@ import io.questdb.griffin.engine.functions.eq.EqDateFunctionFactory;
 import io.questdb.griffin.engine.functions.eq.EqDoubleFunctionFactory;
 import io.questdb.griffin.engine.functions.eq.EqIntFunctionFactory;
 import io.questdb.griffin.engine.functions.eq.EqLongFunctionFactory;
+import io.questdb.griffin.engine.functions.eq.EqStrFunctionFactory;
 import io.questdb.griffin.engine.functions.groupby.CountDistinctLong256GroupByFunctionFactory;
 import io.questdb.griffin.engine.functions.groupby.CountGroupByFunctionFactory;
 import io.questdb.griffin.engine.functions.groupby.CountLongConstGroupByFunction;
@@ -110,6 +115,9 @@ import io.questdb.griffin.engine.functions.str.LengthStrFunctionFactory;
 import io.questdb.griffin.engine.functions.str.LengthSymbolFunctionFactory;
 import io.questdb.griffin.engine.functions.str.ToCharBinFunctionFactory;
 import io.questdb.griffin.model.ExpressionNode;
+import io.questdb.griffin.model.IQueryModel;
+import io.questdb.griffin.model.QueryColumn;
+import io.questdb.griffin.model.QueryModel;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.IntList;
 import io.questdb.std.Long256Impl;
@@ -118,6 +126,8 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
+import io.questdb.std.ObjectPool;
+import io.questdb.std.Transient;
 import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.millitime.DateFormatUtils;
 import io.questdb.std.datetime.millitime.MillisecondClock;
@@ -2459,6 +2469,340 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     }
 
     @Test
+    public void testParseFunctionTrackingVarSizeArgumentBasicAndEdges() throws Exception {
+        assertMemoryLeak(() -> {
+            final GenericRecordMetadata metadata = new GenericRecordMetadata();
+            metadata.add(new TableColumnMetadata("s", ColumnType.SYMBOL, IndexType.NONE, 0, true, null));
+            metadata.add(new TableColumnMetadata("w", ColumnType.INT));
+            metadata.add(new TableColumnMetadata("str_col", ColumnType.STRING));
+            metadata.add(new TableColumnMetadata("vch_col", ColumnType.VARCHAR));
+
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "ABC");
+
+            final FunctionParser parser = new FunctionParser(configuration, engine.getFunctionFactoryCache());
+
+            // null node returns null and leaves hasVarSizeArgument() false.
+            assertNull(parser.parseFunctionTrackingVarSizeArgument(null, metadata, sqlExecutionContext));
+            assertFalse(parser.hasVarSizeArgument());
+
+            // argCount == 0 leaves: LITERAL, CONSTANT, BIND_VARIABLE, 0-arg FUNCTION.
+            for (String leaf : new String[]{"s", "'abc'", "$1", "now()"}) {
+                try (Function fn = parser.parseFunctionTrackingVarSizeArgument(expr(leaf), metadata, sqlExecutionContext)) {
+                    assertNotNull(leaf, fn);
+                    assertFalse(leaf, parser.hasVarSizeArgument());
+                }
+            }
+
+            // Expressions without a non-boolean consumer of a column-derived var-size value.
+            for (String cheap : new String[]{
+                    "lower(s) = 'a'",
+                    "lower(s) = upper(s)",
+                    "NOT (lower(s) = 'a' OR s::VARCHAR <> 'b')",
+                    "length(lower('ABC')) > 0",
+                    "length(lower($1)) > 0",
+                    "length(str_col) > 0",
+                    "vch_col ~ 'a'",
+                    "abs(w + 1) > 0",
+                    "coalesce(w + 1, 0, 1) > 0",
+            }) {
+                try (Function fn = parser.parseFunctionTrackingVarSizeArgument(expr(cheap), metadata, sqlExecutionContext)) {
+                    assertNotNull(cheap, fn);
+                    assertFalse(cheap, parser.hasVarSizeArgument());
+                }
+            }
+
+            // Expressions where a non-boolean operation consumes a column-derived var-size value
+            // across paramCount 1, 2, and >= 3.
+            for (String expensive : new String[]{
+                    "length(lower(s)) > 0",
+                    "lower(s) ~ 'a'",
+                    "concat('a', 'b', lower(s)) = 'aba'",
+                    "CASE WHEN w > 0 THEN lower(s) ELSE 'b' END = 'a'",
+                    "coalesce(length(lower(s)), 0, 1) > 0",
+            }) {
+                try (Function fn = parser.parseFunctionTrackingVarSizeArgument(expr(expensive), metadata, sqlExecutionContext)) {
+                    assertNotNull(expensive, fn);
+                    assertTrue(expensive, parser.hasVarSizeArgument());
+                }
+            }
+
+            // Non-tracking parseFunction resets hasVarSizeArgument() to false.
+            try (Function fn = parser.parseFunction(expr("length(lower(s)) > 0"), metadata, sqlExecutionContext)) {
+                assertNotNull(fn);
+                assertFalse(parser.hasVarSizeArgument());
+            }
+
+            // clear() resets hasVarSizeArgument() to false.
+            try (Function fn = parser.parseFunctionTrackingVarSizeArgument(expr("length(lower(s)) > 0"), metadata, sqlExecutionContext)) {
+                assertNotNull(fn);
+                assertTrue(parser.hasVarSizeArgument());
+            }
+            parser.clear();
+            assertFalse(parser.hasVarSizeArgument());
+
+            // Synthetic OPERATION "||" ASTs exercising reassociateConstants:
+            // Unquoted non-numeric constants (null) are reassociation-safe:
+            // (s || null) || null = 'x' reassociates to s || (null || null) = 'x' (cheap: constant child);
+            // Quoted literals ('a', 'b') are marked widening and do not reassociate:
+            // (s || 'a') || 'b' = 'x' and (s || null) || s = 'x' stay expensive (column-derived var-size child under ||).
+            functions.add(new EqStrFunctionFactory());
+            functions.add(new FunctionFactory() {
+                @Override
+                public String getSignature() {
+                    return "||(SS)";
+                }
+
+                @Override
+                public Function newInstance(
+                        int position,
+                        ObjList<Function> args,
+                        IntList argPositions,
+                        CairoConfiguration configuration,
+                        SqlExecutionContext executionContext
+                ) {
+                    final Function l = args.getQuick(0);
+                    final Function r = args.getQuick(1);
+                    return new StrFunction() {
+                        @Override
+                        public CharSequence getStrA(Record rec) {
+                            return String.valueOf(l.getStrA(rec)) + r.getStrA(rec);
+                        }
+
+                        @Override
+                        public CharSequence getStrB(Record rec) {
+                            return getStrA(rec);
+                        }
+
+                        @Override
+                        public boolean isConstant() {
+                            return l.isConstant() && r.isConstant();
+                        }
+                    };
+                }
+            });
+            final FunctionParser synthParser = createFunctionParser();
+
+            final ExpressionNode reassociatedEq = binaryOp("=",
+                    binaryOp("||", binaryOp("||", literalNode("s"), constNode("null")), constNode("null")),
+                    constNode("'x'"));
+            try (Function fn = synthParser.parseFunctionTrackingVarSizeArgument(reassociatedEq, metadata, sqlExecutionContext)) {
+                assertNotNull(fn);
+                assertFalse(synthParser.hasVarSizeArgument());
+            }
+
+            final ExpressionNode quotedNotReassociatedEq = binaryOp("=",
+                    binaryOp("||", binaryOp("||", literalNode("s"), constNode("'a'")), constNode("'b'")),
+                    constNode("'x'"));
+            try (Function fn = synthParser.parseFunctionTrackingVarSizeArgument(quotedNotReassociatedEq, metadata, sqlExecutionContext)) {
+                assertNotNull(fn);
+                assertTrue(synthParser.hasVarSizeArgument());
+            }
+
+            final ExpressionNode nonReassociatedEq = binaryOp("=",
+                    binaryOp("||", binaryOp("||", literalNode("s"), constNode("null")), literalNode("s")),
+                    constNode("'x'"));
+            try (Function fn = synthParser.parseFunctionTrackingVarSizeArgument(nonReassociatedEq, metadata, sqlExecutionContext)) {
+                assertNotNull(fn);
+                assertTrue(synthParser.hasVarSizeArgument());
+            }
+        });
+    }
+
+    @Test
+    public void testParseFunctionTrackingVarSizeArgumentFailureAndReentrancy() throws Exception {
+        assertMemoryLeak(() -> {
+            final GenericRecordMetadata metadata = new GenericRecordMetadata();
+            metadata.add(new TableColumnMetadata("s", ColumnType.SYMBOL, IndexType.NONE, 0, true, null));
+            metadata.add(new TableColumnMetadata("w", ColumnType.INT));
+
+            final var factories = engine.getFunctionFactoryCache().getFactories();
+            final ObjList<FunctionFactoryDescriptor> descriptors = new ObjList<>();
+            descriptors.add(new FunctionFactoryDescriptor(new FunctionFactory() {
+                @Override
+                public String getSignature() {
+                    return "test_accept_cursor(C)";
+                }
+
+                @Override
+                public Function newInstance(
+                        int position,
+                        ObjList<Function> args,
+                        IntList argPositions,
+                        CairoConfiguration configuration,
+                        SqlExecutionContext executionContext
+                ) {
+                    final Function cursorArg = args.getQuick(0);
+                    return new BooleanFunction() {
+                        @Override
+                        public void close() {
+                            Misc.free(cursorArg);
+                        }
+
+                        @Override
+                        public boolean getBool(Record rec) {
+                            return true;
+                        }
+                    };
+                }
+            }));
+            assertNull(factories.get("test_accept_cursor"));
+            factories.put("test_accept_cursor", descriptors);
+
+            final FunctionParser parser = new FunctionParser(configuration, engine.getFunctionFactoryCache());
+            final int[] nestedMode = {0};
+            final boolean[] nestedObservedHasVarSize = {false};
+            final boolean[] nestedCaughtFailure = {false};
+            try (SqlCodeGenerator stubGen = new SqlCodeGenerator(
+                    configuration,
+                    parser,
+                    new PostOrderTreeTraversalAlgo(),
+                    new ObjectPool<>(QueryColumn.FACTORY, 4),
+                    new ObjectPool<>(ExpressionNode.FACTORY, 4),
+                    null,
+                    null
+            ) {
+                @Override
+                public RecordCursorFactory generate(@Transient IQueryModel model, @Transient SqlExecutionContext executionContext) throws SqlException {
+                    switch (nestedMode[0]) {
+                        case 1 -> {
+                            // Succeeding inner tracking parse with var-size argument (built without touching compiler pool).
+                            final ExpressionNode innerExpr = binaryOp(">", unaryFn("length", unaryFn("lower", literalNode("s"))), constNode("0"));
+                            try (Function inner = parser.parseFunctionTrackingVarSizeArgument(innerExpr, metadata, executionContext)) {
+                                assertNotNull(inner);
+                                nestedObservedHasVarSize[0] = parser.hasVarSizeArgument();
+                            }
+                        }
+                        case 2 -> {
+                            // Succeeding inner non-tracking parse.
+                            final ExpressionNode innerExpr = binaryOp(">", literalNode("w"), constNode("0"));
+                            try (Function inner = parser.parseFunction(innerExpr, metadata, executionContext)) {
+                                assertNotNull(inner);
+                                nestedObservedHasVarSize[0] = parser.hasVarSizeArgument();
+                            }
+                        }
+                        case 3 -> {
+                            // Failing inner tracking parse that pushes partial var-size flags, then caught by caller.
+                            final ExpressionNode innerExpr = binaryOp("+", unaryFn("length", unaryFn("lower", literalNode("s"))), literalNode("missing_col"));
+                            try {
+                                Misc.free(parser.parseFunctionTrackingVarSizeArgument(innerExpr, metadata, executionContext));
+                                fail("expected inner parse failure");
+                            } catch (SqlException e) {
+                                TestUtils.assertContains(e.getFlyweightMessage(), "Invalid column: missing_col");
+                                assertFalse(parser.hasVarSizeArgument());
+                                nestedCaughtFailure[0] = true;
+                            }
+                        }
+                        default -> fail("unexpected nestedMode: " + nestedMode[0]);
+                    }
+                    return select("SELECT 1");
+                }
+            }) {
+                parser.setSqlCodeGenerator(stubGen);
+
+                // (1) Top-level parse failure leaves hasVarSizeArgument == false and restores stacks cleanly.
+                try {
+                    Misc.free(parser.parseFunctionTrackingVarSizeArgument(expr("length(lower(s)) + nonexistent"), metadata, sqlExecutionContext));
+                    fail("expected SqlException");
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "Invalid column: nonexistent");
+                }
+                assertFalse(parser.hasVarSizeArgument());
+                try (Function fn = parser.parseFunctionTrackingVarSizeArgument(expr("length(lower(s)) > 0"), metadata, sqlExecutionContext)) {
+                    assertNotNull(fn);
+                    assertTrue(parser.hasVarSizeArgument());
+                }
+                try (Function fn = parser.parseFunction(expr("w > 0"), metadata, sqlExecutionContext)) {
+                    assertNotNull(fn);
+                    assertFalse(parser.hasVarSizeArgument());
+                }
+
+                // (2) Nested succeeding tracking parse (true) inside outer tracking parse (false).
+                nestedMode[0] = 1;
+                nestedObservedHasVarSize[0] = false;
+                try (Function fn = parser.parseFunctionTrackingVarSizeArgument(
+                        binaryOp("and", binaryOp(">", literalNode("w"), constNode("0")), cursorCallNode("test_accept_cursor")),
+                        metadata,
+                        sqlExecutionContext
+                )) {
+                    assertNotNull(fn);
+                    assertTrue(nestedObservedHasVarSize[0]);
+                    assertFalse(parser.hasVarSizeArgument());
+                }
+
+                // (3) Nested succeeding non-tracking parse inside outer tracking parse (true).
+                nestedMode[0] = 2;
+                nestedObservedHasVarSize[0] = true;
+                try (Function fn = parser.parseFunctionTrackingVarSizeArgument(
+                        binaryOp("and", binaryOp(">", unaryFn("length", unaryFn("lower", literalNode("s"))), constNode("0")), cursorCallNode("test_accept_cursor")),
+                        metadata,
+                        sqlExecutionContext
+                )) {
+                    assertNotNull(fn);
+                    assertFalse(nestedObservedHasVarSize[0]);
+                    assertTrue(parser.hasVarSizeArgument());
+                }
+
+                // (4) Nested failing tracking parse caught by caller, inside outer tracking parse (true).
+                nestedMode[0] = 3;
+                nestedCaughtFailure[0] = false;
+                try (Function fn = parser.parseFunctionTrackingVarSizeArgument(
+                        binaryOp("and", binaryOp(">", unaryFn("length", unaryFn("lower", literalNode("s"))), constNode("0")), cursorCallNode("test_accept_cursor")),
+                        metadata,
+                        sqlExecutionContext
+                )) {
+                    assertNotNull(fn);
+                    assertTrue(nestedCaughtFailure[0]);
+                    assertTrue(parser.hasVarSizeArgument());
+                }
+
+                // (5) Nested failing tracking parse caught by caller, inside outer tracking parse (false).
+                nestedMode[0] = 3;
+                nestedCaughtFailure[0] = false;
+                try (Function fn = parser.parseFunctionTrackingVarSizeArgument(
+                        binaryOp("and", binaryOp(">", literalNode("w"), constNode("0")), cursorCallNode("test_accept_cursor")),
+                        metadata,
+                        sqlExecutionContext
+                )) {
+                    assertNotNull(fn);
+                    assertTrue(nestedCaughtFailure[0]);
+                    assertFalse(parser.hasVarSizeArgument());
+                }
+
+                // (6) Nested succeeding tracking parse (true), followed by outer sibling failure:
+                // outer throws SqlException and leaves hasVarSizeArgument == false.
+                nestedMode[0] = 1;
+                nestedObservedHasVarSize[0] = false;
+                try {
+                    Misc.free(parser.parseFunctionTrackingVarSizeArgument(
+                            binaryOp("and", binaryOp(">", literalNode("nonexistent"), constNode("0")), cursorCallNode("test_accept_cursor")),
+                            metadata,
+                            sqlExecutionContext
+                    ));
+                    fail("expected outer parse failure");
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "Invalid column: nonexistent");
+                }
+                assertTrue(nestedObservedHasVarSize[0]);
+                assertFalse(parser.hasVarSizeArgument());
+
+                // (7) Subsequent tracking and non-tracking parses still work cleanly.
+                try (Function fn = parser.parseFunctionTrackingVarSizeArgument(expr("length(lower(s)) > 0"), metadata, sqlExecutionContext)) {
+                    assertNotNull(fn);
+                    assertTrue(parser.hasVarSizeArgument());
+                }
+                try (Function fn = parser.parseFunctionTrackingVarSizeArgument(expr("w > 0"), metadata, sqlExecutionContext)) {
+                    assertNotNull(fn);
+                    assertFalse(parser.hasVarSizeArgument());
+                }
+            } finally {
+                parser.setSqlCodeGenerator(null);
+                factories.remove("test_accept_cursor");
+            }
+        });
+    }
+
+    @Test
     public void testVarArgFunction() throws SqlException {
         functions.add(new InStrFunctionFactory());
 
@@ -2549,6 +2893,38 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
         Function function = parseFunction("a+b", metadata, functionParser);
         assertEquals(ColumnType.LONG, function.getType());
         assertEquals(expected, function.getLong(record));
+    }
+
+    private static ExpressionNode binaryOp(String token, ExpressionNode lhs, ExpressionNode rhs) {
+        final ExpressionNode node = ExpressionNode.FACTORY.newInstance().of(ExpressionNode.OPERATION, token, 0, 0);
+        node.paramCount = 2;
+        node.lhs = lhs;
+        node.rhs = rhs;
+        return node;
+    }
+
+    private static ExpressionNode constNode(String token) {
+        return ExpressionNode.FACTORY.newInstance().of(ExpressionNode.CONSTANT, token, 0, 0);
+    }
+
+    private static ExpressionNode cursorCallNode(String fnName) {
+        final ExpressionNode queryNode = ExpressionNode.FACTORY.newInstance().of(ExpressionNode.QUERY, null, 0, 0);
+        queryNode.queryModel = QueryModel.FACTORY.newInstance();
+        final ExpressionNode callNode = ExpressionNode.FACTORY.newInstance().of(ExpressionNode.FUNCTION, fnName, 0, 0);
+        callNode.paramCount = 1;
+        callNode.rhs = queryNode;
+        return callNode;
+    }
+
+    private static ExpressionNode literalNode(String token) {
+        return ExpressionNode.FACTORY.newInstance().of(ExpressionNode.LITERAL, token, 0, 0);
+    }
+
+    private static ExpressionNode unaryFn(String fnName, ExpressionNode arg) {
+        final ExpressionNode node = ExpressionNode.FACTORY.newInstance().of(ExpressionNode.FUNCTION, fnName, 0, 0);
+        node.paramCount = 1;
+        node.rhs = arg;
+        return node;
     }
 
     // Registers a bad_arg() factory whose function's close() throws, simulating an

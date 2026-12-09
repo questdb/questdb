@@ -845,17 +845,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             RecordMetadata metadata,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        final Function filter = functionParser.parseFunction(expr, metadata, executionContext);
-        if (isBoolean(filter.getType())) {
-            return filter;
-        }
-        // a scalar boolean sub-query used directly as a predicate evaluates once per execution
-        final Function coerced = BooleanSubQueryFunction.maybeWrap(filter, expr.position);
-        if (coerced != null) {
-            return coerced;
-        }
-        Misc.free(filter);
-        throw SqlException.$(expr.position, "boolean expression expected");
+        return compileBooleanFilter(expr, metadata, executionContext, false);
     }
 
     @NotNull
@@ -3597,6 +3587,28 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return columns;
     }
 
+    @NotNull
+    private Function compileBooleanFilter(
+            ExpressionNode expr,
+            RecordMetadata metadata,
+            SqlExecutionContext executionContext,
+            boolean isTrackingVarSizeArgument
+    ) throws SqlException {
+        final Function filter = isTrackingVarSizeArgument
+                ? functionParser.parseFunctionTrackingVarSizeArgument(expr, metadata, executionContext)
+                : functionParser.parseFunction(expr, metadata, executionContext);
+        if (isBoolean(filter.getType())) {
+            return filter;
+        }
+        // a scalar boolean sub-query used directly as a predicate evaluates once per execution
+        final Function coerced = BooleanSubQueryFunction.maybeWrap(filter, expr.position);
+        if (coerced != null) {
+            return coerced;
+        }
+        Misc.free(filter);
+        throw SqlException.$(expr.position, "boolean expression expected");
+    }
+
     /**
      * Compiles the leading conjuncts of a LEFT join's ON residual that read the slave's columns alone,
      * which a parallel hash join may run over its build's rows instead of over the pairs, and the rest
@@ -3605,14 +3617,14 @@ public class SqlCodeGenerator implements Mutable, Closeable {
      * conjunct.
      * <p>
      * The residual's AND chain lists its conjuncts in the order the compiled residual runs them. The
-     * leading conjuncts are those before the first that reads a column of another input, or whose
-     * cost this cannot tell. They compile against the build scan's columns, which the slave's
-     * projections map the slave's columns onto, from copies whose column names name those columns.
-     * A conjunct that can cost far more on a build row than the hash insert it spares, by the fused
-     * GROUP BY's rule, see {@link HashJoinGroupByCandidate#isExpensiveBuildOnFilter}, sizes the
-     * pushdown: an execution then runs the conjuncts over the build's rows only for a build table no
-     * larger than the probe table. The rest of the residual compiles against the joined rows'
-     * metadata, as the residual did.
+     * leading conjuncts are those before the first that reads a column of another input. They compile
+     * against the build scan's columns, which the slave's projections map the slave's columns onto,
+     * from copies whose column names name those columns. A conjunct that can cost far more on a build
+     * row than the hash insert it spares, by the fused GROUP BY's rule, see
+     * {@link HashJoinGroupByCandidate#isCheapShaped} and
+     * {@link FunctionParser#parseFunctionTrackingVarSizeArgument}, sizes the pushdown: an execution
+     * then runs the conjuncts over the build's rows only for a build table no larger than the probe
+     * table. The rest of the residual compiles against the joined rows' metadata, as the residual did.
      * <p>
      * Takes nothing from the inputs, so it runs before any input gives up its filter, and frees what
      * it compiled when it fails.
@@ -3636,31 +3648,34 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         final ObjList<ExpressionNode> conjuncts = new ObjList<>();
         collectAndConjuncts(residual, conjuncts);
         final int conjunctCount = conjuncts.size();
+        final ObjList<ExpressionNode> pushedCopies = new ObjList<>();
         int pushedCount = 0;
         boolean isSized = false;
         for (; pushedCount < conjunctCount; pushedCount++) {
+            executionContext.getCircuitBreaker().statefulThrowExceptionIfTripped();
             final ExpressionNode copy = deepClone(expressionNodePool, conjuncts.getQuick(pushedCount));
             if (!remapParallelHashJoinBuildColumns(copy, joinMetadata, slaveOffset, buildColumns, buildMetadata)) {
                 break;
             }
-            try {
-                // The check parses parts of the copy, which nothing else parses.
-                isSized |= HashJoinGroupByCandidate.isExpensiveBuildOnFilter(copy, hasParallelHashJoinVarSizeColumn(copy, buildMetadata),
-                        functionParser, buildMetadata, executionContext);
-            } catch (SqlException e) {
-                // A part of the conjunct that does not compile alone leaves its cost unknown, so the
-                // conjunct runs over the pairs.
-                break;
-            }
+            isSized |= !HashJoinGroupByCandidate.isCheapShaped(copy) && hasParallelHashJoinVarSizeColumn(copy, buildMetadata);
+            pushedCopies.add(copy);
         }
         if (pushedCount == 0) {
             return null;
         }
-        // The copies that compile name the build scan's columns as the checked ones do.
-        final ExpressionNode pushed = newParallelHashJoinConjunction(conjuncts, 0, pushedCount);
-        final boolean isRemapped = remapParallelHashJoinBuildColumns(pushed, joinMetadata, slaveOffset, buildColumns, buildMetadata);
-        assert isRemapped;
-        final Function filter = compileBooleanFilter(pushed, buildMetadata, executionContext);
+        ExpressionNode pushed = pushedCopies.getQuick(0);
+        for (int i = 1; i < pushedCount; i++) {
+            final ExpressionNode conjunct = pushedCopies.getQuick(i);
+            final ExpressionNode and = expressionNodePool.next().of(OPERATION, "and", 0, conjunct.position);
+            and.paramCount = 2;
+            and.lhs = pushed;
+            and.rhs = conjunct;
+            pushed = and;
+        }
+        final Function filter = compileBooleanFilter(pushed, buildMetadata, executionContext, !isSized);
+        if (!isSized) {
+            isSized = functionParser.hasVarSizeArgument();
+        }
         if (filter.isConstant()) {
             // Leading conjuncts that are TRUE constants drop no row. A FALSE one would have made the
             // whole residual FALSE, which replaces the slave with an empty table before this.
