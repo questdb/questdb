@@ -497,7 +497,8 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
 
     /**
      * Parquet probe rows reported to the consumer selectivity statistics, including rows left to
-     * continuations. A probe row with several matching tuples counts once.
+     * non-row-capped continuations; row-capped continuations skip selectivity reporting. A probe
+     * row with several matching tuples counts once.
      */
     @TestOnly
     public long getConsumerProbeRowCount() {
@@ -532,6 +533,18 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
         long count = 0;
         for (int i = 0, n = slots.size(); i < n; i++) {
             count += slots.getQuick(i).joinedRowCount;
+        }
+        return count;
+    }
+
+    /**
+     * The Parquet probe frames that the last execution's tasks decoded late since its cursor opened.
+     */
+    @TestOnly
+    public long getLateMaterializedParquetFrameCount() {
+        long count = 0;
+        for (int i = 0, n = slots.size(); i < n; i++) {
+            count += slots.getQuick(i).lateMaterializedFrameCount;
         }
         return count;
     }
@@ -660,6 +673,7 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
             slot.consumerRowCount = 0;
             slot.decodedColumnCount = 0;
             slot.joinedRowCount = 0;
+            slot.lateMaterializedFrameCount = 0;
             slot.parquetFrameCount = 0;
             Arrays.fill(slot.stepperRunCounts, 0);
         }
@@ -1088,12 +1102,24 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
         final boolean isWarm = isWarmedUp;
         final boolean isParquetFrame = task.isParquetFrame();
         final IntHashSet taskColumns = probeTaskColumns;
+        // A row-capped unfiltered Parquet frame leaves its unjoined tail for continueFrame(),
+        // which would force two-pass filtered decoding over ~the whole frame; decode it whole
+        // in one pass. SelectivityStats still governs a probe-filtered frame so a selective
+        // WHERE avoids decoding remaining columns for rejected rows.
+        final boolean isRowCapped = !task.isCountOnly()
+                && task.getFrameIndex() == rowCappedFrame
+                && rowCappedFrameRows < task.getFrameRowCount();
         final boolean isLateMaterialized = isParquetFrame
                 && taskColumns != null
-                && (task.isCountOnly() || probeFilterContext.getSelectivityStats(slotId).shouldUseLateMaterialization());
+                && (task.isCountOnly()
+                || ((!isRowCapped || isProbeFiltered)
+                && probeFilterContext.getSelectivityStats(slotId).shouldUseLateMaterialization()));
         final PageFrameMemory frameMemory = isLateMaterialized ? task.populateFrameMemory(taskColumns) : task.populateFrameMemory();
         if (isParquetFrame) {
             slot.parquetFrameCount++;
+            if (isLateMaterialized) {
+                slot.lateMaterializedFrameCount++;
+            }
             slot.decodedColumnCount += isLateMaterialized ? taskColumns.size() : probeColumnCount;
         }
         slot.probeRecord.init(frameMemory);
@@ -1118,7 +1144,7 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
         // execution, and neither are the rest of its frame's columns.
         task.setFilteredRowCount(Math.max(0, tupleCount));
         if (isParquetFrame && taskColumns != null && tupleCount != HashJoinStageStepper.CANCELLED) {
-            decodeConsumerColumns(slotId, slot, task, taskColumns, rows, isLateMaterialized);
+            decodeConsumerColumns(slotId, slot, task, taskColumns, rows, isLateMaterialized, isRowCapped);
         }
     }
 
@@ -1315,8 +1341,10 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
      * Once a task joined a Parquet frame, decodes the frame's other columns, those that only the
      * consumer reads, for the rows it reads, if the task decoded the frame late, and records in the
      * slot's selectivity statistics the share of the frame's rows that the consumer reads, which
-     * decides whether the slot's next frames decode late. Decodes nothing when the consumer reads
-     * no row of the frame.
+     * decides whether the slot's next frames decode late. Row-capped continuations skip selectivity
+     * reporting so a one-time startup cap does not poison later full frames, and when late-decoded
+     * reuse {@code keptRows} directly without growing the slot's filtered-row list. Decodes nothing
+     * when the consumer reads no row of the frame.
      *
      * @param keptRows the rows the probe filter kept, null without a probe filter
      */
@@ -1326,8 +1354,18 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
             PageFrameReduceTask task,
             IntHashSet taskColumns,
             @Nullable DirectLongList keptRows,
-            boolean isLateMaterialized
+            boolean isLateMaterialized,
+            boolean isRowCapped
     ) {
+        if (isRowCapped && ring.getResumePosition(task.getFrameIndex()) >= 0) {
+            if (isLateMaterialized) {
+                assert keptRows != null && keptRows.size() > 0;
+                final boolean isDecoded = task.populateRemainingColumns(taskColumns, keptRows, true);
+                assert isDecoded;
+                slot.decodedColumnCount += probeColumnCount - taskColumns.size();
+            }
+            return;
+        }
         // The slot's row list of the probe input's context serves no other purpose while a task joins.
         final DirectLongList consumerRows = isLateMaterialized ? probeFilterContext.getFilteredRows(slotId) : null;
         final long consumerRowCount = collectConsumerRows(task, keptRows, consumerRows);
@@ -1572,6 +1610,9 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
         // The rows the slot's tasks and chunks joined into tuples in the open cursor's execution;
         // see AsyncHashJoinAtom.getJoinedProbeRowCount().
         long joinedRowCount;
+        // The Parquet frames that the slot's tasks decoded late in the open cursor's execution;
+        // see AsyncHashJoinAtom.getLateMaterializedParquetFrameCount().
+        long lateMaterializedFrameCount;
         // The joined rows a count has met so far.
         long pairCount;
         // The rows that each tuple that comes out of the last stage stands for in a count: the

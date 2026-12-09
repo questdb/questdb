@@ -85,6 +85,16 @@ public class AsyncHashJoinLateMaterializationWorkersTest extends AbstractCairoTe
     }
 
     @Test
+    public void testDefaultRowGroupRowCappedOnFiberWorkers() throws Exception {
+        assertDefaultRowGroupRowCapped(WorkerPoolMode.FIBER_HOST);
+    }
+
+    @Test
+    public void testDefaultRowGroupRowCappedOnThreadWorkers() throws Exception {
+        assertDefaultRowGroupRowCapped(WorkerPoolMode.LEGACY);
+    }
+
+    @Test
     public void testLateDecodingOnFiberWorkers() throws Exception {
         assertLateDecoding(WorkerPoolMode.FIBER_HOST);
     }
@@ -92,6 +102,73 @@ public class AsyncHashJoinLateMaterializationWorkersTest extends AbstractCairoTe
     @Test
     public void testLateDecodingOnThreadWorkers() throws Exception {
         assertLateDecoding(WorkerPoolMode.LEGACY);
+    }
+
+    private static void assertDefaultRowGroupRowCapped(WorkerPoolMode mode) throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100_000);
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "lz4_raw");
+        assertMemoryLeak(() -> executeOnWorkers(mode, WORKER_COUNT, null, configuration, LOG, (db, context) -> {
+            db.execute("""
+                    CREATE TABLE p AS (
+                        SELECT
+                            x id,
+                            (x % 100)::INT f,
+                            (x % 4)::INT k,
+                            x v,
+                            (CASE WHEN x % 7 = 0 THEN NULL WHEN x % 11 = 0 THEN '' ELSE 'vé😀' || x END)::VARCHAR vc,
+                            timestamp_sequence('2024-01-01', 144_000) ts
+                        FROM long_sequence(600_000)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """, context);
+            db.execute("INSERT INTO p VALUES (600_001, -1, 999, 600_001, 'nat', '2024-01-02T00:00:00.000000Z')", context);
+            db.execute("ALTER TABLE p CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-02'", context);
+            db.execute("CREATE TABLE d AS (SELECT (x - 1)::INT k, (x * 10)::INT w FROM long_sequence(4))", context);
+            db.execute("CREATE TABLE d0 AS (SELECT (x + 1_000)::INT k, (x * 10)::INT w FROM long_sequence(4))", context);
+
+            final Object[][] cases = {
+                    // sql, expectedFrames, expectedLateFrames, expectedTaskCols, expectedWholeDecodedFrames
+                    {"SELECT p.id, p.v, p.vc, d0.w FROM p JOIN d0 ON p.k = d0.k", 6, 5, 1, 1},
+                    {"SELECT p.id, p.v, p.vc, d.w FROM p JOIN d ON p.k = d.k WHERE p.f % 4 = 3 AND p.f % 2 = 0", 6, 6, 2, 0},
+                    {"SELECT p.id, p.v, p.vc, d0.w FROM p JOIN d0 ON p.k = d0.k WHERE p.f >= 0", 6, 6, 2, 1},
+                    {"SELECT p.id, p.v, p.vc, d.w FROM p JOIN d ON p.k = d.k LIMIT 100", 1, 0, 1, 1},
+            };
+            for (Object[] c : cases) {
+                final String sql = (String) c[0];
+                final int expectedFrames = (Integer) c[1];
+                final int expectedLateFrames = (Integer) c[2];
+                final int expectedTaskCols = (Integer) c[3];
+                final int expectedWholeDecodedFrames = (Integer) c[4];
+                final String expected = ordinary(sql, context);
+                context.setParallelHashJoinEnabled(true);
+                try (RecordCursorFactory factory = db.select(sql, context)) {
+                    final AsyncHashJoinRecordCursorFactory join = find(factory);
+                    Assert.assertNotNull(sql, join);
+                    final AsyncHashJoinAtom atom = join.getAtom();
+                    final int probeColumns = join.getSpec().getLeftInput().getMetadata().getColumnCount();
+                    for (int run = 0; run < 2; run++) {
+                        final CountDownLatch probeSlot = new CountDownLatch(1);
+                        atom.getPerWorkerLocks().setTestAcquireLatch(probeSlot);
+                        try {
+                            Assert.assertEquals(sql, expected, result(factory, context));
+                        } finally {
+                            atom.getPerWorkerLocks().setTestAcquireLatch(null);
+                        }
+                        Assert.assertEquals(sql, 0, probeSlot.getCount());
+                        Assert.assertEquals(sql, 0, atom.getPerWorkerLocks().getAcquiredSlotCount());
+                        Assert.assertNotNull(sql, atom.getProbeTaskColumns());
+                        Assert.assertEquals(sql, expectedTaskCols, atom.getProbeTaskColumns().size());
+                        Assert.assertEquals(sql, expectedFrames, atom.getParquetProbeFrameCount());
+                        Assert.assertEquals(sql, expectedLateFrames, atom.getLateMaterializedParquetFrameCount());
+                        Assert.assertEquals(
+                                sql,
+                                (long) expectedWholeDecodedFrames * probeColumns + (long) (expectedFrames - expectedWholeDecodedFrames) * expectedTaskCols,
+                                atom.getDecodedProbeColumnCount()
+                        );
+                        Assert.assertEquals(sql, 0, atom.getConsumerProbeRowCount());
+                    }
+                }
+            }
+        }));
     }
 
     private static void assertLateDecoding(WorkerPoolMode mode) throws Exception {
