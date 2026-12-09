@@ -9383,6 +9383,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         final long lastPartitionTs = txWriter.getLastPartitionTimestamp();
         final long lastPartitionNameTxn = txWriter.getPartitionNameTxnByPartitionTimestamp(lastPartitionTs);
         final long lastPartitionSize = txWriter.getPartitionRowCountByTimestamp(lastPartitionTs);
+        // A delta-active partition takes no direct appends: the O3 path routes its rows into the
+        // table-scoped delta, which serves its indexes once it exists, so its directory need not
+        // hold the key files. Release its writers, as for a row-less column below.
+        final boolean isLastPartitionDeltaActive = txWriter.isPartitionDeltaActiveByPartitionTimestamp(lastPartitionTs);
         setStateForTimestamp(path, lastPartitionTs);
         final int plen = path.size();
         try {
@@ -9406,7 +9410,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     // append-blocked partition, so leaving it alone would strand it on whatever
                     // EARLIER partition it was last configured for. No truncate - those are another
                     // partition's files, and this writer is not the one that owns their extent.
-                    if (columnTop >= lastPartitionSize) {
+                    if (isLastPartitionDeltaActive || columnTop >= lastPartitionSize) {
                         indexer.releaseIndexWriterNoTruncate();
                         continue;
                     }
@@ -13143,13 +13147,14 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
     /**
      * Whether the last partition refuses to be opened and positioned for an in-place append, so every commit into it
-     * has to go through the O3 path instead: it is parquet, it is composite, or the table is a merge-append table.
-     * An empty table has no last partition to block. For the table-wide rule, which holds from the empty table on and
-     * says nothing about parquet or composite partitions, use {@link #isMergeAppendTable()}.
+     * has to go through the O3 path instead: it is parquet, it is composite, it is Delta-active, or the table is a
+     * merge-append table. An empty table has no last partition to block. For the table-wide rule, which holds from the
+     * empty table on and says nothing about parquet, composite or Delta-active partitions, use
+     * {@link #isMergeAppendTable()}.
      */
     private boolean isLastPartitionAppendBlocked() {
         return txWriter.getPartitionCount() > 0
-                && (isLastPartitionParquet() || isLastPartitionComposite() || isMergeAppendTable());
+                && (isLastPartitionParquet() || isLastPartitionComposite() || isLastPartitionDeltaActive() || isMergeAppendTable());
     }
 
     private boolean isLastPartitionClosed() {
@@ -13165,6 +13170,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     private boolean isLastPartitionComposite() {
         int partitionCount = txWriter.getPartitionCount();
         return partitionCount > 0 && txWriter.isPartitionComposite(partitionCount - 1);
+    }
+
+    private boolean isLastPartitionDeltaActive() {
+        final int partitionCount = txWriter.getPartitionCount();
+        return partitionCount > 0 && txWriter.isPartitionDeltaActive(partitionCount - 1);
     }
 
     private boolean isLastPartitionParquet() {
