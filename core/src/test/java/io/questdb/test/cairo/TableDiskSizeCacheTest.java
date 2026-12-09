@@ -33,8 +33,10 @@ import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.O3PartitionJob;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableDiskSizeCache;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TxReader;
 import io.questdb.cairo.TxWriter;
 import io.questdb.cairo.sql.Record;
@@ -75,6 +77,9 @@ import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
 import java.io.File;
+import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.nio.file.Paths;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.concurrent.ConcurrentHashMap;
@@ -86,7 +91,10 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.BiPredicate;
 import java.util.function.Consumer;
+import java.util.function.IntPredicate;
+import java.util.function.ToLongFunction;
 
 @RunWith(Parameterized.class)
 public class TableDiskSizeCacheTest extends AbstractCairoTest {
@@ -322,31 +330,22 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
 
             // 1. DROP PARTITION mid-measurement: hook fires on the 2nd sealed partition's
             // getLastModified and drops the 1st sealed partition (whose pre-drop dirMtime was
-            // already read). Without !sameSync re-lookup, the evicted PartitionEntry would still
+            // already read). Without !isSameSync re-lookup, the evicted PartitionEntry would still
             // return its stale publishedSize.
             createThreeDayTable(false, false);
             engine.releaseAllWriters();
             long settledSize = settle("x");
             final AtomicLong droppedPartitionSize = new AtomicLong();
             final AtomicReference<String> droppedPartition = new AtomicReference<>();
-            ff.clearStats();
-            ff.clearWalks();
-            ff.onNthLastModified(2, () -> {
+            final long droppedOuterSize = measureWithActionAtSecondStat(ff, () -> {
                 final String firstPartition = ff.firstStattedDirName();
                 droppedPartition.set(firstPartition);
                 try (Path path = new Path()) {
                     droppedPartitionSize.set(Files.getDirSize(tableDir(path, "x").concat(firstPartition)));
                 }
                 exec("ALTER TABLE x DROP PARTITION LIST '" + firstPartition + "'");
-                engine.releaseAllWriters();
-                try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine)) {
-                    assertDiskSize(engine, ctx, "x");
-                }
-                ff.clearWalks();
             });
-            long outerSize = measureDiskSize("x");
-            ff.assertFired();
-            Assert.assertEquals(settledSize - droppedPartitionSize.get(), outerSize);
+            Assert.assertEquals(settledSize - droppedPartitionSize.get(), droppedOuterSize);
             final String survivingSealed = "2024-01-01".equals(droppedPartition.get()) ? "2024-01-02" : "2024-01-01";
             Assert.assertEquals(1, ff.countWalks(droppedPartition.get()));
             Assert.assertEquals(0, ff.countWalks(survivingSealed));
@@ -361,19 +360,10 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             createThreeDayTable(false, false);
             engine.releaseAllWriters();
             settledSize = settle("x");
-            ff.clearStats();
-            ff.clearWalks();
-            ff.onNthLastModified(2, () -> {
-                exec("INSERT INTO x VALUES ('2024-01-04T01:00:00.000000Z', 1, 'v')");
-                engine.releaseAllWriters();
-                try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine)) {
-                    assertDiskSize(engine, ctx, "x");
-                }
-                ff.clearWalks();
-            });
-            outerSize = measureDiskSize("x");
-            ff.assertFired();
-            Assert.assertEquals(settledSize, outerSize);
+            Assert.assertEquals(
+                    settledSize,
+                    measureWithActionAtSecondStat(ff, () -> exec("INSERT INTO x VALUES ('2024-01-04T01:00:00.000000Z', 1, 'v')"))
+            );
             Assert.assertEquals(0, ff.countWalks("2024-01-01"));
             Assert.assertEquals(0, ff.countWalks("2024-01-02"));
             final long afterInsertSize = assertDiskSize("x");
@@ -388,19 +378,10 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             createThreeDayTable(false, false);
             engine.releaseAllWriters();
             settledSize = settle("x");
-            ff.clearStats();
-            ff.clearWalks();
-            ff.onNthLastModified(2, () -> {
-                exec("ALTER TABLE x ADD COLUMN extra DOUBLE");
-                engine.releaseAllWriters();
-                try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine)) {
-                    assertDiskSize(engine, ctx, "x");
-                }
-                ff.clearWalks();
-            });
-            outerSize = measureDiskSize("x");
-            ff.assertFired();
-            Assert.assertEquals(settledSize, outerSize);
+            Assert.assertEquals(
+                    settledSize,
+                    measureWithActionAtSecondStat(ff, () -> exec("ALTER TABLE x ADD COLUMN extra DOUBLE"))
+            );
             Assert.assertEquals(1, ff.countWalks("2024-01-01"));
             Assert.assertEquals(1, ff.countWalks("2024-01-02"));
             assertDiskSize("x");
@@ -420,19 +401,10 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
                         + Files.getDirSize(tableDir(path, "x").concat("2024-01-02"))
                         + Files.getDirSize(tableDir(path, "x").concat("2024-01-03"));
             }
-            ff.clearStats();
-            ff.clearWalks();
-            ff.onNthLastModified(2, () -> {
-                exec("TRUNCATE TABLE x");
-                engine.releaseAllWriters();
-                try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine)) {
-                    assertDiskSize(engine, ctx, "x");
-                }
-                ff.clearWalks();
-            });
-            outerSize = measureDiskSize("x");
-            ff.assertFired();
-            Assert.assertEquals(settledSize - allPartitionsSize, outerSize);
+            Assert.assertEquals(
+                    settledSize - allPartitionsSize,
+                    measureWithActionAtSecondStat(ff, () -> exec("TRUNCATE TABLE x"))
+            );
             assertDiskSize("x");
             Assert.assertEquals(0, cache.getPartitionCount(token("x")));
         });
@@ -556,6 +528,129 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
                     .expectSize()
                     .returns("count\n2\n");
             Assert.assertEquals(2, cache.getTableCount());
+        });
+    }
+
+    @Test
+    public void testFiltersDirRevisionsByPartition() throws Exception {
+        final CacheFilesFacade ff = new CacheFilesFacade();
+        assertMemoryLeak(ff, () -> {
+            createPlainDailyTable();
+            // Pre-create nested files under 2024-01-02 and 2024-01-04 so growing them later
+            // leaves each partition directory's own mtime unchanged and tests dirRevision alone.
+            try (Path path = new Path()) {
+                growFile(tableDir(path, "x").concat("2024-01-02").concat("sub").concat("0"), 4096);
+                growFile(tableDir(path, "x").concat("2024-01-04").concat("sub").concat("0"), 4096);
+            }
+
+            // 1. When hasDirRevisions is true but hasPartitionDirRevision rejects every sealed partition,
+            // sealedDirNames stays closed and observeDirRevisions is never called.
+            final TableToken tableToken = token("x");
+            try (
+                    Path path = new Path();
+                    TxReader txReader = new TxReader(configuration.getFilesFacade());
+                    TableDiskSizeCache.DiskSizeScratch scratch = new TableDiskSizeCache.DiskSizeScratch()
+            ) {
+                final long expected = Files.getDirSize(tableDir(path, "x"));
+                TableUtils.setTxReaderPath(txReader, tableDir(path, "x"), ColumnType.TIMESTAMP, PartitionBy.DAY);
+                TableUtils.safeReadTxn(txReader, configuration.getMillisecondClock(), configuration.getSpinLockTimeout());
+                final AtomicInteger observeCalls = new AtomicInteger();
+                final TableDiskSizeCache noneMatching = newDirRevisionsCache(
+                        engine,
+                        partitionIndex -> false,
+                        (dirNames, dirRevisions) -> {
+                            observeCalls.incrementAndGet();
+                            return true;
+                        }
+                );
+                final long memBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+                Assert.assertEquals(
+                        expected,
+                        noneMatching.getDiskSize(
+                                tableToken,
+                                txReader,
+                                ColumnType.TIMESTAMP,
+                                PartitionBy.DAY,
+                                path,
+                                scratch,
+                                SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER
+                        )
+                );
+                Assert.assertEquals(0, observeCalls.get());
+                Assert.assertEquals(memBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK));
+            }
+
+            // 2. Filter to two non-adjacent sealed partitions (indices 1 and 3: 2024-01-02 and 2024-01-04).
+            final ObjList<String> observedDirs = new ObjList<>();
+            final AtomicBoolean isReportingRevisions = new AtomicBoolean(false);
+            final AtomicLong rev2 = new AtomicLong();
+            final AtomicLong rev4 = new AtomicLong();
+            try (
+                    CairoEngine customEngine = newDirRevisionsEngine(
+                            ff,
+                            partitionIndex -> partitionIndex == 1 || partitionIndex == 3,
+                            (dirNames, dirRevisions) -> {
+                                observedDirs.clear();
+                                for (int i = 0, n = dirNames.size(); i < n; i++) {
+                                    observedDirs.add(dirNames.getQuick(i).toString());
+                                }
+                                if (!isReportingRevisions.get()) {
+                                    return false;
+                                }
+                                dirRevisions.clear();
+                                dirRevisions.ensureCapacity(dirNames.size());
+                                for (int i = 0, n = dirNames.size(); i < n; i++) {
+                                    final long rev = Utf8s.equalsAscii("2024-01-02", dirNames.getQuick(i))
+                                            ? rev2.get()
+                                            : rev4.get();
+                                    dirRevisions.add(rev);
+                                }
+                                return true;
+                            }
+                    );
+                    SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(customEngine)
+            ) {
+                // First settle with observeDirRevisions returning false.
+                assertDiskSize(customEngine, ctx, "x");
+                Assert.assertEquals(2, observedDirs.size());
+                Assert.assertTrue(observedDirs.contains("2024-01-02"));
+                Assert.assertTrue(observedDirs.contains("2024-01-04"));
+                advanceClock(WINDOW_MICROS);
+                assertDiskSize(customEngine, ctx, "x");
+                ff.clearWalks();
+                final long settledSize = assertDiskSize(customEngine, ctx, "x");
+                assertSealedWalks(ff);
+
+                // Enable revisions (still 0): stays cached with zero walks.
+                isReportingRevisions.set(true);
+                ff.clearWalks();
+                Assert.assertEquals(settledSize, assertDiskSize(customEngine, ctx, "x"));
+                assertSealedWalks(ff);
+
+                // Grow nested file under 2024-01-02 and bump only rev2 -> only 2024-01-02 is walked.
+                try (Path path = new Path()) {
+                    awaitFileTimeTick();
+                    growFile(tableDir(path, "x").concat("2024-01-02").concat("sub").concat("0"), 4096);
+                }
+                rev2.incrementAndGet();
+                ff.clearWalks();
+                final long afterRev2Size = assertDiskSize(customEngine, ctx, "x");
+                Assert.assertEquals(settledSize + 4096, afterRev2Size);
+                assertSealedWalks(ff, "2024-01-02");
+                advanceClock(WINDOW_MICROS);
+                assertDiskSize(customEngine, ctx, "x");
+
+                // Grow nested file under 2024-01-04 and bump only rev4 -> only 2024-01-04 is walked.
+                try (Path path = new Path()) {
+                    awaitFileTimeTick();
+                    growFile(tableDir(path, "x").concat("2024-01-04").concat("sub").concat("0"), 4096);
+                }
+                rev4.incrementAndGet();
+                ff.clearWalks();
+                final long afterRev4Size = assertDiskSize(customEngine, ctx, "x");
+                Assert.assertEquals(afterRev2Size + 4096, afterRev4Size);
+                assertSealedWalks(ff, "2024-01-04");
+            }
         });
     }
 
@@ -731,6 +826,175 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRepublishedLostTxnRebuildsCachedPartitionIndex() throws Exception {
+        for (boolean isRelease : new boolean[]{true, false}) {
+            assertMemoryLeak(() -> {
+                setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+                setProperty(PropertyKey.CAIRO_TABLE_STORAGE_CACHE_TTL, 600_000);
+                setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, 16_384);
+                final long day = 86_400_000_000L;
+                final long t0 = 1_704_067_200_000_000L;
+
+                execute("CREATE TABLE x (ts TIMESTAMP, sym SYMBOL, v LONG, c INT) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("INSERT INTO x SELECT timestamp_sequence(" + t0 + ", " + day + ") ts, ('s' || (x % 3))::SYMBOL sym, x v, x::INT c FROM long_sequence(5)");
+                execute("UPDATE x SET v = v + 1");
+                execute("UPDATE x SET c = c + 1");
+
+                final String dir;
+                try (Path path = new Path()) {
+                    dir = tableDir(path, "x").toString() + Files.SEPARATOR;
+                }
+                final byte[] cvBefore = java.nio.file.Files.readAllBytes(Paths.get(dir + TableUtils.COLUMN_VERSION_FILE_NAME));
+                // Keep a reader open so DROP PARTITION defers removing 2024-01-01 to the async purge job,
+                // matching a crash that loses the queued purge task and leaves the directory on disk.
+                try (TableReader ignore = engine.getReader("x")) {
+                    execute("ALTER TABLE x DROP PARTITION LIST '2024-01-01'");
+                }
+                engine.clear();
+
+                final byte[] cvAfter = java.nio.file.Files.readAllBytes(Paths.get(dir + TableUtils.COLUMN_VERSION_FILE_NAME));
+                Assert.assertFalse("DROP PARTITION must update _cv", Arrays.equals(cvBefore, cvAfter));
+                Assert.assertTrue(new File(dir + "2024-01-01").exists());
+                // Simulate a NOSYNC crash where _txn reached disk after DROP PARTITION while _cv stayed behind.
+                writeFile(dir + TableUtils.COLUMN_VERSION_FILE_NAME, cvBefore);
+
+                final CairoConfiguration roConfiguration = new DefaultTestCairoConfiguration(root) {
+                    @Override
+                    public boolean getAllowTableRegistrySharedWrite() {
+                        return false;
+                    }
+
+                    @Override
+                    public MillisecondClock getMillisecondClock() {
+                        return () -> defaultMicrosecondClock.getTicks() / 1000L;
+                    }
+
+                    @Override
+                    public boolean isReadOnlyInstance() {
+                        return true;
+                    }
+                };
+                try (
+                        CairoEngine restarted = new CairoEngine(configuration);
+                        SqlExecutionContext restartedCtx = TestUtils.createSqlExecutionCtx(restarted);
+                        CairoEngine roEngine = new CairoEngine(roConfiguration);
+                        SqlExecutionContext roCtx = TestUtils.createSqlExecutionCtx(roEngine)
+                ) {
+                    roEngine.reloadTableNames();
+                    final TableToken restartedToken = restarted.verifyTableName("x");
+                    final TableToken roToken = roEngine.verifyTableName("x");
+                    final TableDiskSizeCache restartedCache = restarted.getTableDiskSizeCache();
+                    final TableDiskSizeCache roCache = roEngine.getTableDiskSizeCache();
+
+                    // Prime both primary and read-only caches before writer open, while _txn holds the lost
+                    // 4-partition record.
+                    final long lostTxn = readTxn("x", TxReader::getTxn);
+                    final long lostColVersion = readTxn("x", TxReader::getColumnVersion);
+                    assertDiskSize(restarted, restartedCtx, "x");
+                    assertDiskSize(roEngine, roCtx, "x");
+                    Assert.assertEquals(4, restartedCache.getPartitionCount(restartedToken));
+                    Assert.assertEquals(4, roCache.getPartitionCount(roToken));
+
+                    TableWriter writer = restarted.getWriter(restartedToken, "test");
+                    try {
+                        // Writer open rolled back to the previous 5-partition record and republished it
+                        // under the same txn number with the previous column version.
+                        Assert.assertEquals(lostTxn, (long) readTxn("x", TxReader::getTxn));
+                        Assert.assertNotEquals(lostColVersion, (long) readTxn("x", TxReader::getColumnVersion));
+                        Assert.assertEquals(5, (int) readTxn("x", TxReader::getPartitionCount));
+
+                        // Primary was evicted on writer open; read-only still holds the lost 4-partition entry
+                        // until its next measurement detects the columnVersion change even though txn is unchanged.
+                        Assert.assertEquals(0, restartedCache.getTableCount());
+                        Assert.assertEquals(0, restartedCache.getSyncCount(restartedToken));
+                        Assert.assertEquals(4, roCache.getPartitionCount(roToken));
+                        Assert.assertEquals(1, roCache.getSyncCount(roToken));
+
+                        assertDiskSize(restarted, restartedCtx, "x");
+                        assertDiskSize(roEngine, roCtx, "x");
+                        Assert.assertEquals(5, restartedCache.getPartitionCount(restartedToken));
+                        Assert.assertEquals(1, restartedCache.getSyncCount(restartedToken));
+                        Assert.assertEquals(5, roCache.getPartitionCount(roToken));
+                        Assert.assertEquals(2, roCache.getSyncCount(roToken));
+
+                        // Settle both caches past the racy window so a misclassified last partition would
+                        // freeze its size.
+                        advanceClock(WINDOW_MICROS);
+                        assertDiskSize(restarted, restartedCtx, "x");
+                        assertDiskSize(roEngine, roCtx, "x");
+                        advanceClock(WINDOW_MICROS);
+                        final long sizeBeforeTrigger = assertDiskSize(restarted, restartedCtx, "x");
+                        Assert.assertEquals(sizeBeforeTrigger, assertDiskSize(roEngine, roCtx, "x"));
+
+                        if (isRelease) {
+                            // Releasing the idle writer truncates the pre-extended column files of 2024-01-05.
+                            writer.close();
+                            writer = null;
+                            restarted.releaseAllWriters();
+                        } else {
+                            // Uncommitted appends grow column files of 2024-01-05 in place without bumping _txn.
+                            for (int i = 0; i < 4_000; i++) {
+                                final TableWriter.Row row = writer.newRow(t0 + 4 * day + 1 + i);
+                                row.putSym(1, "s1");
+                                row.putLong(2, i);
+                                row.putInt(3, i);
+                                row.append();
+                            }
+                        }
+
+                        final long sizeAfterTrigger = assertDiskSize(restarted, restartedCtx, "x");
+                        Assert.assertNotEquals("trigger must change table directory size", sizeBeforeTrigger, sizeAfterTrigger);
+                        Assert.assertEquals(sizeAfterTrigger, assertDiskSize(roEngine, roCtx, "x"));
+                    } finally {
+                        if (writer != null) {
+                            writer.close();
+                        }
+                    }
+                    restarted.clear();
+                }
+
+                // Clean up before the next loop iteration.
+                execute("DROP TABLE x");
+            });
+        }
+    }
+
+    @Test
+    public void testSkipsPartitionResyncWhenTxnUnchanged() throws Exception {
+        assertMemoryLeak(() -> {
+            createThreeDayTable(false, false);
+            engine.releaseAllWriters();
+            final TableDiskSizeCache cache = engine.getTableDiskSizeCache();
+            final TableToken tt = token("x");
+
+            Assert.assertEquals(0, cache.getSyncCount(tt));
+            assertDiskSize("x");
+            Assert.assertEquals(1, cache.getSyncCount(tt));
+
+            // Repeated measurements without a commit must skip re-indexing _txn.
+            assertDiskSize("x");
+            Assert.assertEquals(1, cache.getSyncCount(tt));
+            advanceClock(WINDOW_MICROS);
+            assertDiskSize("x");
+            assertDiskSize("x");
+            Assert.assertEquals(1, cache.getSyncCount(tt));
+
+            // A commit bumps _txn and triggers exactly one re-sync.
+            execute("INSERT INTO x VALUES ('2024-01-03T12:00:00.000000Z', 42, 'new')");
+            engine.releaseAllWriters();
+            assertDiskSize("x");
+            Assert.assertEquals(2, cache.getSyncCount(tt));
+            assertDiskSize("x");
+            Assert.assertEquals(2, cache.getSyncCount(tt));
+
+            cache.evict(tt);
+            Assert.assertEquals(0, cache.getSyncCount(tt));
+            assertDiskSize("x");
+            Assert.assertEquals(1, cache.getSyncCount(tt));
+        });
+    }
+
+    @Test
     public void testSkipsSealedDirNamesAllocationWithoutDirRevisions() throws Exception {
         assertMemoryLeak(() -> {
             createDailyTable("x", false);
@@ -745,9 +1009,7 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
                 expectedSize = Files.getDirSize(tableDir(path, "x"));
                 TableUtils.setTxReaderPath(txReader, tableDir(path, "x"), ColumnType.TIMESTAMP, PartitionBy.DAY);
                 TableUtils.safeReadTxn(txReader, configuration.getMillisecondClock(), configuration.getSpinLockTimeout());
-
-                final long memBeforeGetDiskSize = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
-                final long actualSize = engine.getTableDiskSizeCache().getDiskSize(
+                final ToLongFunction<TableDiskSizeCache> measure = cache -> cache.getDiskSize(
                         tableToken,
                         txReader,
                         ColumnType.TIMESTAMP,
@@ -756,7 +1018,9 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
                         scratch,
                         SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER
                 );
-                Assert.assertEquals(expectedSize, actualSize);
+
+                final long memBeforeGetDiskSize = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+                Assert.assertEquals(expectedSize, measure.applyAsLong(engine.getTableDiskSizeCache()));
                 // Default TableDiskSizeCache has no dir revisions, so sealedDirNames stays closed
                 // and adds zero NATIVE_DIRECT_UTF8_SINK memory beyond dirNames.
                 Assert.assertEquals(memBeforeGetDiskSize, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK));
@@ -775,50 +1039,21 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
                         return true;
                     }
                 };
-                Assert.assertEquals(expectedSize, disabledCache.getDiskSize(
-                        tableToken,
-                        txReader,
-                        ColumnType.TIMESTAMP,
-                        PartitionBy.DAY,
-                        path,
-                        scratch,
-                        SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER
-                ));
+                Assert.assertEquals(expectedSize, measure.applyAsLong(disabledCache));
                 Assert.assertEquals(0, skippedObserveCalls.get());
                 Assert.assertEquals(memBeforeGetDiskSize, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK));
 
                 // A subclass returning true from hasDirRevisions allocates sealedDirNames once,
                 // invokes observeDirRevisions with only sealed partitions, and reuses the buffer on later calls.
                 final ObjList<String> observedDirs = new ObjList<>();
-                final TableDiskSizeCache enabledCache = new TableDiskSizeCache(engine) {
-                    @Override
-                    protected boolean hasDirRevisions(@NotNull TableToken token, @NotNull TxReader reader) {
-                        return true;
+                final TableDiskSizeCache enabledCache = newDirRevisionsCache(engine, (dirNames, dirRevisions) -> {
+                    observedDirs.clear();
+                    for (int i = 0, n = dirNames.size(); i < n; i++) {
+                        observedDirs.add(dirNames.getQuick(i).toString());
                     }
-
-                    @Override
-                    protected boolean observeDirRevisions(
-                            @NotNull TableToken token,
-                            @NotNull TxReader reader,
-                            @NotNull DirectUtf8StringList dirNames,
-                            @NotNull DirectLongList dirRevisions
-                    ) {
-                        observedDirs.clear();
-                        for (int i = 0, n = dirNames.size(); i < n; i++) {
-                            observedDirs.add(dirNames.getQuick(i).toString());
-                        }
-                        return super.observeDirRevisions(token, reader, dirNames, dirRevisions);
-                    }
-                };
-                Assert.assertEquals(expectedSize, enabledCache.getDiskSize(
-                        tableToken,
-                        txReader,
-                        ColumnType.TIMESTAMP,
-                        PartitionBy.DAY,
-                        path,
-                        scratch,
-                        SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER
-                ));
+                    return false;
+                });
+                Assert.assertEquals(expectedSize, measure.applyAsLong(enabledCache));
                 final long memAfterEnabled = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
                 Assert.assertTrue(memAfterEnabled > memBeforeGetDiskSize);
                 Assert.assertEquals(4, observedDirs.size());
@@ -827,15 +1062,7 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
                 }
 
                 // Second call reuses the already-open sealedDirNames buffer via clear() with no extra allocation.
-                Assert.assertEquals(expectedSize, enabledCache.getDiskSize(
-                        tableToken,
-                        txReader,
-                        ColumnType.TIMESTAMP,
-                        PartitionBy.DAY,
-                        path,
-                        scratch,
-                        SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER
-                ));
+                Assert.assertEquals(expectedSize, measure.applyAsLong(enabledCache));
                 Assert.assertEquals(memAfterEnabled, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK));
                 Assert.assertEquals(4, observedDirs.size());
             }
@@ -852,42 +1079,13 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             execute("INSERT INTO np SELECT timestamp_sequence('2024-01-01', 1_000_000L), x FROM long_sequence(10)");
             engine.releaseAllWriters();
 
-            final CairoConfiguration customConfig = new DefaultTestCairoConfiguration(root) {
-                @Override
-                public FilesFacade getFilesFacade() {
-                    return ff;
-                }
-
-                @Override
-                public MillisecondClock getMillisecondClock() {
-                    return () -> defaultMicrosecondClock.getTicks() / 1000L;
-                }
-            };
             try (
-                    CairoEngine customEngine = new CairoEngine(customConfig) {
-                        @Override
-                        protected @NotNull TableDiskSizeCache createTableDiskSizeCache() {
-                            return new TableDiskSizeCache(this) {
-                                @Override
-                                protected boolean hasDirRevisions(@NotNull TableToken tableToken, @NotNull TxReader txReader) {
-                                    return true;
-                                }
-
-                                @Override
-                                protected boolean observeDirRevisions(
-                                        @NotNull TableToken tableToken,
-                                        @NotNull TxReader txReader,
-                                        @NotNull DirectUtf8StringList dirNames,
-                                        @NotNull DirectLongList dirRevisions
-                                ) {
-                                    for (int i = 0, n = dirNames.size(); i < n; i++) {
-                                        observedRevisionDirs.add(dirNames.getQuick(i).toString());
-                                    }
-                                    return false;
-                                }
-                            };
+                    CairoEngine customEngine = newDirRevisionsEngine(ff, (dirNames, dirRevisions) -> {
+                        for (int i = 0, n = dirNames.size(); i < n; i++) {
+                            observedRevisionDirs.add(dirNames.getQuick(i).toString());
                         }
-                    };
+                        return false;
+                    });
                     SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(customEngine)
             ) {
                 ff.clearStats();
@@ -926,50 +1124,19 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             try (Path path = new Path()) {
                 growFile(tableDir(path, "x").concat("2024-01-02").concat("sub").concat("0"), 4096);
             }
-            final CairoConfiguration customConfig = new DefaultTestCairoConfiguration(root) {
-                @Override
-                public FilesFacade getFilesFacade() {
-                    return ff;
-                }
-
-                @Override
-                public MillisecondClock getMillisecondClock() {
-                    return () -> defaultMicrosecondClock.getTicks() / 1000L;
-                }
-            };
             try (
-                    CairoEngine customEngine = new CairoEngine(customConfig) {
-                        @Override
-                        protected @NotNull TableDiskSizeCache createTableDiskSizeCache() {
-                            return new TableDiskSizeCache(this) {
-                                @Override
-                                protected boolean hasDirRevisions(@NotNull TableToken tableToken, @NotNull TxReader txReader) {
-                                    return true;
-                                }
-
-                                @Override
-                                protected boolean observeDirRevisions(
-                                        @NotNull TableToken tableToken,
-                                        @NotNull TxReader txReader,
-                                        @NotNull DirectUtf8StringList dirNames,
-                                        @NotNull DirectLongList dirRevisions
-                                ) {
-                                    final int n = dirNames.size();
-                                    dirRevisions.clear();
-                                    if (dirRevisions.getCapacity() < n) {
-                                        dirRevisions.setCapacity(n);
-                                    }
-                                    for (int i = 0; i < n; i++) {
-                                        final long rev = Utf8s.equalsAscii("2024-01-02", dirNames.getQuick(i))
-                                                ? partition2Rev.get()
-                                                : 0;
-                                        dirRevisions.add(rev);
-                                    }
-                                    return true;
-                                }
-                            };
+                    CairoEngine customEngine = newDirRevisionsEngine(ff, (dirNames, dirRevisions) -> {
+                        final int n = dirNames.size();
+                        dirRevisions.clear();
+                        dirRevisions.ensureCapacity(n);
+                        for (int i = 0; i < n; i++) {
+                            final long rev = Utf8s.equalsAscii("2024-01-02", dirNames.getQuick(i))
+                                    ? partition2Rev.get()
+                                    : 0;
+                            dirRevisions.add(rev);
                         }
-                    };
+                        return true;
+                    });
                     SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(customEngine)
             ) {
                 assertDiskSize(customEngine, ctx, "x");
@@ -1258,6 +1425,93 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
         }
     }
 
+    // Measures x while the action runs at the call's second directory time read, checks that a call after the
+    // action reports the exact size of x, and returns what the interrupted outer call reported.
+    private static long measureWithActionAtSecondStat(CacheFilesFacade ff, TestUtils.LeakProneCode action) throws Exception {
+        ff.clearStats();
+        ff.clearWalks();
+        ff.onNthLastModified(2, () -> {
+            action.run();
+            engine.releaseAllWriters();
+            try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine)) {
+                assertDiskSize(engine, ctx, "x");
+            }
+            ff.clearWalks();
+        });
+        final long reported = measureDiskSize("x");
+        ff.assertFired();
+        return reported;
+    }
+
+    private static TableDiskSizeCache newDirRevisionsCache(
+            CairoEngine cairoEngine,
+            BiPredicate<DirectUtf8StringList, DirectLongList> observer
+    ) {
+        return newDirRevisionsCache(cairoEngine, null, observer);
+    }
+
+    private static TableDiskSizeCache newDirRevisionsCache(
+            CairoEngine cairoEngine,
+            IntPredicate partitionFilter,
+            BiPredicate<DirectUtf8StringList, DirectLongList> observer
+    ) {
+        return new TableDiskSizeCache(cairoEngine) {
+            @Override
+            protected boolean hasDirRevisions(@NotNull TableToken tableToken, @NotNull TxReader txReader) {
+                return true;
+            }
+
+            @Override
+            protected boolean hasPartitionDirRevision(@NotNull TxReader txReader, int partitionIndex) {
+                return partitionFilter == null
+                        ? super.hasPartitionDirRevision(txReader, partitionIndex)
+                        : partitionFilter.test(partitionIndex);
+            }
+
+            @Override
+            protected boolean observeDirRevisions(
+                    @NotNull TableToken tableToken,
+                    @NotNull TxReader txReader,
+                    @NotNull DirectUtf8StringList dirNames,
+                    @NotNull DirectLongList dirRevisions
+            ) {
+                return observer.test(dirNames, dirRevisions)
+                        || super.observeDirRevisions(tableToken, txReader, dirNames, dirRevisions);
+            }
+        };
+    }
+
+    private static CairoEngine newDirRevisionsEngine(
+            FilesFacade ff,
+            BiPredicate<DirectUtf8StringList, DirectLongList> observer
+    ) {
+        return newDirRevisionsEngine(ff, null, observer);
+    }
+
+    private static CairoEngine newDirRevisionsEngine(
+            FilesFacade ff,
+            IntPredicate partitionFilter,
+            BiPredicate<DirectUtf8StringList, DirectLongList> observer
+    ) {
+        final CairoConfiguration customConfig = new DefaultTestCairoConfiguration(root) {
+            @Override
+            public FilesFacade getFilesFacade() {
+                return ff;
+            }
+
+            @Override
+            public MillisecondClock getMillisecondClock() {
+                return () -> defaultMicrosecondClock.getTicks() / 1000L;
+            }
+        };
+        return new CairoEngine(customConfig) {
+            @Override
+            protected @NotNull TableDiskSizeCache createTableDiskSizeCache() {
+                return newDirRevisionsCache(this, partitionFilter, observer);
+            }
+        };
+    }
+
     private static String partitionList(String... partitions) {
         return "'" + String.join("', '", partitions) + "'";
     }
@@ -1324,6 +1578,14 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             update.accept(writer);
             writer.finishPartitionSizeUpdate();
             writer.commit(new ObjList<>());
+        }
+    }
+
+    private static void writeFile(String path, byte[] image) throws IOException {
+        try (RandomAccessFile file = new RandomAccessFile(path, "rw")) {
+            file.setLength(image.length);
+            file.seek(0);
+            file.write(image);
         }
     }
 
