@@ -366,6 +366,7 @@ public class BooleanFilterReordererTest extends AbstractCairoTest {
                     {"s ILIKE '%MIDDLE%'", "filter: (0<id and s ilike %middle%)"},
                     {"s ILIKE '%SUFFIX'", "filter: (0<id and s ilike %suffix)"},
                     {"s ILIKE 'PREFIX%'", "filter: (0<id and s ilike prefix%)"},
+                    {"v1 LIKE '%a%'", "filter: (0<id and v1 like %a%)"},
                     {"v1 LIKE '%abcdefghij%'", "filter: (0<id and v1 like %abcdefghij%)"},
                     {"v1 ILIKE '%MIDDLE%'", "filter: (0<id and v1 ilike %middle%)"},
                     {"v1 ILIKE '%SUFFIX'", "filter: (0<id and v1 ilike %suffix)"},
@@ -382,6 +383,22 @@ public class BooleanFilterReordererTest extends AbstractCairoTest {
                                 1
                                 """);
             }
+
+            // EqVarcharStrFunctionFactory.Func and EmptyCheckFunc report COMPLEXITY_STRING_EQ:
+            // they sort after `id > 0` and before `LIKE '%...%'`.
+            assertQuery("SELECT id FROM t WHERE v1 = s AND id > 0")
+                    .noLeakCheck()
+                    .withPlanContaining("filter: (0<id and s=v1)")
+                    .returns("""
+                            id
+                            """);
+            assertQuery("SELECT id FROM t WHERE v1 LIKE '%a%' AND v1 <> '' AND id > 0")
+                    .noLeakCheck()
+                    .withPlanContaining("filter: (0<id and v1!='' and v1 like %a%)")
+                    .returns("""
+                            id
+                            1
+                            """);
 
             // Expensive NegatableBooleanFunction (complexity >= COMPLEXITY_STRING_OP) puts positive before negated in AND.
             assertQuery(

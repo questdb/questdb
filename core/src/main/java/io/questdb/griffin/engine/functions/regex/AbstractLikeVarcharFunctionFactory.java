@@ -120,6 +120,9 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
                                 }
                             } else {
                                 Utf8String u8subPattern = new Utf8String(subPattern);
+                                if (u8subPattern.size() == 1) {
+                                    return new ConstContainsByteVarcharFunction(value, u8subPattern);
+                                }
                                 if (u8subPattern.size() <= ConstContainsSwarVarcharFunction.MAX_SIZE) {
                                     return new ConstContainsSwarVarcharFunction(value, u8subPattern);
                                 }
@@ -158,8 +161,76 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
     protected abstract boolean isCaseInsensitive();
 
     /**
+     * Specialized SWAR contains function for single-byte patterns.
+     */
+    private static class ConstContainsByteVarcharFunction extends BooleanFunction implements UnaryFunction {
+        private final Utf8Sequence pattern; // only used in toPlan
+        private final byte searchByte;
+        private final long searchWord;
+        private final Function value;
+
+        public ConstContainsByteVarcharFunction(Function value, Utf8Sequence pattern) {
+            assert pattern.size() == 1;
+            this.value = value;
+            this.pattern = pattern;
+            this.searchByte = pattern.byteAt(0);
+            this.searchWord = SwarUtils.broadcast(searchByte);
+        }
+
+        @Override
+        public Function getArg() {
+            return value;
+        }
+
+        @Override
+        public boolean getBool(Record rec) {
+            final Utf8Sequence us = value.getVarcharA(rec);
+            if (us == null) {
+                return false;
+            }
+            final int size = us.size();
+            if (size == 0) {
+                return false;
+            }
+            if (size < 8) {
+                return containsShort(us, size);
+            }
+            final int lastStart = size - 8;
+            for (int i = 0; i < lastStart; i += 8) {
+                if (SwarUtils.markZeroBytes(us.longAt(i) ^ searchWord) != 0) {
+                    return true;
+                }
+            }
+            return SwarUtils.markZeroBytes(us.longAt(lastStart) ^ searchWord) != 0;
+        }
+
+        @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_STRING_OP, UnaryFunction.super.getComplexity());
+        }
+
+        @Override
+        public void toPlan(PlanSink sink) {
+            sink.val(value);
+            sink.val(" like ");
+            sink.val('%');
+            sink.val(pattern);
+            sink.val('%');
+        }
+
+        private boolean containsShort(Utf8Sequence us, int size) {
+            for (int i = 0; i < size; i++) {
+                if (us.byteAt(i) == searchByte) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    /**
      * Optimized variant of {@link ConstContainsVarcharFunction} with SWAR-based contains implementation.
-     * Works only for patterns up to 8 bytes in size.
+     * Works only for patterns between 2 and 8 bytes in size.
      */
     private static class ConstContainsSwarVarcharFunction extends BooleanFunction implements UnaryFunction {
         // Approximate byte frequency weights (0 = rarest, 255 = most common) for choosing
@@ -243,7 +314,7 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
         }
 
         public ConstContainsSwarVarcharFunction(Function value, Utf8Sequence pattern) {
-            assert pattern.size() > 0 && pattern.size() <= MAX_SIZE;
+            assert pattern.size() > 1 && pattern.size() <= MAX_SIZE;
             this.value = value;
             this.patternSize = pattern.size();
             this.patternMask = patternSize == MAX_SIZE ? -1L : (1L << 8 * pattern.size()) - 1L;
@@ -281,41 +352,26 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
             if (size < patternSize) {
                 return false;
             }
-
             if (size < 8) {
-                for (int start = 0, limit = size - patternSize; start <= limit; start++) {
-                    if (us.byteAt(start + anchorIdx) == anchorByte
-                            && (patternSize == 1 || tailWord(us, start) == patternWord)) {
-                        return true;
-                    }
-                }
-                return false;
+                return containsShort(us, size);
             }
-
             final int lastStart = size - 8;
             final int maxAnchorPos = size - patternSize + anchorIdx;
             int i = anchorIdx;
             for (final int mainLimit = maxAnchorPos - 7; i <= mainLimit; i += 8) {
-                final long zeroBytesWord = SwarUtils.markZeroBytes(us.longAt(i) ^ searchWord);
-                if (zeroBytesWord != 0) {
-                    if (patternSize == 1 || verifyMatches(us, zeroBytesWord, i, lastStart)) {
+                long zeroBytesWord = SwarUtils.markZeroBytes(us.longAt(i) ^ searchWord);
+                while (zeroBytesWord != 0) {
+                    final int start = i + SwarUtils.indexOfFirstMarkedByte(zeroBytesWord) - anchorIdx;
+                    final long word = start <= lastStart
+                            ? us.longAt(start)
+                            : us.longAt(lastStart) >>> ((start - lastStart) << 3);
+                    if ((word & patternMask) == patternWord) {
                         return true;
                     }
+                    zeroBytesWord &= zeroBytesWord - 1;
                 }
             }
-
-            if (i <= maxAnchorPos) {
-                if (patternSize == 1) {
-                    return SwarUtils.markZeroBytes(us.longAt(lastStart) ^ searchWord) != 0;
-                }
-                final int base = Math.min(i, lastStart);
-                final int loShift = (i - base) << 3;
-                final int hiShift = (7 - (maxAnchorPos - base)) << 3;
-                final long laneMask = (-1L << loShift) & (-1L >>> hiShift);
-                final long zeroBytesWord = SwarUtils.markZeroBytes(us.longAt(base) ^ searchWord) & laneMask;
-                return zeroBytesWord != 0 && verifyMatches(us, zeroBytesWord, base, lastStart);
-            }
-            return false;
+            return i <= maxAnchorPos && containsTail(us, i, maxAnchorPos, lastStart);
         }
 
         @Override
@@ -332,18 +388,28 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
             sink.val('%');
         }
 
-        private long tailWord(Utf8Sequence us, int i) {
-            long tailWord = 0;
-            for (int j = 0; j < patternSize; j++) {
-                tailWord |= (us.byteAt(i + j) & 0xffL) << (8 * j);
+        private boolean containsShort(Utf8Sequence us, int size) {
+            for (int anchorPos = anchorIdx, limit = size - patternSize + anchorIdx; anchorPos <= limit; anchorPos++) {
+                if (us.byteAt(anchorPos) == anchorByte) {
+                    long word = 0;
+                    final int start = anchorPos - anchorIdx;
+                    for (int j = 0; j < patternSize; j++) {
+                        word |= (us.byteAt(start + j) & 0xffL) << (j << 3);
+                    }
+                    if (word == patternWord) {
+                        return true;
+                    }
+                }
             }
-            return tailWord;
+            return false;
         }
 
-        private boolean verifyMatches(Utf8Sequence us, long zeroBytesWord, int base, int lastStart) {
-            do {
-                final int pos = SwarUtils.indexOfFirstMarkedByte(zeroBytesWord);
-                final int start = base + pos - anchorIdx;
+        private boolean containsTail(Utf8Sequence us, int i, int maxAnchorPos, int lastStart) {
+            final int base = Math.min(i, lastStart);
+            final long laneMask = (-1L << ((i - base) << 3)) & (-1L >>> ((7 - (maxAnchorPos - base)) << 3));
+            long zeroBytesWord = SwarUtils.markZeroBytes(us.longAt(base) ^ searchWord) & laneMask;
+            while (zeroBytesWord != 0) {
+                final int start = base + SwarUtils.indexOfFirstMarkedByte(zeroBytesWord) - anchorIdx;
                 final long word = start <= lastStart
                         ? us.longAt(start)
                         : us.longAt(lastStart) >>> ((start - lastStart) << 3);
@@ -351,7 +417,7 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
                     return true;
                 }
                 zeroBytesWord &= zeroBytesWord - 1;
-            } while (zeroBytesWord != 0);
+            }
             return false;
         }
     }

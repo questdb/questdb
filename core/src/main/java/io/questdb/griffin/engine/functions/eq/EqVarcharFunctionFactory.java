@@ -85,6 +85,9 @@ public class EqVarcharFunctionFactory implements FunctionFactory {
         if (constValue == null) {
             return new NullCheckFunc(varFunc);
         }
+        if (constValue.size() == 0) {
+            return new EmptyCheckFunc(varFunc);
+        }
         return new ConstCheckFunc(varFunc, constValue);
     }
 
@@ -122,6 +125,38 @@ public class EqVarcharFunctionFactory implements FunctionFactory {
                 sink.val('!');
             }
             sink.val("='").val(constant).val('\'');
+        }
+    }
+
+    static class EmptyCheckFunc extends NegatableBooleanFunction implements UnaryFunction {
+        private final Function arg;
+
+        EmptyCheckFunc(Function arg) {
+            this.arg = arg;
+        }
+
+        @Override
+        public Function getArg() {
+            return arg;
+        }
+
+        @Override
+        public boolean getBool(Record rec) {
+            return negated != (arg.getVarcharSize(rec) == 0);
+        }
+
+        @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_STRING_EQ, UnaryFunction.super.getComplexity());
+        }
+
+        @Override
+        public void toPlan(PlanSink sink) {
+            sink.val(arg);
+            if (negated) {
+                sink.val('!');
+            }
+            sink.val("=''");
         }
     }
 
