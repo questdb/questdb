@@ -184,6 +184,14 @@ public interface TableWriterAPI extends Closeable {
     void rollback();
 
     /**
+     * When write buffering is enabled on this writer, controls whether {@link #commit()} waits for
+     * the flush that publishes the handed-off rows (so {@link #getLastSeqTxn()} reflects that flush
+     * immediately, e.g. for durable-ack QWP connections). Writers without write buffering ignore this.
+     */
+    default void setAwaitBufferedCommit(boolean await) {
+    }
+
+    /**
      * Enables transaction-budget-aware retries for a producer whose existing
      * contract permits independent intermediate commits. Call only with no
      * uncommitted rows. Writers without adaptive batching ignore this hint.
@@ -197,6 +205,13 @@ public interface TableWriterAPI extends Closeable {
      * The default preserves existing writers' behavior. Equal timestamps are valid.
      */
     default void setBatchOrdered(boolean isOrdered) {
+    }
+
+    /**
+     * Enables opt-in write buffering for protocol ingestion writers (QWP, ILP) when the server
+     * enables it. Call only with no uncommitted rows. Writers without write buffering ignore this.
+     */
+    default void setWriteBuffered(boolean buffered) {
     }
 
     /**

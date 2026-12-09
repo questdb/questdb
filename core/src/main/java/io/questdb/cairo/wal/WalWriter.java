@@ -173,7 +173,9 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     // Wall-clock micros of the oldest pending commit. The flush fires once now - pendingSinceMicros >= W.
     private long pendingSinceMicros = -1L;
     private TableWriterAPI deltaWriter;
+    private boolean awaitBufferedCommit;
     private boolean deltaHandoffAllowed = true;
+    private boolean writeBuffered;
     private boolean isCommitRoleFenced;
     // The uncommitted row count the prepared record covers, see prepareCommit().
     private long preparedRowCount;
@@ -1019,7 +1021,9 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             abandonPreparedCommit();
         }
         deltaWriter = Misc.free(deltaWriter);
+        awaitBufferedCommit = false;
         deltaHandoffAllowed = true;
+        writeBuffered = false;
         // If distressed, no need to rollback, WalWriter will not be used any more.
         if (isDistressed()) {
             // A distressed writer is discarded, but the batch it already sequenced still needs its flush, or
@@ -1110,8 +1114,24 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         }
     }
 
+    @Override
+    public void setAwaitBufferedCommit(boolean await) {
+        awaitBufferedCommit = await;
+        if (deltaWriter != null) {
+            deltaWriter.setAwaitBufferedCommit(await);
+        }
+    }
+
     public void setDeltaHandoffAllowed(boolean allowed) {
         deltaHandoffAllowed = allowed;
+    }
+
+    @Override
+    public void setWriteBuffered(boolean buffered) {
+        writeBuffered = buffered;
+        if (deltaWriter != null) {
+            deltaWriter.setWriteBuffered(buffered);
+        }
     }
 
     @TestOnly
@@ -3205,6 +3225,12 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         applyMetadataChangeLog(Long.MAX_VALUE);
         TableWriterAPI destination = engine.getTableWriterAPI(engine.getUpdatedTableToken(tableToken), "WAL to Delta handoff");
         try {
+            if (writeBuffered) {
+                destination.setWriteBuffered(true);
+            }
+            if (awaitBufferedCommit) {
+                destination.setAwaitBufferedCommit(true);
+            }
             if (inTransaction()) {
                 final GenericRecordMetadata sourceMetadata = GenericRecordMetadata.copyDense(metadata);
                 try (WalFrameMemory frame = new WalFrameMemory(); NativeFrameBatchAppender appender = new NativeFrameBatchAppender()) {
