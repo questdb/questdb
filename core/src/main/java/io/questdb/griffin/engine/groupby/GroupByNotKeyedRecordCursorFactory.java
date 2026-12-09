@@ -276,11 +276,12 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
 
         @Override
         public void close() {
-            Function.cursorClosed(groupByFunctions);
-            Misc.clearObjList(groupByFunctions);
+            Throwable failure = Misc.clearObjListBestEffort(null, groupByFunctions);
+            failure = Function.cursorClosedBestEffort(failure, groupByFunctions);
             if (primaryCursor.handover.release(this)) {
-                primaryCursor.close();
+                failure = Misc.freeBestEffort(failure, primaryCursor);
             }
+            CairoException.rethrowCleanupFailure(failure);
         }
 
         @Override
@@ -388,8 +389,9 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
             handover.clear();
             baseCursor = Misc.free(baseCursor);
             Misc.free(allocator);
-            Function.cursorClosed(groupByFunctions);
             Misc.clearObjList(groupByFunctions);
+            // the factory's _close() frees and nulls the functions before it closes this cursor
+            CairoException.rethrowCleanupFailure(Function.cursorClosedBestEffort(null, groupByFunctions));
         }
 
         public boolean earlyExit() {

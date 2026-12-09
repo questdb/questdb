@@ -56,8 +56,10 @@ class LatestByValueIndexedFilteredRecordCursor extends AbstractLatestByValueReco
 
     @Override
     public void close() {
-        filter.cursorClosed();
         super.close();
+        if (filter != null) {
+            filter.cursorClosed();
+        }
     }
 
     @Override

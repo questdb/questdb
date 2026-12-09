@@ -85,6 +85,8 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
     private final ObjList<DirectLongLongSortedList> perWorkerLongTopKLists;
     private final ObjList<RecordSink> perWorkerMapSinks;
     private final GroupByShardingContext shardingCtx;
+    // True from init() until clear() releases what the functions' init() built
+    private boolean isFunctionsInitialized;
     // Per-query native memory tracker captured from SqlExecutionContext on init.
     // Null when no per-query limit applies. Workers and operator code feed it to
     // tracker-aware Unsafe overloads to charge allocations to the active workload.
@@ -222,10 +224,16 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
 
     @Override
     public void clear() {
-        Throwable failure = Function.cursorClosed(null, ownerKeyFunctions);
-        failure = Function.cursorClosed(failure, ownerGroupByFunctions);
-        failure = PerWorkerFunctionList.cursorClosedPerWorker(failure, perWorkerKeyFunctions);
-        failure = PerWorkerFunctionList.cursorClosedPerWorker(failure, perWorkerGroupByFunctions);
+        Throwable cleanupFailure = null;
+        if (isFunctionsInitialized) {
+            isFunctionsInitialized = false;
+            // The page frame sequence clears the atom only once no task runs, so no worker still
+            // reads a function copy here.
+            cleanupFailure = Function.cursorClosed(null, ownerKeyFunctions);
+            cleanupFailure = Function.cursorClosed(cleanupFailure, ownerGroupByFunctions);
+            cleanupFailure = PerWorkerFunctionList.cursorClosedPerWorker(cleanupFailure, perWorkerKeyFunctions);
+            cleanupFailure = PerWorkerFunctionList.cursorClosedPerWorker(cleanupFailure, perWorkerGroupByFunctions);
+        }
         shardingCtx.clear();
         Misc.clearObjList(ownerGroupByFunctions);
         if (perWorkerGroupByFunctions != null) {
@@ -239,9 +247,9 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
         Misc.clearObjList(perWorkerLongTopKLists);
         Misc.free(ownerBatchList);
         Misc.freeObjListAndKeepObjects(perWorkerBatchLists);
-        filterCtx.clear();
         memoryTracker = null;
-        CairoException.rethrowCleanupFailure(failure);
+        cleanupFailure = Misc.clearBestEffort(cleanupFailure, filterCtx);
+        CairoException.rethrowCleanupFailure(cleanupFailure);
     }
 
     @Override
@@ -396,6 +404,9 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
         memoryTracker = executionContext.getMemoryTracker();
         filterCtx.initFilters(symbolTableSource, executionContext);
 
+        // set before the calls, so the next clear() also releases the functions that a failed init()
+        // left initialized
+        isFunctionsInitialized = true;
         if (ownerKeyFunctions != null) {
             Function.init(ownerKeyFunctions, symbolTableSource, executionContext, null);
         }

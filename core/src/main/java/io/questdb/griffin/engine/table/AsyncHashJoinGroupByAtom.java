@@ -327,6 +327,7 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
                 failure = th;
             }
         }
+        // filterContext.clear() and buildFilterContext.clear() below release their own filters
         if (isBuildFiltersInitialized) {
             isBuildFiltersInitialized = false;
             failure = buildOnFilter.cursorClosed(failure);

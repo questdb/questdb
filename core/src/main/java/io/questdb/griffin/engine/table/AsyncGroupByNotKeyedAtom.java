@@ -74,6 +74,8 @@ public class AsyncGroupByNotKeyedAtom implements StatefulAtom, PerWorkerLockOwne
     private final ObjList<ObjList<GroupByFunction>> perWorkerGroupByFunctions;
     private final PerWorkerLocks perWorkerLocks;
     private final ObjList<SimpleMapValue> perWorkerMapValues;
+    // True from init() until clear() releases what the functions' init() built
+    private boolean isFunctionsInitialized;
     // Per-query native memory tracker captured from SqlExecutionContext on init.
     // Null when no per-query limit applies. Workers and operator code feed it to
     // tracker-aware Unsafe overloads to charge allocations to the active workload.
@@ -157,8 +159,14 @@ public class AsyncGroupByNotKeyedAtom implements StatefulAtom, PerWorkerLockOwne
             ownerFunctionUpdater.updateEmpty(value);
             value.setNew(true);
         }
-        Throwable failure = Function.cursorClosed(null, ownerGroupByFunctions);
-        failure = PerWorkerFunctionList.cursorClosedPerWorker(failure, perWorkerGroupByFunctions);
+        Throwable cleanupFailure = null;
+        if (isFunctionsInitialized) {
+            isFunctionsInitialized = false;
+            // The page frame sequence clears the atom only once no task runs, so no worker still
+            // reads a function copy here.
+            cleanupFailure = Function.cursorClosed(null, ownerGroupByFunctions);
+            cleanupFailure = PerWorkerFunctionList.cursorClosedPerWorker(cleanupFailure, perWorkerGroupByFunctions);
+        }
         if (perWorkerGroupByFunctions != null) {
             for (int i = 0, n = perWorkerGroupByFunctions.size(); i < n; i++) {
                 PerWorkerFunctionList.clear(perWorkerGroupByFunctions.getQuick(i));
@@ -166,9 +174,9 @@ public class AsyncGroupByNotKeyedAtom implements StatefulAtom, PerWorkerLockOwne
         }
         Misc.clear(ownerAllocator);
         Misc.clearObjList(perWorkerAllocators);
-        filterCtx.clear();
         memoryTracker = null;
-        CairoException.rethrowCleanupFailure(failure);
+        cleanupFailure = Misc.clearBestEffort(cleanupFailure, filterCtx);
+        CairoException.rethrowCleanupFailure(cleanupFailure);
     }
 
     @Override
@@ -255,6 +263,9 @@ public class AsyncGroupByNotKeyedAtom implements StatefulAtom, PerWorkerLockOwne
         memoryTracker = executionContext.getMemoryTracker();
         filterCtx.initFilters(symbolTableSource, executionContext);
 
+        // set before the calls, so the next clear() also releases the functions that a failed init()
+        // left initialized
+        isFunctionsInitialized = true;
         // The owner group by functions initialize here, once per query execution; the cursor does
         // not re-initialize them. Donate the initialized owner state to the aligned per-worker
         // clones before they initialize. Stateful functions inside aggregate arguments, such as

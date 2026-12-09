@@ -459,21 +459,14 @@ public class WindowJoinFastRecordCursorFactory extends AbstractRecordCursorFacto
         return addSaturating(windowTimestampHi, indexLookaheadMargin);
     }
 
-    /**
-     * Releases what THIS constructor adopted, and only that.
-     * <p>
-     * The base factories and the join metadata belong to {@code SqlCodeGenerator} until the
-     * constructor returns - the contract the async siblings already honour, and the one the
-     * generator's own catch implements (it frees master, slave and the join metadata itself).
-     * Calling {@link #close()} here instead released them a second time. That is a no-op for an
-     * {@link io.questdb.cairo.AbstractRecordCursorFactory}, whose {@code close()} is flag-guarded,
-     * but not for a factory implementing {@code RecordCursorFactory} directly: for instance
-     * {@code CoveringIndexRecordCursorFactory.close()} frees its partition-frame factory and its
-     * functions unguarded, so a master of that shape was double freed.
-     * <p>
-     * Nulling the three fields before {@code close()} keeps the release of the adopted handles -
-     * the join filter, the group-by functions, the cursor and the map value - in one place.
-     */
+    // The cursors call this from close() to release what init() built in the join filter and the
+    // aggregates. _close() nulls them before it closes the cursor.
+    private void functionsCursorClosed() {
+        Throwable failure = Function.cursorClosedBestEffort(null, joinFilter);
+        failure = Function.cursorClosedBestEffort(failure, groupByFunctions);
+        CairoException.rethrowCleanupFailure(failure);
+    }
+
     private abstract class AbstractWindowJoinFastRecordCursor implements NoRandomAccessRecordCursor {
         protected final GroupByFunctionsUpdater groupByFunctionsUpdater;
         // Stores metadata about storage of slave underlying records
@@ -515,7 +508,7 @@ public class WindowJoinFastRecordCursorFactory extends AbstractRecordCursorFacto
         public void close() {
             Misc.free(slaveData);
             Misc.free(slaveSymbolLookupMap);
-            CairoException.rethrowCleanupFailure(Function.cursorClosed(Function.cursorClosed(null, joinFilter), groupByFunctions));
+            functionsCursorClosed();
         }
 
         abstract void of(

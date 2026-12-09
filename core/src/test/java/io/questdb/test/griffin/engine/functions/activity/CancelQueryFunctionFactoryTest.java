@@ -30,6 +30,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.security.ReadOnlySecurityContext;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
+import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompiler;
@@ -79,6 +80,11 @@ public class CancelQueryFunctionFactoryTest extends AbstractCairoTest {
                 assertCursor("false\n", cursor, f.getMetadata(), false);
             }
         });
+    }
+
+    @Test
+    public void testBindVariableCancelsRunningQuery() throws Exception {
+        assertCancelsRunningQuery("select cancel_query($1) res", (binds, queryId) -> binds.setLong(0, queryId));
     }
 
     @Test
@@ -142,6 +148,14 @@ public class CancelQueryFunctionFactoryTest extends AbstractCairoTest {
                 throw error.get();
             }
         });
+    }
+
+    @Test
+    public void testJsonExtractCancelsRunningQuery() throws Exception {
+        assertCancelsRunningQuery(
+                "select cancel_query(json_extract($1, '$.id')::long) res",
+                (binds, queryId) -> binds.setStr(0, "{\"id\":" + queryId + "}")
+        );
     }
 
     @Test
@@ -280,6 +294,95 @@ public class CancelQueryFunctionFactoryTest extends AbstractCairoTest {
                 TestUtils.assertContains(e.getFlyweightMessage(), "query to cancel not found in registry");
             }
         });
+    }
+
+    private void assertCancelResult(RecordCursorFactory factory, String expected) throws Exception {
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            assertCursor(expected, cursor, factory.getMetadata(), false);
+        }
+    }
+
+    // Starts a query that sleeps until it is cancelled, then runs cancelSql through one factory,
+    // which reads the query ID that the binder binds on every execution: an ID that no query has
+    // and a negative ID cancel nothing, and the ID of the sleeping query cancels it. The cancel
+    // changes the registry, so a second read of that execution cannot repeat its result, and the
+    // factory runs each execution once.
+    private void assertCancelsRunningQuery(String cancelSql, QueryIdBinder binder) throws Exception {
+        assertMemoryLeak(() -> {
+            final String query = "select 1 t from long_sequence(1) where sleep(120000)";
+
+            final SOCountDownLatch started = new SOCountDownLatch(1);
+            final SOCountDownLatch stopped = new SOCountDownLatch(1);
+            final AtomicReference<Throwable> error = new AtomicReference<>();
+
+            new Thread(() -> {
+                started.countDown();
+                try {
+                    assertQuery(query)
+                            .withContext(adminUserContext1)
+                            .noLeakCheck()
+                            .returns("t\n1\n");
+                    Assert.fail("Query should have been cancelled");
+                } catch (Throwable th) {
+                    final String message = th.getMessage();
+                    if (message == null || !message.contains("cancelled by user")) {
+                        error.set(th);
+                    }
+                } finally {
+                    stopped.countDown();
+                }
+            }, "query_thread").start();
+
+            started.await();
+
+            long queryId = -1;
+            try {
+                try (RecordCursorFactory factory = select("select query_id from query_activity() where query = '" + query + "'")) {
+                    while (error.get() == null) {
+                        try (RecordCursor cursor = factory.getCursor(adminUserContext2)) {
+                            if (cursor.hasNext()) {
+                                queryId = cursor.getRecord().getLong(0);
+                                break;
+                            }
+                        }
+                        Os.sleep(1);
+                    }
+                }
+                // the wait ends without a query ID only when the query failed before it registered
+                if (error.get() != null) {
+                    throw new AssertionError("the sleeping query failed", error.get());
+                }
+
+                binder.bind(bindVariableService, 123_456_789);
+                try (RecordCursorFactory factory = select(cancelSql)) {
+                    assertCancelResult(factory, "false\n");
+                    binder.bind(bindVariableService, -1);
+                    assertCancelResult(factory, "false\n");
+                    binder.bind(bindVariableService, queryId);
+                    assertCancelResult(factory, "true\n");
+                }
+            } finally {
+                // when an assertion above fails, the query still sleeps, so cancel it to end the
+                // test without waiting out the sleep
+                if (queryId > -1) {
+                    try {
+                        execute("cancel query " + queryId, adminUserContext2);
+                    } catch (SqlException | CairoException ignore) {
+                        // cancel_query() cancelled it already
+                    }
+                }
+                stopped.await();
+            }
+
+            if (error.get() != null) {
+                throw new AssertionError("the sleeping query failed", error.get());
+            }
+        });
+    }
+
+    @FunctionalInterface
+    private interface QueryIdBinder {
+        void bind(BindVariableService bindVariableService, long queryId) throws SqlException;
     }
 
     private static class AdminContext extends AllowAllSecurityContext {

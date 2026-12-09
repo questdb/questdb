@@ -134,6 +134,7 @@ public class FilterOnSubQueryRecordCursorFactory extends AbstractPageFrameRecord
             failure = th;
         }
         failure = Misc.freeBestEffort(failure, rowCursorFactory);
+        // the cursor releases the filter's cursor state on close, so it closes before the filter
         failure = Misc.freeBestEffort(failure, cursor);
         failure = Misc.freeBestEffort(failure, filter);
         failure = Misc.freeBestEffort(failure, recordCursorFactory);

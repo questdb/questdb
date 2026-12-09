@@ -262,6 +262,14 @@ public class InSymbolFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public void cursorClosed() {
+            UnaryFunction.super.cursorClosed();
+            if (deferredValues != null) {
+                Function.cursorClosed(deferredValues);
+            }
+        }
+
+        @Override
         public Function getArg() {
             return arg;
         }

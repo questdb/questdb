@@ -81,12 +81,7 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
      * failure into {@code failure}, which it returns.
      */
     static Throwable cursorClosed(@Nullable Throwable failure, @Nullable ObjList<? extends Function> functions) {
-        if (functions != null) {
-            for (int i = 0, n = functions.size(); i < n; i++) {
-                failure = cursorClosed(failure, functions.getQuick(i));
-            }
-        }
-        return failure;
+        return cursorClosedBestEffort(failure, functions);
     }
 
     /**
@@ -94,14 +89,43 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
      * failure: it folds a failure of {@code function} into {@code failure} and returns the result.
      */
     static Throwable cursorClosed(@Nullable Throwable failure, @Nullable Function function) {
-        if (function != null) {
-            try {
-                function.cursorClosed();
-            } catch (Throwable th) {
-                return Misc.foldCleanupFailure(failure, th);
+        return cursorClosedBestEffort(failure, function);
+    }
+
+    /**
+     * Calls {@link #cursorClosed()} on the function while keeping multi-resource cleanup
+     * best-effort: a failure joins the given failure chain instead of propagating, so the rest of
+     * the caller's cleanup still runs. The first failure becomes the primary and later ones attach
+     * to it as suppressed. This is the cursorClosed() counterpart of
+     * {@link Misc#freeBestEffort(Throwable, Closeable)}.
+     */
+    static @Nullable Throwable cursorClosedBestEffort(@Nullable Throwable primary, @Nullable Function function) {
+        if (function == null) {
+            return primary;
+        }
+        try {
+            function.cursorClosed();
+            return primary;
+        } catch (Throwable th) {
+            return Misc.foldCleanupFailure(primary, th);
+        }
+    }
+
+    /**
+     * Calls {@link #cursorClosed()} on every non-null function in the list, adding failures to the
+     * given chain the way {@link #cursorClosedBestEffort(Throwable, Function)} does, so a failing
+     * function does not keep the later ones from releasing their state.
+     */
+    static @Nullable Throwable cursorClosedBestEffort(
+            @Nullable Throwable primary,
+            @Nullable ObjList<? extends Function> functions
+    ) {
+        if (functions != null) {
+            for (int i = 0, n = functions.size(); i < n; i++) {
+                primary = cursorClosedBestEffort(primary, functions.getQuick(i));
             }
         }
-        return failure;
+        return primary;
     }
 
     /**

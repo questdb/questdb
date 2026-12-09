@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.table;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
 import io.questdb.cairo.sql.Record;
@@ -66,11 +67,16 @@ public class AsyncGroupByNotKeyedSharedCursor implements NoRandomAccessRecordCur
 
     @Override
     public void close() {
-        Function.cursorClosed(groupByFunctions);
+        Throwable failure = Function.cursorClosed(null, groupByFunctions);
         Misc.clearObjList(groupByFunctions);
-        if (primaryCursor.getHandover().release(this)) {
-            primaryCursor.close();
+        try {
+            if (primaryCursor.getHandover().release(this)) {
+                primaryCursor.close();
+            }
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailure(failure, th);
         }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override

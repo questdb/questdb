@@ -389,8 +389,10 @@ public abstract class BaseAsyncMultiHorizonJoinAtom implements StatefulAtom, Per
         for (int s = 0; s < count; s++) {
             cleanupFailure = slaveStates.getQuick(s).cursorClosed(cleanupFailure);
         }
-        cleanupFailure = Function.cursorClosed(cleanupFailure, ownerGroupByFunctions);
-        cleanupFailure = PerWorkerFunctionList.cursorClosedPerWorker(cleanupFailure, perWorkerGroupByFunctions);
+        // The page frame sequence clears the atom only once no task runs, so no worker still reads
+        // the aggregates here.
+        cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, ownerGroupByFunctions);
+        cleanupFailure = PerWorkerFunctionList.cursorClosedEachBestEffort(cleanupFailure, perWorkerGroupByFunctions);
         memoryTracker = null;
         CairoException.rethrowCleanupFailure(cleanupFailure);
     }

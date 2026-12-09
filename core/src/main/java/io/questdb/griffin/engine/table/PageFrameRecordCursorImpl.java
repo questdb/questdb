@@ -145,11 +145,12 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
 
     @Override
     public void close() {
-        if (filter != null && frameCursor != null) {
-            filter.cursorClosed();
-        }
+        final boolean isOpen = frameCursor != null;
         rowCursor = Misc.free(rowCursor);
         super.close();
+        if (filter != null && isOpen) {
+            filter.cursorClosed();
+        }
     }
 
     public RowCursorFactory getRowCursorFactory() {

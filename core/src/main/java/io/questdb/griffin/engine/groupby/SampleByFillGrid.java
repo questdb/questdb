@@ -36,6 +36,7 @@ import io.questdb.std.datetime.DateLocaleFactory;
 import io.questdb.std.datetime.TimeZoneRules;
 import io.questdb.std.datetime.millitime.Dates;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * The bucket grid a SAMPLE BY fill steps over: FROM/TO bounds, OFFSET and TIME ZONE
@@ -106,6 +107,20 @@ final class SampleByFillGrid {
                 .put(dataTs)
                 .put(" precedes next bucket ")
                 .put(bucketTimestamp);
+    }
+
+    Throwable cursorClosed(@Nullable Throwable failure) {
+        failure = Function.cursorClosedBestEffort(failure, fromFunc);
+        if (toFunc != fromFunc) {
+            failure = Function.cursorClosedBestEffort(failure, toFunc);
+        }
+        if (offsetFunc != fromFunc && offsetFunc != toFunc) {
+            failure = Function.cursorClosedBestEffort(failure, offsetFunc);
+        }
+        if (tzFunc != fromFunc && tzFunc != toFunc && tzFunc != offsetFunc) {
+            failure = Function.cursorClosedBestEffort(failure, tzFunc);
+        }
+        return failure;
     }
 
     /**

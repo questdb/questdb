@@ -33,7 +33,6 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.GroupByFunction;
-import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -130,6 +129,7 @@ public class SampleByFillValueNotKeyedRecordCursorFactory extends AbstractSample
         this.value = null;
         final SimpleMapValue valueB = this.valueB;
         this.valueB = null;
+        // the cursor releases the functions' cursor state on close, so it closes before them
         Throwable failure = Misc.freeBestEffort(null, cursor);
         failure = closeSampleByOwnersBestEffort(failure);
         failure = Misc.freeObjListBestEffort(failure, fillValues);

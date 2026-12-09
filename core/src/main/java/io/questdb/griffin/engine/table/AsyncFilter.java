@@ -62,6 +62,7 @@ public class AsyncFilter implements QuietCloseable {
     private final @Nullable IntHashSet filterUsedColumnIndexes;
     private final SelectivityStats ownerSelectivityStats = new SelectivityStats();
     private final @Nullable ObjList<SelectivityStats> perWorkerSelectivityStats;
+    private boolean isFiltersInitialized;
 
     /**
      * Takes the filter and bind variable resources of {@code resources}; a consumer of the filter of its page frames
@@ -129,8 +130,11 @@ public class AsyncFilter implements QuietCloseable {
      * statistics for the next query, folding each failure into {@code cleanupFailure}, which it returns.
      */
     public Throwable cursorClosed(@Nullable Throwable cleanupFailure) {
-        cleanupFailure = filter.cursorClosed(cleanupFailure);
-        cleanupFailure = Function.cursorClosed(cleanupFailure, bindVarFunctions);
+        if (isFiltersInitialized) {
+            isFiltersInitialized = false;
+            cleanupFailure = filter.cursorClosed(cleanupFailure);
+            cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, bindVarFunctions);
+        }
         ownerSelectivityStats.clear();
         Misc.clearObjList(perWorkerSelectivityStats);
         return cleanupFailure;
@@ -191,6 +195,7 @@ public class AsyncFilter implements QuietCloseable {
      * values it then copies to the bind variable memory.
      */
     public void initFilters(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+        isFiltersInitialized = true;
         filter.init(symbolTableSource, executionContext);
         if (bindVarFunctions != null) {
             Function.init(bindVarFunctions, symbolTableSource, executionContext, null);

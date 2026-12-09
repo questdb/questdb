@@ -42,7 +42,9 @@ import org.jetbrains.annotations.Nullable;
 public final class LimitBounds implements QuietCloseable {
     private final int position;
     private final Values values = new Values();
+    private long hiArg;
     private @Nullable Function hiFunction;
+    private long loArg;
     private Function loFunction;
 
     /**
@@ -108,8 +110,16 @@ public final class LimitBounds implements QuietCloseable {
         return hiFunction != loFunction ? Misc.freeBestEffort(cleanupFailure, hiFunction) : cleanupFailure;
     }
 
+    public long getHiArg() {
+        return hiArg;
+    }
+
     public @Nullable Function getHiFunction() {
         return hiFunction;
+    }
+
+    public long getLoArg() {
+        return loArg;
     }
 
     public Function getLoFunction() {
@@ -128,11 +138,27 @@ public final class LimitBounds implements QuietCloseable {
      * see {@link Values#of}.
      */
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
-        loFunction.init(symbolTableSource, executionContext);
-        if (hiFunction != null) {
-            hiFunction.init(symbolTableSource, executionContext);
+        Throwable primary = null;
+        try {
+            loFunction.init(symbolTableSource, executionContext);
+            if (hiFunction != null) {
+                hiFunction.init(symbolTableSource, executionContext);
+            }
+            loArg = loFunction.getLong(null);
+            hiArg = hiFunction != null ? hiFunction.getLong(null) : 0;
+        } catch (Throwable th) {
+            primary = th;
+            throw th;
+        } finally {
+            Throwable cleanup = Function.cursorClosedBestEffort(primary, loFunction);
+            if (hiFunction != loFunction) {
+                cleanup = Function.cursorClosedBestEffort(cleanup, hiFunction);
+            }
+            if (primary == null) {
+                CairoException.rethrowCleanupFailure(cleanup);
+            }
         }
-        values.of(loFunction.getLong(null), hiFunction != null ? hiFunction.getLong(null) : 0, hiFunction != null, position);
+        values.of(loArg, hiArg, hiFunction != null, position);
     }
 
     public boolean isNonDeterministic() {

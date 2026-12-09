@@ -33,6 +33,8 @@ import io.questdb.cairo.SymbolMapReaderImpl;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
 import io.questdb.cairo.sql.NullIncludingSymbolTable;
+import io.questdb.cairo.sql.PageFrameCursor;
+import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -41,18 +43,47 @@ import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.vm.MemoryCARWImpl;
 import io.questdb.cairo.vm.api.MemoryR;
 import io.questdb.cutlass.parquet.HybridColumnMaterializer;
+import io.questdb.cutlass.parquet.ParquetExportMode;
 import io.questdb.griffin.engine.functions.columns.SymbolColumn;
 import io.questdb.griffin.engine.groupby.MapSymbolColumn;
+import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.QueryAssertion;
 import org.junit.Assert;
 import org.junit.Test;
 
 public class HybridColumnMaterializerTest extends AbstractCairoTest {
+
+    @Test
+    public void testClearReleasesProjectionFunctionState() throws Exception {
+        // A page-frame-backed export initializes the projection's functions itself, and the exporters clear the
+        // materializer at the end of every export, before the factory closes or goes back to the select cache.
+        // json_extract() allocates its result buffers in init(), 2 MiB at the default buffer size.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (v VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES ('{\"p\":\"abc\"}', '2024-01-01T00:00:00.000000Z')");
+            try (
+                    HybridColumnMaterializer materializer = new HybridColumnMaterializer();
+                    RecordCursorFactory factory = select("SELECT json_extract(v, '$.p') p, ts FROM t")
+            ) {
+                final VirtualRecordCursorFactory projection = (VirtualRecordCursorFactory) ParquetExportMode.unwrapFactory(factory);
+                try (PageFrameCursor frameCursor = projection.getBaseFactory().getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
+                    final long memoryBefore = QueryAssertion.getMemUsedByFactories();
+                    materializer.setUpPageFrameBacked(projection, frameCursor, sqlExecutionContext);
+                    final long allocated = QueryAssertion.getMemUsedByFactories() - memoryBefore;
+                    Assert.assertTrue("set-up allocates " + allocated + " bytes", allocated >= 1024 * 1024);
+                    materializer.clear();
+                    final long kept = QueryAssertion.getMemUsedByFactories() - memoryBefore;
+                    Assert.assertTrue("the cleared materializer keeps " + kept + " bytes", kept <= 64 * 1024);
+                }
+            }
+        });
+    }
 
     @Test
     public void testColumnReferenceWithoutStaticSymbolTableExportsSymbolAsString() throws Exception {

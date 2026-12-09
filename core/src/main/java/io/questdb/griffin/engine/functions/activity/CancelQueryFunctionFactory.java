@@ -128,6 +128,7 @@ public class CancelQueryFunctionFactory implements FunctionFactory {
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            super.init(symbolTableSource, executionContext);
             queryIdFunc.init(symbolTableSource, executionContext);
             this.executionContext = executionContext;
         }

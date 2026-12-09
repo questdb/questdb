@@ -140,6 +140,10 @@ class AsyncMultiHorizonJoinRecordCursor implements RecordCursor {
                 Misc.freeObjListAndKeepObjects(slaveTimeFrameStates);
                 Function.cursorClosed(nonGroupByFunctions);
                 isOpen = false;
+                // a failed constructor calls close() before it assigns the functions
+                if (nonGroupByFunctions != null) {
+                    Function.cursorClosed(nonGroupByFunctions);
+                }
             }
         }
     }

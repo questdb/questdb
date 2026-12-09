@@ -665,8 +665,9 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
         failure = Misc.freeBestEffort(failure, bwdIndexedRowCursorFactory);
         failure = Misc.freeBestEffort(failure, bwdRecordCursor);
         failure = Misc.freeBestEffort(failure, cursor);
-        failure = Misc.freeBestEffort(failure, filter);
         failure = Misc.freeBestEffort(failure, fwdIndexedRecordCursor);
+        // the cursors release the filter's cursor state on close, so they close before the filter
+        failure = Misc.freeBestEffort(failure, filter);
         // The heap factory owns the row cursors it built per frame and the record cursor only
         // borrows it, so free it after the cursor: a getCursor() that threw mid-build leaves its
         // built cursors reachable only through the factory. Misc.freeObjListAndClear() empties the

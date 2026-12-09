@@ -98,7 +98,7 @@ class LeadLagSymbolFunctionFactoryHelper {
         @Override
         public void close() {
             staticSymbolTable.clear();
-            symbolTable = Misc.freeIfCloseable(symbolTable);
+            freeSymbolTable();
             Misc.free(arg);
             Misc.free(defaultValue);
         }
@@ -143,7 +143,7 @@ class LeadLagSymbolFunctionFactoryHelper {
             if (defaultValue != null) {
                 defaultValue.init(symbolTableSource, executionContext);
             }
-            symbolTable = Misc.freeIfCloseable(symbolTable);
+            freeSymbolTable();
             symbolTable = arg.newSymbolTable();
         }
 
@@ -221,6 +221,15 @@ class LeadLagSymbolFunctionFactoryHelper {
             if (ignoreNulls) {
                 sink.val(" ignore nulls");
             }
+        }
+
+        // A constant argument such as SymbolConstant serves as its own symbol table and hands
+        // itself out from newSymbolTable(); close() frees it as the argument.
+        private void freeSymbolTable() {
+            if (symbolTable != arg) {
+                Misc.freeIfCloseable(symbolTable);
+            }
+            symbolTable = null;
         }
     }
 

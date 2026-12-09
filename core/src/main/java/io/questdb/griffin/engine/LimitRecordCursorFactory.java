@@ -135,19 +135,21 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
         final Function leftFunc = bounds.getLoFunction();
         final Function rightFunc = bounds.getHiFunction();
         final boolean isCursorOpen = cursor.base != null;
-        sink.meta(rightFunc != null ? "left" : "value");
-        sink.val(leftFunc);
-        if (leftFunc.isRuntimeConstant() && isCursorOpen) {
-            sink.val('[').val(leftFunc.getLong(null)).val(']');
+        if (leftFunc != null) {
+            sink.meta(rightFunc != null ? "left" : "value");
+            sink.val(leftFunc);
+            if (leftFunc.isRuntimeConstant() && isCursorOpen) {
+                sink.val('[').val(bounds.getLoArg()).val(']');
+            }
         }
         if (rightFunc != null) {
             sink.meta("right").val(rightFunc);
             if (rightFunc.isRuntimeConstant() && isCursorOpen) {
-                sink.val('[').val(rightFunc.getLong(null)).val(']');
+                sink.val('[').val(bounds.getHiArg()).val(']');
             }
         }
 
-        if (isCursorOpen && leftFunc.getLong(null) != Numbers.LONG_NULL) {
+        if (isCursorOpen && leftFunc != null && bounds.getLoArg() != Numbers.LONG_NULL) {
             if (cursor.isBaseSizeKnown()) {
                 sink.meta("skip-rows").val(cursor.baseRowsToSkip);
                 sink.meta("take-rows").val(cursor.baseRowsToTake);

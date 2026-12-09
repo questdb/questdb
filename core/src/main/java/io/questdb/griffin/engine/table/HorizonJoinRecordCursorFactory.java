@@ -414,12 +414,12 @@ public class HorizonJoinRecordCursorFactory extends AbstractRecordCursorFactory 
                 }
                 if (isSlaveFilterInitialized) {
                     isSlaveFilterInitialized = false;
-                    cleanupFailure = Function.cursorClosed(cleanupFailure, slaveFilter);
+                    cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, slaveFilter);
                 }
-                cleanupFailure = Function.cursorClosed(cleanupFailure, keyCheck);
-                cleanupFailure = Function.cursorClosed(cleanupFailure, recordFunctions);
-                cleanupFailure = Function.cursorClosed(cleanupFailure, keyFunctions);
-                cleanupFailure = Function.cursorClosed(cleanupFailure, groupByFunctions);
+                cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, keyCheck);
+                cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, keyFunctions);
+                cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, recordFunctions);
+                cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, groupByFunctions);
                 CairoException.rethrowCleanupFailure(cleanupFailure);
             }
         }

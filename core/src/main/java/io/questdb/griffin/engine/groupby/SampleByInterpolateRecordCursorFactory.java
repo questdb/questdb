@@ -351,7 +351,9 @@ public class SampleByInterpolateRecordCursorFactory extends AbstractRecordCursor
         final long yData = this.yData;
         this.yData = 0;
 
-        Throwable failure = Misc.freeObjListBestEffort(null, recordFunctions);
+        // the cursor releases the functions' cursor state on close, so it closes before them
+        Throwable failure = Misc.freeBestEffort(null, cursor);
+        failure = Misc.freeObjListBestEffort(failure, recordFunctions);
         try {
             freeYData(yData);
         } catch (Throwable th) {
@@ -362,7 +364,6 @@ public class SampleByInterpolateRecordCursorFactory extends AbstractRecordCursor
             }
         }
         failure = Misc.freeBestEffort(failure, base);
-        failure = Misc.freeBestEffort(failure, cursor);
         failure = GroupByUtils.freeSampleByTemporalFunctionsBestEffort(failure, timezoneNameFunc, offsetFunc, sampleFromFunc, sampleToFunc);
         CairoException.rethrowCleanupFailure(failure);
     }
@@ -525,6 +526,12 @@ public class SampleByInterpolateRecordCursorFactory extends AbstractRecordCursor
                 failure = Misc.freeBestEffort(failure, allocator);
                 failure = Misc.clearObjListBestEffort(failure, groupByFunctions);
             }
+            // of() initializes the temporal parameter functions, so close() releases what their
+            // init() built
+            failure = Function.cursorClosedBestEffort(failure, timezoneNameFunc);
+            failure = Function.cursorClosedBestEffort(failure, offsetFunc);
+            failure = Function.cursorClosedBestEffort(failure, sampleFromFunc);
+            failure = Function.cursorClosedBestEffort(failure, sampleToFunc);
             CairoException.rethrowCleanupFailure(failure);
             // The temporal parameter functions (timezone, offset, FROM, TO) are borrowed from
             // the owning factory, which closes them exactly once at teardown; per-execution

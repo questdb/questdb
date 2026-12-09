@@ -254,12 +254,9 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
         public void close() {
             super.close();
             // _close() detaches the filter and the NULL key check before it frees this cursor
-            if (filter != null) {
-                filter.cursorClosed();
-            }
-            if (nullKeyCheck != null) {
-                nullKeyCheck.cursorClosed();
-            }
+            Throwable failure = Function.cursorClosedBestEffort(null, filter);
+            failure = Function.cursorClosedBestEffort(failure, nullKeyCheck);
+            CairoException.rethrowCleanupFailure(failure);
         }
 
         @Override

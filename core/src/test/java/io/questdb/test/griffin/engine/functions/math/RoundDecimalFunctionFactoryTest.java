@@ -41,6 +41,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.BindVarTuple;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -128,6 +129,24 @@ public class RoundDecimalFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRoundBindVariableScale() throws Exception {
+        // one factory reads the bound scale on every execution
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (d DECIMAL(10,3))");
+            execute("INSERT INTO t VALUES (123.456m), (-123.456m), (NULL)");
+            assertQuery("SELECT round(d, $1) r FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .assertBinds(new ObjList<>(
+                            scaleCase(1, "r\n123.500\n-123.500\n\n"),
+                            scaleCase(-1, "r\n120.000\n-120.000\n\n"),
+                            scaleCase(5, "r\n123.456\n-123.456\n\n"),
+                            scaleCase(Numbers.INT_NULL, "r\n\n\n\n")
+                    ));
+        });
+    }
+
+    @Test
     public void testRoundComplexDecimalValues() {
         // Test complex decimal values with various scale combinations
 
@@ -154,6 +173,45 @@ public class RoundDecimalFunctionFactoryTest extends AbstractCairoTest {
                 9876543211L,
                 ColumnType.getDecimalType(11, 3)
         );
+    }
+
+    @Test
+    public void testRoundConstantScaleSql() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (d DECIMAL(10,3))");
+            execute("INSERT INTO t VALUES (123.456m), (-123.456m), (NULL)");
+            assertQuery("SELECT round(d, 1) r FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            r
+                            123.5
+                            -123.5
+                            
+                            """);
+            // the parser turns a constant value with a constant scale into a constant
+            assertQuery("SELECT round(123.456m, 2) r")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("functions: [123.46]")
+                    .returns("""
+                            r
+                            123.46
+                            """);
+        });
+    }
+
+    @Test
+    public void testRoundConstantValueBindVariableScale() throws Exception {
+        // a constant value with a bind-variable scale is not a constant, so each execution rounds
+        // with the scale bound at that time
+        assertQuery("SELECT round(123.456m, $1) r")
+                .expectSize()
+                .assertBinds(new ObjList<>(
+                        scaleCase(2, "r\n123.460\n"),
+                        scaleCase(-2, "r\n100.000\n"),
+                        scaleCase(Numbers.INT_NULL, "r\n\n")
+                ));
     }
 
     @Test
@@ -911,6 +969,21 @@ public class RoundDecimalFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRoundJsonExtractScale() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (d DECIMAL(10,3))");
+            execute("INSERT INTO t VALUES (123.456m), (-123.456m), (NULL)");
+            assertQuery("SELECT round(d, json_extract($1, '$.s')::int) r FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .assertBinds(new ObjList<>(
+                            BindVarTuple.ok("scale 2", "r\n123.460\n-123.460\n\n", binds -> binds.setStr(0, "{\"s\":2}")),
+                            BindVarTuple.ok("scale 0", "r\n123.000\n-123.000\n\n", binds -> binds.setStr(0, "{\"s\":0}"))
+                    ));
+        });
+    }
+
+    @Test
     public void testRoundLargeNegativeScales() {
         // Test rounding with large negative scales
 
@@ -1286,6 +1359,11 @@ public class RoundDecimalFunctionFactoryTest extends AbstractCairoTest {
                 0L,
                 ColumnType.getDecimalType(11, 0)
         );
+    }
+
+    // binds the rounding scale to $1
+    private static BindVarTuple scaleCase(int scale, String expected) {
+        return BindVarTuple.ok("scale " + scale, expected, binds -> binds.setInt(0, scale));
     }
 
     private void createDynamicFunctionAndAssert(Function arg, int scale, long expectedValue, int expectedType) {

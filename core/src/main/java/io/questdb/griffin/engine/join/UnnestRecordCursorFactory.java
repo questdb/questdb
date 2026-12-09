@@ -153,6 +153,7 @@ public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory {
     }
 
     private static class UnnestRecordCursor implements NoRandomAccessRecordCursor {
+        // getCursor() initializes the factory's functions, and close() releases their cursor state
         private final ObjList<Function> functions;
         private final UnnestRecord record;
         private final ObjList<UnnestSource> sources;
