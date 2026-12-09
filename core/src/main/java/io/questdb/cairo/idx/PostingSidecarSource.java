@@ -53,8 +53,12 @@ final class PostingSidecarSource implements QuietCloseable {
         try {
             GenericRecordMetadata metadata = new GenericRecordMetadata();
             for (int i = 0; i < indices.size(); i++) {
-                metadata.add(new TableColumnMetadata("c" + indices.getQuick(i), types.getQuick(i),
-                        IndexType.NONE, 0, false, null, indices.getQuick(i), false));
+                int colIdx = indices.getQuick(i);
+                if (colIdx < 0) {
+                    continue;
+                }
+                metadata.add(new TableColumnMetadata("c" + i, types.getQuick(i),
+                        IndexType.NONE, 0, false, null, colIdx, false));
             }
             reader = new PostingIndexFwdReader(configuration, path, name, columnTxn, 0, 0, metadata, versions, 0);
         } catch (Throwable th) {
