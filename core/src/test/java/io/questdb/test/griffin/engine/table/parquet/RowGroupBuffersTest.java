@@ -25,9 +25,14 @@
 package io.questdb.test.griffin.engine.table.parquet;
 
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.DefaultCairoConfiguration;
+import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.griffin.engine.table.parquet.RowGroupBuffers;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
+import io.questdb.std.MemoryTrackerWorkload;
+import io.questdb.std.PerQueryMemoryTrackerProvider;
 import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
@@ -35,45 +40,178 @@ import org.junit.Assert;
 import org.junit.Test;
 
 public class RowGroupBuffersTest extends AbstractCairoTest {
-
     @Test
-    public void testInstallExternalColumnViewsOutOfMemory() throws Exception {
+    public void testExternalViewsGlobalLimitAndRetry() throws Exception {
         assertMemoryLeak(() -> {
-            final long dataSize = 64;
-            final long data = Unsafe.malloc(dataSize, MemoryTag.NATIVE_DEFAULT);
             try (
-                    RowGroupBuffers rowGroupBuffers = new RowGroupBuffers(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
-                    DirectLongList views = new DirectLongList(4, MemoryTag.NATIVE_DEFAULT)
+                    DirectLongList data = new DirectLongList(2, MemoryTag.NATIVE_DEFAULT);
+                    DirectLongList views = new DirectLongList(4, MemoryTag.NATIVE_DEFAULT);
+                    RowGroupBuffers buffers = new RowGroupBuffers(MemoryTag.NATIVE_DEFAULT)
             ) {
-                // one fixed-size column: data pointer, data size, no aux vector
-                views.add(data);
-                views.add(dataSize);
-                views.add(0);
-                views.add(0);
-
+                prepareViews(data, views);
+                final long savedLimit = Unsafe.getRssMemLimit();
+                Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + 1);
                 try {
-                    // the buffers hold no column yet, so installing a view allocates its slot
-                    Unsafe.setRssMemLimit(Unsafe.getRssMemUsed());
-                    rowGroupBuffers.installExternalColumnViews(0, views.getAddress(), 1);
-                    Assert.fail("Expected CairoException for out of memory");
-                } catch (CairoException e) {
-                    TestUtils.assertContains(e.getFlyweightMessage(), "global memory limit exceeded when allocating");
-                    // callers tell a breached memory limit from a broken view by this flag
-                    Assert.assertTrue(e.isOutOfMemory());
+                    assertOom(buffers, 0, views, "global memory limit exceeded");
                 } finally {
-                    // Reset to allow allocs again
-                    Unsafe.setRssMemLimit(0);
+                    Unsafe.setRssMemLimit(savedLimit);
                 }
-
-                // the failed call left the buffers usable
-                rowGroupBuffers.installExternalColumnViews(0, views.getAddress(), 1);
-                Assert.assertEquals(data, rowGroupBuffers.getChunkDataPtr(0));
-                Assert.assertEquals(dataSize, rowGroupBuffers.getChunkDataSize(0));
-                Assert.assertEquals(0, rowGroupBuffers.getChunkAuxPtr(0));
-                Assert.assertEquals(0, rowGroupBuffers.getChunkAuxSize(0));
-            } finally {
-                Unsafe.free(data, dataSize, MemoryTag.NATIVE_DEFAULT);
+                buffers.installExternalColumnViews(0, views.getAddress(), 1);
+                assertView(buffers, 0, data);
             }
         });
+    }
+
+    @Test
+    public void testExternalViewsGrowthOomPreservesExistingViewAndRetries() throws Exception {
+        assertMemoryLeak(() -> {
+            final long initialBytes = measureInitialAllocation();
+            final long limit = initialBytes * 8;
+            try (
+                    DirectLongList data = new DirectLongList(2, MemoryTag.NATIVE_DEFAULT);
+                    DirectLongList views = new DirectLongList(4, MemoryTag.NATIVE_DEFAULT);
+                    PerQueryMemoryTrackerProvider provider = newProvider(limit);
+                    MemoryTracker tracker = provider.acquire(AllowAllSecurityContext.INSTANCE, 1, MemoryTrackerWorkload.QUERY)
+            ) {
+                prepareViews(data, views);
+                try (RowGroupBuffers buffers = new RowGroupBuffers(MemoryTag.NATIVE_DEFAULT, true)) {
+                    buffers.setMemoryTracker(tracker);
+                    buffers.reopen();
+                    buffers.installExternalColumnViews(0, views.getAddress(), 1);
+                    Assert.assertEquals(initialBytes, tracker.getUsed());
+                    final long blockerSize = limit - tracker.getUsed() - 1;
+                    final long blocker = Unsafe.malloc(blockerSize, MemoryTag.NATIVE_DEFAULT, tracker);
+                    try {
+                        final long used = tracker.getUsed();
+                        assertOom(buffers, 8, views, "query memory limit exceeded");
+                        Assert.assertEquals("failed growth must return its charge", used, tracker.getUsed());
+                        assertView(buffers, 0, data);
+                    } finally {
+                        Unsafe.free(blocker, blockerSize, MemoryTag.NATIVE_DEFAULT, tracker);
+                    }
+                    buffers.installExternalColumnViews(8, views.getAddress(), 1);
+                    assertView(buffers, 0, data);
+                    assertView(buffers, 8, data);
+                }
+                Assert.assertEquals(0, tracker.getUsed());
+                Assert.assertEquals("external storage still belongs to the caller", 42, data.get(0));
+            }
+        });
+    }
+
+    @Test
+    public void testExternalViewsQueryLimitBoundaries() throws Exception {
+        assertMemoryLeak(() -> {
+            // Calibrate the ABI-dependent shell size; the boundary contract is independent of its layout.
+            final long allocationBytes = measureInitialAllocation();
+            for (int delta : new int[]{-1, 0, 1}) {
+                final long limit = allocationBytes + delta;
+                try (
+                        DirectLongList data = new DirectLongList(2, MemoryTag.NATIVE_DEFAULT);
+                        DirectLongList views = new DirectLongList(4, MemoryTag.NATIVE_DEFAULT);
+                        PerQueryMemoryTrackerProvider provider = newProvider(limit);
+                        MemoryTracker tracker = provider.acquire(AllowAllSecurityContext.INSTANCE, 1, MemoryTrackerWorkload.QUERY)
+                ) {
+                    prepareViews(data, views);
+                    try (RowGroupBuffers buffers = new RowGroupBuffers(MemoryTag.NATIVE_DEFAULT, true)) {
+                        buffers.setMemoryTracker(tracker);
+                        buffers.reopen();
+                        if (delta < 0) {
+                            assertOom(buffers, 0, views, "query memory limit exceeded");
+                            Assert.assertEquals(0, tracker.getUsed());
+                        } else {
+                            buffers.installExternalColumnViews(0, views.getAddress(), 1);
+                            assertView(buffers, 0, data);
+                            Assert.assertEquals(allocationBytes, tracker.getUsed());
+                        }
+                    }
+                    Assert.assertEquals(0, tracker.getUsed());
+                    Assert.assertEquals(42, data.get(0));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testMalformedExternalViewIsNotOutOfMemory() throws Exception {
+        assertMemoryLeak(() -> {
+            try (
+                    DirectLongList data = new DirectLongList(2, MemoryTag.NATIVE_DEFAULT);
+                    DirectLongList views = new DirectLongList(4, MemoryTag.NATIVE_DEFAULT);
+                    RowGroupBuffers buffers = new RowGroupBuffers(MemoryTag.NATIVE_DEFAULT)
+            ) {
+                prepareViews(data, views);
+                views.set(0, 0);
+                try {
+                    buffers.installExternalColumnViews(0, views.getAddress(), 1);
+                    Assert.fail("a non-empty view must have a data pointer");
+                } catch (CairoException e) {
+                    Assert.assertFalse(e.isOutOfMemory());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "external column has null pointer with non-zero size, column index: 0");
+                }
+                views.set(0, data.getAddress());
+                buffers.installExternalColumnViews(0, views.getAddress(), 1);
+                assertView(buffers, 0, data);
+            }
+        });
+    }
+
+    private static void assertOom(RowGroupBuffers buffers, int columnOffset, DirectLongList views, String message) {
+        try {
+            buffers.installExternalColumnViews(columnOffset, views.getAddress(), 1);
+            Assert.fail("expected native allocation limit failure");
+        } catch (CairoException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), message);
+            Assert.assertTrue(e.getFlyweightMessage().toString(), e.isOutOfMemory());
+        }
+    }
+
+    private static void assertView(RowGroupBuffers buffers, int column, DirectLongList data) {
+        Assert.assertEquals(data.getAddress(), buffers.getChunkDataPtr(column));
+        Assert.assertEquals(2 * Long.BYTES, buffers.getChunkDataSize(column));
+        Assert.assertEquals(42, Unsafe.getLong(buffers.getChunkDataPtr(column)));
+        Assert.assertEquals(84, Unsafe.getLong(buffers.getChunkDataPtr(column) + Long.BYTES));
+        Assert.assertEquals(0, buffers.getChunkAuxPtr(column));
+        Assert.assertEquals(0, buffers.getChunkAuxSize(column));
+    }
+
+    private static long measureInitialAllocation() throws Exception {
+        try (
+                DirectLongList data = new DirectLongList(2, MemoryTag.NATIVE_DEFAULT);
+                DirectLongList views = new DirectLongList(4, MemoryTag.NATIVE_DEFAULT);
+                PerQueryMemoryTrackerProvider provider = newProvider(0);
+                MemoryTracker tracker = provider.acquire(AllowAllSecurityContext.INSTANCE, 1, MemoryTrackerWorkload.QUERY)
+        ) {
+            prepareViews(data, views);
+            final long bytes;
+            try (RowGroupBuffers buffers = new RowGroupBuffers(MemoryTag.NATIVE_DEFAULT, true)) {
+                buffers.setMemoryTracker(tracker);
+                buffers.reopen();
+                buffers.installExternalColumnViews(0, views.getAddress(), 1);
+                assertView(buffers, 0, data);
+                bytes = tracker.getUsed();
+                Assert.assertTrue(bytes > 1);
+            }
+            Assert.assertEquals(0, tracker.getUsed());
+            return bytes;
+        }
+    }
+
+    private static PerQueryMemoryTrackerProvider newProvider(long limit) {
+        return new PerQueryMemoryTrackerProvider(new DefaultCairoConfiguration(root) {
+            @Override
+            public long getQueryMemoryLimitBytes() {
+                return limit;
+            }
+        });
+    }
+
+    private static void prepareViews(DirectLongList data, DirectLongList views) {
+        data.add(42);
+        data.add(84);
+        views.add(data.getAddress());
+        views.add(2 * Long.BYTES);
+        views.add(0);
+        views.add(0);
     }
 }
