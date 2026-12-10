@@ -481,8 +481,7 @@ public class EllipticCurveAuthConnectionContextTest extends BaseLineTcpContextTe
                 // guard and the conversion that follows it
                 Assert.assertNotNull(readChallenge(false));
                 Assert.assertFalse(disconnected);
-                capture.waitForRegex("authentication read key id \\[keyId=\u00fcser\u4e2d");
-                capture.assertLogged(loggedKeyId);
+                capture.waitFor(loggedKeyId);
                 capture.assertNotLogged("authentication failed, key id is not valid UTF-8");
             });
         } finally {

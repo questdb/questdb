@@ -42,7 +42,7 @@ public class LogCapture {
 
     public LogCapture() {
         consoleWriter = getFirstConsoleWriter();
-        consoleWriter.setInterceptor(logRecordSink -> logRecordSink.toSink(sink));
+        consoleWriter.setInterceptor(interceptor);
         installedCapture = this;
     }
 
@@ -244,6 +244,14 @@ public class LogCapture {
         }
     }
 
+    void onLog(LogRecordUtf8Sink logRecordSink) {
+        // Hold the sink monitor for the whole record so readers calling SynchronizedSink methods
+        // never observe a partially decoded line.
+        synchronized (sink) {
+            logRecordSink.toSink(sink);
+        }
+    }
+
     private static @NotNull LogConsoleWriter getFirstConsoleWriter() {
         ObjHashSet<LogWriter> jobs = LogFactory.getInstance().getJobs();
         for (int i = 0, n = jobs.size(); i < n; i++) {
@@ -254,10 +262,6 @@ public class LogCapture {
         }
         Assert.fail();
         return null;
-    }
-
-    private void onLog(LogRecordUtf8Sink sink) {
-        sink.toSink(this.sink);
     }
 
     static class SynchronizedSink extends StringSink {

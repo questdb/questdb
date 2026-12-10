@@ -26,13 +26,21 @@ package io.questdb.test.tools;
 
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.log.LogRecordUtf8Sink;
 import io.questdb.std.Os;
+import io.questdb.std.str.CharSink;
 import io.questdb.test.AbstractCairoTest;
+import org.jetbrains.annotations.NotNull;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
 public class LogCaptureTest extends AbstractCairoTest {
@@ -296,6 +304,11 @@ public class LogCaptureTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWaitForRegexSeesWholeRecordsOnly() throws Exception {
+        assertReaderSeesWholeRecordOnly(prefix -> capture.waitForRegex(Pattern.quote(prefix)));
+    }
+
+    @Test
     public void testWaitForRegexThrowsOnExactDeadline() {
         // The waitFor(CharSequence, long) boundary case, for the regex overload: the sleeper jumps
         // the clock straight to start + the built-in 120s budget and the regex never matches, so
@@ -318,6 +331,11 @@ public class LogCaptureTest extends AbstractCairoTest {
         }
     }
 
+    @Test
+    public void testWaitForSeesWholeRecordsOnly() throws Exception {
+        assertReaderSeesWholeRecordOnly(prefix -> capture.waitFor(prefix, 30_000));
+    }
+
     private static void assertNotLoggedFailure(String capturedLog, String expectedLine) {
         final AssertionError error = Assert.assertThrows(
                 AssertionError.class,
@@ -332,5 +350,104 @@ public class LogCaptureTest extends AbstractCairoTest {
                 () -> LogCapture.assertNotLogged("forbidden", head + tail, head.length())
         );
         Assert.assertEquals("Message 'forbidden' was logged: " + expectedLine, error.getMessage());
+    }
+
+    private static void assertReaderSeesWholeRecordOnly(Consumer<String> waitForPrefix) throws Exception {
+        final String prefix = "log-capture-atomic-prefix-" + System.nanoTime();
+        final String suffix = "-\u00fcser\u4e2d\ud83d\ude00]";
+        final String fullLine = prefix + suffix;
+        final CountDownLatch prefixWritten = new CountDownLatch(1);
+        final CountDownLatch allowSuffix = new CountDownLatch(1);
+        final CountDownLatch readerReady = new CountDownLatch(1);
+        final AtomicBoolean sawPrefixEarly = new AtomicBoolean();
+        final AtomicReference<Throwable> writerError = new AtomicReference<>();
+        final AtomicReference<Throwable> readerError = new AtomicReference<>();
+
+        final LogRecordUtf8Sink slowRecord = new LogRecordUtf8Sink(0, 0) {
+            @Override
+            public void toSink(@NotNull CharSink<?> sink) {
+                for (int i = 0; i < prefix.length(); i++) {
+                    sink.put(prefix.charAt(i));
+                }
+                prefixWritten.countDown();
+                try {
+                    if (!allowSuffix.await(30, TimeUnit.SECONDS)) {
+                        throw new AssertionError("timed out waiting to finish writing record");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+                for (int i = 0; i < suffix.length(); i++) {
+                    sink.put(suffix.charAt(i));
+                }
+                sink.put('\n');
+            }
+        };
+
+        final Thread writer = new Thread(() -> {
+            try {
+                capture.onLog(slowRecord);
+            } catch (Throwable t) {
+                writerError.set(t);
+            }
+        }, "log-capture-test-writer");
+        writer.start();
+
+        Thread reader = null;
+        try {
+            Assert.assertTrue(
+                    "test setup: writer must pause after writing the prefix",
+                    prefixWritten.await(30, TimeUnit.SECONDS)
+            );
+
+            reader = new Thread(() -> {
+                try {
+                    readerReady.countDown();
+                    waitForPrefix.accept(prefix);
+                    if (allowSuffix.getCount() > 0) {
+                        sawPrefixEarly.set(true);
+                    }
+                    capture.assertLogged(fullLine);
+                } catch (Throwable t) {
+                    readerError.set(t);
+                }
+            }, "log-capture-test-reader");
+            reader.start();
+
+            Assert.assertTrue(
+                    "test setup: reader must reach the wait call",
+                    readerReady.await(30, TimeUnit.SECONDS)
+            );
+            // Wait until the reader either blocks on sink's monitor (atomic record append) or
+            // finishes early after seeing the partial record.
+            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+            while (reader.getState() != Thread.State.BLOCKED && reader.isAlive() && System.nanoTime() < deadline) {
+                Thread.onSpinWait();
+            }
+
+            allowSuffix.countDown();
+            reader.join(30_000);
+            Assert.assertFalse("reader thread timed out", reader.isAlive());
+            writer.join(30_000);
+            Assert.assertFalse("writer thread timed out", writer.isAlive());
+
+            if (writerError.get() != null) {
+                throw new AssertionError("writer failed", writerError.get());
+            }
+            if (readerError.get() != null) {
+                throw new AssertionError("reader failed", readerError.get());
+            }
+            Assert.assertFalse(
+                    "reader observed the prefix before the writer finished appending the record",
+                    sawPrefixEarly.get()
+            );
+        } finally {
+            allowSuffix.countDown();
+            if (reader != null) {
+                reader.join(30_000);
+            }
+            writer.join(30_000);
+        }
     }
 }
