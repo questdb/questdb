@@ -33,6 +33,7 @@ import io.questdb.cairo.sql.RowCursor;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.std.DirectBitSet;
 import io.questdb.std.DirectLongList;
+import io.questdb.std.Numbers;
 import io.questdb.std.Transient;
 import io.questdb.std.str.Path;
 import org.jetbrains.annotations.Nullable;
@@ -83,6 +84,17 @@ public interface IndexReader extends Closeable {
         return collectDistinctKeysInRange(foundKeys, rowLo, rowHi);
     }
 
+    default int collectDistinctKeysInRange(
+            DirectBitSet foundKeys,
+            long rowLo,
+            long rowHi,
+            long timestampLo,
+            long timestampHi,
+            SqlExecutionCircuitBreaker circuitBreaker
+    ) {
+        return collectDistinctKeysInRange(foundKeys, rowLo, rowHi, timestampLo, timestampHi);
+    }
+
     long getColumnTop();
 
     long getColumnTxn();
@@ -106,6 +118,35 @@ public interface IndexReader extends Closeable {
     }
 
     /**
+     * Estimates an upper bound on matching rows for the first {@code keyCount} keys within
+     * the inclusive {@code [timestampLo, timestampHi]} range without decoding data windows.
+     * <p>
+     * Returns a non-negative count (at most {@code maxMatches}),
+     * {@link AbstractPostingIndexReader#ESTIMATE_REJECT} when the count, block-hop budget,
+     * or probe budget is exceeded, or {@link Numbers#LONG_NULL} when unsupported.
+     */
+    default long estimateMatches(
+            int[] keys,
+            int keyCount,
+            long timestampLo,
+            long timestampHi,
+            long maxMatches,
+            int maxBlockHops,
+            int maxProbes,
+            SqlExecutionCircuitBreaker circuitBreaker
+    ) {
+        return Numbers.LONG_NULL;
+    }
+
+    default int getLastEstimateBlockHops() {
+        return 0;
+    }
+
+    default int getLastEstimateProbes() {
+        return 0;
+    }
+
+    /**
      * Opens a source-backed cursor for the inclusive timestamp range.
      * {@link SourceRowCursor#nextOrdinal()} returns an index-frame ordinal, never
      * a data-row ID. {@link SourceRowCursor#getCursorRowRef()} identifies the
@@ -118,6 +159,16 @@ public interface IndexReader extends Closeable {
             long timestampHi
     ) {
         return null;
+    }
+
+    default @Nullable SourceRowCursor getSourceRowCursor(
+            int key,
+            int[] requiredCoverColumns,
+            long timestampLo,
+            long timestampHi,
+            @Nullable SqlExecutionCircuitBreaker circuitBreaker
+    ) {
+        return getSourceRowCursor(key, requiredCoverColumns, timestampLo, timestampHi);
     }
 
     /**
@@ -133,6 +184,17 @@ public interface IndexReader extends Closeable {
             long timestampHi
     ) {
         return null;
+    }
+
+    default @Nullable SourceRowCursor getSourceRowCursor(
+            int[] keys,
+            int keyCount,
+            int[] requiredCoverColumns,
+            long timestampLo,
+            long timestampHi,
+            @Nullable SqlExecutionCircuitBreaker circuitBreaker
+    ) {
+        return getSourceRowCursor(keys, keyCount, requiredCoverColumns, timestampLo, timestampHi);
     }
 
     /**
@@ -164,6 +226,11 @@ public interface IndexReader extends Closeable {
         throw new UnsupportedOperationException();
     }
 
+    /**
+     * Opens a cursor over the row IDs of the key from {@code minValue} on, as frames of raw addresses.
+     * A frame is not cut at {@code maxValue}: it may end with row IDs past it, or hold only such row
+     * IDs, so the caller must stop at {@code maxValue} itself.
+     */
     default IndexFrameCursor getFrameCursor(int key, long minValue, long maxValue) {
         throw new UnsupportedOperationException();
     }
@@ -281,6 +348,13 @@ public interface IndexReader extends Closeable {
          */
         int find(long timestamp, long sourceRowRef);
 
+        /**
+         * Next output slot supplied by the same stored row, strictly after {@code after}.
+         */
+        default int findNext(long timestamp, long sourceRowRef, int after) {
+            return -1;
+        }
+
         default long getBaseRowHi() {
             return -1;
         }
@@ -312,6 +386,13 @@ public interface IndexReader extends Closeable {
 
         default boolean isAvailable() {
             return this != NONE;
+        }
+
+        /**
+         * Whether this frame is exact, with each source row occurring at most once.
+         */
+        default boolean isExactRowCount() {
+            return false;
         }
     }
 }
