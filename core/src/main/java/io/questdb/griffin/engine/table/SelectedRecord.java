@@ -269,8 +269,8 @@ public class SelectedRecord implements Record {
     }
 
     @Override
-    public boolean hasIndependentFlyweights() {
-        return base.hasIndependentFlyweights();
+    public boolean hasIndependentFlyweights(int col) {
+        return base.hasIndependentFlyweights(getColumnIndex(col));
     }
 
     public void of(Record record) {

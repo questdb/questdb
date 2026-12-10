@@ -442,20 +442,8 @@ public class RecordComparatorCompiler {
      * method signatures in constant pool in bytecode.
      */
     private void instrumentSetLeftMethod(int nameIndex, int descIndex, IntList keyColumns) {
-        boolean hasCopiedObject = hasConditionallyCopiedObject || strSinkFieldIndices.size() > 0;
-        int maxStack = symbolColumnIndices.size() == 0 && !hasCopiedObject ? 3 : 4;
-        int maxLocals = hasConditionallyCopiedObject ? 3 : 2;
-        asm.startMethod(nameIndex, descIndex, maxStack, maxLocals);
-        if (hasConditionallyCopiedObject) {
-            // boolean isIndependent = record.hasIndependentFlyweights()
-            // stack: []
-            asm.aload(1);
-            // stack: [record]
-            asm.invokeInterface(hasIndependentFlyweightsMethodIndex, 0);
-            // stack: [boolean]
-            asm.istore(2);
-            // stack: []
-        }
+        int maxStack = hasConditionallyCopiedObject ? 5 : (symbolColumnIndices.size() > 0 || strSinkFieldIndices.size() > 0 ? 4 : 3);
+        asm.startMethod(nameIndex, descIndex, maxStack, 2);
         int fieldIndex = 0;
         int accessorIndex = 0;
         int symbolIdx = 0;
@@ -552,7 +540,7 @@ public class RecordComparatorCompiler {
 
     // Emits: this.targetField = copyMethod(record.getX(columnIndex), this.bufferField, isIndependent).
     // Copies the left flyweight into a comparator-owned buffer unless the record guarantees
-    // independent flyweights (and dynamic symbols always copy).
+    // independent flyweights for columnIndex (and dynamic symbols always copy).
     private void instrumentSetLeftCopiedObject(
             int columnIndex,
             int recordAccessorIndex,
@@ -577,7 +565,11 @@ public class RecordComparatorCompiler {
         if (isAlwaysCopy) {
             asm.iconst(0);
         } else {
-            asm.iload(2);
+            asm.aload(1);
+            // stack: [this, value, buffer, record]
+            asm.iconst(columnIndex);
+            // stack: [this, value, buffer, record, colIdx]
+            asm.invokeInterface(hasIndependentFlyweightsMethodIndex, 1);
         }
         // stack: [this, value, buffer, isIndependent]
         asm.invokeStatic(copyMethodIndex);
@@ -692,7 +684,7 @@ public class RecordComparatorCompiler {
             hasIndependentFlyweightsMethodIndex = asm.poolInterfaceMethod(
                     recordClassIndex,
                     "hasIndependentFlyweights",
-                    "()Z"
+                    "(I)Z"
             );
         }
         if (strSinkFieldIndices.size() > 0) {

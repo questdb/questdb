@@ -303,8 +303,9 @@ final class WindowLightRecord implements Record {
     }
 
     @Override
-    public boolean hasIndependentFlyweights() {
-        return base.hasIndependentFlyweights();
+    public boolean hasIndependentFlyweights(int col) {
+        int encoded = sourceMap.getQuick(col);
+        return encoded >= 0 ? base.hasIndependentFlyweights(encoded) : narrow.hasIndependentFlyweights(-encoded - 1);
     }
 
     void of(Record base, Record narrow, long rowIndex) {

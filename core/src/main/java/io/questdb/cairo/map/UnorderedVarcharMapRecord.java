@@ -331,6 +331,11 @@ final class UnorderedVarcharMapRecord implements MapRecord {
     }
 
     @Override
+    public boolean hasIndependentFlyweights(int col) {
+        return true;
+    }
+
+    @Override
     public long keyHashCode() {
         int lenAndFlags = Unsafe.getInt(startAddress + 4);
         long ptr = Unsafe.getLong(startAddress + 8) & UnorderedVarcharMap.PTR_MASK;

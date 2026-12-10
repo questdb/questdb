@@ -288,8 +288,8 @@ public class ExtraNullColumnRecord implements Record {
     }
 
     @Override
-    public boolean hasIndependentFlyweights() {
-        return base.hasIndependentFlyweights();
+    public boolean hasIndependentFlyweights(int col) {
+        return col >= columnSplit || base.hasIndependentFlyweights(col);
     }
 
     public void of(Record record) {

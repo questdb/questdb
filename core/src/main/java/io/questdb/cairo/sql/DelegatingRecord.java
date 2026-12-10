@@ -263,8 +263,8 @@ public class DelegatingRecord implements Record {
     }
 
     @Override
-    public boolean hasIndependentFlyweights() {
-        return base.hasIndependentFlyweights();
+    public boolean hasIndependentFlyweights(int col) {
+        return base.hasIndependentFlyweights(col);
     }
 
     public void of(Record base) {

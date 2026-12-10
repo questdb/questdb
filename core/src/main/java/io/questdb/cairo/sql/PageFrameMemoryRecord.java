@@ -828,7 +828,7 @@ public class PageFrameMemoryRecord implements Record, StableStringSource, QuietC
     }
 
     @Override
-    public boolean hasIndependentFlyweights() {
+    public boolean hasIndependentFlyweights(int col) {
         return true;
     }
 

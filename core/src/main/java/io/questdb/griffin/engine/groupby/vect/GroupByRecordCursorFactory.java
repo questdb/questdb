@@ -960,6 +960,11 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
                 return getLong(col);
             }
 
+            @Override
+            public boolean hasIndependentFlyweights(int col) {
+                return true;
+            }
+
             public void of(long pRow) {
                 this.pRow = pRow;
             }

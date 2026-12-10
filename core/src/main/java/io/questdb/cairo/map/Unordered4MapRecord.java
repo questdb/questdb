@@ -306,6 +306,11 @@ final class Unordered4MapRecord implements MapRecord {
     }
 
     @Override
+    public boolean hasIndependentFlyweights(int col) {
+        return true;
+    }
+
+    @Override
     public long keyHashCode() {
         return Hash.hashInt64(Unsafe.getInt(startAddress));
     }

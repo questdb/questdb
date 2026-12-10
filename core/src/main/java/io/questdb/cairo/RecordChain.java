@@ -714,7 +714,7 @@ public class RecordChain implements Closeable, RecordCursor, RecordSinkSPI, Wind
         }
 
         @Override
-        public boolean hasIndependentFlyweights() {
+        public boolean hasIndependentFlyweights(int col) {
             return true;
         }
 
