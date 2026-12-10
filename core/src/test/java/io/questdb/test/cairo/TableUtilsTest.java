@@ -462,6 +462,18 @@ public class TableUtilsTest extends AbstractTest {
         testIsValidColumnName('$', true);
         Assert.assertFalse(TableUtils.isValidColumnName("", 2));
         Assert.assertFalse(TableUtils.isValidColumnName("abc", 2));
+
+        Assert.assertEquals(127, TableUtils.effectiveMaxFileNameLength(127));
+        Assert.assertEquals(TableUtils.MAX_SAFE_FILE_NAME_LENGTH, TableUtils.effectiveMaxFileNameLength(TableUtils.MAX_SAFE_FILE_NAME_LENGTH));
+        Assert.assertEquals(TableUtils.MAX_SAFE_FILE_NAME_LENGTH, TableUtils.effectiveMaxFileNameLength(255));
+        Assert.assertEquals(TableUtils.MAX_SAFE_FILE_NAME_LENGTH, TableUtils.effectiveMaxFileNameLength(Integer.MAX_VALUE));
+
+        Assert.assertTrue(TableUtils.isValidColumnName("c".repeat(TableUtils.MAX_SAFE_FILE_NAME_LENGTH), 255));
+        Assert.assertFalse(TableUtils.isValidColumnName("c".repeat(TableUtils.MAX_SAFE_FILE_NAME_LENGTH + 1), 255));
+        Assert.assertFalse(TableUtils.isValidColumnName("c".repeat(TableUtils.MAX_SAFE_FILE_NAME_LENGTH + 1), Integer.MAX_VALUE));
+        // 116 x 2-byte UTF-8 = 232 bytes fits under 233 bytes (and 116 chars <= 127); 78 x 3-byte UTF-8 = 234 bytes does not.
+        Assert.assertTrue(TableUtils.isValidColumnName("é".repeat(116), 127));
+        Assert.assertFalse(TableUtils.isValidColumnName("中".repeat(78), 127));
     }
 
     @Test
@@ -497,6 +509,12 @@ public class TableUtilsTest extends AbstractTest {
 
         Assert.assertFalse(TableUtils.isValidTableName("abc", 2));
         Assert.assertTrue(TableUtils.isValidTableName("الْعَرَبِيَّة", 127));
+
+        Assert.assertTrue(TableUtils.isValidTableName("t".repeat(TableUtils.MAX_SAFE_FILE_NAME_LENGTH), 255));
+        Assert.assertFalse(TableUtils.isValidTableName("t".repeat(TableUtils.MAX_SAFE_FILE_NAME_LENGTH + 1), 255));
+        Assert.assertFalse(TableUtils.isValidTableName("t".repeat(TableUtils.MAX_SAFE_FILE_NAME_LENGTH + 1), Integer.MAX_VALUE));
+        Assert.assertTrue(TableUtils.isValidTableName("é".repeat(116), 127));
+        Assert.assertFalse(TableUtils.isValidTableName("中".repeat(78), 127));
     }
 
     @Test
