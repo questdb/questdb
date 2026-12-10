@@ -546,7 +546,12 @@ public class FilterShapeCoverageTest extends AbstractCairoTest {
         // bounds bound to variables. The bind variables, the columns and the
         // sub-queries leave the filter of the bind variant stable within a
         // cursor, so it runs parallel; a list without a numeric column takes
-        // no leaf.
+        // no leaf. The bind context binds every bindable constant, so most
+        // bind leaves of each function pass a bound, the centre or the radius
+        // as a bind variable and keep a filter over it. A leaf of literals
+        // passes the stability check too, so only the counts of those leaves
+        // notice a generator that stopped binding the bounds and left the
+        // fuzzer no spatial filter over bind variables.
         final ObjList<FuzzColumn> columns = new ObjList<>();
         columns.add(new FuzzColumn("c_byte", ByteType.INSTANCE));
         columns.add(new FuzzColumn("c_short", ShortType.INSTANCE));
@@ -571,6 +576,7 @@ public class FilterShapeCoverageTest extends AbstractCairoTest {
             final StringSink literalLeaf = new StringSink();
             final StringSink bindLeaf = new StringSink();
             final int[] functionCounts = new int[3];
+            final int[] boundBindCounts = new int[3];
             int subQueryCount = 0;
             int bindFilterCount = 0;
             for (int i = 0; i < SPATIAL_LEAF_DRAWS; i++) {
@@ -583,7 +589,8 @@ public class FilterShapeCoverageTest extends AbstractCairoTest {
                 if (literalLeaf.toString().contains("bork_col")) {
                     continue;
                 }
-                functionCounts[literalLeaf.toString().startsWith("within_box(") ? 0 : literalLeaf.toString().startsWith("within_radius(") ? 1 : 2]++;
+                final int function = literalLeaf.toString().startsWith("within_box(") ? 0 : literalLeaf.toString().startsWith("within_radius(") ? 1 : 2;
+                functionCounts[function]++;
                 if (literalLeaf.toString().contains("(SELECT ")) {
                     subQueryCount++;
                 }
@@ -592,8 +599,13 @@ public class FilterShapeCoverageTest extends AbstractCairoTest {
                 }
                 bindVariableService.clear();
                 final ObjList<String> bindNames = bindContext.getBindNames();
+                // a point is a column, its remainder or a CASE, so a bind
+                // variable after a comma stands for a bound, the centre or the
+                // radius
+                boolean hasBoundBind = false;
                 for (int j = 0, n = bindNames.size(); j < n; j++) {
                     bindVariableService.setStr(bindNames.getQuick(j), bindContext.getBindValues().getQuick(j));
+                    hasBoundBind |= bindLeaf.toString().contains(", :" + bindNames.getQuick(j) + "::DOUBLE");
                 }
                 try (RecordCursorFactory factory = select("SELECT * FROM t WHERE " + bindLeaf)) {
                     // a call whose bounds are all NULL literals folds into false and leaves no filter
@@ -602,11 +614,20 @@ public class FilterShapeCoverageTest extends AbstractCairoTest {
                         Assert.assertTrue("stable within a cursor: " + bindLeaf, filter.isStableWithinCursor());
                         bindFilterCount++;
                     }
+                    if (hasBoundBind) {
+                        Assert.assertNotNull("filter over a bind variable: " + bindLeaf, filter);
+                        boundBindCounts[function]++;
+                    }
                 }
             }
             bindVariableService.clear();
             for (int count : functionCounts) {
                 Assert.assertTrue(count > SPATIAL_LEAF_DRAWS / 6);
+            }
+            // a floor per function, so that none loses its bind variables
+            // unnoticed; together they exceed SPATIAL_LEAF_DRAWS / 2
+            for (int count : boundBindCounts) {
+                Assert.assertTrue("leaves with a bound, centre or radius bind variable: " + count, count > SPATIAL_LEAF_DRAWS / 6);
             }
             Assert.assertTrue(subQueryCount > 0);
             Assert.assertTrue(bindFilterCount > SPATIAL_LEAF_DRAWS / 2);
