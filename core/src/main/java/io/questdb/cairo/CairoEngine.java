@@ -4253,6 +4253,8 @@ public class CairoEngine implements Closeable, WriterSource {
         }
     }
 
+    // Records the definition in the format version this build records, which the view WAL event carries, so a replica
+    // records it in the same version, see ApplyWal2TableJob.
     public void replaceViewDefinition(
             TableToken viewToken,
             @NotNull String viewSql,
@@ -4262,8 +4264,8 @@ public class CairoEngine implements Closeable, WriterSource {
     ) {
         final long seqTxn;
         try (ViewWalWriter walWriter = getViewWalWriter(viewToken)) {
-            seqTxn = walWriter.replaceViewDefinition(viewSql, dependencies);
-            updateViewDefinition(viewToken, viewSql, dependencies, seqTxn, blockFileWriter, path);
+            seqTxn = walWriter.replaceViewDefinition(viewSql, dependencies, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION);
+            updateViewDefinition(viewToken, viewSql, dependencies, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION, seqTxn, blockFileWriter, path);
         }
     }
 
@@ -4596,12 +4598,13 @@ public class CairoEngine implements Closeable, WriterSource {
             TableToken viewToken,
             @NotNull String viewSql,
             @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies,
+            int formatVersion,
             long seqTxn,
             BlockFileWriter blockFileWriter,
             Path path
     ) {
         path.of(configuration.getDbRoot());
-        if (viewGraph.updateView(viewToken, viewSql, dependencies, seqTxn, blockFileWriter, path)) {
+        if (viewGraph.updateView(viewToken, viewSql, dependencies, formatVersion, seqTxn, blockFileWriter, path)) {
             viewStateStore.enqueueCompile(viewToken);
         }
     }
