@@ -1253,6 +1253,56 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSubQueryFilterContextsStayUnstableWithinExecution() throws Exception {
+        // A sub-query filter is stable within a cursor, so it runs parallel, but not within an execution, as the
+        // factory of its sub-query proves nothing. A parallel operator that takes it over does not claim to be stable
+        // within an execution, as the serial operator over the serial filter it replaced did not, and neither does
+        // any factory above it, so the consumers of that claim, such as interval pruning by a scalar sub-query and the
+        // stream GROUP BY, decide as they did when the filter ran serially. The table scans below the operator prove
+        // their stability, so the walk down the factories stops at them.
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 100);
+        withPool((_, compiler, sqlExecutionContext) -> {
+            createSubQueryFilterTables(compiler, sqlExecutionContext);
+            final String[] filters = {
+                    "f.sym IN (SELECT DISTINCT sym FROM dim WHERE grp > 0)",
+                    "f.price > (SELECT price FROM dim ORDER BY price DESC LIMIT 1)",
+            };
+            // a query whose parallel operator takes the filter over, then the fragment of its plan that shows it
+            final String[][] contexts = {
+                    {"SELECT q.ts, q.sym, q.bid, f.price FROM quotes q ASOF JOIN (SELECT * FROM fact f WHERE %s) f ON (sym)", "Filtered AsOf Join Fast\n      filter: "},
+                    {"SELECT f.sym, sum(f.price) s, count() c FROM fact f WHERE %s GROUP BY f.sym ORDER BY 1", "Async Group By workers: 4"},
+                    {"SELECT ts, count() c, sum(price) s FROM fact f WHERE %s SAMPLE BY 1d", "Async Group By workers: 4"},
+                    {"SELECT f.ts, f.sym, f.price FROM fact f WHERE %s ORDER BY f.price DESC, f.ts LIMIT 3", "Async Top K lo: 3 workers: 4"},
+                    {
+                            "SELECT f.ts, f.sym, f.price, sum(q.bid) sb FROM fact f WINDOW JOIN quotes q ON (sym) "
+                                    + "RANGE BETWEEN 1 MINUTE PRECEDING AND 1 MINUTE FOLLOWING WHERE %s",
+                            "Async Window Fast Join workers: 4"
+                    },
+                    {
+                            "SELECT h.offset, f.sym, count() c, avg(q.bid) ab FROM fact f HORIZON JOIN quotes q ON (f.sym = q.sym) "
+                                    + "LIST (0s, 1s) AS h WHERE %s ORDER BY 1, 2",
+                            "Async Horizon Join workers: 4"
+                    },
+            };
+            for (String filter : filters) {
+                for (String[] context : contexts) {
+                    final String query = context[0].formatted(filter);
+                    assertQuery(query)
+                            .withContext(sqlExecutionContext)
+                            .noLeakCheck()
+                            .assertsPlanContaining(context[1]);
+                    try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
+                        for (RecordCursorFactory f = factory; f != null && !f.supportsPageFrameCursor(); f = f.getBaseFactory()) {
+                            Assert.assertFalse(query + ": " + f.getClass().getSimpleName(), f.isStableWithinExecution());
+                        }
+                    }
+                }
+            }
+            resetTaskCapacities();
+        });
+    }
+
+    @Test
     public void testSubQueryFilterDataShapes() throws Exception {
         // A sub-query filter runs parallel over an empty table, an interval without rows, a single row and a column
         // of NULLs. The query thread runs the sub-query once per execution even when no page frame reaches a worker,

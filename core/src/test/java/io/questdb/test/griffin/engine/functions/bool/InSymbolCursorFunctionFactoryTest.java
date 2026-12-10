@@ -233,17 +233,19 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
     public void testIsStableWithinCursorFollowsValueArgument() throws Exception {
         // The IN function runs its sub-query once per cursor and hands the result to the worker clones, so the value
         // argument alone decides whether it is stable within a cursor, whether its symbol table is static, as a
-        // symbol column's is, or not, as a symbol expression's is. The sub-query's factory proves nothing, which
-        // keeps the function unstable within an execution.
+        // symbol column's is, or not, as a symbol expression's is. A value stable within a cursor only, as a CASE over
+        // a sub-query is, keeps it stable within a cursor. The sub-query's factory proves nothing, which keeps the
+        // function unstable within an execution.
         assertMemoryLeak(() -> {
             for (boolean isStatic : new boolean[]{false, true}) {
-                for (boolean isValueStable : new boolean[]{false, true}) {
+                // whether the value is stable within a cursor and within an execution
+                for (boolean[] valueStability : new boolean[][]{{false, false}, {true, false}, {true, true}}) {
                     final ObjList<Function> args = new ObjList<>();
-                    args.add(new StubSymbolFunction(isStatic, isValueStable));
+                    args.add(new StubSymbolFunction(isStatic, valueStability[0], valueStability[1]));
                     args.add(new CursorFunction(new TestCursorFactory(ColumnType.SYMBOL)));
                     try (Function function = new InSymbolCursorFunctionFactory().newInstance(0, args, new IntList(), configuration, sqlExecutionContext)) {
                         Assert.assertEquals(isStatic ? "SymbolInCursorFunc" : "StrInCursorFunc", function.getClass().getSimpleName());
-                        Assert.assertEquals(isValueStable, function.isStableWithinCursor());
+                        Assert.assertEquals(valueStability[0], function.isStableWithinCursor());
                         Assert.assertFalse(function.isStableWithinExecution());
                     }
                 }
@@ -758,12 +760,14 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
     }
 
     private static class StubSymbolFunction extends SymbolFunction {
-        private final boolean isStable;
+        private final boolean isStableWithinCursor;
+        private final boolean isStableWithinExecution;
         private final boolean isStatic;
 
-        private StubSymbolFunction(boolean isStatic, boolean isStable) {
+        private StubSymbolFunction(boolean isStatic, boolean isStableWithinCursor, boolean isStableWithinExecution) {
             this.isStatic = isStatic;
-            this.isStable = isStable;
+            this.isStableWithinCursor = isStableWithinCursor;
+            this.isStableWithinExecution = isStableWithinExecution;
         }
 
         @Override
@@ -782,8 +786,13 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
         }
 
         @Override
+        public boolean isStableWithinCursor() {
+            return isStableWithinCursor;
+        }
+
+        @Override
         public boolean isStableWithinExecution() {
-            return isStable;
+            return isStableWithinExecution;
         }
 
         @Override

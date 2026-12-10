@@ -182,24 +182,26 @@ public class BetweenTimestampCursorFunctionFactoryTest extends AbstractCairoTest
     public void testIsStableWithinCursorFollowsNonCursorArguments() throws Exception {
         // BETWEEN with a sub-query bound runs the sub-query once per cursor and hands the bound to the worker clones,
         // so its other arguments alone decide whether it is stable within a cursor. A constant or runtime-constant
-        // bound folds into an epoch that the clones receive as well, yet one that is not stable within an execution
-        // still makes the function unstable. No such TIMESTAMP function reaches a filter today, so a stub stands in.
-        // The sub-query's factory proves nothing, which keeps the function unstable within an execution.
+        // bound folds into an epoch that the clones receive as well, yet one that is not stable within a cursor
+        // still makes the function unstable, and one stable within a cursor only keeps it stable within a cursor.
+        // No such TIMESTAMP function reaches a filter today, so a stub stands in. The sub-query's factory proves
+        // nothing, which keeps the function unstable within an execution.
         assertMemoryLeak(() -> {
-            for (boolean isBoundStable : new boolean[]{false, true}) {
+            // whether the bound is stable within a cursor and within an execution
+            for (boolean[] boundStability : new boolean[][]{{false, false}, {true, false}, {true, true}}) {
                 final GenericRecordMetadata metadata = new GenericRecordMetadata();
                 metadata.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
                 final ObjList<Function> args = new ObjList<>();
                 args.add(TimestampColumn.newInstance(0, ColumnType.TIMESTAMP));
                 args.add(new CursorFunction(new EmptyTableRecordCursorFactory(metadata)));
-                args.add(new RuntimeConstantTimestampFunction(isBoundStable));
+                args.add(new RuntimeConstantTimestampFunction(boundStability[0], boundStability[1]));
                 final IntList argPositions = new IntList();
                 argPositions.add(0);
                 argPositions.add(1);
                 argPositions.add(2);
                 try (Function function = new BetweenTimestampCursorLoFunctionFactory().newInstance(0, args, argPositions, configuration, sqlExecutionContext)) {
                     Assert.assertTrue(function.getClass().getName(), function.getClass().getName().endsWith("$CursorScalarFunc"));
-                    Assert.assertEquals(isBoundStable, function.isStableWithinCursor());
+                    Assert.assertEquals(boundStability[0], function.isStableWithinCursor());
                     Assert.assertFalse(function.isStableWithinExecution());
                 }
             }
@@ -565,11 +567,13 @@ public class BetweenTimestampCursorFunctionFactoryTest extends AbstractCairoTest
     }
 
     private static class RuntimeConstantTimestampFunction extends TimestampFunction {
-        private final boolean isStable;
+        private final boolean isStableWithinCursor;
+        private final boolean isStableWithinExecution;
 
-        private RuntimeConstantTimestampFunction(boolean isStable) {
+        private RuntimeConstantTimestampFunction(boolean isStableWithinCursor, boolean isStableWithinExecution) {
             super(ColumnType.TIMESTAMP);
-            this.isStable = isStable;
+            this.isStableWithinCursor = isStableWithinCursor;
+            this.isStableWithinExecution = isStableWithinExecution;
         }
 
         @Override
@@ -583,8 +587,13 @@ public class BetweenTimestampCursorFunctionFactoryTest extends AbstractCairoTest
         }
 
         @Override
+        public boolean isStableWithinCursor() {
+            return isStableWithinCursor;
+        }
+
+        @Override
         public boolean isStableWithinExecution() {
-            return isStable;
+            return isStableWithinExecution;
         }
     }
 }

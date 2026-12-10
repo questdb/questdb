@@ -1612,6 +1612,68 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
     }
 
     @Test
+    public void testWorkerCloneEvaluatesJoinMasterFrameWithDonatedUnprovenSubQueryState() throws Exception {
+        // A WINDOW JOIN and a HORIZON JOIN without aggregates take over the parallel filter of their master, compile
+        // its worker clones and init them in their own atoms. The query thread runs the DISTINCT sub-query, which does
+        // not prove itself stable within an execution, once, and every worker clone reads the threshold it hands
+        // over. Without the prevailing quote, a master row joins the quote of its own second only, as the symbol
+        // changes every second, and that quote's value equals the row's price.
+        runWithPool((compiler, ctx) -> {
+            execute(compiler, "CREATE TABLE src (ts TIMESTAMP)", ctx);
+            execute(compiler, "INSERT INTO src VALUES (5000)", ctx);
+            // t and q hold x from 1 to 10_000 at x - 1 seconds, with the symbol of x % 3
+            execute(
+                    compiler,
+                    "CREATE TABLE t AS (" +
+                            "  SELECT x::double price, ('s' || (x % 3))::symbol sym, timestamp_sequence(0, 1000000) ts" +
+                            "  FROM long_sequence(10000)" +
+                            ") TIMESTAMP(ts) PARTITION BY DAY",
+                    ctx
+            );
+            execute(
+                    compiler,
+                    "CREATE TABLE q AS (" +
+                            "  SELECT x::double v, ('s' || (x % 3))::symbol sym, timestamp_sequence(0, 1000000) ts" +
+                            "  FROM long_sequence(10000)" +
+                            ") TIMESTAMP(ts) PARTITION BY DAY",
+                    ctx
+            );
+            final String filter = "test_worker_clone(t.price::string::double > (SELECT DISTINCT test_timestamp_counter(ts)::long FROM src), t.price)";
+            final String windowJoin = "SELECT t.price, sum(q.v) s FROM t WINDOW JOIN q ON (sym) "
+                    + "RANGE BETWEEN 1 SECOND PRECEDING AND 1 SECOND FOLLOWING EXCLUDE PREVAILING WHERE " + filter;
+            final String horizonJoin = "SELECT t.price, h.offset, q.v FROM t HORIZON JOIN q ON (sym) LIST (0s) AS h WHERE " + filter;
+            TestWorkerCloneFunctionFactory.arm(5000);
+            try {
+                assertQuery(windowJoin)
+                        .withContext(ctx)
+                        .noLeakCheck()
+                        .assertsPlanContaining("Async Window Fast Join workers: 4", "master filter: test_worker_clone(");
+                assertQuery(horizonJoin)
+                        .withContext(ctx)
+                        .noLeakCheck()
+                        .assertsPlanContaining("Async Horizon Join Projection workers: 4", "filter: test_worker_clone(");
+            } finally {
+                TestWorkerCloneFunctionFactory.disarm();
+            }
+            // the prices 5_001 to 10_000 pass
+            final StringBuilder windowRows = new StringBuilder("price\ts\n");
+            final StringBuilder horizonRows = new StringBuilder("price\toffset\tv\n");
+            for (int price = 5001; price <= 10_000; price++) {
+                windowRows.append(price).append(".0\t").append(price).append(".0\n");
+                horizonRows.append(price).append(".0\t0\t").append(price).append(".0\n");
+            }
+            SubQueryWorkerCloneAssert.assertClonesShareSubQueryResult(
+                    compiler, ctx, windowJoin, 9, 5000, 10_000,
+                    TestTimestampCounterFactory.COUNTER, 1, windowRows.toString()
+            );
+            SubQueryWorkerCloneAssert.assertClonesShareSubQueryResult(
+                    compiler, ctx, horizonJoin, 9, 5000, 10_000,
+                    TestTimestampCounterFactory.COUNTER, 1, horizonRows.toString()
+            );
+        });
+    }
+
+    @Test
     public void testUnprovenSubQueryNullAndEmptyResultsOnParallelFilter() throws Exception {
         // An empty sub-query, whose ORDER BY ... LIMIT does not prove itself stable within an execution, reaches the
         // parallel filter as a NULL threshold that the worker clones of the cast left operand share. The strict
