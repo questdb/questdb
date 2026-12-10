@@ -156,8 +156,13 @@ public final class FilteredAsOfJoinNoKeyFastRecordCursorFactory extends Abstract
         CairoException.rethrowCleanupFailure(failure);
     }
 
+    // The cursor calls this from close() to release what slaveRecordFilter.init() built. _close()
+    // nulls the filter before it closes the cursor.
+    private void filterCursorClosed() {
+        CairoException.rethrowCleanupFailure(Function.cursorClosedBestEffort(null, slaveRecordFilter));
+    }
+
     private class FilteredAsOfJoinKeyedFastRecordCursor extends AbstractAsOfJoinFastRecordCursor {
-        private SqlExecutionCircuitBreaker circuitBreaker;
         private Record filterRecord;
         private long highestKnownSlaveRowIdWithNoMatch = 0;
         private int unfilteredCursorFrameIndex = -1;
@@ -173,6 +178,12 @@ public final class FilteredAsOfJoinNoKeyFastRecordCursorFactory extends Abstract
                 int lookahead
         ) {
             super(columnSplit, nullRecord, masterTimestampIndex, masterTimestampType, slaveTimestampIndex, slaveTimestampType, lookahead);
+        }
+
+        @Override
+        public void close() {
+            super.close();
+            filterCursorClosed();
         }
 
         @Override
@@ -241,7 +252,7 @@ public final class FilteredAsOfJoinNoKeyFastRecordCursorFactory extends Abstract
                     // ops, we exhausted this frame, let's try the previous one
                     circuitBreaker.statefulThrowExceptionIfTrippedOrYield(); // check if we are still alive
 
-                    if (!slaveTimeFrameCursor.prev()) {
+                    if (!slaveTimeFrameCursor.openPrev()) {
                         // there is no previous frame, we are done, no match :(
                         // if we are here, chances are we are also pretty slow because we are scanning the entire slave cursor
                         // until we either exhaust the cursor or find a matching record
@@ -255,8 +266,6 @@ public final class FilteredAsOfJoinNoKeyFastRecordCursorFactory extends Abstract
                         // 17.5 trillion rows. we don't expect to ever reach this limit within a single partition.
                         break;
                     }
-
-                    slaveTimeFrameCursor.open();
                     filteredFrameIndex = timeFrame.getFrameIndex();
                     filteredRowId = timeFrame.getRowHi() - 1;
                     currentFrameLo = timeFrame.getRowLo();
@@ -291,8 +300,7 @@ public final class FilteredAsOfJoinNoKeyFastRecordCursorFactory extends Abstract
         }
 
         public void of(RecordCursor masterCursor, TimeFrameCursor slaveCursor, Record filterRecord, SqlExecutionCircuitBreaker circuitBreaker) {
-            super.of(masterCursor, slaveCursor);
-            this.circuitBreaker = circuitBreaker;
+            super.of(masterCursor, slaveCursor, circuitBreaker);
             this.filterRecord = filterRecord;
         }
 

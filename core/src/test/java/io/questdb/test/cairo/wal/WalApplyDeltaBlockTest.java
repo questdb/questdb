@@ -471,6 +471,155 @@ public class WalApplyDeltaBlockTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testDedupBlockNoDuplicates() throws Exception {
+        assertMemoryLeak(() -> {
+            // Dedup enabled, distinct timestamps across transactions: exercises the SHUFFLE_INDEX_FORMAT branch
+            // of fillDedupWalBlockRowTxnOffsets.
+            final long applied = createDedupTable("dedup_no_dups", "DEDUP UPSERT KEYS(ts, k)");
+            for (int k = 0; k < 5; k++) {
+                execute("INSERT INTO dedup_no_dups VALUES ("
+                        + (k * 100) + ", 's" + k + "', " + (DAY_2020_01_01 + (40 - k) * MINUTE_MICROS) + "::TIMESTAMP), ("
+                        + (k * 100 + 1) + ", 's" + k + "', " + (DAY_2020_01_01 + (10 + k) * MINUTE_MICROS) + "::TIMESTAMP)");
+            }
+            drainWalQueue();
+            assertEquals(1, publications.size());
+            assertDedupPublication(publications.getQuick(0), applied + 1, applied + 5, 10, applied);
+        });
+    }
+
+    @Test
+    public void testDedupSkipBlockTracksEarliestWinnerTxn() throws Exception {
+        assertMemoryLeak(() -> {
+            final long applied = createDedupTable("dedup_skip", "DEDUP SKIP KEYS(ts, k)");
+            // At minute 20: key 'a' appears in txns 0, 2, 4 -> txn 0 wins under SKIP;
+            //               key 'b' appears in txns 1, 3 -> txn 1 wins under SKIP;
+            //               key 'c' appears only in txn 4 -> txn 4 wins.
+            // Plus unique timestamps per txn across two WAL writers and >256 rows (revBytes = 2).
+            final TableToken token = engine.verifyTableName("dedup_skip");
+            try (WalWriter first = engine.getWalWriter(token); WalWriter second = engine.getWalWriter(token)) {
+                for (int k = 0; k < 5; k++) {
+                    final WalWriter writer = k % 2 == 0 ? first : second;
+                    if (k % 2 == 0) {
+                        appendDedupRow(writer, DAY_2020_01_01 + 20 * MINUTE_MICROS, k * 100, "a");
+                    } else {
+                        appendDedupRow(writer, DAY_2020_01_01 + 20 * MINUTE_MICROS, k * 100, "b");
+                    }
+                    if (k == 4) {
+                        appendDedupRow(writer, DAY_2020_01_01 + 20 * MINUTE_MICROS, k * 100 + 1, "c");
+                    }
+                    for (int r = 0; r < 60; r++) {
+                        appendDedupRow(writer, DAY_2020_01_01 + (30 + r * 5 + (4 - k)) * MINUTE_MICROS, k * 100 + 10 + r, "u" + r);
+                    }
+                    writer.commit();
+                }
+            }
+            drainWalQueue();
+            assertEquals(1, publications.size());
+            final Publication pub = publications.getQuick(0);
+            // 3 surviving keys at minute 20 + 5 * 60 unique rows = 303 surviving rows (from 306 input rows)
+            assertDedupPublication(pub, applied + 1, applied + 5, 303, applied);
+            // At minute 20, the 3 surviving rows must belong to txns 0 ('a'), 1 ('b'), and 4 ('c').
+            long[] min20Txns = new long[3];
+            for (int r = 0; r < 3; r++) {
+                assertEquals(DAY_2020_01_01 + 20 * MINUTE_MICROS, pub.timestamps[r]);
+                min20Txns[r] = pub.seqTxns[r] - (applied + 1);
+            }
+            Arrays.sort(min20Txns);
+            assertEquals("[0, 1, 4]", Arrays.toString(min20Txns));
+        });
+    }
+
+    @Test
+    public void testDedupTimestampOnlyBlock() throws Exception {
+        assertMemoryLeak(() -> {
+            // Timestamp-only dedup exercises dedupKeyCount == 0 (dedup_sorted_timestamp_index).
+            final long applied = createDedupTable("dedup_ts_only", "DEDUP UPSERT KEYS(ts)");
+            for (int k = 0; k < 4; k++) {
+                execute("INSERT INTO dedup_ts_only VALUES ("
+                        + (k * 100) + ", 'x', " + (DAY_2020_01_01 + 20 * MINUTE_MICROS) + "::TIMESTAMP), ("
+                        + (k * 100 + 1) + ", 'y', " + (DAY_2020_01_01 + (10 + k) * MINUTE_MICROS) + "::TIMESTAMP)");
+            }
+            drainWalQueue();
+            assertEquals(1, publications.size());
+            final Publication pub = publications.getQuick(0);
+            // 4 unique rows at minutes 10..13 + 1 winner (txn 3) at minute 20 = 5 rows
+            assertDedupPublication(pub, applied + 1, applied + 4, 5, applied);
+            assertEquals(applied + 4, pub.seqTxns[4]);
+            assertEquals(300, pub.values[4]);
+        });
+    }
+
+    @Test
+    public void testDedupUpsertBlockTracksLatestWinnerTxn() throws Exception {
+        assertMemoryLeak(() -> {
+            final long applied = createDedupTable("dedup_upsert", "DEDUP UPSERT KEYS(ts, k)");
+            // Interleaved symbol keys across 5 txns: at minute 20, 'a' appears in 0,2,4 -> txn 4 wins;
+            // 'b' appears in 1,3 -> txn 3 wins; 'c' appears in 0 -> txn 0 wins.
+            for (int k = 0; k < 5; k++) {
+                final StringBuilder sql = new StringBuilder("INSERT INTO dedup_upsert VALUES ");
+                sql.append("(").append(k * 100).append(", '").append(k % 2 == 0 ? "a" : "b").append("', ")
+                        .append(DAY_2020_01_01 + 20 * MINUTE_MICROS).append("::TIMESTAMP)");
+                if (k == 0) {
+                    sql.append(", (").append(k * 100 + 1).append(", 'c', ")
+                            .append(DAY_2020_01_01 + 20 * MINUTE_MICROS).append("::TIMESTAMP)");
+                }
+                sql.append(", (").append(k * 100 + 2).append(", 'u").append(k).append("', ")
+                        .append(DAY_2020_01_01 + (40 - k) * MINUTE_MICROS).append("::TIMESTAMP)");
+                execute(sql);
+            }
+            drainWalQueue();
+            assertEquals(1, publications.size());
+            final Publication pub = publications.getQuick(0);
+            // 3 survivors at minute 20 ('a'->4, 'b'->3, 'c'->0) + 5 unique rows at 36..40 = 8 rows
+            assertDedupPublication(pub, applied + 1, applied + 5, 8, applied);
+            long[] min20Txns = new long[3];
+            for (int r = 0; r < 3; r++) {
+                assertEquals(DAY_2020_01_01 + 20 * MINUTE_MICROS, pub.timestamps[r]);
+                min20Txns[r] = pub.seqTxns[r] - (applied + 1);
+            }
+            Arrays.sort(min20Txns);
+            assertEquals("[0, 3, 4]", Arrays.toString(min20Txns));
+        });
+    }
+
+    private static void appendDedupRow(WalWriter writer, long timestamp, int value, String key) {
+        final TableWriter.Row row = writer.newRow(timestamp);
+        row.putInt(0, value);
+        row.putSym(1, key);
+        row.append();
+    }
+
+    /**
+     * Same as {@link #assertPublication}, except equal timestamps are ordered by dedup key rather than
+     * transaction order.
+     */
+    private static void assertDedupPublication(Publication publication, long firstSeqTxn, long seqTxn, int rows, long applied) {
+        assertEquals(firstSeqTxn, publication.firstSeqTxn);
+        assertEquals(seqTxn, publication.seqTxn);
+        assertEquals(rows, publication.values.length);
+        for (int r = 0; r < rows; r++) {
+            final long rowSeqTxn = publication.seqTxns[r];
+            assertEquals("row " + r + " of " + publication, applied + 1 + publication.values[r] / 100, rowSeqTxn);
+            assertTrue(rowSeqTxn >= firstSeqTxn && rowSeqTxn <= seqTxn);
+            if (r > 0) {
+                assertTrue("timestamp order at row " + r, publication.timestamps[r - 1] <= publication.timestamps[r]);
+            }
+        }
+    }
+
+    private static long createDedupTable(String name, String dedupClause) throws Exception {
+        execute("CREATE TABLE " + name + " (v INT, k SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL " + dedupClause);
+        execute("INSERT INTO " + name + " VALUES (-1, 'init', '2020-01-01T00:00:00'), (-2, 'init', '2020-01-10T00:00:00')");
+        drainWalQueue();
+        try (TableWriter writer = getWriter(name)) {
+            writer.getTxWriter().setPartitionDeltaActiveByTimestamp(DAY_2020_01_01);
+            writer.bumpPartitionTableVersion();
+            writer.commit();
+            return writer.getSeqTxn();
+        }
+    }
+
     /**
      * Checks a publication's bounds and rows: timestamp order with equal timestamps in transaction order, each
      * row's transaction the one its value names, and every row inside the bounds.

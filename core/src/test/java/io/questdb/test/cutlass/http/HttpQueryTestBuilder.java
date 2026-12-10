@@ -54,6 +54,9 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.mp.EagerThreadSetup;
+import io.questdb.mp.Job;
+import io.questdb.mp.SOCountDownLatch;
 import io.questdb.mp.WorkerPool;
 import io.questdb.network.PlainSocketFactory;
 import io.questdb.network.SocketFactory;
@@ -70,7 +73,9 @@ import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.junit.Assert;
 
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 
@@ -348,9 +353,16 @@ public class HttpQueryTestBuilder {
                 }
             });
 
+            // A worker sets its jobs up when it starts, on its own thread: the HTTP server's job fills
+            // the worker's pool of connection contexts, some 75 KiB of native memory. The test code
+            // must not start before that. assertQuery() compares native memory before and after a
+            // cursor, and counts a fill that lands in between as memory the cursor kept.
+            final WorkerSetupLatch workerSetupLatch = new WorkerSetupLatch(workerPool.getWorkerCount());
+            workerPool.assign(workerSetupLatch);
             workerPool.start(LOG);
 
             try {
+                workerSetupLatch.await();
                 code.run(engine, sqlExecutionContext);
             } finally {
                 workerPool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
@@ -491,5 +503,34 @@ public class HttpQueryTestBuilder {
     @FunctionalInterface
     public interface HttpClientCode {
         void run(CairoEngine engine, SqlExecutionContext sqlExecutionContext) throws Exception;
+    }
+
+    /**
+     * Tells the test thread when every worker has set up its jobs. A worker sets its jobs up in the
+     * order the pool received them, so the pool must receive this job last.
+     */
+    private static class WorkerSetupLatch implements Job, EagerThreadSetup {
+        private static final long AWAIT_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(60);
+        private final SOCountDownLatch latch;
+
+        private WorkerSetupLatch(int workerCount) {
+            this.latch = new SOCountDownLatch(workerCount);
+        }
+
+        @Override
+        public boolean run(@NotNull WorkerContext workerContext) {
+            return false;
+        }
+
+        @Override
+        public void setup() {
+            latch.countDown();
+        }
+
+        private void await() {
+            if (!latch.await(AWAIT_TIMEOUT_NANOS)) {
+                Assert.fail("HTTP workers did not set up their jobs [pending=" + latch.getCount() + ']');
+            }
+        }
     }
 }
