@@ -63,6 +63,37 @@ public class NonWalParquetLastPartitionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testInOrderInsertAfterAddPostingIndex() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, s SYMBOL) TIMESTAMP(ts) PARTITION BY DAY FORMAT PARQUET WAL");
+            execute("INSERT INTO t VALUES ('2022-02-26T00:00:00', 'a')");
+            drainWalQueue();
+            bypassWalAndRestart();
+            execute("ALTER TABLE t ALTER COLUMN s ADD INDEX TYPE POSTING");
+
+            execute("INSERT INTO t VALUES ('2022-02-26T01:00:00', 'a')");
+            execute("INSERT INTO t VALUES ('2022-02-26T02:00:00', 'b')");
+
+            assertQuery("SELECT ts, s FROM t WHERE s = 'a'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\ts
+                            2022-02-26T00:00:00.000000Z\ta
+                            2022-02-26T01:00:00.000000Z\ta
+                            """);
+            assertQuery("SELECT ts, s FROM t WHERE s = 'b'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\ts
+                            2022-02-26T02:00:00.000000Z\tb
+                            """);
+            assertPartitions("2022-02-26\ttrue\n");
+        });
+    }
+
+    @Test
     public void testInOrderInsertAfterBypassWal() throws Exception {
         assertMemoryLeak(() -> {
             createParquetTableAndBypassWal();

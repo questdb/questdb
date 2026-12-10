@@ -265,6 +265,37 @@ public class O3ParquetLastPartitionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testParquetLastTransitionTrimsPostingIndexedColumnAddedLater() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, a LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO x SELECT timestamp_sequence('2022-02-25T00:00:00', 1_000_000L), x FROM long_sequence(10_000)");
+            execute("ALTER TABLE x ADD COLUMN s SYMBOL");
+            execute("ALTER TABLE x ALTER COLUMN s ADD INDEX TYPE POSTING");
+            execute("INSERT INTO x VALUES ('2022-02-25T03:00:00', 10_001, 'k')");
+            execute("ALTER TABLE x SET FORMAT PARQUET");
+            // parquet day 2 replaces native day 1 as the last partition
+            execute("INSERT INTO x VALUES ('2022-02-26T00:00:00', 10_002, 'k')");
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("x")));
+
+            engine.releaseInactive();
+            assertQuery("SELECT ts, a, s FROM x WHERE s = 'k'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\ta\ts
+                            2022-02-25T03:00:00.000000Z\t10001\tk
+                            2022-02-26T00:00:00.000000Z\t10002\tk
+                            """);
+            assertQuery("SELECT count() FROM x WHERE s IS NULL")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n10000\n");
+        });
+    }
+
+    @Test
     public void testParquetLastTransitionWithBitmapIndexAsyncCommit() throws Exception {
         assertParquetLastTransitionWithBitmapIndex("async");
     }
