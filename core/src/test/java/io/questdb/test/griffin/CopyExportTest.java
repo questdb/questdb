@@ -1328,6 +1328,7 @@ public class CopyExportTest extends AbstractCairoTest {
                     new SymbolExportShape("SELECT t.sym, t.k, x.x FROM sym_src t CROSS JOIN long_sequence(2) x", 0, 1),
                     new SymbolExportShape("SELECT t.sym, d.sym dsym, t.v, d.w FROM sym_src t JOIN sym_dim d ON t.sym = d.sym", 0, 1),
                     new SymbolExportShape("SELECT t.sym, d.sym dsym, t.v, d.w FROM sym_src t LEFT JOIN sym_dim d ON t.sym = d.sym", 0, 1),
+                    new SymbolExportShape("SELECT t.sym, d.sym dsym, t.v, d.w1 FROM sym_src t LEFT JOIN (SELECT sym, w + 1 w1 FROM sym_dim) d ON t.sym = d.sym", 0, 1),
                     new SymbolExportShape("SELECT t.sym, d.sym dsym, t.v, d.w FROM sym_src t RIGHT JOIN sym_dim d ON t.sym = d.sym", 0, 1),
                     new SymbolExportShape("SELECT t.sym, d.sym dsym, t.v, d.w FROM sym_src t FULL JOIN sym_dim d ON t.sym = d.sym", 0, 1),
                     new SymbolExportShape("SELECT t.ts, t.sym, d.sym dsym FROM sym_src t ASOF JOIN sym_dim d", 1, 2),
@@ -1354,6 +1355,7 @@ public class CopyExportTest extends AbstractCairoTest {
                     new SymbolExportShape("SELECT sym, count() c FROM sym_src", 0),
                     new SymbolExportShape("SELECT sym AS s, count() c FROM sym_src", 0),
                     new SymbolExportShape("SELECT d.sym dsym, count() c FROM sym_src t ASOF JOIN sym_dim d ON (sym)", 0),
+                    new SymbolExportShape("SELECT d.sym dsym, count() c FROM sym_src t LEFT JOIN sym_dim d ON t.sym = d.sym GROUP BY d.sym", 0),
                     new SymbolExportShape("SELECT DISTINCT sym FROM sym_src", 0),
                     new SymbolExportShape("SELECT DISTINCT sym, k FROM sym_src", 0, 1),
                     new SymbolExportShape("SELECT DISTINCT p FROM pidx", 0),
@@ -1390,6 +1392,8 @@ public class CopyExportTest extends AbstractCairoTest {
                     SymbolExportShape.string("SELECT lag(sym, 0) OVER (ORDER BY ts) l, ts FROM sym_src", 0),
                     new SymbolExportShape("SELECT t.ts, t.sym, first(p.sym) fp FROM sym_src t WINDOW JOIN sym_dim p RANGE BETWEEN 1 hour PRECEDING AND 1 hour FOLLOWING", new int[]{1}, new int[]{2}),
                     SymbolExportShape.string("SELECT fs, count() c FROM (SELECT ts, first(sym) fs FROM sym_src SAMPLE BY 12h FILL(NULL))", 0),
+                    new SymbolExportShape("SELECT t.sym, d.l FROM sym_src t LEFT JOIN (SELECT w, lag(sym, 0) OVER (ORDER BY ts) l FROM sym_dim) d ON t.v = d.w", new int[]{0}, new int[]{1}),
+                    new SymbolExportShape("SELECT t.sym, d.f FROM sym_src t LEFT JOIN (SELECT w, first(sym) f FROM sym_dim GROUP BY w) d ON t.v = d.w", new int[]{0}, new int[]{1}),
                     // STRING: a join side that the optimizer made an empty table, whose symbol map has no memory
                     new SymbolExportShape("SELECT t.sym, e.sym esym FROM sym_src t LEFT JOIN (SELECT * FROM sym_dim WHERE 1 = 2) e ON t.v = e.w", new int[]{0}, new int[]{1})
             };
@@ -1900,6 +1904,9 @@ public class CopyExportTest extends AbstractCairoTest {
             // the master columns of WINDOW JOIN and the keys of HORIZON JOIN
             assertCursorExportEncodesKeys("SELECT t.ts, t.v, first(p.w) fw FROM kt t WINDOW JOIN kt p RANGE BETWEEN 1 hour PRECEDING AND 1 hour FOLLOWING", "window_join", 1);
             assertCursorExportEncodesKeys("SELECT h.offset, t.v, count() c FROM kt t HORIZON JOIN kt p LIST (0s, 1s) AS h", "horizon_join", 1);
+            // the slave key of full-fat ASOF JOIN and LT JOIN
+            assertCursorExportEncodesKeys("SELECT m.ts, b.v, b.c FROM kt m ASOF JOIN (SELECT ts, v, count() c FROM kt SAMPLE BY 1d) b ON (v)", "asof_join", 1);
+            assertCursorExportEncodesKeys("SELECT m.ts, b.v, b.c FROM kt m LT JOIN (SELECT ts, v, count() c FROM kt SAMPLE BY 1d) b ON (v)", "lt_join", 1);
         });
     }
 
@@ -4278,6 +4285,82 @@ public class CopyExportTest extends AbstractCairoTest {
                     });
 
             testCopyExport(stmt, test);
+        });
+    }
+
+    @Test
+    public void testCopyQueryMemoizedColumnValues() throws Exception {
+        // The page-frame-backed export evaluates the projection through one record that it moves
+        // from row to row, so it has to clear the memoizers on every row.
+        assertMemoryLeak(() -> {
+            allowFunctionMemoization();
+            execute("CREATE TABLE memo_values_src (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO memo_values_src SELECT x, timestamp_sequence('2024-01-01', 3_600_000_000L) FROM long_sequence(5)");
+
+            // a and s are memoized: the projection references each of them twice
+            final String query = """
+                    SELECT x, x * 2 a, a + 1 b, concat('s', x::string) s, s || '!' s1, ts
+                    FROM memo_values_src
+                    """;
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlanContaining("memoize(x*2)", "memoize(concat(");
+            assertExportMode(query, ParquetExportMode.PAGE_FRAME_BACKED);
+            copyToParquet("COPY (" + query + ") TO 'memo_values' WITH FORMAT PARQUET");
+            assertQuery("SELECT * FROM read_parquet('" + parquetPath("memo_values") + "')")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            x\ta\tb\ts\ts1\tts
+                            1\t2\t3\ts1\ts1!\t2024-01-01T00:00:00.000000Z
+                            2\t4\t5\ts2\ts2!\t2024-01-01T01:00:00.000000Z
+                            3\t6\t7\ts3\ts3!\t2024-01-01T02:00:00.000000Z
+                            4\t8\t9\ts4\ts4!\t2024-01-01T03:00:00.000000Z
+                            5\t10\t11\ts5\ts5!\t2024-01-01T04:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testCopyQueryMemoizedRenamedColumnValues() throws Exception {
+        // A column that the projection renames and then references by its new name is memoized as
+        // well: y1 and w1 read y and w through memoizers although y and w are plain table columns.
+        assertMemoryLeak(() -> {
+            allowFunctionMemoization();
+            execute("CREATE TABLE memo_renamed_src (x LONG, v VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            // one row holds a NULL in each memoized column
+            execute("""
+                    INSERT INTO memo_renamed_src VALUES
+                    (1, 'v1', '2024-01-01T00:00:00.000000Z'),
+                    (2, 'v2', '2024-01-01T01:00:00.000000Z'),
+                    (NULL, NULL, '2024-01-01T02:00:00.000000Z'),
+                    (4, 'v4', '2024-01-01T03:00:00.000000Z'),
+                    (5, 'v5', '2024-01-01T04:00:00.000000Z')
+                    """);
+
+            // selecting x and v under their own names as well keeps the renames in the projection
+            final String query = """
+                    SELECT x, x y, y + 1 y1, v, v w, upper(w) w1, ts
+                    FROM memo_renamed_src
+                    """;
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlanContaining("memoize(x)", "memoize(v)");
+            assertExportMode(query, ParquetExportMode.PAGE_FRAME_BACKED);
+            copyToParquet("COPY (" + query + ") TO 'memo_renamed' WITH FORMAT PARQUET");
+            assertQuery("SELECT * FROM read_parquet('" + parquetPath("memo_renamed") + "')")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            x\ty\ty1\tv\tw\tw1\tts
+                            1\t1\t2\tv1\tv1\tV1\t2024-01-01T00:00:00.000000Z
+                            2\t2\t3\tv2\tv2\tV2\t2024-01-01T01:00:00.000000Z
+                            null\tnull\tnull\t\t\t\t2024-01-01T02:00:00.000000Z
+                            4\t4\t5\tv4\tv4\tV4\t2024-01-01T03:00:00.000000Z
+                            5\t5\t6\tv5\tv5\tV5\t2024-01-01T04:00:00.000000Z
+                            """);
         });
     }
 

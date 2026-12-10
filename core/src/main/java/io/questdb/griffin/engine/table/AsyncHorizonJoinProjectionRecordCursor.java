@@ -221,6 +221,7 @@ class AsyncHorizonJoinProjectionRecordCursor implements NoRandomAccessRecordCurs
                 // they stay reusable when the factory reopens this cursor.
                 Misc.free(masterRecord);
                 Misc.free(matchRecord);
+                symbolTableSource.clear();
                 frameSequence = null;
                 isOpen = false;
             }

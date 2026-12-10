@@ -33,6 +33,7 @@ import io.questdb.griffin.engine.functions.IPv4Function;
 
 public final class IPv4FunctionMemoizer extends IPv4Function implements MemoizerFunction {
     private final Function fn;
+    private Record memoRec;
     private boolean validValue;
     private int value;
 
@@ -52,6 +53,10 @@ public final class IPv4FunctionMemoizer extends IPv4Function implements Memoizer
 
     @Override
     public int getIPv4(Record rec) {
+        if (rec != memoRec) {
+            clearMemo();
+            memoRec = rec;
+        }
         if (!validValue) {
             value = fn.getIPv4(rec);
             validValue = true;

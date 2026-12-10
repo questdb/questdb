@@ -101,6 +101,13 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
  *         and {@code size()} / {@code calculateSize()} must agree with the
  *         materialized row count. These hold for every cursor, so a violation
  *         is reported as a failure with no skip valves.</li>
+ *     <li>{@code -Dquestdb.fuzz.diff.memo=true|false} &mdash; differential
+ *         function memoization mode (default true). Tests run with function
+ *         memoization off and production runs with it on, so every query
+ *         whose plan memoizes a function with memoization on runs once more
+ *         that way and the materializations are compared. Only the
+ *         single-threaded {@link #testQueryFuzz()} runs it: the switch is a
+ *         static.</li>
  *     <li>{@code -Dquestdb.fuzz.faults=true|false} &mdash; randomly enabled
  *         fault injection (default true). On a fraction of queries
  *         ({@code -Dquestdb.fuzz.fault.pct=N}, default 15) one fault is armed:
@@ -1174,6 +1181,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
                 .$(", hashJoin=").$(config.isHashJoinEnabled())
                 .$(", diffFused=").$(config.isDiffFusedEnabled())
                 .$(", diffStream=").$(config.isDiffStreamEnabled())
+                .$(", diffMemo=").$(config.isDiffMemoEnabled())
                 .$(", diffMapPage=").$(config.isDiffMapPageEnabled())
                 .$(", hashJoinPayload=").$(config.getHashJoinPayloadLayout() != null ? config.getHashJoinPayloadLayout().name() : "rule")
                 .$(", hashJoinBuild=").$(config.getHashJoinBuildMode().name())

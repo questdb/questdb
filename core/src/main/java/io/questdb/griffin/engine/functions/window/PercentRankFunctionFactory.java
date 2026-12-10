@@ -58,6 +58,8 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.function.IntPredicate;
+
 /**
  * percent_rank() window function.
  * Returns the relative rank of the current row: (rank - 1) / (total_rows - 1).
@@ -159,9 +161,10 @@ public class PercentRankFunctionFactory extends AbstractWindowFunctionFactory {
                                          ArrayColumnTypes chainTypes,
                                          IntList orderIndices,
                                          ObjList<ExpressionNode> orderBy,
-                                         IntList orderByDirection) throws SqlException {
+                                         IntList orderByDirection,
+                                         IntPredicate isIndependentColumn) throws SqlException {
             IntList indices = orderIndices != null ? orderIndices : sqlGenerator.toOrderIndices(metadata, orderBy, orderByDirection);
-            this.recordComparator = sqlGenerator.getRecordComparatorCompiler().newInstance(metadata, indices);
+            this.recordComparator = sqlGenerator.getRecordComparatorCompiler().newInstance(metadata, indices, isIndependentColumn);
             this.rankMaps = SortKeyEncoder.createRankMaps(metadata, indices);
             this.orderBy = orderBy;
         }
@@ -403,7 +406,8 @@ public class PercentRankFunctionFactory extends AbstractWindowFunctionFactory {
                                          ArrayColumnTypes chainTypes,
                                          IntList orderIndices,
                                          ObjList<ExpressionNode> orderBy,
-                                         IntList orderByDirection) throws SqlException {
+                                         IntList orderByDirection,
+                                         IntPredicate isIndependentColumn) throws SqlException {
             IntList indices = orderIndices != null ? orderIndices : sqlGenerator.toOrderIndices(metadata, orderBy, orderByDirection);
             // Lazy: reopen() allocates the backing after setMemoryTracker() binds
             // the per-query tracker, keeping malloc/free on the per-query counter.
@@ -414,7 +418,7 @@ public class PercentRankFunctionFactory extends AbstractWindowFunctionFactory {
                     false,
                     false
             );
-            this.recordComparator = sqlGenerator.getRecordComparatorCompiler().newInstance(metadata, indices);
+            this.recordComparator = sqlGenerator.getRecordComparatorCompiler().newInstance(metadata, indices, isIndependentColumn);
             this.rankMaps = SortKeyEncoder.createRankMaps(metadata, indices);
             this.orderBy = orderBy;
         }

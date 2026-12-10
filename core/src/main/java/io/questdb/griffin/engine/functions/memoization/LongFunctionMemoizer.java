@@ -33,6 +33,7 @@ import io.questdb.griffin.engine.functions.LongFunction;
 
 public final class LongFunctionMemoizer extends LongFunction implements MemoizerFunction {
     private final Function fn;
+    private Record memoRec;
     private boolean validValue;
     private long value;
 
@@ -52,6 +53,10 @@ public final class LongFunctionMemoizer extends LongFunction implements Memoizer
 
     @Override
     public long getLong(Record rec) {
+        if (rec != memoRec) {
+            clearMemo();
+            memoRec = rec;
+        }
         if (!validValue) {
             value = fn.getLong(rec);
             validValue = true;

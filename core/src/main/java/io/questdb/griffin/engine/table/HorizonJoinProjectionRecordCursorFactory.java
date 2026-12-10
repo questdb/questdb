@@ -272,6 +272,7 @@ public class HorizonJoinProjectionRecordCursorFactory extends AbstractRecordCurs
             final RecordCursor masterCursor = this.masterCursor;
             this.masterCursor = null;
             masterRecord = null;
+            symbolTableSource.clear();
             Throwable failure = Misc.freeBestEffort(null, masterCursor);
             failure = Misc.freeObjListBestEffort(failure, slaveCursors);
             // Keep the matcher and the lists so the cached factory can reopen them on its next execution.

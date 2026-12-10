@@ -65,6 +65,8 @@ import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.function.IntPredicate;
+
 public interface WindowFunction extends Function {
     int ONE_PASS = 1;
     int TWO_PASS = 2;
@@ -687,6 +689,18 @@ public interface WindowFunction extends Function {
             ObjList<ExpressionNode> orderBy,
             IntList orderByDirections
     ) throws SqlException {
+    }
+
+    default void initRecordComparator(
+            SqlCodeGenerator sqlGenerator,
+            RecordMetadata metadata,
+            ArrayColumnTypes chainTypes,
+            IntList orderIndices,
+            ObjList<ExpressionNode> orderBy,
+            IntList orderByDirections,
+            IntPredicate isIndependentColumn
+    ) throws SqlException {
+        initRecordComparator(sqlGenerator, metadata, chainTypes, orderIndices, orderBy, orderByDirections);
     }
 
     /**

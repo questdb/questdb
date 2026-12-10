@@ -40,6 +40,7 @@ public final class VarcharFunctionMemoizer extends VarcharFunction implements Me
     // Either null or pointing to the corresponding sink
     private Utf8Sequence cachedVarcharA;
     private Utf8Sequence cachedVarcharB;
+    private Record memoRec;
     private boolean validAValue;
     private boolean validBValue;
 
@@ -65,6 +66,10 @@ public final class VarcharFunctionMemoizer extends VarcharFunction implements Me
 
     @Override
     public Utf8Sequence getVarcharA(Record rec) {
+        if (rec != memoRec) {
+            clearMemo();
+            memoRec = rec;
+        }
         if (!validAValue) {
             Utf8Sequence strA;
             if (validBValue) {
@@ -86,6 +91,10 @@ public final class VarcharFunctionMemoizer extends VarcharFunction implements Me
 
     @Override
     public Utf8Sequence getVarcharB(Record rec) {
+        if (rec != memoRec) {
+            clearMemo();
+            memoRec = rec;
+        }
         if (!validBValue) {
             Utf8Sequence strB;
             if (validAValue) {

@@ -33,6 +33,7 @@ import io.questdb.griffin.engine.functions.FloatFunction;
 
 public final class FloatFunctionMemoizer extends FloatFunction implements MemoizerFunction {
     private final Function fn;
+    private Record memoRec;
     private boolean validValue;
     private float value;
 
@@ -52,6 +53,10 @@ public final class FloatFunctionMemoizer extends FloatFunction implements Memoiz
 
     @Override
     public float getFloat(Record rec) {
+        if (rec != memoRec) {
+            clearMemo();
+            memoRec = rec;
+        }
         if (!validValue) {
             value = fn.getFloat(rec);
             validValue = true;

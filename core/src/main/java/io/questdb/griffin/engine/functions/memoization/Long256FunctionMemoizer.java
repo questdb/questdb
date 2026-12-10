@@ -38,6 +38,7 @@ public final class Long256FunctionMemoizer extends Long256Function implements Me
     private final Function fn;
     private final Long256Impl valueA = new Long256Impl();
     private final Long256Impl valueB = new Long256Impl();
+    private Record memoRec;
     private boolean validAValue;
     private boolean validBValue;
 
@@ -58,6 +59,10 @@ public final class Long256FunctionMemoizer extends Long256Function implements Me
 
     @Override
     public void getLong256(Record rec, CharSink<?> sink) {
+        if (rec != memoRec) {
+            clearMemo();
+            memoRec = rec;
+        }
         if (!validAValue) {
             Long256 long256 = fn.getLong256A(rec);
             valueA.copyFrom(long256);
@@ -68,6 +73,10 @@ public final class Long256FunctionMemoizer extends Long256Function implements Me
 
     @Override
     public Long256 getLong256A(Record rec) {
+        if (rec != memoRec) {
+            clearMemo();
+            memoRec = rec;
+        }
         if (!validAValue) {
             if (validBValue) {
                 valueA.copyFrom(valueB);
@@ -81,6 +90,10 @@ public final class Long256FunctionMemoizer extends Long256Function implements Me
 
     @Override
     public Long256 getLong256B(Record rec) {
+        if (rec != memoRec) {
+            clearMemo();
+            memoRec = rec;
+        }
         if (!validBValue) {
             if (validAValue) {
                 valueB.copyFrom(valueA);

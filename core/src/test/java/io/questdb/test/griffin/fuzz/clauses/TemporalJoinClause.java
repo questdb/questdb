@@ -45,11 +45,13 @@ import io.questdb.test.griffin.fuzz.types.ColumnKind;
  * mix of left-side and right-side expressions so the join path is
  * exercised beyond a single "ts+sym" shape. SPLICE JOIN reads its sides by
  * row id, so either of its sides may be a WINDOW JOIN sub-query of the table
- * instead (see {@link FuzzSource#rowIdJoinSide}); ASOF and LT JOIN read the
- * tables.
+ * instead (see {@link FuzzSource#rowIdJoinSide}). ASOF and LT JOIN read the
+ * tables, except that their right-hand side may be a projection of the table
+ * that computes its designated timestamp (see
+ * {@link FuzzSource#temporalJoinSlave}).
  * <p>
  * The ON clause is optional on all three temporal joins. When present it
- * carries one or two equality key pairs (one at most over a WINDOW JOIN side)
+ * carries one or two equality key pairs (one at most over a sub-query side)
  * drawn from join-eligible columns
  * (anything {@link ColumnKind#isJoinKey()} accepts, not just symbols),
  * excluding the designated timestamp since the temporal join already
@@ -74,7 +76,7 @@ public final class TemporalJoinClause {
         String joinKind = JOIN_KINDS[rnd.nextInt(JOIN_KINDS.length)];
         boolean splice = "SPLICE JOIN".equals(joinKind);
         FuzzSource leftSrc = splice ? FuzzSource.rowIdJoinSide(rnd, leftTable, rightTable) : FuzzSource.direct(leftTable);
-        FuzzSource rightSrc = splice ? FuzzSource.rowIdJoinSide(rnd, rightTable, leftTable) : FuzzSource.direct(rightTable);
+        FuzzSource rightSrc = splice ? FuzzSource.rowIdJoinSide(rnd, rightTable, leftTable) : FuzzSource.temporalJoinSlave(rnd, rightTable);
         FuzzTable left = leftSrc.getTable();
         FuzzTable right = rightSrc.getTable();
 
@@ -103,10 +105,10 @@ public final class TemporalJoinClause {
 
         // ON is optional on all temporal joins; when present it carries one
         // or two equality key pairs over join-eligible columns of any type.
-        // A WINDOW JOIN side, the only sub-query side, takes one pair at most.
-        // ASOF and LT JOIN fail to resolve two pairs that name one right-hand
-        // column over that sub-query, so the generator keeps the sub-query away
-        // from them and from two-pair keys altogether.
+        // A sub-query side takes one pair at most. ASOF and LT JOIN fail to
+        // resolve two pairs that name one right-hand column over the WINDOW JOIN
+        // sub-query, so the generator keeps that sub-query away from them, and
+        // every sub-query away from two-pair keys.
         int maxKeyPairs = leftSrc.isBareIdentifier() && rightSrc.isBareIdentifier() ? 2 : 1;
         appendOnClause(sql, rnd, left, right, leftAlias, rightAlias, maxKeyPairs);
 

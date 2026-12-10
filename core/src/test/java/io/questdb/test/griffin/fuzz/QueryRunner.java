@@ -40,6 +40,7 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cutlass.parquet.HybridColumnMaterializer;
 import io.questdb.cutlass.parquet.ParquetExportMode;
 import io.questdb.griffin.FunctionParser;
+import io.questdb.griffin.SqlCodeGenerator;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -127,6 +128,13 @@ import java.util.regex.Pattern;
  *       answer, or a fused operator that answers it wrong: either returns the
  *       same wrong rows on every other axis, because every other axis runs
  *       the fused plan on both sides.</li>
+ *   <li>the memoization axis ({@link #setDiffMemo}) runs a query on the primary
+ *       at JIT-off once more with function memoization on, as production
+ *       does, when that plan memoizes a function, and compares it with the
+ *       pivot, which runs with memoization off, as every test does. Catches
+ *       a memoized column that returns another row's value, such as the
+ *       slave timestamp of an ASOF or LT JOIN over a projection, which the
+ *       join reads through both records of the projection cursor.</li>
  *   <li>the map page axis, on when the runner gets the engine's
  *       {@link Overrides}, runs every query on the primary at JIT-off once
  *       more, and an equi-join GROUP BY query several more times, with
@@ -234,6 +242,8 @@ public class QueryRunner {
     private static final int MAP_PAGE_MAX_DOUBLINGS = 10;
     private final boolean diffFused;
     private final boolean diffJit;
+    // Not final: setDiffMemo() turns the axis on for the one runner that may flip the static switch.
+    private boolean isDiffMemo;
     private final boolean diffShadow;
     private final boolean diffStream;
     private final CairoEngine engine;
@@ -264,6 +274,12 @@ public class QueryRunner {
     // Comparisons the map page axis ran: one per page size it tried on a differential query, and
     // as many again on a query whose pivot used the fused hash join GROUP BY.
     private int mapPageAxisRuns;
+    // Comparisons the memoization axis ran in which both runs returned rows.
+    private int memoAxisRuns;
+    // Temporal joins over the projection of FuzzSource.temporalJoinSlave() whose pivot returned
+    // rows, and the comparisons of memoAxisRuns whose plan memoizes that projection's timestamp.
+    private int memoSlaveJoinRuns;
+    private int memoSlaveTimestampRuns;
     // Queries on which the fused axis compared two runs, those among them whose pivot compiled
     // and ran, and those whose pivot used the fused hash join GROUP BY. Only the last compare two
     // different plans, so they are what keeps the axis from going vacuous.
@@ -400,6 +416,18 @@ public class QueryRunner {
      */
     public int getFusedAxisSelected() {
         return fusedAxisSelected;
+    }
+
+    public int getMemoAxisRuns() {
+        return memoAxisRuns;
+    }
+
+    public int getMemoSlaveJoinRuns() {
+        return memoSlaveJoinRuns;
+    }
+
+    public int getMemoSlaveTimestampRuns() {
+        return memoSlaveTimestampRuns;
     }
 
     public int getStreamAxisRuns() {
@@ -635,6 +663,14 @@ public class QueryRunner {
                             + recovery.exceptionClass + ": " + recovery.exceptionMessage, recovery.failure));
         }
         return Result.ok();
+    }
+
+    /**
+     * Turns the function memoization axis on or off. The switch it flips is a static of
+     * {@link SqlCodeGenerator}, so only a runner that compiles on one thread at a time may enable it.
+     */
+    public void setDiffMemo(boolean isDiffMemo) {
+        this.isDiffMemo = isDiffMemo;
     }
 
     /**
@@ -2100,6 +2136,19 @@ public class QueryRunner {
         }
     }
 
+    // Compiles the query and returns its plan, or null when the query does not compile.
+    private CharSequence planOf(String sql) {
+        try (
+                SqlCompiler compiler = engine.getSqlCompiler();
+                RecordCursorFactory factory = engine.select(compiler, sql, executionContext)
+        ) {
+            planSink.of(factory, executionContext);
+            return planSink.getSink();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     private Outcome runOnce(String sql, StringSink rows, boolean usesParquet, boolean deterministic) {
         rows.clear();
         boolean hasFusedHashJoin = false;
@@ -2217,9 +2266,51 @@ public class QueryRunner {
         );
     }
 
+    /**
+     * Runs the query on the primary at JIT-off with function memoization on, as production does, and
+     * reconciles it against the pivot {@code bJ}, which ran with memoization off, as every test does.
+     * A plan that memoizes nothing is the pivot's plan, so the axis skips it. A query that fails to
+     * compile runs nonetheless: the run reports the error, which the pivot must share.
+     */
+    private Result runMemoVariant(GeneratedQuery query, Outcome bJ) {
+        executionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+        final boolean isMemoizationAllowed = SqlCodeGenerator.ALLOW_FUNCTION_MEMOIZATION;
+        SqlCodeGenerator.ALLOW_FUNCTION_MEMOIZATION = true;
+        final boolean isSlaveTimestampMemoized;
+        final Outcome bM;
+        try {
+            final CharSequence plan = planOf(query.sql());
+            if (plan != null && !Chars.contains(plan, "memoize(")) {
+                return Result.ok();
+            }
+            // runOnce() overwrites the plan
+            isSlaveTimestampMemoized = plan != null && Chars.contains(plan, FuzzSource.MEMOIZED_TIMESTAMP_SLAVE_PLAN);
+            bM = runOnce(query.sql(), rowsE, primaryHasAnyParquet, query.deterministic());
+        } finally {
+            SqlCodeGenerator.ALLOW_FUNCTION_MEMOIZATION = isMemoizationAllowed;
+        }
+        if (bJ.failure == null && bM.failure == null && bJ.rowsRead > 0 && bM.rowsRead > 0) {
+            memoAxisRuns++;
+            if (isSlaveTimestampMemoized) {
+                memoSlaveTimestampRuns++;
+            }
+        }
+        return reconcilePair(
+                query.sql(),
+                bJ,
+                bM,
+                rowsB,
+                rowsE,
+                query.deterministic(),
+                "function memoization divergence",
+                "memo off",
+                "memo on "
+        );
+    }
+
     private Result runQuery(GeneratedQuery query) {
         String sql = query.sql();
-        if (!diffJit && !diffShadow && !diffStream && !isFusedAxisApplicable(query) && mapPageOverrides == null && !query.hasBind()
+        if (!diffJit && !diffShadow && !diffStream && !isDiffMemo && !isFusedAxisApplicable(query) && mapPageOverrides == null && !query.hasBind()
                 && query.referenceSql() == null && query.spellingSql() == null) {
             Outcome outcome = runOnce(sql, rowsA, primaryHasAnyParquet, query.deterministic());
             return toResult(sql, outcome);
@@ -2232,6 +2323,9 @@ public class QueryRunner {
             // any of the five diffs is on.
             executionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
             Outcome bJ = runOnce(sql, rowsB, primaryHasAnyParquet, query.deterministic());
+            if (bJ.failure == null && bJ.rowsRead > 0 && sql.contains(FuzzSource.MEMOIZED_TIMESTAMP_SLAVE_SQL)) {
+                memoSlaveJoinRuns++;
+            }
 
             Outcome aJ = null;
             Result jitResult = null;
@@ -2302,6 +2396,13 @@ public class QueryRunner {
                 Result streamResult = runStreamVariant(query, bJ);
                 if (streamResult.isFailed()) {
                     return streamResult;
+                }
+            }
+
+            if (isDiffMemo) {
+                Result memoResult = runMemoVariant(query, bJ);
+                if (memoResult.isFailed()) {
+                    return memoResult;
                 }
             }
 

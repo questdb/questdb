@@ -33,6 +33,7 @@ import io.questdb.griffin.engine.functions.DoubleFunction;
 
 public final class DoubleFunctionMemoizer extends DoubleFunction implements MemoizerFunction {
     private final Function fn;
+    private Record memoRec;
     private boolean validValue;
     private double value;
 
@@ -52,6 +53,10 @@ public final class DoubleFunctionMemoizer extends DoubleFunction implements Memo
 
     @Override
     public double getDouble(Record rec) {
+        if (rec != memoRec) {
+            clearMemo();
+            memoRec = rec;
+        }
         if (!validValue) {
             value = fn.getDouble(rec);
             validValue = true;

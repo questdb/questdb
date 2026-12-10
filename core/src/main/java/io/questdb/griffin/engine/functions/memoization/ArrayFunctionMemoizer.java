@@ -37,6 +37,7 @@ import io.questdb.std.Misc;
 public final class ArrayFunctionMemoizer extends ArrayFunction implements MemoizerFunction {
     private final DerivedArrayView derivedArray = new DerivedArrayView();
     private final Function fn;
+    private Record memoRec;
     private boolean validValue;
 
     public ArrayFunctionMemoizer(Function fn) {
@@ -61,6 +62,10 @@ public final class ArrayFunctionMemoizer extends ArrayFunction implements Memoiz
 
     @Override
     public ArrayView getArray(Record rec) {
+        if (rec != memoRec) {
+            clearMemo();
+            memoRec = rec;
+        }
         if (!validValue) {
             // getArray() never hands back a Java null - a producer with no array returns a NULL
             // ArrayView. Absorbing a null here would launder a broken producer past the asserts

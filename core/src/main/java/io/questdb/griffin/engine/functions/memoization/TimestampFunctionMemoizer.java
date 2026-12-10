@@ -33,6 +33,7 @@ import io.questdb.griffin.engine.functions.TimestampFunction;
 
 public final class TimestampFunctionMemoizer extends TimestampFunction implements MemoizerFunction {
     private final Function fn;
+    private Record memoRec;
     private boolean validValue;
     private long value;
 
@@ -58,6 +59,10 @@ public final class TimestampFunctionMemoizer extends TimestampFunction implement
 
     @Override
     public long getTimestamp(Record rec) {
+        if (rec != memoRec) {
+            clearMemo();
+            memoRec = rec;
+        }
         if (!validValue) {
             value = fn.getTimestamp(rec);
             validValue = true;

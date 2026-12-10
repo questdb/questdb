@@ -90,6 +90,11 @@ public class EncodedSortRecordCursorFactory extends AbstractRecordCursorFactory 
     }
 
     @Override
+    public boolean hasIndependentFlyweights(int columnIndex) {
+        return true;
+    }
+
+    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return true;
     }

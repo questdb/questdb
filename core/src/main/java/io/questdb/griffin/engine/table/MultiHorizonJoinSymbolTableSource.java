@@ -26,6 +26,7 @@ package io.questdb.griffin.engine.table;
 
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.engine.NullIncludingSymbolTable;
 import io.questdb.std.ObjList;
 
 /**
@@ -35,6 +36,7 @@ import io.questdb.std.ObjList;
 public class MultiHorizonJoinSymbolTableSource implements SymbolTableSource {
     private final int[] columnIndices;
     private final int[] columnSources;
+    private final ObjList<NullIncludingSymbolTable> slaveNullSymbolTables = new ObjList<>();
     private final ObjList<SymbolTableSource> slaveSources;
     private SymbolTableSource masterSource;
 
@@ -54,7 +56,9 @@ public class MultiHorizonJoinSymbolTableSource implements SymbolTableSource {
         }
         if (source >= MultiHorizonJoinRecord.SOURCE_SLAVE_BASE) {
             SymbolTableSource slaveSource = slaveSources.getQuick(source - MultiHorizonJoinRecord.SOURCE_SLAVE_BASE);
-            return slaveSource != null ? slaveSource.getSymbolTable(sourceColumnIndex) : null;
+            return slaveSource != null
+                    ? NullIncludingSymbolTable.wrap(slaveNullSymbolTables, columnIndex, slaveSource.getSymbolTable(sourceColumnIndex))
+                    : null;
         }
         // SOURCE_SEQUENCE columns (offset, timestamp) are non-symbol types,
         // so symbol table lookups should never reach here in practice.
@@ -71,12 +75,21 @@ public class MultiHorizonJoinSymbolTableSource implements SymbolTableSource {
         }
         if (source >= MultiHorizonJoinRecord.SOURCE_SLAVE_BASE) {
             SymbolTableSource slaveSource = slaveSources.getQuick(source - MultiHorizonJoinRecord.SOURCE_SLAVE_BASE);
-            return slaveSource != null ? slaveSource.newSymbolTable(sourceColumnIndex) : null;
+            return slaveSource != null
+                    ? NullIncludingSymbolTable.wrapOwned(slaveSource.newSymbolTable(sourceColumnIndex))
+                    : null;
         }
         // SOURCE_SEQUENCE columns (offset, timestamp) are non-symbol types,
         // so symbol table lookups should never reach here in practice.
         assert source == MultiHorizonJoinRecord.SOURCE_SEQUENCE;
         return null;
+    }
+
+    void clear() {
+        masterSource = null;
+        for (int i = 0, n = slaveSources.size(); i < n; i++) {
+            slaveSources.setQuick(i, null);
+        }
     }
 
     void of(SymbolTableSource masterSource, ObjList<SymbolTableSource> slaveSources) {

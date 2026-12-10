@@ -52,6 +52,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.GroupByFunction;
+import io.questdb.griffin.engine.functions.columns.ColumnFunction;
 import io.questdb.griffin.engine.groupby.FlyweightPackedMapValue;
 import io.questdb.griffin.engine.groupby.GroupByFunctionsUpdater;
 import io.questdb.griffin.engine.groupby.GroupByRecordCursorFactory;
@@ -193,6 +194,13 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
         }
         shared.of(cursor);
         return shared;
+    }
+
+    @Override
+    public boolean hasIndependentFlyweights(int columnIndex) {
+        return columnIndex >= 0
+                && columnIndex < recordFunctions.size()
+                && recordFunctions.getQuick(columnIndex) instanceof ColumnFunction;
     }
 
     @Override

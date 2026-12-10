@@ -115,6 +115,11 @@ public class FilteredRecordCursorFactory extends AbstractRecordCursorFactory {
     }
 
     @Override
+    public boolean hasIndependentFlyweights(int columnIndex) {
+        return base.hasIndependentFlyweights(columnIndex);
+    }
+
+    @Override
     public boolean hasTableScanTimestamp() {
         return base.hasTableScanTimestamp();
     }

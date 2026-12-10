@@ -317,6 +317,7 @@ public class MultiHorizonJoinNotKeyedRecordCursorFactory extends AbstractRecordC
                 isOpen = false;
                 Throwable cleanupFailure = null;
                 try {
+                    horizonJoinSymbolTableSource.clear();
                     masterCursor = Misc.free(masterCursor);
                     // freeObjList nulls the freed slots, so a reopen-breach re-close finds null instead of a stale freed cursor.
                     Misc.freeObjList(slaveCursors);

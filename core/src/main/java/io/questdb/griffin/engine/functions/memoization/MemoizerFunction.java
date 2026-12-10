@@ -35,6 +35,11 @@ import io.questdb.griffin.engine.functions.UnaryFunction;
  * the row it came from, so a reader that never clears it cannot tell a stale value from a
  * fresh one.
  * <p>
+ * The cache does remember the {@link io.questdb.cairo.sql.Record} it came from, and a getter
+ * handed another record recomputes. A cursor's record A and record B share one memoizer and
+ * may sit on different rows, so a value computed for one must never answer for the other.
+ * Record identity cannot tell two rows of the same record apart, though.
+ * <p>
  * Clearing is therefore the owning cursor's job on every row, and this interface's job on
  * every event that moves the cursor without producing a row - {@link #init} on a rebind and
  * {@link #toTop} on a rewind. Both are defaults here rather than a convention each cursor

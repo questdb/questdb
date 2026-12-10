@@ -53,11 +53,13 @@ public abstract class AbstractHashOuterJoinLightRecordCursor extends AbstractJoi
 
     public AbstractHashOuterJoinLightRecordCursor(
             int columnSplit,
+            boolean isMasterNullable,
+            boolean isSlaveNullable,
             Map joinKeyMap,
             LongChain slaveChain,
             @Nullable SymbolTranslatingRecord translatingRecord
     ) {
-        super(columnSplit);
+        super(columnSplit, isMasterNullable, isSlaveNullable);
         isOpen = false;
         this.joinKeyMap = joinKeyMap;
         this.slaveChain = slaveChain;

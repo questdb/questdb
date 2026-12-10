@@ -33,6 +33,7 @@ import io.questdb.griffin.engine.functions.CharFunction;
 
 public final class CharFunctionMemoizer extends CharFunction implements MemoizerFunction {
     private final Function fn;
+    private Record memoRec;
     private boolean validValue;
     private char value;
 
@@ -52,6 +53,10 @@ public final class CharFunctionMemoizer extends CharFunction implements Memoizer
 
     @Override
     public char getChar(Record rec) {
+        if (rec != memoRec) {
+            clearMemo();
+            memoRec = rec;
+        }
         if (!validValue) {
             value = fn.getChar(rec);
             validValue = true;

@@ -108,6 +108,11 @@ abstract class AbstractPageFrameRecordCursorFactory extends AbstractRecordCursor
     }
 
     @Override
+    public boolean hasIndependentFlyweights(int columnIndex) {
+        return true;
+    }
+
+    @Override
     public boolean hasParquetConvertedColumns(SqlExecutionContext executionContext) {
         final CairoEngine engine = executionContext.getCairoEngine();
         final TableToken tableToken = partitionFrameCursorFactory.getTableToken();

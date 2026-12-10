@@ -35,6 +35,7 @@ public final class UuidFunctionMemoizer extends UuidFunction implements Memoizer
     private final Function fn;
     private long hi;
     private long lo;
+    private Record memoRec;
     private boolean validValue;
 
     public UuidFunctionMemoizer(Function fn) {
@@ -53,6 +54,10 @@ public final class UuidFunctionMemoizer extends UuidFunction implements Memoizer
 
     @Override
     public long getLong128Hi(Record rec) {
+        if (rec != memoRec) {
+            clearMemo();
+            memoRec = rec;
+        }
         if (!validValue) {
             lo = fn.getLong128Lo(rec);
             hi = fn.getLong128Hi(rec);
@@ -63,6 +68,10 @@ public final class UuidFunctionMemoizer extends UuidFunction implements Memoizer
 
     @Override
     public long getLong128Lo(Record rec) {
+        if (rec != memoRec) {
+            clearMemo();
+            memoRec = rec;
+        }
         if (!validValue) {
             lo = fn.getLong128Lo(rec);
             hi = fn.getLong128Hi(rec);

@@ -42,6 +42,7 @@ public final class SymbolFunctionMemoizer extends SymbolFunction implements Memo
     // Cached results: either null or pointing to the corresponding sink
     private StringSink cachedSymbolA;
     private StringSink cachedSymbolB;
+    private Record memoRec;
     private boolean validAValue;
     private boolean validBValue;
     private boolean validIntValue;
@@ -64,6 +65,10 @@ public final class SymbolFunctionMemoizer extends SymbolFunction implements Memo
 
     @Override
     public int getInt(Record rec) {
+        if (rec != memoRec) {
+            clearMemo();
+            memoRec = rec;
+        }
         if (!validIntValue) {
             cachedInt = fn.getInt(rec);
             validIntValue = true;
@@ -86,6 +91,10 @@ public final class SymbolFunctionMemoizer extends SymbolFunction implements Memo
 
     @Override
     public CharSequence getSymbol(Record rec) {
+        if (rec != memoRec) {
+            clearMemo();
+            memoRec = rec;
+        }
         if (!validAValue) {
             CharSequence symbol;
             if (validBValue) {
@@ -111,6 +120,10 @@ public final class SymbolFunctionMemoizer extends SymbolFunction implements Memo
 
     @Override
     public CharSequence getSymbolB(Record rec) {
+        if (rec != memoRec) {
+            clearMemo();
+            memoRec = rec;
+        }
         if (!validBValue) {
             CharSequence symbol;
             if (validAValue) {

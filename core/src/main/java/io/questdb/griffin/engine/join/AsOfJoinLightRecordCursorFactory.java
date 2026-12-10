@@ -185,7 +185,7 @@ public class AsOfJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
                 int masterTimestampType,
                 int slaveTimestampType
         ) {
-            super(columnSplit);
+            super(columnSplit, false, true);
             record = new OuterJoinRecord(columnSplit, nullRecord);
             this.joinKeyToRowId = joinKeyToRowId;
             this.masterTimestampIndex = masterTimestampIndex;

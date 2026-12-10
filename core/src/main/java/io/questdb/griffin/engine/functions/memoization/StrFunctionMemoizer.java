@@ -39,6 +39,7 @@ public final class StrFunctionMemoizer extends StrFunction implements MemoizerFu
     // Either null or pointing to the corresponding sink
     private CharSequence cachedStrA;
     private CharSequence cachedStrB;
+    private Record memoRec;
     private boolean validAValue;
     private boolean validBValue;
 
@@ -64,6 +65,10 @@ public final class StrFunctionMemoizer extends StrFunction implements MemoizerFu
 
     @Override
     public CharSequence getStrA(final Record rec) {
+        if (rec != memoRec) {
+            clearMemo();
+            memoRec = rec;
+        }
         if (!validAValue) {
             CharSequence strA;
             if (validBValue) {
@@ -85,6 +90,10 @@ public final class StrFunctionMemoizer extends StrFunction implements MemoizerFu
 
     @Override
     public CharSequence getStrB(final Record rec) {
+        if (rec != memoRec) {
+            clearMemo();
+            memoRec = rec;
+        }
         if (!validBValue) {
             CharSequence strB;
             if (validAValue) {

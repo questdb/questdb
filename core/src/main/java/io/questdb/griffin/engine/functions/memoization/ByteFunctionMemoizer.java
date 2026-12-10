@@ -33,6 +33,7 @@ import io.questdb.griffin.engine.functions.ByteFunction;
 
 public final class ByteFunctionMemoizer extends ByteFunction implements MemoizerFunction {
     private final Function fn;
+    private Record memoRec;
     private boolean validValue;
     private byte value;
 
@@ -52,6 +53,10 @@ public final class ByteFunctionMemoizer extends ByteFunction implements Memoizer
 
     @Override
     public byte getByte(Record rec) {
+        if (rec != memoRec) {
+            clearMemo();
+            memoRec = rec;
+        }
         if (!validValue) {
             value = fn.getByte(rec);
             validValue = true;

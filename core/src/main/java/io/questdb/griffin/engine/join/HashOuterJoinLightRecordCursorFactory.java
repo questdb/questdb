@@ -42,6 +42,7 @@ import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.NullIncludingSymbolTable;
 import io.questdb.griffin.engine.table.SymbolTranslatingRecord;
 import io.questdb.griffin.model.IQueryModel;
 import io.questdb.griffin.model.JoinContext;
@@ -232,7 +233,7 @@ public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCur
                 Map joinKeyMap,
                 LongChain slaveChain
         ) {
-            super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord);
+            super(columnSplit, true, true, joinKeyMap, slaveChain, symbolTranslatingRecord);
             record = new FullOuterJoinRecord(columnSplit, masterNullRecord, slaveNullRecord);
         }
 
@@ -249,13 +250,15 @@ public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCur
 
         @Override
         public SymbolTable getSymbolTable(int columnIndex) {
+            final SymbolTable symbolTable;
             if (columnIndex < columnSplit) {
                 RecordCursor cursor = swapped ? slaveCursor : masterCursor;
-                return cursor.getSymbolTable(columnIndex);
+                symbolTable = cursor.getSymbolTable(columnIndex);
             } else {
                 RecordCursor cursor = swapped ? masterCursor : slaveCursor;
-                return cursor.getSymbolTable(columnIndex - columnSplit);
+                symbolTable = cursor.getSymbolTable(columnIndex - columnSplit);
             }
+            return wrapNullSymbolTable(columnIndex, symbolTable);
         }
 
         @Override
@@ -312,13 +315,15 @@ public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCur
 
         @Override
         public SymbolTable newSymbolTable(int columnIndex) {
+            final SymbolTable symbolTable;
             if (columnIndex < columnSplit) {
                 RecordCursor cursor = swapped ? slaveCursor : masterCursor;
-                return cursor.newSymbolTable(columnIndex);
+                symbolTable = cursor.newSymbolTable(columnIndex);
             } else {
                 RecordCursor cursor = swapped ? masterCursor : slaveCursor;
-                return cursor.newSymbolTable(columnIndex - columnSplit);
+                symbolTable = cursor.newSymbolTable(columnIndex - columnSplit);
             }
+            return NullIncludingSymbolTable.wrapOwned(symbolTable);
         }
 
         @Override
@@ -388,7 +393,7 @@ public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCur
                 Map joinKeyMap,
                 LongChain slaveChain
         ) {
-            super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord);
+            super(columnSplit, false, true, joinKeyMap, slaveChain, symbolTranslatingRecord);
             record = new OuterJoinRecord(columnSplit, nullRecord);
         }
 
@@ -457,7 +462,7 @@ public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCur
                 Map joinKeyMap,
                 LongChain slaveChain
         ) {
-            super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord);
+            super(columnSplit, true, false, joinKeyMap, slaveChain, symbolTranslatingRecord);
             record = new RightOuterJoinRecord(columnSplit, nullRecord);
         }
 

@@ -75,6 +75,7 @@ public class CachedWindowLightRecordCursorFactory extends AbstractRecordCursorFa
     private final ObjList<ObjList<WindowFunction>> orderedFunctions;
     private final int orderedGroupCount;
     private final ObjList<IntList> sortKeys;
+    private final IntList sourceMap;
     private final ObjList<WindowFunction> unordered2PassFunctions;
     // True iff at least one unordered two-pass function reads the base Record in pass2 (precomputed).
     private final boolean unordered2PassNeedsRecord;
@@ -133,6 +134,7 @@ public class CachedWindowLightRecordCursorFactory extends AbstractRecordCursorFa
                     configuration.getSqlWindowCacheMaxPagesConfigKey()
             );
             this.sortKeys = sortKeys;
+            this.sourceMap = sourceMap;
             this.chainMetadata = chainMetadata;
             this.allFunctions = new ObjList<>();
             this.narrowSymbolTableResolver = createNarrowSymbolTableResolver(sourceMap, windowSymbolFunctions);
@@ -337,6 +339,15 @@ public class CachedWindowLightRecordCursorFactory extends AbstractRecordCursorFa
      */
     public @Nullable CachedWindowMapGroups getWindowMapGroups() {
         return windowMapGroups;
+    }
+
+    @Override
+    public boolean hasIndependentFlyweights(int columnIndex) {
+        if (columnIndex < 0 || columnIndex >= sourceMap.size()) {
+            return false;
+        }
+        final int encoded = sourceMap.getQuick(columnIndex);
+        return encoded < 0 || base.hasIndependentFlyweights(encoded);
     }
 
     @Override

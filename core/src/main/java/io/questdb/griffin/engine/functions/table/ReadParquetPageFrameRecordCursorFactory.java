@@ -99,6 +99,11 @@ public class ReadParquetPageFrameRecordCursorFactory extends ProjectableRecordCu
     }
 
     @Override
+    public boolean hasIndependentFlyweights(int columnIndex) {
+        return true;
+    }
+
+    @Override
     public boolean mayHaveParquetPartitions(SqlExecutionContext executionContext) {
         return true;
     }

@@ -128,7 +128,7 @@ public class NestedLoopRightJoinRecordCursorFactory extends AbstractJoinRecordCu
         private boolean slaveHasNext;
 
         public NestedLoopRightRecordCursor(int columnSplit, Function filter, Record nullRecord) {
-            super(columnSplit);
+            super(columnSplit, true, false);
             this.record = new RightOuterJoinRecord(columnSplit, nullRecord);
             this.filter = filter;
             this.filterSymbolTableSource = new JoinSymbolTableSource(columnSplit);

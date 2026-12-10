@@ -242,6 +242,11 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
         return filter;
     }
 
+    @Override
+    public boolean hasIndependentFlyweights(int columnIndex) {
+        return true;
+    }
+
     // Stable iff the retained filter and the base are stable.
     @Override
     public boolean isNonDeterministic() {

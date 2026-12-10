@@ -149,6 +149,11 @@ public class SortedRecordCursorFactory extends AbstractRecordCursorFactory {
     }
 
     @Override
+    public boolean hasIndependentFlyweights(int columnIndex) {
+        return true;
+    }
+
+    @Override
     public boolean hasTableScanTimestamp() {
         return hasTableScanTimestamp(getMetadata(), sortColumnFilter, base);
     }

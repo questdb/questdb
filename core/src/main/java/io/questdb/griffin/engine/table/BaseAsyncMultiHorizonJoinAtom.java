@@ -351,6 +351,7 @@ public abstract class BaseAsyncMultiHorizonJoinAtom implements StatefulAtom, Per
         Throwable cleanupFailure = null;
         try {
             // Clear group by functions
+            horizonJoinSymbolTableSource.clear();
             Misc.clearObjList(ownerGroupByFunctions);
             if (perWorkerGroupByFunctions != null) {
                 for (int i = 0, n = perWorkerGroupByFunctions.size(); i < n; i++) {

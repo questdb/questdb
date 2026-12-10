@@ -42,6 +42,8 @@ public final class Unsafe {
 
     public static final long BYTE_OFFSET;
     public static final long BYTE_SCALE;
+    public static final long CHAR_OFFSET;
+    public static final long CHAR_SCALE;
     public static final long INT_OFFSET;
     public static final long INT_SCALE;
     public static final long LONG_OFFSET;
@@ -763,6 +765,9 @@ public final class Unsafe {
 
             BYTE_OFFSET = UNSAFE.arrayBaseOffset(byte[].class);
             BYTE_SCALE = msb(UNSAFE.arrayIndexScale(byte[].class));
+
+            CHAR_OFFSET = UNSAFE.arrayBaseOffset(char[].class);
+            CHAR_SCALE = msb(UNSAFE.arrayIndexScale(char[].class));
 
             INT_OFFSET = UNSAFE.arrayBaseOffset(int[].class);
             INT_SCALE = msb(UNSAFE.arrayIndexScale(int[].class));

@@ -37,6 +37,7 @@ public final class FuzzConfig {
     public static final String DIFF_FUSED_PROP = "questdb.fuzz.diff.fused";
     public static final String DIFF_JIT_PROP = "questdb.fuzz.diff.jit";
     public static final String DIFF_MAP_PAGE_PROP = "questdb.fuzz.diff.mappage";
+    public static final String DIFF_MEMO_PROP = "questdb.fuzz.diff.memo";
     public static final String DIFF_SHADOW_PROP = "questdb.fuzz.diff.shadow";
     public static final String DIFF_STREAM_PROP = "questdb.fuzz.diff.stream";
     public static final String DUMP_PROP = "questdb.fuzz.dump";
@@ -85,6 +86,7 @@ public final class FuzzConfig {
     private final boolean isDiffFusedEnabled;
     private final boolean isDiffJitEnabled;
     private final boolean isDiffMapPageEnabled;
+    private final boolean isDiffMemoEnabled;
     private final boolean isDiffShadowEnabled;
     private final boolean isDiffStreamEnabled;
     private final boolean isFaultInjectionEnabled;
@@ -144,6 +146,9 @@ public final class FuzzConfig {
         // compares the results (see QueryRunner). Pass -Dquestdb.fuzz.diff.fused=false to drop
         // the comparison and keep the shape.
         this.isDiffFusedEnabled = Boolean.parseBoolean(System.getProperty(DIFF_FUSED_PROP, "true"));
+        // Runs every query whose plan memoizes a function again with function memoization on and compares
+        // the results. Tests run with memoization off, production runs with it on (see QueryRunner).
+        this.isDiffMemoEnabled = Boolean.parseBoolean(System.getProperty(DIFF_MEMO_PROP, "true"));
         // Runs every query whose plan uses the stream GROUP BY again with it off and compares the results.
         this.isDiffStreamEnabled = Boolean.parseBoolean(System.getProperty(DIFF_STREAM_PROP, "true"));
         // Reruns every differential query with a map page of a few hundred bytes at most and
@@ -266,6 +271,10 @@ public final class FuzzConfig {
 
     public boolean isDiffMapPageEnabled() {
         return isDiffMapPageEnabled;
+    }
+
+    public boolean isDiffMemoEnabled() {
+        return isDiffMemoEnabled;
     }
 
     public boolean isDiffShadowEnabled() {
