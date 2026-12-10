@@ -384,6 +384,37 @@ public class AsyncFilterLimitBatcherTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testEstimateRoundsUp() throws Exception {
+        // The first batch covers 23 rows: 3 tasks. At task 1 the 15 rows still needed at 8 matches in 10 rows take
+        // ceil(18.75) = 19 rows, which tasks 1 and 2 hold, so the scan holds them. At task 2 the 8 rows still needed
+        // at 15 matches in 20 rows take ceil(10.67) = 11 rows, one more than task 2 holds, so a new batch adds the
+        // floor of 6 tasks past the first batch. Rounding the estimate down to 10 rows would hold task 2 alone:
+        // [3, 3, 3].
+        matchRule = x -> x <= 8 || (x >= 11 && x <= 17) || x >= 21;
+        runInPoolModes((engine, compiler, context) -> assertScan(
+                compiler,
+                context,
+                "SELECT x FROM x WHERE test_latched_counter() LIMIT 23",
+                rowsOf("x", 1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14, 15, 16, 17, 21, 22, 23, 24, 25, 26, 27, 28),
+                new ExpectedWindows().add(3, 3, 9)
+        ));
+    }
+
+    @Test
+    public void testFirstBatchAtDispatchLimitSlides() throws Exception {
+        // Every row matches, so the first batch covers the 160 rows of the LIMIT with 16 tasks, as many as the
+        // dispatch limit: the window slides from task 0 on and takes in one more task at each collected one. A first
+        // batch of the dispatch limit that held its tasks would keep the window at 16 until task 15.
+        runInPoolModes((engine, compiler, context) -> assertScan(
+                compiler,
+                context,
+                "SELECT x FROM x WHERE test_latched_counter() LIMIT 160",
+                rangeRows("x", 1, 160, 1),
+                new ExpectedWindows().range(16, 30).add(30)
+        ));
+    }
+
+    @Test
     public void testFirstBatchBeyondQueueCapacity() throws Exception {
         // In page frames of 1 row, the first batch of LIMIT 100 is 100 tasks, more than the 32-slot queue holds, so
         // the queue bounds the window: window[k] = min(100, k + 32).
