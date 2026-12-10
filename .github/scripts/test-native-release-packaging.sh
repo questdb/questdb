@@ -847,7 +847,7 @@ publish = step_named(central_job, "Publish the validated deployment to Maven Cen
 observation_step = optional_step_named(central_job, "Observe published Central deployment")
 observation = str(observation_step.get("run", "")) if observation_step is not None else ""
 preflight_central = step_named(central_job, "Refuse to redeploy an existing Central version")
-graal_install = step_named(central_job, "Install GraalVM Community 25.0.2")
+graal_install = step_named(central_job, "Install GraalVM Community 25")
 central_job_text = str(central_job)
 central_code_text = "\n".join(shell_code(step.get("run", "")) for step in central_steps if isinstance(step, dict))
 
@@ -1154,8 +1154,8 @@ central_identity_ok = (
     and "--retry" not in observation
     and "|| true" not in observation
     and "--retry" not in central_job_text
-    and 'curl -L --connect-timeout 10 --max-time 900 -o "${FILENAME}"' in graal_install
-    and 'curl -L --connect-timeout 10 --max-time 30 -o "${FILENAME}.sha256"' in graal_install
+    and 'curl -fsSL --connect-timeout 10 --max-time 900 -o "${FILENAME}"' in graal_install
+    and 'curl -fsSL --connect-timeout 10 --max-time 30 -o "${FILENAME}.sha256"' in graal_install
     and all(
         has_exact_curl_timeouts(command, max_timeouts)
         for command, max_timeouts in (
