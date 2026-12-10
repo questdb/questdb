@@ -1603,7 +1603,11 @@ public class PartitionCompactionScanJob extends SynchronizedJob implements Close
                         Double.NaN,
                         parquetBloomFilterIndexes,
                         -1L,
-                        seqTxn
+                        seqTxn,
+                        TableUtils.getParquetDedupSortVersion(reader.getMetadata(), reader.getMetadata().getDedupVersion()),
+                        // the copy keeps the rows and their order, so the dedup key order the partition claims holds;
+                        // without the claim, each row group checks its rows
+                        !txFile.isPartitionDedupSorted(partitionIndex)
                 );
                 command.ofParquetGeneration(
                         tableToken,

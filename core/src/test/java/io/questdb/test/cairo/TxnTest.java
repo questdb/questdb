@@ -887,7 +887,8 @@ public class TxnTest extends AbstractCairoTest {
     @Test
     public void testLegacyPaddingIsNotReadAsActivePartitionActivity() throws Exception {
         // A binary that predates the activity stamp never writes the base-header bytes the stamp lives in, so
-        // they can hold anything. Only a marker that names the record makes the value count.
+        // they can hold anything. Only a writer stamp that names the record under a writer version that keeps the
+        // activity stamp makes the value count.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE legacy_activity (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             final FilesFacade ff = configuration.getFilesFacade();
@@ -906,17 +907,21 @@ public class TxnTest extends AbstractCairoTest {
                 final long secondsOffset = isA
                         ? TableUtils.TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_SECONDS_A_32
                         : TableUtils.TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_SECONDS_B_32;
-                final long validOffset = isA
-                        ? TableUtils.TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_VALID_A_32
-                        : TableUtils.TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_VALID_B_32;
+                final long writerStampOffset = isA
+                        ? TableUtils.TX_BASE_OFFSET_WRITER_STAMP_A_32
+                        : TableUtils.TX_BASE_OFFSET_WRITER_STAMP_B_32;
 
                 pokeInt(ff, path.$(), secondsOffset, 123_456);
-                pokeInt(ff, path.$(), validOffset, 0x12345678);
+                pokeInt(ff, path.$(), writerStampOffset, 0x12345678);
                 assertActivePartitionLastCommitMicros(ff, path.$(), ColumnType.TIMESTAMP, txn, Numbers.LONG_NULL);
 
-                // Positive control: with a marker that names the record, the reader takes the value from the
+                // A writer version that predates the activity stamp does not make the value count either.
+                pokeInt(ff, path.$(), writerStampOffset, TableUtils.txnWriterVersionStamp(txn, TableUtils.TX_WRITER_VERSION_DEDUP_SORT));
+                assertActivePartitionLastCommitMicros(ff, path.$(), ColumnType.TIMESTAMP, txn, Numbers.LONG_NULL);
+
+                // Positive control: with a writer stamp that names the record, the reader takes the value from the
                 // very slot this test wrote.
-                pokeInt(ff, path.$(), validOffset, TableUtils.getActivePartitionLastCommitValidMarker(txn));
+                pokeInt(ff, path.$(), writerStampOffset, TableUtils.txnWriterVersionStamp(txn, TableUtils.TX_WRITER_VERSION_ACTIVE_PARTITION));
                 assertActivePartitionLastCommitMicros(ff, path.$(), ColumnType.TIMESTAMP, txn, 123_456 * Micros.SECOND_MICROS);
             }
         });
@@ -983,8 +988,8 @@ public class TxnTest extends AbstractCairoTest {
                         // The dumped record has txn 1, so its stamp goes to base-header slot B.
                         Assert.assertEquals(1, dumpMem.getInt(TableUtils.TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_SECONDS_B_32));
                         Assert.assertEquals(
-                                TableUtils.getActivePartitionLastCommitValidMarker(1),
-                                dumpMem.getInt(TableUtils.TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_VALID_B_32)
+                                TableUtils.txnWriterVersionStamp(1, TableUtils.TX_WRITER_VERSION_ACTIVE_PARTITION),
+                                dumpMem.getInt(TableUtils.TX_BASE_OFFSET_WRITER_STAMP_B_32)
                         );
                         Assert.assertTrue(Vect.memeq(dumpMem.addressOf(0), dumpCopyMem.addressOf(0), txReader.getRecordSize()));
                     }
@@ -1163,10 +1168,10 @@ public class TxnTest extends AbstractCairoTest {
                                     : TableUtils.TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_SECONDS_A_32)
                     );
                     Assert.assertEquals(
-                            TableUtils.getActivePartitionLastCommitValidMarker(version - 1),
+                            TableUtils.txnWriterVersionStamp(version - 1, TableUtils.TX_WRITER_VERSION_ACTIVE_PARTITION),
                             txnMem.getInt(currentIsA
-                                    ? TableUtils.TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_VALID_B_32
-                                    : TableUtils.TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_VALID_A_32)
+                                    ? TableUtils.TX_BASE_OFFSET_WRITER_STAMP_B_32
+                                    : TableUtils.TX_BASE_OFFSET_WRITER_STAMP_A_32)
                     );
 
                     final long txn = txnMem.getLong(currentOffset + TableUtils.TX_OFFSET_TXN_64) + 1;
@@ -1523,7 +1528,7 @@ public class TxnTest extends AbstractCairoTest {
     @Test
     public void testRecordAnOlderReleasePublishedLoadsWithoutLicences() throws Exception {
         // A release that predates the conversion licence keeps the bit when it writes a partition's rows, and publishes
-        // its records without the marker of the active-partition stamp. Such a record loads with no licence and with
+        // its records under the writer stamp of an earlier writer version. Such a record loads with no licence and with
         // every other bit of each offset-3 word: a native stamp, a parquet size with REMOTE, and the all-ones word
         // older binaries leave in a cleared slot, which a dropped bit would turn into a word with every flag set.
         TestUtils.assertMemoryLeak(() -> {
@@ -1566,7 +1571,7 @@ public class TxnTest extends AbstractCairoTest {
                         -1L
                 );
 
-                // Control: with the marker this release writes, the licences stand.
+                // Control: with the writer stamp this release writes, the licences stand.
                 try (TxReader tr = new TxReader(ff)) {
                     tr.ofRO(path.$(), tsType, PartitionBy.DAY);
                     Assert.assertTrue(tr.unsafeLoadAll());

@@ -124,10 +124,12 @@ public class TxSerializer {
                     isA ? TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_SECONDS_A_32 : TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_SECONDS_B_32,
                     activePartitionLastCommitMicrosToSeconds(tx.TX_OFFSET_ACTIVE_PARTITION_LAST_COMMIT)
             );
-            rwTxMem.putInt(
-                    isA ? TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_VALID_A_32 : TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_VALID_B_32,
-                    getActivePartitionLastCommitValidMarker(tx.TX_OFFSET_TXN)
-            );
+            if (tx.TX_WRITER_VERSION >= TX_WRITER_VERSION_DEDUP_SORT) {
+                rwTxMem.putInt(
+                        isA ? TX_BASE_OFFSET_WRITER_STAMP_A_32 : TX_BASE_OFFSET_WRITER_STAMP_B_32,
+                        txnWriterVersionStamp(tx.TX_OFFSET_TXN, tx.TX_WRITER_VERSION)
+                );
+            }
 
             rwTxMem.putLong(baseOffset + TX_OFFSET_TXN_64, tx.TX_OFFSET_TXN);
             rwTxMem.putLong(baseOffset + TX_OFFSET_TRANSIENT_ROW_COUNT_64, tx.TX_OFFSET_TRANSIENT_ROW_COUNT);
@@ -189,10 +191,11 @@ public class TxSerializer {
                 final int partitionSegmentSize = isA ? roTxMem.getInt(TX_BASE_OFFSET_PARTITIONS_SIZE_A_32) : roTxMem.getInt(TX_BASE_OFFSET_PARTITIONS_SIZE_B_32);
 
                 tx.TX_OFFSET_TXN = roTxMem.getLong(baseOffset + TX_OFFSET_TXN_64);
-                final boolean isActivePartitionLastCommitValid = roTxMem.getInt(
-                        isA ? TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_VALID_A_32 : TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_VALID_B_32
-                ) == getActivePartitionLastCommitValidMarker(tx.TX_OFFSET_TXN);
-                tx.TX_OFFSET_ACTIVE_PARTITION_LAST_COMMIT = isActivePartitionLastCommitValid
+                tx.TX_WRITER_VERSION = txnWriterVersion(
+                        tx.TX_OFFSET_TXN,
+                        roTxMem.getInt(isA ? TX_BASE_OFFSET_WRITER_STAMP_A_32 : TX_BASE_OFFSET_WRITER_STAMP_B_32)
+                );
+                tx.TX_OFFSET_ACTIVE_PARTITION_LAST_COMMIT = tx.TX_WRITER_VERSION >= TX_WRITER_VERSION_ACTIVE_PARTITION
                         ? activePartitionLastCommitSecondsToMicros(roTxMem.getInt(
                         isA ? TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_SECONDS_A_32 : TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_SECONDS_B_32
                 ))

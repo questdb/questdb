@@ -513,7 +513,13 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
             if (multiKeyPageFrameCursor != null) {
                 if (patternKeys != null) {
                     multiKeyPageFrameCursor.multiKeys = patternKeys;
-                    multiKeyPageFrameCursor.of(frameCursor, configMaxRows, false, executionContext.getMemoryTracker());
+                    multiKeyPageFrameCursor.of(
+                            frameCursor,
+                            configMaxRows,
+                            false,
+                            executionContext.getMemoryTracker(),
+                            executionContext.getCircuitBreaker()
+                    );
                     return multiKeyPageFrameCursor;
                 }
                 resolveKeys(frameCursor, executionContext, multiKeyPageFrameCursor.multiKeys);
@@ -522,14 +528,26 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
                 checkHintPromise(frameCursor, multiKeyPageFrameCursor.multiKeys.contains(SymbolTable.VALUE_IS_NULL));
                 // Always wire the frame cursor; callers may probe getSymbolTable()
                 // before iteration. Empty multiKeys list yields no frames.
-                multiKeyPageFrameCursor.of(frameCursor, configMaxRows, false, executionContext.getMemoryTracker());
+                multiKeyPageFrameCursor.of(
+                        frameCursor,
+                        configMaxRows,
+                        false,
+                        executionContext.getMemoryTracker(),
+                        executionContext.getCircuitBreaker()
+                );
                 return multiKeyPageFrameCursor;
             }
             final int resolvedKey = resolveKey(frameCursor, executionContext);
             // See the multi-key branch above.
             checkHintPromise(frameCursor, resolvedKey == SymbolTable.VALUE_IS_NULL);
             singleKeyPageFrameCursor.resolvedKey = resolvedKey;
-            singleKeyPageFrameCursor.of(frameCursor, configMaxRows, descending, executionContext.getMemoryTracker());
+            singleKeyPageFrameCursor.of(
+                    frameCursor,
+                    configMaxRows,
+                    descending,
+                    executionContext.getMemoryTracker(),
+                    executionContext.getCircuitBreaker()
+            );
             return singleKeyPageFrameCursor;
         } catch (Throwable th) {
             Misc.free(frameCursor);
@@ -752,13 +770,15 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
             long rowHi,
             int[] requiredIncludeIndices,
             long timestampLo,
-            long timestampHi
+            long timestampHi,
+            @Nullable SqlExecutionCircuitBreaker circuitBreaker
     ) {
         final SourceRowCursor sourceCursor = indexReader.getSourceRowCursor(
                 key,
                 requiredIncludeIndices,
                 timestampLo,
-                timestampHi
+                timestampHi,
+                circuitBreaker
         );
         if (sourceCursor != null) {
             return sourceCursor;
@@ -911,7 +931,8 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
                             rowHi,
                             requiredIncludeIndices,
                             timestampLo,
-                            timestampHi
+                            timestampHi,
+                            circuitBreaker
                     );
                     try {
                         if (bwdCursor instanceof SourceRowCursor sourceCursor) {
@@ -952,7 +973,8 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
                             rowHi,
                             requiredIncludeIndices,
                             timestampLo,
-                            timestampHi
+                            timestampHi,
+                            circuitBreaker
                     );
                     try {
                         // The reader is backward: hasNext() positions a Delta cursor on the logically last row.
@@ -1029,7 +1051,8 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
                     rowHi - 1,
                     requiredIncludeIndices,
                     frame.getTimestampLo(),
-                    frame.getTimestampHi()
+                    frame.getTimestampHi(),
+                    circuitBreaker
             );
             try {
                 // openTimestampBoundedCursor normalizes the native EmptyRowCursor
@@ -1300,6 +1323,7 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
         // frame's ABSOLUTE covered row range, which the worker-side covered arm
         // hands to getDetachedCursor to reproduce the frame.
         protected long framePostingCursorMinValue;
+        protected SqlExecutionCircuitBreaker circuitBreaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
         protected PartitionFrameCursor frameCursor;
         protected boolean isExhausted;
         // Resume state for chunked fillFrameForKey. When a key+partition
@@ -2136,7 +2160,8 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
                     indexKey,
                     requiredIncludeIndices,
                     timestampLo,
-                    timestampHi
+                    timestampHi,
+                    circuitBreaker
             );
             final CoveringIndexCursor coveringCursor;
             if (sourceCursor != null) {
@@ -2225,7 +2250,8 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
                 PartitionFrameCursor frameCursor,
                 int configMaxRows,
                 boolean descending,
-                MemoryTracker memoryTracker
+                MemoryTracker memoryTracker,
+                SqlExecutionCircuitBreaker circuitBreaker
         ) {
             closePendingCursor();
             resetIterationState();
@@ -2233,6 +2259,7 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
             // execution's frames against the tracker that paid for them before binding
             // the new execution's tracker.
             freeBuffers();
+            this.circuitBreaker = circuitBreaker != null ? circuitBreaker : SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
             this.memoryTracker = memoryTracker;
             this.frameCursor = frameCursor;
             this.tableReader = frameCursor.getTableReader();
@@ -2933,7 +2960,8 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
                         n,
                         requiredIncludeIndices,
                         frame.getTimestampLo(),
-                        frame.getTimestampHi()
+                        frame.getTimestampHi(),
+                        circuitBreaker
                 );
                 if (sourceCursor != null) {
                     return true;
@@ -3246,7 +3274,8 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
                     n,
                     requiredIncludeIndices,
                     partFrame.getTimestampLo(),
-                    partFrame.getTimestampHi()
+                    partFrame.getTimestampHi(),
+                    circuitBreaker
             );
             if (mergeSourceCursor != null) {
                 return true;
@@ -3304,6 +3333,55 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
             this.symbolKey = SymbolTable.VALUE_NOT_FOUND;
         }
 
+        @Override
+        public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, Counter counter) {
+            if (frameCursor == null || symbolKey == SymbolTable.VALUE_NOT_FOUND) {
+                return;
+            }
+            if (latestBy) {
+                if (circuitBreaker != null) {
+                    circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                }
+                if (hasNextLatestBy()) {
+                    counter.inc();
+                }
+                return;
+            }
+            if (currentRowCursor != null) {
+                while (currentRowCursor.hasNext()) {
+                    currentRowCursor.next();
+                    counter.inc();
+                    if (circuitBreaker != null) {
+                        circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+                    }
+                }
+                currentRowCursor = Misc.free(currentRowCursor);
+            }
+            if (currentSourceCursor != null) {
+                while (currentSourceCursor.hasNext()) {
+                    currentSourceCursor.nextOrdinal();
+                    counter.inc();
+                    if (circuitBreaker != null) {
+                        circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+                    }
+                }
+                currentSourceCursor = Misc.free(currentSourceCursor);
+            }
+            final int key = TableUtils.toIndexKey(symbolKey);
+            PartitionFrame frame;
+            while ((frame = frameCursor.next()) != null) {
+                if (circuitBreaker != null) {
+                    circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                }
+                counter.add(countFrame(frame, key, circuitBreaker));
+            }
+        }
+
+        @Override
+        public boolean isSizeCheap() {
+            return tableReader == null || !tableReader.hasAnyDelta();
+        }
+
         /**
          * O(genCount) metadata count of the rows matching the resolved key, summed across
          * partition frames. This makes {@code count(*) WHERE sym = '<lit>'} (and any caller of
@@ -3317,10 +3395,15 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
          * straddles the clamp while the true max is within it) and then forces an O(rows) traverse.
          * Only a genuinely MIXED gen (real postings clipped by the clamp) falls back to a
          * per-frame row walk; that path is correctness-equivalent to the metadata count.
+         * <p>
+         * Tables with cold Delta partitions return {@code -1} so {@code size()} never opens
+         * Delta partitions or decodes inexact dedup windows without a circuit breaker; callers
+         * that genuinely need the count fall through to {@link #calculateSize}.
          */
         @Override
         public long size() {
-            if (frameCursor == null || latestBy || symbolKey == SymbolTable.VALUE_NOT_FOUND) {
+            if (frameCursor == null || latestBy || symbolKey == SymbolTable.VALUE_NOT_FOUND
+                    || tableReader == null || tableReader.hasAnyDelta()) {
                 return -1;
             }
             final int key = TableUtils.toIndexKey(symbolKey);
@@ -3329,63 +3412,75 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
             try {
                 PartitionFrame frame;
                 while ((frame = frameCursor.next()) != null) {
-                    final IndexReader reader = tableReader.getIndexReader(
-                            frame.getPartitionIndex(), indexColumnIndex, IndexReader.DIR_FORWARD);
-                    final long rowLo = frame.getRowLo();
-                    final long rowHi = frame.getRowHi();
-                    // The covering index is a POSTING index, but a partition that predates the
-                    // index (e.g. the column was added later) yields a non-posting null reader; only
-                    // a real posting reader has the O(genCount) metadata count.
-                    //
-                    // A COMPOSITE partition is excluded: its index chain is keyed by FILE row, while
-                    // rowLo/rowHi here are PARTITION rows, and the two differ by each piece's shift.
-                    // Counting metadata against the wrong row space would miscount, so a composite
-                    // partition takes the traverse below, exactly as it did before the metadata count
-                    // existed.
-                    if (reader instanceof AbstractPostingIndexReader posting
-                            && !tableReader.getTxFile().isPartitionComposite(frame.getPartitionIndex())) {
-                        // Bounds mirror the page-frame cheap-chunk path: the gen walk clamps the
-                        // inclusive upper bound to min(rowHi - 1, entryMaxValue); the implicit-null
-                        // prefix (key 0) is clamped by columnTop only, so it takes the UNCLAMPED
-                        // rowHi - 1 as its bound.
-                        final long callerHiInclusive = rowHi - 1;
-                        final long entryMax = posting.getEntryMaxValue();
-                        final long clampedMax = entryMax >= 0 ? Math.min(callerHiInclusive, entryMax) : callerHiInclusive;
-                        final long c = posting.countMatchesClamped(key, rowLo, callerHiInclusive, clampedMax);
-                        if (c != Numbers.LONG_NULL) {
-                            total += c;
-                            continue;
-                        }
-                        // else: genuinely MIXED gen (rare) -> fall through to the traverse below.
-                    }
-                    // Non-posting / null reader (empty -> 0) OR a MIXED gen: fall back to the cursor
-                    // traverse for THIS frame, correctness-equivalent to the metadata count.
-                    try (CoveringIndexCursor rc = openTimestampBoundedCursor(
-                            reader,
-                            key,
-                            rowLo,
-                            rowHi - 1,
-                            null,
-                            frame.getTimestampLo(),
-                            frame.getTimestampHi()
-                    )) {
-                        if (rc instanceof SourceRowCursor sourceCursor) {
-                            while (sourceCursor.hasNext()) {
-                                sourceCursor.nextOrdinal();
-                                total++;
-                            }
-                        } else if (rc instanceof CoveringRowCursor crc) {
-                            while (crc.hasNext()) {
-                                crc.next();
-                                total++;
-                            }
-                        }
-                    }
+                    total += countFrame(frame, key, null);
                 }
             } finally {
                 frameCursor.toTop();
             }
             return total;
+        }
+
+        private long countFrame(PartitionFrame frame, int key, @Nullable SqlExecutionCircuitBreaker cb) {
+            final IndexReader reader = tableReader.getIndexReader(
+                    frame.getPartitionIndex(), indexColumnIndex, IndexReader.DIR_FORWARD);
+            final long rowLo = frame.getRowLo();
+            final long rowHi = frame.getRowHi();
+            // The covering index is a POSTING index, but a partition that predates the
+            // index (e.g. the column was added later) yields a non-posting null reader; only
+            // a real posting reader has the O(genCount) metadata count.
+            //
+            // A COMPOSITE partition is excluded: its index chain is keyed by FILE row, while
+            // rowLo/rowHi here are PARTITION rows, and the two differ by each piece's shift.
+            // Counting metadata against the wrong row space would miscount, so a composite
+            // partition takes the traverse below, exactly as it did before the metadata count
+            // existed.
+            if (reader instanceof AbstractPostingIndexReader posting
+                    && !tableReader.getTxFile().isPartitionComposite(frame.getPartitionIndex())) {
+                // Bounds mirror the page-frame cheap-chunk path: the gen walk clamps the
+                // inclusive upper bound to min(rowHi - 1, entryMaxValue); the implicit-null
+                // prefix (key 0) is clamped by columnTop only, so it takes the UNCLAMPED
+                // rowHi - 1 as its bound.
+                final long callerHiInclusive = rowHi - 1;
+                final long entryMax = posting.getEntryMaxValue();
+                final long clampedMax = entryMax >= 0 ? Math.min(callerHiInclusive, entryMax) : callerHiInclusive;
+                final long c = posting.countMatchesClamped(key, rowLo, callerHiInclusive, clampedMax);
+                if (c != Numbers.LONG_NULL) {
+                    return c;
+                }
+                // else: genuinely MIXED gen (rare) -> fall through to the traverse below.
+            }
+            // Non-posting / null reader (empty -> 0), a MIXED gen, or a Delta reader: fall back
+            // to the cursor traverse for THIS frame, correctness-equivalent to the metadata count.
+            long count = 0;
+            try (CoveringIndexCursor rc = openTimestampBoundedCursor(
+                    reader,
+                    key,
+                    rowLo,
+                    rowHi - 1,
+                    null,
+                    frame.getTimestampLo(),
+                    frame.getTimestampHi(),
+                    cb
+            )) {
+                if (rc instanceof SourceRowCursor sourceCursor) {
+                    while (sourceCursor.hasNext()) {
+                        sourceCursor.nextOrdinal();
+                        count++;
+                        if (cb != null) {
+                            cb.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+                        }
+                    }
+                } else if (rc instanceof CoveringRowCursor crc) {
+                    while (crc.hasNext()) {
+                        crc.next();
+                        count++;
+                        if (cb != null) {
+                            cb.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+                        }
+                    }
+                }
+            }
+            return count;
         }
 
         @Override

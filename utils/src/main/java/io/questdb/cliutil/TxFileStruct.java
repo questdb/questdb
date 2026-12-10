@@ -50,6 +50,7 @@ class TxFileStruct {
     public long TX_OFFSET_TRANSIENT_ROW_COUNT;
     public long TX_OFFSET_TRUNCATE_VERSION;
     public long TX_OFFSET_TXN;
+    public int TX_WRITER_VERSION;
 
     @Override
     public String toString() {
@@ -72,6 +73,7 @@ class TxFileStruct {
                 ", TX_OFFSET_SEQ_TXN=" + TX_OFFSET_SEQ_TXN +
                 ", TX_OFFSET_LAG_ROW_COUNT=" + TX_OFFSET_LAG_ROW_COUNT +
                 ", TX_OFFSET_LAG_TXN_COUNT=" + TX_OFFSET_LAG_TXN_COUNT +
+                ", TX_WRITER_VERSION=" + TX_WRITER_VERSION +
                 '}';
     }
 
