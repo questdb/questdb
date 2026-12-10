@@ -48,6 +48,7 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
     private static final long CHUNKS_PTR_OFFSET;
     private static final long CHUNK_AUX_PTR_OFFSET;
     private static final long CHUNK_AUX_SIZE_OFFSET;
+    private static final long CHUNK_BORROWS_SOURCE_OFFSET;
     private static final long CHUNK_DATA_PTR_OFFSET;
     private static final long CHUNK_DATA_SIZE_OFFSET;
     private static final long CHUNK_PAGE_BUFFERS_SIZE_OFFSET;
@@ -191,6 +192,18 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
     }
 
     /**
+     * Whether {@code VARCHAR_SLICE} entries of the decoded chunk may point into the source column
+     * chunk, which lends a page that needs no decompression as it is. The decode resource that maps
+     * or pins the source must then outlive the entries; otherwise they point only into the chunk's
+     * own data and page buffers.
+     */
+    public boolean isChunkSourceBorrowed(int columnIndex) {
+        final long chunksPtr = Unsafe.getLong(ptr + CHUNKS_PTR_OFFSET);
+        assert chunksPtr != 0;
+        return Unsafe.getLong(chunksPtr + columnIndex * CHUNK_STRUCT_SIZE + CHUNK_BORROWS_SOURCE_OFFSET) != 0;
+    }
+
+    /**
      * @return the native {@code {used, limit}} block of the bound per-query
      * memory tracker, or {@code 0} when no tracker is set. The read-side twin of
      * {@link #setMemoryTracker(MemoryTracker)}, letting a downstream native
@@ -212,6 +225,23 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
      */
     public void installExternalColumnViews(int columnOffset, long viewsAddress, int viewCount) {
         installExternalColumnViews(ptr, columnOffset, viewsAddress, viewCount);
+    }
+
+    /**
+     * Frees the aux entries of {@code slotCount} decoded chunks from {@code startSlot}, keeping the
+     * data and page buffers that their {@code VARCHAR_SLICE} entries point into. An owner that copied
+     * the entries out and keeps the chunks alive only for the bytes they point into calls it.
+     */
+    public void releaseAux(int startSlot, int slotCount) {
+        releaseAux(ptr, startSlot, slotCount);
+    }
+
+    /**
+     * Frees every buffer of {@code slotCount} decoded chunks from {@code startSlot}. Their views
+     * read as empty afterwards.
+     */
+    public void releaseChunks(int startSlot, int slotCount) {
+        releaseChunks(ptr, startSlot, slotCount);
     }
 
     @Override
@@ -245,9 +275,28 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
         return total;
     }
 
+    /**
+     * {@link #sumChunkBytes} without the aux entries: the bytes a decoded {@code VARCHAR_SLICE} chunk
+     * keeps once {@link #releaseAux} frees its entries.
+     */
+    public long sumChunkBytesWithoutAux(int startSlot, int slotCount) {
+        final long chunksPtr = Unsafe.getLong(ptr + CHUNKS_PTR_OFFSET);
+        assert chunksPtr != 0;
+        long total = 0;
+        for (int s = 0; s < slotCount; s++) {
+            final long base = chunksPtr + (startSlot + s) * CHUNK_STRUCT_SIZE;
+            total += Unsafe.getLong(base + CHUNK_DATA_SIZE_OFFSET)
+                    + Unsafe.getLong(base + CHUNK_PAGE_BUFFERS_SIZE_OFFSET)
+                    + Unsafe.getLong(base + CHUNK_TOP_ROWS_COUNT_OFFSET) * TOP_ROWS_RUN_SIZE;
+        }
+        return total;
+    }
+
     private static native long chunkAuxPtrOffset();
 
     private static native long chunkAuxSizeOffset();
+
+    private static native long chunkBorrowsSourceOffset();
 
     private static native long chunkDataPtrOffset();
 
@@ -274,6 +323,10 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
             int viewCount
     );
 
+    private static native void releaseAux(long impl, int startSlot, int slotCount);
+
+    private static native void releaseChunks(long impl, int startSlot, int slotCount);
+
     static {
         Os.init();
 
@@ -284,6 +337,7 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
         CHUNK_PAGE_BUFFERS_SIZE_OFFSET = chunkPageBuffersSizeOffset();
         CHUNK_AUX_PTR_OFFSET = chunkAuxPtrOffset();
         CHUNK_AUX_SIZE_OFFSET = chunkAuxSizeOffset();
+        CHUNK_BORROWS_SOURCE_OFFSET = chunkBorrowsSourceOffset();
         CHUNK_TOP_ROWS_PTR_OFFSET = chunkTopRowsPtrOffset();
         CHUNK_TOP_ROWS_COUNT_OFFSET = chunkTopRowsCountOffset();
     }

@@ -55,6 +55,7 @@ impl ColumnChunkBuffers {
             aux_size: 0,
             page_buffers_size: 0,
             page_buffers: Vec::new(),
+            borrows_source: 0,
             top_rows_ptr: ptr::null(),
             top_rows_count: 0,
             top_rows: AcVec::new_in(allocator),
@@ -166,6 +167,31 @@ impl ColumnChunkBuffers {
         Ok(())
     }
 
+    /// Frees every buffer of the chunk, including the capacity `reset` keeps for the next
+    /// decode. An owner that keeps the chunk struct but no longer needs its bytes calls it.
+    pub fn release_all(&mut self) {
+        self.reset();
+        let allocator = self.data_vec.allocator().clone();
+        self.data_vec = AcVec::new_in(allocator.clone());
+        self.aux_vec = AcVec::new_in(allocator.clone());
+        self.top_rows = AcVec::new_in(allocator);
+        self.page_buffers = Vec::new();
+        self.refresh_top_rows_ptr();
+    }
+
+    /// Frees the aux entries and keeps everything they point into: `data_vec`, which a
+    /// spilled VarcharSlice chunk points into, and the page buffers. An owner that copied the
+    /// entries out and keeps the chunk alive only for those bytes calls it.
+    pub fn release_aux(&mut self) {
+        if cfg!(debug_assertions) {
+            self.aux_vec.fill(RELEASED_POISON_BYTE);
+        }
+        let empty = AcVec::new_in(self.aux_vec.allocator().clone());
+        drop(std::mem::replace(&mut self.aux_vec, empty));
+        self.aux_size = 0;
+        self.aux_ptr = ptr::null_mut();
+    }
+
     // Releases the whole per-query tracker charge held for `page_buffers`. Used
     // by `reset` and `Drop`, both of which empty (or hand off to the reuse pool)
     // the retained payload.
@@ -203,6 +229,7 @@ impl ColumnChunkBuffers {
     // Fully charged page buffers move to the pool with their charge; buffers a failed decode
     // left partially charged are dropped and credited by `reset`.
     pub(crate) fn reset_for_decode(&mut self, page_buffer_pool: &mut PageBufferPool) {
+        poison_released(&mut self.page_buffers);
         if self.page_buffers_counted == self.page_buffers.len()
             && self.page_buffers_charged == self.page_buffers_capacity
         {
@@ -215,6 +242,7 @@ impl ColumnChunkBuffers {
     // The inner tracker-aware data/aux vectors keep their capacity so the next decode grows
     // them via realloc only when the new chunk exceeds the historical peak.
     pub fn reset(&mut self) {
+        self.poison_released();
         self.data_vec.clear();
         self.data_size = 0;
         self.data_ptr = ptr::null_mut();
@@ -228,8 +256,19 @@ impl ColumnChunkBuffers {
         self.page_buffers_capacity = 0;
         self.page_buffers.clear();
         self.page_buffers_counted = 0;
+        self.borrows_source = 0;
         self.top_rows.clear();
         self.refresh_top_rows_ptr();
+    }
+
+    // Debug builds overwrite the decoded bytes before a reset or drop releases them, so an
+    // aux entry or slice read after its buffer was released reads a wrong value.
+    fn poison_released(&mut self) {
+        if cfg!(debug_assertions) {
+            self.data_vec.fill(RELEASED_POISON_BYTE);
+            self.aux_vec.fill(RELEASED_POISON_BYTE);
+            poison_released(&mut self.page_buffers);
+        }
     }
 
     /// The column-top rows of the decoded chunk, see the `top_rows` field.
@@ -263,6 +302,20 @@ impl ColumnChunkBuffers {
     }
 }
 
+/// The byte debug builds write over released decode buffers. An aux entry made of it reads
+/// as null in both the VARCHAR and VARCHAR_SLICE layouts (bit 2 is set), and value bytes made
+/// of it are invalid UTF-8.
+const RELEASED_POISON_BYTE: u8 = 0xA5;
+
+// Debug builds overwrite page buffers before they are parked for reuse or freed.
+fn poison_released(page_buffers: &mut [Vec<u8>]) {
+    if cfg!(debug_assertions) {
+        for buf in page_buffers {
+            buf.fill(RELEASED_POISON_BYTE);
+        }
+    }
+}
+
 /// Appends the rows `[lo, hi)` to ascending, disjoint runs, joining them to the last run when
 /// it ends at `lo`.
 fn push_top_rows(top_rows: &mut AcVec<[u64; 2]>, lo: usize, hi: usize) -> ParquetResult<()> {
@@ -291,6 +344,7 @@ impl Drop for ColumnChunkBuffers {
     // so its charge must be credited explicitly here to keep the tracker
     // balanced when a cursor closes without a final `reset`.
     fn drop(&mut self) {
+        self.poison_released();
         self.release_page_buffers_charge();
     }
 }
@@ -3537,6 +3591,80 @@ mod tests {
     const INT_NULL: [u8; 4] = i32::MIN.to_le_bytes();
     const LONG_NULL: [u8; 8] = i64::MIN.to_le_bytes();
     const UUID_NULL: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 128, 0, 0, 0, 0, 0, 0, 0, 128];
+
+    #[test]
+    fn release_aux_frees_the_entries_and_keeps_what_they_point_into() {
+        let tas = TestAllocatorState::new();
+        let mut bufs = ColumnChunkBuffers::new(tas.allocator());
+        // A spilled VarcharSlice chunk points into data_vec, the other encodings into
+        // the page buffers; the aux entries are what a decode copies out.
+        bufs.data_vec.extend_from_slice(&[7u8; 40]).unwrap();
+        bufs.aux_vec.extend_from_slice(&[1u8; 64]).unwrap();
+        bufs.page_buffers.push(vec![9u8; 100]);
+        bufs.refresh_ptrs().unwrap();
+        let data_ptr = bufs.data_ptr;
+        let page_ptr = bufs.page_buffers[0].as_ptr();
+        let aux_capacity = bufs.aux_vec.capacity();
+        let used = tas.rss_mem_used();
+
+        bufs.release_aux();
+
+        assert!(bufs.aux_ptr.is_null());
+        assert_eq!(bufs.aux_size, 0);
+        assert_eq!(bufs.aux_vec.capacity(), 0);
+        assert_eq!(tas.rss_mem_used(), used - aux_capacity);
+        assert_eq!((bufs.data_ptr, bufs.data_size), (data_ptr, 40));
+        assert!(bufs.data_vec.iter().all(|&b| b == 7));
+        assert_eq!(bufs.page_buffers_size, 100);
+        assert_eq!(bufs.page_buffers[0].as_ptr(), page_ptr);
+        assert!(bufs.page_buffers[0].iter().all(|&b| b == 9));
+
+        // A later reset still frees the rest.
+        bufs.reset();
+        assert_eq!((bufs.data_size, bufs.page_buffers_size), (0, 0));
+    }
+
+    #[test]
+    fn release_aux_refuses_a_range_past_the_columns() {
+        let tas = TestAllocatorState::new();
+        let mut buffers = RowGroupBuffers::new(tas.allocator());
+        buffers.ensure_n_columns(2).unwrap();
+        buffers.release_aux(0, 2).unwrap();
+        buffers.release_aux(2, 0).unwrap();
+        assert!(buffers.release_aux(1, 2).is_err());
+        assert!(buffers.release_aux(usize::MAX, 2).is_err());
+        buffers.release_chunks(0, 2).unwrap();
+        buffers.release_chunks(2, 0).unwrap();
+        assert!(buffers.release_chunks(1, 2).is_err());
+        assert!(buffers.release_chunks(usize::MAX, 2).is_err());
+    }
+
+    #[test]
+    fn release_all_frees_every_buffer() {
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        let mut bufs = ColumnChunkBuffers::new(tas.allocator());
+        bufs.data_vec.extend_from_slice(&[7u8; 40]).unwrap();
+        bufs.aux_vec.extend_from_slice(&[1u8; 64]).unwrap();
+        bufs.add_top_rows(0, 3).unwrap();
+        bufs.reserve_page_buffer(100).unwrap();
+        bufs.page_buffers.push(vec![9u8; 100]);
+        bufs.refresh_ptrs().unwrap();
+        assert!(tas.rss_mem_used() > 0);
+        assert!(tas.tracker_used() > 0);
+
+        bufs.release_all();
+
+        assert!(bufs.data_ptr.is_null() && bufs.aux_ptr.is_null());
+        assert_eq!(
+            (bufs.data_size, bufs.aux_size, bufs.page_buffers_size),
+            (0, 0, 0)
+        );
+        assert_eq!((bufs.data_vec.capacity(), bufs.aux_vec.capacity()), (0, 0));
+        assert_eq!(bufs.page_buffers.capacity(), 0);
+        assert_eq!(bufs.top_rows_count, 0);
+        assert_eq!(tas.rss_mem_used(), 0);
+        assert_eq!(tas.tracker_used(), 0);
+    }
 
     #[test]
     fn page_buffers_size_tracks_retained_page_bytes() {
