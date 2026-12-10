@@ -1323,20 +1323,9 @@ public final class TestUtils {
                         RecordCursor expectedCursor = factory.getCursor(sqlExecutionContext);
                         RecordCursor actualCursor = factory2.getCursor(sqlExecutionContext)
                 ) {
-                    log.xDebugW().$();
-
-                    LogRecordSinkAdapter recordSinkAdapter = new LogRecordSinkAdapter();
-                    LogRecord record = log.xDebugW().$("java.lang.AssertionError: expected:<");
-                    CursorPrinter.printHeader(factory.getMetadata(), recordSinkAdapter.of(record));
-                    record.$();
-                    CursorPrinter.println(expectedCursor, factory.getMetadata(), false, log);
-
-                    record = log.xDebugW().$("> but was:<");
-                    CursorPrinter.printHeader(factory2.getMetadata(), recordSinkAdapter.of(record));
-                    record.$();
-
-                    CursorPrinter.println(actualCursor, factory2.getMetadata(), false, log);
-                    log.xDebugW().$(">").$();
+                    logCursors(log, expectedCursor, factory.getMetadata(), actualCursor, factory2.getMetadata());
+                } catch (Throwable th) {
+                    e.addSuppressed(th);
                 }
                 throw e;
             }
@@ -1372,20 +1361,9 @@ public final class TestUtils {
                                 RecordCursor expectedCursor = factory.getCursor(node.getSqlExecutionContext());
                                 RecordCursor actualCursor = factory2.getCursor(dbNode.getSqlExecutionContext())
                         ) {
-                            log.xDebugW().$();
-
-                            LogRecordSinkAdapter recordSinkAdapter = new LogRecordSinkAdapter();
-                            LogRecord record = log.xDebugW().$("java.lang.AssertionError: expected:<");
-                            CursorPrinter.printHeader(factory.getMetadata(), recordSinkAdapter.of(record));
-                            record.$();
-                            CursorPrinter.println(expectedCursor, factory.getMetadata(), false, log);
-
-                            record = log.xDebugW().$("> but was:<");
-                            CursorPrinter.printHeader(factory2.getMetadata(), recordSinkAdapter.of(record));
-                            record.$();
-
-                            CursorPrinter.println(actualCursor, factory2.getMetadata(), false, log);
-                            log.xDebugW().$(">").$();
+                            logCursors(log, expectedCursor, factory.getMetadata(), actualCursor, factory2.getMetadata());
+                        } catch (Throwable th) {
+                            e.addSuppressed(th);
                         }
                         throw e;
                     }
@@ -2270,6 +2248,33 @@ public final class TestUtils {
         };
         loader.setClassAssertionStatus(className, false);
         return loader.loadClass(className);
+    }
+
+    /**
+     * Logs the cursors of a failed comparison at DEBUG level, from where they are. The caller adds whatever this
+     * throws to its assertion as suppressed, so that a failure to read or log the rows cannot replace the assertion.
+     */
+    public static void logCursors(
+            Log log,
+            RecordCursor expectedCursor,
+            RecordMetadata expectedMetadata,
+            RecordCursor actualCursor,
+            RecordMetadata actualMetadata
+    ) {
+        log.xDebugW().$();
+
+        LogRecordSinkAdapter recordSinkAdapter = new LogRecordSinkAdapter();
+        LogRecord record = log.xDebugW().$("java.lang.AssertionError: expected:<");
+        CursorPrinter.printHeader(expectedMetadata, recordSinkAdapter.of(record));
+        record.$();
+        CursorPrinter.println(expectedCursor, expectedMetadata, false, log);
+
+        record = log.xDebugW().$("> but was:<");
+        CursorPrinter.printHeader(actualMetadata, recordSinkAdapter.of(record));
+        record.$();
+
+        CursorPrinter.println(actualCursor, actualMetadata, false, log);
+        log.xDebugW().$(">").$();
     }
 
     public static int maxDayOfMonth(int month) {

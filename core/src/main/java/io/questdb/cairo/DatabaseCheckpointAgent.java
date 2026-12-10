@@ -28,6 +28,7 @@ import io.questdb.MessageBus;
 import io.questdb.cairo.file.BlockFileReader;
 import io.questdb.cairo.file.BlockFileWriter;
 import io.questdb.cairo.lv.LiveViewDefinition;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewState;
 import io.questdb.cairo.mv.DependentViewGraph;
@@ -529,7 +530,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                                                     // than copy a directory that is about to vanish, mirroring
                                                     // the mat-view concurrently-dropped arm above. Leave
                                                     // freezeLvInstance null so the finally owes no endCheckpoint.
-                                                    LOG.info().$("skipping, live view is concurrently dropped [view=").$(tableToken).I$();
+                                                    LiveViewEvent.DATABASE_CHECKPOINT_SKIPPED_CONCURRENT_DROP.info(LOG).$("skipping, live view is concurrently dropped [view=").$(tableToken).I$();
                                                     break;
                                                 }
                                             }
@@ -543,7 +544,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                                         // null-instance window; the standard reader path below applies the same
                                         // isTableDropped guard around the reader open.
                                         if (freezeLvInstance == null && engine.isTableDropped(tableToken)) {
-                                            LOG.info().$("skipping, live view is concurrently dropped [view=").$(tableToken).I$();
+                                            LiveViewEvent.DATABASE_CHECKPOINT_SKIPPED_CONCURRENT_DROP.info(LOG).$("skipping, live view is concurrently dropped [view=").$(tableToken).I$();
                                             break;
                                         }
 
@@ -574,7 +575,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                                                 throw CairoException.critical(ff.errno()).put("could not copy live view definition file [view=").put(tableToken).put(']');
                                             }
                                         } else {
-                                            LOG.info().$("live view definition file not found, skipping [view=").$(tableToken).I$();
+                                            LiveViewEvent.DATABASE_CHECKPOINT_DEFINITION_MISSING.info(LOG).$("live view definition file not found, skipping [view=").$(tableToken).I$();
                                         }
 
                                         auxPath.of(configuration.getDbRoot()).concat(tableToken).concat(LiveViewState.LIVE_VIEW_STATE_FILE_NAME).$();
@@ -584,10 +585,10 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                                                 throw CairoException.critical(ff.errno()).put("could not copy live view state file [view=").put(tableToken).put(']');
                                             }
                                         } else {
-                                            LOG.info().$("live view state file not found, skipping [view=").$(tableToken).I$();
+                                            LiveViewEvent.DATABASE_CHECKPOINT_STATE_MISSING.info(LOG).$("live view state file not found, skipping [view=").$(tableToken).I$();
                                         }
 
-                                        LOG.info().$("live view definition + state included in the checkpoint [view=").$(tableToken).I$();
+                                        LiveViewEvent.DATABASE_CHECKPOINT_INCLUDED.info(LOG).$("live view definition + state included in the checkpoint [view=").$(tableToken).I$();
                                         // Fall through (no break) to the standard WAL-backed-table
                                         // copy below: _meta, _txn, _cv, _name, partition data, and
                                         // wal<n>/ segments come from the TableReader path.
@@ -760,7 +761,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                                                                 .put(tableToken).put(']');
                                                     }
                                                 } else {
-                                                    LOG.info().$("live view sequencer definition file not found, skipping [view=")
+                                                    LiveViewEvent.DATABASE_CHECKPOINT_SEQUENCER_DEFINITION_MISSING.info(LOG).$("live view sequencer definition file not found, skipping [view=")
                                                             .$(tableToken).I$();
                                                 }
                                                 // Deliberately NO checkpointSeqTxns entry. That map's only
