@@ -118,6 +118,7 @@ import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.cairo.wal.seq.SequencerMetadata;
 import io.questdb.cairo.wal.seq.TableSequencerAPI;
+import io.questdb.cairo.wal.seq.WalTxnFiberWait;
 import io.questdb.cutlass.qwp.codec.QwpServerInfoProvider;
 import io.questdb.cutlass.text.CopyExportContext;
 import io.questdb.cutlass.text.CopyImportContext;
@@ -142,6 +143,7 @@ import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.TernaryFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.engine.ops.AlterOperation;
 import io.questdb.griffin.engine.ops.CreateLiveViewOperation;
 import io.questdb.griffin.engine.ops.CreateMatViewOperation;
 import io.questdb.griffin.engine.ops.CreateViewOperation;
@@ -828,7 +830,7 @@ public class CairoEngine implements Closeable, WriterSource {
         if (updatedTableToken.isMatView() && dependentViewGraph.getViewDefinition(updatedTableToken) == null) {
             throw CairoException.nonCritical().put("materialized view has not been registered yet [name=").put(updatedTableToken.getTableName()).put(']');
         }
-        tableNameRegistry.rename(token.getTableName(), updatedTableToken.getTableName(), token);
+        updatedTableToken = tableNameRegistry.rename(token.getTableName(), updatedTableToken.getTableName(), token);
         if (token.isWal()) {
             tableSequencerAPI.applyRename(updatedTableToken);
         }
@@ -2326,17 +2328,8 @@ public class CairoEngine implements Closeable, WriterSource {
     public void dropTableOrViewOrMatView(@Transient Path path, TableToken tableToken) {
         verifyTableToken(tableToken);
         if (tableToken.isWal()) {
-            if (notifyDropped(tableToken)) {
+            if (tableSequencerAPI.dropTableWithNotification(tableToken)) {
                 durableAckRegistry.onTableDropped(tableToken);
-                // Both-trees pre-externalization fire-point: fire the role-switch mint observer here,
-                // immediately before tableSequencerAPI.dropTable mints the replicated drop. A WAL DROP
-                // does not route through OperationDispatcher (it runs as a GenericDropOperation executed
-                // directly), so this is the single externalization site for DROP TABLE/VIEW/MATERIALIZED
-                // VIEW/ALL TABLES across pg-wire, HTTP /exec and the QWP egress channel. Firing here lets
-                // a demote-race witness arm one seam that trips on both the fenced and the unfenced tree.
-                // A strict no-op in production (the observer field is null).
-                fireRoleSwitchMintObserver();
-                tableSequencerAPI.dropTable(tableToken, false);
                 notifyViewStoresAboutDrop(tableToken);
                 matViewStateStore.removeViewState(tableToken);
                 dependentViewGraph.removeView(tableToken);
@@ -2422,6 +2415,27 @@ public class CairoEngine implements Closeable, WriterSource {
                 }
             }
         }
+    }
+
+    public void finishDeltaTableSwitch(TableToken tableToken) {
+        TableToken current = verifyTableToken(tableToken);
+        TableToken delta = current.isDelta() ? current : current.withDelta();
+        if (!isDeltaTableSupported()) {
+            throw CairoException.nonCritical().put("Delta table writer is not available");
+        }
+        // Old borrowers keep their snapshots/buffers; returned pool entries must be rebuilt.
+        tableMetadataPool.notifyDropped(current, true);
+        walWriterPool.notifyDropped(current, true);
+        try (TableWriterAPI ignored = createDeltaTableWriter(delta, "Delta table switch")) {
+            // Initialize the real provider while legacy admission remains closed.
+        }
+        try (MetadataCacheWriter metadata = metadataCache.writeLock()) {
+            metadata.hydrateTable(delta);
+        }
+        if (!current.isDelta()) {
+            tableNameRegistry.replaceTableToken(delta);
+        }
+        tableSequencerAPI.completeDeltaTableSwitch(delta);
     }
 
     /**
@@ -2643,7 +2657,7 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     public TableReader getReader(TableToken tableToken) {
-        verifyTableToken(tableToken);
+        tableToken = verifyTableToken(tableToken);
         try {
             return readerPool.get(tableToken);
         } catch (CairoException e) {
@@ -2653,7 +2667,7 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     public TableReader getReader(TableToken tableToken, @Nullable ResourcePoolSupervisor<TableReader> readerPoolSupervisor) {
-        verifyTableToken(tableToken);
+        tableToken = verifyTableToken(tableToken);
         try {
             return readerPool.get(tableToken, readerPoolSupervisor);
         } catch (CairoException e) {
@@ -2663,7 +2677,7 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     public TableReader getReader(TableToken tableToken, long metadataVersion, @Nullable ResourcePoolSupervisor<TableReader> readerPoolSupervisor) {
-        verifyTableToken(tableToken);
+        tableToken = verifyTableToken(tableToken);
         TableReader reader;
         try {
             reader = readerPool.get(tableToken, readerPoolSupervisor);
@@ -2924,14 +2938,11 @@ public class CairoEngine implements Closeable, WriterSource {
 
     @Override
     public TableWriterAPI getTableWriterAPI(TableToken tableToken, @NotNull String lockReason) {
-        verifyTableToken(tableToken);
+        tableToken = verifyTableToken(tableToken);
         if (!tableToken.isWal()) {
             return writerPool.get(tableToken, lockReason);
         }
-        if (configuration.isWalApplySuspendedWriteDenied() && isWalApplySuspended(tableToken)) {
-            throw CairoException.tableSuspended(tableToken);
-        }
-        return walWriterPool.get(tableToken);
+        return getSequencedWriter(tableToken, lockReason, true);
     }
 
     @Override
@@ -2942,10 +2953,23 @@ public class CairoEngine implements Closeable, WriterSource {
         if (!tableToken.isWal()) {
             return writerPool.get(tableToken, lockReason);
         }
-        if (configuration.isWalApplySuspendedWriteDenied() && isWalApplySuspended(tableToken)) {
-            throw CairoException.tableSuspended(tableToken);
+        return getSequencedWriter(tableToken, lockReason, true);
+    }
+
+    /**
+     * Acquires a writer without sleeping on a pending Delta table switch. Non-fiber callers such as
+     * ILP/TCP use this so they can yield their connection on {@link EntryUnavailableException}
+     * instead of blocking a shared network I/O worker.
+     */
+    public TableWriterAPI getTableWriterAPINonBlocking(TableToken tableToken, @NotNull String lockReason) {
+        if (isReadOnlyMode()) {
+            throw CairoException.readOnlyAccess();
         }
-        return walWriterPool.get(tableToken);
+        tableToken = verifyTableToken(tableToken);
+        if (!tableToken.isWal()) {
+            return writerPool.get(tableToken, lockReason);
+        }
+        return getSequencedWriter(tableToken, lockReason, false);
     }
 
     public ObjList<Telemetry<? extends AbstractTelemetryTask>> getTelemetries() {
@@ -3064,7 +3088,10 @@ public class CairoEngine implements Closeable, WriterSource {
      */
     public @NotNull WalWriter getWalWriterUnsafe(TableToken tableToken) {
         throwIfDurabilityFailed();
-        verifyTableToken(tableToken);
+        tableToken = verifyTableToken(tableToken);
+        if (tableToken.isDelta()) {
+            throw CairoException.nonCritical().put("WAL writers are not supported for Delta tables");
+        }
         if (configuration.isWalApplySuspendedWriteDenied() && isWalApplySuspended(tableToken)) {
             throw CairoException.tableSuspended(tableToken);
         }
@@ -3090,7 +3117,13 @@ public class CairoEngine implements Closeable, WriterSource {
     public TableWriter getWriterOrPublishCommand(TableToken tableToken, @NotNull AsyncWriterCommand asyncWriterCommand) {
         throwIfDurabilityFailed();
         verifyTableToken(tableToken);
-        return writerPool.getWriterOrPublishCommand(tableToken, asyncWriterCommand.getCommandName(), asyncWriterCommand);
+        if (tableToken.isWal()) {
+            tableSequencerAPI.checkNoTableModeTransition(tableToken);
+            if (isDeltaTable(tableToken)) {
+                throw CairoException.nonCritical().put("legacy writer commands are not supported for Delta tables");
+            }
+        }
+        return checkLegacyWriterMode(writerPool.getWriterOrPublishCommand(tableToken, asyncWriterCommand.getCommandName(), asyncWriterCommand));
     }
 
     public TableWriter getWriterOrPublishCommand(
@@ -3099,12 +3132,18 @@ public class CairoEngine implements Closeable, WriterSource {
             @NotNull LongConsumer publishedWriterIdSink
     ) {
         verifyTableToken(tableToken);
-        return writerPool.getWriterOrPublishCommand(
+        if (tableToken.isWal()) {
+            tableSequencerAPI.checkNoTableModeTransition(tableToken);
+            if (isDeltaTable(tableToken)) {
+                throw CairoException.nonCritical().put("legacy writer commands are not supported for Delta tables");
+            }
+        }
+        return checkLegacyWriterMode(writerPool.getWriterOrPublishCommand(
                 tableToken,
                 asyncWriterCommand.getCommandName(),
                 asyncWriterCommand,
                 publishedWriterIdSink
-        );
+        ));
     }
 
     public Map<CharSequence, WriterPool.Entry> getWriterPoolEntries() {
@@ -3418,6 +3457,23 @@ public class CairoEngine implements Closeable, WriterSource {
         return isCompleteInitDone;
     }
 
+    public boolean isDeltaTable(TableToken tableToken) {
+        return verifyTableToken(tableToken).isDelta();
+    }
+
+    public boolean isDeltaTableSwitchComplete(TableToken tableToken, long switchTxn) {
+        TableToken current = verifyTableToken(tableToken);
+        return current.isDelta() && tableSequencerAPI.getPendingDeltaTableSwitch(current) < 0
+                && (switchTxn < 0 || tableSequencerAPI.getTxnTracker(current).getWriterTxn() >= switchTxn);
+    }
+
+    /**
+     * True only when a direct Delta writer provider is installed.
+     */
+    public boolean isDeltaTableSupported() {
+        return false;
+    }
+
     /**
      * Reports whether the node still permits a force/WAL-bypass break-glass alter (e.g. FORCE DROP
      * PARTITION on a hard-suspended table) while it otherwise refuses ordinary writes via
@@ -3693,6 +3749,10 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     public boolean notifyDropped(TableToken tableToken) {
+        return notifyDropped(tableToken, -1);
+    }
+
+    public boolean notifyDropped(TableToken tableToken, long lastSeqTxn) {
         if (tableNameRegistry.dropTable(tableToken)) {
             notifyPoolsTableDropped(tableToken, false);
             final MatViewRefreshTask matViewRefreshTask = tlMatViewRefreshTask.get();
@@ -3700,7 +3760,7 @@ public class CairoEngine implements Closeable, WriterSource {
             matViewRefreshTask.baseTableToken = tableToken;
             matViewRefreshTask.operation = MatViewRefreshTask.INVALIDATE;
             matViewRefreshTask.invalidationReason = "table drop operation";
-            notifyMatViewBaseTableCommit(matViewRefreshTask, tableSequencerAPI.lastTxn(tableToken));
+            notifyMatViewBaseTableCommit(matViewRefreshTask, lastSeqTxn >= 0 ? lastSeqTxn : tableSequencerAPI.lastTxn(tableToken));
             notifyViewStoresAboutDrop(tableToken);
             return true;
         }
@@ -4047,14 +4107,23 @@ public class CairoEngine implements Closeable, WriterSource {
                 if (toTableToken != null) {
                     boolean renamed = false;
                     try {
-                        try (WalWriter walWriter = getWalWriter(fromTableToken)) {
-                            long seqTxn = walWriter.renameTable(fromTableName, toTableNameStr, securityContext);
-                            LOG.info().$("renaming table [from='").$safe(fromTableName)
+                        if (isDeltaTable(fromTableToken)) {
+                            final long seqTxn = renameDeltaTable(fromTableToken, toTableNameStr, securityContext);
+                            LOG.info().$("renaming Delta table [from='").$safe(fromTableName)
                                     .$("', to='").$safe(toTableName)
-                                    .$("', wal=").$(walWriter.getWalId())
                                     .$("', seqTxn=").$(seqTxn)
                                     .I$();
                             renamed = true;
+                        } else {
+                            try (WalWriter walWriter = getWalWriter(fromTableToken)) {
+                                long seqTxn = walWriter.renameTable(fromTableName, toTableNameStr, securityContext);
+                                LOG.info().$("renaming table [from='").$safe(fromTableName)
+                                        .$("', to='").$safe(toTableName)
+                                        .$("', wal=").$(walWriter.getWalId())
+                                        .$("', seqTxn=").$(seqTxn)
+                                        .I$();
+                                renamed = true;
+                            }
                         }
                         TableUtils.overwriteTableNameFile(
                                 fromPath.of(configuration.getDbRoot()).concat(toTableToken),
@@ -4065,6 +4134,10 @@ public class CairoEngine implements Closeable, WriterSource {
                     } finally {
                         if (renamed) {
                             tableNameRegistry.rename(fromTableToken, toTableToken);
+                            final TableToken refreshed = tableNameRegistry.getTableToken(toTableNameStr);
+                            if (refreshed != null && refreshed.equals(toTableToken)) {
+                                toTableToken = refreshed;
+                            }
                             if (fromTableToken.isWal()) {
                                 matViewStateStore.enqueueInvalidateDependentViews(fromTableToken, "table rename operation");
                             }
@@ -4462,6 +4535,77 @@ public class CairoEngine implements Closeable, WriterSource {
         }
     }
 
+    /**
+     * Returns the applied structure version, which the sequencer matches when no schema change is pending.
+     */
+    public long validateDeltaTableSwitch(TableToken tableToken) {
+        return validateDeltaTableSwitch(tableToken, null);
+    }
+
+    /**
+     * Returns the applied structure version, and writes the applied seqTxn into {@code outSeqTxn[0]} when provided.
+     */
+    public long validateDeltaTableSwitch(TableToken tableToken, @Nullable long[] outSeqTxn) {
+        TableToken current = verifyTableToken(tableToken);
+        if (isReadOnlyMode()) {
+            throw CairoException.readOnlyAccess();
+        }
+        if (!current.isWal() || current.isView() || current.isMatView() || current.isLiveView()) {
+            throw CairoException.nonCritical().put("Delta conversion requires an ordinary WAL table");
+        }
+        if (!isDeltaTableSupported()) {
+            throw CairoException.nonCritical().put("Delta table writer is not available");
+        }
+        validateDeltaTableSwitchDependencies(current);
+        try (TableReader reader = getReader(current); Path path = new Path()) {
+            TableReaderMetadata metadata = reader.getMetadata();
+            if (!PartitionBy.isPartitioned(metadata.getPartitionBy()) || metadata.getTimestampIndex() < 0) {
+                throw CairoException.nonCritical().put("Delta tables require partitioning and a designated timestamp");
+            }
+            if (metadata.getTtlHoursOrMonths() != 0) {
+                throw CairoException.nonCritical().put("TTL is not supported for Delta tables");
+            }
+            for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+                if (metadata.isDedupKey(i)) {
+                    throw CairoException.nonCritical().put("deduplication is not supported for Delta tables");
+                }
+            }
+            TxReader tx = reader.getTxFile();
+            for (int i = 0, n = tx.getPartitionCount(); i < n; i++) {
+                final long timestamp = tx.getPartitionTimestampByIndex(i);
+                final long logicalTimestamp = tx.getLogicalPartitionTimestamp(timestamp);
+                final boolean split = timestamp != logicalTimestamp
+                        || i + 1 < n && tx.getLogicalPartitionTimestamp(tx.getPartitionTimestampByIndex(i + 1)) == logicalTimestamp;
+                path.of(configuration.getDbRoot()).concat(current);
+                TableUtils.setPathForNativePartition(path, metadata.getTimestampType(), metadata.getPartitionBy(),
+                        timestamp, tx.getPartitionNameTxn(i));
+                if (tx.isPartitionRemotelyServed(i) || configuration.getFilesFacade().isSoftLink(path.$())) {
+                    throw CairoException.nonCritical().put("Delta conversion requires local partition sources");
+                }
+                if (split && (tx.isPartitionParquet(i) || tx.isPartitionDeltaActive(i))
+                        || tx.isPartitionComposite(i) && (tx.isPartitionDeltaActive(i) || tx.isPartitionReadOnly(i))
+                        || tx.getPartitionHasDelta(i) && !tx.isPartitionDeltaActive(i)) {
+                    throw CairoException.nonCritical().put("Delta conversion cannot normalize this partition layout");
+                }
+            }
+            if (configuration.getFilesFacade().exists(path.of(configuration.getDbRoot()).concat(current).concat(io.questdb.cairo.wal.WalUtils.CONVERT_FILE_NAME).$())) {
+                throw CairoException.nonCritical().put("table already has a pending type conversion");
+            }
+            if (outSeqTxn != null) {
+                outSeqTxn[0] = tx.getSeqTxn();
+            }
+            return tx.getColumnStructureVersion();
+        }
+    }
+
+    public void validateDeltaTableSwitchDependencies(TableToken tableToken) {
+        final ObjList<TableToken> dependents = new ObjList<>();
+        dependentViewGraph.getDependentViews(tableToken, dependents);
+        if (dependents.size() > 0) {
+            throw CairoException.nonCritical().put("Delta conversion of a view base table is not supported");
+        }
+    }
+
     public TableToken verifyTableName(final CharSequence tableName) {
         TableToken tableToken = tableNameRegistry.getTableToken(tableName);
         if (tableToken == null) {
@@ -4482,11 +4626,16 @@ public class CairoEngine implements Closeable, WriterSource {
         return verifyTableName(sink);
     }
 
-    public void verifyTableToken(TableToken tableToken) {
-        TableToken tt = tableNameRegistry.getTableToken(tableToken.getTableName());
-        if (!isTableTokenCurrent(tableToken, tt)) {
-            throw TableReferenceOutOfDateException.of(tableToken, tableToken.getTableId(), tt.getTableId(), tt.getTableId(), -1);
+    /**
+     * Returns the registry's token for the table, which can carry a newer write mode than {@code tableToken}.
+     */
+    @NotNull
+    public TableToken verifyTableToken(TableToken tableToken) {
+        TableToken currentToken = tableNameRegistry.getTableToken(tableToken.getTableName());
+        if (!isTableTokenCurrent(tableToken, currentToken)) {
+            throw TableReferenceOutOfDateException.of(tableToken, tableToken.getTableId(), currentToken.getTableId(), currentToken.getTableId(), -1);
         }
+        return currentToken;
     }
 
     public void verifyViewToken(TableToken tableToken, long expectedTxn) {
@@ -4505,6 +4654,15 @@ public class CairoEngine implements Closeable, WriterSource {
         if (vd.getSeqTxn() != expectedTxn) {
             throw TableReferenceOutOfDateException.ofOutdatedView(tableToken, expectedTxn, vd.getSeqTxn());
         }
+    }
+
+    private static TableWriter checkLegacyWriterMode(TableWriter writer) {
+        // Conversion can finish between the admission check and acquiring this writer.
+        if (writer != null && writer.getMetadata().getWriteMode() == TableWriteMode.DELTA_RUNS) {
+            writer.close();
+            throw CairoException.nonCritical().put("legacy writer commands are not supported for Delta tables");
+        }
+        return writer;
     }
 
     /**
@@ -4821,6 +4979,28 @@ public class CairoEngine implements Closeable, WriterSource {
         }
     }
 
+    private TableWriterAPI getSequencedWriter(TableToken token, String lockReason, boolean waitOnDeltaSwitch) {
+        while (true) {
+            token = WalTxnFiberWait.awaitDeltaWriterAdmission(this, token, waitOnDeltaSwitch);
+            if (configuration.isWalApplySuspendedWriteDenied() && isWalApplySuspended(token)) {
+                throw CairoException.tableSuspended(token);
+            }
+            if (token.isDelta()) {
+                return createDeltaTableWriter(token, lockReason);
+            }
+            try {
+                // Unlike a direct pool lookup, this applies the engine's WAL writer checks.
+                return getWalWriter(token);
+            } catch (CairoException refusal) {
+                final TableToken current = verifyTableToken(token);
+                if (!current.isDelta() && tableSequencerAPI.getPendingDeltaTableSwitch(current) <= 0) {
+                    throw refusal;
+                }
+                token = current;
+            }
+        }
+    }
+
     /**
      * Called after a lock attempt of a non-WAL table failed on a busy reader or busy metadata. A
      * view compile run borrows both, on behalf of the statement that queued it, on the thread that
@@ -5035,6 +5215,16 @@ public class CairoEngine implements Closeable, WriterSource {
         assert !struct.isWalEnabled() || PartitionBy.isPartitioned(struct.getPartitionBy()) : "WAL is only supported for partitioned tables";
         final CharSequence tableName = struct.getTableName();
         validNameOrThrow(tableName);
+        if (struct.getWriteMode() != TableWriteMode.WAL_SEGMENTS) {
+            // Preserve the normal IF NOT EXISTS no-op before checking provider availability.
+            TableToken existing = ifNotExists ? getTableTokenIfExists(tableName) : null;
+            if (existing != null) {
+                struct.init(existing);
+                return deferRegisterName ? null : existing;
+            }
+            validateDeltaTableStructure(struct);
+        }
+        assert !struct.isWalEnabled() || PartitionBy.isPartitioned(struct.getPartitionBy()) : "WAL is only supported for partitioned tables";
 
         final int tableId = (int) tableIdGenerator.getNextId();
 
@@ -5054,6 +5244,9 @@ public class CairoEngine implements Closeable, WriterSource {
                     continue;
                 }
                 throw EntryUnavailableException.instance("table exists");
+            }
+            if (struct.getWriteMode() == TableWriteMode.DELTA_RUNS) {
+                tableToken = tableToken.withDelta();
             }
             struct.init(tableToken);
             while (!lockTableCreate(tableToken)) {
@@ -5715,6 +5908,9 @@ public class CairoEngine implements Closeable, WriterSource {
             oldWriter = replicaVariant ? getWriterUnsafe(oldToken, "rebase") : getWriter(oldToken, "rebase");
 
             // Delta catalogs retain transaction numbers that a WAL rebase resets to zero.
+            if (oldWriter.getMetadata().getWriteMode() == TableWriteMode.DELTA_RUNS) {
+                throw CairoException.nonCritical().put("cannot rebase WAL for a Delta table [table=").put(tableName).put(']');
+            }
             if (oldWriter.getTxWriter().hasDeltaState()) {
                 throw CairoException.nonCritical()
                         .put("cannot rebase WAL, table has a delta-active partition or delta data [table=")
@@ -5809,7 +6005,13 @@ public class CairoEngine implements Closeable, WriterSource {
                     walWriter.commitRebaseSeed();
                 }
 
-                getWalListener().tableCreated(newToken, configuration.getMicrosecondClock().getTicks());
+                final TableMetadata sourceMetadata = oldWriter.getMetadata();
+                getWalListener().tableCreated(
+                        newToken,
+                        configuration.getMicrosecondClock().getTicks(),
+                        sourceMetadata.getPartitionBy(),
+                        sourceMetadata.getTimestampIndex() < 0 ? ColumnType.UNDEFINED : sourceMetadata.getTimestampType()
+                );
             } catch (Throwable th) {
                 try {
                     // Discard the half-built new dir ONLY while the old table is still intact. Once the swap
@@ -5987,6 +6189,18 @@ public class CairoEngine implements Closeable, WriterSource {
         } finally {
             tableNameRegistry.unlockTableName(toTableToken);
             unlockTableCreate(toTableToken);
+        }
+    }
+
+    // A Delta table sequences its rename through its own writer, like any other structural change.
+    private long renameDeltaTable(TableToken fromTableToken, String toTableName, SecurityContext securityContext) {
+        try (
+                TableWriterAPI writer = getTableWriterAPI(fromTableToken, "rename");
+                AlterOperation operation = new AlterOperation()
+        ) {
+            operation.ofRenameTable(fromTableToken, toTableName);
+            operation.withSecurityContext(securityContext);
+            return writer.apply(operation, true);
         }
     }
 
@@ -6178,6 +6392,29 @@ public class CairoEngine implements Closeable, WriterSource {
         }
     }
 
+    private void validateDeltaTableStructure(TableStructure struct) {
+        if (struct.getWriteMode() != TableWriteMode.DELTA_RUNS) {
+            throw CairoException.nonCritical().put("unsupported table write mode: ").put(struct.getWriteMode());
+        }
+        if (!struct.isWalEnabled() || !PartitionBy.isPartitioned(struct.getPartitionBy()) || struct.getTimestampIndex() < 0) {
+            throw CairoException.nonCritical().put("Delta tables require WAL sequencing, partitioning and a designated timestamp");
+        }
+        if (struct.isView() || struct.isMatView() || struct.isLiveView()) {
+            throw CairoException.nonCritical().put("Delta mode is only supported for regular tables");
+        }
+        if (struct.getTtlHoursOrMonths() != 0) {
+            throw CairoException.nonCritical().put("TTL is not supported for Delta tables");
+        }
+        for (int i = 0, n = struct.getColumnCount(); i < n; i++) {
+            if (struct.isDedupKey(i)) {
+                throw CairoException.nonCritical().put("deduplication is not supported for Delta tables");
+            }
+        }
+        if (!isDeltaTableSupported()) {
+            throw CairoException.nonCritical().put("Delta table writer is not available");
+        }
+    }
+
     private void validateDesiredMetadataVersion(TableToken tableToken, TableRecordMetadata metadata, long desiredVersion) {
         if ((desiredVersion != TableUtils.ANY_TABLE_VERSION && metadata.getMetadataVersion() != desiredVersion) || tableToken.getTableId() != metadata.getTableId()) {
             final TableReferenceOutOfDateException ex = TableReferenceOutOfDateException.of(
@@ -6214,6 +6451,10 @@ public class CairoEngine implements Closeable, WriterSource {
 
     protected void clearDdlListener() {
         ddlListener.clear();
+    }
+
+    protected TableWriterAPI createDeltaTableWriter(TableToken tableToken, @NotNull String lockReason) {
+        throw CairoException.nonCritical().put("Delta table writer is not available");
     }
 
     protected @NotNull DependentViewGraph createDependentViewGraph() {

@@ -36,8 +36,11 @@ import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TableWriterAPI;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMARW;
+import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.log.LogRecord;
@@ -327,11 +330,18 @@ public class LineTcpMeasurementScheduler implements Closeable {
                 tud = getTableUpdateDetailsFromSharedArea(securityContext, netIoJob, ctx, parser);
             }
         } catch (EntryUnavailableException ex) {
-            // Table writer is locked
-            LOG.info().$("could not get table writer [tableName=").$(measurementName)
-                    .$(", ex=`")
-                    .$(ex.getFlyweightMessage())
-                    .$("`]").$();
+            // Table writer is locked or a Delta table switch is in progress.
+            ctx.setTableBusy();
+            if (ctx.checkTableBusyLogHysteresis()) {
+                LOG.info().$("could not get table writer [tableName=").$(measurementName)
+                        .$(", ex=`")
+                        .$(ex.getFlyweightMessage())
+                        .$("`]").$();
+            }
+            return true;
+        } catch (TableReferenceOutOfDateException ex) {
+            // Table was dropped/recreated or switched between lookup and writer acquisition; retry.
+            ctx.setTableBusy();
             return true;
         } catch (CairoException ex) {
             // Table could not be created
@@ -344,6 +354,20 @@ public class LineTcpMeasurementScheduler implements Closeable {
         }
 
         if (tud.isWal()) {
+            if (tud.getWriter() != null && !tud.isWriterInError()) {
+                final TableToken tudToken = tud.getTableToken();
+                if (tudToken != null && engine.getTableSequencerAPI().isDeltaTableSwitchPendingIfOpen(tudToken)) {
+                    final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTrackerIfExists(tudToken);
+                    if (tracker != null && tracker.isSuspended()) {
+                        throw CairoException.nonCritical().put("Delta table switch is suspended [table=").put(tudToken)
+                                .put(", error=").put(tracker.getErrorMessage()).put(']');
+                    }
+                    if (tracker == null || !tracker.isDropped()) {
+                        ctx.setTableBusy();
+                        return true;
+                    }
+                }
+            }
             try {
                 walAppenders.getQuick(netIoJob.getWorkerId()).appendToWal(securityContext, parser, tud);
             } catch (CommitFailedException ex) {
@@ -508,6 +532,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
         tableNameUtf16.clear();
         Utf8s.utf8ToUtf16(tableNameUtf8.lo(), tableNameUtf8.hi(), tableNameUtf16);
 
+        TableToken walTableToken = null;
         tableUpdateDetailsLock.writeLock().lock();
         try {
             final long deadline = clock.getTicks() + spinLockTimeoutMs;
@@ -587,20 +612,10 @@ public class LineTcpMeasurementScheduler implements Closeable {
                         }
                         TelemetryTask.store(telemetry, TelemetryOrigin.ILP_TCP, TelemetryEvent.ILP_RESERVE_WRITER);
                         if (engine.isWalTable(tableToken)) {
-                            // create WAL-oriented TUD and DON'T add it to the global cache
-                            tud = new WalTableUpdateDetails(
-                                    engine,
-                                    securityContext,
-                                    engine.getWalWriter(tableToken),
-                                    defaultColumnTypes,
-                                    Utf8String.newInstance(tableNameUtf8),
-                                    netIoJob.getSymbolCachePool(),
-                                    configuration.getCommitInterval(),
-                                    true,
-                                    engine.getConfiguration().getMaxUncommittedRows()
-                            );
-                            ctx.addTableUpdateDetails(Utf8String.newInstance(tableNameUtf8), tud);
-                            return tud;
+                            // Build the per-connection WAL/Delta TUD after releasing the global lock so
+                            // writer admission (e.g. a pending Delta table switch) never stalls other tables.
+                            walTableToken = tableToken;
+                            break;
                         } else {
                             tud = unsafeAssignTableToWriterThread(tudKeyIndex, tableNameUtf16, Utf8String.newInstance(tableNameUtf8));
                         }
@@ -615,6 +630,36 @@ public class LineTcpMeasurementScheduler implements Closeable {
         } finally {
             tableUpdateDetailsLock.writeLock().unlock();
         }
+        // create WAL-oriented TUD and DON'T add it to the global cache; non-blocking admission yields
+        // this ILP/TCP connection on EntryUnavailableException without stalling the I/O worker.
+        final TableWriterAPI writer = engine.getTableWriterAPINonBlocking(walTableToken, "ilpTcp");
+        final TableUpdateDetails tud;
+        try {
+            tud = new WalTableUpdateDetails(
+                    engine,
+                    securityContext,
+                    writer,
+                    defaultColumnTypes,
+                    Utf8String.newInstance(tableNameUtf8),
+                    netIoJob.getSymbolCachePool(),
+                    configuration.getCommitInterval(),
+                    true,
+                    engine.getConfiguration().getMaxUncommittedRows()
+            );
+        } catch (Throwable th) {
+            Misc.free(writer);
+            throw th;
+        }
+        ctx.addTableUpdateDetails(Utf8String.newInstance(tableNameUtf8), tud);
+        return tud;
+    }
+
+    boolean isDeltaTableSwitchPending(TableToken tableToken) {
+        if (tableToken == null || !engine.getTableSequencerAPI().isDeltaTableSwitchPendingIfOpen(tableToken)) {
+            return false;
+        }
+        final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTrackerIfExists(tableToken);
+        return tracker == null || (!tracker.isDropped() && !tracker.isSuspended());
     }
 
     private boolean isOpen() {

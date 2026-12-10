@@ -780,9 +780,10 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                         if (blockRows >= tud.getMetaMaxUncommittedRows()) {
                             return leaveCommitBatch(seq);
                         }
-                        // The lookup refuses non-WAL tables, and every uncommitted row of the
-                        // connection belongs to the batch, so a table outside it holds none.
-                        final WalWriter walWriter = (WalWriter) tud.getWriter();
+                        // A Delta table's writer keeps no savepoints: its frames take the normal path.
+                        if (!(tud.getWriter() instanceof WalWriter walWriter)) {
+                            return leaveCommitBatch(seq);
+                        }
                         // A refusal that lands while the table waits in the batch fails its
                         // commit instead, see commitBatch().
                         try {
@@ -791,6 +792,8 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                             rejectCommitError(th);
                             return leaveCommitBatch(seq);
                         }
+                        // Every uncommitted row of the connection belongs to the batch, so a
+                        // table outside it holds none.
                         assert walWriter.getUncommittedRowCount() == 0 : "a table outside the commit batch holds uncommitted rows";
                         walWriter.markSavepoint();
                         newTableWriter = walWriter;
@@ -1612,6 +1615,9 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         // Drop any durable-ack state; the connection is going away, so even if
         // uploads complete later, there is nobody left to notify.
         durableAckEnabled = false;
+        if (tudCache != null) {
+            tudCache.setAwaitBufferedCommit(false);
+        }
         durableAckTiers = DurabilityTier.NONE;
         pendingAckSeqTxns.clear();
         pendingDurableSeqTxns.clear();
@@ -1871,14 +1877,34 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                     return;
                 }
 
+                // Only the replicated tier acknowledges Delta commits; the local tier is not supported for them yet.
+                if (durableAckEnabled && DurabilityTier.hasLocal(durableAckTiers)) {
+                    final TableToken current = engine.getUpdatedTableToken(tud.getTableToken());
+                    if (current != null && current.isDelta()) {
+                        throw CairoException.schemaMismatch().put("local durable acknowledgements are not supported for Delta tables [table=")
+                                .put(current).put(']');
+                    }
+                    if (tud.getWriter() instanceof WalWriter walWriter) {
+                        // A concurrent mode switch can land between this check and sequencer acceptance.
+                        walWriter.setDeltaHandoffAllowed(false);
+                    }
+                }
+
                 // Read BEFORE the append: the cursor is consumed by it, and a
                 // metadata-change retry resets row iteration.
                 final boolean blockHasRows = tableBlock.getRowCount() > 0;
-                walAppender.appendToWalStreaming(securityContext, tableBlock, tud);
+                final boolean hasNextTable = preparedMessageCursor.hasNextTable();
+                walAppender.appendToWalStreaming(
+                        securityContext,
+                        tableBlock,
+                        tud,
+                        true,
+                        !isDeferCommit() && !hasNextTable
+                );
                 if (blockHasRows) {
                     messageAppendedRows = true;
                 }
-                tableBlock = preparedMessageCursor.hasNextTable() ? preparedMessageCursor.nextTable() : null;
+                tableBlock = hasNextTable ? preparedMessageCursor.nextTable() : null;
             }
         } catch (Throwable e) {
             rejectMessageError(e);
@@ -1949,6 +1975,9 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
 
     public void setDurableAckEnabled(boolean durableAckEnabled) {
         this.durableAckEnabled = durableAckEnabled;
+        if (tudCache != null) {
+            tudCache.setAwaitBufferedCommit(durableAckEnabled);
+        }
     }
 
     public void setDurableAckTiers(int tiers) {

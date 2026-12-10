@@ -51,6 +51,7 @@ public class TableWriterMetadata extends AbstractRecordMetadata implements Table
     private int ttlHoursOrMonths;
     private TxReader txReader;
     private boolean walEnabled;
+    private int writeMode;
 
     public TableWriterMetadata(TableToken tableToken) {
         this.tableToken = tableToken;
@@ -124,7 +125,8 @@ public class TableWriterMetadata extends AbstractRecordMetadata implements Table
      * The storage version stamped into {@code _meta} at {@link TableUtils#META_OFFSET_VERSION}.
      * {@link ColumnType#VERSION} for an ordinary table, raised by
      * {@link ColumnType#storageVersion(boolean, boolean, boolean)} while the table holds composite or Delta
-     * partitions or is downgrade-locked.
+     * partitions or is downgrade-locked, or {@link TableUtils#META_FORMAT_VERSION_DELTA} permanently for a
+     * Delta table.
      */
     public int getStorageVersion() {
         return storageVersion;
@@ -170,6 +172,11 @@ public class TableWriterMetadata extends AbstractRecordMetadata implements Table
     }
 
     @Override
+    public int getWriteMode() {
+        return writeMode;
+    }
+
+    @Override
     public boolean hasParquetPartitions() {
         return txReader != null && txReader.hasParquetPartitions();
     }
@@ -196,6 +203,7 @@ public class TableWriterMetadata extends AbstractRecordMetadata implements Table
         this.expiryPredicate = null;
         this.expiryCleanupIntervalMicros = 0;
         this.tableFormat = TableUtils.getTableFormat(metaMem);
+        this.writeMode = TableUtils.getWriteMode(metaMem);
         this.dedupMode = TableUtils.getDedupMode(metaMem);
 
         long offset = TableUtils.getColumnNameOffset(columnCount);
@@ -313,6 +321,10 @@ public class TableWriterMetadata extends AbstractRecordMetadata implements Table
 
     public void setTxReader(TxReader txReader) {
         this.txReader = txReader;
+    }
+
+    public void setWriteMode(int writeMode) {
+        this.writeMode = writeMode;
     }
 
     public void updateTableToken(TableToken tableToken) {

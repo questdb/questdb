@@ -108,6 +108,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
     // tud.commitIfMaxUncommittedRowsCountReached()) also has no direct consumer
     // hook; the commit entry points reconcile that advance through
     // reportCommittedTxn() before acknowledging the frame.
+    private boolean awaitBufferedCommit;
     private CommittedTxnConsumer committedTxnConsumer;
     private MemoryMARW ddlMem;
     private boolean isDistressed = false;
@@ -689,7 +690,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         // Copy table name to heap - needed for WalTableUpdateDetails and cache key
         Utf8String tableNameCopy = Utf8String.newInstance(tableNameUtf8);
 
-        TableWriterAPI walWriter = engine.getWalWriter(tableToken);
+        TableWriterAPI walWriter = engine.getTableWriterAPI(tableToken, "qwp");
         WalTableUpdateDetails tud = null;
         try {
             tud = new WalTableUpdateDetails(
@@ -703,6 +704,9 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                     false,
                     maxUncommittedRows
             );
+            if (awaitBufferedCommit) {
+                tud.setAwaitBufferedCommit(true);
+            }
             tableUpdateDetails.putAt(key, tableNameCopy, tud);
             cachedTableCount = tableUpdateDetails.size();
             return tud;
@@ -789,6 +793,14 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
      * {@link #salvageBufferedRows}, called from both {@link #evictStaleTud}
      * and {@link #applyPendingStructureChanges}. See {@link #committedTxnConsumer}.
      */
+    public void setAwaitBufferedCommit(boolean await) {
+        this.awaitBufferedCommit = await;
+        final ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            tableUpdateDetails.valueQuick(i).setAwaitBufferedCommit(await);
+        }
+    }
+
     public void setCommittedTxnConsumer(CommittedTxnConsumer consumer) {
         this.committedTxnConsumer = consumer;
     }

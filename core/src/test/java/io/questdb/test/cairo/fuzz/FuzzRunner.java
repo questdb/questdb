@@ -298,7 +298,7 @@ public class FuzzRunner {
     private double vacuumProb = 0.001;
 
     public FuzzRunner() {
-        checkNoSuspendedTablesRef = this::checkNoSuspendedTables;
+        checkNoSuspendedTablesRef = (tableId, tableName, lastTxn, packStartTxn) -> checkNoSuspendedTables(tableId, tableName, lastTxn);
     }
 
     public static int getCheckedFormatChanges() {
@@ -353,7 +353,7 @@ public class FuzzRunner {
             boolean waitApply,
             @Nullable Runnable onWalWritersDone
     ) {
-        final ObjList<WalWriter> writers = new ObjList<>();
+        final ObjList<TableWriterAPI> writers = new ObjList<>();
         final int tableCount = fuzzTransactions.size();
         final AtomicInteger done = new AtomicInteger();
         final AtomicInteger forceReaderReload = new AtomicInteger();
@@ -894,6 +894,11 @@ public class FuzzRunner {
         s1 = 0;
     }
 
+    public TableToken createInitialTableDelta(String tableName, int rowCount) throws SqlException {
+        createInitialTable(tableName, true, true, rowCount, timestampType);
+        return engine.verifyTableName(tableName);
+    }
+
     public TableToken createInitialTableEmptyNonWal(String tableName) throws SqlException {
         return createInitialTable(tableName, false, 0);
     }
@@ -907,7 +912,7 @@ public class FuzzRunner {
     }
 
     public void createInitialTableWal(String tableName, String timestampType) throws SqlException {
-        createInitialTable(tableName, true, initialRowCount, ColumnType.typeOf(timestampType));
+        createInitialTable(tableName, true, false, initialRowCount, ColumnType.typeOf(timestampType));
         engine.verifyTableName(tableName);
     }
 
@@ -2416,7 +2421,7 @@ public class FuzzRunner {
      * The columns every fuzz table gets after its CREATE, a few of them with tops, and sym2's covering index when
      * {@code sym2Include} is set: a covering index can only be added by ALTER.
      */
-    private void addInitialColumns(String tableName, Rnd schemaRnd, String sym2IndexType, String sym2Include) throws SqlException {
+    private void addInitialColumns(String tableName, Rnd schemaRnd, String sym2IndexType, String sym2Include, boolean isDelta) throws SqlException {
         if (sym2Include != null) {
             engine.execute("alter table " + tableName + " alter column sym2 add index " + sym2IndexType + sym2Include, sqlExecutionContext);
         }
@@ -2425,7 +2430,10 @@ public class FuzzRunner {
         engine.execute("alter table " + tableName + " add column str_top long", sqlExecutionContext);
         final String symTopIndexType = randomIndexTypeClause(schemaRnd);
         final String symTopInclude = randomIncludeClause(schemaRnd, symTopIndexType, SYM_TOP_INCLUDE_CANDIDATES);
-        if (symTopInclude == null) {
+        if (isDelta) {
+            // Delta keeps the indexes declared at creation, but cannot add one later.
+            engine.execute("alter table " + tableName + " add column sym_top symbol", sqlExecutionContext);
+        } else if (symTopInclude == null) {
             engine.execute("alter table " + tableName + " add column sym_top symbol index " + symTopIndexType, sqlExecutionContext);
         } else {
             engine.execute("alter table " + tableName + " add column sym_top symbol", sqlExecutionContext);
@@ -2600,17 +2608,17 @@ public class FuzzRunner {
                 sink.put(" timestamp(ts) partition by ").put(PartitionBy.toString(partitionBy)).put(" BYPASS WAL");
                 engine.execute(sink, sqlExecutionContext);
             }
-            addInitialColumns(tableName, schemaRnd, sym2IndexType, sym2Include);
+            addInitialColumns(tableName, schemaRnd, sym2IndexType, sym2Include, false);
         }
         return engine.verifyTableName(tableName);
     }
 
     private TableToken createInitialTable(String tableName, boolean isWal, int rowCount) throws SqlException {
-        createInitialTable(tableName, isWal, rowCount, timestampType);
+        createInitialTable(tableName, isWal, false, rowCount, timestampType);
         return engine.verifyTableName(tableName);
     }
 
-    private void createInitialTable(String tableName, boolean isWal, int rowCount, int timestampType) throws SqlException {
+    private void createInitialTable(String tableName, boolean isWal, boolean isDelta, int rowCount, int timestampType) throws SqlException {
         SharedRandom.RANDOM.set(newApplyRnd());
         final Rnd schemaRnd = newSchemaRnd();
         final String dataTempTableName = getDataTempTableName(timestampType);
@@ -2639,14 +2647,17 @@ public class FuzzRunner {
 
         if (engine.getTableTokenIfExists(tableName) == null) {
             String tail;
-            if (isWal) {
+            if (isDelta) {
+                tail = "DELTA";
+            } else if (isWal) {
                 tail = createWalAsParquet ? "FORMAT PARQUET WAL" : "WAL";
             } else {
                 tail = "BYPASS WAL";
             }
             final String sym2IndexType = randomIndexTypeClause(schemaRnd);
-            final String sym2Include = randomIncludeClause(schemaRnd, sym2IndexType, SYM2_INCLUDE_CANDIDATES);
-            if (txnZeroCoveringIndexTypeName != null) {
+            // Delta keeps the indexes declared at creation, but cannot add one later.
+            final String sym2Include = isDelta ? null : randomIncludeClause(schemaRnd, sym2IndexType, SYM2_INCLUDE_CANDIDATES);
+            if (txnZeroCoveringIndexTypeName != null && !isDelta) {
                 createTxnZeroCoveredTable(tableName, dataTempTableName, "", tail, isWal, sym2IndexType, sym2Include);
             } else {
                 engine.execute(
@@ -2656,7 +2667,7 @@ public class FuzzRunner {
                         sqlExecutionContext
                 );
             }
-            addInitialColumns(tableName, schemaRnd, sym2IndexType, sym2Include);
+            addInitialColumns(tableName, schemaRnd, sym2IndexType, sym2Include, isDelta);
         }
     }
 
@@ -2745,7 +2756,7 @@ public class FuzzRunner {
     private Thread createWalWriteThread(
             ObjList<FuzzTransaction> transactions,
             String tableName,
-            ObjList<WalWriter> writers,
+            ObjList<TableWriterAPI> writers,
             AtomicLong waitBarrierVersion,
             AtomicLong doneCount,
             AtomicInteger forceReaderReload,
@@ -2754,7 +2765,7 @@ public class FuzzRunner {
     ) {
         final int writerIndex;
         synchronized (writers) {
-            writers.add((WalWriter) engine.getTableWriterAPI(tableName, "apply trans test"));
+            writers.add(engine.getTableWriterAPI(tableName, "apply trans test"));
             writerIndex = writers.size() - 1;
         }
 
@@ -2788,15 +2799,26 @@ public class FuzzRunner {
                         }
                     }
 
-                    WalWriter walWriter;
+                    TableWriterAPI writer;
                     synchronized (writers) {
-                        walWriter = writers.get(writerIndex);
+                        writer = writers.get(writerIndex);
                     }
 
-                    walWriter.goActive(transaction.structureVersion);
-                    if (walWriter.getMetadataVersion() != transaction.structureVersion) {
+                    if (writer instanceof WalWriter walWriter) {
+                        walWriter.goActive(transaction.structureVersion);
+                    } else if (writer.getMetadataVersion() != transaction.structureVersion) {
+                        // Delta schema transactions wait for prior writers. Reopen a stale handle
+                        // only at the next transaction boundary, with no buffered rows to lose.
+                        synchronized (writers) {
+                            writer.close();
+                            writers.setQuick(writerIndex, null);
+                            writer = engine.getTableWriterAPI(updatedTableName, "apply trans test");
+                            writers.setQuick(writerIndex, writer);
+                        }
+                    }
+                    if (writer.getMetadataVersion() != transaction.structureVersion) {
                         throw CairoException.critical(0)
-                                .put("cannot update wal writer to correct structure version");
+                                .put("cannot update writer to correct structure version");
                     }
 
                     boolean increment = false;
@@ -2804,7 +2826,7 @@ public class FuzzRunner {
                     // Writers of every table share one list, and a writer's token keeps the name it had when it was
                     // last opened or activated, so after a table rename another table's writer can carry this table's
                     // name. The dir name is unique to the table, so reopen only the writers that share it.
-                    final String writerDirName = walWriter.getTableToken().getDirName();
+                    final String writerDirName = writer.getTableToken().getDirName();
                     if (transaction.reopenTable) {
                         TableToken updatedTableToken = engine.getTableTokenByDirName(writerDirName);
                         if (updatedTableToken == null) {
@@ -2815,7 +2837,7 @@ public class FuzzRunner {
 
                     for (int operationIndex = 0; operationIndex < transaction.operationList.size(); operationIndex++) {
                         FuzzTransactionOperation operation = transaction.operationList.getQuick(operationIndex);
-                        increment |= operation.apply(tempRnd, engine, walWriter, -1, null);
+                        increment |= operation.apply(tempRnd, engine, writer, -1, null);
                     }
 
                     if (transaction.reopenTable) {
@@ -2823,7 +2845,8 @@ public class FuzzRunner {
                             for (int ii = 0; ii < writers.size(); ii++) {
                                 if (writers.get(ii).getTableToken().getDirName().equals(writerDirName)) {
                                     writers.get(ii).close();
-                                    writers.setQuick(ii, (WalWriter) engine.getTableWriterAPI(updatedTableName, "apply trans test"));
+                                    writers.setQuick(ii, null);
+                                    writers.setQuick(ii, engine.getTableWriterAPI(updatedTableName, "apply trans test"));
                                 }
                             }
                         }
@@ -2832,22 +2855,28 @@ public class FuzzRunner {
                     } else {
                         if (transaction.rollback) {
                             assert !transaction.hasReplaceRange();
-                            final WalWriter next = rollbackWal(walWriter, prepareRnd);
-                            if (next != walWriter) {
-                                synchronized (writers) {
-                                    writers.setQuick(writerIndex, next);
+                            if (writer instanceof WalWriter walWriter) {
+                                final WalWriter next = rollbackWal(walWriter, prepareRnd);
+                                if (next != walWriter) {
+                                    synchronized (writers) {
+                                        writers.setQuick(writerIndex, next);
+                                    }
                                 }
+                            } else {
+                                writer.rollback();
                             }
                         } else {
                             if (transaction.hasReplaceRange()) {
-                                walWriter.commitWithParams(
+                                ((WalWriter) writer).commitWithParams(
                                         transaction.getReplaceLoTs(),
                                         transaction.getReplaceHiTs(),
                                         WAL_DEDUP_MODE_REPLACE_RANGE
                                 );
                                 increment = true;
-                            } else {
+                            } else if (writer instanceof WalWriter walWriter) {
                                 commitWal(walWriter, prepareRnd);
+                            } else {
+                                writer.commit();
                             }
                         }
                     }

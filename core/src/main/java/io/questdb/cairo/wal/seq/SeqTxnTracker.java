@@ -375,6 +375,11 @@ public class SeqTxnTracker {
     }
 
     @TestOnly
+    public int getActiveWaiterCount() {
+        return fiberWaiters.size();
+    }
+
+    @TestOnly
     public long getWaiterRegistrationCount() {
         return waiterRegistrationCount;
     }
