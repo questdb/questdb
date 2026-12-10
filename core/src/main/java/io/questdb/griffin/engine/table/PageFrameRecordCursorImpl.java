@@ -114,15 +114,17 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
                 || frameCursor.hasActivePushdownFilter()
                 || (frameCount > 0 && frameCursor.hasInexactFrames())
                 || maxRowsAfterSkip != RecordCursor.UNBOUNDED_ROW_COUNT) {
-            if (frameCount == 0 && cachedSkipWalkTarget != NO_SKIP_WALK) {
-                dropSkipWalkFrames();
-            }
+            final int cachedFrameCount = cachedSkipWalkTarget == NO_SKIP_WALK ? frameAddressCache.getFrameCount() : 0;
+            int frameIndex = frameCount;
             PageFrame frame;
             while (rowsProducedSinceSkip < maxRowsAfterSkip && (frame = frameCursor.next()) != null) {
                 this.circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
-                frameAddressCache.add(frameCount, frame);
-                final long rowCount = frameRowCount(frame, frameCount, maxRowsAfterSkip - rowsProducedSinceSkip);
-                frameCount++;
+                final long rowCount = frameRowCount(
+                        frame,
+                        frameIndex < cachedFrameCount ? frameIndex : -1,
+                        maxRowsAfterSkip - rowsProducedSinceSkip
+                );
+                frameIndex++;
                 final long counted = Math.min(rowCount, maxRowsAfterSkip - rowsProducedSinceSkip);
                 counter.add(counted);
                 rowsProducedSinceSkip += counted;
@@ -530,10 +532,11 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
         cachedSkipWalkTarget = NO_SKIP_WALK;
     }
 
-    // The rows frame {@code frameIndex} yields (capped at {@code maxRows} when counting an
+    // The rows {@code frame} yields (capped at {@code maxRows} when counting an
     // unresolved inexact frame): its span when exact, the count a reader resolved before when
-    // known, otherwise a keys-only count through the pool.
-    private long frameRowCount(PageFrame frame, int frameIndex, long maxRows) {
+    // known, otherwise a keys-only count through the pool (reusing the cached frame slot when
+    // already populated, or a single scratch slot without growing frameAddressCache).
+    private long frameRowCount(PageFrame frame, int cachedFrameIndex, long maxRows) {
         final long frameSize = frame.getPartitionHi() - frame.getPartitionLo();
         if (frame.isExactRowCount()) {
             return frameSize;
@@ -542,11 +545,18 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
         if (resolved > -1) {
             return resolved;
         }
+        if (cachedFrameIndex > -1) {
+            if (maxRows < frameSize) {
+                assert maxRows <= Integer.MAX_VALUE;
+                return frameMemoryPool.countRows(cachedFrameIndex, (int) maxRows);
+            }
+            return frameMemoryPool.countRows(cachedFrameIndex);
+        }
         if (maxRows < frameSize) {
             assert maxRows <= Integer.MAX_VALUE;
-            return frameMemoryPool.countRows(frameIndex, (int) maxRows);
+            return frameMemoryPool.countRows(frame, (int) maxRows);
         }
-        return frameMemoryPool.countRows(frameIndex);
+        return frameMemoryPool.countRows(frame);
     }
 
     private void prepareRowCursorFactory() {

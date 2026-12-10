@@ -179,6 +179,16 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
 
     @Override
     public void clear() {
+        clearFrames();
+        external = false;
+    }
+
+    /**
+     * Clears per-frame entries while retaining schema metadata ({@code columnCount},
+     * {@code columnTypes}, {@code columnMapping}, {@code external}, {@code hasCustomFrames})
+     * and native list capacity so a scratch cache can be reused across frames.
+     */
+    public void clearFrames() {
         frameSizes.clear();
         frameRowCountLos.clear();
         frameFormats.clear();
@@ -207,7 +217,6 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
         auxPageSizes.clear();
         rowIdOffsets.clear();
         indexRowLos.clear();
-        external = false;
         hasCoveredFrames = false;
         hasDecodedFrames = false;
         hasInexactFrames = false;
@@ -516,6 +525,38 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
             @Transient PageFrameCursor frameCursor
     ) {
         final boolean hasCustomFrames = frameCursor.hasCustomFrames();
+        reopenLists(hasCustomFrames);
+        // Reset frame-derived state and external flag.
+        clear();
+
+        this.columnCount = metadata.getColumnCount();
+        columnTypes.clear();
+        for (int columnIndex = 0; columnIndex < columnCount; columnIndex++) {
+            columnTypes.add(metadata.getColumnType(columnIndex));
+        }
+        this.columnMapping.copyFrom(frameCursor.getColumnMapping());
+        this.external = frameCursor.isExternal();
+        this.hasCustomFrames = hasCustomFrames;
+    }
+
+    /**
+     * Initializes this cache with the schema and flags of {@code source} without copying any
+     * cached frames. Used by single-frame scratch caches that count frames without growing
+     * the query's main address cache.
+     */
+    public void ofSchema(PageFrameAddressCache source) {
+        reopenLists(source.hasCustomFrames);
+        clear();
+
+        this.columnCount = source.columnCount;
+        this.columnTypes.clear();
+        this.columnTypes.addAll(source.columnTypes);
+        this.columnMapping.copyFrom(source.columnMapping);
+        this.external = source.external;
+        this.hasCustomFrames = source.hasCustomFrames;
+    }
+
+    private void reopenLists(boolean hasCustomFrames) {
         // Reopen off-heap lists atomically: reopen() can trip the memory limit, so if a
         // later one fails, close the ones already reopened. A caller that propagates the
         // failure without ever reaching close() then leaks nothing.
@@ -533,17 +574,6 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
             close();
             throw th;
         }
-        // Reset frame-derived state and external flag.
-        clear();
-
-        this.columnCount = metadata.getColumnCount();
-        columnTypes.clear();
-        for (int columnIndex = 0; columnIndex < columnCount; columnIndex++) {
-            columnTypes.add(metadata.getColumnType(columnIndex));
-        }
-        this.columnMapping.copyFrom(frameCursor.getColumnMapping());
-        this.external = frameCursor.isExternal();
-        this.hasCustomFrames = hasCustomFrames;
     }
 
     /**

@@ -2745,6 +2745,159 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testCalculateSizeDoesNotGrowAddressCacheAcrossWideFrames() throws Exception {
+        assertMemoryLeak(() -> {
+            final int frameRows = 100;
+            final int colCount = 64;
+            final int totalFrames = 2_000;
+            final long inexactState = allocInexactFrameState(frameRows);
+            final long baseBuf = Unsafe.malloc((long) frameRows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+            try {
+                for (int i = 0; i < frameRows; i++) {
+                    Unsafe.getUnsafe().putLong(baseBuf + (long) i * Long.BYTES, 1_000L + i);
+                }
+                final GenericRecordMetadata metadata = new GenericRecordMetadata();
+                metadata.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+                metadata.setTimestampIndex(0);
+                for (int c = 1; c < colCount; c++) {
+                    metadata.add(new TableColumnMetadata("c" + c, ColumnType.LONG));
+                }
+                final RecordCursor.Counter sizeCounter = new RecordCursor.Counter();
+
+                // 1. All-exact pushdown scan over 2,000 x 64-column frames: 0 NATIVE_DEFAULT bytes allocated.
+                {
+                    final SyntheticInexactFrame[] exactFrames = new SyntheticInexactFrame[totalFrames];
+                    for (int i = 0; i < totalFrames; i++) {
+                        exactFrames[i] = new SyntheticInexactFrame(0, 0, frameRows, frameRows, -1, baseBuf, (long) frameRows * Long.BYTES, -1);
+                    }
+                    final PageFrameCursor pushdownCursor = new SyntheticInexactFrameCursor(true, false, colCount, exactFrames) {
+                        @Override
+                        public boolean hasActivePushdownFilter() {
+                            return true;
+                        }
+                    };
+                    try (PageFrameRecordCursorImpl cursor = new PageFrameRecordCursorImpl(
+                            configuration, metadata, new PageFrameRowCursorFactory(ORDER_ASC), true, null)) {
+                        cursor.of(pushdownCursor, sqlExecutionContext);
+                        final long memBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+                        sizeCounter.clear();
+                        cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), sizeCounter);
+                        final long memDelta = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - memBefore;
+                        Assert.assertEquals((long) totalFrames * frameRows, sizeCounter.get());
+                        Assert.assertEquals("exact pushdown calculateSize must not allocate address cache", 0L, memDelta);
+                    }
+                }
+
+                // 2. Mixed exact + resolved + unresolved inexact frames after partial hasNext() (paginated count=true),
+                //    verifying O(C) scratch memory, recordAt() on pre-count rows, and clean toTop() re-scan.
+                {
+                    try (TrackingInexactDecoder decoder = new TrackingInexactDecoder(new int[]{30, 70}, new long[]{1_000, 20_000})) {
+                        final CairoConfiguration cfg = new DefaultTestCairoConfiguration(root) {
+                            @Override
+                            public PartitionFrameDecoder newPartitionFrameDecoder() {
+                                return decoder;
+                            }
+                        };
+                        final SyntheticInexactFrame[] mixedFrames = new SyntheticInexactFrame[totalFrames];
+                        long expectedTotal = 0;
+                        // Frame 0: unresolved inexact (window 0 -> 30 survivors)
+                        mixedFrames[0] = new SyntheticInexactFrame(inexactState, 0, frameRows, 0, -1, baseBuf, (long) frameRows * Long.BYTES, 0);
+                        expectedTotal += 30;
+                        for (int i = 1; i < totalFrames; i++) {
+                            if (i % 3 == 0) {
+                                // Unresolved inexact (window 1 -> 70 survivors)
+                                mixedFrames[i] = new SyntheticInexactFrame(inexactState, 0, frameRows, 0, -1, baseBuf, (long) frameRows * Long.BYTES, 1);
+                                expectedTotal += 70;
+                            } else if (i % 3 == 1) {
+                                // Already-resolved inexact (55 survivors)
+                                mixedFrames[i] = new SyntheticInexactFrame(inexactState, 0, frameRows, 0, 55, baseBuf, (long) frameRows * Long.BYTES, 1);
+                                expectedTotal += 55;
+                            } else {
+                                // Exact frame (100 rows)
+                                mixedFrames[i] = new SyntheticInexactFrame(0, 0, frameRows, frameRows, -1, baseBuf, (long) frameRows * Long.BYTES, -1);
+                                expectedTotal += frameRows;
+                            }
+                        }
+
+                        try (PageFrameRecordCursorImpl cursor = new PageFrameRecordCursorImpl(
+                                cfg, metadata, new PageFrameRowCursorFactory(ORDER_ASC), true, null)) {
+                            cursor.of(new SyntheticInexactFrameCursor(true, true, colCount, mixedFrames), sqlExecutionContext);
+
+                            // Consume 5 rows from frame 0, mimicking paginated SELECT * with count=true.
+                            final Record rec = cursor.getRecord();
+                            long savedRowId = -1;
+                            for (int i = 0; i < 5; i++) {
+                                Assert.assertTrue(cursor.hasNext());
+                                if (i == 2) {
+                                    savedRowId = rec.getRowId();
+                                    Assert.assertEquals(1_002L, rec.getTimestamp(0));
+                                }
+                            }
+
+                            final long memBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+                            sizeCounter.clear();
+                            cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), sizeCounter);
+                            final long memDelta = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - memBefore;
+                            Assert.assertEquals(expectedTotal - 5, sizeCounter.get());
+                            // Single-slot scratch cache for 64 columns is ~2.5 KiB, never O(F * C) (~5+ MiB).
+                            Assert.assertTrue("expected O(C) scratch memory, got " + memDelta, memDelta <= 16_384L);
+
+                            // Rows yielded before calculateSize() remain addressable via recordAt().
+                            final Record recB = cursor.getRecordB();
+                            cursor.recordAt(recB, savedRowId);
+                            Assert.assertEquals(1_002L, recB.getTimestamp(0));
+
+                            // Rewind with toTop(): frame 0 is already decoded in byFrameIndex, so bounded
+                            // calculateSize() reuses it without an extra keys-only decode on frame 0.
+                            cursor.toTop();
+                            decoder.resetCounts();
+                            final RecordCursor.Counter zeroSkip = new RecordCursor.Counter();
+                            zeroSkip.set(0);
+                            cursor.skipRows(zeroSkip, expectedTotal);
+                            sizeCounter.clear();
+                            cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), sizeCounter);
+                            Assert.assertEquals(expectedTotal, sizeCounter.get());
+                            final int expectedUnresolvedAfterFrame0 = (totalFrames - 1) / 3;
+                            Assert.assertEquals(expectedUnresolvedAfterFrame0, decoder.emptyProjectionFullCalls);
+                            Assert.assertEquals(0, decoder.fullProjectionFullCalls);
+                        }
+                    }
+                }
+
+                // 3. All-unresolved inexact frames (2,000 x 64 cols): scratch slot reused, O(C) memory.
+                {
+                    try (TrackingInexactDecoder decoder = new TrackingInexactDecoder(new int[]{30, 70}, new long[]{1_000, 20_000})) {
+                        final CairoConfiguration cfg = new DefaultTestCairoConfiguration(root) {
+                            @Override
+                            public PartitionFrameDecoder newPartitionFrameDecoder() {
+                                return decoder;
+                            }
+                        };
+                        final SyntheticInexactFrame[] unresolvedFrames = new SyntheticInexactFrame[totalFrames];
+                        for (int i = 0; i < totalFrames; i++) {
+                            unresolvedFrames[i] = new SyntheticInexactFrame(inexactState, 0, frameRows, 0, -1, baseBuf, (long) frameRows * Long.BYTES, i & 1);
+                        }
+                        try (PageFrameRecordCursorImpl cursor = new PageFrameRecordCursorImpl(
+                                cfg, metadata, new PageFrameRowCursorFactory(ORDER_ASC), true, null)) {
+                            cursor.of(new SyntheticInexactFrameCursor(false, true, colCount, unresolvedFrames), sqlExecutionContext);
+                            final long memBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+                            sizeCounter.clear();
+                            cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), sizeCounter);
+                            final long memDelta = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - memBefore;
+                            Assert.assertEquals((long) (totalFrames / 2) * (30 + 70), sizeCounter.get());
+                            Assert.assertEquals(totalFrames, decoder.emptyProjectionFullCalls);
+                            Assert.assertTrue("expected O(C) scratch memory for all-unresolved scan, got " + memDelta, memDelta <= 16_384L);
+                        }
+                    }
+                }
+            } finally {
+                Unsafe.free(baseBuf, (long) frameRows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(inexactState, inexactFrameStateBytes(), MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
     private static final int INEXACT_HEADER_LONGS = 13;
 
     private static long allocInexactFrameState(long rows) {
@@ -2897,10 +3050,16 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
         }
 
         SyntheticInexactFrameCursor(boolean supportsSize, boolean hasInexact, PageFrame... frames) {
+            this(supportsSize, hasInexact, 1, frames);
+        }
+
+        SyntheticInexactFrameCursor(boolean supportsSize, boolean hasInexact, int columnCount, PageFrame... frames) {
             this.supportsSize = supportsSize;
             this.hasInexact = hasInexact;
             this.frames = frames;
-            columnMapping.addColumn(0, 0, 0);
+            for (int c = 0; c < columnCount; c++) {
+                columnMapping.addColumn(c, c, c);
+            }
         }
 
         @Override
@@ -3114,12 +3273,15 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
 
         private long install(RowGroupBuffers buffers, int rows) {
             if (lastProjectionPairCount != 0) {
+                final int cols = Math.max(1, lastProjectionPairCount);
                 viewBuf.clear();
-                viewBuf.add(rows > 0 ? dataAddrs[activeWindow] : 0);
-                viewBuf.add((long) rows * Long.BYTES);
-                viewBuf.add(0);
-                viewBuf.add(0);
-                buffers.installExternalColumnViews(0, viewBuf.getAddress(), 1);
+                for (int c = 0; c < cols; c++) {
+                    viewBuf.add(rows > 0 ? dataAddrs[activeWindow] : 0);
+                    viewBuf.add((long) rows * Long.BYTES);
+                    viewBuf.add(0);
+                    viewBuf.add(0);
+                }
+                buffers.installExternalColumnViews(0, viewBuf.getAddress(), cols);
             }
             return nextResource++;
         }
