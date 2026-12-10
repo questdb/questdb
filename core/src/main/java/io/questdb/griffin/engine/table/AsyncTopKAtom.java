@@ -166,7 +166,11 @@ public class AsyncTopKAtom implements StatefulAtom, PerWorkerLockOwner, Reopenab
                 this.sortKeyColumnIndexes = null;
                 this.encodedSkipColumnIndexes = null;
                 this.rankMaps = SortKeyEncoder.createRankMaps(orderByMetadata, orderByFilter);
-                final Class<RecordComparator> clazz = recordComparatorCompiler.compile(orderByMetadata, orderByFilter);
+                final Class<RecordComparator> clazz = recordComparatorCompiler.compile(
+                        orderByMetadata,
+                        orderByFilter,
+                        RecordComparatorCompiler.ALL_INDEPENDENT
+                );
                 this.ownerComparator = recordComparatorCompiler.newInstance(clazz);
                 // Lazy variant: the chain skeleton is constructed but the key/value
                 // heaps are not allocated until the first cursor's reopen() binds a

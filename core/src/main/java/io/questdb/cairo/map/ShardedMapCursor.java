@@ -363,11 +363,6 @@ public class ShardedMapCursor implements MapRecordCursor {
         }
 
         @Override
-        public boolean hasIndependentFlyweights(int col) {
-            return baseRecord.hasIndependentFlyweights(col);
-        }
-
-        @Override
         public long keyHashCode() {
             return baseRecord.keyHashCode();
         }

@@ -25,6 +25,7 @@
 package io.questdb.std.str;
 
 import io.questdb.std.Chars;
+import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -108,11 +109,21 @@ public class StringSink implements MutableUtf16Sink, CharSequence, CloneableMuta
     public Utf16Sink put(@Nullable CharSequence cs) {
         if (cs != null) {
             int len = cs.length();
-            checkCapacity(len);
-            for (int i = 0; i < len; i++) {
-                buffer[pos + i] = cs.charAt(i);
+            if (len > 0) {
+                checkCapacity(len);
+                if (cs instanceof String s) {
+                    s.getChars(0, len, buffer, pos);
+                } else if (cs.getClass() == StringSink.class) {
+                    System.arraycopy(((StringSink) cs).buffer, 0, buffer, pos, len);
+                } else if (DirectString.isRawView(cs)) {
+                    Unsafe.copyMemory(null, ((DirectString) cs).lo(), buffer, Unsafe.CHAR_OFFSET + ((long) pos << Unsafe.CHAR_SCALE), (long) len << Unsafe.CHAR_SCALE);
+                } else {
+                    for (int i = 0; i < len; i++) {
+                        buffer[pos + i] = cs.charAt(i);
+                    }
+                }
+                pos += len;
             }
-            pos += len;
         }
         return this;
     }

@@ -371,11 +371,6 @@ final class OrderedMapFixedSizeRecord implements OrderedMapRecord {
     }
 
     @Override
-    public boolean hasIndependentFlyweights(int col) {
-        return true;
-    }
-
-    @Override
     public long keyHashCode() {
         return Hash.hashMem64(keyAddress, keySize);
     }

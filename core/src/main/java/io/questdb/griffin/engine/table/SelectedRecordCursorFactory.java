@@ -206,6 +206,13 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
     }
 
     @Override
+    public boolean hasIndependentFlyweights(int columnIndex) {
+        return columnIndex >= 0
+                && columnIndex < columnCrossIndex.size()
+                && base.hasIndependentFlyweights(columnCrossIndex.getQuick(columnIndex));
+    }
+
+    @Override
     public TimeFrameCursor getTimeFrameCursor(SqlExecutionContext executionContext) throws SqlException {
         TimeFrameCursor baseCursor = base.getTimeFrameCursor(executionContext);
         if (baseCursor == null || !needsProjection) {

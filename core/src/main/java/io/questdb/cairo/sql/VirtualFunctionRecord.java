@@ -26,7 +26,6 @@ package io.questdb.cairo.sql;
 
 import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.arr.ArrayView;
-import io.questdb.griffin.engine.functions.columns.ColumnFunction;
 import io.questdb.griffin.engine.join.JoinRecord;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.Decimal128;
@@ -43,13 +42,11 @@ public class VirtualFunctionRecord implements ColumnTypes, Record, QuietCloseabl
     private final int functionCount;
     private final ObjList<? extends Function> functions;
     private final JoinRecord internalJoinRecord;
-    private final int virtualColumnReservedSlots;
     private Record baseRecord;
 
     public VirtualFunctionRecord(ObjList<? extends Function> functions, int virtualColumnReservedSlots) {
         this.functions = functions;
         this.functionCount = functions.size();
-        this.virtualColumnReservedSlots = virtualColumnReservedSlots;
         // + 1 is a placeholder for conditional timestamp. Timestamp is not assigned in this class, but
         // rather may or may not have been added to the metadata, which resolved column indexes. There are
         // several places
@@ -282,18 +279,6 @@ public class VirtualFunctionRecord implements ColumnTypes, Record, QuietCloseabl
     @Override
     public int getVarcharSize(int col) {
         return getFunction(col).getVarcharSize(internalJoinRecord);
-    }
-
-    @Override
-    public boolean hasIndependentFlyweights(int col) {
-        if (getFunction(col) instanceof ColumnFunction cf) {
-            final int idx = cf.getColumnIndex();
-            if (idx >= virtualColumnReservedSlots) {
-                return baseRecord != null && baseRecord.hasIndependentFlyweights(idx - virtualColumnReservedSlots);
-            }
-            return idx < functionCount && idx != col && hasIndependentFlyweights(idx);
-        }
-        return false;
     }
 
     public void of(Record record) {

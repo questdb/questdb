@@ -48,6 +48,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.AbstractVirtualFunctionRecordCursor;
 import io.questdb.griffin.engine.functions.GroupByFunction;
+import io.questdb.griffin.engine.functions.columns.ColumnFunction;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.DirectLongLongSortedList;
 import io.questdb.std.MemoryTracker;
@@ -201,6 +202,13 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
         }
         shared.of(cursor.dataMap);
         return shared;
+    }
+
+    @Override
+    public boolean hasIndependentFlyweights(int columnIndex) {
+        return columnIndex >= 0
+                && columnIndex < recordFunctions.size()
+                && recordFunctions.getQuick(columnIndex) instanceof ColumnFunction;
     }
 
     @Override

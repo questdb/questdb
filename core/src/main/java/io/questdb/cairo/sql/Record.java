@@ -571,17 +571,6 @@ public interface Record {
         throw new UnsupportedOperationException();
     }
 
-    /**
-     * Returns {@code true} when getters on another {@link Record} instance (such as {@code recordB})
-     * over the same cursor cannot overwrite the flyweights that {@link #getStrA(int)},
-     * {@link #getVarcharA(int)}, and {@link #getLong256A(int)} return for {@code columnIndex}
-     * on this record. {@link io.questdb.griffin.engine.orderby.RecordComparatorCompiler} skips
-     * copying left flyweights for columns where this returns {@code true}.
-     */
-    default boolean hasIndependentFlyweights(int columnIndex) {
-        return false;
-    }
-
     @FunctionalInterface
     interface CharSequenceFunction {
         /**

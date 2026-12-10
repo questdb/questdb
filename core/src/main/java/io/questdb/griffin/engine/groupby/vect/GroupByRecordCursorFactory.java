@@ -266,6 +266,11 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
     }
 
     @Override
+    public boolean hasIndependentFlyweights(int columnIndex) {
+        return true;
+    }
+
+    @Override
     public boolean recordCursorSupportsLongTopK(int columnIndex) {
         final int columnType = getMetadata().getColumnType(columnIndex);
         return columnType == ColumnType.LONG || ColumnType.isTimestamp(columnType);
@@ -958,11 +963,6 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
             @Override
             public long getTimestamp(int col) {
                 return getLong(col);
-            }
-
-            @Override
-            public boolean hasIndependentFlyweights(int col) {
-                return true;
             }
 
             public void of(long pRow) {

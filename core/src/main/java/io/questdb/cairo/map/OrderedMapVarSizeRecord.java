@@ -549,11 +549,6 @@ final class OrderedMapVarSizeRecord implements OrderedMapRecord {
     }
 
     @Override
-    public boolean hasIndependentFlyweights(int col) {
-        return true;
-    }
-
-    @Override
     public long keyHashCode() {
         int keySize = Unsafe.getInt(startAddress);
         return Hash.hashMem64(startAddress + Integer.BYTES, keySize);

@@ -26,7 +26,6 @@ package io.questdb.cairo.sql;
 
 import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.arr.ArrayView;
-import io.questdb.griffin.engine.functions.columns.ColumnFunction;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
@@ -274,11 +273,6 @@ public class VirtualRecord implements ColumnTypes, Record, QuietCloseable {
     @Override
     public int getVarcharSize(int col) {
         return getFunction(col).getVarcharSize(base);
-    }
-
-    @Override
-    public boolean hasIndependentFlyweights(int col) {
-        return getFunction(col) instanceof ColumnFunction cf && base != null && base.hasIndependentFlyweights(cf.getColumnIndex());
     }
 
     public void of(Record record) {

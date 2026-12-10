@@ -65,6 +65,8 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.function.IntPredicate;
+
 /**
  * cume_dist() window function.
  * Returns the cumulative distribution: (number of rows at or before current) / (total rows).
@@ -209,9 +211,10 @@ public class CumeDistFunctionFactory extends AbstractWindowFunctionFactory {
                                          ArrayColumnTypes chainTypes,
                                          IntList orderIndices,
                                          ObjList<ExpressionNode> orderBy,
-                                         IntList orderByDirection) throws SqlException {
+                                         IntList orderByDirection,
+                                         IntPredicate isIndependentColumn) throws SqlException {
             IntList indices = orderIndices != null ? orderIndices : sqlGenerator.toOrderIndices(metadata, orderBy, orderByDirection);
-            this.recordComparator = sqlGenerator.getRecordComparatorCompiler().newInstance(metadata, indices);
+            this.recordComparator = sqlGenerator.getRecordComparatorCompiler().newInstance(metadata, indices, isIndependentColumn);
             this.rankMaps = SortKeyEncoder.createRankMaps(metadata, indices);
             this.orderBy = orderBy;
         }
@@ -486,7 +489,8 @@ public class CumeDistFunctionFactory extends AbstractWindowFunctionFactory {
                                          ArrayColumnTypes chainTypes,
                                          IntList orderIndices,
                                          ObjList<ExpressionNode> orderBy,
-                                         IntList orderByDirection) throws SqlException {
+                                         IntList orderByDirection,
+                                         IntPredicate isIndependentColumn) throws SqlException {
             IntList indices = orderIndices != null ? orderIndices : sqlGenerator.toOrderIndices(metadata, orderBy, orderByDirection);
             try {
                 // Lazy: start the map closed so reopen() allocates it under the per-query
@@ -498,7 +502,7 @@ public class CumeDistFunctionFactory extends AbstractWindowFunctionFactory {
                         false,
                         false
                 );
-                this.recordComparator = sqlGenerator.getRecordComparatorCompiler().newInstance(metadata, indices);
+                this.recordComparator = sqlGenerator.getRecordComparatorCompiler().newInstance(metadata, indices, isIndependentColumn);
                 this.rankMaps = SortKeyEncoder.createRankMaps(metadata, indices);
             } catch (Throwable t) {
                 map = Misc.free(map);

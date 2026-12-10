@@ -27,33 +27,43 @@ package io.questdb.test.griffin.engine.orderby;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.IndexType;
 import io.questdb.cairo.TableColumnMetadata;
-import io.questdb.cairo.map.Map;
-import io.questdb.cairo.map.MapFactory;
-import io.questdb.cairo.map.MapKey;
-import io.questdb.cairo.map.MapRecordCursor;
-import io.questdb.cairo.map.ShardedMapCursor;
-import io.questdb.cairo.sql.DelegatingRecord;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
-import io.questdb.cairo.sql.VirtualFunctionRecord;
-import io.questdb.cairo.sql.VirtualRecord;
-import io.questdb.cairo.ArrayColumnTypes;
+import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.PriorityMetadata;
+import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.RecordComparator;
-import io.questdb.griffin.engine.functions.StrFunction;
-import io.questdb.griffin.engine.functions.columns.Long256Column;
-import io.questdb.griffin.engine.functions.columns.StrColumn;
 import io.questdb.griffin.engine.functions.columns.VarcharColumn;
+import io.questdb.griffin.engine.functions.memoization.VarcharFunctionMemoizer;
+import io.questdb.griffin.engine.functions.table.ReadParquetPageFrameRecordCursorFactory;
+import io.questdb.griffin.engine.groupby.GroupByRecordCursorFactory;
+import io.questdb.griffin.engine.orderby.EncodedSortRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.RecordComparatorCompiler;
-import io.questdb.griffin.engine.table.ExtraNullColumnRecord;
-import io.questdb.griffin.engine.table.SelectedRecord;
+import io.questdb.griffin.engine.orderby.SortKeyMaterializingRecordCursorFactory;
+import io.questdb.griffin.engine.orderby.SortedRecordCursorFactory;
+import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
+import io.questdb.griffin.engine.table.AsyncGroupByRecordCursorFactory;
+import io.questdb.griffin.engine.table.AsyncJitFilteredRecordCursorFactory;
+import io.questdb.griffin.engine.table.ExtraNullColumnCursorFactory;
+import io.questdb.griffin.engine.table.FilteredRecordCursorFactory;
+import io.questdb.griffin.engine.table.SelectedRecordCursorFactory;
+import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
+import io.questdb.griffin.engine.window.CachedWindowLightRecordCursorFactory;
+import io.questdb.griffin.engine.window.CachedWindowRecordCursorFactory;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.IntList;
 import io.questdb.std.Long256;
 import io.questdb.std.Long256Impl;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.ObjList;
+import io.questdb.std.Unsafe;
+import io.questdb.std.str.DirectString;
+import io.questdb.std.str.DirectUtf8String;
+import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
@@ -63,270 +73,601 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.nio.charset.StandardCharsets;
+
 public class RecordComparatorFlyweightAliasingTest extends AbstractCairoTest {
 
     @Test
-    public void testHasIndependentFlyweightsAndCopyHelpers() throws Exception {
+    public void testDynamicSymbolAndMultiKeyRecordTreeChainAliasing() throws Exception {
         assertMemoryLeak(() -> {
-            final Record defaultRecord = new Record() {
-            };
-            Assert.assertFalse(defaultRecord.hasIndependentFlyweights(0));
+            node1.setProperty(PropertyKey.CAIRO_SQL_ORDER_BY_SORT_ENABLED, false);
+            execute("CREATE TABLE t (id INT, k INT, v VARCHAR, s STRING)");
+            execute("""
+                    INSERT INTO t VALUES
+                    (1, 1, 'k1', 's1'),
+                    (2, 1, 'k5', 's5'),
+                    (3, 2, 'k2', 's2'),
+                    (4, 2, 'k4', 's4'),
+                    (5, 3, 'k3', 's3')
+                    """);
 
-            execute("CREATE TABLE t (id INT, ts LONG, v VARCHAR, s STRING, l LONG256)");
-            execute("INSERT INTO t VALUES (1, 10, 'abcdef_1', 's1', 0x01), (2, 20, 'abcdef_2', 's2', 0x02)");
+            // SortedRecordCursorFactory -> VirtualRecordCursorFactory -> SortedLight:
+            // dynamic SYMBOL from RecordChain shares SymbolTable.valueOf across recordA/recordB.
+            assertQuery("""
+                    SELECT s, length(s) n
+                    FROM (SELECT v::symbol s FROM (SELECT v, id FROM t UNION ALL SELECT v, id FROM t WHERE id < 0) ORDER BY id)
+                    ORDER BY n, s
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            s\tn
+                            k1\t2
+                            k2\t2
+                            k3\t2
+                            k4\t2
+                            k5\t2
+                            """);
+
+            // CachedWindowLight narrowChain dynamic SYMBOL -> VirtualRecord -> SortedLight.
+            assertQuery("""
+                    SELECT ls, length(ls) n
+                    FROM (
+                        SELECT lead(s) OVER (ORDER BY id) ls
+                        FROM (SELECT id, v::symbol s FROM t)
+                    )
+                    WHERE ls IS NOT NULL
+                    ORDER BY n, ls
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            ls\tn
+                            k2\t2
+                            k3\t2
+                            k4\t2
+                            k5\t2
+                            """);
+
+            // Multi-key dynamic SYMBOL sharing one CastVarcharToSymbol.symbolA inside setLeft().
+            assertQuery("""
+                    SELECT a, b FROM (
+                        SELECT first(s) a, last(s) b
+                        FROM (SELECT v::symbol s, k FROM t)
+                        GROUP BY k
+                    ) ORDER BY a, b
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a\tb
+                            k1\tk5
+                            k2\tk4
+                            k3\tk3
+                            """);
+
+            // Single-key and multi-key RecordTreeChain over JOIN (JoinRecord).
+            execute("CREATE TABLE jb (id INT, v VARCHAR, s STRING)");
+            execute("""
+                    INSERT INTO jb VALUES
+                    (1, 'v_00000000000005', 's5'),
+                    (2, 'v_00000000000001', 's1'),
+                    (3, 'v_00000000000004', 's4'),
+                    (4, 'v_00000000000002', 's2'),
+                    (5, 'v_00000000000003', 's3')
+                    """);
+            assertQuery("""
+                    SELECT a.id, b.v
+                    FROM t a JOIN jb b ON a.id = b.id
+                    ORDER BY b.v
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Sort\n  keys: [v]")
+                    .returns("""
+                            id\tv
+                            2\tv_00000000000001
+                            4\tv_00000000000002
+                            5\tv_00000000000003
+                            3\tv_00000000000004
+                            1\tv_00000000000005
+                            """);
+            assertQuery("""
+                    SELECT a.id, b.v, b.s
+                    FROM t a JOIN jb b ON a.id = b.id
+                    ORDER BY b.v, b.s
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Sort\n  keys: [v, s]")
+                    .returns("""
+                            id\tv\ts
+                            2\tv_00000000000001\ts1
+                            4\tv_00000000000002\ts2
+                            5\tv_00000000000003\ts3
+                            3\tv_00000000000004\ts4
+                            1\tv_00000000000005\ts5
+                            """);
+
+            // Multi-key RecordTreeChain over JSON UNNEST (JsonUnnestSource shares one varcharViewA across columns and getTimestamp).
+            assertQuery("""
+                    SELECT u.v, u.ts
+                    FROM UNNEST('[{"v":"b","ts":"2026-01-01T00:00:02.000000Z"},{"v":"a","ts":"2026-01-01T00:00:03.000000Z"},{"v":"a","ts":"2026-01-01T00:00:01.000000Z"}]'::varchar
+                        COLUMNS(v VARCHAR, ts TIMESTAMP)) u
+                    ORDER BY u.v, u.ts
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Sort\n  keys: [v, ts]")
+                    .returns("""
+                            v\tts
+                            a\t2026-01-01T00:00:01.000000Z
+                            a\t2026-01-01T00:00:03.000000Z
+                            b\t2026-01-01T00:00:02.000000Z
+                            """);
+
+            // Multi-key RecordTreeChain over LONG256 with SAMPLE BY FILL(PREV)
+            // (SimpleMapValue shares one Long256Impl across value columns).
+            execute("CREATE TABLE tl (l1 LONG256, l2 LONG256, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO tl VALUES
+                    (0x01, 0x05, '2026-01-01T00:00:00.000000Z'),
+                    (0x02, 0x03, '2026-01-01T02:00:00.000000Z')
+                    """);
+            assertQuery("""
+                    SELECT a, b
+                    FROM (
+                        SELECT ts, sum(l1) a, sum(l2) b
+                        FROM tl
+                        SAMPLE BY 1h FILL(PREV)
+                    )
+                    ORDER BY a, b
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Sort\n  keys: [a, b]")
+                    .returns("""
+                            a\tb
+                            0x01\t0x05
+                            0x01\t0x05
+                            0x02\t0x03
+                            """);
+        });
+    }
+
+    @Test
+    public void testMemoizedColumnPassThroughAliasing() throws Exception {
+        allowFunctionMemoization();
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (id INT, v VARCHAR)");
+            execute("""
+                    INSERT INTO t VALUES
+                    (1, 'bbb'),
+                    (2, 'aaa'),
+                    (3, 'ccc'),
+                    (4, 'aaa')
+                    """);
+
+            // Memoized column 'a' shares VarcharFunctionMemoizer.sinkA when concat(a, ...) evaluates on recordB.
+            assertQuery("""
+                    SELECT a, b, rank() OVER (ORDER BY a, b) r
+                    FROM (SELECT concat('', v)::varchar AS a, concat(a, id::varchar)::varchar AS b FROM t)
+                    ORDER BY r, b
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("CachedWindowLight", "memoize(")
+                    .returns("""
+                            a\tb\tr
+                            aaa\taaa2\t1
+                            aaa\taaa4\t2
+                            bbb\tbbb1\t3
+                            ccc\tccc3\t4
+                            """);
+
+            node1.setProperty(PropertyKey.CAIRO_SQL_ORDER_BY_SORT_ENABLED, false);
+            assertQuery("""
+                    SELECT a, b
+                    FROM (SELECT concat('', v)::varchar AS a, concat(a, id::varchar)::varchar AS b FROM t)
+                    ORDER BY a, b
+                    LIMIT 4
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Sort light lo: 4", "memoize(")
+                    .returns("""
+                            a\tb
+                            aaa\taaa2
+                            aaa\taaa4
+                            bbb\tbbb1
+                            ccc\tccc3
+                            """);
+        });
+    }
+
+    @Test
+    public void testCopyHelpersAndSinkBulkPut() throws Exception {
+        assertMemoryLeak(() -> {
+            final StringSink strDst = new StringSink();
+            Assert.assertNull(RecordComparatorCompiler.copyStr(null, strDst));
+            final String literalStr = "immutable";
+            Assert.assertSame(literalStr, RecordComparatorCompiler.copyStr(literalStr, strDst));
+            Assert.assertEquals(0, strDst.length());
+
+            final StringSink emptyStrSrc = new StringSink();
+            Assert.assertSame("", RecordComparatorCompiler.copyStr(emptyStrSrc, strDst));
+            Assert.assertEquals(0, strDst.length());
+
+            final StringSink strSrc = new StringSink();
+            strSrc.put("alpha_😀");
+            Assert.assertSame(strDst, RecordComparatorCompiler.copyStr(strSrc, strDst));
+            TestUtils.assertEquals("alpha_😀", strDst);
+
+            strDst.put(strDst);
+            TestUtils.assertEquals("alpha_😀alpha_😀", strDst);
+            strDst.clear();
+            strDst.put("plain_string");
+            TestUtils.assertEquals("plain_string", strDst);
+
+            final StringBuilder sbSrc = new StringBuilder("builder_text");
+            Assert.assertSame(strDst, RecordComparatorCompiler.copyStr(sbSrc, strDst));
+            TestUtils.assertEquals("builder_text", strDst);
+
+            final String directChars = "direct_utf16_😀";
+            final long strMem = Unsafe.malloc((long) directChars.length() << 1, MemoryTag.NATIVE_DEFAULT);
+            try {
+                for (int i = 0; i < directChars.length(); i++) {
+                    Unsafe.getUnsafe().putChar(strMem + ((long) i << 1), directChars.charAt(i));
+                }
+                final DirectString ds = new DirectString().of(strMem, directChars.length());
+                Assert.assertSame(strDst, RecordComparatorCompiler.copyStr(ds, strDst));
+                TestUtils.assertEquals(directChars, strDst);
+            } finally {
+                Unsafe.free(strMem, (long) directChars.length() << 1, MemoryTag.NATIVE_DEFAULT);
+            }
+
+            final Utf8StringSink varcharDst = new Utf8StringSink();
+            Assert.assertNull(RecordComparatorCompiler.copyVarchar(null, varcharDst));
+            final Utf8String immutableVarchar = new Utf8String("beta_long_prefix");
+            Assert.assertSame(immutableVarchar, RecordComparatorCompiler.copyVarchar(immutableVarchar, varcharDst));
+            Assert.assertEquals(0, varcharDst.size());
+
+            final Utf8StringSink emptyVarcharSrc = new Utf8StringSink();
+            Assert.assertSame(Utf8String.EMPTY, RecordComparatorCompiler.copyVarchar(emptyVarcharSrc, varcharDst));
+            Assert.assertEquals(0, varcharDst.size());
+            varcharDst.put(emptyVarcharSrc);
+            Assert.assertEquals(0, varcharDst.size());
+
+            final Utf8StringSink asciiSink = new Utf8StringSink();
+            asciiSink.put("ascii_sink_value");
+            Assert.assertSame(varcharDst, RecordComparatorCompiler.copyVarchar(asciiSink, varcharDst));
+            TestUtils.assertEquals("ascii_sink_value", varcharDst);
+            Assert.assertTrue(varcharDst.isAscii());
+
+            final Utf8StringSink nonAsciiSink = new Utf8StringSink();
+            nonAsciiSink.put("utf8_😀_value");
+            Assert.assertSame(varcharDst, RecordComparatorCompiler.copyVarchar(nonAsciiSink, varcharDst));
+            TestUtils.assertEquals("utf8_😀_value", varcharDst);
+            Assert.assertFalse(varcharDst.isAscii());
+
+            varcharDst.put(varcharDst);
+            TestUtils.assertEquals("utf8_😀_valueutf8_😀_value", varcharDst);
+
+            final byte[] utf8Bytes = "native_😀_utf8".getBytes(StandardCharsets.UTF_8);
+            final long utf8Mem = Unsafe.malloc(utf8Bytes.length, MemoryTag.NATIVE_DEFAULT);
+            try {
+                for (int i = 0; i < utf8Bytes.length; i++) {
+                    Unsafe.getUnsafe().putByte(utf8Mem + i, utf8Bytes[i]);
+                }
+                final DirectUtf8String dus = new DirectUtf8String().of(utf8Mem, utf8Mem + utf8Bytes.length, false);
+                Assert.assertSame(varcharDst, RecordComparatorCompiler.copyVarchar(dus, varcharDst));
+                TestUtils.assertEquals("native_😀_utf8", varcharDst);
+                Assert.assertFalse(varcharDst.isAscii());
+            } finally {
+                Unsafe.free(utf8Mem, utf8Bytes.length, MemoryTag.NATIVE_DEFAULT);
+            }
+
+            final Utf8Sequence customSeq = new Utf8Sequence() {
+                private final byte[] bytes = "custom_seq".getBytes(StandardCharsets.UTF_8);
+
+                @Override
+                public CharSequence asAsciiCharSequence() {
+                    return "custom_seq";
+                }
+
+                @Override
+                public byte byteAt(int index) {
+                    return bytes[index];
+                }
+
+                @Override
+                public boolean isAscii() {
+                    return true;
+                }
+
+                @Override
+                public int size() {
+                    return bytes.length;
+                }
+            };
+            Assert.assertSame(varcharDst, RecordComparatorCompiler.copyVarchar(customSeq, varcharDst));
+            TestUtils.assertEquals("custom_seq", varcharDst);
+            Assert.assertTrue(varcharDst.isAscii());
+
+            final Long256Impl l256Dst = new Long256Impl();
+            Assert.assertNull(RecordComparatorCompiler.copyLong256(null, l256Dst));
+            final Long256Impl l256Src = new Long256Impl();
+            l256Src.setAll(1, 2, 3, 4);
+            Assert.assertSame(l256Dst, RecordComparatorCompiler.copyLong256(l256Src, l256Dst));
+            Assert.assertEquals(l256Src, l256Dst);
+        });
+    }
+
+    @Test
+    public void testHasIndependentFlyweights() throws Exception {
+        assertMemoryLeak(() -> {
+            final RecordCursorFactory defaultFactory = new RecordCursorFactory() {
+                @Override
+                public RecordMetadata getMetadata() {
+                    return null;
+                }
+
+                @Override
+                public boolean recordCursorSupportsRandomAccess() {
+                    return false;
+                }
+
+                @Override
+                public void toPlan(PlanSink sink) {
+                }
+            };
+            Assert.assertFalse(defaultFactory.hasIndependentFlyweights(0));
+
+            execute("CREATE TABLE t (id INT, ts TIMESTAMP, v VARCHAR, s STRING, l LONG256) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    (1, '2026-12-01T00:00:01.000000Z', 'abcdef_1', 's1', 0x01),
+                    (2, '2026-12-01T00:00:02.000000Z', 'abcdef_2', 's2', 0x02)
+                    """);
 
             try (
                     RecordCursorFactory tableFactory = select("SELECT v, s, l FROM t");
-                    RecordCursor tableCursor = tableFactory.getCursor(sqlExecutionContext);
                     RecordCursorFactory virtualFactory = select("SELECT v, concat('k', id::string) c, v AS v2, c AS c2 FROM t");
-                    RecordCursor virtualCursor = virtualFactory.getCursor(sqlExecutionContext);
                     RecordCursorFactory lightWinFactory = select("SELECT v, dense_rank() OVER (ORDER BY v) r FROM t");
-                    RecordCursor lightWinCursor = lightWinFactory.getCursor(sqlExecutionContext);
                     RecordCursorFactory virtualWinFactory = select("SELECT v, s, dense_rank() OVER (ORDER BY s) r FROM (SELECT v, concat('k', id::string) s FROM t)");
-                    RecordCursor virtualWinCursor = virtualWinFactory.getCursor(sqlExecutionContext);
-                    RecordCursorFactory groupByVarcharFactory = select("SELECT v, first(v) fv, count() c FROM t GROUP BY v");
-                    RecordCursor groupByVarcharCursor = groupByVarcharFactory.getCursor(sqlExecutionContext);
-                    RecordCursorFactory groupByVarSizeFactory = select("SELECT v, s, l, count() c FROM t GROUP BY v, s, l");
-                    RecordCursor groupByVarSizeCursor = groupByVarSizeFactory.getCursor(sqlExecutionContext);
-                    RecordCursorFactory groupByFixedFactory = select("SELECT id, l, count() c FROM t GROUP BY id, l");
-                    RecordCursor groupByFixedCursor = groupByFixedFactory.getCursor(sqlExecutionContext);
-                    RecordCursorFactory groupByIntFactory = select("SELECT id, count() c FROM t GROUP BY id");
-                    RecordCursor groupByIntCursor = groupByIntFactory.getCursor(sqlExecutionContext);
-                    RecordCursorFactory groupByLongFactory = select("SELECT ts, count() c FROM t GROUP BY ts");
-                    RecordCursor groupByLongCursor = groupByLongFactory.getCursor(sqlExecutionContext)
+                    RecordCursorFactory asyncGroupByFactory = select("SELECT v, first(v) fv, count() c FROM t GROUP BY v");
+                    RecordCursorFactory encodedSortFactory = select("SELECT v FROM (SELECT v FROM t UNION ALL SELECT v FROM t WHERE id < 0) ORDER BY v");
+                    RecordCursorFactory joinFactory = select("SELECT a.v, b.s FROM t a JOIN t b ON a.id = b.id")
             ) {
-                Assert.assertTrue(tableCursor.hasNext());
-                final Record tableRecord = tableCursor.getRecord();
-                Assert.assertTrue(tableRecord.hasIndependentFlyweights(0));
-                Assert.assertTrue(tableRecord.hasIndependentFlyweights(1));
-                Assert.assertTrue(tableRecord.hasIndependentFlyweights(2));
+                final RecordCursorFactory tableInner = unwrapProgress(tableFactory);
+                final RecordCursorFactory virtualInner = unwrapProgress(virtualFactory);
+                final RecordCursorFactory lightWinInner = unwrapProgress(lightWinFactory);
+                final RecordCursorFactory virtualWinInner = unwrapProgress(virtualWinFactory);
+                final RecordCursorFactory asyncGroupByInner = unwrapProgress(asyncGroupByFactory);
+                final RecordCursorFactory encodedSortInner = unwrapProgress(encodedSortFactory);
 
-                Assert.assertTrue(virtualCursor.hasNext());
-                final Record virtualRecord = virtualCursor.getRecord();
-                Assert.assertTrue(virtualRecord.hasIndependentFlyweights(0));
-                Assert.assertFalse(virtualRecord.hasIndependentFlyweights(1));
-                Assert.assertTrue(virtualRecord.hasIndependentFlyweights(2));
-                Assert.assertFalse(virtualRecord.hasIndependentFlyweights(3));
+                Assert.assertTrue(tableInner.hasIndependentFlyweights(0));
+                Assert.assertTrue(tableInner.hasIndependentFlyweights(1));
+                Assert.assertTrue(tableInner.hasIndependentFlyweights(2));
 
-                Assert.assertTrue(lightWinCursor.hasNext());
-                Assert.assertTrue(lightWinCursor.getRecord().hasIndependentFlyweights(0));
-                Assert.assertTrue(lightWinCursor.getRecord().hasIndependentFlyweights(1));
+                Assert.assertTrue(virtualInner instanceof VirtualRecordCursorFactory);
+                Assert.assertTrue(virtualInner.hasIndependentFlyweights(0));
+                Assert.assertFalse(virtualInner.hasIndependentFlyweights(1));
+                Assert.assertTrue(virtualInner.hasIndependentFlyweights(2));
+                Assert.assertFalse(virtualInner.hasIndependentFlyweights(3));
+                Assert.assertFalse(virtualInner.hasIndependentFlyweights(-1));
+                Assert.assertFalse(virtualInner.hasIndependentFlyweights(4));
 
-                Assert.assertTrue(virtualWinCursor.hasNext());
-                final Record virtualWinRecord = virtualWinCursor.getRecord();
-                Assert.assertTrue(virtualWinRecord.hasIndependentFlyweights(0));
-                Assert.assertFalse(virtualWinRecord.hasIndependentFlyweights(1));
-                Assert.assertTrue(virtualWinRecord.hasIndependentFlyweights(2));
+                Assert.assertTrue(lightWinInner instanceof CachedWindowLightRecordCursorFactory);
+                Assert.assertTrue(lightWinInner.hasIndependentFlyweights(0));
+                Assert.assertTrue(lightWinInner.hasIndependentFlyweights(1));
+                Assert.assertFalse(lightWinInner.hasIndependentFlyweights(-1));
+                Assert.assertFalse(lightWinInner.hasIndependentFlyweights(2));
 
-                Assert.assertTrue(groupByVarcharCursor.hasNext());
-                final Record groupByVarcharRecord = groupByVarcharCursor.getRecord();
-                Assert.assertTrue(groupByVarcharRecord.hasIndependentFlyweights(0));
-                Assert.assertFalse(groupByVarcharRecord.hasIndependentFlyweights(1));
+                Assert.assertTrue(virtualWinInner instanceof CachedWindowLightRecordCursorFactory);
+                Assert.assertTrue(virtualWinInner.hasIndependentFlyweights(0));
+                Assert.assertFalse(virtualWinInner.hasIndependentFlyweights(1));
+                Assert.assertTrue(virtualWinInner.hasIndependentFlyweights(2));
 
-                Assert.assertTrue(groupByVarSizeCursor.hasNext());
-                final Record groupByVarSizeRecord = groupByVarSizeCursor.getRecord();
-                Assert.assertTrue(groupByVarSizeRecord.hasIndependentFlyweights(0));
-                Assert.assertTrue(groupByVarSizeRecord.hasIndependentFlyweights(1));
-                Assert.assertTrue(groupByVarSizeRecord.hasIndependentFlyweights(2));
+                Assert.assertTrue(asyncGroupByInner instanceof AsyncGroupByRecordCursorFactory);
+                Assert.assertTrue(asyncGroupByInner.hasIndependentFlyweights(0));
+                Assert.assertFalse(asyncGroupByInner.hasIndependentFlyweights(1));
+                Assert.assertFalse(asyncGroupByInner.hasIndependentFlyweights(-1));
+                Assert.assertFalse(asyncGroupByInner.hasIndependentFlyweights(3));
 
-                Assert.assertTrue(groupByFixedCursor.hasNext());
-                Assert.assertTrue(groupByFixedCursor.getRecord().hasIndependentFlyweights(1));
-
-                Assert.assertTrue(groupByIntCursor.hasNext());
-                Assert.assertTrue(groupByIntCursor.getRecord().hasIndependentFlyweights(0));
-
-                Assert.assertTrue(groupByLongCursor.hasNext());
-                Assert.assertTrue(groupByLongCursor.getRecord().hasIndependentFlyweights(0));
+                Assert.assertTrue(encodedSortInner instanceof EncodedSortRecordCursorFactory);
+                Assert.assertTrue(encodedSortInner.hasIndependentFlyweights(0));
+                Assert.assertFalse(unwrapProgress(joinFactory).hasIndependentFlyweights(0));
 
                 final IntList crossIndex = new IntList();
                 crossIndex.add(1);
                 crossIndex.add(0);
-                final SelectedRecord selectedRecord = new SelectedRecord(crossIndex);
-                selectedRecord.of(tableRecord);
-                Assert.assertTrue(selectedRecord.hasIndependentFlyweights(0));
-                Assert.assertTrue(selectedRecord.hasIndependentFlyweights(1));
-                selectedRecord.of(virtualRecord);
-                Assert.assertFalse(selectedRecord.hasIndependentFlyweights(0));
-                Assert.assertTrue(selectedRecord.hasIndependentFlyweights(1));
+                final GenericRecordMetadata selMeta = new GenericRecordMetadata();
+                selMeta.add(new TableColumnMetadata("c1", ColumnType.STRING));
+                selMeta.add(new TableColumnMetadata("c0", ColumnType.VARCHAR));
+                final SelectedRecordCursorFactory selectedOverTable = new SelectedRecordCursorFactory(selMeta, crossIndex, tableInner);
+                Assert.assertTrue(selectedOverTable.hasIndependentFlyweights(0));
+                Assert.assertTrue(selectedOverTable.hasIndependentFlyweights(1));
+                Assert.assertFalse(selectedOverTable.hasIndependentFlyweights(-1));
+                Assert.assertFalse(selectedOverTable.hasIndependentFlyweights(2));
 
-                final ExtraNullColumnRecord extraNullRecord = new ExtraNullColumnRecord(2);
-                extraNullRecord.of(tableRecord);
-                Assert.assertTrue(extraNullRecord.hasIndependentFlyweights(0));
-                Assert.assertTrue(extraNullRecord.hasIndependentFlyweights(2));
-                extraNullRecord.of(virtualRecord);
-                Assert.assertTrue(extraNullRecord.hasIndependentFlyweights(0));
-                Assert.assertFalse(extraNullRecord.hasIndependentFlyweights(1));
-                Assert.assertTrue(extraNullRecord.hasIndependentFlyweights(2));
+                final SelectedRecordCursorFactory selectedOverVirtual = new SelectedRecordCursorFactory(selMeta, crossIndex, virtualInner);
+                Assert.assertFalse(selectedOverVirtual.hasIndependentFlyweights(0));
+                Assert.assertTrue(selectedOverVirtual.hasIndependentFlyweights(1));
 
-                final DelegatingRecord delegatingRecord = new DelegatingRecord();
-                delegatingRecord.of(tableRecord);
-                Assert.assertTrue(delegatingRecord.hasIndependentFlyweights(0));
-                delegatingRecord.of(virtualRecord);
-                Assert.assertTrue(delegatingRecord.hasIndependentFlyweights(0));
-                Assert.assertFalse(delegatingRecord.hasIndependentFlyweights(1));
-
-                // Direct VirtualRecord and VirtualFunctionRecord edge cases (unpositioned base, self/out-of-range alias).
-                final ObjList<Function> vrFunctions = new ObjList<>();
-                vrFunctions.add(new VarcharColumn(0));
-                vrFunctions.add(new StrColumn(1));
-                vrFunctions.add(Long256Column.newInstance(2));
-                vrFunctions.add(new StrFunction() {
-                    @Override
-                    public CharSequence getStrA(Record rec) {
-                        return "computed";
-                    }
-
-                    @Override
-                    public CharSequence getStrB(Record rec) {
-                        return "computed";
-                    }
-                });
-                final VirtualRecord unpositionedVr = new VirtualRecord(vrFunctions);
-                Assert.assertFalse(unpositionedVr.hasIndependentFlyweights(0));
-                Assert.assertFalse(unpositionedVr.hasIndependentFlyweights(3));
-                unpositionedVr.of(tableRecord);
-                Assert.assertTrue(unpositionedVr.hasIndependentFlyweights(0));
-                Assert.assertTrue(unpositionedVr.hasIndependentFlyweights(1));
-                Assert.assertTrue(unpositionedVr.hasIndependentFlyweights(2));
-                Assert.assertFalse(unpositionedVr.hasIndependentFlyweights(3));
-                unpositionedVr.of(defaultRecord);
-                Assert.assertFalse(unpositionedVr.hasIndependentFlyweights(0));
-
-                final ObjList<Function> vfrFunctions = new ObjList<>();
-                vfrFunctions.add(new VarcharColumn(5)); // base col 0
-                vfrFunctions.add(new VarcharColumn(0)); // virtual alias of col 0
-                vfrFunctions.add(new VarcharColumn(2)); // self-reference guard
-                vfrFunctions.add(new VarcharColumn(4)); // out-of-range virtual slot (functionCount=4 < 4 < reserved=5)
-                final VirtualFunctionRecord vfr = new VirtualFunctionRecord(vfrFunctions, 5);
-                Assert.assertFalse(vfr.hasIndependentFlyweights(0));
-                Assert.assertFalse(vfr.hasIndependentFlyweights(1));
-                Assert.assertFalse(vfr.hasIndependentFlyweights(2));
-                Assert.assertFalse(vfr.hasIndependentFlyweights(3));
-                vfr.of(tableRecord);
-                Assert.assertTrue(vfr.hasIndependentFlyweights(0));
-                Assert.assertTrue(vfr.hasIndependentFlyweights(1));
-                Assert.assertFalse(vfr.hasIndependentFlyweights(2));
-                Assert.assertFalse(vfr.hasIndependentFlyweights(3));
-                vfr.of(defaultRecord);
-                Assert.assertFalse(vfr.hasIndependentFlyweights(0));
-                Assert.assertFalse(vfr.hasIndependentFlyweights(1));
+                final GenericRecordMetadata extraMeta = new GenericRecordMetadata();
+                extraMeta.add(new TableColumnMetadata("v", ColumnType.VARCHAR));
+                extraMeta.add(new TableColumnMetadata("c", ColumnType.STRING));
+                extraMeta.add(new TableColumnMetadata("extra", ColumnType.VARCHAR));
+                final ExtraNullColumnCursorFactory extraOverVirtual = new ExtraNullColumnCursorFactory(extraMeta, 2, virtualInner);
+                Assert.assertTrue(extraOverVirtual.hasIndependentFlyweights(0));
+                Assert.assertFalse(extraOverVirtual.hasIndependentFlyweights(1));
+                Assert.assertTrue(extraOverVirtual.hasIndependentFlyweights(2));
+                Assert.assertFalse(extraOverVirtual.hasIndependentFlyweights(-1));
             }
 
-            // ShardedMapCursor and map record implementations directly.
-            final ArrayColumnTypes keyTypes = new ArrayColumnTypes().add(ColumnType.VARCHAR);
-            final ArrayColumnTypes valTypes = new ArrayColumnTypes().add(ColumnType.LONG);
-            try (
-                    Map shard0 = MapFactory.createUnorderedMap(configuration, keyTypes, valTypes);
-                    Map shard1 = MapFactory.createUnorderedMap(configuration, keyTypes, valTypes);
-                    ShardedMapCursor shardedCursor = new ShardedMapCursor()
-            ) {
-                MapKey k0 = shard0.withKey();
-                k0.putVarchar(new Utf8String("a"));
-                k0.createValue().putLong(0, 1);
-                MapKey k1 = shard1.withKey();
-                k1.putVarchar(new Utf8String("b"));
-                k1.createValue().putLong(0, 2);
-
-                final ObjList<Map> shards = new ObjList<>();
-                shards.add(shard0);
-                shards.add(shard1);
-                shardedCursor.of(shards);
-                Assert.assertTrue(shardedCursor.hasNext());
-                Assert.assertTrue(shardedCursor.getRecord().hasIndependentFlyweights(1));
-                shardedCursor.recordAt(shardedCursor.getRecordB(), shardedCursor.getRecord().getRowId());
-                Assert.assertTrue(shardedCursor.getRecordB().hasIndependentFlyweights(1));
+            final IntList matCols = new IntList();
+            matCols.add(0);
+            final IntList matTypes = new IntList();
+            matTypes.add(ColumnType.INT);
+            final RecordCursorFactory matBase = unwrapProgress(select("SELECT v, concat('k', id::string) c FROM t"));
+            try (SortKeyMaterializingRecordCursorFactory matOverVirtual = new SortKeyMaterializingRecordCursorFactory(
+                    configuration,
+                    matBase.getMetadata(),
+                    matBase,
+                    matCols,
+                    matTypes
+            )) {
+                Assert.assertTrue(matOverVirtual.hasIndependentFlyweights(0));
+                Assert.assertFalse(matOverVirtual.hasIndependentFlyweights(1));
             }
 
-            // OrderedMap (fixed-size and var-size) and Unordered4/8/Varchar maps directly.
-            final ArrayColumnTypes intKey = new ArrayColumnTypes().add(ColumnType.INT);
-            final ArrayColumnTypes longKey = new ArrayColumnTypes().add(ColumnType.LONG);
-            final ArrayColumnTypes varKey = new ArrayColumnTypes().add(ColumnType.VARCHAR).add(ColumnType.STRING);
-            try (
-                    Map orderedFixed = MapFactory.createOrderedMap(configuration, intKey, valTypes);
-                    Map orderedVar = MapFactory.createOrderedMap(configuration, varKey, valTypes);
-                    Map unordered4 = MapFactory.createUnorderedMap(configuration, intKey, valTypes);
-                    Map unordered8 = MapFactory.createUnorderedMap(configuration, longKey, valTypes)
-            ) {
-                MapKey k = orderedFixed.withKey();
-                k.putInt(1);
-                k.createValue().putLong(0, 1);
-                MapRecordCursor c = orderedFixed.getCursor();
-                Assert.assertTrue(c.hasNext());
-                Assert.assertTrue(c.getRecord().hasIndependentFlyweights(1));
-                Assert.assertTrue(c.getRecordB().hasIndependentFlyweights(1));
+            final GenericRecordMetadata vrMeta = new GenericRecordMetadata();
+            for (int i = 0; i < 8; i++) {
+                vrMeta.add(new TableColumnMetadata("c" + i, ColumnType.VARCHAR));
+            }
+            final ObjList<Function> vrFunctions = new ObjList<>();
+            vrFunctions.add(new VarcharColumn(9)); // base col 0
+            vrFunctions.add(new VarcharColumn(0)); // virtual alias -> col 0
+            vrFunctions.add(new VarcharColumn(2)); // self-cycle
+            vrFunctions.add(new VarcharColumn(4)); // 2-hop cycle: 3 -> 4 -> 3
+            vrFunctions.add(new VarcharColumn(3));
+            vrFunctions.add(new VarcharColumn(8)); // out-of-range virtual slot
+            vrFunctions.add(new VarcharColumn(-1)); // negative index
+            vrFunctions.add(new VarcharFunctionMemoizer(new VarcharColumn(9))); // memoized pass-through
+            final PriorityMetadata priorityMeta = new PriorityMetadata(9, vrMeta);
+            try (RecordCursorFactory tableFactory = select("SELECT v, s, l FROM t")) {
+                final VirtualRecordCursorFactory vrOverTable = new VirtualRecordCursorFactory(vrMeta, priorityMeta, vrFunctions, unwrapProgress(tableFactory), 9);
+                Assert.assertTrue(vrOverTable.hasIndependentFlyweights(0));
+                Assert.assertTrue(vrOverTable.hasIndependentFlyweights(1));
+                for (int col = 2; col < 8; col++) {
+                    Assert.assertFalse("col " + col, vrOverTable.hasIndependentFlyweights(col));
+                }
+                Assert.assertFalse(vrOverTable.hasIndependentFlyweights(-1));
+                Assert.assertFalse(vrOverTable.hasIndependentFlyweights(8));
 
-                k = orderedVar.withKey();
-                k.putVarchar(new Utf8String("a"));
-                k.putStr("b");
-                k.createValue().putLong(0, 1);
-                c = orderedVar.getCursor();
-                Assert.assertTrue(c.hasNext());
-                Assert.assertTrue(c.getRecord().hasIndependentFlyweights(1));
-                Assert.assertTrue(c.getRecordB().hasIndependentFlyweights(2));
-
-                k = unordered4.withKey();
-                k.putInt(1);
-                k.createValue().putLong(0, 1);
-                c = unordered4.getCursor();
-                Assert.assertTrue(c.hasNext());
-                Assert.assertTrue(c.getRecord().hasIndependentFlyweights(1));
-                Assert.assertTrue(c.getRecordB().hasIndependentFlyweights(1));
-
-                k = unordered8.withKey();
-                k.putLong(1);
-                k.createValue().putLong(0, 1);
-                c = unordered8.getCursor();
-                Assert.assertTrue(c.hasNext());
-                Assert.assertTrue(c.getRecord().hasIndependentFlyweights(1));
-                Assert.assertTrue(c.getRecordB().hasIndependentFlyweights(1));
+                final VirtualRecordCursorFactory vrOverDefault = new VirtualRecordCursorFactory(vrMeta, priorityMeta, vrFunctions, defaultFactory, 9);
+                Assert.assertFalse(vrOverDefault.hasIndependentFlyweights(0));
+                Assert.assertFalse(vrOverDefault.hasIndependentFlyweights(1));
             }
 
-            // Vectorized Rosti GROUP BY.
             execute("CREATE TABLE rv (id INT, x LONG)");
             execute("INSERT INTO rv VALUES (1, 10), (2, 20), (1, 30)");
-            try (
-                    RecordCursorFactory rostiFactory = select("SELECT id, sum(x) s FROM rv GROUP BY id");
-                    RecordCursor rostiCursor = rostiFactory.getCursor(sqlExecutionContext)
-            ) {
-                Assert.assertTrue(rostiCursor.hasNext());
-                Assert.assertTrue(rostiCursor.getRecord().hasIndependentFlyweights(0));
+            try (RecordCursorFactory rostiFactory = select("SELECT id, sum(x) s FROM rv GROUP BY id")) {
+                final RecordCursorFactory inner = unwrapProgress(rostiFactory);
+                Assert.assertTrue(inner instanceof io.questdb.griffin.engine.groupby.vect.GroupByRecordCursorFactory);
+                Assert.assertTrue(inner.hasIndependentFlyweights(0));
             }
 
             node1.setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED, false);
+            try (RecordCursorFactory fullWinFactory = select("SELECT s, dense_rank() OVER (ORDER BY s) r FROM (SELECT concat('k', id::string) s FROM t)")) {
+                final RecordCursorFactory inner = unwrapProgress(fullWinFactory);
+                Assert.assertTrue(inner instanceof CachedWindowRecordCursorFactory);
+                Assert.assertTrue(inner.hasIndependentFlyweights(0));
+            }
+            node1.setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED, true);
+
+            node1.setProperty(PropertyKey.CAIRO_SQL_ORDER_BY_SORT_ENABLED, false);
+            try (RecordCursorFactory sortedFactory = select("SELECT v FROM (SELECT v FROM t UNION ALL SELECT v FROM t WHERE id < 0) ORDER BY v")) {
+                final RecordCursorFactory inner = unwrapProgress(sortedFactory);
+                Assert.assertTrue(inner instanceof SortedRecordCursorFactory);
+                Assert.assertTrue(inner.hasIndependentFlyweights(0));
+            }
+            node1.setProperty(PropertyKey.CAIRO_SQL_ORDER_BY_SORT_ENABLED, true);
+
             try (
-                    RecordCursorFactory fullWinFactory = select("SELECT s, dense_rank() OVER (ORDER BY s) r FROM (SELECT concat('k', id::string) s FROM t)");
-                    RecordCursor fullWinCursor = fullWinFactory.getCursor(sqlExecutionContext)
+                    RecordCursorFactory asyncFilterFactory = select("SELECT * FROM t WHERE v = 'abcdef_1'");
+                    RecordCursorFactory asyncJitFactory = select("SELECT * FROM t WHERE id = 1")
             ) {
-                Assert.assertTrue(fullWinCursor.hasNext());
-                Assert.assertTrue(fullWinCursor.getRecord().hasIndependentFlyweights(0));
+                final RecordCursorFactory asyncFilterInner = unwrapProgress(asyncFilterFactory);
+                final RecordCursorFactory asyncJitInner = unwrapProgress(asyncJitFactory);
+                Assert.assertTrue(asyncFilterInner instanceof AsyncFilteredRecordCursorFactory);
+                Assert.assertTrue(asyncFilterInner.hasIndependentFlyweights(0));
+                Assert.assertTrue(asyncJitInner instanceof AsyncJitFilteredRecordCursorFactory);
+                Assert.assertTrue(asyncJitInner.hasIndependentFlyweights(0));
             }
 
-            final StringSink strSrc = new StringSink();
-            strSrc.put("alpha");
-            final StringSink strDst = new StringSink();
-            Assert.assertSame(strSrc, RecordComparatorCompiler.copyStr(strSrc, strDst, true));
-            Assert.assertEquals(0, strDst.length());
-            Assert.assertSame(strDst, RecordComparatorCompiler.copyStr(strSrc, strDst, false));
-            TestUtils.assertEquals("alpha", strDst);
-            Assert.assertNull(RecordComparatorCompiler.copyStr(null, strDst, false));
-            Assert.assertNull(RecordComparatorCompiler.copyStr(null, strDst, true));
+            node1.setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_ENABLED, false);
+            try (RecordCursorFactory serialGroupByFactory = select("SELECT v, first(v) fv FROM (SELECT v FROM t UNION ALL SELECT v FROM t WHERE id < 0) GROUP BY v")) {
+                final RecordCursorFactory inner = unwrapProgress(serialGroupByFactory);
+                Assert.assertTrue(inner instanceof GroupByRecordCursorFactory);
+                Assert.assertTrue(inner.hasIndependentFlyweights(0));
+                Assert.assertFalse(inner.hasIndependentFlyweights(1));
+                Assert.assertFalse(inner.hasIndependentFlyweights(-1));
+                Assert.assertFalse(inner.hasIndependentFlyweights(2));
+            }
+            node1.setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_ENABLED, true);
 
-            final Utf8String varcharSrc = new Utf8String("beta_long_prefix");
-            final Utf8StringSink varcharDst = new Utf8StringSink();
-            Assert.assertSame(varcharSrc, RecordComparatorCompiler.copyVarchar(varcharSrc, varcharDst, true));
-            Assert.assertEquals(0, varcharDst.size());
-            Assert.assertSame(varcharDst, RecordComparatorCompiler.copyVarchar(varcharSrc, varcharDst, false));
-            TestUtils.assertEquals("beta_long_prefix", varcharDst);
-            Assert.assertNull(RecordComparatorCompiler.copyVarchar(null, varcharDst, false));
-            Assert.assertNull(RecordComparatorCompiler.copyVarchar(null, varcharDst, true));
+            // Predicate on aggregate stays above GroupBy, yielding FilteredRecordCursorFactory.
+            try (RecordCursorFactory filterOverGroupBy = select("SELECT v, fv FROM (SELECT v, first(v) fv FROM t GROUP BY v) WHERE fv = 'abcdef_1'")) {
+                final RecordCursorFactory inner = unwrapProgress(filterOverGroupBy);
+                Assert.assertTrue(inner instanceof FilteredRecordCursorFactory);
+                Assert.assertTrue(inner.hasIndependentFlyweights(0));
+                Assert.assertFalse(inner.hasIndependentFlyweights(1));
+            }
 
-            final Long256Impl l256Src = new Long256Impl();
-            l256Src.setAll(1, 2, 3, 4);
-            final Long256Impl l256Dst = new Long256Impl();
-            Assert.assertSame(l256Src, RecordComparatorCompiler.copyLong256(l256Src, l256Dst, true));
-            Assert.assertEquals(0, l256Dst.getLong0());
-            Assert.assertSame(l256Dst, RecordComparatorCompiler.copyLong256(l256Src, l256Dst, false));
-            Assert.assertEquals(l256Src, l256Dst);
+            try (
+                    Path parquetPath = new Path().of("t_indep.parquet");
+                    ReadParquetPageFrameRecordCursorFactory parquetFactory = new ReadParquetPageFrameRecordCursorFactory(parquetPath, vrMeta)
+            ) {
+                Assert.assertTrue(parquetFactory.hasIndependentFlyweights(0));
+            }
+        });
+    }
+
+    @Test
+    public void testWindowAndTopKComparatorPaths() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (id INT, ts TIMESTAMP, v VARCHAR) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    (1, '2026-12-01T00:00:01.000000Z', 'abcdef_1'),
+                    (2, '2026-12-01T00:00:02.000000Z', 'abcdef_2')
+                    """);
+
+            node1.setProperty(PropertyKey.CAIRO_SQL_ORDER_BY_SORT_ENABLED, false);
+            assertQuery("SELECT v FROM t ORDER BY v LIMIT 1")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Async Top K")
+                    .returns("""
+                            v
+                            abcdef_1
+                            """);
+            node1.setProperty(PropertyKey.CAIRO_SQL_ORDER_BY_SORT_ENABLED, true);
+
+            assertQuery("SELECT id, rank() OVER (ORDER BY ts) r, rank() OVER (PARTITION BY id ORDER BY ts) pr FROM t")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            id\tr\tpr
+                            1\t1\t1
+                            2\t2\t1
+                            """);
+            assertQuery("SELECT id, v, percent_rank() OVER (PARTITION BY id ORDER BY v) pr, cume_dist() OVER (PARTITION BY id ORDER BY v) cd FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tv\tpr\tcd
+                            1\tabcdef_1\t0.0\t1.0
+                            2\tabcdef_2\t0.0\t1.0
+                            """);
+            assertQuery("""
+                    SELECT v, rank() OVER (ORDER BY v) r
+                    FROM (SELECT v FROM t UNION ALL SELECT v FROM t WHERE id < 0)
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("CachedWindow\n")
+                    .returns("""
+                            v\tr
+                            abcdef_1\t1
+                            abcdef_2\t2
+                            """);
+            assertQuery("SELECT id, rank() OVER (ORDER BY ts) r1, dense_rank() OVER (ORDER BY v) r2 FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("CachedWindowLight")
+                    .returns("""
+                            id\tr1\tr2
+                            1\t1\t1
+                            2\t2\t2
+                            """);
         });
     }
 
@@ -340,12 +681,26 @@ public class RecordComparatorFlyweightAliasingTest extends AbstractCairoTest {
             meta.add(new TableColumnMetadata("s_shared", ColumnType.STRING));
             meta.add(new TableColumnMetadata("l_ind", ColumnType.LONG256));
             meta.add(new TableColumnMetadata("l_shared", ColumnType.LONG256));
+            meta.add(new TableColumnMetadata("sym_dyn", ColumnType.SYMBOL, IndexType.NONE, 0, false, null));
 
             final IntList keyCols = new IntList();
-            for (int i = 1; i <= 6; i++) {
+            for (int i = 1; i <= 7; i++) {
                 keyCols.add(i);
             }
-            final RecordComparator comparator = new RecordComparatorCompiler(new BytecodeAssembler()).newInstance(meta, keyCols);
+            final int[] checkedCols = new int[7];
+            final RecordComparator comparator = new RecordComparatorCompiler(new BytecodeAssembler()).newInstance(
+                    meta,
+                    keyCols,
+                    col -> {
+                        checkedCols[col]++;
+                        return (col % 2) == 0;
+                    }
+            );
+            // The compiler checks STRING/VARCHAR/LONG256 once at compile time (dynamic SYMBOL always copies without consulting the predicate).
+            for (int i = 0; i < 6; i++) {
+                Assert.assertEquals("col " + i, 1, checkedCols[i]);
+            }
+            Assert.assertEquals(0, checkedCols[6]);
 
             final Utf8StringSink vIndLeft = new Utf8StringSink();
             vIndLeft.put("same_v");
@@ -362,7 +717,9 @@ public class RecordComparatorFlyweightAliasingTest extends AbstractCairoTest {
             final Long256Impl lSharedBuf = new Long256Impl();
             lSharedBuf.setAll(10, 0, 0, 0);
 
-            final int[] checkedCols = new int[6];
+            final StringSink symSharedBuf = new StringSink();
+            symSharedBuf.put("alpha_sym");
+
             final Record left = new Record() {
                 @Override
                 public Long256 getLong256A(int col) {
@@ -375,14 +732,13 @@ public class RecordComparatorFlyweightAliasingTest extends AbstractCairoTest {
                 }
 
                 @Override
-                public Utf8Sequence getVarcharA(int col) {
-                    return col == 0 ? vIndLeft : vSharedBuf;
+                public CharSequence getSymA(int col) {
+                    return symSharedBuf;
                 }
 
                 @Override
-                public boolean hasIndependentFlyweights(int col) {
-                    checkedCols[col]++;
-                    return (col % 2) == 0;
+                public Utf8Sequence getVarcharA(int col) {
+                    return col == 0 ? vIndLeft : vSharedBuf;
                 }
             };
 
@@ -392,13 +748,15 @@ public class RecordComparatorFlyweightAliasingTest extends AbstractCairoTest {
             }
 
             // Overwrite the shared buffers (simulating recordB overwriting function sinks) while
-            // keeping the independent buffers untouched: copied shared keys must retain "alpha_*"
-            // / 10, while independent keys were held by reference without copying.
+            // keeping the independent buffers untouched: copied shared keys and dynamic SYMBOL must
+            // retain "alpha_*" / 10, while the comparator holds independent keys by reference without copying.
             vSharedBuf.clear();
             vSharedBuf.put("omega_v");
             sSharedBuf.clear();
             sSharedBuf.put("omega_s");
             lSharedBuf.setAll(20, 0, 0, 0);
+            symSharedBuf.clear();
+            symSharedBuf.put("omega_sym");
 
             final Utf8String vIndRight = new Utf8String("same_v");
             final String sIndRight = "same_s";
@@ -414,6 +772,11 @@ public class RecordComparatorFlyweightAliasingTest extends AbstractCairoTest {
                 @Override
                 public CharSequence getStrB(int col) {
                     return col == 2 ? sIndRight : sSharedBuf;
+                }
+
+                @Override
+                public CharSequence getSymB(int col) {
+                    return symSharedBuf;
                 }
 
                 @Override
@@ -438,11 +801,16 @@ public class RecordComparatorFlyweightAliasingTest extends AbstractCairoTest {
             sSharedBuf.put("alpha_s");
             Assert.assertTrue(comparator.compare(right) < 0);
 
-            // When all keys match, compare returns 0.
+            // When l_shared also matches (10), copied sym_dyn compares "alpha_sym" < "omega_sym".
             lSharedBuf.setAll(10, 0, 0, 0);
+            Assert.assertTrue(comparator.compare(right) < 0);
+
+            // When all keys match, compare returns 0.
+            symSharedBuf.clear();
+            symSharedBuf.put("alpha_sym");
             Assert.assertEquals(0, comparator.compare(right));
 
-            // Prove v_ind, s_ind, and l_ind were NOT copied: mutating them in place changes
+            // Prove setLeft() did not copy v_ind, s_ind, or l_ind: mutating them in place changes
             // the comparator's cached left keys.
             lIndLeft.setAll(9, 0, 0, 0);
             Assert.assertTrue(comparator.compare(right) > 0);
@@ -457,6 +825,16 @@ public class RecordComparatorFlyweightAliasingTest extends AbstractCairoTest {
             vIndLeft.clear();
             vIndLeft.put("zzzz_v");
             Assert.assertTrue(comparator.compare(right) > 0);
+
+            // 2-arg newInstance/compile fail closed and copy every flyweight column.
+            final RecordComparatorCompiler failClosedCompiler = new RecordComparatorCompiler(new BytecodeAssembler());
+            final RecordComparator failClosedComp = failClosedCompiler.newInstance(meta, keyCols);
+            vIndLeft.clear();
+            vIndLeft.put("alpha_v");
+            failClosedComp.setLeft(left);
+            vIndLeft.clear();
+            vIndLeft.put("zzzz_v");
+            Assert.assertTrue(failClosedComp.compare(right) < 0);
         });
     }
 
@@ -923,6 +1301,10 @@ public class RecordComparatorFlyweightAliasingTest extends AbstractCairoTest {
                             k5\t2\t5\t5
                             """);
         });
+    }
+
+    private static RecordCursorFactory unwrapProgress(RecordCursorFactory factory) {
+        return factory instanceof QueryProgress ? factory.getBaseFactory() : factory;
     }
 
     private void assertStringAliasOrdering() throws Exception {

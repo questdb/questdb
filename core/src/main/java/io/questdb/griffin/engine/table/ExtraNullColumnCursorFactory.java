@@ -188,6 +188,11 @@ public final class ExtraNullColumnCursorFactory extends AbstractRecordCursorFact
     }
 
     @Override
+    public boolean hasIndependentFlyweights(int columnIndex) {
+        return columnIndex >= columnSplit || (columnIndex >= 0 && base.hasIndependentFlyweights(columnIndex));
+    }
+
+    @Override
     public boolean implementsLimit() {
         return base.implementsLimit();
     }

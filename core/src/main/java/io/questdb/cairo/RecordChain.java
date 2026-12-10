@@ -713,11 +713,6 @@ public class RecordChain implements Closeable, RecordCursor, RecordSinkSPI, Wind
             return TableUtils.NULL_LEN;
         }
 
-        @Override
-        public boolean hasIndependentFlyweights(int col) {
-            return true;
-        }
-
         private BorrowedArray array(int columnIndex) {
             if (arrays.getQuiet(columnIndex) == null) {
                 arrays.extendAndSet(columnIndex, new BorrowedArray());

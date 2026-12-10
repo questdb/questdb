@@ -827,11 +827,6 @@ public class PageFrameMemoryRecord implements Record, StableStringSource, QuietC
         return TableUtils.NULL_LEN; // Column top.
     }
 
-    @Override
-    public boolean hasIndependentFlyweights(int col) {
-        return true;
-    }
-
     // Note: this method doesn't break caching in PageFrameMemoryPool
     // as the method assumes that the record can't be used once
     // the frame memory is switched to another frame.

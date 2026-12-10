@@ -81,6 +81,11 @@ public class SortKeyMaterializingRecordCursorFactory extends AbstractRecordCurso
         return base.getScanDirection();
     }
 
+    @Override
+    public boolean hasIndependentFlyweights(int columnIndex) {
+        return base.hasIndependentFlyweights(columnIndex);
+    }
+
     // The metadata is the one of the sort above, which may mark another column as the timestamp than the base does.
     @Override
     public boolean hasTableScanTimestamp() {

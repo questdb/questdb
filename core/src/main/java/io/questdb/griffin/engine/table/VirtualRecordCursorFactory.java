@@ -152,6 +152,27 @@ public class VirtualRecordCursorFactory extends AbstractRecordCursorFactory {
         return base.getScanDirection();
     }
 
+    @Override
+    public boolean hasIndependentFlyweights(int columnIndex) {
+        final int n = functions.size();
+        final int reserved = priorityMetadata.getVirtualColumnReservedSlots();
+        int col = columnIndex;
+        for (int steps = 0; steps < n; steps++) {
+            if (col < 0 || col >= n) {
+                return false;
+            }
+            if (!(functions.getQuick(col) instanceof ColumnFunction cf)) {
+                return false;
+            }
+            final int idx = cf.getColumnIndex();
+            if (idx >= reserved) {
+                return base.hasIndependentFlyweights(idx - reserved);
+            }
+            col = idx;
+        }
+        return false;
+    }
+
     // The timestamp must be a column reference to the base's own timestamp, as translateOrderByColumnToBase() resolves
     // it; a function of the timestamp computes another value.
     @Override

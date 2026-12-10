@@ -429,6 +429,7 @@ import org.jetbrains.annotations.TestOnly;
 import java.io.Closeable;
 import java.util.ArrayDeque;
 import java.util.Arrays;
+import java.util.function.IntPredicate;
 
 import static io.questdb.cairo.ColumnType.*;
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.*;
@@ -10403,7 +10404,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     configuration,
                                     orderedMetadata,
                                     recordCursorFactory,
-                                    recordComparatorCompiler.newInstance(metadata, listColumnFilterA),
+                                    recordComparatorCompiler.newInstance(metadata, listColumnFilterA, recordCursorFactory::hasIndependentFlyweights),
                                     loFunc,
                                     hiFunc,
                                     getLimitPosition(model),
@@ -10469,7 +10470,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         // bolt-on), so not nulling would let the outer catch
                         // double-free. Risky-arg calls run before the null so
                         // the outer catch still owns it on their failure.
-                        final RecordComparator sortLightComparator = recordComparatorCompiler.newInstance(metadata, listColumnFilterA);
+                        final RecordComparator sortLightComparator = recordComparatorCompiler.newInstance(
+                                metadata,
+                                listColumnFilterA,
+                                recordCursorFactory::hasIndependentFlyweights
+                        );
                         final ListColumnFilter sortLightFilterCopy = listColumnFilterA.copy();
                         final RecordCursorFactory sortBaseForSort = recordCursorFactory;
                         recordCursorFactory = null;
@@ -10521,7 +10526,13 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 // double-free. Risky-arg calls run before the null so the
                 // outer catch still owns base on their failure.
                 final RecordSink fullSortSink = RecordSinkFactory.getInstance(configuration, asm, orderedMetadata, entityColumnFilter);
-                final RecordComparator fullSortComparator = recordComparatorCompiler.newInstance(metadata, listColumnFilterA);
+                final RecordComparator fullSortComparator = recordComparatorCompiler.newInstance(
+                        metadata,
+                        listColumnFilterA,
+                        listColumnFilterA.size() == 1
+                                ? RecordComparatorCompiler.ALL_INDEPENDENT
+                                : recordCursorFactory::hasIndependentFlyweights
+                );
                 final ListColumnFilter fullSortFilterCopy = listColumnFilterA.copy();
                 final long fullSortValueMaxBytes = sortValueMaxBytes(recordCursorFactory);
                 final RecordCursorFactory baseForFullSort = recordCursorFactory;
@@ -13641,6 +13652,16 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             final boolean isGroupingCachedWindows = !executionContext.isLiveViewCompile();
             final ObjList<WindowFunction> cachedWindowSpecFunctions = isGroupingCachedWindows ? new ObjList<>() : null;
             final ObjList<WindowMapSpec> cachedWindowMapSpecs = isGroupingCachedWindows ? new ObjList<>() : null;
+            final boolean isLightPossible = configuration.isSqlWindowCachedLightEnabled()
+                    && base.recordCursorSupportsRandomAccess()
+                    && configuration.isSqlOrderBySortEnabled();
+            final RecordCursorFactory windowBase = base;
+            final IntPredicate windowIsIndependentColumn = isLightPossible
+                    ? c -> {
+                        assert c >= 0 && c < columnIndexes.size() && columnIndexes.getQuick(c) >= 0;
+                        return windowBase.hasIndependentFlyweights(columnIndexes.getQuick(c));
+                    }
+                    : RecordComparatorCompiler.ALL_INDEPENDENT;
             for (int i = 0; i < columnCount; i++) {
                 final QueryColumn qc = columns.getQuick(i);
                 if (qc.isWindowExpression()) {
@@ -13807,7 +13828,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                             // Pass the pass1 traversal directions (flipped above for BACKWARD-pass1
                             // functions), so order-direction-sensitive functions (the SUBSAMPLE
                             // downsampling family) can validate how their pass1 will traverse.
-                            windowFunction.initRecordComparator(this, chainMetadata, chainTypes, order, ac.getOrderBy(), directions);
+                            windowFunction.initRecordComparator(this, chainMetadata, chainTypes, order, ac.getOrderBy(), directions, windowIsIndependentColumn);
                         } else {
                             if (naturalOrderFunctions == null) {
                                 naturalOrderFunctions = new ObjList<>();
@@ -13815,7 +13836,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                             naturalOrderFunctions.add(windowFunction);
                             windowFunctionOwned = false;
                             if (osz > 0) {
-                                windowFunction.initRecordComparator(this, chainMetadata, chainTypes, null, ac.getOrderBy(), ac.getOrderByDirection());
+                                windowFunction.initRecordComparator(this, chainMetadata, chainTypes, null, ac.getOrderBy(), ac.getOrderByDirection(), windowIsIndependentColumn);
                             }
                         }
 
@@ -13871,7 +13892,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 final boolean isEncodedEligible = isSortEnabled && SortKeyEncoder.isSupported(chainMetadata, e.key);
                 final RecordComparator comparator = isEncodedEligible
                         ? null
-                        : recordComparatorCompiler.newInstance(chainMetadata, e.key);
+                        : recordComparatorCompiler.newInstance(chainMetadata, e.key, RecordComparatorCompiler.ALL_INDEPENDENT);
                 windowComparators.add(comparator);
                 functionGroups.add(e.value);
                 keys.add(e.key);

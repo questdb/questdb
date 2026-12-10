@@ -60,6 +60,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.RecordComparator;
 import io.questdb.griffin.engine.functions.LongFunction;
+import io.questdb.griffin.engine.orderby.RecordComparatorCompiler;
 import io.questdb.griffin.engine.orderby.SortKeyEncoder;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.engine.window.WindowFunction;
@@ -72,6 +73,8 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.Nullable;
+
+import java.util.function.IntPredicate;
 
 public class RankFunctionFactory extends AbstractWindowFunctionFactory {
 
@@ -194,6 +197,17 @@ public class RankFunctionFactory extends AbstractWindowFunctionFactory {
                                          IntList orderIndices,
                                          ObjList<ExpressionNode> orderBy,
                                          IntList orderByDirection) throws SqlException {
+            initRecordComparator(sqlGenerator, metadata, chainTypes, orderIndices, orderBy, orderByDirection, RecordComparatorCompiler.NONE_INDEPENDENT);
+        }
+
+        @Override
+        public void initRecordComparator(SqlCodeGenerator sqlGenerator,
+                                         RecordMetadata metadata,
+                                         ArrayColumnTypes chainTypes,
+                                         IntList orderIndices,
+                                         ObjList<ExpressionNode> orderBy,
+                                         IntList orderByDirection,
+                                         IntPredicate isIndependentColumn) throws SqlException {
             if (chainTypes.getColumnCount() == 0) {
                 ListColumnFilter listColumnFilter = sqlGenerator.getIndexColumnFilter();
                 listColumnFilter.clear();
@@ -233,7 +247,7 @@ public class RankFunctionFactory extends AbstractWindowFunctionFactory {
                 if (orderIndices == null) {
                     orderIndices = sqlGenerator.toOrderIndices(metadata, orderBy, orderByDirection);
                 }
-                this.recordComparator = sqlGenerator.getRecordComparatorCompiler().newInstance(metadata, orderIndices);
+                this.recordComparator = sqlGenerator.getRecordComparatorCompiler().newInstance(metadata, orderIndices, isIndependentColumn);
                 this.rankMaps = SortKeyEncoder.createRankMaps(metadata, orderIndices);
             }
         }
@@ -639,6 +653,17 @@ public class RankFunctionFactory extends AbstractWindowFunctionFactory {
                                          IntList orderIndices,
                                          ObjList<ExpressionNode> orderBy,
                                          IntList orderByDirection) throws SqlException {
+            initRecordComparator(sqlGenerator, metadata, chainTypes, orderIndices, orderBy, orderByDirection, RecordComparatorCompiler.NONE_INDEPENDENT);
+        }
+
+        @Override
+        public void initRecordComparator(SqlCodeGenerator sqlGenerator,
+                                         RecordMetadata metadata,
+                                         ArrayColumnTypes chainTypes,
+                                         IntList orderIndices,
+                                         ObjList<ExpressionNode> orderBy,
+                                         IntList orderByDirection,
+                                         IntPredicate isIndependentColumn) throws SqlException {
             if (orderIndices == null) {
                 orderIndices = sqlGenerator.toOrderIndices(metadata, orderBy, orderByDirection);
             }
@@ -700,7 +725,7 @@ public class RankFunctionFactory extends AbstractWindowFunctionFactory {
 
                 chainTypeIndex = orderByCount;
                 recordValueSink = RecordValueSinkFactory.getInstance(sqlGenerator.getAsm(), metadata, listColumnFilter);
-                this.recordComparator = sqlGenerator.getRecordComparatorCompiler().newInstance(orderByMetadata, compactOrderIndices);
+                this.recordComparator = sqlGenerator.getRecordComparatorCompiler().newInstance(orderByMetadata, compactOrderIndices, RecordComparatorCompiler.ALL_INDEPENDENT);
                 this.rankMaps = SortKeyEncoder.createRankMaps(orderByMetadata, compactOrderIndices);
                 if (liveView) {
                     // Capture the chain-prefix types (the compacted ORDER BY columns) before the
@@ -740,7 +765,7 @@ public class RankFunctionFactory extends AbstractWindowFunctionFactory {
                         false,
                         false
                 );
-                this.recordComparator = sqlGenerator.getRecordComparatorCompiler().newInstance(metadata, orderIndices);
+                this.recordComparator = sqlGenerator.getRecordComparatorCompiler().newInstance(metadata, orderIndices, isIndependentColumn);
                 this.rankMaps = SortKeyEncoder.createRankMaps(metadata, orderIndices);
             }
         }

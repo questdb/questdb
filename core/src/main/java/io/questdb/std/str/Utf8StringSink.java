@@ -127,11 +127,22 @@ public class Utf8StringSink implements MutableUtf8Sink {
         if (us != null) {
             ascii &= us.isAscii();
             int s = us.size();
-            checkCapacity(s);
-            for (int i = 0; i < s; i++) {
-                buffer[pos + i] = us.byteAt(i);
+            if (s > 0) {
+                checkCapacity(s);
+                if (us.getClass() == Utf8StringSink.class) {
+                    System.arraycopy(((Utf8StringSink) us).buffer, 0, buffer, pos, s);
+                } else {
+                    final long ptr = us.ptr();
+                    if (ptr != -1) {
+                        Unsafe.copyMemory(null, ptr, buffer, Unsafe.BYTE_OFFSET + pos, s);
+                    } else {
+                        for (int i = 0; i < s; i++) {
+                            buffer[pos + i] = us.byteAt(i);
+                        }
+                    }
+                }
+                pos += s;
             }
-            pos += s;
         }
         return this;
     }

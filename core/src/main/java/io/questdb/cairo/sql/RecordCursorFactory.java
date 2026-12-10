@@ -291,6 +291,21 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
     }
 
     /**
+     * Returns {@code true} when getters on another {@link Record} instance (such as {@code recordB})
+     * over the same cursor cannot overwrite the flyweights that {@link Record#getStrA(int)},
+     * {@link Record#getVarcharA(int)}, and {@link Record#getLong256A(int)} return for
+     * {@code columnIndex}, and no other column getter on the same record shares that flyweight.
+     * <p>
+     * Fail-closed: defaults to {@code false} so unknown factories never skip left-flyweight copies
+     * in {@link io.questdb.griffin.engine.orderby.RecordComparatorCompiler}. Dynamic {@code SYMBOL}
+     * columns always copy regardless of this flag because cursors share one symbol table across
+     * {@code recordA} and {@code recordB}.
+     */
+    default boolean hasIndependentFlyweights(int columnIndex) {
+        return false;
+    }
+
+    /**
      * Returns true if this factory handles {@code limit(M, N)} clause.
      * If true, then a separate limit cursor factory is not needed (and could actually cause problem
      * by re-applying limit logic).

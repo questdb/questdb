@@ -307,11 +307,6 @@ final class Unordered8MapRecord implements MapRecord {
     }
 
     @Override
-    public boolean hasIndependentFlyweights(int col) {
-        return true;
-    }
-
-    @Override
     public long keyHashCode() {
         return Hash.hashLong64(Unsafe.getLong(startAddress));
     }
