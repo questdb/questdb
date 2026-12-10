@@ -493,9 +493,60 @@ public class TableWriterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testActivityStampSearchesPartitionsOnlyBelowNewestDay() throws Exception {
+        // A commit into the newest logical partition finds the end of its floor range at the end of the partition list.
+        // Only a commit below a newer partition, here into the live day below a future-dated day, searches the list.
+        assertMemoryLeak(() -> {
+            final long liveDay = MicrosTimestampDriver.floor("2024-01-02");
+            final long firstCommitMicros = liveDay + 12 * Micros.HOUR_MICROS;
+            setCurrentMicros(firstCommitMicros);
+            try {
+                execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                final TableToken token = engine.verifyTableName("t");
+                try (TableWriter writer = getWriter(token)) {
+                    final long floorRangeSearches = writer.getFloorRangeSearchCount();
+                    appendRow(writer, "2024-01-02T01:00:00.000000Z", 1);
+                    appendRow(writer, "2024-01-07T00:00:00.000000Z", 2);
+                    writer.commit();
+                    assertActivityStamp(token, firstCommitMicros);
+                    Assert.assertEquals(floorRangeSearches, writer.getFloorRangeSearchCount());
+
+                    final long newestDayCommitMicros = firstCommitMicros + Micros.SECOND_MICROS;
+                    setCurrentMicros(newestDayCommitMicros);
+                    appendRow(writer, "2024-01-07T01:00:00.000000Z", 3);
+                    writer.commit();
+                    assertActivityStamp(token, newestDayCommitMicros);
+                    Assert.assertEquals(floorRangeSearches, writer.getFloorRangeSearchCount());
+
+                    final long liveDayCommitMicros = newestDayCommitMicros + Micros.SECOND_MICROS;
+                    setCurrentMicros(liveDayCommitMicros);
+                    appendRow(writer, "2024-01-02T02:00:00.000000Z", 4);
+                    writer.commit();
+                    assertActivityStamp(token, liveDayCommitMicros);
+                    Assert.assertEquals(floorRangeSearches + 1, writer.getFloorRangeSearchCount());
+                }
+                assertQuery("t")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                x\tts
+                                1\t2024-01-02T01:00:00.000000Z
+                                4\t2024-01-02T02:00:00.000000Z
+                                2\t2024-01-07T00:00:00.000000Z
+                                3\t2024-01-07T01:00:00.000000Z
+                                """);
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testActivityStampStaysInsideTheStampedSecond() throws Exception {
         // The stamp holds whole seconds, rounded up. A live commit later in the stamped second, or exactly at its end,
-        // leaves it as it is; the first commit past it moves it to the next second.
+        // leaves it as it is and skips working out the live range; the first commit past it works it out and moves
+        // the stamp to the next second.
         assertMemoryLeak(() -> {
             final long liveDay = MicrosTimestampDriver.floor("2024-01-02");
             final long firstCommit = liveDay + 12 * Micros.HOUR_MICROS + 200 * Micros.MILLI_MICROS;
@@ -508,20 +559,24 @@ public class TableWriterTest extends AbstractCairoTest {
                 assertActivityStamp(token, stampedSecond);
 
                 try (TableWriter writer = getWriter(token)) {
+                    final long liveRangeChecks = writer.getLiveRangeCheckCount();
                     setCurrentMicros(firstCommit + 300 * Micros.MILLI_MICROS);
                     appendRow(writer, "2024-01-02T02:00:00.000000Z", 3);
                     writer.commit();
                     assertActivityStamp(token, stampedSecond);
+                    Assert.assertEquals(liveRangeChecks, writer.getLiveRangeCheckCount());
 
                     setCurrentMicros(stampedSecond);
                     appendRow(writer, "2024-01-02T03:00:00.000000Z", 4);
                     writer.commit();
                     assertActivityStamp(token, stampedSecond);
+                    Assert.assertEquals(liveRangeChecks, writer.getLiveRangeCheckCount());
 
                     setCurrentMicros(stampedSecond + 1);
                     appendRow(writer, "2024-01-02T04:00:00.000000Z", 5);
                     writer.commit();
                     assertActivityStamp(token, stampedSecond + Micros.SECOND_MICROS);
+                    Assert.assertEquals(liveRangeChecks + 1, writer.getLiveRangeCheckCount());
                 }
             } finally {
                 setCurrentMicros(-1);

@@ -547,6 +547,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     // The logical partition getCachedLogicalPartitionFloor() resolved last, [floorCacheLo, floorCacheHi).
     private long floorCacheHi = Long.MIN_VALUE;
     private long floorCacheLo = Long.MIN_VALUE;
+    // Cumulative since the writer opened: the binary searches isFloorRangeReadOnly() made for the end of a commit's
+    // floor range. Tests assert that a commit into the newest logical partition makes none.
+    private long floorRangeSearchCount;
     // Mirrors the hasParquetPartitions flag last published to the metadata cache, so
     // commit00() only takes the global metadata-cache write lock when the flag flips.
     private boolean hasNotifiedParquetPartitions;
@@ -575,6 +578,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     // The logical partition getCachedLiveFloor() resolved last, [liveFloorCacheLo, liveFloorCacheHi).
     private long liveFloorCacheHi = Long.MIN_VALUE;
     private long liveFloorCacheLo = Long.MIN_VALUE;
+    // Cumulative since the writer opened: the commits that worked out the live range for the activity stamp, see
+    // prepareDataCommit(). Tests assert that only the first commit in each wall-clock second does.
+    private long liveRangeCheckCount;
     private long lockFd = -2;
     // Set by makePartitionPlain() when it declined only because the durable-epoch pin holds the range: the
     // compaction passes then take no decline backoff, since the next save point is what frees it.
@@ -3968,6 +3974,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         return ff;
     }
 
+    @TestOnly
+    public long getFloorRangeSearchCount() {
+        return floorRangeSearchCount;
+    }
+
     /**
      * The merge-append frames this writer keeps open across commits, or null when that cache is off.
      */
@@ -3984,6 +3995,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             partitionGeometry = new PartitionGeometry().of(ff, txWriter, tableRoot, timestampType, partitionBy, MemoryTag.NATIVE_TABLE_WRITER);
         }
         return partitionGeometry;
+    }
+
+    @TestOnly
+    public long getLiveRangeCheckCount() {
+        return liveRangeCheckCount;
     }
 
     public long getLogicalPartitionTimestamp(long timestamp) {
@@ -13239,6 +13255,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         // the common case, a commit into the newest logical partition.
         int hi = partitionCount;
         if (partitionCount > 0 && txWriter.getPartitionTimestampByIndex(partitionCount - 1) >= nextFloor) {
+            floorRangeSearchCount++;
             final int index = txWriter.findAttachedPartitionIndexByLoTimestamp(nextFloor);
             hi = index > -1 ? index : -index - 1;
         }
@@ -16090,6 +16107,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         if (commitMicros <= txWriter.getActivePartitionLastCommitMicros()) {
             return;
         }
+        liveRangeCheckCount++;
         // The live range starts at the partition holding the TTL reference timestamp, not the newest
         // one: with future-dated rows present, the partition covering the current time is still live
         // and its writes must restart the IDLE window. This is TableUtils.getStoragePolicyLiveFloor,
