@@ -1730,7 +1730,8 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                     """, "v_inner");
             // a sub-query the statement writes reads v_inner as the reader
             assertReadDenied(viewSql, "SELECT * FROM v WHERE a < (SELECT max(c) FROM v_inner)", "permission denied [view=v_inner]", "v_inner");
-            // so does a sub-query in an argument of a table function the view reads
+            // a sub-query in an argument of a table function in the FROM clause of the view reads v_inner through the
+            // view, as the one in the filter of the view does
             assertViewResult("SELECT * FROM generate_series(1, (SELECT max(c) > 5 FROM v_inner)::long + 1, 1)", "{v_inner=[], y=[c]}", """
                     generate_series
                     1
@@ -1787,6 +1788,105 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                     "v_x",
                     "v_in"
             );
+        });
+    }
+
+    @Test
+    public void testSubQueryInWindowReadingWholeRowsOfViewReadsColumnAddedLater() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            execute("CREATE VIEW v_rows AS (SELECT DISTINCT * FROM x)");
+            drainWalAndViewQueues();
+            // A sub-query in the window of a window function, where only a variable can put one, reads every column of
+            // x through v_rows, whose plan keeps its wildcard whole, as one in the WHERE clause of the view does, see
+            // testSubQueryReadingWholeRowsOfViewReadsColumnAddedLater(). So the view records v_rows and lends every
+            // column of x, and a principal with SELECT on the view only still reads it once x gains a column: an IN in
+            // PARTITION BY, also in a window that orders its rows and under a SELECT that names the output of the
+            // window function, and a scalar sub-query.
+            final String[] viewSqls = {
+                    "DECLARE @s := (SELECT k FROM v_rows WHERE a > 4) SELECT a, sum(a) OVER (PARTITION BY k IN @s) s FROM x",
+                    "DECLARE @s := (SELECT k FROM v_rows WHERE a > 4) SELECT a, sum(a) OVER (PARTITION BY k IN @s ORDER BY ts) s FROM x",
+                    "DECLARE @s := (SELECT k FROM v_rows WHERE a > 4) SELECT a, s FROM (SELECT a, sum(a) OVER (PARTITION BY k IN @s) s FROM x)",
+                    "DECLARE @n := (SELECT count() FROM v_rows) SELECT a, sum(a) OVER (PARTITION BY a > @n) s FROM x"
+            };
+            final String[] expectedResults = {
+                    """
+                    a\ts
+                    1\t4.0
+                    3\t4.0
+                    """,
+                    """
+                    a\ts
+                    1\t1.0
+                    3\t4.0
+                    """,
+                    """
+                    a\ts
+                    1\t4.0
+                    3\t4.0
+                    """,
+                    """
+                    a\ts
+                    1\t1.0
+                    3\t3.0
+                    """
+            };
+            for (int i = 0; i < viewSqls.length; i++) {
+                assertViewResult(viewSqls[i], "{v_rows=[], x=[*]}", expectedResults[i], "v_rows");
+            }
+
+            for (int i = 0; i < viewSqls.length; i++) {
+                execute("CREATE VIEW v" + i + " AS (" + viewSqls[i] + ")");
+            }
+            drainWalAndViewQueues();
+            execute("ALTER TABLE x ADD COLUMN e INT");
+            execute("INSERT INTO x VALUES (7_200_000_000, 'k2', 5, 6, 42)");
+            drainWalAndViewQueues();
+            // the sub-queries read the row x gains: @s holds k2, and @n counts 3 rows
+            final String[] expectedResultsAfterAdd = {
+                    """
+                    a\ts
+                    1\t4.0
+                    3\t4.0
+                    5\t5.0
+                    """,
+                    """
+                    a\ts
+                    1\t1.0
+                    3\t4.0
+                    5\t5.0
+                    """,
+                    """
+                    a\ts
+                    1\t4.0
+                    3\t4.0
+                    5\t5.0
+                    """,
+                    """
+                    a\ts
+                    1\t4.0
+                    3\t4.0
+                    5\t5.0
+                    """
+            };
+            for (int i = 0; i < viewSqls.length; i++) {
+                try (
+                        SqlExecutionContext context = denyBaseTableSelectContext();
+                        SqlExecutionContext viewDenyingContext = denyBaseTableAndViewSelectContext("v_rows")
+                ) {
+                    assertViewReturns("v" + i, context, expectedResultsAfterAdd[i]);
+                    assertViewReturns("v" + i, viewDenyingContext, expectedResultsAfterAdd[i]);
+                } catch (AssertionError e) {
+                    throw new AssertionError(viewSqls[i], e);
+                }
+            }
+
+            // the views depend on v_rows, so dropping it invalidates them
+            execute("DROP VIEW v_rows");
+            drainWalAndViewQueues();
+            for (int i = 0; i < viewSqls.length; i++) {
+                assertViewState("v" + i, "table does not exist [table=v_rows]");
+            }
         });
     }
 
@@ -4511,7 +4611,12 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
 
     // Asserts that the principal of the context reads the view as expectedResult shows.
     private void assertViewReturns(SqlExecutionContext context, String expectedResult) throws Exception {
-        assertQuery("SELECT * FROM v")
+        assertViewReturns("v", context, expectedResult);
+    }
+
+    // Asserts that the principal of the context reads the view of the name as expectedResult shows.
+    private void assertViewReturns(String viewName, SqlExecutionContext context, String expectedResult) throws Exception {
+        assertQuery("SELECT * FROM " + viewName)
                 .withContext(context)
                 .noLeakCheck()
                 .inferTimestamp()

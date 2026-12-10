@@ -2450,7 +2450,7 @@ public class SqlUtil {
 
     // Collects the objects an expression names: the ones a sub-query in it reads, such as t in
     // WHERE col IN (SELECT ... FROM t), EXISTS (SELECT ... FROM t) or a scalar sub-select, and the
-    // ones a table-name function in it names.
+    // ones a table-name function in it names, those in the window of a window function included.
     private static void collectExpressionReferences(
             @NotNull CairoEngine engine,
             @Nullable ExpressionNode expr,
@@ -2468,6 +2468,23 @@ public class SqlUtil {
         }
         collectExpressionReferences(engine, expr.lhs, depMap);
         collectExpressionReferences(engine, expr.rhs, depMap);
+        final WindowExpression window = expr.windowExpression;
+        if (window != null) {
+            collectExpressionReferences(engine, window.getPartitionBy(), depMap);
+            collectExpressionReferences(engine, window.getOrderBy(), depMap);
+            collectExpressionReferences(engine, window.getRowsLoExpr(), depMap);
+            collectExpressionReferences(engine, window.getRowsHiExpr(), depMap);
+        }
+    }
+
+    private static void collectExpressionReferences(
+            @NotNull CairoEngine engine,
+            @NotNull ObjList<ExpressionNode> exprs,
+            @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> depMap
+    ) {
+        for (int i = 0, n = exprs.size(); i < n; i++) {
+            collectExpressionReferences(engine, exprs.getQuick(i), depMap);
+        }
     }
 
     // Adds "*" for the tables of wildcardSources whose wildcard the optimised model keeps whole. The
@@ -2777,18 +2794,14 @@ public class SqlUtil {
         }
         collectSubQueryWildcardReferences(engine, model.getWhereClause(), depMap, wildcardSources);
         collectSubQueryWildcardReferences(engine, model.getJoinCriteria(), depMap, wildcardSources);
-        final ObjList<ExpressionNode> groupBy = model.getGroupBy();
-        for (int i = 0, n = groupBy.size(); i < n; i++) {
-            collectSubQueryWildcardReferences(engine, groupBy.getQuick(i), depMap, wildcardSources);
-        }
-        final ObjList<ExpressionNode> orderBy = model.getOrderBy();
-        for (int i = 0, n = orderBy.size(); i < n; i++) {
-            collectSubQueryWildcardReferences(engine, orderBy.getQuick(i), depMap, wildcardSources);
-        }
+        collectSubQueryWildcardReferences(engine, model.getGroupBy(), depMap, wildcardSources);
+        collectSubQueryWildcardReferences(engine, model.getOrderBy(), depMap, wildcardSources);
         collectSubQueryWildcardReferences(engine, model.getTableNameExpr(), depMap, wildcardSources);
     }
 
-    // A sub-query starts holders of its own: its expression takes the columns its SELECT list names.
+    // A sub-query starts holders of its own: its expression takes the columns its SELECT list names. The walk goes
+    // into the window of a window function, as the walk of the reads of the optimised model does, see
+    // collectSubQueryColumnReads(), so that it finds the wildcards of the views a sub-query there reads.
     private static void collectSubQueryWildcardReferences(
             @NotNull CairoEngine engine,
             @Nullable ExpressionNode node,
@@ -2806,6 +2819,24 @@ public class SqlUtil {
         }
         collectSubQueryWildcardReferences(engine, node.lhs, depMap, wildcardSources);
         collectSubQueryWildcardReferences(engine, node.rhs, depMap, wildcardSources);
+        final WindowExpression window = node.windowExpression;
+        if (window != null) {
+            collectSubQueryWildcardReferences(engine, window.getPartitionBy(), depMap, wildcardSources);
+            collectSubQueryWildcardReferences(engine, window.getOrderBy(), depMap, wildcardSources);
+            collectSubQueryWildcardReferences(engine, window.getRowsLoExpr(), depMap, wildcardSources);
+            collectSubQueryWildcardReferences(engine, window.getRowsHiExpr(), depMap, wildcardSources);
+        }
+    }
+
+    private static void collectSubQueryWildcardReferences(
+            @NotNull CairoEngine engine,
+            @NotNull ObjList<ExpressionNode> nodes,
+            @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> depMap,
+            @NotNull ViewWildcardSources wildcardSources
+    ) {
+        for (int i = 0, n = nodes.size(); i < n; i++) {
+            collectSubQueryWildcardReferences(engine, nodes.getQuick(i), depMap, wildcardSources);
+        }
     }
 
     // What the walk records under a model depends only on the model and on whether the plan requires a
