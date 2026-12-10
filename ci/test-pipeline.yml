@@ -221,7 +221,7 @@ stages:
               key: '"questdb_main" | "maven"'
               path: $(MAVEN_CACHE_FOLDER)
 
-          - task: Maven@3
+          - task: Maven@4
             displayName: "Compile with Maven"
             # succeeded() explicitly: a bare variable condition replaces Azure's
             # implicit succeeded() guard; without it this step runs after e.g. a
@@ -235,7 +235,7 @@ stages:
               options: "-s $(MAVEN_SETTINGS_FILE) --batch-mode -pl core -am -DskipTests -DskipNative $(CLIENT_PROFILE) -Dmaven.repo.local=$(MAVEN_CACHE_FOLDER) $(MAVEN_KEEPALIVE_OPT)"
               jdkVersionOption: $(jdk)
 
-          - task: Maven@3
+          - task: Maven@4
             displayName: "Merge partial JaCoCo reports"
             # succeeded() explicitly: see "Compile with Maven" above.
             condition: and(succeeded(), eq(variables['SHOULD_RUN'], 'true'), eq(variables['CODE_COVERAGE_TOOL_OPTION'], 'JaCoCo'))
