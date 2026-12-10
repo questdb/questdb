@@ -32,9 +32,12 @@ import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.async.UnorderedPageFrameSequence;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.TextPlanSink;
+import io.questdb.griffin.engine.PerWorkerLocks;
+import io.questdb.griffin.engine.table.AsyncGroupByAtom;
 import io.questdb.griffin.engine.table.AsyncGroupByRecordCursorFactory;
 import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolMode;
@@ -43,12 +46,16 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.sql.async.SlotGatedWorkStealingStrategy;
 import io.questdb.test.mp.TestWorkerPool;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Regression tests for parallel GROUP BY error paths where an aggregate argument
@@ -61,6 +68,7 @@ public class ParallelGroupByErrorTest extends AbstractCairoTest {
     @Override
     @Before
     public void setUp() {
+        factoryProvider = SlotGatedWorkStealingStrategy.newFactoryProvider();
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_ENABLED, "true");
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_READ_PARQUET_ENABLED, "true");
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HORIZON_JOIN_ENABLED, "true");
@@ -85,6 +93,65 @@ public class ParallelGroupByErrorTest extends AbstractCairoTest {
     public void testParallelGroupByImplicitCastErrorSharded() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 1);
         testParallelGroupByImplicitCastError(WorkerPoolMode.LEGACY, false, true);
+    }
+
+    @Test
+    public void testParallelGroupByReducerCancelsBeforeSlotRelease() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1);
+        runWithPool(WorkerPoolMode.LEGACY, 4, 2, (eng, ctx) -> {
+            eng.execute("CREATE TABLE err_t (ts TIMESTAMP, k INT, lk LONG, vk VARCHAR) TIMESTAMP(ts) PARTITION BY DAY", ctx);
+            eng.execute("""
+                    INSERT INTO err_t
+                    SELECT timestamp_sequence('2024-01-01', 1_000_000L), 1::INT, x, 's1'
+                    FROM long_sequence(32)""", ctx);
+
+            final String[] queries = {
+                    "SELECT k, approx_count_distinct(vk) FROM err_t",
+                    "SELECT k, approx_count_distinct(vk) FROM err_t WHERE lk IS NOT NULL",
+            };
+            for (String sql : queries) {
+                try (RecordCursorFactory factory = eng.select(sql, ctx)) {
+                    final AsyncGroupByRecordCursorFactory asyncFactory = unwrapAsyncGroupByFactory(factory);
+                    final UnorderedPageFrameSequence<AsyncGroupByAtom> frameSequence = asyncFactory.getFrameSequence();
+                    final PerWorkerLocks locks = TestUtils.findPerWorkerLocks(factory, sql);
+                    final CountDownLatch workerAcquired = new CountDownLatch(1);
+                    final AtomicBoolean sawActiveOnSlotRelease = new AtomicBoolean(false);
+                    final AtomicInteger workerSlotReleases = new AtomicInteger(0);
+
+                    locks.setTestAcquireLatch(workerAcquired);
+                    locks.setTestBeforeSlotRelease(() -> {
+                        if (frameSequence.isActive()) {
+                            sawActiveOnSlotRelease.set(true);
+                        }
+                        workerSlotReleases.incrementAndGet();
+                    });
+                    try {
+                        boolean failed = false;
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            while (cursor.hasNext()) {
+                                // consume
+                            }
+                        } catch (ImplicitCastException e) {
+                            Assert.assertTrue("unexpected message: " + e.getMessage(),
+                                    e.getMessage().contains("inconvertible value:"));
+                            failed = true;
+                        }
+                        Assert.assertTrue("expected ImplicitCastException for: " + sql, failed);
+                        TestUtils.assertNoSlotLeak(factory, sql);
+                    } finally {
+                        locks.setTestAcquireLatch(null);
+                        locks.setTestBeforeSlotRelease(null);
+                    }
+
+                    Assert.assertEquals("expected worker to acquire slot for: " + sql, 0, workerAcquired.getCount());
+                    Assert.assertTrue("expected at least one worker slot release for: " + sql, workerSlotReleases.get() > 0);
+                    Assert.assertFalse(
+                            "failing reducer released per-worker slot while frame sequence was still active for: " + sql,
+                            sawActiveOnSlotRelease.get()
+                    );
+                }
+            }
+        });
     }
 
     @Test
@@ -287,9 +354,19 @@ public class ParallelGroupByErrorTest extends AbstractCairoTest {
                         failed = true;
                     }
                     Assert.assertTrue("expected EncodedSort memory cap breach", failed);
+                    TestUtils.assertNoSlotLeak(factory, "SELECT k, vk FROM big_t ORDER BY vk LIMIT 1000");
                 }
             }
         });
+    }
+
+    private static AsyncGroupByRecordCursorFactory unwrapAsyncGroupByFactory(RecordCursorFactory factory) {
+        RecordCursorFactory current = factory;
+        while (current != null && !(current instanceof AsyncGroupByRecordCursorFactory)) {
+            current = current.getBaseFactory();
+        }
+        Assert.assertNotNull("expected AsyncGroupByRecordCursorFactory in plan", current);
+        return (AsyncGroupByRecordCursorFactory) current;
     }
 
     private static void assertImplicitCastFailure(CairoEngine eng, SqlExecutionContext ctx, String sql) throws Exception {
@@ -322,29 +399,64 @@ public class ParallelGroupByErrorTest extends AbstractCairoTest {
                 failed.set(true);
             }
             Assert.assertTrue("expected ImplicitCastException for: " + sql, failed.get());
-            if (factory instanceof AsyncGroupByRecordCursorFactory asyncFactory) {
-                Assert.assertEquals(0, asyncFactory.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
-            }
+            TestUtils.assertNoSlotLeak(factory, sql);
         }
     }
 
-    private static void assertValidQueryWorks(CairoEngine eng, SqlExecutionContext ctx) throws Exception {
-        try (
-                RecordCursorFactory factory = eng.select(
-                        "SELECT k, k2, k3, approx_count_distinct(lk), count_distinct(lk), mode(lk) FROM t WHERE lk IS NOT NULL ORDER BY k",
-                        ctx
-                );
-                RecordCursor cursor = factory.getCursor(ctx)
-        ) {
-            int rows = 0;
-            while (cursor.hasNext()) {
-                rows++;
+    private static void assertShardedImplicitCastFailure(
+            CairoEngine eng,
+            SqlExecutionContext ctx,
+            String sql,
+            int iterations
+    ) throws Exception {
+        final AtomicBoolean sawShardedFailure = new AtomicBoolean(false);
+        for (int iter = 0; iter < iterations; iter++) {
+            try (RecordCursorFactory factory = eng.select(sql, ctx)) {
+                final AsyncGroupByRecordCursorFactory asyncFactory = unwrapAsyncGroupByFactory(factory);
+                final AsyncGroupByAtom atom = asyncFactory.getAtom();
+                final UnorderedPageFrameSequence<AsyncGroupByAtom> frameSequence = asyncFactory.getFrameSequence();
+                final PerWorkerLocks locks = TestUtils.findPerWorkerLocks(factory, sql);
+                final AtomicBoolean sawSharded = new AtomicBoolean(false);
+                locks.setTestBeforeSlotRelease(() -> {
+                    if (atom.isSharded()) {
+                        sawSharded.set(true);
+                        if (!frameSequence.isActive()) {
+                            sawShardedFailure.set(true);
+                        }
+                    }
+                });
+                try {
+                    boolean failed = false;
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        while (cursor.hasNext()) {
+                            // consume
+                        }
+                    } catch (ImplicitCastException e) {
+                        Assert.assertTrue("unexpected message: " + e.getMessage(),
+                                e.getMessage().contains("inconvertible value:"));
+                        failed = true;
+                    }
+                    Assert.assertTrue("expected ImplicitCastException for: " + sql, failed);
+                    TestUtils.assertNoSlotLeak(factory, sql);
+                    Assert.assertTrue("expected sharding to be enabled before failure for: " + sql, sawSharded.get());
+                } finally {
+                    locks.setTestBeforeSlotRelease(null);
+                }
             }
-            Assert.assertEquals(1, rows);
         }
+        Assert.assertTrue("expected at least one worker to fail inside a sharded reducer for: " + sql, sawShardedFailure.get());
     }
 
     private static void createMixedVarcharTable(CairoEngine eng, SqlExecutionContext ctx, boolean toParquet) throws Exception {
+        createMixedVarcharTable(eng, ctx, toParquet, false);
+    }
+
+    private static void createMixedVarcharTable(
+            CairoEngine eng,
+            SqlExecutionContext ctx,
+            boolean toParquet,
+            boolean sharded
+    ) throws Exception {
         eng.execute("""
                 CREATE TABLE t (
                     ts TIMESTAMP,
@@ -358,25 +470,55 @@ public class ParallelGroupByErrorTest extends AbstractCairoTest {
         // so MapFactory chooses OrderedMap (whose heap is not zeroed on clear/reopen).
         // Make lk IS NOT NULL selective (~20% of rows) so Parquet late materialization
         // returns PageFrameFilteredMemoryRecord and takes aggregateFilteredNonSharded().
-        // Early partitions start with invalid varchars ('s1') to throw in computeFirst(),
-        // while later partitions start with valid numeric varchars ('5') so a frame
-        // reusing the same worker slot hits computeNext() on the same key.
-        eng.execute("""
-                INSERT INTO t
-                SELECT
-                    timestamp_sequence('2024-01-01', 1_800_000_000L),
-                    1::INT,
-                    2::INT,
-                    3::INT,
-                    CASE WHEN x % 5 = 0 THEN x ELSE NULL END,
-                    CASE
-                        WHEN x <= 96 THEN 's1'
-                        ELSE '5'
-                    END
-                FROM long_sequence(384)""", ctx);
+        // For non-sharded runs, early partitions start with invalid varchars ('s1') to throw
+        // in computeFirst(), while later partitions hold valid numeric varchars ('5') so a
+        // frame reusing the same worker slot hits computeNext() on the same key.
+        // For sharded runs, use 4 distinct keys with valid rows first so early frames flip
+        // sharding on before the trailing partitions throw inside the sharded reducers.
+        final String keyExpr = sharded ? "(x % 4)::INT" : "1::INT";
+        final String vkExpr = sharded
+                ? "CASE WHEN x > 336 THEN 's1' ELSE '5' END"
+                : "CASE WHEN x <= 96 THEN 's1' ELSE '5' END";
+        eng.execute(
+                "INSERT INTO t SELECT timestamp_sequence('2024-01-01', 1_800_000_000L), "
+                        + keyExpr + ", 2::INT, 3::INT, "
+                        + "CASE WHEN x % 5 = 0 THEN x ELSE NULL END, "
+                        + vkExpr
+                        + " FROM long_sequence(384)",
+                ctx
+        );
         if (toParquet) {
             eng.execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts >= 0", ctx);
         }
+    }
+
+    private void assertValidQueryWorks(CairoEngine eng, SqlExecutionContext ctx) throws Exception {
+        assertValidQueryWorks(eng, ctx, false);
+    }
+
+    private void assertValidQueryWorks(CairoEngine eng, SqlExecutionContext ctx, boolean sharded) throws Exception {
+        final String sql = """
+                SELECT
+                    k,
+                    k2,
+                    k3,
+                    approx_count_distinct(lk % 3L) acd,
+                    count_distinct(lk) cd,
+                    mode(CASE WHEN lk <= 200 THEN 10L ELSE lk END) m
+                FROM t
+                WHERE lk IS NOT NULL
+                ORDER BY k""";
+        final String expected = sharded ? """
+                k\tk2\tk3\tacd\tcd\tm
+                0\t2\t3\t3\t19\t10
+                1\t2\t3\t3\t19\t10
+                2\t2\t3\t3\t19\t10
+                3\t2\t3\t3\t19\t10
+                """ : """
+                k\tk2\tk3\tacd\tcd\tm
+                1\t2\t3\t3\t76\t10
+                """;
+        assertQuery(sql).withEngine(eng).withContext(ctx).expectSize().returns(expected);
     }
 
     private void runWithPool(WorkerPoolMode mode, PoolTask task) throws Exception {
@@ -402,10 +544,10 @@ public class ParallelGroupByErrorTest extends AbstractCairoTest {
 
     private void testParallelGroupByImplicitCastError(WorkerPoolMode mode, boolean toParquet, boolean sharded) throws Exception {
         runWithPool(mode, (eng, ctx) -> {
-            createMixedVarcharTable(eng, ctx, toParquet);
+            createMixedVarcharTable(eng, ctx, toParquet, sharded);
             // Warm the native allocator with a valid parallel GROUP BY so freed OrderedMap
             // heaps carry non-zero bytes (including former HLL/set pointers) if reused uninitialized.
-            assertValidQueryWorks(eng, ctx);
+            assertValidQueryWorks(eng, ctx, sharded);
 
             // Seed the native allocator's free list with non-zero bytes across small page
             // sizes so an uninitialized OrderedMap heap slot would hold a bogus pointer.
@@ -420,7 +562,12 @@ public class ParallelGroupByErrorTest extends AbstractCairoTest {
                 }
             }
 
-            final String[] queries = {
+            final String[] queries = sharded ? new String[]{
+                    "SELECT k, k2, k3, approx_count_distinct(vk) FROM t WHERE lk IS NOT NULL",
+                    "SELECT k, k2, k3, approx_count_distinct(vk), count_distinct(vk % 10L), mode(vk % 10L) FROM t WHERE lk IS NOT NULL",
+                    "SELECT k, k2, k3, approx_count_distinct(vk) FROM t",
+                    "SELECT k, k2, k3, approx_count_distinct(vk), count_distinct(vk % 10L), mode(vk % 10L) FROM t",
+            } : new String[]{
                     "SELECT k, k2, k3, approx_count_distinct(vk) FROM t WHERE lk IS NOT NULL",
                     "SELECT k, k2, k3, approx_count_distinct(vk), count_distinct(vk % 10L), mode(vk % 10L) FROM t WHERE lk IS NOT NULL",
                     "SELECT k, k2, k3, count(), approx_count_distinct(lk), approx_count_distinct(vk), mode(lk) FROM t WHERE lk IS NOT NULL",
@@ -429,12 +576,16 @@ public class ParallelGroupByErrorTest extends AbstractCairoTest {
             for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
                 ctx.setJitMode(jitMode);
                 for (String sql : queries) {
-                    for (int iter = 0; iter < (sharded ? 4 : 8); iter++) {
-                        assertImplicitCastFailure(eng, ctx, sql);
+                    if (sharded) {
+                        assertShardedImplicitCastFailure(eng, ctx, sql, 4);
+                    } else {
+                        for (int iter = 0; iter < 8; iter++) {
+                            assertImplicitCastFailure(eng, ctx, sql);
+                        }
                     }
                 }
             }
-            assertValidQueryWorks(eng, ctx);
+            assertValidQueryWorks(eng, ctx, sharded);
         });
     }
 

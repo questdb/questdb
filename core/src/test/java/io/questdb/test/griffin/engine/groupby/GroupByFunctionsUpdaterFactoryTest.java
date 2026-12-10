@@ -48,6 +48,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.cairo.TestRecord;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -143,48 +144,57 @@ public class GroupByFunctionsUpdaterFactoryTest {
     }
 
     @Test
-    public void testUpdateNewResetsToEmptyOnExceptionAsm() {
-        // 4 functions -> handlerPc < 64 (same_locals_1_stack_item_frame).
-        assertUpdateNewResetsToEmptyOnException(0, false);
-        // 10 functions -> handlerPc >= 64 (same_locals_1_stack_item_frame_extended).
-        assertUpdateNewResetsToEmptyOnException(6, false);
+    public void testUpdateNewResetsToEmptyOnExceptionAsm() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            // 1 function -> single-call try range (first == last).
+            assertUpdateNewResetsToEmptyOnException(1, 0, false);
+            // 4 functions -> handlerPc < 64 (same_locals_1_stack_item_frame).
+            assertUpdateNewResetsToEmptyOnException(4, 0, false);
+            assertUpdateNewResetsToEmptyOnException(4, 1, false);
+            assertUpdateNewResetsToEmptyOnException(4, 3, false);
+            // 10 functions -> handlerPc >= 64 (same_locals_1_stack_item_frame_extended).
+            assertUpdateNewResetsToEmptyOnException(10, 0, false);
+            assertUpdateNewResetsToEmptyOnException(10, 9, false);
+        });
     }
 
     @Test
-    public void testUpdateNewResetsToEmptyOnExceptionFallback() {
-        // 34 functions (> 32 threshold) -> SimpleGroupByFunctionUpdater.
-        assertUpdateNewResetsToEmptyOnException(30, true);
+    public void testUpdateNewResetsToEmptyOnExceptionFallback() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            // 34 functions (> 32 threshold) -> SimpleGroupByFunctionUpdater.
+            assertUpdateNewResetsToEmptyOnException(34, 0, true);
+            assertUpdateNewResetsToEmptyOnException(34, 1, true);
+            assertUpdateNewResetsToEmptyOnException(34, 33, true);
+        });
     }
 
     @Test
-    public void testUpdateNewZeroFunctionsAsm() {
-        ObjList<GroupByFunction> functions = new ObjList<>();
-        GroupByFunctionsUpdater updater = GroupByFunctionsUpdaterFactory.getInstance(new BytecodeAssembler(), functions);
-        try (SimpleMapValue value = new SimpleMapValue(1)) {
-            value.putLong(0, 123);
-            updater.updateNew(value, new TestRecord(), 1);
-            Assert.assertEquals(123, value.getLong(0));
-        }
+    public void testUpdateNewZeroFunctionsAsm() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            ObjList<GroupByFunction> functions = new ObjList<>();
+            GroupByFunctionsUpdater updater = GroupByFunctionsUpdaterFactory.getInstance(new BytecodeAssembler(), functions);
+            try (SimpleMapValue value = new SimpleMapValue(1)) {
+                value.putLong(0, 123);
+                updater.updateNew(value, new TestRecord(), 1);
+                Assert.assertEquals(123, value.getLong(0));
+            }
+        });
     }
 
-    private static void assertUpdateNewResetsToEmptyOnException(int extraFunctions, boolean useFallback) {
+    private static void assertUpdateNewResetsToEmptyOnException(int functionCount, int failingIndex, boolean useFallback) {
         final CairoConfiguration configuration = new DefaultCairoConfiguration(".");
-        final SwitchableVarcharArg goodFirstArg = new SwitchableVarcharArg(new Utf8String("7"));
+        final SwitchableVarcharArg validArg = new SwitchableVarcharArg(new Utf8String("42"));
         final SwitchableVarcharArg failingArg = new SwitchableVarcharArg(new Utf8String("s1"));
-        final SwitchableVarcharArg trailingArg = new SwitchableVarcharArg(new Utf8String("42"));
-
-        final ApproxCountDistinctLongGroupByFunction f0 = new ApproxCountDistinctLongGroupByFunction(goodFirstArg);
-        final ApproxCountDistinctLongGroupByFunction f1 = new ApproxCountDistinctLongGroupByFunction(failingArg);
-        final CountDistinctLongGroupByFunction f2 = new CountDistinctLongGroupByFunction(trailingArg, 4, 0.5);
-        final ModeLongGroupByFunction f3 = new ModeLongGroupByFunction(configuration, trailingArg);
 
         final ObjList<GroupByFunction> functions = new ObjList<>();
-        functions.add(f0);
-        functions.add(f1);
-        functions.add(f2);
-        functions.add(f3);
-        for (int i = 0; i < extraFunctions; i++) {
-            functions.add(new ApproxCountDistinctLongGroupByFunction(trailingArg));
+        for (int i = 0; i < functionCount; i++) {
+            final SwitchableVarcharArg arg = i == failingIndex ? failingArg : validArg;
+            final GroupByFunction fn = switch (i % 3) {
+                case 0 -> new ApproxCountDistinctLongGroupByFunction(arg);
+                case 1 -> new CountDistinctLongGroupByFunction(arg, 4, 0.5);
+                default -> new ModeLongGroupByFunction(configuration, arg);
+            };
+            functions.add(fn);
         }
 
         final ArrayColumnTypes valueTypes = new ArrayColumnTypes();
@@ -224,22 +234,26 @@ public class GroupByFunctionsUpdaterFactoryTest {
             }
 
             // Every function's pointer/count slot must be reset to its empty state, never poison.
-            Assert.assertEquals(0L, value.getLong(f0.getValueIndex() + 1)); // f0 HLL ptr
-            Assert.assertEquals(0L, value.getLong(f1.getValueIndex() + 1)); // f1 HLL ptr
-            Assert.assertEquals(0L, value.getLong(f2.getValueIndex()));     // f2 count
-            Assert.assertEquals(0L, value.getLong(f2.getValueIndex() + 1)); // f2 set ptr
-            Assert.assertEquals(0L, value.getLong(f3.getValueIndex()));     // f3 mode map ptr
-            for (int i = 4, n = functions.size(); i < n; i++) {
-                Assert.assertEquals(0L, value.getLong(functions.getQuick(i).getValueIndex() + 1));
+            for (int i = 0, n = functions.size(); i < n; i++) {
+                final GroupByFunction fn = functions.getQuick(i);
+                switch (i % 3) {
+                    case 0 -> Assert.assertEquals(0L, value.getLong(fn.getValueIndex() + 1)); // HLL ptr
+                    case 1 -> {
+                        Assert.assertEquals(0L, value.getLong(fn.getValueIndex()));     // count
+                        Assert.assertEquals(0L, value.getLong(fn.getValueIndex() + 1)); // set ptr
+                    }
+                    default -> Assert.assertEquals(0L, value.getLong(fn.getValueIndex())); // mode map ptr
+                }
             }
 
             // Subsequent updateExisting() with a valid value must work cleanly without crashing.
             failingArg.setValue(new Utf8String("5"));
             updater.updateExisting(value, record, 2);
-            Assert.assertEquals(1L, f0.getLong(value));
-            Assert.assertEquals(1L, f1.getLong(value));
-            Assert.assertEquals(1L, f2.getLong(value));
-            Assert.assertEquals(42L, f3.getLong(value));
+            for (int i = 0, n = functions.size(); i < n; i++) {
+                final GroupByFunction fn = functions.getQuick(i);
+                final long expected = i % 3 == 2 ? (i == failingIndex ? 5L : 42L) : 1L;
+                Assert.assertEquals(expected, fn.getLong(value));
+            }
         }
     }
 

@@ -173,6 +173,11 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
         }
     }
 
+    @TestOnly
+    public UnorderedPageFrameSequence<AsyncGroupByAtom> getFrameSequence() {
+        return frameSequence;
+    }
+
     @Override
     public int getScanDirection() {
         return base.getScanDirection();

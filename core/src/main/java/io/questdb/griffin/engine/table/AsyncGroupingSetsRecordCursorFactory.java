@@ -68,6 +68,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Rows;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_DESC;
@@ -158,6 +159,12 @@ public class AsyncGroupingSetsRecordCursorFactory extends AbstractRecordCursorFa
             Misc.free(this, th);
             throw th;
         }
+    }
+
+    @Override
+    @TestOnly
+    public AsyncGroupingSetsAtom getAtom() {
+        return frameSequence.getAtom();
     }
 
     @Override

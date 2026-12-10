@@ -119,18 +119,22 @@ public class UnorderedPageFrameReduceJobTest extends AbstractCairoTest {
                 });
                 waiter.start();
 
-                int slot = locks.acquireSlot(0, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
                 try {
-                    slotAcquiredByFirst.countDown();
-                    Assert.assertTrue(secondWaiting.await(10, TimeUnit.SECONDS));
-                    final ImplicitCastException err = ImplicitCastException.instance().put("inconvertible value: `s1`");
-                    frameSequence.onReducerError(err);
-                    Assert.assertFalse(frameSequence.isActive());
+                    int slot = locks.acquireSlot(0, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+                    try {
+                        slotAcquiredByFirst.countDown();
+                        Assert.assertTrue(secondWaiting.await(10, TimeUnit.SECONDS));
+                        final ImplicitCastException err = ImplicitCastException.instance().put("inconvertible value: `s1`");
+                        frameSequence.onReducerError(err);
+                        Assert.assertFalse(frameSequence.isActive());
+                    } finally {
+                        locks.releaseSlot(slot);
+                    }
                 } finally {
-                    locks.releaseSlot(slot);
+                    slotAcquiredByFirst.countDown();
+                    waiter.join(10_000);
                 }
-
-                waiter.join(10_000);
+                Assert.assertFalse("waiter thread did not finish", waiter.isAlive());
                 Assert.assertNull(threadError.get());
                 Assert.assertFalse("waiter acquiring slot after reducer error must see inactive sequence", secondSawActive.get());
 
@@ -144,7 +148,7 @@ public class UnorderedPageFrameReduceJobTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testSetErrorAlwaysCancelsOnConcurrentFailure() throws Exception {
+    public void testOnReducerErrorIgnoresCollateralInterruptionAfterTimeout() throws Exception {
         assertMemoryLeak(() -> {
             try (
                     UnorderedPageFrameSequence<StatefulAtom> frameSequence = new UnorderedPageFrameSequence<>(
@@ -163,10 +167,92 @@ public class UnorderedPageFrameReduceJobTest extends AbstractCairoTest {
                         }
                     }
             ) {
-                frameSequence.setError(ImplicitCastException.instance().put("first"));
+                frameSequence.cancel(SqlExecutionCircuitBreaker.STATE_TIMEOUT);
                 Assert.assertFalse(frameSequence.isActive());
-                frameSequence.setError(ImplicitCastException.instance().put("second"));
-                Assert.assertFalse(frameSequence.isActive());
+                Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_TIMEOUT, frameSequence.getCancelReason());
+
+                // A collateral cancellation after a timeout must not record an error that would
+                // mask the timeout when Phase 3 builds the failure exception.
+                frameSequence.onReducerError(CairoException.queryCancelled());
+                Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_TIMEOUT, frameSequence.getCancelReason());
+                try {
+                    frameSequence.buildError();
+                    Assert.fail("expected no error to be recorded for collateral interruption");
+                } catch (IllegalStateException expected) {
+                    Assert.assertEquals("async query error is not set", expected.getMessage());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSetErrorAlwaysCancelsOnConcurrentFailure() throws Exception {
+        assertMemoryLeak(() -> {
+            final CountDownLatch firstEnteredCancel = new CountDownLatch(1);
+            final CountDownLatch allowFirstCancelToFinish = new CountDownLatch(1);
+            final AtomicBoolean firstCancelHeld = new AtomicBoolean(false);
+            final AtomicReference<Throwable> threadError = new AtomicReference<>();
+
+            try (
+                    UnorderedPageFrameSequence<StatefulAtom> frameSequence = new UnorderedPageFrameSequence<>(
+                            engine,
+                            configuration,
+                            engine.getMessageBus(),
+                            new StatefulAtom() {
+                            },
+                            (_, _, _, _, _, _) -> {
+                            },
+                            1
+                    ) {
+                        @Override
+                        public void cancel(int reason) {
+                            if (firstCancelHeld.compareAndSet(false, true)) {
+                                firstEnteredCancel.countDown();
+                                try {
+                                    Assert.assertTrue(allowFirstCancelToFinish.await(10, TimeUnit.SECONDS));
+                                } catch (InterruptedException e) {
+                                    Thread.currentThread().interrupt();
+                                    throw new AssertionError(e);
+                                }
+                            }
+                            super.cancel(reason);
+                        }
+
+                        @Override
+                        public SqlExecutionCircuitBreaker getCircuitBreaker() {
+                            return SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
+                        }
+                    }
+            ) {
+                final Thread firstFailing = new Thread(() -> {
+                    try {
+                        frameSequence.setError(ImplicitCastException.instance().put("first"));
+                    } catch (Throwable th) {
+                        threadError.set(th);
+                    }
+                });
+                firstFailing.start();
+
+                try {
+                    // Wait until the first failing thread has recorded the first error in
+                    // errorState and entered cancel(), before super.cancel() marks the sequence
+                    // inactive.
+                    Assert.assertTrue(firstEnteredCancel.await(10, TimeUnit.SECONDS));
+                    Assert.assertTrue(frameSequence.isActive());
+
+                    // A second concurrent failure sees errorState already populated, yet setError()
+                    // must still cancel the sequence before returning so this thread cannot release
+                    // its slot while the sequence still appears active.
+                    frameSequence.setError(ImplicitCastException.instance().put("second"));
+                    Assert.assertFalse(frameSequence.isActive());
+                } finally {
+                    allowFirstCancelToFinish.countDown();
+                    firstFailing.join(10_000);
+                }
+
+                Assert.assertFalse("first failing thread did not finish", firstFailing.isAlive());
+                Assert.assertNull(threadError.get());
+
                 RuntimeException built = frameSequence.buildError();
                 Assert.assertTrue(built instanceof ImplicitCastException);
                 Assert.assertEquals("first", built.getMessage());
