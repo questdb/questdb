@@ -29,13 +29,13 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.lv.LiveViewCheckpointLayout;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRebuildRestatementGuard;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewRefreshStats;
 import io.questdb.cairo.lv.LiveViewRefreshTask;
 import io.questdb.std.str.Path;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -210,14 +210,13 @@ public class LiveViewMatViewBaseTest extends AbstractLiveViewTest {
             removeTimeline();
             removeBaseWal("mvbase");
 
-            final LogCapture capture = new LogCapture();
+            final LiveViewEventRecorder events = new LiveViewEventRecorder();
             final LiveViewRebuildRestatementGuard guard;
-            capture.start();
+            events.start();
             try {
                 guard = restart();
-                capture.drain();
             } finally {
-                capture.stop();
+                events.stop();
             }
 
             assertRebuiltFromAppliedBase("lv_on_mv");
@@ -228,9 +227,9 @@ public class LiveViewMatViewBaseTest extends AbstractLiveViewTest {
                     instance.isCheckpointRecoveryBlocked()
             );
             Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_MAT_VIEW_BASE, guard.getAbstention());
-            capture.assertNotLogged("live view could not read the rebuild's base backlog");
-            capture.assertLogged("live view rebuild from the applied base runs without the restatement guard [view=lv_on_mv, reason=materialized view base]");
-            capture.assertNotLogged("live view rebuild from the applied base refused");
+            events.assertNotLogged(LiveViewEvent.REBUILD_BASE_BACKLOG_UNREADABLE);
+            events.assertLogged(LiveViewEvent.REBUILD_UNGUARDED, "[view=lv_on_mv, reason=materialized view base]");
+            events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
             assertViewRowsAfterTheBucketRemoval();
             assertViewActive();
         });
@@ -250,14 +249,13 @@ public class LiveViewMatViewBaseTest extends AbstractLiveViewTest {
             shutdown();
             removeTimeline();
 
-            final LogCapture capture = new LogCapture();
+            final LiveViewEventRecorder events = new LiveViewEventRecorder();
             final LiveViewRebuildRestatementGuard guard;
-            capture.start();
+            events.start();
             try {
                 guard = restart();
-                capture.drain();
             } finally {
-                capture.stop();
+                events.stop();
             }
 
             assertRebuiltFromAppliedBase("lv_on_mv");
@@ -268,9 +266,9 @@ public class LiveViewMatViewBaseTest extends AbstractLiveViewTest {
                     instance.isCheckpointRecoveryBlocked()
             );
             Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_MAT_VIEW_BASE, guard.getAbstention());
-            capture.assertLogged("live view rebuild from the applied base runs without the restatement guard [view=lv_on_mv, reason=materialized view base]");
-            capture.assertNotLogged("live view could not read the rebuild's base backlog");
-            capture.assertNotLogged("live view rebuild from the applied base refused");
+            events.assertLogged(LiveViewEvent.REBUILD_UNGUARDED, "[view=lv_on_mv, reason=materialized view base]");
+            events.assertNotLogged(LiveViewEvent.REBUILD_BASE_BACKLOG_UNREADABLE);
+            events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
             assertViewRowsAfterTheBucketRemoval();
             assertViewActive();
         });
@@ -288,14 +286,13 @@ public class LiveViewMatViewBaseTest extends AbstractLiveViewTest {
             shutdown();
             removeTimeline();
 
-            final LogCapture capture = new LogCapture();
+            final LiveViewEventRecorder events = new LiveViewEventRecorder();
             final LiveViewRebuildRestatementGuard guard;
-            capture.start();
+            events.start();
             try {
                 guard = restart();
-                capture.drain();
             } finally {
-                capture.stop();
+                events.stop();
             }
 
             final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv_on_mv");
@@ -307,9 +304,9 @@ public class LiveViewMatViewBaseTest extends AbstractLiveViewTest {
             assertRebuiltFromAppliedBase("lv_on_mv");
             Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_MAT_VIEW_BASE, guard.getAbstention());
             Assert.assertEquals(LiveViewRebuildRestatementGuard.VERDICT_NONE, guard.getVerdict());
-            capture.assertLogged("live view rebuild from the applied base runs without the restatement guard [view=lv_on_mv, reason=materialized view base]");
-            capture.assertNotLogged("live view could not read the rebuild's base backlog");
-            capture.assertNotLogged("live view rebuild from the applied base refused");
+            events.assertLogged(LiveViewEvent.REBUILD_UNGUARDED, "[view=lv_on_mv, reason=materialized view base]");
+            events.assertNotLogged(LiveViewEvent.REBUILD_BASE_BACKLOG_UNREADABLE);
+            events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
             assertTtlViewActive();
             assertTtlViewRows(TTL_REBUILT_ROWS);
             assertTtlViewMatchesRecompute();
@@ -339,8 +336,8 @@ public class LiveViewMatViewBaseTest extends AbstractLiveViewTest {
                     2026-01-03T10:00:00.000000Z\ta\t64.0\t118.0
                     """;
 
-            final LogCapture capture = new LogCapture();
-            capture.start();
+            final LiveViewEventRecorder events = new LiveViewEventRecorder();
+            events.start();
             try {
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                     // The first refresh lands in the view's un-flushed lead, and the next two
@@ -372,14 +369,13 @@ public class LiveViewMatViewBaseTest extends AbstractLiveViewTest {
                     fault.disarmAll();
                     driveRefreshToQuiescence(job);
                 }
-                capture.drain();
             } finally {
-                capture.stop();
+                events.stop();
             }
-            capture.assertLogged("live view recomputed window state from applied base [view=lv_on_mv, cause=mid-drain refresh failure]");
-            capture.assertLogged("live view rebuild from the applied base runs without the restatement guard [view=lv_on_mv, reason=materialized view base]");
-            capture.assertNotLogged("retrying the restore");
-            capture.assertNotLogged("live view rebuild from the applied base refused");
+            events.assertLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED, "[view=lv_on_mv, cause=mid-drain refresh failure]");
+            events.assertLogged(LiveViewEvent.REBUILD_UNGUARDED, "[view=lv_on_mv, reason=materialized view base]");
+            events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED_RESTORE_RETRYING);
+            events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
             assertTtlViewActive();
             assertTtlViewRows(rebuiltRows);
             assertTtlViewMatchesRecompute();
@@ -403,19 +399,18 @@ public class LiveViewMatViewBaseTest extends AbstractLiveViewTest {
             shutdown();
             removeTimeline();
 
-            final LogCapture capture = new LogCapture();
+            final LiveViewEventRecorder events = new LiveViewEventRecorder();
             final LiveViewRebuildRestatementGuard guard;
-            capture.start();
+            events.start();
             try {
                 guard = restart();
-                capture.drain();
             } finally {
-                capture.stop();
+                events.stop();
             }
 
             Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_DISABLED, guard.getAbstention());
-            capture.assertNotLogged("runs without the restatement guard");
-            capture.assertNotLogged("live view could not read the rebuild's base backlog");
+            events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
+            events.assertNotLogged(LiveViewEvent.REBUILD_BASE_BACKLOG_UNREADABLE);
             assertRebuiltFromAppliedBase("lv_on_mv");
             assertTtlViewActive();
             assertTtlViewRows(TTL_REBUILT_ROWS);
@@ -452,19 +447,18 @@ public class LiveViewMatViewBaseTest extends AbstractLiveViewTest {
             shutdown();
             Assert.assertFalse("a view that never emitted a row has sealed no timeline", timelineFile().exists());
 
-            final LogCapture capture = new LogCapture();
+            final LiveViewEventRecorder events = new LiveViewEventRecorder();
             final LiveViewRebuildRestatementGuard guard;
-            capture.start();
+            events.start();
             try {
                 guard = restart();
-                capture.drain();
             } finally {
-                capture.stop();
+                events.stop();
             }
 
             assertRebuiltFromAppliedBase("lv_on_mv");
             Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_NOTHING_RETAINED, guard.getAbstention());
-            capture.assertNotLogged("runs without the restatement guard");
+            events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
             assertTtlViewActive();
             assertTtlViewRows("ts\tk\tsv\ts\n");
         });
@@ -546,22 +540,21 @@ public class LiveViewMatViewBaseTest extends AbstractLiveViewTest {
             shutdown();
             removeBaseWal("mvbase");
 
-            final LogCapture capture = new LogCapture();
+            final LiveViewEventRecorder events = new LiveViewEventRecorder();
             final LiveViewRebuildRestatementGuard guard;
-            capture.start();
+            events.start();
             try {
                 guard = restart();
-                capture.drain();
             } finally {
-                capture.stop();
+                events.stop();
             }
 
             Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_MAT_VIEW_BASE, guard.getAbstention());
             Assert.assertEquals(LiveViewRebuildRestatementGuard.VERDICT_NONE, guard.getVerdict());
-            capture.assertLogged("live view re-derived from the applied base after base WAL loss [view=lv_on_mv");
-            capture.assertLogged("live view rebuild from the applied base runs without the restatement guard [view=lv_on_mv, reason=materialized view base]");
-            capture.assertNotLogged("live view could not read the rebuild's base backlog");
-            capture.assertNotLogged("live view rebuild from the applied base refused");
+            events.assertLogged(LiveViewEvent.REDERIVED_AFTER_WAL_LOSS, "[view=lv_on_mv");
+            events.assertLogged(LiveViewEvent.REBUILD_UNGUARDED, "[view=lv_on_mv, reason=materialized view base]");
+            events.assertNotLogged(LiveViewEvent.REBUILD_BASE_BACKLOG_UNREADABLE);
+            events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
             final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv_on_mv");
             Assert.assertNotNull(instance);
             Assert.assertFalse(instance.isCheckpointRecoveryBlocked());
