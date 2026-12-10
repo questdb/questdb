@@ -13658,9 +13658,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             final RecordCursorFactory windowBase = base;
             final IntPredicate windowIsIndependentColumn = isLightPossible
                     ? c -> {
-                        assert c >= 0 && c < columnIndexes.size() && columnIndexes.getQuick(c) >= 0;
-                        return windowBase.hasIndependentFlyweights(columnIndexes.getQuick(c));
-                    }
+                assert c >= 0 && c < columnIndexes.size() && columnIndexes.getQuick(c) >= 0;
+                return windowBase.hasIndependentFlyweights(columnIndexes.getQuick(c));
+            }
                     : RecordComparatorCompiler.ALL_INDEPENDENT;
             for (int i = 0; i < columnCount; i++) {
                 final QueryColumn qc = columns.getQuick(i);
