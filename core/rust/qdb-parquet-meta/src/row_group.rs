@@ -119,7 +119,6 @@ impl<'a> RowGroupBlockReader<'a> {
 
 // ── RowGroupBlockBuilder ───────────────────────────────────────────────
 
-/// Builds a row group block into a `Vec<u8>`.
 /// One row group's dedup sort claim, as the `_pm` footer stores it: see
 /// [`RowGroupBlockBuilder::set_dedup_sort`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -141,6 +140,7 @@ impl RowGroupDedupSort {
     };
 }
 
+/// Builds a row group block into a `Vec<u8>`.
 #[derive(Debug)]
 pub struct RowGroupBlockBuilder {
     pub(crate) num_rows: u64,
