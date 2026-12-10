@@ -534,6 +534,130 @@ public class HorizonJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testHorizonJoinCoveringIndexOrderByUnstableWhereCopiesAboveFilter() throws Exception {
+        // ORDER BY over a covering-index scan skips its sort when a WHERE above it, or the parallel HORIZON JOIN, may
+        // read the scan's page frames, which arrive without random access. A WHERE that is unstable within a cursor
+        // runs serially and offers neither page frames nor random access, so it copies the rows it passes for the
+        // single-threaded HORIZON JOIN, which reads its left-hand side by row id: Materialize sits directly above the
+        // Filter, keyed and not, for one HORIZON JOIN and for several, with the WHERE in the left-hand side, above a
+        // runtime-constant one, or on the HORIZON JOIN itself. A WHERE that is stable within a cursor, above a
+        // runtime-constant one, runs as a parallel filter, which supplies the random access itself, and nothing copies.
+        TestLatchedCounterFunctionFactory.reset(null);
+        try {
+            assertMemoryLeak(() -> {
+                createRowIdJoinTables();
+                final String oneSecond = oneSecondOffset();
+                final String ordered = "(SELECT ts, sym, price FROM %1$s WHERE sym = 'A' ORDER BY ts)";
+                final String filtered = "(SELECT * FROM " + ordered + " WHERE rnd_double() < 2)";
+                final String stacked = "(SELECT * FROM (SELECT * FROM " + ordered + " WHERE now() > '1970-01-01') WHERE rnd_double() < 2)";
+                // The trades of A cost 1.0, 3.0 and 5.0 and see the quotes 100, 102 and 104 at offset 0, one more at
+                // 1s; the latest price of A at each trade, and 1s after it, is 2.0, 4.0 and 3.0.
+                final String keyedA = "offset\tsym\tc\tsp\tab\n"
+                        + "0\tA\t3\t9.0\t102.0\n"
+                        + oneSecond + "\tA\t3\t9.0\t103.0\n";
+                final String notKeyedA = "offset\tc\tsp\tab\n"
+                        + "0\t3\t9.0\t102.0\n"
+                        + oneSecond + "\t3\t9.0\t103.0\n";
+                final String[][] queries = {
+                        // query over %1$s, expected rows
+                        {
+                                "SELECT h.offset, w.sym, count() c, sum(w.price) sp, avg(q.bid) ab FROM " + filtered + " w "
+                                        + "HORIZON JOIN quotes q ON (w.sym = q.sym) LIST (0s, 1s) AS h ORDER BY 1, 2",
+                                keyedA
+                        },
+                        {
+                                "SELECT h.offset, w.sym, count() c, sum(w.price) sp, avg(q.bid) ab FROM " + stacked + " w "
+                                        + "HORIZON JOIN quotes q ON (w.sym = q.sym) LIST (0s, 1s) AS h ORDER BY 1, 2",
+                                keyedA
+                        },
+                        {
+                                "SELECT h.offset, count() c, sum(w.price) sp, avg(q.bid) ab FROM " + filtered + " w "
+                                        + "HORIZON JOIN quotes q ON (w.sym = q.sym) LIST (0s, 1s) AS h ORDER BY 1",
+                                notKeyedA
+                        },
+                        // the WHERE of the HORIZON JOIN names no column, so it stays above the left-hand side
+                        {
+                                "SELECT h.offset, t.sym, count() c, sum(t.price) sp, avg(q.bid) ab FROM " + ordered + " t "
+                                        + "HORIZON JOIN quotes q ON (t.sym = q.sym) LIST (0s, 1s) AS h WHERE rnd_double() < 2 ORDER BY 1, 2",
+                                keyedA
+                        },
+                        {
+                                "SELECT h.offset, count() c, sum(t.price) sp, avg(q.bid) ab FROM " + ordered + " t "
+                                        + "HORIZON JOIN quotes q ON (t.sym = q.sym) LIST (0s, 1s) AS h WHERE rnd_double() < 2 ORDER BY 1",
+                                notKeyedA
+                        },
+                        // several HORIZON JOINs
+                        {
+                                "SELECT h.offset, w.sym, count() c, avg(q.bid) ab, avg(p.price) ap FROM " + filtered + " w "
+                                        + "HORIZON JOIN quotes q ON (w.sym = q.sym) HORIZON JOIN prices p ON (w.sym = p.sym) LIST (0s, 1s) AS h ORDER BY 1, 2",
+                                "offset\tsym\tc\tab\tap\n"
+                                        + "0\tA\t3\t102.0\t3.0\n"
+                                        + oneSecond + "\tA\t3\t103.0\t3.0\n"
+                        },
+                        {
+                                "SELECT h.offset, count() c, avg(q.bid) ab, avg(p.price) ap FROM " + filtered + " w "
+                                        + "HORIZON JOIN quotes q ON (w.sym = q.sym) HORIZON JOIN prices p ON (w.sym = p.sym) LIST (0s, 1s) AS h ORDER BY 1",
+                                "offset\tc\tab\tap\n"
+                                        + "0\t3\t102.0\t3.0\n"
+                                        + oneSecond + "\t3\t103.0\t3.0\n"
+                        },
+                };
+                final String latched = "SELECT h.offset, w.sym, count() c, sum(w.price) sp, avg(q.bid) ab FROM "
+                        + "(SELECT * FROM (SELECT * FROM " + ordered + " WHERE now() > '1970-01-01') WHERE test_latched_counter()) w "
+                        + "HORIZON JOIN quotes q ON (w.sym = q.sym) LIST (0s, 1s) AS h ORDER BY 1, 2";
+                for (boolean isParallel : new boolean[]{false, true}) {
+                    sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
+                    for (String[] query : queries) {
+                        final String covering = query[0].formatted("ci");
+                        assertQuery(covering)
+                                .noLeakCheck()
+                                .sizeMayVary()
+                                .withPlanContaining("Horizon Join")
+                                .withPlanNotContaining("Async Horizon Join", "Async Multi Horizon Join")
+                                .returns(query[1]);
+                        assertPlanCopiesAboveFilter(covering, "rnd_double()<2", 1);
+                        assertSqlCursors(query[0].formatted("trades"), covering);
+                    }
+                    assertQuery(latched.formatted("ci"))
+                            .noLeakCheck()
+                            .sizeMayVary()
+                            .withPlanContaining(
+                                    "Async Filter workers: 1\n",
+                                    "filter: test_latched_counter()\n",
+                                    "Filter filter: 1970-01-01T00:00:00.000000Z<now()\n",
+                                    "CoveringIndex on: sym"
+                            )
+                            .withPlanNotContaining("Materialize")
+                            .returns(keyedA);
+                }
+
+                // approx_percentile() has no parallel form, so the parallel HORIZON JOIN falls back to the single-threaded
+                // one after its left-hand side is generated. That side then has random access: the copy of its topmost
+                // WHERE over a chain of runtime-constant and constant-true ones, or a parallel filter above them.
+                sqlExecutionContext.setParallelHorizonJoinEnabled(true);
+                final String percentile = "SELECT h.offset, w.sym, count() c, approx_percentile(q.bid, 0.5) pq FROM %s w "
+                        + "HORIZON JOIN quotes q ON (w.sym = q.sym) LIST (0s, 1s) AS h ORDER BY 1, 2";
+                final String[] masters = {
+                        "(SELECT * FROM " + ordered + " WHERE now() > '1970-01-01')",
+                        "(SELECT * FROM (SELECT * FROM " + ordered + " WHERE now() > '1970-01-01') WHERE 1 = 1)",
+                        "(SELECT * FROM (SELECT * FROM " + ordered + " WHERE now() > '1970-01-01') WHERE test_latched_counter())",
+                };
+                for (String master : masters) {
+                    final String query = percentile.formatted(master);
+                    assertQuery(query.formatted("ci"))
+                            .noLeakCheck()
+                            .sizeMayVary()
+                            .withPlanContaining("Horizon Join", "CoveringIndex on: sym")
+                            .withPlanNotContaining("Async Horizon Join")
+                            .returns(queryResult(query.formatted("trades")));
+                }
+            });
+        } finally {
+            TestLatchedCounterFunctionFactory.reset(null);
+        }
+    }
+
+    @Test
     public void testHorizonJoinCoveringIndexSubQueryResidualMatView() throws Exception {
         // A materialized view over a HORIZON JOIN whose covering-index left-hand side has a sub-query residual. The
         // residual is stable within a cursor, so it runs as a parallel filter, which gives the HORIZON JOIN the random

@@ -62,10 +62,11 @@ import java.util.Comparator;
 import java.util.concurrent.TimeUnit;
 
 /**
- * SPLICE JOIN and HORIZON JOIN over a covering-index scan of one key with a residual filter. A stable residual runs as
- * a parallel filter, which gives the joins the random access they read their side with, or, for HORIZON JOIN, a
- * filter the parallel join steals. A residual that is unstable within an execution, rnd_double() here, runs serially
- * and copies the rows it passes. Run against the baseline and the candidate classes in fresh JVMs.
+ * SPLICE JOIN and HORIZON JOIN over a covering-index scan of one key with a residual filter, or with a WHERE above an
+ * ORDER BY of the scan, which skips its sort for that WHERE. A stable filter runs as a parallel filter, which gives the
+ * joins the random access they read their side with, or, for HORIZON JOIN, a filter the parallel join steals. A filter
+ * that is unstable within an execution, rnd_double() here, runs serially and copies the rows it passes. Run against
+ * the baseline and the candidate classes in fresh JVMs.
  */
 @State(Scope.Benchmark)
 @BenchmarkMode(Mode.AverageTime)
@@ -77,7 +78,8 @@ public class CoveringRowIdJoinFilterBenchmark {
     // a stable residual, an unstable one that keeps every row, and an unstable one that keeps one row in a hundred
     @Param({"price > 0", "rnd_double() < 2", "rnd_double() < 0.01"})
     public String filter;
-    @Param({"splice", "horizon"})
+    // the filter as the residual of the scan, or as a WHERE above an ORDER BY of the scan
+    @Param({"splice", "horizon", "splice-ordered", "horizon-ordered"})
     public String join;
     @Param({"1000000"})
     public int rowsPerKey;
@@ -140,10 +142,14 @@ public class CoveringRowIdJoinFilterBenchmark {
             engine.execute("CREATE TABLE quotes (ts TIMESTAMP, sym SYMBOL, bid DOUBLE) TIMESTAMP(ts) PARTITION BY DAY", context);
             engine.execute("INSERT INTO quotes SELECT timestamp_sequence('2024-01-01', 10_000L),"
                     + " CASE WHEN x % 2 = 0 THEN 'A' ELSE 'B' END, x::DOUBLE FROM long_sequence(" + rowsPerKey / 5 + ")", context);
+            final String ordered = "(SELECT * FROM (SELECT ts, sym, price FROM ci WHERE sym = 'A' ORDER BY ts) WHERE " + filter + ")";
             final String sql = switch (join) {
                 case "splice" -> "SELECT * FROM (SELECT * FROM ci WHERE sym = 'A' AND " + filter + ") w SPLICE JOIN quotes q ON (w.sym = q.sym)";
                 case "horizon" -> "SELECT h.offset, count() c, sum(w.price) sp, avg(q.bid) ab FROM ci w HORIZON JOIN quotes q ON (w.sym = q.sym)"
                         + " LIST (0s, 1s) AS h WHERE w.sym = 'A' AND " + filter;
+                case "splice-ordered" -> "SELECT * FROM " + ordered + " w SPLICE JOIN quotes q ON (w.sym = q.sym)";
+                case "horizon-ordered" -> "SELECT h.offset, count() c, sum(w.price) sp, avg(q.bid) ab FROM " + ordered
+                        + " w HORIZON JOIN quotes q ON (w.sym = q.sym) LIST (0s, 1s) AS h";
                 default -> throw new IllegalArgumentException("unknown join: " + join);
             };
             factory = compiler.compile(sql, context).getRecordCursorFactory();

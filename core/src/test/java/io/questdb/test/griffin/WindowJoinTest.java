@@ -7679,6 +7679,41 @@ public class WindowJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSpliceJoinOverConstantFalseWindowJoinUnstableWhereCopiesPassingRows() throws Exception {
+        // A WINDOW JOIN whose ON clause folds to false splices NULL aggregates onto its covering-index master and passes
+        // the master's page frames on, without random access, so ORDER BY on its timestamp skips its sort for a WHERE
+        // above it. A WHERE that is unstable within a cursor runs serially, so it copies the rows it passes for SPLICE
+        // JOIN, which reads its sides by row id: Materialize sits directly above its Filter. Rows of the same SPLICE
+        // JOIN over a table of the WINDOW JOIN's rows are the reference.
+        assertMemoryLeak(() -> {
+            createSpliceOverWindowJoinTables();
+            final String constantFalseOverCoveringIndex = "SELECT t.sym, avg(p.price) ap, t.ts FROM (SELECT ts, sym, price FROM ci WHERE sym = 'A') t " +
+                    "WINDOW JOIN prices p ON (t.sym = p.sym AND 1 = 0) RANGE BETWEEN 1 MINUTE PRECEDING AND CURRENT ROW EXCLUDE PREVAILING ORDER BY t.ts";
+            execute("CREATE TABLE z_ref AS (" + constantFalseOverCoveringIndex + ") TIMESTAMP(ts) PARTITION BY DAY");
+            final String operand = "(SELECT * FROM %s WHERE rnd_double() < 2)";
+            assertQuery(spliceOverOperand(operand.formatted("(" + constantFalseOverCoveringIndex + ")")))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining(
+                            "Splice Join",
+                            """
+                                            Materialize
+                                                Filter filter: rnd_double()<2
+                                                    SelectedRecord
+                                                        ExtraNullColumnRecord
+                                                            CoveringIndex on: sym with: ts
+                                                              filter: sym='A'
+                                    """
+                    )
+                    .returns(spliceOfSymbolARows("null", "null", "null", false));
+            assertSqlCursors(
+                    spliceOverOperand(operand.formatted("z_ref")),
+                    spliceOverOperand(operand.formatted("(" + constantFalseOverCoveringIndex + ")"))
+            );
+        });
+    }
+
+    @Test
     public void testSpliceJoinOverWindowJoinSortedByTimestamp() throws Exception {
         // SPLICE JOIN reads both sides by row id, so ORDER BY on the designated timestamp of a WINDOW JOIN keeps its
         // sort on either side, although the rows already arrive in that order.

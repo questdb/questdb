@@ -604,10 +604,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     // id: whether a parallel filter or the parallel HORIZON JOIN above rowIdOrderByModel may read the page frames its
     // rows arrive in.
     private boolean isRowIdOrderByFrameReaderAbove;
-    // generateOrderBy() sets this flag when it skips the sort for rowIdOrderByModel because a WHERE above promised an async filter.
-    // If that WHERE falls back to a non-async operator, maybeRestoreSkippedRowIdRandomAccess() materializes random access.
-    private boolean isRowIdOrderBySortSkipped;
-    private IQueryModel rowIdOrderByPromiseFilterModel;
     // Used to pass ORDER BY context from outer query down to join generation for markout horizon optimization
     // Tracks the last model with non-empty ORDER BY as we descend through nested models
     private IQueryModel lastSeenOrderByModel;
@@ -615,10 +611,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     // id: the model whose ORDER BY produces that operand's rows. generateOrderBy() keeps its sort when the rows
     // already arrive in order but only the sort can give them random access.
     private IQueryModel rowIdOrderByModel;
-    // While generateJoins() generates an operand that SPLICE JOIN or the single-threaded HORIZON JOIN reads by row id,
-    // and no ORDER BY sorts its rows: the table model whose scan produces them and the models above it, below the first
-    // VIRTUAL projection, LIMIT or set operation, whose WHERE may read that scan's page frames. Null otherwise, and
-    // when parallel filters are disabled.
+    // While generateJoins() generates an operand that SPLICE JOIN or the single-threaded HORIZON JOIN reads by row id
+    // and an ORDER BY produces its rows: the topmost model of rowIdScanFilterModels. When the page frames of those
+    // rows reach its constant-true or runtime-constant WHERE unread, maybeRestoreSkippedRowIdRandomAccess() copies them.
+    private IQueryModel rowIdOrderByTopFilterModel;
+    // While generateJoins() generates an operand that SPLICE JOIN or the single-threaded HORIZON JOIN reads by row id:
+    // the models, topmost first, below the first VIRTUAL projection, LIMIT or set operation, whose WHERE may read the
+    // page frames its rows arrive in: with an ORDER BY, the models above it, which find those frames when ORDER BY
+    // skips its sort; without one, the table model whose scan produces the rows and the models above it. Null when
+    // there are none, and when parallel filters are disabled.
     private ObjList<IQueryModel> rowIdScanFilterModels;
     private int whereClauseParserDepth;
     @Nullable
@@ -797,8 +798,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         horizonJoinSlaveModel = null;
         rowIdOrderByModel = null;
         isRowIdOrderByFrameReaderAbove = false;
-        isRowIdOrderBySortSkipped = false;
-        rowIdOrderByPromiseFilterModel = null;
+        rowIdOrderByTopFilterModel = null;
         rowIdScanFilterModels = null;
         whereClauseParserDepth = 0;
         symbolEstimator.clear();
@@ -4134,9 +4134,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     // cut the readers above them off. A UNION never offers random access and LATEST ON over a random-access input
     // emits rows in key order (LatestByLightRecordCursorFactory), so both stop the walk, as do the models that build
     // their own cursors: GROUP BY, window, WINDOW JOIN, HORIZON JOIN, DISTINCT, cursor and SHOW models, joins and
-    // tables. When the walk ends at a table instead, it records the table model and the models whose WHERE may read
-    // its scan's page frames: a constant or runtime-constant WHERE and a SELECT_MODEL_CHOOSE projection pass the
-    // frames up, so which WHERE reads them shows only when its filter compiles.
+    // tables. At the ORDER BY it also records the models above it whose WHERE may read the page frames of its rows,
+    // and the topmost of them. When the walk ends at a table instead, it records the table model and the models whose
+    // WHERE may read its scan's page frames. In both cases a constant or runtime-constant WHERE and a
+    // SELECT_MODEL_CHOOSE projection pass the frames up, so which WHERE reads them shows only when its filter compiles.
     private void findRowIdOrderByModel(
             IQueryModel model,
             boolean processJoins,
@@ -4144,11 +4145,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             boolean isParallelFilterEnabled
     ) {
         rowIdOrderByModel = null;
-        isRowIdOrderBySortSkipped = false;
-        rowIdOrderByPromiseFilterModel = null;
+        rowIdOrderByTopFilterModel = null;
         rowIdScanFilterModels = null;
         boolean isFrameReaderAbove = isFrameReaderAtTop;
-        IQueryModel promiseFilterModel = null;
         final ObjList<IQueryModel> scanFilterModels = new ObjList<>();
         while (true) {
             if (model instanceof QueryModelWrapper wrapper) {
@@ -4163,18 +4162,19 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     return;
                 }
                 isFrameReaderAbove = false;
-                promiseFilterModel = null;
                 scanFilterModels.clear();
             }
             if (model.getLimitLo() != null || model.getLimitHi() != null) {
                 isFrameReaderAbove = false;
-                promiseFilterModel = null;
                 scanFilterModels.clear();
             }
             if (model.getOrderHash().size() > 0) {
                 rowIdOrderByModel = model;
                 isRowIdOrderByFrameReaderAbove = isFrameReaderAbove;
-                rowIdOrderByPromiseFilterModel = promiseFilterModel;
+                if (scanFilterModels.size() > 0) {
+                    rowIdOrderByTopFilterModel = scanFilterModels.getQuick(0);
+                    rowIdScanFilterModels = scanFilterModels;
+                }
                 return;
             }
             if (model.getLatestBy().size() > 0) {
@@ -4186,7 +4186,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 // its WHERE reads the projection, which offers no page frames
                 case IQueryModel.SELECT_MODEL_VIRTUAL -> {
                     isFrameReaderAbove = false;
-                    promiseFilterModel = null;
                     scanFilterModels.clear();
                 }
                 case IQueryModel.SELECT_MODEL_GROUP_BY, IQueryModel.SELECT_MODEL_WINDOW,
@@ -4215,7 +4214,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     && model.getSelectModelType() != IQueryModel.SELECT_MODEL_VIRTUAL
                     && (model.getWhereClause() != null || model.getBackupWhereClause() != null)) {
                 isFrameReaderAbove = true;
-                promiseFilterModel = model;
                 scanFilterModels.add(model);
             }
             model = model.getNestedModel();
@@ -6078,7 +6076,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 enablePreTouch
                         );
                         perWorkerFilters = null;
-                        clearRowIdOrderByPromise(model);
                         return asyncJitFilterFactory;
                     } catch (SqlException | LimitOverflowException ex) {
                         // for these errors we are intentionally **not** rethrowing the exception
@@ -6133,12 +6130,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         enablePreTouch
                 );
                 perWorkerFilters = null;
-                clearRowIdOrderByPromise(model);
                 return asyncFilterFactory;
             }
-            final RecordCursorFactory base = factory;
-            factory = null;
-            factory = maybeRestoreSkippedRowIdRandomAccess(base, model);
             isRowIdScanCopyRequired = isRowIdScanCopyRequired(factory, filter, model);
             serialFilter = new FilteredRecordCursorFactory(factory, filter);
         } catch (Throwable e) {
@@ -7656,8 +7649,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     final IQueryModel previousHorizonSlaveModel = horizonJoinSlaveModel;
                     final IQueryModel previousRowIdOrderByModel = rowIdOrderByModel;
                     final boolean previousRowIdOrderByFrameReaderAbove = isRowIdOrderByFrameReaderAbove;
-                    final boolean previousRowIdOrderBySortSkipped = isRowIdOrderBySortSkipped;
-                    final IQueryModel previousRowIdOrderByPromiseFilterModel = rowIdOrderByPromiseFilterModel;
+                    final IQueryModel previousRowIdOrderByTopFilterModel = rowIdOrderByTopFilterModel;
                     final ObjList<IQueryModel> previousRowIdScanFilterModels = rowIdScanFilterModels;
                     if (slaveModel.getJoinType() == IQueryModel.JOIN_HORIZON) {
                         horizonJoinSlaveModel = slaveModel;
@@ -7724,8 +7716,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         horizonJoinSlaveModel = previousHorizonSlaveModel;
                         rowIdOrderByModel = previousRowIdOrderByModel;
                         isRowIdOrderByFrameReaderAbove = previousRowIdOrderByFrameReaderAbove;
-                        isRowIdOrderBySortSkipped = previousRowIdOrderBySortSkipped;
-                        rowIdOrderByPromiseFilterModel = previousRowIdOrderByPromiseFilterModel;
+                        rowIdOrderByTopFilterModel = previousRowIdOrderByTopFilterModel;
                         rowIdScanFilterModels = previousRowIdScanFilterModels;
                     }
 
@@ -10252,7 +10243,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         // JOIN reads them by row id and only the sort can give them random access.
         final boolean isRowIdSortRequired = isRowIdSortRequired(recordCursorFactory, model);
         if (recordCursorFactory.followedOrderByAdvice() && !isRowIdSortRequired) {
-            markRowIdSortSkippedIfPromised(recordCursorFactory, model);
             return recordCursorFactory;
         }
         try {
@@ -10315,7 +10305,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         if (orderByColumnCount == 1) {
                             if (directionMatchesScan(orderByColumnNameToIndexMap.get(column), recordCursorFactory.getScanDirection())
                                     && !isRowIdSortRequired) {
-                                markRowIdSortSkippedIfPromised(recordCursorFactory, model);
                                 return recordCursorFactory;
                             }
                         } else { // orderByColumnCount > 1
@@ -16240,8 +16229,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
     // With parallel filters enabled, a WHERE over page frames runs serially only when its filter is unstable within a
     // cursor. In an operand that SPLICE JOIN or the single-threaded HORIZON JOIN reads by row id, the parallel filter
-    // such a WHERE ran as supplied the random access its scan lacks, so its serial filter copies the rows it passes.
-    // The copy also replays them on a rewind, so no row is filtered twice.
+    // such a WHERE ran as supplied the random access its rows lack (a scan's, or those of an ORDER BY that skipped its
+    // sort for it), so its serial filter copies the rows it passes. The copy also replays them on a rewind, so no row
+    // is filtered twice.
     private boolean isRowIdScanCopyRequired(RecordCursorFactory base, Function filter, IQueryModel model) {
         if (rowIdScanFilterModels != null
                 && rowIdScanFilterModels.contains(model) // identity: QueryModel does not override equals()
@@ -16340,28 +16330,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return isOverStreamGroupBy(base) ? Long.MAX_VALUE : configuration.getSqlSortValueMaxBytes();
     }
 
-    private void clearRowIdOrderByPromise(IQueryModel model) {
-        if (model == rowIdOrderByPromiseFilterModel) {
-            isRowIdOrderBySortSkipped = false;
-            rowIdOrderByPromiseFilterModel = null;
-        }
-    }
-
-    private void markRowIdSortSkippedIfPromised(RecordCursorFactory recordCursorFactory, IQueryModel model) {
-        if (model == rowIdOrderByModel
-                && rowIdOrderByPromiseFilterModel != null
-                && !recordCursorFactory.recordCursorSupportsRandomAccess()
-                && recordCursorFactory.supportsPageFrameCursor()) {
-            isRowIdOrderBySortSkipped = true;
-        }
-    }
-
+    // A constant-true or runtime-constant WHERE passes the page frames of its input up, so a WHERE above it may still
+    // filter them and copy only the rows it passes (isRowIdScanCopyRequired()). When the page frames of the rows of
+    // rowIdOrderByModel reach the topmost WHERE that may read them without random access, ORDER BY skipped its sort for
+    // a reader that never read them, and that WHERE copies the rows.
     private RecordCursorFactory maybeRestoreSkippedRowIdRandomAccess(RecordCursorFactory factory, IQueryModel model) {
-        if (model == rowIdOrderByPromiseFilterModel && isRowIdOrderBySortSkipped) {
-            isRowIdOrderBySortSkipped = false;
-            isRowIdOrderByFrameReaderAbove = false;
-            rowIdOrderByPromiseFilterModel = null;
-            assert !factory.recordCursorSupportsRandomAccess();
+        if (model == rowIdOrderByTopFilterModel && factory.supportsPageFrameCursor() && !factory.recordCursorSupportsRandomAccess()) {
             return materialize(factory, true);
         }
         return factory;

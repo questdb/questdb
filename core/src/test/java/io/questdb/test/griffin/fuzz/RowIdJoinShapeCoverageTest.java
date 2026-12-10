@@ -47,9 +47,11 @@ import java.util.regex.Pattern;
  * timestamp order without random access, and those two joins read their sides by row id, so ORDER BY keeps its sort
  * for them. QueryFuzzTest skips a query that fails to compile on both storages, so it stays green if that sort goes
  * missing; {@link #testWindowJoinSideKeepsRandomAccess} compiles the WINDOW JOIN sides of the corpus to catch that.
- * The same joins read a covering-index scan with a residual that is unstable within a cursor, which runs as a
- * serial filter, so the filter copies the rows it passes for them; {@link #testUnstableResidualSideKeepsRandomAccess}
- * compiles those sides of the corpus.
+ * The same joins read a covering-index scan under filters (see {@link FuzzSource#rowIdJoinSide}): a residual that is
+ * unstable within a cursor, which runs as a serial filter, so the filter copies the rows it passes for them, directly
+ * over the scan or over an ORDER BY that skips its sort for it, and chains of runtime-constant and constant-true WHEREs
+ * or a stable WHERE above that ORDER BY; {@link #testUnstableResidualSideKeepsRandomAccess} compiles those sides of
+ * the corpus.
  * The generator is random, so each assertion runs over a corpus drawn from a fixed seed.
  */
 public class RowIdJoinShapeCoverageTest extends AbstractCairoTest {
@@ -57,6 +59,31 @@ public class RowIdJoinShapeCoverageTest extends AbstractCairoTest {
     // The seed of a fuzz run whose tables all index sym with a posting index that has INCLUDE columns, which the
     // covering-index sides need; the run of the default seed has no such table.
     private static final long COVERING_CORPUS_SEED = 90;
+    // A covering-index side takes one of six forms, so their corpus is larger than the WINDOW JOIN one: each form is a
+    // side of over a hundred SPLICE JOINs and HORIZON JOINs in it, which leaves a wide margin above the floor.
+    private static final int COVERING_CORPUS_SIZE = 100_000;
+    // A constant-true WHERE above a runtime-constant one over an ORDER BY over the covering-index scan; group 1 is the
+    // table.
+    private static final Pattern COVERING_ORDERED_CONSTANT_SIDE = Pattern.compile(
+            "\\(SELECT \\* FROM \\(SELECT \\* FROM \\(SELECT [^()]+ FROM (fuzz_t\\d+) WHERE sym = '[^']*' ORDER BY \\w+\\) "
+                    + "WHERE now\\(\\) > '1970-01-01'\\) WHERE 1 = 1\\)"
+    );
+    // The unstable WHERE above an ORDER BY over the covering-index scan; group 1 is the table.
+    private static final Pattern COVERING_ORDERED_SIDE = Pattern.compile(
+            "\\(SELECT \\* FROM \\(SELECT [^()]+ FROM (fuzz_t\\d+) WHERE sym = '[^']*' ORDER BY \\w+\\) WHERE rnd_double\\(\\) < 2\\.0\\)"
+    );
+    // A sub-query filter, which is stable within a cursor, above a runtime-constant WHERE over an ORDER BY over the
+    // covering-index scan; group 1 is the table.
+    private static final Pattern COVERING_ORDERED_STABLE_SIDE = Pattern.compile(
+            "\\(SELECT \\* FROM \\(SELECT \\* FROM \\(SELECT [^()]+ FROM (fuzz_t\\d+) WHERE sym = '[^']*' ORDER BY \\w+\\) "
+                    + "WHERE now\\(\\) > '1970-01-01'\\) WHERE \\(SELECT count\\(\\) FROM fuzz_t\\d+\\) >= 0\\)"
+    );
+    // The unstable WHERE above a runtime-constant one over an ORDER BY over the covering-index scan; group 1 is the
+    // table.
+    private static final Pattern COVERING_ORDERED_STACKED_SIDE = Pattern.compile(
+            "\\(SELECT \\* FROM \\(SELECT \\* FROM \\(SELECT [^()]+ FROM (fuzz_t\\d+) WHERE sym = '[^']*' ORDER BY \\w+\\) "
+                    + "WHERE now\\(\\) > '1970-01-01'\\) WHERE rnd_double\\(\\) < 2\\.0\\)"
+    );
     // The unstable residual on the covering-index scan, next to a stable predicate on a covered column.
     private static final Pattern COVERING_RESIDUAL_SIDE = Pattern.compile(
             "\\(SELECT [^()]+ FROM fuzz_t\\d+ WHERE sym = '[^']*' AND [^()]+ AND rnd_double\\(\\) < 2\\.0\\)"
@@ -84,8 +111,15 @@ public class RowIdJoinShapeCoverageTest extends AbstractCairoTest {
     @Test
     public void testCorpusCoversUnstableResidualSides() throws Exception {
         assertMemoryLeak(() -> {
-            final ObjList<String> corpus = generateCorpus(new Rnd(COVERING_CORPUS_SEED, 0x7041));
-            for (Pattern side : new Pattern[]{COVERING_RESIDUAL_SIDE, COVERING_STACKED_SIDE}) {
+            final ObjList<String> corpus = generateCorpus(new Rnd(COVERING_CORPUS_SEED, 0x7041), COVERING_CORPUS_SIZE);
+            for (Pattern side : new Pattern[]{
+                    COVERING_RESIDUAL_SIDE,
+                    COVERING_STACKED_SIDE,
+                    COVERING_ORDERED_SIDE,
+                    COVERING_ORDERED_STACKED_SIDE,
+                    COVERING_ORDERED_CONSTANT_SIDE,
+                    COVERING_ORDERED_STABLE_SIDE
+            }) {
                 assertCorpusCount(corpus, " SPLICE JOIN ", side);
                 assertCorpusCount(corpus, " HORIZON JOIN ", side);
             }
@@ -96,20 +130,37 @@ public class RowIdJoinShapeCoverageTest extends AbstractCairoTest {
     public void testUnstableResidualSideKeepsRandomAccess() throws Exception {
         // A covering-index scan offers page frames but no random access, and its unstable residual runs as a serial
         // filter, which offers neither, so the filter copies the rows it passes for SPLICE JOIN and the single-threaded
-        // HORIZON JOIN. No such join may fail for the lack of random access where its twin compiles: the same query with
-        // the residual left stable, which runs as a parallel filter, or with the bare table in place of the side. A twin
+        // HORIZON JOIN. So does an unstable WHERE above an ORDER BY that skips its sort for it, with the copy directly
+        // above its Filter, never below it. A chain of runtime-constant and constant-true WHEREs above that ORDER BY
+        // copies the rows at its topmost WHERE, and a stable WHERE above the chain reads the page frames as a parallel
+        // filter. No such join may fail for the lack of random access where its twin compiles: the same query with the
+        // residual left stable, which runs as a parallel filter, or with the bare table in place of the side. A twin
         // that fails, for example over a WINDOW JOIN on the other side that lost its ORDER BY, skips the query. The
         // check counts the queries that read a covering-index scan; a WHERE pushed into the side can fold it to an
         // empty table.
         assertMemoryLeak(() -> {
-            final ObjList<String> corpus = generateCorpus(new Rnd(COVERING_CORPUS_SEED, 0x7041));
+            final ObjList<String> corpus = generateCorpus(new Rnd(COVERING_CORPUS_SEED, 0x7041), COVERING_CORPUS_SIZE);
+            // the sides whose twin reads the bare table
+            final Pattern[] tableSides = {
+                    COVERING_STACKED_SIDE,
+                    COVERING_ORDERED_SIDE,
+                    COVERING_ORDERED_STACKED_SIDE,
+                    COVERING_ORDERED_CONSTANT_SIDE,
+                    COVERING_ORDERED_STABLE_SIDE
+            };
+            final boolean[] hasTableSide = new boolean[tableSides.length];
+            final int[] tableSideCompiled = new int[tableSides.length];
             int residualCompiled = 0;
-            int stackedCompiled = 0;
+            int copiedAboveOrderedFilter = 0;
             for (int i = 0, n = corpus.size(); i < n; i++) {
                 final String sql = corpus.getQuick(i);
                 final boolean hasResidualSide = COVERING_RESIDUAL_SIDE.matcher(sql).find();
-                final boolean hasStackedSide = COVERING_STACKED_SIDE.matcher(sql).find();
-                if (!hasResidualSide && !hasStackedSide) {
+                boolean hasSide = hasResidualSide;
+                for (int k = 0; k < tableSides.length; k++) {
+                    hasTableSide[k] = tableSides[k].matcher(sql).find();
+                    hasSide |= hasTableSide[k];
+                }
+                if (!hasSide) {
                     continue;
                 }
                 String twin = sql;
@@ -121,8 +172,10 @@ public class RowIdJoinShapeCoverageTest extends AbstractCairoTest {
                     }
                     twin = matcher.appendTail(stable).toString();
                 }
-                if (hasStackedSide) {
-                    twin = COVERING_STACKED_SIDE.matcher(twin).replaceAll("$1");
+                for (int k = 0; k < tableSides.length; k++) {
+                    if (hasTableSide[k]) {
+                        twin = tableSides[k].matcher(twin).replaceAll("$1");
+                    }
                 }
                 if (!compiles(twin)) {
                     continue;
@@ -135,16 +188,33 @@ public class RowIdJoinShapeCoverageTest extends AbstractCairoTest {
                 }
                 if (Chars.contains(plan, "CoveringIndex") || Chars.contains(plan, "AdaptiveSymbolPattern")) {
                     residualCompiled += hasResidualSide ? 1 : 0;
-                    stackedCompiled += hasStackedSide ? 1 : 0;
+                    for (int k = 0; k < tableSides.length; k++) {
+                        tableSideCompiled[k] += hasTableSide[k] ? 1 : 0;
+                    }
+                    // the copy of an unstable filter's input would hold the rows it rejects and filter them again on a
+                    // rewind
+                    Assert.assertFalse(sql + "\n" + plan, hasFilterDirectlyAbove(plan, "rnd_double()<2.0", "Materialize"));
+                    // COVERING_ORDERED_SIDE or COVERING_ORDERED_STACKED_SIDE, without the sides whose topmost WHERE
+                    // copies the rows or reads them as a parallel filter
+                    if ((hasTableSide[1] || hasTableSide[2]) && !hasTableSide[3] && !hasTableSide[4]) {
+                        Assert.assertTrue(sql + "\n" + plan, isEveryCopyDirectlyAbove(plan, "rnd_double()<2.0"));
+                        copiedAboveOrderedFilter += Chars.contains(plan, "Materialize") ? 1 : 0;
+                    }
                 }
             }
             Assert.assertTrue(
                     "only " + residualCompiled + " SPLICE and HORIZON JOINs over an unstable residual on a covering-index scan compiled to read it",
                     residualCompiled >= MIN_QUERIES_PER_SHAPE
             );
+            for (int k = 0; k < tableSides.length; k++) {
+                Assert.assertTrue(
+                        "only " + tableSideCompiled[k] + " SPLICE and HORIZON JOINs over the side " + tableSides[k] + " compiled to read its covering-index scan",
+                        tableSideCompiled[k] >= MIN_QUERIES_PER_SHAPE
+                );
+            }
             Assert.assertTrue(
-                    "only " + stackedCompiled + " SPLICE and HORIZON JOINs over an unstable WHERE above a covering-index scan compiled to read it",
-                    stackedCompiled >= MIN_QUERIES_PER_SHAPE
+                    "only " + copiedAboveOrderedFilter + " SPLICE and HORIZON JOINs over an unstable WHERE above an ORDER BY copied its rows above its filter",
+                    copiedAboveOrderedFilter >= MIN_QUERIES_PER_SHAPE
             );
         });
     }
@@ -193,7 +263,7 @@ public class RowIdJoinShapeCoverageTest extends AbstractCairoTest {
             }
         }
         Assert.assertTrue(
-                "the generator produced " + count + " queries with" + join + "over the side " + side + " in " + CORPUS_SIZE + " queries",
+                "the generator produced " + count + " queries with" + join + "over the side " + side + " in " + corpus.size() + " queries",
                 count >= MIN_QUERIES_PER_SHAPE
         );
     }
@@ -206,6 +276,19 @@ public class RowIdJoinShapeCoverageTest extends AbstractCairoTest {
         } catch (SqlException | ImplicitCastException e) {
             return false;
         }
+    }
+
+    // Whether a line of the plan directly above one that starts with `child`, one level deeper, is a filter that
+    // contains `filter`.
+    private static boolean hasFilterDirectlyAbove(CharSequence plan, String filter, String child) {
+        final String[] lines = plan.toString().split("\n");
+        for (int i = 0; i + 1 < lines.length; i++) {
+            final int indent = lines[i].indexOf("Filter filter: ");
+            if (indent > -1 && lines[i].contains(filter) && lines[i + 1].startsWith(" ".repeat(indent + 4) + child)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // Whether a WINDOW JOIN of the optimised query lost its ORDER BY.
@@ -223,6 +306,20 @@ public class RowIdJoinShapeCoverageTest extends AbstractCairoTest {
                 || (model.getUnionModel() != null && hasWindowJoinWithoutOrderBy(model.getUnionModel()));
     }
 
+    // Whether every copy in the plan reads a filter that contains `filter` directly below it.
+    private static boolean isEveryCopyDirectlyAbove(CharSequence plan, String filter) {
+        final String[] lines = plan.toString().split("\n");
+        for (int i = 0; i < lines.length; i++) {
+            final int indent = lines[i].indexOf("Materialize");
+            if (indent > -1 && (i + 1 == lines.length
+                    || !lines[i + 1].startsWith(" ".repeat(indent + 4) + "Filter filter: ")
+                    || !lines[i + 1].contains(filter))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // Whether every WINDOW JOIN of the optimised query still carries its ORDER BY. A query the optimiser rejects never
     // reaches the joins.
     private static boolean isWindowJoinOrderByKept(SqlCompiler compiler, String sql) {
@@ -237,11 +334,11 @@ public class RowIdJoinShapeCoverageTest extends AbstractCairoTest {
 
     // The corpus over the tables of a fixed-seed fuzz run.
     private ObjList<String> generateCorpus() throws SqlException {
-        return generateCorpus(new Rnd(0x5eed, 0x7041));
+        return generateCorpus(new Rnd(0x5eed, 0x7041), CORPUS_SIZE);
     }
 
-    // The corpus over the tables of the fuzz run the generator draws.
-    private ObjList<String> generateCorpus(Rnd rnd) throws SqlException {
+    // The corpus of `size` queries over the tables of the fuzz run the generator draws.
+    private ObjList<String> generateCorpus(Rnd rnd, int size) throws SqlException {
         final FuzzConfig config = new FuzzConfig(rnd);
         final FuzzTableFactory factory = new FuzzTableFactory(config);
         final ObjList<FuzzTable> tables = new ObjList<>();
@@ -249,7 +346,7 @@ public class RowIdJoinShapeCoverageTest extends AbstractCairoTest {
             tables.add(factory.create(rnd, "fuzz_t" + i, sql -> execute(sql), AbstractCairoTest::drainWalQueue));
         }
         final ObjList<String> corpus = new ObjList<>();
-        for (int i = 0; i < CORPUS_SIZE; i++) {
+        for (int i = 0; i < size; i++) {
             corpus.add(QueryGenerator.generate(rnd, tables, null, false, true, true, true, true, true, true, config).sql());
         }
         return corpus;

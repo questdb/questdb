@@ -24,6 +24,7 @@
 
 package io.questdb.test.cutlass.pgwire;
 
+import io.questdb.PropertyKey;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Os;
 import io.questdb.std.Unsafe;
@@ -37,6 +38,55 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 
 public class PGHorizonJoinTest extends BasePGTest {
+
+    @Test
+    public void testCoveringIndexOrderByUnstableWherePreparedTwice() throws Exception {
+        // A HORIZON JOIN reads a covering-index side whose ORDER BY skips its sort for an unstable WHERE above it, bound
+        // by a parameter, so the serial filter of that WHERE copies the rows it passes, and the join value budget
+        // bounds the copy. One prepared statement runs with a bound that every row passes, then, after 20_000 more rows
+        // of A, which the budget cannot hold, with one that no row passes: the copy holds none of them, and the join
+        // returns no rows. The trades of A cost 1.0, 3.0 and 5.0 and see the quotes 100, 102 and 104 at offset 0, one
+        // more at 1s. Query workers enable the parallel filters whose random access the copy restores.
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_PAGE_SIZE, 4096);
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_MAX_PAGES, 1);
+        final int previousWorkerCount = sharedQueryWorkerCount;
+        sharedQueryWorkerCount = 2;
+        try {
+            assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+                createCoveringTables(connection);
+                try (PreparedStatement ps = connection.prepareStatement("""
+                        SELECT h.offset, w.sym, count() c, sum(w.price) sp, avg(q.bid) ab
+                        FROM (SELECT * FROM (SELECT ts, sym, price FROM ci WHERE sym = 'A' ORDER BY ts) WHERE rnd_double() < ?) w
+                        HORIZON JOIN quotes q ON (w.sym = q.sym) LIST (0s, 1s) AS h
+                        ORDER BY 1, 2
+                        """)) {
+                    ps.setDouble(1, 2);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        assertResultSet(
+                                """
+                                        offset[BIGINT],sym[VARCHAR],c[BIGINT],sp[DOUBLE],ab[DOUBLE]
+                                        0,A,3,9.0,102.0
+                                        1000000,A,3,9.0,103.0
+                                        """,
+                                sink,
+                                rs
+                        );
+                    }
+                    try (PreparedStatement insert = connection.prepareStatement(
+                            "INSERT INTO ci SELECT '2024-01-03'::TIMESTAMP + x * 1_000_000L, 'A', x::DOUBLE FROM long_sequence(20_000)"
+                    )) {
+                        Assert.assertFalse(insert.execute());
+                    }
+                    ps.setDouble(1, 0);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        assertResultSet("offset[BIGINT],sym[VARCHAR],c[BIGINT],sp[DOUBLE],ab[DOUBLE]\n", sink, rs);
+                    }
+                }
+            });
+        } finally {
+            sharedQueryWorkerCount = previousWorkerCount;
+        }
+    }
 
     @Test
     public void testCoveringIndexUnstableResidualDisconnectMidStream() throws Exception {
