@@ -4,7 +4,7 @@ A partition can hold several PIECES over ONE set of column files. A composite pa
 FILE; a piece is a ROW GROUP. New rows go at the tail, untouched pieces stay put, and the geometry lives
 in a `_geometry` file opened only when a query or commit lands on that partition.
 
-Behind `cairo.o3.partition.merge.append.enabled`. OFF in production, ON by default in tests.
+Behind `cairo.o3.partition.merge.append.enabled`. ON by default.
 
 ## What problem this solves
 
