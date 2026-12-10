@@ -62,6 +62,8 @@ public interface DirectLongLongSortedList extends QuietCloseable, Mutable, Reope
 
         void toTop();
 
+        void toTop(int skip);
+
         long value();
     }
 }

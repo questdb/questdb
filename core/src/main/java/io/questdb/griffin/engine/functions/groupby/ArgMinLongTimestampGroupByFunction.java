@@ -113,6 +113,11 @@ public class ArgMinLongTimestampGroupByFunction extends LongFunction implements 
     }
 
     @Override
+    public boolean isReadThreadSafe() {
+        return true;
+    }
+
+    @Override
     public boolean isThreadSafe() {
         return BinaryFunction.super.isThreadSafe();
     }

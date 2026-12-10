@@ -3792,7 +3792,7 @@ public class GroupByTest extends AbstractCairoTest {
             assertQuery(query1)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light lo: 1000 hi: 1010
+                            Long Top K lo: 1000 hi: 1010
                               keys: [PageViews desc]
                                 VirtualRecord
                                   functions: [TraficSourceID,SearchEngineID,AdvEngineID,Src,Dst,PageViews]
@@ -3817,7 +3817,7 @@ public class GroupByTest extends AbstractCairoTest {
             assertQuery(query2)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light lo: 1000 hi: 1010
+                            Long Top K lo: 1000 hi: 1010
                               keys: [PageViews desc]
                                 VirtualRecord
                                   functions: [TraficSourceID,SearchEngineID,AdvEngineID,Src,URL,PageViews]
@@ -3841,7 +3841,7 @@ public class GroupByTest extends AbstractCairoTest {
             assertQuery(query3)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light lo: 1000 hi: 1010
+                            Long Top K lo: 1000 hi: 1010
                               keys: [PageViews desc]
                                 VirtualRecord
                                   functions: [TraficSourceID,SearchEngineID,AdvEngineID,Src,URL,PageViews,cat]

@@ -39,6 +39,54 @@ public class DirectLongLongAscListTest {
     private static final Log LOG = LogFactory.getLog(DirectLongLongAscListTest.class);
 
     @Test
+    public void testCapacityOne() {
+        try (DirectLongLongAscList queue = new DirectLongLongAscList(1, MemoryTag.NATIVE_DEFAULT)) {
+            queue.add(10, Long.MAX_VALUE);
+            Assert.assertEquals(1, queue.size());
+            queue.add(20, 0);
+            queue.add(30, 5);
+            queue.add(40, Long.MIN_VALUE);
+            queue.add(50, Long.MIN_VALUE);
+            Assert.assertEquals(1, queue.size());
+
+            DirectLongLongAscList.Cursor cursor = queue.getCursor();
+            cursor.toTop();
+            Assert.assertTrue(cursor.hasNext());
+            Assert.assertEquals(40, cursor.index());
+            Assert.assertEquals(Long.MIN_VALUE, cursor.value());
+            Assert.assertFalse(cursor.hasNext());
+        }
+    }
+
+    @Test
+    public void testFillOrderAndSkipCursor() {
+        try (DirectLongLongAscList queue = new DirectLongLongAscList(8, MemoryTag.NATIVE_DEFAULT)) {
+            // Insert fewer elements than capacity in descending order (shifts on every insert)
+            // and with boundary values.
+            queue.add(1, Long.MAX_VALUE);
+            queue.add(2, 10);
+            queue.add(3, 0);
+            queue.add(4, -5);
+            queue.add(5, Long.MIN_VALUE);
+            Assert.assertEquals(5, queue.size());
+
+            long[] expected = {Long.MIN_VALUE, -5, 0, 10, Long.MAX_VALUE};
+            long[] expectedIdx = {5, 4, 3, 2, 1};
+            DirectLongLongAscList.Cursor cursor = queue.getCursor();
+
+            for (int skip = 0; skip <= expected.length + 2; skip++) {
+                cursor.toTop(skip);
+                for (int i = skip; i < expected.length; i++) {
+                    Assert.assertTrue("skip=" + skip + ", i=" + i, cursor.hasNext());
+                    Assert.assertEquals(expectedIdx[i], cursor.index());
+                    Assert.assertEquals(expected[i], cursor.value());
+                }
+                Assert.assertFalse("skip=" + skip, cursor.hasNext());
+            }
+        }
+    }
+
+    @Test
     public void testFuzz() {
         final int N = 100000;
         final Rnd rnd = TestUtils.generateRandom(LOG);

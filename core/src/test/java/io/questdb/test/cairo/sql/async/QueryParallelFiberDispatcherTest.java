@@ -81,6 +81,10 @@ import io.questdb.mp.continuation.FiberRuntimeState;
 import io.questdb.mp.continuation.FiberTask;
 import io.questdb.mp.continuation.LaunchResult;
 import io.questdb.mp.continuation.SuspensionScope;
+import io.questdb.std.DirectLongLongAscList;
+import io.questdb.std.DirectLongLongDescList;
+import io.questdb.std.DirectLongLongSortedList;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
@@ -186,14 +190,29 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
                                         ") timestamp(ts) partition by day",
                                 executionContext
                         );
-                        runAsFiberOwner(engine, "query-owner-group-test", () -> Assert.assertEquals(
-                                10,
-                                drain(
-                                        compiler,
-                                        executionContext,
-                                        "select quantity, max(price) from group_tab order by quantity asc limit 10"
-                                )
-                        ));
+                        runAsFiberOwner(engine, "query-owner-group-test", () -> {
+                            Assert.assertEquals(
+                                    10,
+                                    drain(
+                                            compiler,
+                                            executionContext,
+                                            "select quantity, max(price) from group_tab order by quantity asc limit 10"
+                                    )
+                            );
+                            // Also exercise the post-build standalone parallelLongTopK() path so
+                            // GroupByLongTopKJob's fiber consumer is verified alongside fused merge-shard top-K.
+                            Assert.assertEquals(
+                                    10,
+                                    drainBuiltLongTopK(
+                                            compiler,
+                                            executionContext,
+                                            "select quantity, max(price) from group_tab",
+                                            0,
+                                            10,
+                                            true
+                                    )
+                            );
+                        });
                         Assert.assertTrue(dispatcher.getMergeShardCreatedTaskCount() > 0);
                         Assert.assertTrue(dispatcher.getLongTopKCreatedTaskCount() > 0);
                     },
@@ -1242,18 +1261,31 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
                 final AtomicBoolean exactOutput = new AtomicBoolean(true);
                 final Thread owner = new Thread(() -> {
                     try (RecordCursorFactory factory = engine.select(
-                            "select key, max(v) m from tab order by m desc limit 10",
+                            "select key, max(v) m from tab",
                             executionContext
-                    );
-                         RecordCursor cursor = factory.getCursor(executionContext)) {
-                        while (cursor.hasNext()) {
-                            final int row = rowCount.getAndIncrement();
-                            exactOutput.compareAndSet(
-                                    true,
-                                    row < 10
-                                            && ("k" + (128 - row)).contentEquals(cursor.getRecord().getStrA(0))
-                                            && cursor.getRecord().getLong(1) == 128 - row
-                            );
+                    )) {
+                        final RecordCursorFactory groupByFactory = unwrapToAsyncGroupByFactory(factory);
+                        try (
+                                RecordCursor cursor = groupByFactory.getCursor(executionContext);
+                                DirectLongLongSortedList list = new DirectLongLongDescList(10, MemoryTag.NATIVE_DEFAULT)
+                        ) {
+                            // Build the sharded map first so longTopK() takes parallelLongTopK()
+                            // instead of fusing into mergeShards().
+                            cursor.hasNext();
+                            cursor.longTopK(list, 1);
+                            final DirectLongLongSortedList.Cursor listCursor = list.getCursor();
+                            listCursor.toTop();
+                            final Record record = cursor.getRecord();
+                            while (listCursor.hasNext()) {
+                                cursor.recordAt(record, listCursor.index());
+                                final int row = rowCount.getAndIncrement();
+                                exactOutput.compareAndSet(
+                                        true,
+                                        row < 10
+                                                && ("k" + (128 - row)).contentEquals(record.getStrA(0))
+                                                && record.getLong(1) == 128 - row
+                                );
+                            }
                         }
                     } catch (Throwable th) {
                         ownerFailure.set(th);
@@ -3295,7 +3327,19 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
                         ownerPoolStarted = true;
                         awaitParkedCount(ownerRuntime, 1, ownerFailure);
 
-                        Assert.assertEquals(longTopK ? 10 : 256, drain(compiler, foreignContext, sql));
+                        Assert.assertEquals(
+                                longTopK ? 10 : 256,
+                                longTopK
+                                        ? drainBuiltLongTopK(
+                                        compiler,
+                                        foreignContext,
+                                        "select key, max(v) m from group_by_foreign",
+                                        1,
+                                        10,
+                                        false
+                                )
+                                        : drain(compiler, foreignContext, sql)
+                        );
                         Assert.assertTrue(
                                 longTopK
                                         ? "foreign long top-K steal did not signal the victim"
@@ -3869,6 +3913,29 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
                     @Override
                     protected boolean runStep() {
                         SuspensionScope.enterTimerShards(engine.getTimerShards());
+                        if (taskType == DrainTaskType.LONG_TOP_K) {
+                            try (RecordCursorFactory factory = engine.select("SELECT key, MAX(v) m FROM tab", executionContext)) {
+                                final RecordCursorFactory groupByFactory = unwrapToAsyncGroupByFactory(factory);
+                                try (
+                                        RecordCursor cursor = groupByFactory.getCursor(executionContext);
+                                        DirectLongLongSortedList list = new DirectLongLongDescList(10, MemoryTag.NATIVE_DEFAULT)
+                                ) {
+                                    cursor.hasNext();
+                                    cursor.longTopK(list, 1);
+                                    final DirectLongLongSortedList.Cursor listCursor = list.getCursor();
+                                    listCursor.toTop();
+                                    final Record record = cursor.getRecord();
+                                    while (listCursor.hasNext()) {
+                                        cursor.recordAt(record, listCursor.index());
+                                        rowCount.incrementAndGet();
+                                        valueSum.addAndGet(record.getLong(valueColumnIndex));
+                                    }
+                                }
+                            } catch (SqlException e) {
+                                throw new AssertionError(e);
+                            }
+                            return true;
+                        }
                         try (RecordCursorFactory factory = engine.select(sql, executionContext);
                              RecordCursor cursor = factory.getCursor(executionContext)) {
                             final Record record = cursor.getRecord();
@@ -4104,7 +4171,18 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
                         protected boolean runStep() {
                             SuspensionScope.enterTimerShards(engine.getTimerShards());
                             try {
-                                drain(compiler, victimContext, sql);
+                                if (taskType == DrainTaskType.LONG_TOP_K) {
+                                    drainBuiltLongTopK(
+                                            compiler,
+                                            victimContext,
+                                            "SELECT key, max(v) m FROM group_cancel",
+                                            1,
+                                            10,
+                                            false
+                                    );
+                                } else {
+                                    drain(compiler, victimContext, sql);
+                                }
                             } catch (RuntimeException | Error e) {
                                 throw e;
                             } catch (Exception e) {
@@ -4908,6 +4986,48 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
             }
             return count;
         }
+    }
+
+    private static long drainBuiltLongTopK(
+            SqlCompiler compiler,
+            SqlExecutionContext executionContext,
+            CharSequence sql,
+            int columnIndex,
+            int limit,
+            boolean ascending
+    ) throws Exception {
+        try (RecordCursorFactory factory = compiler.compile(sql, executionContext).getRecordCursorFactory()) {
+            final RecordCursorFactory groupByFactory = unwrapToAsyncGroupByFactory(factory);
+            try (
+                    RecordCursor cursor = groupByFactory.getCursor(executionContext);
+                    DirectLongLongSortedList list = ascending
+                            ? new DirectLongLongAscList(limit, MemoryTag.NATIVE_DEFAULT)
+                            : new DirectLongLongDescList(limit, MemoryTag.NATIVE_DEFAULT)
+            ) {
+                // Build the sharded map first so longTopK() takes standalone parallelLongTopK()
+                // (GroupByLongTopKJob) instead of fusing into mergeShards().
+                cursor.hasNext();
+                cursor.longTopK(list, columnIndex);
+                final DirectLongLongSortedList.Cursor listCursor = list.getCursor();
+                listCursor.toTop();
+                final Record record = cursor.getRecord();
+                long count = 0;
+                while (listCursor.hasNext()) {
+                    cursor.recordAt(record, listCursor.index());
+                    count++;
+                }
+                return count;
+            }
+        }
+    }
+
+    private static RecordCursorFactory unwrapToAsyncGroupByFactory(RecordCursorFactory factory) {
+        RecordCursorFactory cur = factory;
+        while (cur != null && !(cur instanceof AsyncGroupByRecordCursorFactory)) {
+            cur = cur.getBaseFactory();
+        }
+        Assert.assertNotNull("AsyncGroupByRecordCursorFactory not found in tree", cur);
+        return cur;
     }
 
     private static boolean drainPublishedTasks(

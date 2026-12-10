@@ -144,6 +144,11 @@ public class BitAndLongGroupByFunction extends LongFunction implements GroupByFu
     }
 
     @Override
+    public boolean isReadThreadSafe() {
+        return true;
+    }
+
+    @Override
     public boolean isThreadSafe() {
         return UnaryFunction.super.isThreadSafe();
     }
