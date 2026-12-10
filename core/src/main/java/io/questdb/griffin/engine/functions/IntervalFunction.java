@@ -239,8 +239,4 @@ public abstract class IntervalFunction implements Function {
     public int getVarcharSize(Record rec) {
         throw new UnsupportedOperationException();
     }
-
-    protected void setType(int intervalType) {
-        this.intervalType = intervalType;
-    }
 }

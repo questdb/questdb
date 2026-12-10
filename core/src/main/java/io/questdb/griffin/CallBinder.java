@@ -96,5 +96,5 @@ public interface CallBinder {
      * Returns true when {@code call}'s factory still accepts its current arguments and resolves the same
      * bound data type after an expression rewrite (such as substituting a constant for a column).
      */
-    boolean preservesBoundCall(FunctionExpression call, OutputSchema input, SqlExecutionContext executionContext);
+    boolean isBoundCallPreserved(FunctionExpression call, OutputSchema input, SqlExecutionContext executionContext);
 }

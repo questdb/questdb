@@ -193,8 +193,8 @@ final class OptimiserContext implements Mutable {
         return instantiator.isNullRejecting(predicate, executionContext);
     }
 
-    boolean preservesBoundCall(FunctionExpression call, OutputSchema input) {
-        return callBinder.preservesBoundCall(call, input, executionContext);
+    boolean isBoundCallPreserved(FunctionExpression call, OutputSchema input) {
+        return callBinder.isBoundCallPreserved(call, input, executionContext);
     }
 
     /**

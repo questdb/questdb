@@ -4712,6 +4712,37 @@ public class SampleByFillTest extends AbstractCairoTest {
             } finally {
                 Misc.freeObjList(reuseFactories);
             }
+
+            // FILL(LINEAR, NULL) on a table whose SYMBOL column has no NULLs must expose
+            // containsNullValue() == true on both getSymbolTable() and newSymbolTable().
+            execute("CREATE TABLE t_lin_nonull (ts TIMESTAMP, v DOUBLE, s SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t_lin_nonull VALUES
+                        ('2025-01-01T00:00:00.000000Z', 1.0, 'alpha'),
+                        ('2025-01-01T02:00:00.000000Z', 3.0, 'beta')
+                    """);
+            final String linearNullSql = "SELECT ts, avg(v) a, last(s) f FROM t_lin_nonull SAMPLE BY 1h FILL(LINEAR, NULL)";
+            try (
+                    RecordCursorFactory factory = select(linearNullSql);
+                    RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+            ) {
+                Assert.assertTrue(cursor.getSymbolTable(2).getStaticSymbolTable().containsNullValue());
+                final SymbolTable cloned = cursor.newSymbolTable(2);
+                try {
+                    Assert.assertTrue(cloned.getStaticSymbolTable().containsNullValue());
+                } finally {
+                    Misc.freeIfCloseable(cloned);
+                }
+            }
+            assertQuery("SELECT f, count() c FROM (" + linearNullSql + ") GROUP BY f ORDER BY f")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            f\tc
+                            \t1
+                            alpha\t1
+                            beta\t1
+                            """);
         });
     }
 

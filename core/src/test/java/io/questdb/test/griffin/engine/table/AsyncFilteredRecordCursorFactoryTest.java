@@ -2187,7 +2187,11 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                         throw new AssertionError(e);
                     }
                 }
-                return calls++ < 50;
+                // Always match row 1 so frame 0 (i in 1..100) never turns empty even if a worker
+                // runs later frames before frame 0; the post-toTop() assertion requires >= 50 rows,
+                // so calls must still be reset on toTop().
+                final boolean matched = calls++ < 50;
+                return matched || rec.getInt(0) == 1;
             } finally {
                 inFlight.set(false);
             }

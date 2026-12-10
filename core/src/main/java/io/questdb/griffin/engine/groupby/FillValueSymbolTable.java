@@ -35,8 +35,8 @@ import org.jetbrains.annotations.Nullable;
 
 /**
  * Decorates a {@link SymbolTable} for a {@code SAMPLE BY ... FILL('literal')} {@code SYMBOL} column
- * so that {@link #FILL_KEY} resolves to the fill literal while all other keys delegate to the
- * underlying table. Does not implement {@link io.questdb.cairo.sql.StaticSymbolTable}.
+ * so that {@link #FILL_KEY} ({@code 0}) resolves to the fill literal while every other key {@code k}
+ * maps to underlying key {@code k - 1}. Does not implement {@link io.questdb.cairo.sql.StaticSymbolTable}.
  */
 public final class FillValueSymbolTable implements SymbolTable, QuietCloseable {
     public static final int FILL_KEY = 0;

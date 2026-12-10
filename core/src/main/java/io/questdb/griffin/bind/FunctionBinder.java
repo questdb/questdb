@@ -620,7 +620,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     }
 
     @Override
-    public boolean preservesBoundCall(FunctionExpression call, OutputSchema input, SqlExecutionContext executionContext) {
+    public boolean isBoundCallPreserved(FunctionExpression call, OutputSchema input, SqlExecutionContext executionContext) {
         final FunctionFactory factory = call.getOverload().getFactory();
         final ObjList<BoundExpression> args = call.getArguments();
         final IntList argPositions = call.getArgumentPositions();
@@ -1247,7 +1247,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             }
             final int type = resolveResultType(factory, position, callArgs, callPos, config);
             final BoundExpression simplified = bindScalarOrAggregateCall(factory, position, callArgs, callPos, config);
-            if (simplified != null && !mustKeepCallForAdminFact(factory, simplified)) {
+            if (simplified != null && !isCallKeptForAdminFact(factory, simplified)) {
                 if (!isPreChecked) {
                     resolver.checkRequirementsBound(overload, position, name, executionContext);
                 }
@@ -1597,7 +1597,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         return token != null && (tag == ColumnType.DOUBLE || tag == ColumnType.FLOAT) ? constant.withLiteralText(Chars.toString(token)) : constant;
     }
 
-    private boolean mustKeepCallForAdminFact(FunctionFactory factory, BoundExpression simplified) {
+    private boolean isCallKeptForAdminFact(FunctionFactory factory, BoundExpression simplified) {
         if (simplified instanceof ConstantExpression) {
             return false;
         }

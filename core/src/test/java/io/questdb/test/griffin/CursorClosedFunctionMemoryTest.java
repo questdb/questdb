@@ -1159,6 +1159,32 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleByKeyedToExtractFillNull() throws Exception {
+        // keyed SAMPLE BY ... FROM ... TO ... FILL(NULL) runs directly on SampleByFillNoneRecordCursor
+        // and must release fillGrid's json_extract buffers on close
+        assertWithJson(
+                "{\"d\":\"2024-01-04\"}",
+                "SELECT * FROM (SELECT ts, s, count() c FROM t SAMPLE BY 1d FROM '2024-01-01' TO to_timestamp(json_extract($1, '$.d'), 'yyyy-MM-dd') FILL(NULL)) ORDER BY ts, s",
+                """
+                        ts\ts\tc
+                        2024-01-01T00:00:00.000000Z\t\tnull
+                        2024-01-01T00:00:00.000000Z\tabc\t1
+                        2024-01-01T00:00:00.000000Z\txyz\t1
+                        2024-01-01T00:00:00.000000Z\tzabcz\tnull
+                        2024-01-02T00:00:00.000000Z\t\t1
+                        2024-01-02T00:00:00.000000Z\tabc\tnull
+                        2024-01-02T00:00:00.000000Z\txyz\tnull
+                        2024-01-02T00:00:00.000000Z\tzabcz\t1
+                        2024-01-03T00:00:00.000000Z\t\tnull
+                        2024-01-03T00:00:00.000000Z\tabc\tnull
+                        2024-01-03T00:00:00.000000Z\txyz\tnull
+                        2024-01-03T00:00:00.000000Z\tzabcz\tnull
+                        """,
+                q -> q.timestamp("ts")
+        );
+    }
+
+    @Test
     public void testSampleByToExtractFillLinear() throws Exception {
         assertWithJson(
                 "{\"d\":\"2024-01-03\"}",

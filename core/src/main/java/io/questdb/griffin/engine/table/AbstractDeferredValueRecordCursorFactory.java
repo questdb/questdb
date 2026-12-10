@@ -117,11 +117,11 @@ abstract class AbstractDeferredValueRecordCursorFactory extends AbstractPageFram
             PageFrameCursor pageFrameCursor,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        final boolean symbolMissing;
+        final boolean isSymbolMissing;
         Throwable primary = null;
         try {
             symbolFunc.init(pageFrameCursor, executionContext);
-            symbolMissing = lookupDeferredSymbol(pageFrameCursor);
+            isSymbolMissing = lookupDeferredSymbol(pageFrameCursor);
         } catch (Throwable th) {
             primary = th;
             throw th;
@@ -132,7 +132,7 @@ abstract class AbstractDeferredValueRecordCursorFactory extends AbstractPageFram
             }
         }
 
-        if (symbolMissing) {
+        if (isSymbolMissing) {
             // The deferred symbol is absent, so this returns a shared empty cursor that never checks the
             // breaker on its own. Consult it once at open so the query still observes cancellation.
             executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedTimeThrottledOrYield();

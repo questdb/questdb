@@ -374,8 +374,8 @@ final class ProjectionFactoryGenerator {
                     }
                     final JoinInput.Algorithm algorithm = step.getAlgorithm();
                     final boolean isLightHash = algorithm == JoinInput.Algorithm.LIGHT_HASH;
-                    final boolean countMasterKey = !isLightHash || step.getBuildSide() != BuildSide.MASTER;
-                    final boolean countSlaveKey = isLightHash
+                    final boolean isMasterKeyCounted = !isLightHash || step.getBuildSide() != BuildSide.MASTER;
+                    final boolean isSlaveKeyCounted = isLightHash
                             ? step.getBuildSide() == BuildSide.MASTER
                             : algorithm != JoinInput.Algorithm.TEMPORAL
                               && algorithm != JoinInput.Algorithm.TEMPORAL_TIME_FRAME
@@ -383,16 +383,16 @@ final class ProjectionFactoryGenerator {
                     final ObjList<JoinKey> keys = step.getKeys();
                     for (int j = 0, m = keys.size(); j < m; j++) {
                         final JoinKey key = keys.getQuick(j);
-                        if (countMasterKey) {
+                        if (isMasterKeyCounted) {
                             addColumnReference(frame, key.getMasterColumnId(), 1);
                         }
-                        if (countSlaveKey) {
+                        if (isSlaveKeyCounted) {
                             addColumnReference(frame, key.getSlaveColumnId(), 1);
                         }
                     }
                     if (step.getJoinType().isTemporal()) {
                         addColumnReference(frame, ordered.getQuick(i - 1).getOutput().getTimestampColumnId(), 1);
-                        if (countSlaveKey) {
+                        if (isSlaveKeyCounted) {
                             addColumnReference(frame, step.getInput().getOutput().getTimestampColumnId(), 1);
                         }
                     }

@@ -38,6 +38,7 @@ import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.jit.JitUtil;
 import io.questdb.std.Chars;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -512,18 +513,63 @@ public class SecurityTest extends AbstractCairoTest {
 
             // CREATE LIVE VIEW and EXPLAIN CREATE LIVE VIEW must also deny folded conjunction and temporal predicates.
             final String window = "count(*) OVER (PARTITION BY a ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) rn";
+            final String foldedTrueExplain = """
+                    QUERY PLAN
+                    Create live view
+                        Window
+                          functions: [count(*) over (partition by [a] rows between 1 preceding and current row)]
+                            PageFrame
+                                Row forward scan
+                                Frame forward scan on: base
+                    """;
+            final String filteredAExplain = JitUtil.isJitSupported()
+                    ? """
+                    QUERY PLAN
+                    Create live view
+                        Window
+                          functions: [count(*) over (partition by [a] rows between 1 preceding and current row)]
+                            Async JIT Filter workers: 1
+                              filter: 0<a
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: base
+                    """
+                    : """
+                    QUERY PLAN
+                    Create live view
+                        Window
+                          functions: [count(*) over (partition by [a] rows between 1 preceding and current row)]
+                            Async Filter workers: 1
+                              filter: a>0
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: base
+                    """;
+            final String emptySubqueryExplain = """
+                    QUERY PLAN
+                    Create live view
+                        Window
+                          functions: [count(*) over (partition by [a] rows between 1 preceding and current row)]
+                            Async Filter workers: 1
+                              filter: sym in cursor\s
+                                Empty table [state-shared]
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: base
+                    """;
             final String[][] liveViewCases = {
-                    {"secret_ts", "SELECT ts, a, " + window + " FROM base WHERE secret_ts != '2024-01-01T00:00:00.0000001Z'"},
-                    {"secret_ts", "SELECT ts, a, " + window + " FROM base WHERE a > 0 AND secret_ts != '2024-01-01T00:00:00.0000001Z'"},
-                    {"secret_date", "SELECT ts, a, " + window + " FROM base WHERE secret_date != '2024-01-01T00:00:00.000001Z'"},
-                    {"secret", "SELECT ts, a, " + window + " FROM base WHERE sym IN (SELECT sym FROM base WHERE secret > 0 AND 1 = 0)"},
-                    {"secret", "SELECT ts, a, " + window + " FROM base WHERE sym IN (SELECT sym FROM base WHERE secret > 0 AND false)"},
-                    {"secret", "SELECT ts, a, " + window + " FROM base WHERE sym IN (SELECT sym FROM base WHERE secret > 0 AND NULL)"},
-                    {"secret_ts", "SELECT ts, a, " + window + " FROM base WHERE sym IN (SELECT sym FROM base WHERE secret_ts IN '2024-01-06#workday')"},
+                    {"secret_ts", "SELECT ts, a, " + window + " FROM base WHERE secret_ts != '2024-01-01T00:00:00.0000001Z'", foldedTrueExplain},
+                    {"secret_ts", "SELECT ts, a, " + window + " FROM base WHERE a > 0 AND secret_ts != '2024-01-01T00:00:00.0000001Z'", filteredAExplain},
+                    {"secret_date", "SELECT ts, a, " + window + " FROM base WHERE secret_date != '2024-01-01T00:00:00.000001Z'", foldedTrueExplain},
+                    {"secret", "SELECT ts, a, " + window + " FROM base WHERE sym IN (SELECT sym FROM base WHERE secret > 0 AND 1 = 0)", emptySubqueryExplain},
+                    {"secret", "SELECT ts, a, " + window + " FROM base WHERE sym IN (SELECT sym FROM base WHERE secret > 0 AND false)", emptySubqueryExplain},
+                    {"secret", "SELECT ts, a, " + window + " FROM base WHERE sym IN (SELECT sym FROM base WHERE secret > 0 AND NULL)", emptySubqueryExplain},
+                    {"secret_ts", "SELECT ts, a, " + window + " FROM base WHERE sym IN (SELECT sym FROM base WHERE secret_ts IN '2024-01-06#workday')", emptySubqueryExplain},
             };
             for (String[] testCase : liveViewCases) {
                 final String deniedColumn = testCase[0];
                 final String selectSql = testCase[1];
+                final String expectedExplain = testCase[2];
                 final String expectedError = "permission denied [table=base, column=" + deniedColumn + ']';
                 final String createLiveViewSql = "CREATE LIVE VIEW lv_folded FLUSH EVERY 1s START FROM NOW AS " + selectSql;
                 final String explainLiveViewSql = "EXPLAIN " + createLiveViewSql;
@@ -543,18 +589,11 @@ public class SecurityTest extends AbstractCairoTest {
                 }
 
                 // Authorized principal can create and explain the live view.
-                final String selectPlan = TestUtils.printSqlToString(engine, sqlExecutionContext, "EXPLAIN " + selectSql, sink);
-                final StringBuilder expectedExplain = new StringBuilder("QUERY PLAN\nCreate live view\n");
-                final String[] selectPlanLines = selectPlan.split("\n");
-                Assert.assertEquals("QUERY PLAN", selectPlanLines[0]);
-                for (int i = 1; i < selectPlanLines.length; i++) {
-                    expectedExplain.append("    ").append(selectPlanLines[i]).append('\n');
-                }
                 assertQuery(explainLiveViewSql)
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
-                        .returns(expectedExplain.toString());
+                        .returns(expectedExplain);
                 execute(createLiveViewSql);
                 Assert.assertNotNull(engine.getLiveViewRegistry().getViewInstance("lv_folded"));
                 execute("DROP LIVE VIEW lv_folded");

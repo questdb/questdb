@@ -27,6 +27,7 @@ package io.questdb.griffin.engine.groupby;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.SqlException;
@@ -37,6 +38,7 @@ import io.questdb.std.ObjList;
 
 public class SampleByFillValueNotKeyedRecordCursor extends AbstractSampleByFillRecordCursor {
     private final ObjList<FillValueSymbolTable> fillSymbolTables = new ObjList<>(0);
+    private final ObjList<NullIncludingSymbolTable> nullSymbolTables = new ObjList<>(0);
     private final SimpleMapValuePeeker peeker;
     private final ObjList<Function> placeholderFunctions;
     private final SimpleMapValue value;
@@ -101,11 +103,23 @@ public class SampleByFillValueNotKeyedRecordCursor extends AbstractSampleByFillR
     }
 
     @Override
+    public void close() {
+        fillSymbolTables.clear();
+        nullSymbolTables.clear();
+        super.close();
+    }
+
+    @Override
     public SymbolTable getSymbolTable(int columnIndex) {
         final SymbolTable st = super.getSymbolTable(columnIndex);
         final CharSequence fillValue = nonNullSymbolFillValue(columnIndex);
-        return fillValue != null && record.getResolvedSymbolFillKey(columnIndex) < 0
-                ? FillValueSymbolTable.wrapBorrowed(st, fillValue, columnIndex, fillSymbolTables)
+        if (fillValue != null) {
+            return record.getResolvedSymbolFillKey(columnIndex) < 0
+                    ? FillValueSymbolTable.wrapBorrowed(st, fillValue, columnIndex, fillSymbolTables)
+                    : st;
+        }
+        return isNullSynthesizable(columnIndex)
+                ? NullIncludingSymbolTable.wrapBorrowed(st, columnIndex, nullSymbolTables)
                 : st;
     }
 
@@ -176,9 +190,12 @@ public class SampleByFillValueNotKeyedRecordCursor extends AbstractSampleByFillR
     public SymbolTable newSymbolTable(int columnIndex) {
         final SymbolTable st = super.newSymbolTable(columnIndex);
         final CharSequence fillValue = nonNullSymbolFillValue(columnIndex);
-        return fillValue != null && record.getResolvedSymbolFillKey(columnIndex) < 0
-                ? FillValueSymbolTable.wrapOwned(st, fillValue)
-                : st;
+        if (fillValue != null) {
+            return record.getResolvedSymbolFillKey(columnIndex) < 0
+                    ? FillValueSymbolTable.wrapOwned(st, fillValue)
+                    : st;
+        }
+        return isNullSynthesizable(columnIndex) ? NullIncludingSymbolTable.wrapOwned(st) : st;
     }
 
     @Override
@@ -219,6 +236,10 @@ public class SampleByFillValueNotKeyedRecordCursor extends AbstractSampleByFillR
         for (int i = 0, n = groupByFunctions.size(); i < n; i++) {
             groupByFunctions.getQuick(i).toTopAtPoolSlot(nextBucketPoolSlot);
         }
+    }
+
+    private boolean isNullSynthesizable(int columnIndex) {
+        return ColumnType.isSymbol(recordFunctions.getQuick(columnIndex).getType());
     }
 
     private CharSequence nonNullSymbolFillValue(int columnIndex) {

@@ -60,6 +60,9 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.ArrayList;
+import java.util.Comparator;
+
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
 
 public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
@@ -2895,20 +2898,26 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                             Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) <= defaultMemBefore
                     );
 
-                    // Skip the bad row via bind variable and confirm the cached factory/cursor matches a fresh compile.
+                    // Skip the bad row via bind variable and confirm the cached factory/cursor matches the independent oracle.
                     bindVariableService.setLong(0, 2L);
                     final StringSink reusedOutput = new StringSink();
-                    final StringSink expectedOutput = new StringSink();
                     try (RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
                         CursorPrinter.println(cursor, factory.getBaseFactory().getMetadata(), reusedOutput, true, false);
                     }
-                    try (
-                            RecordCursorFactory freshFactory = select(sql);
-                            RecordCursor freshCursor = freshFactory.getBaseFactory().getCursor(sqlExecutionContext)
-                    ) {
-                        CursorPrinter.println(freshCursor, freshFactory.getBaseFactory().getMetadata(), expectedOutput, true, false);
+                    final ArrayList<Integer> sortedBuckets = new ArrayList<>(150);
+                    for (int bucket = 0; bucket < 150; bucket++) {
+                        sortedBuckets.add(bucket);
                     }
-                    Assert.assertTrue("expected non-empty rows from cached cursor reuse", reusedOutput.length() > "id\ts\tpayload\n".length());
+                    sortedBuckets.sort(Comparator.comparing(b -> "k" + b));
+                    final StringSink expectedOutput = new StringSink();
+                    expectedOutput.put("id\ts\tpayload\n");
+                    for (int bucket : sortedBuckets) {
+                        for (int id = bucket == 0 ? 300 : bucket; id <= 2_000; id += 300) {
+                            if (id >= 2) {
+                                expectedOutput.put(id).put("\tk").put(bucket).put("\t1.25\n");
+                            }
+                        }
+                    }
                     TestUtils.assertEquals(expectedOutput, reusedOutput);
                     Assert.assertEquals(0L, tracker.getUsed());
                 } finally {

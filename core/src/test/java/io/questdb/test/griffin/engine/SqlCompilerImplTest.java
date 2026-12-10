@@ -3429,18 +3429,14 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                 try (RecordCursorFactory factory = cq.getRecordCursorFactory()) {
                     Assert.assertFalse("retried dynamic PIVOT view query must not be marked cacheable", cq.isCacheable());
                     Assert.assertEquals(2, toNonCacheableAttempts.get());
-                    final StringSink sink = new StringSink();
-                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        CursorPrinter.println(factory.getMetadata(), sink);
-                        final Record record = cursor.getRecord();
-                        while (cursor.hasNext()) {
-                            CursorPrinter.println(record, factory.getMetadata(), sink);
-                        }
-                    }
-                    TestUtils.assertEquals("""
-                            a\tb
-                            1\t2
-                            """, sink);
+                    assertFactory(factory)
+                            .withContext(sqlExecutionContext)
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("""
+                                    a\tb
+                                    1\t2
+                                    """);
                 }
             }
 
@@ -3466,19 +3462,14 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                 try (RecordCursorFactory factory = cq.getRecordCursorFactory()) {
                     Assert.assertTrue("retried plain view query must be marked cacheable", cq.isCacheable());
                     Assert.assertEquals(2, toCacheableAttempts.get());
-                    final StringSink sink = new StringSink();
-                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        CursorPrinter.println(factory.getMetadata(), sink);
-                        final Record record = cursor.getRecord();
-                        while (cursor.hasNext()) {
-                            CursorPrinter.println(record, factory.getMetadata(), sink);
-                        }
-                    }
-                    TestUtils.assertEquals("""
-                            cat\tval
-                            a\t1
-                            b\t2
-                            """, sink);
+                    assertFactory(factory)
+                            .withContext(sqlExecutionContext)
+                            .expectSize()
+                            .returns("""
+                                    cat\tval
+                                    a\t1
+                                    b\t2
+                                    """);
                 }
             }
         });

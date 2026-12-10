@@ -337,7 +337,9 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
                 sampleByCursor.ofValueFill(grid, valueFillRecord, fillModes, constantFills);
                 return baseCursor;
             } catch (Throwable th) {
-                Misc.free(baseCursor, th);
+                Throwable failure = Function.cursorClosedBestEffort(th, constantFills);
+                failure = grid.cursorClosed(failure);
+                Misc.free(baseCursor, failure);
                 throw th;
             }
         }
@@ -666,11 +668,11 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
             final SymbolTable st = sourceCursor.getSymbolTable(columnIndex);
             final CharSequence fillValue = nonNullSymbolFillValue(columnIndex);
             if (fillValue != null) {
-                return shouldShiftSymbol(columnIndex)
+                return isSymbolShifted(columnIndex)
                         ? FillValueSymbolTable.wrapBorrowed(st, fillValue, columnIndex, fillSymbolTables)
                         : st;
             }
-            return canSynthesizeNull(columnIndex) ? NullIncludingSymbolTable.wrapBorrowed(st, columnIndex, nullSymbolTables) : st;
+            return isNullSynthesizable(columnIndex) ? NullIncludingSymbolTable.wrapBorrowed(st, columnIndex, nullSymbolTables) : st;
         }
 
         @Override
@@ -799,11 +801,11 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
             final SymbolTable st = sourceCursor.newSymbolTable(columnIndex);
             final CharSequence fillValue = nonNullSymbolFillValue(columnIndex);
             if (fillValue != null) {
-                return shouldShiftSymbol(columnIndex)
+                return isSymbolShifted(columnIndex)
                         ? FillValueSymbolTable.wrapOwned(st, fillValue)
                         : st;
             }
-            return canSynthesizeNull(columnIndex) ? NullIncludingSymbolTable.wrapOwned(st) : st;
+            return isNullSynthesizable(columnIndex) ? NullIncludingSymbolTable.wrapOwned(st) : st;
         }
 
         @Override
@@ -840,7 +842,7 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
             prevRecord = null;
         }
 
-        private boolean canSynthesizeNull(int columnIndex) {
+        private boolean isNullSynthesizable(int columnIndex) {
             final int code = fillDispatchCode[columnIndex];
             if (code == DISPATCH_KEY_SLOT || code == DISPATCH_TIMESTAMP_FILL) {
                 return false;
@@ -1289,7 +1291,7 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
             }
         }
 
-        private boolean shouldShiftSymbol(int columnIndex) {
+        private boolean isSymbolShifted(int columnIndex) {
             return resolvedSymbolFillKeys != null && resolvedSymbolFillKeys[columnIndex] == SYMBOL_FILL_SHIFT;
         }
 
@@ -1416,7 +1418,7 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
                     return getGapInt(col);
                 }
                 final int key = baseRecord.getInt(col);
-                return key != SymbolTable.VALUE_IS_NULL && shouldShiftSymbol(col) ? key + 1 : key;
+                return key != SymbolTable.VALUE_IS_NULL && isSymbolShifted(col) ? key + 1 : key;
             }
 
             @Override

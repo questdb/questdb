@@ -458,7 +458,7 @@ final class HashJoinAggregationPlanning implements Mutable {
                 return TreeWalk.STOP;
             }
         } else if (hasConstantSubstitution && node instanceof FunctionExpression call
-                && !context.preservesBoundCall(call, joined)) {
+                && !context.isBoundCallPreserved(call, joined)) {
             return TreeWalk.STOP;
         }
         return TreeWalk.CONTINUE;

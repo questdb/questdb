@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.groupby;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.map.Map;
@@ -40,6 +41,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
@@ -134,11 +136,25 @@ class SampleByFillNoneRecordCursor extends AbstractVirtualRecordSampleByCursor i
     public void close() {
         nullSymbolTables.clear();
         fillSymbolTables.clear();
+        Throwable failure = null;
         if (isOpen) {
-            map.close();
-            super.close();
             isOpen = false;
+            failure = Misc.freeBestEffort(null, map);
+            try {
+                super.close();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
         }
+        if (fillConstants != null) {
+            failure = Function.cursorClosedBestEffort(failure, fillConstants);
+            fillConstants = null;
+        }
+        if (fillGrid != null) {
+            failure = fillGrid.cursorClosed(failure);
+            fillGrid = null;
+        }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
@@ -158,7 +174,7 @@ class SampleByFillNoneRecordCursor extends AbstractVirtualRecordSampleByCursor i
                     ? FillValueSymbolTable.wrapBorrowed(st, fillValue, columnIndex, fillSymbolTables)
                     : st;
         }
-        return canSynthesizeNull(columnIndex)
+        return isNullSynthesizable(columnIndex)
                 ? NullIncludingSymbolTable.wrapBorrowed(st, columnIndex, nullSymbolTables) : st;
     }
 
@@ -217,7 +233,7 @@ class SampleByFillNoneRecordCursor extends AbstractVirtualRecordSampleByCursor i
                     ? FillValueSymbolTable.wrapOwned(st, fillValue)
                     : st;
         }
-        return canSynthesizeNull(columnIndex) ? NullIncludingSymbolTable.wrapOwned(st) : st;
+        return isNullSynthesizable(columnIndex) ? NullIncludingSymbolTable.wrapOwned(st) : st;
     }
 
     /**
@@ -458,7 +474,7 @@ class SampleByFillNoneRecordCursor extends AbstractVirtualRecordSampleByCursor i
         isMapBuildPending = true;
     }
 
-    private boolean canSynthesizeNull(int columnIndex) {
+    private boolean isNullSynthesizable(int columnIndex) {
         final int mode = fillModes.getQuick(columnIndex);
         if (mode == SampleByFillRecordCursorFactory.FILL_KEY) {
             return false;

@@ -163,6 +163,110 @@ public class LateralNonNullEmptyAggregateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBareNoNullSentinelAggregatesInLateral() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (id INT, outer_flag BOOLEAN, outer_b BYTE)");
+            execute("INSERT INTO t VALUES (1, true, 7::byte), (2, false, 9::byte), (3, true, 11::byte)");
+            execute("CREATE TABLE c (id INT, flag BOOLEAN, b BYTE, s SHORT, ch CHAR, price INT)");
+            execute("""
+                    INSERT INTO c VALUES
+                        (1, false, 3::byte, 10::short, 'a', 50),
+                        (1, true, 5::byte, 20::short, 'z', 150),
+                        (3, true, 8::byte, 30::short, 'm', 200)
+                    """);
+
+            final String expected = """
+                    id\tf_flag\tl_flag\tbo\tba\tf_b\tl_b\tf_s\tl_s\tf_ch\tl_ch
+                    1\tfalse\ttrue\ttrue\tfalse\t3\t5\t10\t20\ta\tz
+                    2\tfalse\tfalse\tfalse\tfalse\t0\t0\t0\t0\t\t
+                    3\ttrue\ttrue\ttrue\ttrue\t8\t8\t30\t30\tm\tm
+                    """;
+
+            final String body = """
+                    (
+                        SELECT
+                            first(c.flag) AS f_flag,
+                            last(c.flag) AS l_flag,
+                            bool_or(c.price > 100) AS bo,
+                            bool_and(c.price > 100) AS ba,
+                            first(c.b) AS f_b,
+                            last(c.b) AS l_b,
+                            first(c.s) AS f_s,
+                            last(c.s) AS l_s,
+                            first(c.ch) AS f_ch,
+                            last(c.ch) AS l_ch
+                        FROM c
+                        WHERE c.id = t.id
+                    ) l
+                    """;
+
+            final String crossSql = "SELECT t.id, l.f_flag, l.l_flag, l.bo, l.ba, l.f_b, l.l_b, l.f_s, l.l_s, l.f_ch, l.l_ch "
+                    + "FROM t CROSS JOIN LATERAL " + body + " ORDER BY t.id";
+            final String leftSql = "SELECT t.id, l.f_flag, l.l_flag, l.bo, l.ba, l.f_b, l.l_b, l.f_s, l.l_s, l.f_ch, l.l_ch "
+                    + "FROM t LEFT JOIN LATERAL " + body + " ON true ORDER BY t.id";
+            final String referenceSql = """
+                    SELECT 1 id, first(flag) f_flag, last(flag) l_flag, bool_or(price > 100) bo, bool_and(price > 100) ba,
+                           first(b) f_b, last(b) l_b, first(s) f_s, last(s) l_s, first(ch) f_ch, last(ch) l_ch
+                    FROM c WHERE id = 1
+                    UNION ALL
+                    SELECT 2 id, first(flag) f_flag, last(flag) l_flag, bool_or(price > 100) bo, bool_and(price > 100) ba,
+                           first(b) f_b, last(b) l_b, first(s) f_s, last(s) l_s, first(ch) f_ch, last(ch) l_ch
+                    FROM c WHERE id = 2
+                    UNION ALL
+                    SELECT 3 id, first(flag) f_flag, last(flag) l_flag, bool_or(price > 100) bo, bool_and(price > 100) ba,
+                           first(b) f_b, last(b) l_b, first(s) f_s, last(s) l_s, first(ch) f_ch, last(ch) l_ch
+                    FROM c WHERE id = 3
+                    """;
+
+            assertQuery(crossSql).noLeakCheck().returns(expected);
+            assertQuery(leftSql).noLeakCheck().returns(expected);
+            assertSqlCursors(referenceSql, crossSql);
+            assertSqlCursors(referenceSql, leftSql);
+
+            // Wrapped scalar projection over bare no-NULL-sentinel aggregates.
+            assertQuery("""
+                    SELECT t.id, l.f_flag, l.l_b
+                    FROM t
+                    CROSS JOIN LATERAL (
+                        SELECT f_flag, l_b
+                        FROM (
+                            SELECT last(c.flag) AS f_flag, last(c.b) AS l_b
+                            FROM c
+                            WHERE c.id = t.id
+                        )
+                    ) l
+                    ORDER BY t.id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tf_flag\tl_b
+                            1\ttrue\t5
+                            2\tfalse\t0
+                            3\ttrue\t8
+                            """);
+
+            // Outer no-NULL-sentinel columns projected alongside bare no-NULL-sentinel aggregates must keep outer values.
+            assertQuery("""
+                    SELECT t.id, l.of_val, l.ob_val, l.f_flag, l.bo
+                    FROM t
+                    CROSS JOIN LATERAL (
+                        SELECT t.outer_flag AS of_val, t.outer_b AS ob_val, last(c.flag) AS f_flag, bool_or(c.price > 100) AS bo
+                        FROM c
+                        WHERE c.id = t.id
+                    ) l
+                    ORDER BY t.id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tof_val\tob_val\tf_flag\tbo
+                            1\ttrue\t7\ttrue\ttrue
+                            2\tfalse\t9\tfalse\tfalse
+                            3\ttrue\t11\ttrue\ttrue
+                            """);
+        });
+    }
+
+    @Test
     public void testDirectAggregatesAgreeWithLateral() throws Exception {
         assertMemoryLeak(() -> {
             createTables();

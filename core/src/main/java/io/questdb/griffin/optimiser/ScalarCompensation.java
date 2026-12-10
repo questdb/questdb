@@ -357,10 +357,18 @@ final class ScalarCompensation implements Mutable {
             return null;
         }
         if (expression instanceof ColumnExpression column) {
-            final EmptyGroupValue emptyGroupValue = emptyGroupValue(column.getColumnId(), aggregate);
-            if (emptyGroupValue != EmptyGroupValue.NULL) {
-                return restoredValue(planNodes.columns.next().of(project.getOutput().getColumnId(index), column.getDataType(), column.getPosition()),
-                        emptyGroupValue, project, input);
+            final int aggregateIndex = aggregate.getOutput().getColumnIndexById(column.getColumnId());
+            final int keyCount = aggregate.getGroupingExpressions().size();
+            if (aggregateIndex >= keyCount) {
+                final EmptyGroupValue emptyGroupValue = aggregate.getAggregates().getQuick(aggregateIndex - keyCount).getEmptyGroupValue();
+                return emptyGroupValue == EmptyGroupValue.NULL
+                        ? null
+                        : restoredValue(
+                        planNodes.columns.next().of(project.getOutput().getColumnId(index), column.getDataType(), column.getPosition()),
+                        emptyGroupValue,
+                        project,
+                        input
+                );
             }
         }
         if ((expression.getFunctionFlags() & BoundExpression.CONSTANT) != 0) {
@@ -421,12 +429,12 @@ final class ScalarCompensation implements Mutable {
     }
 
     private boolean isWrappedScalarColumn(BoundExpression expression, LogicalPlan input) {
-        if (!isNullPropagating(expression)) {
-            return false;
-        }
         if (expression instanceof ColumnExpression column) {
             final int index = scalarColumnIndex(input, column.getColumnId());
             return index > -1 && scalarEmptyGroupValue(index) != EmptyGroupValue.TRUE;
+        }
+        if (!isNullPropagating(expression)) {
+            return false;
         }
         final int columnBase = tmpColumnIds.size();
         ctx.collectColumnIds(expression, tmpColumnIds);
@@ -454,8 +462,8 @@ final class ScalarCompensation implements Mutable {
     }
 
     /**
-     * Reads true where the row marker of the scalar projection shows that the LEFT join found no row of it, and
-     * {@code value} otherwise: the LEFT join reads a BOOLEAN as false where it has no row.
+     * Reads {@code value} where the row marker of the scalar projection shows that the LEFT join found no row of it,
+     * and the projection column otherwise.
      */
     private BoundExpression markedConstantValue(ProjectPlan project, int index, BoundExpression value, OutputSchema input) throws SqlException {
         final int position = value.getPosition();
@@ -476,6 +484,10 @@ final class ScalarCompensation implements Mutable {
         return result;
     }
 
+    /**
+     * Reads true where the row marker of the scalar projection shows that the LEFT join found no row of it, and
+     * {@code value} otherwise: the LEFT join reads a BOOLEAN as false where it has no row.
+     */
     private BoundExpression markedValue(ColumnExpression value, ProjectPlan project, OutputSchema input) throws SqlException {
         final int position = value.getPosition();
         final int index = markedScalars.indexOf(project);

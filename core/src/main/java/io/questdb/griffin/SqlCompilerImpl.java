@@ -5217,10 +5217,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     executionContext,
                     generateProgressLogger
             );
-            final boolean cacheable = isLastGeneratedSelectCacheable;
+            final boolean isCacheable = isLastGeneratedSelectCacheable;
             final long currentExpiryPolicyVersion = engine.getMetadataCache().getExpiryPolicyVersion();
             if (expiryPolicyVersion == currentExpiryPolicyVersion) {
-                compiledQuery.ofSelect(factory, cacheable);
+                compiledQuery.ofSelect(factory, isCacheable);
                 return;
             }
 
@@ -5228,7 +5228,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             if (--remainingRetries < 0) {
                 throw SqlException.position(0).put("too many row-expiry policy changes during compilation");
             }
-            LOG.info().$("retrying plan after row-expiry policy change [q=`").$(sqlText)
+            LOG.info().$("retrying plan after row-expiry policy change [q=`").$safe(sqlText)
                     .$("`, fd=").$(executionContext.getRequestFd()).I$();
             clearExceptSqlText();
             lexer.restart();
