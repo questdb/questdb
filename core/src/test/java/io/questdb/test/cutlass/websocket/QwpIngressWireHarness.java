@@ -32,6 +32,7 @@ import io.questdb.cutlass.http.HttpRawSocket;
 import io.questdb.cutlass.http.HttpServerConfiguration;
 import io.questdb.cutlass.http.LocalValue;
 import io.questdb.cutlass.qwp.protocol.QwpConstants;
+import io.questdb.cutlass.qwp.protocol.QwpVarint;
 import io.questdb.cutlass.qwp.server.QwpIngressProcessorState;
 import io.questdb.cutlass.qwp.server.QwpIngressUpgradeProcessor;
 import io.questdb.cutlass.qwp.websocket.WebSocketOpcode;
@@ -309,7 +310,6 @@ final class QwpIngressWireHarness {
         for (byte[] block : blocks) {
             payloadLength += block.length;
         }
-        assert payloadLength < 256;
         byte[] message = new byte[QwpConstants.HEADER_SIZE + payloadLength];
         message[0] = 'Q';
         message[1] = 'W';
@@ -319,7 +319,7 @@ final class QwpIngressWireHarness {
         message[5] = 0; // flags
         message[6] = (byte) blocks.length; // tableCount lo
         message[7] = 0; // tableCount hi
-        message[8] = (byte) payloadLength;
+        writeLeInt(message, 8, payloadLength);
         int pos = QwpConstants.HEADER_SIZE;
         for (byte[] block : blocks) {
             System.arraycopy(block, 0, message, pos, block.length);
@@ -407,10 +407,8 @@ final class QwpIngressWireHarness {
     static byte[] tableBlockWithColumn(String table, long v, String column, long value, long tsMicros) {
         final byte[] name = table.getBytes(StandardCharsets.UTF_8);
         final byte[] columnName = column.getBytes(StandardCharsets.UTF_8);
-        assert name.length < 128 && columnName.length < 128;
-        byte[] block = new byte[1 + name.length + 9 + columnName.length + 3 * 9];
-        int i = 0;
-        block[i++] = (byte) name.length;
+        byte[] block = new byte[2 * QwpVarint.MAX_VARINT_BYTES + name.length + 9 + columnName.length + 3 * 9];
+        int i = QwpVarint.encode(block, 0, name.length);
         System.arraycopy(name, 0, block, i, name.length);
         i += name.length;
         block[i++] = 1; // rowCount
@@ -418,7 +416,7 @@ final class QwpIngressWireHarness {
         block[i++] = 1; // column name length
         block[i++] = 'v';
         block[i++] = QwpConstants.TYPE_LONG;
-        block[i++] = (byte) columnName.length;
+        i = QwpVarint.encode(block, i, columnName.length);
         System.arraycopy(columnName, 0, block, i, columnName.length);
         i += columnName.length;
         block[i++] = QwpConstants.TYPE_LONG;
@@ -430,8 +428,7 @@ final class QwpIngressWireHarness {
         i = writeLeLong(block, i, value);
         block[i++] = 0;
         i = writeLeLong(block, i, tsMicros);
-        assert i == block.length;
-        return block;
+        return Arrays.copyOf(block, i);
     }
 
     /**

@@ -61,6 +61,21 @@ public class ViewDefinition implements Mutable {
     public static final int VIEW_DEFINITION_FORMAT_EXTRA_MSG_TYPE = 1;
     public static final int VIEW_DEFINITION_FORMAT_MSG_TYPE = 0;
     /**
+     * The format version this build records a definition in: its dependencies hold the columns that the sub-queries
+     * of the view's expressions read, which read their tables through the view, see {@link #hasSubQueryReads()}.
+     */
+    public static final int VIEW_DEFINITION_FORMAT_VERSION = 1;
+    /**
+     * The format version of a definition an earlier release recorded, which has no version block. Such a release read
+     * the tables of the sub-queries of the view's expressions as the reader, so its dependencies hold none of the
+     * columns those sub-queries read, or hold the columns an older walk listed for them, which may be more than they
+     * read. A read of such a view keeps reading the tables of those sub-queries as the reader until ALTER VIEW or CREATE
+     * OR REPLACE VIEW records the view again. A read of a view that this build recorded over such a view reads them
+     * through that view, which recorded the columns they read, see {@link #hasSubQueryReads()}.
+     */
+    public static final int VIEW_DEFINITION_FORMAT_VERSION_INITIAL = 0;
+    public static final int VIEW_DEFINITION_FORMAT_VERSION_MSG_TYPE = 2;
+    /**
      * Maps table names to the set of column names referenced from each table.
      * <p>
      * For example, for a view defined as:
@@ -77,6 +92,7 @@ public class ViewDefinition implements Mutable {
      * that sets none of the view's OVERRIDABLE variables.
      */
     private final LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies = new LowerCaseCharSequenceObjHashMap<>();
+    private int formatVersion = VIEW_DEFINITION_FORMAT_VERSION;
     private boolean isAudited;
     private long seqTxn = -1L;
     private String viewSql;
@@ -105,21 +121,30 @@ public class ViewDefinition implements Mutable {
     }
 
     /**
-     * Writes the definition block, and the extra block only for a view that is actually audited.
+     * Writes the definition block, the version block for a definition this build records, and the extra block only for
+     * a view that is actually audited.
      * <p>
      * Emitting the extra block unconditionally would change the on-disk shape of every view for a
-     * flag that is false on all but the few that opted in. Writing it only when set keeps a
-     * non-audited view's file byte-identical to what a build without auditing writes, so rolling
-     * back to such a build is a non-event for it. An audited view does carry the extra block; an
-     * older build reads the definition block and stops, so it still loads the view, but if it then
-     * rewrites the definition - an ALTER VIEW, a CREATE OR REPLACE VIEW, or a checkpoint it
-     * takes - the flag is dropped, and rolling forward again reads the view as not audited. That is
-     * the one thing a downgrade costs, and it costs it only for views that opted in.
+     * flag that is false on all but the few that opted in. An audited view does carry the extra block;
+     * an older build skips the block types it does not know, so it still loads the view, but if it
+     * then rewrites the definition - an ALTER VIEW, a CREATE OR REPLACE VIEW, or a checkpoint it
+     * takes - the flag is dropped, and rolling forward again reads the view as not audited.
+     * <p>
+     * A definition this build records carries the version block, so a downgrade that rewrites it drops the version too,
+     * for every view, and rolling forward again reads the view as an earlier release's, whose sub-queries read their
+     * tables as the reader until ALTER VIEW records it again: the direction that lends nothing. A definition of
+     * {@link #VIEW_DEFINITION_FORMAT_VERSION_INITIAL}, which an earlier release recorded, has no version block, so its
+     * file stays as that release wrote it.
      */
     public static void append(@NotNull ViewDefinition viewDefinition, @NotNull BlockFileWriter writer) {
         final AppendableBlock block = writer.append();
         append(viewDefinition, block);
         block.commit(VIEW_DEFINITION_FORMAT_MSG_TYPE);
+        if (viewDefinition.getFormatVersion() > VIEW_DEFINITION_FORMAT_VERSION_INITIAL) {
+            final AppendableBlock versionBlock = writer.append();
+            versionBlock.putInt(viewDefinition.getFormatVersion());
+            versionBlock.commit(VIEW_DEFINITION_FORMAT_VERSION_MSG_TYPE);
+        }
         if (viewDefinition.isAudited()) {
             final AppendableBlock extra = writer.append();
             appendExtra(viewDefinition, extra);
@@ -148,6 +173,8 @@ public class ViewDefinition implements Mutable {
         // survive that - a compliance marking that fails open on a reordered file is worse than
         // one that fails loudly.
         boolean isAudited = false;
+        // collected like the flag, and for the same reason
+        int formatVersion = VIEW_DEFINITION_FORMAT_VERSION_INITIAL;
         final BlockFileReader.BlockCursor cursor = reader.getCursor();
         while (cursor.hasNext()) {
             final ReadableBlock block = cursor.next();
@@ -155,6 +182,10 @@ public class ViewDefinition implements Mutable {
                 hasDefinitionBlock = true;
                 readDefinitionBlock(destDefinition, block, viewToken);
                 // keep going, the extra block may follow
+                continue;
+            }
+            if (block.type() == VIEW_DEFINITION_FORMAT_VERSION_MSG_TYPE) {
+                formatVersion = block.getInt(0);
                 continue;
             }
             if (block.type() == VIEW_DEFINITION_FORMAT_EXTRA_MSG_TYPE) {
@@ -175,6 +206,8 @@ public class ViewDefinition implements Mutable {
         // that never opted in - append() writes the block only when the flag is set. Both read
         // back as not audited, which is the local's initial value.
         destDefinition.isAudited = isAudited;
+        // a file with no version block is one an earlier release wrote
+        destDefinition.formatVersion = formatVersion;
     }
 
     @Override
@@ -183,11 +216,20 @@ public class ViewDefinition implements Mutable {
         viewSql = null;
         seqTxn = -1L;
         isAudited = false;
+        formatVersion = VIEW_DEFINITION_FORMAT_VERSION;
         dependencies.clear();
     }
 
     public LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> getDependencies() {
         return dependencies;
+    }
+
+    /**
+     * The format version the definition was recorded in, see {@link #VIEW_DEFINITION_FORMAT_VERSION} and
+     * {@link #VIEW_DEFINITION_FORMAT_VERSION_INITIAL}.
+     */
+    public int getFormatVersion() {
+        return formatVersion;
     }
 
     public long getSeqTxn() {
@@ -202,6 +244,21 @@ public class ViewDefinition implements Mutable {
         return viewToken;
     }
 
+    /**
+     * Whether the dependencies hold the columns the sub-queries of the view's expressions read, so that those
+     * sub-queries read their tables through the view, see {@code SqlOptimiser.optimiseExpressionModels()}: a
+     * definition this build or a later one recorded. The sub-queries of a view an earlier release recorded read their
+     * tables as the reader, see {@link #VIEW_DEFINITION_FORMAT_VERSION_INITIAL}. The scans of a view another view reads
+     * read through the outermost one, so the definition of the outermost view decides, for the sub-queries of every
+     * view under it.
+     */
+    public boolean hasSubQueryReads() {
+        return formatVersion > VIEW_DEFINITION_FORMAT_VERSION_INITIAL;
+    }
+
+    /**
+     * Initializes a definition this build records, in {@link #VIEW_DEFINITION_FORMAT_VERSION}.
+     */
     public void init(
             @NotNull TableToken viewToken,
             @NotNull String viewSql,
@@ -212,16 +269,19 @@ public class ViewDefinition implements Mutable {
         this.viewSql = viewSql;
         this.seqTxn = seqTxn;
         this.isAudited = isAudited;
+        this.formatVersion = VIEW_DEFINITION_FORMAT_VERSION;
     }
 
     public void init(
             @NotNull TableToken viewToken,
             @NotNull String viewSql,
             @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies,
+            int formatVersion,
             long seqTxn,
             boolean isAudited
     ) {
         init(viewToken, viewSql, seqTxn, isAudited);
+        this.formatVersion = formatVersion;
 
         // shallow copy, all table and column names should be string objects in the dependencies map
         this.dependencies.putAll(dependencies);

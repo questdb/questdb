@@ -224,6 +224,10 @@ public class SqlOptimiser implements Mutable {
     private final ObjectPool<SqlExecutionRequirements> deferredRequirementsPool = new ObjectPool<>(SqlExecutionRequirements::new, 4);
     private final IntHashSet deletedContexts = new IntHashSet();
     private final ObjectPool<ExpressionNode> expressionNodePool;
+    // the WHERE clauses of the models of the sub-queries in the arguments of a function in a FROM clause, as optimise()
+    // left them, while a view compile generates the function, see keepFunctionArgumentWhereClauses()
+    private final ObjList<ExpressionNode> functionArgumentWhereClauses = new ObjList<>();
+    private final ObjList<IQueryModel> functionArgumentWhereModels = new ObjList<>();
     private final FunctionParser functionParser;
     private final ObjectPool<WindowExpression> windowExpressionPool;
     // list of group-by-model-level expressions with prefixes
@@ -608,6 +612,8 @@ public class SqlOptimiser implements Mutable {
         tableFactoriesInFlight.clear();
         tableFactoryDeferredRequirementsInFlight.clear();
         tableFactoryModelsInFlight.clear();
+        functionArgumentWhereClauses.clear();
+        functionArgumentWhereModels.clear();
         deferredRequirementsPool.clear();
         groupByAliases.clear();
         groupByNodes.clear();
@@ -976,6 +982,45 @@ public class SqlOptimiser implements Mutable {
         return baseModel.getFillStride() != null && hasNonNoneFill(baseModel.getFillValues());
     }
 
+    // Whether constNode is a canonical base-10 INT literal (either a non-negative CONSTANT such as 0 or 42, or
+    // unary minus over a positive INT CONSTANT such as -42; no underscores, leading zeros, 'L' suffix, or
+    // Numbers.INT_NULL). WhereClauseParser looks up indexed SYMBOL constants by token text verbatim, while
+    // EqSymLongFunctionFactory formats the parsed integer, so only canonical INT literals match identically on
+    // indexed and unindexed SYMBOL columns.
+    private static boolean isCanonicalIntConstant(ExpressionNode constNode) {
+        if (constNode.type == CONSTANT) {
+            return isCanonicalNonNegativeInt(constNode.token);
+        }
+        if (constNode.type == OPERATION
+                && constNode.paramCount == 1
+                && Chars.equals(constNode.token, '-')
+                && constNode.rhs.type == CONSTANT) {
+            final CharSequence token = constNode.rhs.token;
+            return !Chars.equals(token, '0') && isCanonicalNonNegativeInt(token);
+        }
+        return false;
+    }
+
+    private static boolean isCanonicalNonNegativeInt(CharSequence token) {
+        final int len = token.length();
+        assert len > 0;
+        if (token.charAt(0) == '0') {
+            return len == 1;
+        }
+        for (int i = 0; i < len; i++) {
+            final char c = token.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        try {
+            Numbers.parseInt(token);
+            return true;
+        } catch (NumericException e) {
+            return false;
+        }
+    }
+
     // Returns true when every leaf in the expression tree is a literal constant
     // (no function calls, bind variables, or column references). Used to decide
     // whether a constWhereClause can be evaluated at compile time by the code
@@ -1108,6 +1153,52 @@ public class SqlOptimiser implements Mutable {
         return countDistinctExpr.rhs.type == LITERAL
                 && nested.getAliasToColumnMap().get(countDistinctExpr.rhs.token) != null
                 && nested.getAliasToColumnMap().get(countDistinctExpr.rhs.token).getColumnType() == ColumnType.SYMBOL;
+    }
+
+    // Whether every text type compares with the constant as text: a text literal, a cast to a text type,
+    // a text runtime-constant function (current_user / session_user), or a bind variable of a text type.
+    // An untyped indexed bind variable takes its type from the first predicate FunctionParser parses it in
+    // (typically STRING for a comparison with a text column). A named bind variable without a value fails
+    // compilation either way.
+    private static boolean isTextConstant(ExpressionNode constNode, @Nullable BindVariableService bindVariableService) {
+        if (constNode.type == CONSTANT) {
+            return Chars.isQuoted(constNode.token);
+        }
+        if (constNode.type == FUNCTION) {
+            if (isCastKeyword(constNode.token)) {
+                assert constNode.paramCount == 2 && constNode.rhs != null;
+                if (constNode.rhs.type != CONSTANT) {
+                    return false;
+                }
+                final int type = ColumnType.typeOf(constNode.rhs.token);
+                return ColumnType.isSymbolOrStringOrVarchar(type) || ColumnType.isChar(type);
+            }
+            return Chars.equalsIgnoreCase(constNode.token, "current_user")
+                    || Chars.equalsIgnoreCase(constNode.token, "session_user");
+        }
+        if (constNode.type != BIND_VARIABLE || bindVariableService == null) {
+            return false;
+        }
+        final CharSequence token = constNode.token;
+        final Function variable;
+        if (token.charAt(0) == ':') {
+            variable = bindVariableService.getFunction(token);
+        } else {
+            try {
+                final int index = Numbers.parseInt(token, 1, token.length());
+                if (index < 1) {
+                    return false;
+                }
+                variable = bindVariableService.getFunction(index - 1);
+            } catch (NumericException e) {
+                return false;
+            }
+        }
+        if (variable == null) {
+            return true;
+        }
+        final int type = variable.getType();
+        return ColumnType.isString(type) || ColumnType.isVarchar(type) || ColumnType.isChar(type);
     }
 
     /**
@@ -2593,7 +2684,16 @@ public class SqlOptimiser implements Mutable {
                             isTransitiveFilterSafe = masterNullingJoinIndex(sourceIndex) < 0
                                     && !hasNonEquiNullingJoin;
                         }
-                        if (!isTransitiveFilterSafe) {
+                        if (!isTransitiveFilterSafe || !isTransitiveFilterTypeSafe(
+                                joinModels,
+                                sourceIndex,
+                                name,
+                                jc.slaveIndex,
+                                jc.aNames.getQuick(k),
+                                constNode,
+                                token,
+                                sqlExecutionContext
+                        )) {
                             continue;
                         }
                         OperatorExpression op = OperatorExpression.chooseRegistry(configuration.getCairoSqlLegacyOperatorPrecedence())
@@ -6577,6 +6677,15 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
+    // The type of the column, columnName, of the join model at modelIndex, resolved through the models under it, or
+    // -1 when the optimiser has not resolved it. A join context names a column without the model alias, which
+    // LiteralCollector strips.
+    private int getJoinColumnType(ObjList<IQueryModel> joinModels, int modelIndex, CharSequence columnName) {
+        assert Chars.indexOfLastUnquoted(columnName, '.') < 0 : columnName;
+        final IQueryModel model = joinModels.getQuick(modelIndex);
+        return getQueryColumnType(model, model.getAliasToColumnMap().get(columnName));
+    }
+
     private Function getLoFunction(ExpressionNode limit, SqlExecutionContext executionContext) throws SqlException {
         final Function func = functionParser.parseFunction(limit, EmptyRecordMetadata.INSTANCE, executionContext);
         final int type = func.getType();
@@ -6759,67 +6868,85 @@ public class SqlOptimiser implements Mutable {
     }
 
     private int getQueryColumnType(IQueryModel model, QueryColumn column) {
-        while (column != null && column.getColumnType() < 0) {
-            final ExpressionNode ast = column.getAst();
-            model = model.getNestedModel();
-            if (ast == null || ast.type != LITERAL || model == null) {
+        while (column != null) {
+            if (column.getColumnType() > -1) {
+                return column.getColumnType();
+            }
+            final IQueryModel nested = model.getNestedModel();
+            if (nested == null) {
                 return -1;
             }
-            column = findOutputColumn(model, ast.token);
-            if (column == null) {
-                final CharSequence alias = model.getColumnNameToAliasMap().get(ast.token);
-                if (alias != null) {
-                    column = model.getAliasToColumnMap().get(alias);
-                }
+            if (model.getSelectModelType() == SELECT_MODEL_NONE) {
+                final CharSequence alias = column.getAlias();
+                assert alias != null;
+                model = nested;
+                column = nested.getAliasToColumnMap().get(alias);
+                continue;
             }
+            final ExpressionNode ast = column.getAst();
+            assert ast != null;
+            return ast.type == LITERAL ? getSourceColumnType(nested, ast.token) : -1;
         }
-        return column != null ? column.getColumnType() : -1;
+        return -1;
     }
 
     // The type of the column of the FROM clause of a model, source, that a column name names, resolved through the
-    // models under it like getQueryColumnType() does: of the join model a qualified name names, or else of the one join
-    // model that has a column of the name, or -1 when the optimiser has not resolved it. getQueryColumnType() looks a
-    // name up in the first model of a join only.
+    // models under it: of the join model a qualified name names, or else of the one join model that has a column of
+    // the name, or -1 when the optimiser has not resolved it.
     private int getSourceColumnType(IQueryModel source, CharSequence token) {
         final ObjList<IQueryModel> joinModels = source.getJoinModels();
         final int dot = Chars.indexOfLastUnquoted(token, '.');
-        final int joinIndex = dot > -1 ? source.getModelAliasIndex(token, 0, dot) : -1;
+        final int joinIndex = dot > 0 ? source.getModelAliasIndex(token, 0, dot) : -1;
         IQueryModel model = source;
         QueryColumn column = null;
         if (joinIndex > -1) {
             model = joinModels.getQuick(joinIndex);
             column = model.getAliasToColumnMap().get(token, dot + 1, token.length());
-        } else if (dot == -1 && joinModels.size() > 1) {
-            for (int i = 0, n = joinModels.size(); i < n; i++) {
-                final IQueryModel joinModel = joinModels.getQuick(i);
-                final QueryColumn joinColumn = joinModel.getAliasToColumnMap().get(token);
-                if (joinColumn != null) {
-                    if (column != null) {
-                        // ambiguous
-                        return -1;
+        } else if (joinModels.size() > 1) {
+            if (dot == -1) {
+                for (int i = 0, n = joinModels.size(); i < n; i++) {
+                    final IQueryModel joinModel = joinModels.getQuick(i);
+                    final QueryColumn joinColumn = joinModel.getAliasToColumnMap().get(token);
+                    if (joinColumn != null) {
+                        if (column != null) {
+                            // ambiguous
+                            return -1;
+                        }
+                        model = joinModel;
+                        column = joinColumn;
                     }
-                    model = joinModel;
-                    column = joinColumn;
+                }
+            } else {
+                // Before resolveJoinColumns() (e.g. during rewriteSampleBy()), modelAliasIndexes is not
+                // populated for every join branch. Match the qualifier against each branch's alias or
+                // table name instead of falling back to joinModels[0].
+                int start = 0;
+                int end = dot;
+                if (end - start > 1 && token.charAt(start) == '"' && token.charAt(end - 1) == '"') {
+                    start++;
+                    end--;
+                }
+                for (int i = 0, n = joinModels.size(); i < n; i++) {
+                    final IQueryModel joinModel = joinModels.getQuick(i);
+                    final ExpressionNode aliasExpr = joinModel.getAlias() != null ? joinModel.getAlias() : joinModel.getTableNameExpr();
+                    if (aliasExpr != null && Chars.equalsIgnoreCase(aliasExpr.token, token, start, end)) {
+                        if (column != null) {
+                            // ambiguous
+                            return -1;
+                        }
+                        final QueryColumn joinColumn = joinModel.getAliasToColumnMap().get(token, dot + 1, token.length());
+                        if (joinColumn == null) {
+                            return -1;
+                        }
+                        model = joinModel;
+                        column = joinColumn;
+                    }
                 }
             }
         } else {
             column = findOutputColumn(source, token);
-            if (column == null) {
-                final CharSequence alias = source.getColumnNameToAliasMap().get(token);
-                if (alias != null) {
-                    column = source.getAliasToColumnMap().get(alias);
-                }
-            }
         }
-        if (column == null) {
-            return -1;
-        }
-        if (column.getColumnType() > -1) {
-            return column.getColumnType();
-        }
-        final ExpressionNode ast = column.getAst();
-        final IQueryModel nested = model.getNestedModel();
-        return ast != null && ast.type == LITERAL && nested != null ? getSourceColumnType(nested, ast.token) : -1;
+        return getQueryColumnType(model, column);
     }
 
     /**
@@ -7637,12 +7764,7 @@ public class SqlOptimiser implements Mutable {
         if (!isFoldableConstantExpression(constNode, sqlExecutionContext)) {
             return false;
         }
-        final IQueryModel model = joinModels.getQuick(modelIndex);
-        final int dot = Chars.indexOfLastUnquoted(columnName, '.');
-        final QueryColumn column = dot > -1
-                ? model.getAliasToColumnMap().get(columnName, dot + 1, columnName.length())
-                : model.getAliasToColumnMap().get(columnName);
-        final int columnType = getQueryColumnType(model, column);
+        final int columnType = getJoinColumnType(joinModels, modelIndex, columnName);
         if (columnType < 0) {
             return false;
         }
@@ -7776,6 +7898,57 @@ public class SqlOptimiser implements Mutable {
         return alias != null && referencesColumn(node, alias);
     }
 
+    /**
+     * Whether addTransitiveFilters() may copy {@code source = constNode} onto target, the column that a join key
+     * equates with source. The copy may only drop the target rows that the original predicate and the join key
+     * drop anyway, and must not fail on a row that the original never evaluates. Yet the two columns of a join key
+     * may have different types, which compare with one constant differently, and a text column converts itself to
+     * the type of most constants that are not text, failing on text that does not parse:
+     * <ul>
+     *     <li>A SYMBOL compares with the INT -42 as the text '-42', while a VARCHAR converts itself to an INT. So
+     *     {@code l.sym = -42} copied as {@code r.vk = -42} fails on r.vk = 'a', and {@code l.vk = -42} copied as
+     *     {@code r.sym = -42} drops r.sym = '-042', which joins with l.vk = '-042'.</li>
+     *     <li>Even between two VARCHAR columns, {@code l.vk = -42} copied as {@code r.vk = -42} fails on an r.vk
+     *     that no l.vk matches, and so does a SYMBOL that converts itself to the TIMESTAMP of
+     *     {@code '2024-01-01'::TIMESTAMP}.</li>
+     *     <li>A TIMESTAMP reads the number 1000 as microseconds, a TIMESTAMP_NS as nanoseconds.</li>
+     * </ul>
+     * A text column therefore takes the copy of a text constant only, which every text type compares as text
+     * (or a canonical INT literal when both columns are SYMBOL), and a timestamp the copy of a constant only from
+     * a timestamp of its own precision. A join key pairs two columns of one type otherwise, so the type of either
+     * column decides, while the optimiser may not have resolved the other. A regular expression matches the text
+     * of every text type the same way.
+     */
+    private boolean isTransitiveFilterTypeSafe(
+            ObjList<IQueryModel> joinModels,
+            int sourceIndex,
+            CharSequence sourceName,
+            int targetIndex,
+            CharSequence targetName,
+            ExpressionNode constNode,
+            CharSequence token,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        if (joinOps.get(token) == JOIN_OP_REGEX) {
+            return true;
+        }
+        final int sourceType = getJoinColumnType(joinModels, sourceIndex, sourceName);
+        final int targetType = getJoinColumnType(joinModels, targetIndex, targetName);
+        if (ColumnType.isSymbolOrStringOrVarchar(sourceType) || ColumnType.isSymbolOrStringOrVarchar(targetType)) {
+            if (sourceType == ColumnType.SYMBOL
+                    && targetType == ColumnType.SYMBOL
+                    && isCanonicalIntConstant(constNode)) {
+                return true;
+            }
+            return isTextConstant(constNode, sqlExecutionContext.getBindVariableService());
+        }
+        if ((sourceType >= 0 && ColumnType.isTimestamp(sourceType))
+                || (targetType >= 0 && ColumnType.isTimestamp(targetType))) {
+            return sourceType == targetType;
+        }
+        return sourceType >= 0 || targetType >= 0;
+    }
+
     // Whether addTopDownColumn() gives the join model at index of projectionJoinHolder no column of the
     // projection emitKeptWholeProjection() emits. A dry run gives no join model a column, and records the ones
     // the column it emits reaches.
@@ -7785,6 +7958,46 @@ public class SqlOptimiser implements Mutable {
             return true;
         }
         return keptWholeWithheldJoins.contains(joinIndex);
+    }
+
+    // Keeps the WHERE clause of each model of the sub-queries in the arguments of a function in a FROM clause, which
+    // the generation of the function consumes: it moves a filter aside, see SqlCodeGenerator.generateFilter0(), and
+    // drops a predicate the scan takes over, such as the IN of a sub-query whose values the scan looks up in an index.
+    // A view records the columns the sub-queries its plan runs read, those of such predicates included, see
+    // SqlUtil.collectSubQueryColumnReads(), so restoreFunctionArgumentWhereClauses() puts the clauses back.
+    private void keepFunctionArgumentWhereClauses(@Nullable ExpressionNode node) {
+        if (node == null) {
+            return;
+        }
+        if (node.queryModel != null) {
+            keepWhereClauses(node.queryModel);
+        }
+        for (int i = 0, n = node.args.size(); i < n; i++) {
+            keepFunctionArgumentWhereClauses(node.args.getQuick(i));
+        }
+        keepFunctionArgumentWhereClauses(node.lhs);
+        keepFunctionArgumentWhereClauses(node.rhs);
+    }
+
+    // Keeps a copy of the WHERE clause of the model and of each model the generation of the model generates: its
+    // nested model, its joins, the branches of its set operation and the sub-queries of its expressions, those
+    // optimiseExpressionModels() optimised. A model that wraps a shared one is not optimised on its own.
+    private void keepWhereClauses(@Nullable IQueryModel model) {
+        if (model == null || !model.isOptimisable()) {
+            return;
+        }
+        functionArgumentWhereModels.add(model);
+        functionArgumentWhereClauses.add(ExpressionNode.deepClone(expressionNodePool, model.getWhereClause()));
+        final ObjList<ExpressionNode> expressionModels = model.getExpressionModels();
+        for (int i = 0, n = expressionModels.size(); i < n; i++) {
+            keepWhereClauses(expressionModels.getQuick(i).queryModel);
+        }
+        final ObjList<IQueryModel> joinModels = model.getJoinModels();
+        for (int i = 1, n = joinModels.size(); i < n; i++) {
+            keepWhereClauses(joinModels.getQuick(i));
+        }
+        keepWhereClauses(model.getNestedModel());
+        keepWhereClauses(model.getUnionModel());
     }
 
     // The outputs of the view a column of its SELECT, or of a branch of its set operation, serves: the one at
@@ -9125,14 +9338,20 @@ public class SqlOptimiser implements Mutable {
         final int n = expressionModels.size();
         if (n > 0) {
             // A table-name function in a sub-query of a view reads its argument through that view, like
-            // one in the view's FROM clause, see SqlExecutionContext.isTableFunctionVisible(). The tables
-            // such a sub-query reads are not affected: they are still accessed as the caller. The view is
+            // one in the view's FROM clause, see SqlExecutionContext.isTableFunctionVisible(). The view is
             // decided here, where the sub-query is written, and kept on its node for later compiles.
             final ExpressionNode viewNameExpr = model.getViewNameExpr();
             final SqlExecutionContext.TableFunctionView previousView = executionContext.getTableFunctionView();
             int previousRequirementPosition = -1;
+            // Whether the sub-queries the text of the view writes read their tables through the view: a definition an
+            // earlier release recorded lists none of the columns they read, or the columns an older walk listed for
+            // them, so they read their tables as the reader until ALTER VIEW records the view again, see
+            // ViewDefinition.hasSubQueryReads().
+            boolean isSubQueryReadThroughView = false;
             if (viewNameExpr != null) {
-                executionContext.setTableFunctionView(TableUtils.getTableFunctionView(viewNameExpr, executionContext));
+                final SqlExecutionContext.TableFunctionView view = TableUtils.getTableFunctionView(viewNameExpr, executionContext);
+                executionContext.setTableFunctionView(view);
+                isSubQueryReadThroughView = view.definition().hasSubQueryReads();
                 // and the functions of the sub-query surface their execution requirements at the view's name
                 previousRequirementPosition = functionParser.enterExecutionRequirementPosition(viewNameExpr.position);
             }
@@ -9143,6 +9362,20 @@ public class SqlOptimiser implements Mutable {
                     // the joins, the query model will be set to null.
                     if (node.queryModel != null) {
                         node.tableFunctionView = executionContext.getTableFunctionView();
+                        if (isSubQueryReadThroughView && node.queryModel.isWrittenInView() && !isPivotInSubquery(model, node)) {
+                            // A sub-query the text of the view writes reads its tables through the view, like the
+                            // FROM clause of the view, which lends the sub-query the columns of them it lends every
+                            // read, see SqlUtil.collectTableColumnReads(). So do the views the sub-query reads, and a
+                            // value of the statement the sub-query reads as a table, with FROM @v, as such a value
+                            // does in the FROM clause of the view, see QueryModel.setViewNameExpr(). A sub-query the
+                            // statement writes, and one a value the statement declares holds that the view reads in
+                            // an expression, sit in the statement's text, not the view's, so they read their tables
+                            // as the principal that runs the statement. So does the sub-query of a PIVOT IN list,
+                            // whose values the statement takes while it compiles: the view lends none of the columns
+                            // it reads, and the views it reads keep their own names, as in a sub-query the statement
+                            // writes.
+                            node.queryModel.setViewNameExpr(viewNameExpr);
+                        }
                         final boolean wasViewMetadataSubquery = executionContext.isViewMetadataSubquery();
                         final boolean wasViewMetadataCheckDeferred = isViewMetadataCheckDeferred;
                         if (executionContext.isViewCompile() && isPivotInSubquery(model, node)) {
@@ -9157,10 +9390,9 @@ public class SqlOptimiser implements Mutable {
                         }
                         final boolean outerViewText = optimisingViewText;
                         optimisingViewText = viewText;
-                        // An ORDER BY the sub-query drops changes no read of a view, which reads the tables of the
-                        // sub-query as the reader, see isOrderByCleared(). A read compiles the sub-query as a query of
-                        // its own, wherever it places the view, so the sub-query keeps only the ORDER BY it needs,
-                        // see setOrderByKept().
+                        // An ORDER BY the sub-query drops changes no read of a view, see isOrderByCleared(). A read
+                        // compiles the sub-query as a query of its own, wherever it places the view, so the
+                        // sub-query keeps only the ORDER BY it needs, see setOrderByKept().
                         final boolean wasOrderByCleared = isOrderByCleared;
                         final boolean wasOrderByKept = isOrderByKept;
                         isOrderByKept = false;
@@ -9394,7 +9626,17 @@ public class SqlOptimiser implements Mutable {
             } else {
                 // if we haven't initialised the model, initialise it
                 if (model.getTableNameFunction() == null) {
-                    final RecordCursorFactory tableFactory = TableUtils.createCursorFunction(functionParser, model, executionContext).getRecordCursorFactory();
+                    // the sub-queries in the arguments of the function, whose reads a view records
+                    final int keptWhereClauseLo = functionArgumentWhereModels.size();
+                    if (executionContext.isViewCompile()) {
+                        keepFunctionArgumentWhereClauses(model.getTableNameExpr());
+                    }
+                    final RecordCursorFactory tableFactory;
+                    try {
+                        tableFactory = TableUtils.createCursorFunction(functionParser, model, executionContext).getRecordCursorFactory();
+                    } finally {
+                        restoreFunctionArgumentWhereClauses(keptWhereClauseLo);
+                    }
                     model.setTableNameFunction(tableFactory);
                     tableFactoriesInFlight.add(tableFactory);
                     tableFactoryDeferredRequirementsInFlight.add(deferredRequirements);
@@ -11403,6 +11645,15 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
+    // Puts back the WHERE clauses keepFunctionArgumentWhereClauses() kept from lo on.
+    private void restoreFunctionArgumentWhereClauses(int lo) {
+        for (int i = lo, n = functionArgumentWhereModels.size(); i < n; i++) {
+            functionArgumentWhereModels.getQuick(i).setWhereClause(functionArgumentWhereClauses.getQuick(i));
+        }
+        functionArgumentWhereModels.setPos(lo);
+        functionArgumentWhereClauses.setPos(lo);
+    }
+
     // Adds every non-aggregate grouping key of a GROUP BY model to its top-down column list, so that
     // top-down column pruning cannot drop the keys that define the grouping. Runs only when the model
     // already has top-down columns, i.e. when it is a sub-query whose projection will be pruned; for a
@@ -12914,9 +13165,11 @@ public class SqlOptimiser implements Mutable {
                 tsFloorFunc.args.add(tsFloorTsParam);
                 tsFloorFunc.args.add(tsFloorIntervalParam);
 
+                final int timestampType = getSourceColumnType(nested, timestampColumn);
+                final int bucketType = ColumnType.isTimestamp(timestampType) ? timestampType : -1;
                 model.getBottomUpColumns().setQuick(
                         timestampPos,
-                        queryColumnPool.next().of(timestampAlias, tsFloorFunc)
+                        queryColumnPool.next().of(timestampAlias, tsFloorFunc, true, bucketType)
                 );
 
                 // The node that becomes the bucket column of the group-by model.
@@ -18010,9 +18263,9 @@ public class SqlOptimiser implements Mutable {
      * Returns whether an optimise() since the last {@link #setOrderByKept} dropped the ORDER BY of a model whose
      * parent does not need its rows ordered, such as the ORDER BY of a sub-query the parent orders again. The plan
      * of a read that places the query on a side of a join other than the first keeps such an ORDER BY, see
-     * {@code SqlCompilerImpl.optimiseViewQuery()}. The ORDER BY of a sub-query of an expression does not count: a
-     * read of a view reads the tables of such a sub-query as the reader, see
-     * {@code SqlUtil.collectTableColumnReads()}.
+     * {@code SqlCompilerImpl.optimiseViewQuery()}. The ORDER BY of a sub-query of an expression does not count:
+     * every read of a view compiles such a sub-query as a query of its own, wherever it places the view, and plans
+     * it as the view's own SELECT does, see {@code SqlUtil.collectTableColumnReads()}.
      */
     boolean isOrderByCleared() {
         return isOrderByCleared;

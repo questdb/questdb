@@ -26,6 +26,7 @@ package io.questdb.test.cairo.pool;
 
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.cairo.wal.ViewWalWriter;
 import io.questdb.cairo.wal.WalLocker;
 import io.questdb.cairo.wal.WalWriter;
@@ -55,7 +56,7 @@ public class WalWriterPoolReleaseIdleTest extends AbstractCairoTest {
             final int walId;
             try (ViewWalWriter writer = engine.getViewWalWriter(viewToken)) {
                 walId = writer.getWalId();
-                writer.replaceViewDefinition("SELECT x FROM base WHERE x > 0", dependencies());
+                writer.replaceViewDefinition("SELECT x FROM base WHERE x > 0", dependencies(), ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION);
             }
             Assert.assertTrue(walLocker.isWalLocked(viewToken, walId));
 

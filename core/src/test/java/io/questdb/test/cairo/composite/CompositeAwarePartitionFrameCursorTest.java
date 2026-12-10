@@ -32,6 +32,7 @@ import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.cairo.PartitionGeometry;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.PartitionFrame;
 import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
 import io.questdb.std.LongList;
@@ -292,6 +293,33 @@ public class CompositeAwarePartitionFrameCursorTest extends AbstractCairoTest {
                 } else {
                     Assert.assertEquals("ascending", expected, actual);
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testNextWithParquetRowGroupFilterForwardsFlagToDelegate() throws Exception {
+        assertMemoryLeak(() -> {
+            final TableToken tt = createIndexRowMapTable("t_pq_pushdown");
+            try (CompositeAwarePartitionFrameCursor cursor = new CompositeAwarePartitionFrameCursor()) {
+                final FullFwdPartitionFrameCursor delegate = new FullFwdPartitionFrameCursor();
+                delegate.of(engine.getReader(tt));
+                cursor.of(delegate, false);
+                int parquetFrames = 0;
+                int nativeFrames = 0;
+                PartitionFrame frame;
+                while ((frame = cursor.next(Long.MAX_VALUE, true)) != null) {
+                    if (frame.getPartitionIndex() == 0) {
+                        Assert.assertEquals(PartitionFormat.PARQUET, frame.getPartitionFormat());
+                        Assert.assertNotNull(frame.getParquetMetaDecoder());
+                        parquetFrames++;
+                    } else {
+                        Assert.assertEquals(PartitionFormat.NATIVE, frame.getPartitionFormat());
+                        nativeFrames++;
+                    }
+                }
+                Assert.assertEquals("parquet partition must be opened and split into index-row runs", 3, parquetFrames);
+                Assert.assertEquals(1, nativeFrames);
             }
         });
     }
