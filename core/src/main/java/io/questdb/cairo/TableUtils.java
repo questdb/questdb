@@ -135,6 +135,8 @@ public final class TableUtils {
     public static final String LEGACY_CHECKPOINT_DIRECTORY = "snapshot";
     public static final int LONGS_PER_TX_ATTACHED_PARTITION = 4;
     public static final int LONGS_PER_TX_ATTACHED_PARTITION_MSB = Numbers.msb(LONGS_PER_TX_ATTACHED_PARTITION);
+    // 255 (POSIX/NTFS per-component NAME_MAX) minus 22 bytes for ".d.<Long.MAX_VALUE>" and "~<Integer.MAX_VALUE>.lock".
+    public static final int MAX_SAFE_FILE_NAME_LENGTH = 233;
     // The longest column name CREATE VIEW and ALTER VIEW accept from their SELECT. Logical views
     // store no column files on disk; table-backed statements (CREATE TABLE AS SELECT, materialized
     // views, live views and export temp tables) enforce CairoConfiguration#getMaxFileNameLength().
@@ -1243,6 +1245,10 @@ public final class TableUtils {
         }
     }
 
+    public static int effectiveMaxFileNameLength(int configuredLimit) {
+        return Math.min(configuredLimit, MAX_SAFE_FILE_NAME_LENGTH);
+    }
+
     public static long estimateAvgRecordSize(RecordMetadata metadata) {
         long recSize = 0;
         for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
@@ -1835,13 +1841,15 @@ public final class TableUtils {
 
     public static boolean isValidColumnName(CharSequence columnName, int fsFileNameLimit) {
         final int length = columnName.length();
-        if (length > fsFileNameLimit) {
+        if (length == 0 || length > effectiveMaxFileNameLength(fsFileNameLimit)) {
             // Most file systems do not support file names longer than 255 bytes
             return false;
         }
 
+        char or = 0;
         for (int i = 0; i < length; i++) {
             char c = columnName.charAt(i);
+            or |= c;
             switch (c) {
                 case '?':
                 case '.':
@@ -1881,18 +1889,20 @@ public final class TableUtils {
                     break;
             }
         }
-        return length > 0;
+        return (or & ~0x7f) == 0 || Utf8s.utf8Bytes(columnName) <= MAX_SAFE_FILE_NAME_LENGTH;
     }
 
     public static boolean isValidTableName(CharSequence tableName, int fsFileNameLimit) {
         final int length = tableName.length();
-        if (length > fsFileNameLimit) {
+        if (length == 0 || length > effectiveMaxFileNameLength(fsFileNameLimit)) {
             // Most file systems do not support file names longer than 255 bytes
             return false;
         }
 
+        char or = 0;
         for (int i = 0; i < length; i++) {
             char c = tableName.charAt(i);
+            or |= c;
             switch (c) {
                 case '.':
                     if (i == 0 || i == length - 1 || tableName.charAt(i - 1) == '.') {
@@ -1939,7 +1949,9 @@ public final class TableUtils {
                     return false;
             }
         }
-        return length > 0 && tableName.charAt(0) != ' ' && tableName.charAt(length - 1) != ' ';
+        return tableName.charAt(0) != ' '
+                && tableName.charAt(length - 1) != ' '
+                && ((or & ~0x7f) == 0 || Utf8s.utf8Bytes(tableName) <= MAX_SAFE_FILE_NAME_LENGTH);
     }
 
     public static boolean isViewDefinitionFileExists(CairoConfiguration configuration, Path path, CharSequence dirName) {
