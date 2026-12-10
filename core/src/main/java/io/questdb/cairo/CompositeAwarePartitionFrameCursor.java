@@ -96,6 +96,11 @@ public class CompositeAwarePartitionFrameCursor implements PartitionFrameCursor 
 
     @Override
     public @Nullable PartitionFrame next(long skipTarget) {
+        return next(skipTarget, false);
+    }
+
+    @Override
+    public @Nullable PartitionFrame next(long skipTarget, boolean isParquetRowGroupFilterActive) {
         if (pendingPartitionIndex >= 0) {
             final PartitionFrame piece = pendingParquetDecoder != null ? nextRowGroup() : nextPiece();
             if (piece != null) {
@@ -103,7 +108,9 @@ public class CompositeAwarePartitionFrameCursor implements PartitionFrameCursor 
             }
         }
         while (true) {
-            final PartitionFrame delegateFrame = delegate.next(skipTarget);
+            final PartitionFrame delegateFrame = isParquetRowGroupFilterActive
+                    ? delegate.next(skipTarget, true)
+                    : delegate.next(skipTarget);
             if (delegateFrame == null) {
                 return null;
             }

@@ -110,6 +110,17 @@ public interface PartitionFrameCursor extends QuietCloseable, SymbolTableSource 
     @Nullable PartitionFrame next(long skipTarget);
 
     /**
+     * Fetches the next partition frame, honoring {@code skipTarget} as {@link #next(long)} does.
+     * When {@code isParquetRowGroupFilterActive} is {@code true}, Parquet partitions are opened
+     * rather than collapsed into whole-partition skip skeletons, so a caller with an active
+     * Parquet row-group pushdown filter can prune row groups and charge only surviving rows
+     * against the skip.
+     */
+    default @Nullable PartitionFrame next(long skipTarget, boolean isParquetRowGroupFilterActive) {
+        return next(skipTarget);
+    }
+
+    /**
      * Reload the partition frame and return the cursor to the beginning of
      * the partition frame
      *
