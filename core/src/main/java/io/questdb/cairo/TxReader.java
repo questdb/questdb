@@ -979,6 +979,7 @@ public class TxReader implements Closeable, Mutable {
         this.dataVersion = srcReader.dataVersion;
         this.partitionTableVersion = srcReader.partitionTableVersion;
         this.geometryVersion = srcReader.geometryVersion;
+        this.writerVersion = srcReader.writerVersion;
         this.columnVersion = srcReader.columnVersion;
         this.truncateVersion = srcReader.truncateVersion;
         this.seqTxn = srcReader.seqTxn;

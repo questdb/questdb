@@ -1343,7 +1343,7 @@ mod tests {
 
     #[test]
     fn dedup_sort_keys_not_repeated_on_in_place_update() {
-        use crate::types::MAX_DEDUP_SORT_KEY_BYTES;
+        use crate::types::{DEDUP_SORT_SCRATCHPAD_HEADER_SIZE, MAX_DEDUP_SORT_KEY_BYTES};
 
         let rg_count = 50usize;
         let key_len = MAX_DEDUP_SORT_KEY_BYTES;
@@ -1369,9 +1369,13 @@ mod tests {
         updater.parquet_footer(2048, 128);
         let (append_bytes, second_size) = updater.finish().unwrap();
 
-        // Fixed footer size: 40 (fixed) + 4*50 (rg offsets) + 12*50 (dedup offsets+versions) + 8 (crc+trailer) = 848 B.
+        // Fixed footer size: 40 (fixed) + 4*50 (rg offsets) + 24 (scratchpad header + dedup binding)
+        // + 12*50 (dedup offsets+versions) + 8 (crc+trailer) = 872 B.
         // Keys (50 * 2 * 4096 = 409,600 B) must NOT be repeated.
-        assert_eq!(append_bytes.len(), 40 + 4 * rg_count + 12 * rg_count + 8);
+        assert_eq!(
+            append_bytes.len(),
+            40 + 4 * rg_count + 4 + 8 + DEDUP_SORT_SCRATCHPAD_HEADER_SIZE + 12 * rg_count + 8
+        );
 
         let mut second = first.clone();
         second.extend_from_slice(&append_bytes);

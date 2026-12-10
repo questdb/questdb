@@ -1322,11 +1322,23 @@ mod tests {
         let (bytes, size) = w.finish().unwrap();
         let reader = ParquetMetaReader::from_file_size(&bytes, size).unwrap();
         let footer_start = reader.footer_offset() as usize;
-        let key_off_field = footer_start + FOOTER_FIXED_SIZE + ROW_GROUP_ENTRY_SIZE;
+        // Footer layout: FOOTER_FIXED_SIZE + ROW_GROUP_ENTRY_SIZE
+        // + scratchpad entry_count (4) + entry header (code 4 + len 4)
+        // + DEDUP_SORT_SCRATCHPAD_HEADER_SIZE (12) + key_offset_shifted (4).
+        let key_off_field = footer_start
+            + FOOTER_FIXED_SIZE
+            + ROW_GROUP_ENTRY_SIZE
+            + 4
+            + 8
+            + crate::types::DEDUP_SORT_SCRATCHPAD_HEADER_SIZE;
         let key_abs = reader
             .footer()
             .row_group_dedup_sort_key_offset_in_pm(0)
             .unwrap() as usize;
+        assert_eq!(
+            u32::from_le_bytes(bytes[key_off_field..key_off_field + 4].try_into().unwrap()),
+            (key_abs >> crate::types::BLOCK_ALIGNMENT_SHIFT) as u32
+        );
 
         // 1. Offset pointing inside the fixed file header (< HEADER_FIXED_SIZE).
         let mut bad_hdr = bytes.clone();
