@@ -553,7 +553,7 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
     }
 
     private TableReaderPageFrame computeNativeSkipFrame(long partitionLo, long partitionHi, long skipTarget) {
-        final long skipHi = Math.min(partitionHi, partitionLo + skipTarget);
+        final long skipHi = skipTarget >= partitionHi - partitionLo ? partitionHi : partitionLo + skipTarget;
         // Publish no addresses at all rather than the previous frame's: a skip-only frame still reaches
         // PageFrameAddressCache, and a stale-but-plausible address there would read the wrong rows if anything
         // ever navigated to it, whereas a zero address cannot be mistaken for a live one.
