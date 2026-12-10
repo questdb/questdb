@@ -149,7 +149,7 @@ public class QwpTableHeader {
             );
         }
         int nameLenInt = (int) decodeResult.value;
-        if (offset + nameLenInt > length) {
+        if ((long) offset + nameLenInt > length) {
             throw QwpParseException.headerTooShort();
         }
 

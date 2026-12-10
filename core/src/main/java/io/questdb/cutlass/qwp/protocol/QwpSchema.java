@@ -163,7 +163,7 @@ public final class QwpSchema {
                 );
             }
             int nameLenInt = (int) decodeResult.value;
-            if (offset + nameLenInt + 1 > length) {
+            if ((long) offset + nameLenInt + 1 > length) {
                 throw QwpParseException.headerTooShort();
             }
 
@@ -208,7 +208,7 @@ public final class QwpSchema {
                 );
             }
             int nameLenInt = (int) decodeResult.value;
-            if (offset + nameLenInt + 1 > length) {
+            if ((long) offset + nameLenInt + 1 > length) {
                 throw QwpParseException.headerTooShort();
             }
 

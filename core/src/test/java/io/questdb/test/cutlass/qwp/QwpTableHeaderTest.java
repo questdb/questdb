@@ -124,6 +124,24 @@ public class QwpTableHeaderTest {
     }
 
     @Test
+    public void testNameLengthBoundsCheckDoesNotOverflowInt() {
+        byte[] buf = new byte[16];
+        int offset = QwpVarint.encode(buf, 0, Integer.MAX_VALUE);
+        buf[offset++] = 1; // row count
+        buf[offset++] = 1; // column count
+        long address = copyToDirectMemory(buf);
+        try {
+            QwpTableHeader header = new QwpTableHeader(10, Integer.MAX_VALUE);
+            header.parse(address, offset);
+            Assert.fail("Expected HEADER_TOO_SHORT for truncated Integer.MAX_VALUE name length");
+        } catch (QwpParseException e) {
+            Assert.assertEquals(QwpParseException.ErrorCode.HEADER_TOO_SHORT, e.getErrorCode());
+        } finally {
+            Unsafe.free(address, buf.length, MemoryTag.NATIVE_DEFAULT);
+        }
+    }
+
+    @Test
     public void testNameLengthLimitMustBePositive() {
         try {
             new QwpTableHeader(10, 0);

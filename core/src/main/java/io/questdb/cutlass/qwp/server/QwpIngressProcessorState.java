@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CommitFailedException;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.wal.DurabilityTier;
 import io.questdb.cairo.wal.DurableAckRegistry;
@@ -396,7 +397,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         try {
             this.streamingDecoder = new QwpStreamingDecoder(
                     configuration.getQwpMaxRowsPerTable(),
-                    engine.getConfiguration().getMaxFileNameLength()
+                    TableUtils.effectiveMaxFileNameLength(engine.getConfiguration().getMaxFileNameLength())
             );
             this.walAppender = new QwpWalAppender(
                     configuration.autoCreateNewColumns(),

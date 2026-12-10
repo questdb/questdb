@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cutlass.http.processors.LineHttpProcessorConfiguration;
 import io.questdb.cutlass.line.tcp.DefaultColumnTypes;
@@ -171,7 +172,7 @@ public class QwpUdpReceiver extends SynchronizedJob implements Closeable {
             this.messageHeader = new QwpMessageHeader();
             this.messageCursor = new QwpMessageCursor(
                     configuration.getMaxRowsPerTable(),
-                    engine.getConfiguration().getMaxFileNameLength()
+                    TableUtils.effectiveMaxFileNameLength(engine.getConfiguration().getMaxFileNameLength())
             );
             // Each table keeps its schema parse on its cache entry, bounded like the
             // tables this receiver holds open.

@@ -105,6 +105,25 @@ public class QwpSchemaTest {
     }
 
     @Test
+    public void testColumnNameLengthBoundsCheckDoesNotOverflowInt() {
+        byte[] buf = new byte[16];
+        int offset = QwpVarint.encode(buf, 0, Integer.MAX_VALUE);
+        buf[offset++] = QwpConstants.TYPE_DOUBLE;
+        long address = Unsafe.malloc(offset, MemoryTag.NATIVE_DEFAULT);
+        try {
+            for (int i = 0; i < offset; i++) {
+                Unsafe.putByte(address + i, buf[i]);
+            }
+            QwpSchema.parse(address, offset, 1, Integer.MAX_VALUE, new QwpSchema.ParseResult());
+            Assert.fail("Expected HEADER_TOO_SHORT for truncated Integer.MAX_VALUE column name length");
+        } catch (QwpParseException e) {
+            Assert.assertEquals(QwpParseException.ErrorCode.HEADER_TOO_SHORT, e.getErrorCode());
+        } finally {
+            Unsafe.free(address, offset, MemoryTag.NATIVE_DEFAULT);
+        }
+    }
+
+    @Test
     public void testColumnNameLengthRespectsConfiguredLimit() throws QwpParseException {
         // The server passes cairo.max.file.name.length; names longer than the
         // default 127 bytes must parse when the limit is raised.
