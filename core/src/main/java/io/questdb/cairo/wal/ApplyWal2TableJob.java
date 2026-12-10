@@ -507,6 +507,9 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     WHILE_TRANSACTION_CURSOR:
                     while (!isTerminating && ((finishedAll = microClock.getTicks() <= timeLimit) || firstRun) && transactionLogCursor.hasNext()) {
                         firstRun = false;
+                        if (writer.isAdaptiveFormatUpgradeNeeded()) {
+                            writer.completeAdaptiveFormatUpgrade();
+                        }
                         final int walId = transactionLogCursor.getWalId();
                         final int segmentId = transactionLogCursor.getSegmentId();
                         final long segmentTxn = transactionLogCursor.getSegmentTxn();
@@ -695,6 +698,10 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     if (isTerminating || (!finishedAll
                             && (writer.getSeqTxn() != initialSeqTxn || writer.getAppliedSeqTxn() != initialAppliedSeqTxn))) {
                         writer.commitSeqTxn();
+                    }
+
+                    if (writer.isAdaptiveFormatUpgradeNeeded()) {
+                        writer.completeAdaptiveFormatUpgrade();
                     }
 
                     // Save points follow committed batches while this thread still holds the writer. A run
@@ -967,6 +974,9 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 walTelemetryFacade.store(WAL_TXN_APPLY_START, tableToken, walId, seqTxn, -1L, -1L, start - commitTimestamp, txnDetails.getMinTimestamp(seqTxn), txnDetails.getMaxTimestamp(seqTxn));
                 boolean skipped = false;
                 if (isDuplicateRemoteTxn) {
+                    if (writer.hasWalLag()) {
+                        writer.commitWalLag(pressureControl);
+                    }
                     skipped = writer.trySkipWalTransactions(seqTxn, 1);
                     assert skipped;
                 } else {

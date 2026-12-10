@@ -723,11 +723,10 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                                             mem.putLong(lastTxn);
                                             mem.close(true, Vm.TRUNCATE_TO_POINTER);
 
-                                            // The sequencer copies of the extension's definition files go
-                                            // with the sequencer metadata, the definition a restored table
-                                            // replicates. Copied here, once the dump above has created the
-                                            // checkpoint's txn_seq dir. They hold the definition the table
-                                            // was created with, which never changes: copied as they are.
+                                            // The sequencer copies of the extension's definition files travel
+                                            // with the sequencer metadata. Copied here, once the dump above has
+                                            // created the checkpoint's txn_seq dir. They hold the definition the
+                                            // table was created with, which never changes: copied as they are.
                                             copySequencerDefinitionFiles(tableToken, path, rootLen);
 
                                             if (tableToken.isLiveView()) {

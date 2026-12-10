@@ -649,8 +649,8 @@ public class TableSequencerImpl implements TableSequencer {
         walDirectoryPolicy.initDirectory(path, tableToken);
         path.trimTo(rootLen);
         metadata.create(tableStruct, tableToken, path, rootLen, tableId);
-        // The sequencer copy of the extension's definition travels with the sequencer metadata, which is
-        // what replication ships as the table's definition. Written before the flush below covers it.
+        // The sequencer copy of the extension's definition travels with the sequencer metadata.
+        // Written before the flush below covers it.
         definitionExtension.writeDefinitionFiles(ff, path, rootLen, tableToken, tableStruct, configuration.getCommitMode());
         tableTransactionLog.create(path, timestamp);
         // The WAL id counter, created and sized as its generator's first open would, so the flush below covers its

@@ -347,8 +347,8 @@ public class DurableEpochManifestExtensionTest extends AbstractCairoTest {
                         withSignedExtPayload(original, extOffset, payload), "duplicate filename");
             }
 
-            // 10. Negative dataSize (-1 and -2)
-            for (long badSize : new long[]{-1L, -2L}) {
+            // 10. Invalid negative dataSize (-2 and Long.MIN_VALUE; -1 is the ABSENT sentinel)
+            for (long badSize : new long[]{-2L, Long.MIN_VALUE}) {
                 final byte[] payload = buildRawSingleEntry(EXT_FILE, badSize, new byte[0]);
                 assertManifestSectionInvalid(token, cand, mPath,
                         withSignedExtPayload(original, extOffset, payload), "dataSize == " + badSize);
@@ -436,6 +436,99 @@ public class DurableEpochManifestExtensionTest extends AbstractCairoTest {
             new RecoveryCoordinator(engine).recover();
             Assert.assertEquals(0, Files.readAllBytes(extPath).length);
             Assert.assertEquals(evBeforeRestoreZero + 1, recoveryEvents());
+        });
+    }
+
+    @Test
+    public void testV4AbsentEntryDeletesStrayExtensionFileOnRecovery() throws Exception {
+        assertMemoryLeak(() -> {
+            final String absentFile = "_ext_absent";
+            final RecordingExtension ext = new RecordingExtension(EXT_FILE, absentFile);
+            ACTIVE_EXTENSION.set(ext);
+            node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "adaptive");
+            node1.setProperty(PropertyKey.CAIRO_ADAPTIVE_EPOCH_FLUSH_ON_CLOSE, "true");
+
+            execute("CREATE TABLE ext_absent_del (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken token = engine.verifyTableName("ext_absent_del");
+            final java.nio.file.Path tableDir = Paths.get(configuration.getDbRoot(), token.getDirName());
+            final java.nio.file.Path presentPath = tableDir.resolve(EXT_FILE);
+            final java.nio.file.Path absentPath = tableDir.resolve(absentFile);
+            final byte[] payload = "present-payload".getBytes(StandardCharsets.UTF_8);
+            Files.write(presentPath, payload);
+
+            execute("INSERT INTO ext_absent_del VALUES ('2025-01-01T00:00:00.000000Z', 1)");
+            drainWalQueue();
+            engine.releaseInactive();
+
+            final DurableEpochManifest.Candidate[] cands = loadCandidates(token);
+            Assert.assertTrue(cands.length >= 1);
+            Assert.assertEquals(DurableEpochManifest.FORMAT_VERSION_V4, cands[0].formatVersion);
+            Assert.assertFalse(Files.exists(absentPath));
+
+            // Create a stray file after the save point; recovery must delete it because the v4 section recorded -1.
+            Files.write(absentPath, "stray-after-savepoint".getBytes(StandardCharsets.UTF_8));
+            final long evBefore = recoveryEvents();
+            new RecoveryCoordinator(engine).recover();
+            Assert.assertFalse("stray absent extension file must be deleted on recovery", Files.exists(absentPath));
+            Assert.assertArrayEquals(payload, Files.readAllBytes(presentPath));
+            Assert.assertEquals(evBefore + 1, recoveryEvents());
+        });
+    }
+
+    @Test
+    public void testV3ToV4UpgradeAtOpenAndOnLazyCreate() throws Exception {
+        assertMemoryLeak(() -> {
+            final RecordingExtension ext = new RecordingExtension(EXT_FILE);
+            ACTIVE_EXTENSION.set(ext);
+            node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "adaptive");
+            node1.setProperty(PropertyKey.CAIRO_ADAPTIVE_EPOCH_FLUSH_ON_CLOSE, "false");
+
+            // Part 1: v3 table at (seqTxn=0, txn=0) gains _ext_state before TableWriter opens at the exact same cut.
+            execute("CREATE TABLE ext_upgrade_open (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken openToken = engine.verifyTableName("ext_upgrade_open");
+            final DurableEpochManifest.Candidate[] initialCands = loadCandidates(openToken);
+            Assert.assertEquals(1, initialCands.length);
+            Assert.assertEquals(DurableEpochManifest.FORMAT_VERSION_V3, initialCands[0].formatVersion);
+
+            final java.nio.file.Path openExtPath = Paths.get(configuration.getDbRoot(), openToken.getDirName(), EXT_FILE);
+            Files.write(openExtPath, "created-before-open".getBytes(StandardCharsets.UTF_8));
+            try (TableWriter writer = getWriter(openToken)) {
+                Assert.assertNotNull(writer);
+            }
+            final DurableEpochManifest.Candidate[] upgradedAtOpen = loadCandidates(openToken);
+            Assert.assertTrue(upgradedAtOpen.length >= 1);
+            for (DurableEpochManifest.Candidate cand : upgradedAtOpen) {
+                Assert.assertEquals("all surviving manifests must upgrade to v4 at writer open",
+                        DurableEpochManifest.FORMAT_VERSION_V4, cand.formatVersion);
+            }
+
+            // Part 2: already-open v3 writer lazily creates _ext_state via PreTxnCommitAction during WAL apply.
+            execute("CREATE TABLE ext_upgrade_lazy (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken lazyToken = engine.verifyTableName("ext_upgrade_lazy");
+            final java.nio.file.Path lazyExtPath = Paths.get(configuration.getDbRoot(), lazyToken.getDirName(), EXT_FILE);
+            // Warm the pooled TableWriter while the table is still v3 with no extension file.
+            execute("INSERT INTO ext_upgrade_lazy VALUES ('2025-01-01T00:00:00.000000Z', 1)");
+            drainWalQueue();
+            for (DurableEpochManifest.Candidate cand : loadCandidates(lazyToken)) {
+                Assert.assertEquals(DurableEpochManifest.FORMAT_VERSION_V3, cand.formatVersion);
+            }
+
+            ext.lazyCreatePath = lazyExtPath;
+            try (io.questdb.cairo.wal.WalWriter walWriter = engine.getWalWriter(lazyToken)) {
+                final TableWriter.Row row = walWriter.newRow(parseFloorPartialTimestamp("2025-01-02T00:00:00.000000Z"));
+                row.putLong(1, 2L);
+                row.append();
+                walWriter.commitRemoteData(1L, 1L, io.questdb.std.Numbers.LONG_NULL);
+            }
+            drainWalQueue();
+
+            // Even with flush-on-close disabled and writer still pooled, manifests must already be upgraded to v4.
+            final DurableEpochManifest.Candidate[] upgradedLazy = loadCandidates(lazyToken);
+            Assert.assertTrue(upgradedLazy.length >= 1);
+            for (DurableEpochManifest.Candidate cand : upgradedLazy) {
+                Assert.assertEquals("lazy PreTxnCommitAction creation must upgrade all surviving manifests to v4",
+                        DurableEpochManifest.FORMAT_VERSION_V4, cand.formatVersion);
+            }
         });
     }
 
@@ -626,6 +719,27 @@ public class DurableEpochManifestExtensionTest extends AbstractCairoTest {
         }
 
         @Override
+        public void onBeforeRemoteSourceTxnCommit(
+                TableToken tableToken,
+                long committedSeqTxn,
+                long targetSeqTxn,
+                long sourceEpoch,
+                long sourceTxn,
+                long sourceCommitTs,
+                int commitMode
+        ) {
+            ACTIVE_EXTENSION.get().onBeforeRemoteSourceTxnCommit(
+                    tableToken,
+                    committedSeqTxn,
+                    targetSeqTxn,
+                    sourceEpoch,
+                    sourceTxn,
+                    sourceCommitTs,
+                    commitMode
+            );
+        }
+
+        @Override
         public void reconcileUncommittedDefinitionFiles(
                 FilesFacade ff,
                 Path tableDirPath,
@@ -652,10 +766,31 @@ public class DurableEpochManifestExtensionTest extends AbstractCairoTest {
 
     private static final class RecordingExtension implements TableDefinitionExtension {
         private final ObjList<String> adaptiveFiles = new ObjList<>();
+        private volatile java.nio.file.Path lazyCreatePath;
 
         private RecordingExtension(String... files) {
             for (String f : files) {
                 adaptiveFiles.add(f);
+            }
+        }
+
+        @Override
+        public void onBeforeRemoteSourceTxnCommit(
+                TableToken tableToken,
+                long committedSeqTxn,
+                long targetSeqTxn,
+                long sourceEpoch,
+                long sourceTxn,
+                long sourceCommitTs,
+                int commitMode
+        ) {
+            final java.nio.file.Path target = lazyCreatePath;
+            if (target != null && !Files.exists(target)) {
+                try {
+                    Files.write(target, "lazy-ext-state".getBytes(StandardCharsets.UTF_8));
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
             }
         }
 

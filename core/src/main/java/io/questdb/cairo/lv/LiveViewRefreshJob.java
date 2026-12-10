@@ -20285,8 +20285,8 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     // additionally reads the applied (post-dedup) base instead of raw WAL.
                     final TableToken baseTableToken = instance.getDefinition().getBaseTableToken();
                     final boolean dedupBase = isDedupBase(instance);
-                    // A read-only replica (or a table receiving replicated/remote WAL) reads the applied base
-                    // (see prefersAppliedBaseRefresh) via the coupled drainAppliedBase path, exactly like a
+                    // A read-only replica or a table configured to prefer applied-base refresh
+                    // (see prefersAppliedBaseRefresh) reads via the coupled drainAppliedBase path, exactly like a
                     // DEDUP base: no un-flushed in-RAM lead, the tier stays a subset of disk. So it is never
                     // lead-eligible.
                     final boolean appliedBase = prefersAppliedBaseRefresh(baseTableToken);

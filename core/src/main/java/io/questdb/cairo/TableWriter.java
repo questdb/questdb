@@ -543,6 +543,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     // so a change no WAL replay can redo must be followed by a save point. Set once the constructor has settled
     // the commit mode; the table's WAL flag changes only across a restart.
     private boolean enrolledAdaptive;
+    // Set when a pre-txn commit action creates a tracked adaptive snapshot file on a table
+    // whose on-disk save points are still below FORMAT_VERSION_V4; upgraded before the next txn.
+    private boolean adaptiveFormatUpgradeNeeded;
+    // Cached steady-state flag: true once every on-disk save point is confirmed >= FORMAT_VERSION_V4,
+    // avoiding per-commit disk probes.
+    private boolean adaptiveV4CoverageConfirmed;
     // Mirrors the hasParquetPartitions flag last published to the metadata cache, so
     // commit00() only takes the global metadata-cache write lock when the flag flips.
     private boolean hasNotifiedParquetPartitions;
@@ -786,12 +792,15 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             // anchor would lose those writes. The table enrols at the first open with its WAL token.
             final boolean privateRootWriter = !Chars.equals(root, configuration.getDbRoot());
             this.publishesCommittedTxn = !privateRootWriter && tableToken.isWal();
-            this.adaptiveEnrollmentPending = !privateRootWriter
+            final DurableEpochManifest.Candidate[] adaptiveCandidates = !privateRootWriter
                     && tableToken.isWal()
                     && metadata.isWalEnabled()
                     && configuredCommitMode == CommitMode.ADAPTIVE
                     && (engine.getLocalDurabilityPolicy().isLocalDurabilityEnabled() || tableToken.isView())
-                    && DurableEpochManifest.loadCandidates(ff, path.trimTo(pathSize), pathSize, tableToken.getTableId()).length == 0;
+                    ? DurableEpochManifest.loadCandidates(ff, path.trimTo(pathSize), pathSize, tableToken.getTableId())
+                    : null;
+            this.adaptiveEnrollmentPending = adaptiveCandidates != null
+                    && !hasCurrentFormatAdaptiveCandidate(adaptiveCandidates);
             // An unenrolled table cannot use lazy adaptive apply until a full durable baseline has been
             // published. Open/configure it with eager SYNC semantics, then enroll it at the end of
             // construction before publishing ADAPTIVE to the tracker.
@@ -927,6 +936,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
             // wal specific
             segmentFileCache = metadata.isWalEnabled() ? new TableWriterSegmentFileCache(tableToken, configuration) : null;
+            final boolean enrolledOnOpen = adaptiveEnrollmentPending;
             if (adaptiveEnrollmentPending) {
                 enrollTableInAdaptiveMode();
             }
@@ -935,10 +945,23 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     && metadata.isWalEnabled()
                     && effectiveCommitMode == CommitMode.ADAPTIVE;
             setDirtyPartitionTracking(enrolledAdaptive && getFlushCommitMode() == CommitMode.ADAPTIVE);
-            if (enrolledAdaptive && engine.getTableSequencerAPI().getTxnTracker(tableToken).isDurableEpochCompletionRequired()) {
-                // Coverage of the cut the writer opens at, not progress: the cadence stays where it was, so the
-                // first apply batch after a restart still takes a save point past the rows it replays.
-                completeDurableEpochAfter("writer open", true);
+            if (enrolledAdaptive) {
+                final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(tableToken);
+                if (adaptiveCandidates != null && hasLegacyAdaptiveCandidate(adaptiveCandidates)) {
+                    tracker.setDurableEpochCompletionRequired(true);
+                }
+                final boolean completionRan = tracker.isDurableEpochCompletionRequired();
+                if (completionRan) {
+                    // Coverage of the cut the writer opens at, not progress: the cadence stays where it was, so the
+                    // first apply batch after a restart still takes a save point past the rows it replays.
+                    completeDurableEpochAfter("writer open", true);
+                }
+                final DurableEpochManifest.Candidate[] confirmedCandidates = enrolledOnOpen || completionRan
+                        ? DurableEpochManifest.loadCandidates(ff, path.trimTo(pathSize), pathSize, tableToken.getTableId())
+                        : adaptiveCandidates;
+                if (confirmedCandidates != null && hasAllV4AdaptiveCandidates(confirmedCandidates)) {
+                    adaptiveV4CoverageConfirmed = true;
+                }
             }
 
             // Replay any posting seal-purge intents a prior close spilled to a
@@ -2406,6 +2429,147 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         long rowsCommitted = txWriter.getRowCount() - initialCommittedRowCount;
         tableWriterMetrics().addCommittedRows(rowsCommitted);
         checkDebugInvariants("walCommit");
+    }
+
+    public void commitWalLag(TableWriterPressureControl pressureControl) {
+        if (!hasWalLag()) {
+            return;
+        }
+        checkDistressed();
+        if (hasO3() || columnVersionWriter.hasChanges()) {
+            distressed = true;
+            throw CairoException.critical(0).put("cannot process WAL while in transaction");
+        }
+        assert this.dedupMode == WalUtils.WAL_DEDUP_MODE_DEFAULT;
+
+        physicallyWrittenRowsSinceLastCommit.reset();
+        o3MergeCopiedRows.reset();
+        o3MergeTouchedRows.reset();
+        o3RewriteCopiedRows.reset();
+        o3RewriteTouchedRows.reset();
+        dedupRowsRemovedSinceLastCommit.reset();
+        hasTtlEvictedPartitionsSinceLastCommit = false;
+        o3ErrorCount.set(0);
+
+        final long wallClockMicros = configuration.getMicrosecondClock().getTicks();
+        final long initialCommittedRowCount = txWriter.getRowCount();
+        final long lagEndSeqTxn = txWriter.getSeqTxn() + txWriter.getLagTxnCount();
+        final long walLagRowCount = txWriter.getLagRowCount();
+
+        if (walLagRowCount == 0) {
+            if (txWriter.getRowCount() == 0 && txWriter.getPartitionCount() == 1 && txWriter.getPartitionSize(0) == 0) {
+                txWriter.setMaxTimestamp(Long.MIN_VALUE);
+                lastPartitionTimestamp = Long.MIN_VALUE;
+                closeActivePartition(false);
+                partitionTimestampHi = Long.MIN_VALUE;
+                final long partitionTimestamp = txWriter.getPartitionTimestampByIndex(0);
+                final long partitionNameTxn = txWriter.getPartitionNameTxnByRawIndex(0);
+                removeAttachedPartitionsTracked(partitionTimestamp);
+                safeDeletePartitionDir(partitionTimestamp, partitionNameTxn);
+                txWriter.finishPartitionSizeUpdate();
+            }
+            finishO3Append(0);
+        } else {
+            txWriter.beginPartitionSizeUpdate();
+            try {
+                walApplySeqTxn = lagEndSeqTxn;
+                if (isLastPartitionClosed()) {
+                    openPartition(txWriter.getLastPartitionTimestamp(), txWriter.getTransientRowCount() + walLagRowCount);
+                }
+                lastPartitionTimestamp = txWriter.getPartitionTimestampByTimestamp(partitionTimestampHi);
+                initDeltaPartitions(txWriter.getLagMinTimestamp(), txWriter.getLagMaxTimestamp());
+                final long initialPartitionTimestampHi = partitionTimestampHi;
+                try {
+                    final boolean noLag = isLastPartitionAppendBlocked()
+                            || (txWriter.getRowCount() == 0 && metadata.getTableFormat() == TableUtils.TABLE_FORMAT_PARQUET)
+                            || isMergeAppendTable()
+                            || isLastPartitionReadOnly()
+                            || timestampRangeOverlapsDeltaActivePartition(txWriter.getLagMinTimestamp(), txWriter.getLagMaxTimestamp());
+                    if (noLag || applyFromWalLagToLastPartition(Long.MAX_VALUE, false) == Long.MIN_VALUE) {
+                        final long timestampMemorySize = walLagRowCount << 4;
+                        o3TimestampMem.jumpTo(timestampMemorySize);
+                        o3TimestampMemCpy.jumpTo(timestampMemorySize);
+
+                        final int timestampIndex = metadata.getTimestampIndex();
+                        final MemoryMA timestampColumn = columns.get(getPrimaryColumnIndex(timestampIndex));
+                        final long tsLagOffset = txWriter.getTransientRowCount() << 3;
+                        final long tsLagSize = walLagRowCount << 3;
+                        long timestampAddr = o3TimestampMem.getAddress();
+                        long totalUncommitted = walLagRowCount;
+
+                        final long tsLagBufferAddr = mapAppendColumnBuffer(timestampColumn, tsLagOffset, tsLagSize, false);
+                        try {
+                            final long rowCount = Vect.radixSortABLongIndexAsc(
+                                    Math.abs(tsLagBufferAddr),
+                                    walLagRowCount,
+                                    timestampAddr,
+                                    0,
+                                    timestampAddr,
+                                    o3TimestampMemCpy.addressOf(0),
+                                    txWriter.getLagMinTimestamp(),
+                                    txWriter.getLagMaxTimestamp()
+                            );
+                            assert rowCount == totalUncommitted : "radix sort error, result: " + rowCount + " expected " + totalUncommitted;
+                        } finally {
+                            mapAppendColumnBufferRelease(tsLagBufferAddr, tsLagOffset, tsLagSize);
+                        }
+
+                        o3Columns = o3MemColumns1;
+                        if (isCommitDedupMode()) {
+                            o3TimestampMemCpy.jumpTo(totalUncommitted * TIMESTAMP_MERGE_ENTRY_BYTES);
+                            o3TimestampMem.jumpTo(totalUncommitted * TIMESTAMP_MERGE_ENTRY_BYTES);
+                            final long dedupTimestampAddr = o3TimestampMem.getAddress();
+                            final long deduplicatedRowCount = deduplicateSortedIndex(
+                                    totalUncommitted,
+                                    timestampAddr,
+                                    dedupTimestampAddr,
+                                    o3TimestampMemCpy.addressOf(0),
+                                    walLagRowCount
+                            );
+                            if (deduplicatedRowCount > 0) {
+                                timestampAddr = dedupTimestampAddr;
+                                totalUncommitted = deduplicatedRowCount;
+                            }
+                        }
+
+                        dispatchColumnTasks(timestampAddr, totalUncommitted, walLagRowCount, 0, 0, cthMergeWalColumnWithLag);
+                        swapO3ColumnsExcept(timestampIndex);
+                        o3Columns = o3MemColumns1;
+                        processWalCommitFinishApply(0, timestampAddr, 0, totalUncommitted, pressureControl, true, initialPartitionTimestampHi);
+                    }
+                } finally {
+                    finishO3Append(0);
+                    o3Columns = o3MemColumns1;
+                }
+            } catch (CairoException e) {
+                if (e.isOutOfMemory()) {
+                    distressed = true;
+                }
+                throw e;
+            } finally {
+                walApplySeqTxn = -1;
+                if (memColumnShifted) {
+                    clearMemColumnShifts();
+                }
+            }
+        }
+
+        assert txWriter.getLagRowCount() == 0;
+        txWriter.setSeqTxn(lagEndSeqTxn);
+        txWriter.setLagTxnCount(0);
+        txWriter.setLagOrdered(true);
+        txWriter.setLagMinTimestamp(Long.MAX_VALUE);
+        txWriter.setLagMaxTimestamp(Long.MIN_VALUE);
+
+        commit00(effectiveCommitMode);
+        if (compositeFrameCache != null) {
+            compositeFrameCache.certify(txWriter, txWriter.getTxn(), !hasIndexedColumn());
+        }
+        lastWalCommitTimestampMicros = wallClockMicros;
+        housekeep(wallClockMicros);
+        shrinkO3Mem();
+        tableWriterMetrics().addCommittedRows(txWriter.getRowCount() - initialCommittedRowCount);
+        checkDebugInvariants("commitWalLag");
     }
 
     /**
@@ -4348,6 +4512,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         return hasTtlEvictedPartitionsSinceLastCommit;
     }
 
+    public boolean hasWalLag() {
+        return txWriter.getLagRowCount() > 0 || txWriter.getLagTxnCount() > 0;
+    }
+
     @Override
     public void ic(long o3MaxLag) {
         commit(o3MaxLag, effectiveCommitMode);
@@ -5498,6 +5666,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
     @Override
     public void rollback() {
+        clearPendingPreTxnCommitAction();
         // a failed commit leaves the files it grew without a _txn change, also when the writer is distressed
         if (distressed || o3InError || inTransaction()) {
             engine.getTableDiskSizeCache().evict(tableToken);
@@ -5643,6 +5812,29 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         updateMatViewDefinition(newDefinition);
     }
 
+    /**
+     * Upgrades surviving adaptive save point generations to {@link DurableEpochManifest#FORMAT_VERSION_V4}
+     * after a pre-txn commit action creates a tracked adaptive snapshot file on a previously v3 table.
+     */
+    public void completeAdaptiveFormatUpgrade() {
+        if (!adaptiveFormatUpgradeNeeded) {
+            return;
+        }
+        if (!enrolledAdaptive || !defersPartitionMoves()) {
+            adaptiveFormatUpgradeNeeded = false;
+            return;
+        }
+        completeDurableEpochAfter("adaptive format upgrade", true);
+        if (engine.getLocalDurabilityPolicy().isLocalDurabilityEnabled()) {
+            adaptiveFormatUpgradeNeeded = false;
+            adaptiveV4CoverageConfirmed = true;
+        }
+    }
+
+    public boolean isAdaptiveFormatUpgradeNeeded() {
+        return adaptiveFormatUpgradeNeeded;
+    }
+
     private void enrollTableInAdaptiveMode() {
         assert TableSequencerImpl.assertNoWriteLocksHeld();
         // Version before policy, as CairoEngine.getLocalDurabilityPolicyVersion() requires: a policy change
@@ -5681,13 +5873,80 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
      * The {@link LocalDurabilityPolicy#ALWAYS_ON} half of {@link #reconcileDurableEpochAnchor()}: a table without a
      * save point, which a replica tenure leaves, enrols before anything is applied lazily.
      */
+    private static boolean hasAllV4AdaptiveCandidates(DurableEpochManifest.Candidate[] candidates) {
+        if (candidates.length == 0) {
+            return false;
+        }
+        for (int i = 0; i < candidates.length; i++) {
+            if (candidates[i].formatVersion < DurableEpochManifest.FORMAT_VERSION_V4) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean hasAllCurrentFormatAdaptiveCandidates(DurableEpochManifest.Candidate[] candidates) {
+        if (candidates.length == 0) {
+            return false;
+        }
+        if (!DurableEpochManifest.hasAdaptiveSnapshotFiles(
+                ff,
+                path.trimTo(pathSize),
+                pathSize,
+                engine.getTableDefinitionExtension()
+        )) {
+            return true;
+        }
+        return hasAllV4AdaptiveCandidates(candidates);
+    }
+
+    private boolean hasCurrentFormatAdaptiveCandidate(DurableEpochManifest.Candidate[] candidates) {
+        if (candidates.length == 0) {
+            return false;
+        }
+        return candidates[0].formatVersion >= DurableEpochManifest.FORMAT_VERSION_V4
+                || !DurableEpochManifest.hasAdaptiveSnapshotFiles(ff, path.trimTo(pathSize), pathSize, engine.getTableDefinitionExtension());
+    }
+
+    private boolean hasLegacyAdaptiveCandidate(DurableEpochManifest.Candidate[] candidates) {
+        if (candidates.length == 0
+                || !DurableEpochManifest.hasAdaptiveSnapshotFiles(ff, path.trimTo(pathSize), pathSize, engine.getTableDefinitionExtension())) {
+            return false;
+        }
+        for (int i = 0; i < candidates.length; i++) {
+            if (candidates[i].formatVersion < DurableEpochManifest.FORMAT_VERSION_V4) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void publishAnchorForTableWithoutOne() {
+        final DurableEpochManifest.Candidate[] candidates = DurableEpochManifest.loadCandidates(
+                ff,
+                path.trimTo(pathSize),
+                pathSize,
+                tableToken.getTableId()
+        );
         // An untracked interval must validate the live cut, not merely find an old anchor.
-        if (txWriter.getDirtyPartitions() != null
-                && DurableEpochManifest.loadCandidates(ff, path.trimTo(pathSize), pathSize, tableToken.getTableId()).length > 0) {
+        if (txWriter.getDirtyPartitions() != null && hasAllCurrentFormatAdaptiveCandidates(candidates)) {
+            if (hasAllV4AdaptiveCandidates(candidates)) {
+                adaptiveV4CoverageConfirmed = true;
+            }
             return;
         }
+        final boolean hasLegacy = hasLegacyAdaptiveCandidate(candidates);
         publishAdaptiveBaselineOrFail();
+        if (hasLegacy) {
+            if (defersPartitionMoves()) {
+                completeDurableEpochAfter("adaptive format upgrade", true);
+            } else {
+                engine.getTableSequencerAPI().getTxnTracker(tableToken).setDurableEpochCompletionRequired(true);
+            }
+        }
+        if (hasAllV4AdaptiveCandidates(DurableEpochManifest.loadCandidates(ff, path.trimTo(pathSize), pathSize, tableToken.getTableId()))) {
+            adaptiveV4CoverageConfirmed = true;
+        }
         final long seqTxn = getSeqTxn();
         LOG.info().$("published adaptive durable epoch baseline for a table without one [table=")
                 .$(tableToken).$(", seqTxn=").$(seqTxn).I$();
@@ -5709,6 +5968,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 LOG.info().$("removed adaptive durable epoch anchor, local durability is disabled [table=")
                         .$(tableToken).I$();
             }
+            adaptiveFormatUpgradeNeeded = false;
+            adaptiveV4CoverageConfirmed = false;
             // Also covers an anchor the demote clear removed from under this writer, which still holds its pin.
             if (engine.getTableSequencerAPI().getTxnTracker(tableToken).getPinnedEpochTxn() >= 0) {
                 releaseEpochPin();
@@ -5786,13 +6047,20 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     private boolean isAdaptiveBaselineValidAtLiveCut() {
         final long expectedSeqTxn = getSeqTxn();
         final long expectedTxn = getTxn();
+        final boolean requireV4 = DurableEpochManifest.hasAdaptiveSnapshotFiles(
+                ff,
+                path.trimTo(pathSize),
+                pathSize,
+                engine.getTableDefinitionExtension()
+        );
         boolean valid = false;
         // Built from this writer's own root: a writer can be opened against a different root (CopyImportTask
         // builds one under the COPY work directory). `path` is already root + tableToken.
         final DurableEpochManifest.Candidate[] candidates = DurableEpochManifest.loadCandidates(ff, path.trimTo(pathSize), pathSize, tableToken.getTableId());
         for (int i = 0; i < candidates.length; i++) {
             final DurableEpochManifest.Candidate candidate = candidates[i];
-            if (candidate.epochSeqTxn == expectedSeqTxn
+            if ((!requireV4 || candidate.formatVersion >= DurableEpochManifest.FORMAT_VERSION_V4)
+                    && candidate.epochSeqTxn == expectedSeqTxn
                     && candidate.epochTxn == expectedTxn
                     && DurableEpochManifest.validate(
                     configuration,
@@ -8104,9 +8372,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         txWriter.setColumnVersion(columnVersionWriter.getVersion());
         final boolean flushed = flushPendingPreTxnCommitAction(effectiveCommitMode);
         txWriter.bumpColumnStructureVersion(this.denseSymbolMapWriters);
-        if (flushed) {
-            clearPendingPreTxnCommitAction();
-        }
+        clearPendingPreTxnCommitActionAfterTxPublish(flushed);
         assert txWriter.getMetadataVersion() == metadata.getMetadataVersion();
     }
 
@@ -8115,9 +8381,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         txWriter.setColumnVersion(columnVersionWriter.getVersion());
         final boolean flushed = flushPendingPreTxnCommitAction(effectiveCommitMode);
         txWriter.bumpMetadataAndColumnStructureVersion(denseSymbolMapWriters);
-        if (flushed) {
-            clearPendingPreTxnCommitAction();
-        }
+        clearPendingPreTxnCommitActionAfterTxPublish(flushed);
         assert txWriter.getMetadataVersion() == metadata.getMetadataVersion();
     }
 
@@ -8126,9 +8390,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         txWriter.setColumnVersion(columnVersionWriter.getVersion());
         final boolean flushed = flushPendingPreTxnCommitAction(effectiveCommitMode);
         txWriter.bumpMetadataVersion(denseSymbolMapWriters);
-        if (flushed) {
-            clearPendingPreTxnCommitAction();
-        }
+        clearPendingPreTxnCommitActionAfterTxPublish(flushed);
         assert txWriter.getMetadataVersion() == metadata.getMetadataVersion();
     }
 
@@ -8745,14 +9007,33 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         commitTxWithStorageVersionSync(effectiveCommitMode);
     }
 
+    private void clearPendingPreTxnCommitActionAfterTxPublish(boolean flushed) {
+        if (flushed) {
+            clearPendingPreTxnCommitAction();
+            if (enrolledAdaptive && !adaptiveV4CoverageConfirmed) {
+                final DurableEpochManifest.Candidate[] candidates = DurableEpochManifest.loadCandidates(
+                        ff,
+                        path.trimTo(pathSize),
+                        pathSize,
+                        tableToken.getTableId()
+                );
+                if (hasAllCurrentFormatAdaptiveCandidates(candidates)) {
+                    if (hasAllV4AdaptiveCandidates(candidates)) {
+                        adaptiveV4CoverageConfirmed = true;
+                    }
+                } else {
+                    adaptiveFormatUpgradeNeeded = true;
+                }
+            }
+        }
+    }
+
     private void commitTxWithStorageVersionSync(int commitMode) {
         assert assertCompositeCountMatchesScan();
         final boolean flushed = flushPendingPreTxnCommitAction(commitMode);
         maybeUpgradeStorageVersion();
         txWriter.commit(commitMode, denseSymbolMapWriters);
-        if (flushed) {
-            clearPendingPreTxnCommitAction();
-        }
+        clearPendingPreTxnCommitActionAfterTxPublish(flushed);
         maybeDowngradeStorageVersion();
     }
 
@@ -8766,6 +9047,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         try {
             action.run(tableToken, committedSeqTxn, pendingPreTxnCommitSeqTxn, resolvedCommitMode);
         } catch (Throwable th) {
+            clearPendingPreTxnCommitAction();
             txWriter.setSeqTxn(committedSeqTxn);
             o3InError = true;
             throw th;
@@ -8776,7 +9058,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     private int resolvePreTxnCommitMode(int commitMode) {
         final int resolved = LocalDurabilityPolicy.resolveCommitMode(commitMode, engine.getLocalDurabilityPolicy());
         if (resolved == CommitMode.ADAPTIVE) {
-            return enrolledAdaptive ? CommitMode.NOSYNC : CommitMode.SYNC;
+            return enrolledAdaptive && adaptiveV4CoverageConfirmed ? CommitMode.NOSYNC : CommitMode.SYNC;
         }
         return resolved;
     }
@@ -8784,9 +9066,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     private void truncateTxWriter(long columnVersion, ObjList<? extends SymbolCountProvider> symbolCounts) {
         final boolean flushed = flushPendingPreTxnCommitAction(effectiveCommitMode);
         txWriter.truncate(columnVersion, symbolCounts);
-        if (flushed) {
-            clearPendingPreTxnCommitAction();
-        }
+        clearPendingPreTxnCommitActionAfterTxPublish(flushed);
     }
 
     private void commitTxWriter() {
@@ -10106,7 +10386,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
             final int shl = ColumnType.pow2SizeOf(columnType);
             destMem.jumpTo(mergeCount << shl);
-            final long srcMapped = mappedMem.addressOf(mappedRowLo << shl) - (mappedRowLo << shl);
+            final long srcMapped = mappedRowHi > mappedRowLo ? mappedMem.addressOf(mappedRowLo << shl) - (mappedRowLo << shl) : 0;
             long lagMemOffset = lagRows > 0 ? (txWriter.getTransientRowCount() - getColumnTop(columnIndex)) << shl : 0;
             long lagAddr = mapAppendColumnBuffer(lagMem, lagMemOffset, lagRows << shl, false);
             try {
@@ -10121,7 +10401,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                             .put(", lagRows=").put(lagRows)
                             .put(']');
                 }
-                if (srcMapped == 0) {
+                if (srcMapped == 0 && mappedRowHi > mappedRowLo) {
                     throw CairoException.critical(0)
                             .put("cannot sort WAL data, rows are missing [table").put(tableToken.getTableName())
                             .put(", column=").put(getColumnNameSafe(columnIndex))
@@ -10202,10 +10482,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
             ColumnTypeDriver columnTypeDriver = ColumnType.getDriver(columnType);
 
-            final long srcMappedDataAddr = o3dataMem.addressOf(0);
-            final long srcMappedAuxAddr = o3auxMem.addressOf(0);
+            final long srcMappedDataAddr = mappedRowHi > mappedRowLo ? o3dataMem.addressOf(0) : 0;
+            final long srcMappedAuxAddr = mappedRowHi > mappedRowLo ? o3auxMem.addressOf(0) : 0;
 
-            final long src1DataSize = columnTypeDriver.getDataVectorSize(srcMappedAuxAddr, mappedRowLo, mappedRowHi - 1);
+            final long src1DataSize = mappedRowHi > mappedRowLo
+                    ? columnTypeDriver.getDataVectorSize(srcMappedAuxAddr, mappedRowLo, mappedRowHi - 1)
+                    : 0;
             assert o3dataMem.size() >= src1DataSize;
             final long lagAuxOffset = lagRows > 0 ? columnTypeDriver.getAuxVectorOffset(txWriter.getTransientRowCount() - getColumnTop(columnIndex)) : 0;
             final long lagAuxSize = columnTypeDriver.getAuxVectorSize(lagRows);
@@ -10921,7 +11203,13 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 && enrolledAdaptive) {
             try {
                 final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(tableToken);
-                if (tracker.isDurableEpochOwed()
+                if (adaptiveFormatUpgradeNeeded) {
+                    completeDurableEpochAfter("writer close", false);
+                    if (engine.getLocalDurabilityPolicy().isLocalDurabilityEnabled()) {
+                        adaptiveFormatUpgradeNeeded = false;
+                        adaptiveV4CoverageConfirmed = true;
+                    }
+                } else if (tracker.isDurableEpochOwed()
                         || (configuration.getAdaptiveEpochIntervalMs() >= 0
                         && (txWriter.getCommittedSeqTxn() > tracker.getDurableEpochSeqTxn() || getTxn() != tracker.getPinnedEpochTxn()))) {
                     advanceDurableEpoch(configuration.getMicrosecondClock().getTicks() / 1000L);
@@ -23406,9 +23694,16 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     private boolean hasDurableEpochCoverage(long txn) {
         try {
             final DurableEpochManifest.Candidate[] saved = DurableEpochManifest.loadCandidates(ff, path.trimTo(pathSize), pathSize, tableToken.getTableId());
+            final boolean requireV4 = DurableEpochManifest.hasAdaptiveSnapshotFiles(
+                    ff,
+                    path.trimTo(pathSize),
+                    pathSize,
+                    engine.getTableDefinitionExtension()
+            );
             boolean hasValidCover = false;
             for (DurableEpochManifest.Candidate candidate : saved) {
-                if (candidate.epochTxn < txn) {
+                if (candidate.epochTxn < txn
+                        || (requireV4 && candidate.formatVersion < DurableEpochManifest.FORMAT_VERSION_V4)) {
                     return false;
                 }
                 hasValidCover |= DurableEpochManifest.validateSections(configuration, tableToken, path.trimTo(pathSize), pathSize,

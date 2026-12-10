@@ -53,10 +53,10 @@ public interface DurableAckRegistry {
     /**
      * Returns the highest seqTxn of {@code tableDirName} that can ever reach
      * {@link DurabilityTier#REPLICATED} durability, or {@link Long#MAX_VALUE} while the table
-     * replicates to at least one active destination, or {@code -1} when no transaction of the
-     * table will ever be replicated. A table detached from every destination at transaction
-     * {@code E} returns {@code E} so pre-detach commits {@code <= E} wait for upload while
-     * post-detach commits {@code > E} are detected as permanently un-replicable.
+     * participates in remote durability, or {@code -1} when no transaction of the
+     * table can ever reach that tier. A table detached at transaction
+     * {@code E} returns {@code E} so pre-detach commits {@code <= E} wait while
+     * post-detach commits {@code > E} are detected as permanently ineligible.
      *
      * @param tableDirName the directory name of the table (matches {@code TableToken.getDirName()})
      */
@@ -96,8 +96,8 @@ public interface DurableAckRegistry {
     boolean isEnabled();
 
     /**
-     * True when no write to the table can ever be acknowledged as {@link DurabilityTier#REPLICATED}: the table
-     * replicates to no destination. QWP refuses such a write from a connection granted that tier at once, rather
+     * True when no write to the table can ever be acknowledged as {@link DurabilityTier#REPLICATED}.
+     * QWP refuses such a write from a connection granted that tier at once, rather
      * than leave the client waiting for an acknowledgement that never comes.
      *
      * @param tableDirName the directory name of the table (matches {@code TableToken.getDirName()})

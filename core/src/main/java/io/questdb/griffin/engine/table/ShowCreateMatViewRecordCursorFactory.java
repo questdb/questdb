@@ -279,7 +279,7 @@ public class ShowCreateMatViewRecordCursorFactory extends AbstractRecordCursorFa
             ttlToSink(sink);
             expireToSink(sink);
             inVolumeToSink(configuration, table, sink);
-            // clauses of the engine's extension, such as REPLICATE TO
+            // clauses appended by the engine's table definition extension
             if (definitionReader == null) {
                 definitionReader = executionContext.getCairoEngine().getTableDefinitionExtension().newReader();
             }

@@ -419,8 +419,8 @@ public class TableSnapshotRestore implements QuietCloseable {
                         .I$();
             }
 
-            // The sequencer copies of the extension's definition files: the definition replication ships
-            // for the table. Nested here for the reason the _lv marker above is.
+            // The sequencer copies of the extension's definition files.
+            // Nested here for the reason the _lv marker above is.
             restoreDefinitionFiles(srcPath, srcSeqLen, dstPath, dstSeqLen, recoveredWalFiles);
         }
     }

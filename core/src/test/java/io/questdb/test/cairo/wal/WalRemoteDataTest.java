@@ -383,6 +383,66 @@ public class WalRemoteDataTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDuplicateRemoteDataCommitsPriorPollWalLag() throws Exception {
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_TABLE_TIME_QUOTA, 0);
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_BLOCK_SIZE, 0);
+        setProperty(PropertyKey.DEBUG_WAL_APPLY_MAX_TXN_BLOCK_SIZE, 1);
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_LOOK_AHEAD_TXN_COUNT, 1);
+        assertMemoryLeak(() -> {
+            EXTENSION.reset();
+            execute("CREATE TABLE t_prior_lag (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken token = engine.verifyTableName("t_prior_lag");
+            final long baseTs = parseFloorPartialTimestamp("2026-01-01T00:00:00.000000Z");
+
+            // 1. Apply baseline REMOTE_DATA(1, 10) at baseTs so watermark is 10.
+            try (WalWriter writer = engine.getWalWriter(token)) {
+                appendIntRow(writer, 10, baseTs);
+                writer.commitRemoteData(1L, 10L, Numbers.LONG_NULL);
+            }
+            drainWalQueue();
+            Assert.assertEquals(0, readLagRowCount(token));
+
+            // 2. Queue two O3 DATA txns so the first apply poll parks txn 2 in WAL lag.
+            try (WalWriter writer = engine.getWalWriter(token)) {
+                appendIntRow(writer, 20, baseTs + 3_000_000L);
+                writer.commit();
+                appendIntRow(writer, 30, baseTs + 2_000_000L);
+                writer.commit();
+            }
+            runApplyOnce(token);
+            Assert.assertTrue("prior poll O3 DATA txn must leave buffered WAL lag", readLagRowCount(token) > 0);
+
+            // 3. Direct commitWalLag flushes buffered lag cleanly, and a subsequent duplicate REMOTE_DATA(1, 10) skips cleanly.
+            try (TableWriter tw = getWriter(token)) {
+                Assert.assertTrue(tw.hasWalLag());
+                tw.commitWalLag(engine.getTableSequencerAPI().getTxnTracker(token).getMemPressureControl());
+                Assert.assertFalse(tw.hasWalLag());
+            }
+            EXTENSION.appliedEvents.clear();
+            try (WalWriter writer = engine.getWalWriter(token)) {
+                appendIntRow(writer, 999, baseTs + 1_000_000L);
+                writer.commitRemoteData(1L, 10L, Numbers.LONG_NULL);
+            }
+            drainWalQueue();
+
+            Assert.assertFalse("table must not be suspended", engine.getTableSequencerAPI().isSuspended(token));
+            Assert.assertEquals("WAL lag must be flushed before skipping duplicate", 0, readLagRowCount(token));
+            Assert.assertEquals(0, EXTENSION.appliedEvents.size());
+            assertQuery("SELECT x, ts FROM t_prior_lag ORDER BY ts")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            x\tts
+                            10\t2026-01-01T00:00:00.000000Z
+                            30\t2026-01-01T00:00:02.000000Z
+                            20\t2026-01-01T00:00:03.000000Z
+                            """);
+        });
+    }
+
+    @Test
     public void testFinishRemoteColumnarWriteBoundaries() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");

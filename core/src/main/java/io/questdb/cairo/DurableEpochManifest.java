@@ -30,6 +30,7 @@ import io.questdb.std.QuietCloseable;
 import io.questdb.std.ReadOnlyObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
+import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
@@ -131,7 +132,9 @@ public final class DurableEpochManifest {
                     if (current == null) {
                         current = candidate;
                     } else if (candidate.epochSeqTxn > current.epochSeqTxn
-                            || (candidate.epochSeqTxn == current.epochSeqTxn && candidate.epochTxn > current.epochTxn)) {
+                            || (candidate.epochSeqTxn == current.epochSeqTxn
+                            && (candidate.epochTxn > current.epochTxn
+                            || (candidate.epochTxn == current.epochTxn && candidate.formatVersion > current.formatVersion)))) {
                         other = current;
                         current = candidate;
                     } else {
@@ -839,10 +842,16 @@ public final class DurableEpochManifest {
                 pos += nameLen;
                 final long dataSize = Unsafe.getUnsafe().getLong(extBaseAddr + pos);
                 pos += Long.BYTES;
-                if (!liveFileEquals(ff, tablePath, rootLen, nameSink, extBaseAddr + pos, dataSize)) {
-                    return true;
+                if (dataSize == -1L) {
+                    if (ff.exists(tablePath.trimTo(rootLen).concat(nameSink).$())) {
+                        return true;
+                    }
+                } else {
+                    if (!liveFileEquals(ff, tablePath, rootLen, nameSink, extBaseAddr + pos, dataSize)) {
+                        return true;
+                    }
+                    pos += dataSize;
                 }
-                pos += dataSize;
             }
             assert pos == extSize - EXT_TRAILER_SIZE;
             return false;
@@ -1031,10 +1040,19 @@ public final class DurableEpochManifest {
                 pos += nameLen;
                 final long dataSize = Unsafe.getUnsafe().getLong(extBaseAddr + pos);
                 pos += Long.BYTES;
-                if (!liveFileEquals(ff, tablePath, rootLen, nameSink, extBaseAddr + pos, dataSize)) {
-                    restoreSection(configuration, tableToken, tablePath, rootLen, nameSink, manifestFd, extFileOffset + pos, dataSize);
+                if (dataSize == -1L) {
+                    final LPSZ target = tablePath.trimTo(rootLen).concat(nameSink).$();
+                    if (ff.exists(target) && !ff.removeQuiet(target) && ff.exists(target)) {
+                        throw CairoException.critical(ff.errno())
+                                .put("adaptive epoch roll-forward could not remove absent extension file [table=")
+                                .put(tableToken.getTableName()).put(", path=").put(tablePath).put(']');
+                    }
+                } else {
+                    if (!liveFileEquals(ff, tablePath, rootLen, nameSink, extBaseAddr + pos, dataSize)) {
+                        restoreSection(configuration, tableToken, tablePath, rootLen, nameSink, manifestFd, extFileOffset + pos, dataSize);
+                    }
+                    pos += dataSize;
                 }
-                pos += dataSize;
             }
             assert pos == extSize - EXT_TRAILER_SIZE;
         } finally {
@@ -1226,10 +1244,12 @@ public final class DurableEpochManifest {
             pos += nameLen;
             final long dataSize = Unsafe.getUnsafe().getLong(baseAddr + pos);
             pos += Long.BYTES;
-            if (dataSize < 0L || dataSize > payloadLen - pos) {
-                return false;
+            if (dataSize != -1L) {
+                if (dataSize < 0L || dataSize > payloadLen - pos) {
+                    return false;
+                }
+                pos += dataSize;
             }
-            pos += dataSize;
         }
         return pos == payloadLen;
     }
@@ -1256,6 +1276,10 @@ public final class DurableEpochManifest {
                 tablePath.trimTo(rootLen).concat(name);
                 if (!ff.exists(tablePath.$())) {
                     sizes[i] = -1L;
+                    totalLen += Integer.BYTES + nameLen + Long.BYTES;
+                    if (totalLen > Integer.MAX_VALUE) {
+                        throw CairoException.critical(0).put("adaptive extension section exceeds maximum size [size=").put(totalLen).put(']');
+                    }
                     continue;
                 }
                 final long size = ff.length(tablePath.$());
@@ -1280,13 +1304,10 @@ public final class DurableEpochManifest {
             final long buf = Unsafe.malloc(extSize, MemoryTag.NATIVE_TABLE_WRITER);
             try {
                 long pos = 0;
-                Unsafe.getUnsafe().putInt(buf, presentCount);
+                Unsafe.getUnsafe().putInt(buf, count);
                 pos += Integer.BYTES;
                 for (int i = 0; i < count; i++) {
                     final long size = sizes[i];
-                    if (size < 0) {
-                        continue;
-                    }
                     final String name = extFiles.getQuick(i);
                     final int nameLen = name.length();
                     Unsafe.getUnsafe().putInt(buf + pos, nameLen);

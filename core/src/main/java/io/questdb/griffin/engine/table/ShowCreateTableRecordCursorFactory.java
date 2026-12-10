@@ -301,7 +301,7 @@ public class ShowCreateTableRecordCursorFactory extends AbstractRecordCursorFact
             putInVolume(config);
             // DEDUP UPSERT|SKIP KEYS(key1, key2)
             putDedup();
-            // clauses of the engine's extension, such as REPLICATE TO
+            // clauses appended by the engine's table definition extension
             if (definitionReader == null) {
                 definitionReader = executionContext.getCairoEngine().getTableDefinitionExtension().newReader();
             }
