@@ -24,6 +24,7 @@
 
 package io.questdb.cairo.lv;
 
+import io.questdb.cairo.sql.RecordCursor;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -35,6 +36,16 @@ import org.jetbrains.annotations.Nullable;
 public interface LiveViewRefreshHooks {
     LiveViewRefreshHooks NONE = new LiveViewRefreshHooks() {
     };
+
+    /**
+     * Called by a seed turn that re-opened the pinned snapshot at the timestamp of the last row
+     * the sweep fed, right after it skipped the base rows the sweep consumed there by their
+     * count, with the base scan's cursor it skipped them on, before the turn reads a row of it.
+     * A turn that finds those rows through the view's filter instead does not call it. It must
+     * not move the cursor.
+     */
+    default void afterSeedTurnCountedSkip(RecordCursor pageCursor) {
+    }
 
     /**
      * Called by the refresh turn's finally right after it frees the staging buffer, inside

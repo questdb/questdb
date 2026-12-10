@@ -27,6 +27,7 @@ package io.questdb.test.cairo.lv;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.lv.LiveViewRefreshHooks;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
+import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -77,6 +78,7 @@ public final class LiveViewTestRefreshHooks implements LiveViewRefreshHooks {
     private Runnable resumeFrontierStateFoldStart;
     private Runnable resumeHeadSealStart;
     private Runnable resumeReplayStart;
+    private Consumer<RecordCursor> seedTurnCountedSkipObserver;
     // The stored-row counts the keyed routes took or tried to take: see getStoredRowCounts.
     private int storedRowCounts;
     private Runnable symbolRewindStart;
@@ -91,6 +93,14 @@ public final class LiveViewTestRefreshHooks implements LiveViewRefreshHooks {
         final LiveViewTestRefreshHooks hooks = new LiveViewTestRefreshHooks();
         job.setHooksForTest(hooks);
         return hooks;
+    }
+
+    @Override
+    public void afterSeedTurnCountedSkip(RecordCursor pageCursor) {
+        final Consumer<RecordCursor> observer = seedTurnCountedSkipObserver;
+        if (observer != null) {
+            observer.accept(pageCursor);
+        }
     }
 
     @Override
@@ -452,6 +462,16 @@ public final class LiveViewTestRefreshHooks implements LiveViewRefreshHooks {
      */
     public void setRefreshFaultObserver(@Nullable Consumer<Throwable> observer) {
         refreshFaultObserver = observer;
+    }
+
+    /**
+     * Sticky: {@code observer} sees the base scan's cursor of every seed turn that skipped the
+     * base rows the sweep consumed at its last fed timestamp by their count, right after that
+     * skip. It runs inside the turn, so it must read the cursor without moving it, record and
+     * return, never throw. Null removes it.
+     */
+    public void setSeedTurnCountedSkipObserver(@Nullable Consumer<RecordCursor> observer) {
+        seedTurnCountedSkipObserver = observer;
     }
 
     public void setSimulateBaseApplyDuringRederive(Runnable action) {

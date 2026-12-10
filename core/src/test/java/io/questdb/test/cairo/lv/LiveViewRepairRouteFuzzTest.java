@@ -1891,7 +1891,7 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
                 drainWalQueue();
                 driveRefreshToQuiescence(job);
                 Assert.assertEquals("the head-miss rebuild repairs the late row", headMissRepairsBefore + 1, countHeadMissRepairs(job));
-                Assert.assertEquals("and retires the timeline ahead of its commit", resetsBefore + 1, instance.getCheckpointTimelineResets());
+                Assert.assertEquals("and retires the timeline after its commit", resetsBefore + 1, instance.getCheckpointTimelineResets());
                 Assert.assertTrue("which the lock keeps", timelineLock.getRefusedTimelineUnlinks() > 0);
                 if (retireFault == KEPT_TIMELINE_FAULT_LOCK_AND_CHECK) {
                     Assert.assertEquals("and whose check of _timeline after the unlink fails", 1, timelineLock.disarmTheCheck());
@@ -1900,9 +1900,15 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
                 assertTimelineKept(instance, keptGeneration, "the late row below every row");
                 try (Path dir = checkpointsDir(instance)) {
                     Assert.assertEquals(
-                            "the retire wrote the marker beside the file, naming no generation",
-                            Numbers.LONG_NULL,
+                            "the retire kept the pre-commit marker beside the file, naming the kept generation",
+                            keptGeneration,
                             LiveViewCheckpointRepairMarker.readBaseGeneration(configuration, dir)
+                    );
+                    final long markerLvSeqTxn = LiveViewCheckpointRepairMarker.readLvSeqTxn(configuration, dir);
+                    Assert.assertNotEquals("recording the view's seqTxn before the replacement commit", Numbers.LONG_NULL, markerLvSeqTxn);
+                    Assert.assertTrue(
+                            "which the replacement committed past",
+                            markerLvSeqTxn < engine.getTableSequencerAPI().lastTxn(instance.getLiveViewToken())
                     );
                 }
                 assertView(shape.oracleSql, shape.orderBy, "after the late row below every row");
