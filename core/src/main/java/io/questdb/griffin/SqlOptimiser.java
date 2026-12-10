@@ -979,6 +979,45 @@ public class SqlOptimiser implements Mutable {
         return baseModel.getFillStride() != null && hasNonNoneFill(baseModel.getFillValues());
     }
 
+    // Whether constNode is a canonical base-10 INT literal (either a non-negative CONSTANT such as 0 or 42, or
+    // unary minus over a positive INT CONSTANT such as -42; no underscores, leading zeros, 'L' suffix, or
+    // Numbers.INT_NULL). WhereClauseParser looks up indexed SYMBOL constants by token text verbatim, while
+    // EqSymLongFunctionFactory formats the parsed integer, so only canonical INT literals match identically on
+    // indexed and unindexed SYMBOL columns.
+    private static boolean isCanonicalIntConstant(ExpressionNode constNode) {
+        if (constNode.type == CONSTANT) {
+            return isCanonicalNonNegativeInt(constNode.token);
+        }
+        if (constNode.type == OPERATION
+                && constNode.paramCount == 1
+                && Chars.equals(constNode.token, '-')
+                && constNode.rhs.type == CONSTANT) {
+            final CharSequence token = constNode.rhs.token;
+            return !Chars.equals(token, '0') && isCanonicalNonNegativeInt(token);
+        }
+        return false;
+    }
+
+    private static boolean isCanonicalNonNegativeInt(CharSequence token) {
+        final int len = token.length();
+        assert len > 0;
+        if (token.charAt(0) == '0') {
+            return len == 1;
+        }
+        for (int i = 0; i < len; i++) {
+            final char c = token.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        try {
+            Numbers.parseInt(token);
+            return true;
+        } catch (NumericException e) {
+            return false;
+        }
+    }
+
     // Returns true when every leaf in the expression tree is a literal constant
     // (no function calls, bind variables, or column references). Used to decide
     // whether a constWhereClause can be evaluated at compile time by the code
@@ -1111,6 +1150,52 @@ public class SqlOptimiser implements Mutable {
         return countDistinctExpr.rhs.type == LITERAL
                 && nested.getAliasToColumnMap().get(countDistinctExpr.rhs.token) != null
                 && nested.getAliasToColumnMap().get(countDistinctExpr.rhs.token).getColumnType() == ColumnType.SYMBOL;
+    }
+
+    // Whether every text type compares with the constant as text: a text literal, a cast to a text type,
+    // a text runtime-constant function (current_user / session_user), or a bind variable of a text type.
+    // An untyped indexed bind variable takes its type from the first predicate FunctionParser parses it in
+    // (typically STRING for a comparison with a text column). A named bind variable without a value fails
+    // compilation either way.
+    private static boolean isTextConstant(ExpressionNode constNode, @Nullable BindVariableService bindVariableService) {
+        if (constNode.type == CONSTANT) {
+            return Chars.isQuoted(constNode.token);
+        }
+        if (constNode.type == FUNCTION) {
+            if (isCastKeyword(constNode.token)) {
+                assert constNode.paramCount == 2 && constNode.rhs != null;
+                if (constNode.rhs.type != CONSTANT) {
+                    return false;
+                }
+                final int type = ColumnType.typeOf(constNode.rhs.token);
+                return ColumnType.isSymbolOrStringOrVarchar(type) || ColumnType.isChar(type);
+            }
+            return Chars.equalsIgnoreCase(constNode.token, "current_user")
+                    || Chars.equalsIgnoreCase(constNode.token, "session_user");
+        }
+        if (constNode.type != BIND_VARIABLE || bindVariableService == null) {
+            return false;
+        }
+        final CharSequence token = constNode.token;
+        final Function variable;
+        if (token.charAt(0) == ':') {
+            variable = bindVariableService.getFunction(token);
+        } else {
+            try {
+                final int index = Numbers.parseInt(token, 1, token.length());
+                if (index < 1) {
+                    return false;
+                }
+                variable = bindVariableService.getFunction(index - 1);
+            } catch (NumericException e) {
+                return false;
+            }
+        }
+        if (variable == null) {
+            return true;
+        }
+        final int type = variable.getType();
+        return ColumnType.isString(type) || ColumnType.isVarchar(type) || ColumnType.isChar(type);
     }
 
     /**
@@ -2596,7 +2681,16 @@ public class SqlOptimiser implements Mutable {
                             isTransitiveFilterSafe = masterNullingJoinIndex(sourceIndex) < 0
                                     && !hasNonEquiNullingJoin;
                         }
-                        if (!isTransitiveFilterSafe) {
+                        if (!isTransitiveFilterSafe || !isTransitiveFilterTypeSafe(
+                                joinModels,
+                                sourceIndex,
+                                name,
+                                jc.slaveIndex,
+                                jc.aNames.getQuick(k),
+                                constNode,
+                                token,
+                                sqlExecutionContext
+                        )) {
                             continue;
                         }
                         OperatorExpression op = OperatorExpression.chooseRegistry(configuration.getCairoSqlLegacyOperatorPrecedence())
@@ -6580,6 +6674,15 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
+    // The type of the column, columnName, of the join model at modelIndex, resolved through the models under it, or
+    // -1 when the optimiser has not resolved it. A join context names a column without the model alias, which
+    // LiteralCollector strips.
+    private int getJoinColumnType(ObjList<IQueryModel> joinModels, int modelIndex, CharSequence columnName) {
+        assert Chars.indexOfLastUnquoted(columnName, '.') < 0 : columnName;
+        final IQueryModel model = joinModels.getQuick(modelIndex);
+        return getQueryColumnType(model, model.getAliasToColumnMap().get(columnName));
+    }
+
     private Function getLoFunction(ExpressionNode limit, SqlExecutionContext executionContext) throws SqlException {
         final Function func = functionParser.parseFunction(limit, EmptyRecordMetadata.INSTANCE, executionContext);
         final int type = func.getType();
@@ -6762,67 +6865,85 @@ public class SqlOptimiser implements Mutable {
     }
 
     private int getQueryColumnType(IQueryModel model, QueryColumn column) {
-        while (column != null && column.getColumnType() < 0) {
-            final ExpressionNode ast = column.getAst();
-            model = model.getNestedModel();
-            if (ast == null || ast.type != LITERAL || model == null) {
+        while (column != null) {
+            if (column.getColumnType() > -1) {
+                return column.getColumnType();
+            }
+            final IQueryModel nested = model.getNestedModel();
+            if (nested == null) {
                 return -1;
             }
-            column = findOutputColumn(model, ast.token);
-            if (column == null) {
-                final CharSequence alias = model.getColumnNameToAliasMap().get(ast.token);
-                if (alias != null) {
-                    column = model.getAliasToColumnMap().get(alias);
-                }
+            if (model.getSelectModelType() == SELECT_MODEL_NONE) {
+                final CharSequence alias = column.getAlias();
+                assert alias != null;
+                model = nested;
+                column = nested.getAliasToColumnMap().get(alias);
+                continue;
             }
+            final ExpressionNode ast = column.getAst();
+            assert ast != null;
+            return ast.type == LITERAL ? getSourceColumnType(nested, ast.token) : -1;
         }
-        return column != null ? column.getColumnType() : -1;
+        return -1;
     }
 
     // The type of the column of the FROM clause of a model, source, that a column name names, resolved through the
-    // models under it like getQueryColumnType() does: of the join model a qualified name names, or else of the one join
-    // model that has a column of the name, or -1 when the optimiser has not resolved it. getQueryColumnType() looks a
-    // name up in the first model of a join only.
+    // models under it: of the join model a qualified name names, or else of the one join model that has a column of
+    // the name, or -1 when the optimiser has not resolved it.
     private int getSourceColumnType(IQueryModel source, CharSequence token) {
         final ObjList<IQueryModel> joinModels = source.getJoinModels();
         final int dot = Chars.indexOfLastUnquoted(token, '.');
-        final int joinIndex = dot > -1 ? source.getModelAliasIndex(token, 0, dot) : -1;
+        final int joinIndex = dot > 0 ? source.getModelAliasIndex(token, 0, dot) : -1;
         IQueryModel model = source;
         QueryColumn column = null;
         if (joinIndex > -1) {
             model = joinModels.getQuick(joinIndex);
             column = model.getAliasToColumnMap().get(token, dot + 1, token.length());
-        } else if (dot == -1 && joinModels.size() > 1) {
-            for (int i = 0, n = joinModels.size(); i < n; i++) {
-                final IQueryModel joinModel = joinModels.getQuick(i);
-                final QueryColumn joinColumn = joinModel.getAliasToColumnMap().get(token);
-                if (joinColumn != null) {
-                    if (column != null) {
-                        // ambiguous
-                        return -1;
+        } else if (joinModels.size() > 1) {
+            if (dot == -1) {
+                for (int i = 0, n = joinModels.size(); i < n; i++) {
+                    final IQueryModel joinModel = joinModels.getQuick(i);
+                    final QueryColumn joinColumn = joinModel.getAliasToColumnMap().get(token);
+                    if (joinColumn != null) {
+                        if (column != null) {
+                            // ambiguous
+                            return -1;
+                        }
+                        model = joinModel;
+                        column = joinColumn;
                     }
-                    model = joinModel;
-                    column = joinColumn;
+                }
+            } else {
+                // Before resolveJoinColumns() (e.g. during rewriteSampleBy()), modelAliasIndexes is not
+                // populated for every join branch. Match the qualifier against each branch's alias or
+                // table name instead of falling back to joinModels[0].
+                int start = 0;
+                int end = dot;
+                if (end - start > 1 && token.charAt(start) == '"' && token.charAt(end - 1) == '"') {
+                    start++;
+                    end--;
+                }
+                for (int i = 0, n = joinModels.size(); i < n; i++) {
+                    final IQueryModel joinModel = joinModels.getQuick(i);
+                    final ExpressionNode aliasExpr = joinModel.getAlias() != null ? joinModel.getAlias() : joinModel.getTableNameExpr();
+                    if (aliasExpr != null && Chars.equalsIgnoreCase(aliasExpr.token, token, start, end)) {
+                        if (column != null) {
+                            // ambiguous
+                            return -1;
+                        }
+                        final QueryColumn joinColumn = joinModel.getAliasToColumnMap().get(token, dot + 1, token.length());
+                        if (joinColumn == null) {
+                            return -1;
+                        }
+                        model = joinModel;
+                        column = joinColumn;
+                    }
                 }
             }
         } else {
             column = findOutputColumn(source, token);
-            if (column == null) {
-                final CharSequence alias = source.getColumnNameToAliasMap().get(token);
-                if (alias != null) {
-                    column = source.getAliasToColumnMap().get(alias);
-                }
-            }
         }
-        if (column == null) {
-            return -1;
-        }
-        if (column.getColumnType() > -1) {
-            return column.getColumnType();
-        }
-        final ExpressionNode ast = column.getAst();
-        final IQueryModel nested = model.getNestedModel();
-        return ast != null && ast.type == LITERAL && nested != null ? getSourceColumnType(nested, ast.token) : -1;
+        return getQueryColumnType(model, column);
     }
 
     /**
@@ -7640,12 +7761,7 @@ public class SqlOptimiser implements Mutable {
         if (!isFoldableConstantExpression(constNode, sqlExecutionContext)) {
             return false;
         }
-        final IQueryModel model = joinModels.getQuick(modelIndex);
-        final int dot = Chars.indexOfLastUnquoted(columnName, '.');
-        final QueryColumn column = dot > -1
-                ? model.getAliasToColumnMap().get(columnName, dot + 1, columnName.length())
-                : model.getAliasToColumnMap().get(columnName);
-        final int columnType = getQueryColumnType(model, column);
+        final int columnType = getJoinColumnType(joinModels, modelIndex, columnName);
         if (columnType < 0) {
             return false;
         }
@@ -7777,6 +7893,57 @@ public class SqlOptimiser implements Mutable {
         // Also check against the timestamp offset alias (for virtual models without timestamp designation)
         CharSequence alias = model.getTimestampOffsetAlias();
         return alias != null && referencesColumn(node, alias);
+    }
+
+    /**
+     * Whether addTransitiveFilters() may copy {@code source = constNode} onto target, the column that a join key
+     * equates with source. The copy may only drop the target rows that the original predicate and the join key
+     * drop anyway, and must not fail on a row that the original never evaluates. Yet the two columns of a join key
+     * may have different types, which compare with one constant differently, and a text column converts itself to
+     * the type of most constants that are not text, failing on text that does not parse:
+     * <ul>
+     *     <li>A SYMBOL compares with the INT -42 as the text '-42', while a VARCHAR converts itself to an INT. So
+     *     {@code l.sym = -42} copied as {@code r.vk = -42} fails on r.vk = 'a', and {@code l.vk = -42} copied as
+     *     {@code r.sym = -42} drops r.sym = '-042', which joins with l.vk = '-042'.</li>
+     *     <li>Even between two VARCHAR columns, {@code l.vk = -42} copied as {@code r.vk = -42} fails on an r.vk
+     *     that no l.vk matches, and so does a SYMBOL that converts itself to the TIMESTAMP of
+     *     {@code '2024-01-01'::TIMESTAMP}.</li>
+     *     <li>A TIMESTAMP reads the number 1000 as microseconds, a TIMESTAMP_NS as nanoseconds.</li>
+     * </ul>
+     * A text column therefore takes the copy of a text constant only, which every text type compares as text
+     * (or a canonical INT literal when both columns are SYMBOL), and a timestamp the copy of a constant only from
+     * a timestamp of its own precision. A join key pairs two columns of one type otherwise, so the type of either
+     * column decides, while the optimiser may not have resolved the other. A regular expression matches the text
+     * of every text type the same way.
+     */
+    private boolean isTransitiveFilterTypeSafe(
+            ObjList<IQueryModel> joinModels,
+            int sourceIndex,
+            CharSequence sourceName,
+            int targetIndex,
+            CharSequence targetName,
+            ExpressionNode constNode,
+            CharSequence token,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        if (joinOps.get(token) == JOIN_OP_REGEX) {
+            return true;
+        }
+        final int sourceType = getJoinColumnType(joinModels, sourceIndex, sourceName);
+        final int targetType = getJoinColumnType(joinModels, targetIndex, targetName);
+        if (ColumnType.isSymbolOrStringOrVarchar(sourceType) || ColumnType.isSymbolOrStringOrVarchar(targetType)) {
+            if (sourceType == ColumnType.SYMBOL
+                    && targetType == ColumnType.SYMBOL
+                    && isCanonicalIntConstant(constNode)) {
+                return true;
+            }
+            return isTextConstant(constNode, sqlExecutionContext.getBindVariableService());
+        }
+        if ((sourceType >= 0 && ColumnType.isTimestamp(sourceType))
+                || (targetType >= 0 && ColumnType.isTimestamp(targetType))) {
+            return sourceType == targetType;
+        }
+        return sourceType >= 0 || targetType >= 0;
     }
 
     // Whether addTopDownColumn() gives the join model at index of projectionJoinHolder no column of the
@@ -12995,9 +13162,11 @@ public class SqlOptimiser implements Mutable {
                 tsFloorFunc.args.add(tsFloorTsParam);
                 tsFloorFunc.args.add(tsFloorIntervalParam);
 
+                final int timestampType = getSourceColumnType(nested, timestampColumn);
+                final int bucketType = ColumnType.isTimestamp(timestampType) ? timestampType : -1;
                 model.getBottomUpColumns().setQuick(
                         timestampPos,
-                        queryColumnPool.next().of(timestampAlias, tsFloorFunc)
+                        queryColumnPool.next().of(timestampAlias, tsFloorFunc, true, bucketType)
                 );
 
                 // The node that becomes the bucket column of the group-by model.
