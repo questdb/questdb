@@ -46,6 +46,7 @@ import io.questdb.cairo.lv.LiveViewCheckpointRepairRoute;
 import io.questdb.cairo.lv.LiveViewCheckpointSegmentChangeSet;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineReader;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineStoreWriter;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
@@ -74,7 +75,6 @@ import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.std.TestFilesFacadeImpl;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -521,8 +521,8 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SPARSE_PUBLICATION_ENABLED, "true");
         // Fits everything the view does here; the fault supplies the breach.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_REFRESH_MEMORY_LIMIT_BYTES, 67_108_864);
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(() -> {
                 createView(seedFourAccountsOverTwoDays(), true);
@@ -544,9 +544,8 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
                             instance.getInvalidationReason(),
                             "query memory limit exceeded [workload=LIVE_VIEW_REFRESH"
                     );
-                    capture.drain();
-                    capture.assertLogged("live view cold keyed repair could not hand its keys back [view=lv");
-                    capture.assertLogged("live view exceeded its refresh memory limit, invalidating [view=lv");
+                    events.assertLogged(LiveViewEvent.COLD_KEYED_REPAIR_KEY_HAND_BACK_FAILED, "[view=lv");
+                    events.assertLogged(LiveViewEvent.REFRESH_MEMORY_LIMIT_EXCEEDED, "[view=lv");
                     // The publication ahead of the hand-back committed the corrected rows, so
                     // the view keeps serving them.
                     assertViewMatchesRecomputeIgnoringFaults();
@@ -563,7 +562,7 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
                 assertViewMatchesRecomputeIgnoringFaults();
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -1840,7 +1839,7 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_KEYED_SCAN_INDEX_OPEN_ROWS, 1);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SPARSE_PUBLICATION_ENABLED, "true");
         final LiveViewMidDrainFault fault = new LiveViewMidDrainFault();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(fault.facade(), () -> {
                 createView(seedFourAccountsOverTwoDays(), true, 0, "TIMESTAMP_NS");
@@ -1851,10 +1850,9 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
                     final long resetsBefore = instance.getCheckpointTimelineResets();
 
                     fault.armAnchorRestoreOpen(CairoException.ERRNO_FILE_DOES_NOT_EXIST);
-                    capture.start();
+                    events.start();
                     commitAndRunOneTurn(row(4, 2, 35, "acct-1"), job);
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
 
                     Assert.assertEquals("the anchor restore must have been failed once", 1, fault.getAnchorRestoreOpenFailures());
                     Assert.assertEquals(
@@ -1862,7 +1860,7 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
                             1,
                             job.getStatsForTest().get(OPEN_SEGMENT_KEYED_RESUME_COUNT)
                     );
-                    capture.assertLogged("could not restore live view O3 resume anchor by key [view=lv, "
+                    events.assertLogged(LiveViewEvent.O3_RESUME_ANCHOR_KEYED_RESTORE_FAILED, "[view=lv, "
                             + "anchorMaxTs=2026-01-04T01:40:00.000000000Z, anchorCheckpointId=");
                     Assert.assertEquals("a root that is gone retires the timeline", resetsBefore + 1, instance.getCheckpointTimelineResets());
 
@@ -1875,7 +1873,7 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
                 assertViewMatchesRecompute();
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -1895,8 +1893,8 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_KEYED_SCAN_INDEX_OPEN_ROWS, 1);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SPARSE_PUBLICATION_ENABLED, "true");
         final LiveViewMidDrainFault fault = new LiveViewMidDrainFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault.facade(), () -> {
                 createView(seedFourAccountsOverTwoDays(), true);
@@ -1925,11 +1923,10 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
                             job.getStatsForTest().get(OPEN_SEGMENT_KEYED_RESUME_COUNT)
                     );
                     Assert.assertEquals(retryMax, instance.getRefreshFaultCount());
-                    capture.drain();
                     Assert.assertEquals(
                             "every fault must have failed the keyed resume's anchor restore",
                             retryMax,
-                            capture.countOccurrences("keyed=true, error=io.questdb.cairo.CairoException: ["
+                            events.count("keyed=true, error=io.questdb.cairo.CairoException: ["
                                     + PERSISTENT_ERRNO + "] could not open read-write")
                     );
                     // The rebuild consumed the late row, and nothing invalidated or stopped the view.
@@ -1942,14 +1939,11 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
                     Assert.assertEquals(
                             "the gate of each turn after a faulted one must have restored the runtime in place",
                             retryMax - 1,
-                            capture.countOccurrences("live view restored its runtime from the checkpoint timeline "
-                                    + "[view=lv, cause=mid-drain refresh failure")
+                            events.count(LiveViewEvent.RUNTIME_RESTORED, "[view=lv, cause=mid-drain refresh failure")
                     );
-                    capture.assertLogged("live view refresh budget exhausted retrying a failed restore, "
-                            + "rebuilding from the applied base [view=lv, retryCount=" + retryMax);
-                    capture.assertLogged("live view recomputed window state from applied base "
-                            + "[view=lv, cause=timeline restore failed]");
-                    capture.assertNotLogged("live view refresh budget exhausted, invalidating");
+                    events.assertLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_FAILED_RESTORE, "[view=lv, retryCount=" + retryMax);
+                    events.assertLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED, "[view=lv, cause=timeline restore failed]");
+                    events.assertNotLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED);
                     Assert.assertFalse("the rebuild must have settled the window-state debt", instance.isWindowStateDirty());
                     Assert.assertEquals(0, instance.getFlushRetryCount());
                     assertViewMatchesRecomputeIgnoringFaults();
@@ -1972,7 +1966,7 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
                 assertViewMatchesRecompute();
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -2097,7 +2091,7 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_KEYED_SCAN_INDEX_OPEN_ROWS, 1);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SPARSE_PUBLICATION_ENABLED, "true");
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(() -> {
                 createView(seedFourAccountsOverTwoDays(), true, 0, "TIMESTAMP_NS");
@@ -2105,23 +2099,22 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
                     driveRefreshToQuiescence(job);
                     openTheDayAboveARoot(job);
 
-                    capture.start();
+                    events.start();
                     commit(row(4, 2, 10, "acct-1"), job);
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
 
                     Assert.assertEquals(1, job.getStatsForTest().get(OPEN_SEGMENT_KEYED_RESUME_COUNT));
                     Assert.assertEquals(1, job.getStatsForTest().get(SPARSE_PUBLICATION_FALLBACK_COUNT));
-                    capture.assertLogged("live view repair output uniqueness [view=lv, keyed=true, rows=9, duplicateRows=1, "
+                    events.assertLogged(LiveViewEvent.REPAIR_OUTPUT_UNIQUENESS, "[view=lv, keyed=true, rows=9, duplicateRows=1, "
                             + "maxGroupRows=2, firstDuplicateTs=2026-01-04T02:10:00.000000000Z, unique=false]");
-                    capture.assertLoggedRE(Pattern.quote("live view open segment resume abandoned its sparse publication [view=lv, "
+                    events.assertLoggedRE(LiveViewEvent.OPEN_SEGMENT_SPARSE_RESUME_ABANDONED, Pattern.quote("live view open segment resume abandoned its sparse publication [view=lv, "
                             + "replayedRows=9, mergedRows=") + "\\d+" + Pattern.quote(", duplicateRows=1, "
                             + "firstDuplicateTs=2026-01-04T02:10:00.000000000Z]"));
                     assertViewMatchesRecompute();
                 }
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -3099,7 +3092,7 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
         // failure on the streak. The cycle without rows past the cadence cannot read the view's
         // table, so it logs the failed read, publishes nothing and leaves the marker live; the next
         // due cycle reads it and lands the owed root.
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         final AtomicReference<String> failedOpenDir = new AtomicReference<>();
         final AtomicInteger failedOpens = new AtomicInteger();
         final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
@@ -3133,7 +3126,7 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
                         failedOpenDir.set(instance.getLiveViewToken().getDirName());
                     });
                     setCurrentMicros(currentMicros + DURATION_CADENCE_ELAPSED_MICROS);
-                    capture.start();
+                    events.start();
                     dropBasePartition("2026-01-03T00", job);
                     hooks(job).setSimulateNoRowHeadCheckpointStart(null);
                     Assert.assertEquals("the cycle's read of the view's table fails", 1, failedOpens.get());
@@ -3141,8 +3134,7 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
                     Assert.assertEquals("a failed read is not a failed seal", sealFailuresBefore, instance.getCheckpointSealFailures());
                     assertRepairMarkerLive(instance, generationBefore);
                     dropBasePartition("2026-01-03T01", job);
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
                     Assert.assertEquals("the next due cycle seals the frontier", ts("2026-01-04T10:48:00.000000Z"), instance.getHeadCheckpointMaxTs());
                     Assert.assertEquals("the splice and the owed root", generationBefore + 2, publishedCheckpointGeneration(instance));
                     assertRepairMarkerStale(instance, generationBefore);
@@ -3150,9 +3142,9 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
                     // failed, and the read that lands logs nothing.
                     Assert.assertEquals(
                             1,
-                            capture.countOccurrences("could not read live view rows before advancing its head checkpoint base [view=lv, error=")
+                            events.count(LiveViewEvent.HEAD_BASE_ADVANCE_ROWS_UNREADABLE, "[view=lv, error=")
                     );
-                    capture.assertLoggedRE("could not read live view rows before advancing its head checkpoint base \\[view=lv, "
+                    events.assertLoggedRE(LiveViewEvent.HEAD_BASE_ADVANCE_ROWS_UNREADABLE, "\\[view=lv, "
                             + "error=io\\.questdb\\.cairo\\.CairoException: \\[-?\\d+\\] could not open[^\\n]*"
                             + Pattern.quote(Files.SEPARATOR + instance.getLiveViewToken().getDirName() + Files.SEPARATOR + TableUtils.TXN_FILE_NAME));
                     assertViewMatchesShadowRecompute();
@@ -3174,7 +3166,7 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
                 assertViewMatchesShadowRecompute();
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -3217,8 +3209,8 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
         // base lost: the view stops with every row it held. The second late row goes to the base
         // alone, so the shadow holds exactly the rows the view keeps.
         final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createSixteenAccountView();
@@ -3255,11 +3247,10 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
                     assertRepairMarkerNames(instance, generationBefore + 1);
                 }
                 assertRestartsBlockedByTheRepairMarker(SIXTEEN_ACCOUNT_HISTORY_FLOOR);
-                capture.drain();
-                capture.assertNotLogged("live view rebuild from the applied base runs without the restatement guard");
+                events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
