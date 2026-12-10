@@ -127,6 +127,10 @@ public class AsyncHashJoinLateMaterializationTest extends AbstractCairoTest {
         sqlExecutionContext.setParallelHashJoinEnabled(true);
         // Three row groups, so three Parquet frames, per partition.
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 10);
+        // The default dispatch limit follows the host's query workers, two on a two-core host,
+        // where a LIMIT's first window holds two frames and caps none after them. The tests pin
+        // the limit, so that the frames they count decoded do not depend on the host.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 16);
     }
 
     @After
