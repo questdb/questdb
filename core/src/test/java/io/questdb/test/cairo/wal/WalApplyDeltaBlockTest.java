@@ -32,6 +32,7 @@ import io.questdb.cairo.vm.api.MemoryCR;
 import io.questdb.cairo.wal.ApplyWal2TableJob;
 import io.questdb.cairo.wal.TableWriterPressureControl;
 import io.questdb.cairo.wal.WalWriter;
+import io.questdb.std.LongList;
 import io.questdb.std.ObjList;
 import io.questdb.std.ReadOnlyObjList;
 import io.questdb.std.Unsafe;
@@ -46,6 +47,7 @@ import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertTrue;
 
@@ -60,6 +62,7 @@ public class WalApplyDeltaBlockTest extends AbstractCairoTest {
     private static final long MINUTE_MICROS = 60_000_000L;
     // The seqTxn up to which every mock catalog acknowledges a replay, -1 for none.
     private static final AtomicLong catalogAcknowledgedSeqTxn = new AtomicLong(-1);
+    private static final LongList initializedPartitions = new LongList();
     private static final ObjList<Publication> publications = new ObjList<>();
 
     @BeforeClass
@@ -75,6 +78,7 @@ public class WalApplyDeltaBlockTest extends AbstractCairoTest {
 
                     @Override
                     public void initialize(TableWriter writer, int partitionIndex) {
+                        initializedPartitions.add(writer.getPartitionTimestamp(partitionIndex));
                     }
 
                     @Override
@@ -131,6 +135,7 @@ public class WalApplyDeltaBlockTest extends AbstractCairoTest {
     @Before
     public void resetMock() {
         catalogAcknowledgedSeqTxn.set(-1);
+        initializedPartitions.clear();
         publications.clear();
     }
 
@@ -155,6 +160,26 @@ public class WalApplyDeltaBlockTest extends AbstractCairoTest {
             drainWalQueue();
             assertEquals(1, publications.size());
             assertPublication(publications.getQuick(0), applied + 1, applied + 6, 18, applied);
+        });
+    }
+
+    @Test
+    public void testBlockInitializesAllDeltaPartitionsWithoutCatalog() throws Exception {
+        assertMemoryLeak(() -> {
+            final long applied = createTableOfThreePartitions("init_two_delta", 0, 4);
+            final long day5 = DAY_2020_01_01 + 4 * DAY_MICROS;
+            // Txn 0 writes day 1; txn 1 writes day 5. Neither partition has a catalog yet, so
+            // initDeltaPartitionsOfBlock must initialize both before the block publishes.
+            insert("init_two_delta", 0, 10, 20);
+            insert("init_two_delta", 1, 4 * DAY_MICROS / MINUTE_MICROS + 10, 4 * DAY_MICROS / MINUTE_MICROS + 20);
+            drainWalQueue();
+            assertEquals(2, initializedPartitions.size());
+            initializedPartitions.sort();
+            assertEquals(DAY_2020_01_01, initializedPartitions.getQuick(0));
+            assertEquals(day5, initializedPartitions.getQuick(1));
+            assertEquals(2, publications.size());
+            assertPublication(publications.getQuick(0), applied + 1, applied + 2, 2, applied);
+            assertPublication(publications.getQuick(1), applied + 1, applied + 2, 2, applied);
         });
     }
 
@@ -280,6 +305,34 @@ public class WalApplyDeltaBlockTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLargeOutOfOrderFirstTransactionAppliesAlone() throws Exception {
+        assertMemoryLeak(() -> {
+            final long applied = createTable("large_ooo_first");
+            final TableToken token = engine.verifyTableName("large_ooo_first");
+            // 501 rows with strictly decreasing timestamps: internally out-of-order (sortFreeTxnCount == 0)
+            // and > DELTA_BLOCK_MAX_TXN_ROWS as the first transaction of the block (k == 0).
+            execute("INSERT INTO large_ooo_first SELECT (x % 100)::INT, (" + DAY_2020_01_01
+                    + " + (600 - x) * 1_000_000)::TIMESTAMP FROM long_sequence(501)");
+            insert("large_ooo_first", 1, 10, 20);
+            insert("large_ooo_first", 2, 15, 25);
+            drainWalQueue();
+            assertFalse(engine.getTableSequencerAPI().isSuspended(token));
+            assertEquals(2, publications.size());
+            assertPublication(publications.getQuick(0), applied + 1, applied + 1, 501, applied);
+            assertPublication(publications.getQuick(1), applied + 2, applied + 3, 4, applied);
+
+            // Standalone >500-row internally out-of-order transaction with no trailing transactions.
+            publications.clear();
+            execute("INSERT INTO large_ooo_first SELECT (300 + x % 100)::INT, (" + DAY_2020_01_01
+                    + " + (1_200 - x) * 1_000_000)::TIMESTAMP FROM long_sequence(501)");
+            drainWalQueue();
+            assertFalse(engine.getTableSequencerAPI().isSuspended(token));
+            assertEquals(1, publications.size());
+            assertPublication(publications.getQuick(0), applied + 4, applied + 4, 501, applied);
+        });
+    }
+
+    @Test
     public void testLargeTransactionsApplyAlone() throws Exception {
         assertMemoryLeak(() -> {
             final long applied = createTable("large");
@@ -316,6 +369,41 @@ public class WalApplyDeltaBlockTest extends AbstractCairoTest {
             assertEquals(2, publications.size());
             assertPublication(publications.getQuick(0), applied + 1, applied + 2, 4, applied);
             assertPublication(publications.getQuick(1), applied + 3, applied + 5, 6, applied);
+        });
+    }
+
+    @Test
+    public void testSortFreeBlockAfterNonZeroSegmentOffset() throws Exception {
+        assertMemoryLeak(() -> {
+            final long applied = createTable("nonzero_offset");
+            final TableToken token = engine.verifyTableName("nonzero_offset");
+            final long hotDay = DAY_2020_01_01 + 9 * DAY_MICROS;
+            // Advance o3Lo within a single WAL segment using hot-partition rows, then commit two small
+            // in-order transactions into the delta-active partition on the same writer so o3Lo > 0.
+            try (WalWriter walWriter = engine.getWalWriter(token)) {
+                for (int i = 0; i < 600; i++) {
+                    final TableWriter.Row row = walWriter.newRow(hotDay + (i + 1L) * 1_000_000L);
+                    row.putInt(0, -10);
+                    row.append();
+                }
+                walWriter.commit();
+                drainWalQueue();
+                assertEquals(0, publications.size());
+
+                for (int k = 0; k < 2; k++) {
+                    for (int r = 0; r < 3; r++) {
+                        final TableWriter.Row row = walWriter.newRow(DAY_2020_01_01 + (k * 10L + r + 1) * MINUTE_MICROS);
+                        row.putInt(0, (k + 1) * 100 + r);
+                        row.append();
+                    }
+                    walWriter.commit();
+                }
+            }
+            drainWalQueue();
+            assertEquals(1, publications.size());
+            final Publication pub = publications.getQuick(0);
+            assertTrue("expected non-zero segment offset, got " + pub.srcOooLo, pub.srcOooLo >= 600);
+            assertPublication(pub, applied + 2, applied + 3, 6, applied);
         });
     }
 
@@ -417,6 +505,15 @@ public class WalApplyDeltaBlockTest extends AbstractCairoTest {
         execute(sql);
     }
 
+    // Transactions 0 to 4, which overlap, so their block sorts. Each writes one row of 2020-01-01, where the sort
+    // orders them 4 to 0, and two of 2020-01-05, where it orders them 0 to 4, then 4 to 0.
+    private static void insertOverlappingIntoDays1And5(String table) throws Exception {
+        final long day5 = 4 * DAY_MICROS / MINUTE_MICROS;
+        for (int k = 0; k < 5; k++) {
+            insert(table, k, 50 - k, day5 + k, day5 + 30 - 2L * k);
+        }
+    }
+
     // One WAL transaction, the test's k-th, of rows a second apart from 2020-01-01T00:00:01; values name it.
     private static void insertRows(String table, int k, int rows) throws Exception {
         insertRows(table, k, rows, 0);
@@ -427,15 +524,6 @@ public class WalApplyDeltaBlockTest extends AbstractCairoTest {
     private static void insertRows(String table, int k, int rows, long afterSecond) throws Exception {
         execute("INSERT INTO " + table + " SELECT (" + k * 100 + " + x % 100)::INT, (" + DAY_2020_01_01
                 + " + (" + afterSecond + " + x) * 1_000_000)::TIMESTAMP FROM long_sequence(" + rows + ")");
-    }
-
-    // Transactions 0 to 4, which overlap, so their block sorts. Each writes one row of 2020-01-01, where the sort
-    // orders them 4 to 0, and two of 2020-01-05, where it orders them 0 to 4, then 4 to 0.
-    private static void insertOverlappingIntoDays1And5(String table) throws Exception {
-        final long day5 = 4 * DAY_MICROS / MINUTE_MICROS;
-        for (int k = 0; k < 5; k++) {
-            insert(table, k, 50 - k, day5 + k, day5 + 30 - 2L * k);
-        }
     }
 
     private void assertLastPartitionTakesNoFastAppend() throws Exception {

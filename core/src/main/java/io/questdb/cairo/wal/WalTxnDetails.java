@@ -569,6 +569,10 @@ public class WalTxnDetails implements QuietCloseable {
         return transactionMeta.get((int) ((seqTxn - startSeqTxn) * TXN_METADATA_LONGS_SIZE + WAL_TXN_ROW_IN_ORDER_DATA_TYPE));
     }
 
+    public void clearLastBlockCutByRowLimit() {
+        isLastBlockCutByRowLimit = false;
+    }
+
     public boolean isLastBlockCutByRowLimit() {
         return isLastBlockCutByRowLimit;
     }
