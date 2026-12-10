@@ -958,6 +958,16 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     @TestOnly
+    public int getLeftJoinReadBackCacheCapacityForTesting() {
+        return optimiser.getLeftJoinReadBackCacheCapacityForTesting();
+    }
+
+    @TestOnly
+    public long getLeftJoinReadBackWalksForTesting() {
+        return optimiser.getLeftJoinReadBackWalksForTesting();
+    }
+
+    @TestOnly
     public long getNullProbeAstVisitsForTesting() {
         return optimiser.getNullProbeAstVisitsForTesting();
     }

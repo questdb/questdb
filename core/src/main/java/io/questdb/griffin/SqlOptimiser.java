@@ -183,6 +183,12 @@ public class SqlOptimiser implements Mutable {
     // the view has to be allowed to read. It keeps the work and the memory of the propagation in proportion to the
     // SELECT.
     private static final long KEPT_WHOLE_WORK_LIMIT = 1L << 20;
+    // Retained capacity threshold above which clear() shrinks leftJoinReadBackStates back to initial capacity
+    private static final int LEFT_JOIN_READ_BACK_CACHE_MAX_RETAINED_CAPACITY = 256;
+    // Tri-state entries of leftJoinReadBackStates, see constrainRightAndFullJoinsAfterPrefix()
+    private static final byte LEFT_JOIN_READ_BACK_FALSE = 1;
+    private static final byte LEFT_JOIN_READ_BACK_TRUE = 2;
+    private static final byte LEFT_JOIN_READ_BACK_UNCHECKED = 0;
     // Rewriters that break the 1:1 relationship between baseModel rows and
     // the rows the outer LIMIT counts: DISTINCT and GROUP BY drop rows
     // (SAMPLE BY is encoded as GROUP BY); WINDOW preserves the count but
@@ -417,6 +423,9 @@ public class SqlOptimiser implements Mutable {
     // gives them to the table with addImpliedTableFilter, so that they do not change the rows that LATEST
     // ON picks.
     private final ObjList<ExpressionNode> latestByImpliedEqualities = new ObjList<>();
+    // Scratch state of constrainRightAndFullJoinsAfterPrefix: memoizes isReadByLaterModelItReads()
+    // per prefix LEFT join across outer-join boundaries, see LEFT_JOIN_READ_BACK_*.
+    private final ByteList leftJoinReadBackStates = new ByteList();
     // Scratch state of constrainRightAndFullJoinsAfterPrefix: the pinned LEFT joins whose ordering edges to
     // the later models that their ON clause reads it has recorded.
     private final IntHashSet leftJoinsWithRecordedReads = new IntHashSet();
@@ -730,6 +739,9 @@ public class SqlOptimiser implements Mutable {
     private ExpressionNode lastStableConstNode;
     private boolean lastStableConstThrowing;
     private int lastStableConstType = ColumnType.UNDEFINED;
+    // Number of forward-reader BFS walks isReadByLaterModelItReads() started over the life of the
+    // optimiser. clear() keeps it, so tests read the delta around a compile.
+    private long leftJoinReadBackWalks;
     // Number of AST nodes visited by walkPredicateAst() over the life
     // of the optimiser. clear() keeps it, so tests read the delta around a compile.
     private long nullProbeAstVisits;
@@ -1025,6 +1037,11 @@ public class SqlOptimiser implements Mutable {
         } else {
             forwardRefOuterJoins.clear();
         }
+        if (leftJoinReadBackStates.capacity() > LEFT_JOIN_READ_BACK_CACHE_MAX_RETAINED_CAPACITY) {
+            leftJoinReadBackStates.restoreInitialCapacity();
+        } else {
+            leftJoinReadBackStates.clear();
+        }
         tempBoolList.clear();
         tempColumns.clear();
         tempColumns2.clear();
@@ -1146,6 +1163,16 @@ public class SqlOptimiser implements Mutable {
     @TestOnly
     public long getLateralEquatedColumnScansForTesting() {
         return lateralJoinRewriter.getEquatedColumnScansForTesting();
+    }
+
+    @TestOnly
+    public int getLeftJoinReadBackCacheCapacityForTesting() {
+        return leftJoinReadBackStates.capacity();
+    }
+
+    @TestOnly
+    public long getLeftJoinReadBackWalksForTesting() {
+        return leftJoinReadBackWalks;
     }
 
     @TestOnly
@@ -6841,7 +6868,10 @@ public class SqlOptimiser implements Mutable {
         boolean isModel0Recorded = false;
         final IntHashSet unpinned = intHashSetPool.next();
         final IntHashSet timeSeriesJoinsAhead = intHashSetPool.next();
-        final IntHashSet laterReaders = intHashSetPool.next();
+        // Allocate laterReaders and initialize leftJoinReadBackStates lazily on the first
+        // forward-referencing LEFT join that passes the lastReadableIndex check, so queries
+        // without one touch neither.
+        IntHashSet laterReaders = null;
         for (int boundaryIndex = 1; boundaryIndex < n; boundaryIndex++) {
             final IQueryModel boundaryModel = joinModels.getQuick(boundaryIndex);
             final int joinType = boundaryModel.getJoinType();
@@ -6864,8 +6894,27 @@ public class SqlOptimiser implements Mutable {
             unpinned.clear();
             for (int prefixIndex = 0; prefixIndex < boundaryIndex; prefixIndex++) {
                 final int lastReadableIndex = lastPrefixIndexReadableBy(joinModels, prefixIndex, boundaryIndex);
-                if (joinModelMaxRefs.getQuick(prefixIndex) > lastReadableIndex
-                        || (isLeftJoin(joinModels.getQuick(prefixIndex).getJoinType()) && isReadByLaterModelItReads(prefixIndex, laterReaders))) {
+                final int maxRefIndex = joinModelMaxRefs.getQuick(prefixIndex);
+                boolean isUnpinned = maxRefIndex > lastReadableIndex;
+                if (!isUnpinned
+                        && maxRefIndex > prefixIndex
+                        && isLeftJoin(joinModels.getQuick(prefixIndex).getJoinType())) {
+                    // isReadByLaterModelItReads depends only on the frozen reader graph and prefixIndex,
+                    // so memoize its result across all outer-join boundaries on this level.
+                    if (laterReaders == null) {
+                        leftJoinReadBackStates.setAll(n, LEFT_JOIN_READ_BACK_UNCHECKED);
+                        laterReaders = intHashSetPool.next();
+                    }
+                    byte state = leftJoinReadBackStates.getQuick(prefixIndex);
+                    if (state == LEFT_JOIN_READ_BACK_UNCHECKED) {
+                        state = isReadByLaterModelItReads(prefixIndex, laterReaders)
+                                ? LEFT_JOIN_READ_BACK_TRUE
+                                : LEFT_JOIN_READ_BACK_FALSE;
+                        leftJoinReadBackStates.setQuick(prefixIndex, state);
+                    }
+                    isUnpinned = state == LEFT_JOIN_READ_BACK_TRUE;
+                }
+                if (isUnpinned) {
                     unpinned.add(prefixIndex);
                 } else if (!isNonEqui && !boundaryModel.isImpliedKeyOuterJoin() && movableLeftJoins.contains(prefixIndex)) {
                     // runs after the outer join, where doReorderTables appends it as master does, see
@@ -12036,10 +12085,8 @@ public class SqlOptimiser implements Mutable {
     // the reader lists of recordJoinModelRefs back from the model, through the later models that read
     // it, until it reaches a later model that the model reads. laterReaders is scratch space.
     private boolean isReadByLaterModelItReads(int modelIndex, IntHashSet laterReaders) {
-        if (joinModelMaxRefs.getQuick(modelIndex) <= modelIndex) {
-            // the ON clause reads no later model
-            return false;
-        }
+        assert joinModelMaxRefs.getQuick(modelIndex) > modelIndex;
+        leftJoinReadBackWalks++;
         laterReaders.clear();
         laterReaders.add(modelIndex);
         // laterReaders keeps insertion order, so it is also the queue of the models whose readers are
