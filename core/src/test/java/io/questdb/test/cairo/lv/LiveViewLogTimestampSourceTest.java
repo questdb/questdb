@@ -50,6 +50,11 @@ import java.util.stream.Stream;
  * a {@code TimestampDriver driver} local is initialized with that expression, and every call of a
  * method that takes a {@code TimestampDriver driver} parameter passes {@code driver} to it. A
  * constant driver anywhere along the way fails the scan.
+ * <p>
+ * A {@code LogRecord} implementation, such as {@code LiveViewEventLogRecord}, declares both
+ * {@code $ts} methods and hands the arguments of each to the record it wraps. The declaration and
+ * that call log what the caller chose, so the scan skips them; any other {@code $ts} call in the
+ * method's body, one that adds, drops or swaps an argument included, fails it.
  */
 public class LiveViewLogTimestampSourceTest {
     private static final Pattern DRIVER_DECLARATION = Pattern.compile("\\bTimestampDriver\\s+driver\\b");
@@ -74,6 +79,31 @@ public class LiveViewLogTimestampSourceTest {
                         + String.join(System.lineSeparator(), violations),
                 violations.isEmpty()
         );
+    }
+
+    @Test
+    public void testScannerAcceptsALogRecordHandingOnItsArguments() {
+        final List<String> violations = new ArrayList<>();
+        final int calls = findViolations("C.java", """
+                class C implements LogRecord {
+                    @Override
+                    public LogRecord $ts(long x) {
+                        delegate.$ts(x);
+                        return this;
+                    }
+                
+                    @Override
+                    public LogRecord $ts(final TimestampDriver driver, long x) {
+                        delegate.$ts(
+                                driver,
+                                x
+                        );
+                        return this;
+                    }
+                }
+                """, violations);
+        Assert.assertEquals(0, calls);
+        Assert.assertEquals(List.of(), violations);
     }
 
     @Test
@@ -154,6 +184,41 @@ public class LiveViewLogTimestampSourceTest {
         Assert.assertEquals(List.of("C.java:2: TimestampDriver driver is neither a local nor a parameter"), violations);
     }
 
+    @Test
+    public void testScannerFlagsALogRecordChangingItsArguments() {
+        // The first method drops its driver and the second adds one. The third is no $ts method:
+        // its call passes the second one's parameter, past the end of the body that may hand it on.
+        final List<String> violations = new ArrayList<>();
+        final int calls = findViolations("C.java", """
+                class C implements LogRecord {
+                    @Override
+                    public LogRecord $ts(TimestampDriver driver, long x) {
+                        delegate.$ts(x);
+                        return this;
+                    }
+                
+                    @Override
+                    public LogRecord $ts(long x) {
+                        delegate.$ts(MicrosTimestampDriver.INSTANCE, x);
+                        return this;
+                    }
+                
+                    void log(long x) {
+                        delegate.$ts(x);
+                    }
+                }
+                """, violations);
+        Assert.assertEquals(3, calls);
+        Assert.assertEquals(
+                List.of(
+                        "C.java:4: $ts(x)",
+                        "C.java:10: $ts(MicrosTimestampDriver.INSTANCE, x)",
+                        "C.java:15: $ts(x)"
+                ),
+                violations
+        );
+    }
+
     // Adds what source, the file at fileName, gets wrong to violations, and returns how many $ts
     // calls it holds. The rules about driver declarations apply only to a file that logs a
     // timestamp: another one may hold a driver for arithmetic in any unit it needs.
@@ -161,11 +226,25 @@ public class LiveViewLogTimestampSourceTest {
         // Kept line for line, so an offset into code is one into source.
         final String code = LiveViewNoGcSourceHygieneTest.stripCommentsAndLiterals(source);
         int calls = 0;
+        // The parameters of the $ts method a LogRecord implementation declares, and the end of
+        // its body: a call in there that passes exactly them hands on what the method's caller
+        // chose. Neither that call nor the declaration counts as a call.
+        List<String> declared = null;
+        int declaredBodyEnd = -1;
         final Matcher call = TS_CALL.matcher(code);
         while (call.find()) {
-            calls++;
             final int open = call.end() - 1;
             final List<String> arguments = arguments(code, open);
+            final int next = skipWhitespace(code, closing(code, open) + 1);
+            if (code.charAt(next) == '{') {
+                declared = parameterNames(arguments);
+                declaredBodyEnd = closing(code, next);
+                continue;
+            }
+            if (call.start() < declaredBodyEnd && arguments.equals(declared)) {
+                continue;
+            }
+            calls++;
             if (arguments.size() != 2 || !isViewDriver(arguments.get(0))) {
                 violations.add(location(fileName, code, call.start()) + "$ts(" + String.join(", ", arguments) + ')');
             }
@@ -212,6 +291,22 @@ public class LiveViewLogTimestampSourceTest {
             }
         }
         throw new AssertionError("unbalanced parentheses after offset " + open);
+    }
+
+    // The offset of the parenthesis or brace that closes the one at open.
+    private static int closing(String code, int open) {
+        final char opening = code.charAt(open);
+        final char closing = opening == '(' ? ')' : '}';
+        int depth = 0;
+        for (int i = open; i < code.length(); i++) {
+            final char c = code.charAt(i);
+            if (c == opening) {
+                depth++;
+            } else if (c == closing && --depth == 0) {
+                return i;
+            }
+        }
+        throw new AssertionError("unbalanced " + opening + " at offset " + open);
     }
 
     // The parameter declared at parameter takes the view's driver: every call of its method passes
@@ -264,6 +359,15 @@ public class LiveViewLogTimestampSourceTest {
             }
         }
         return fileName + ':' + line + ": ";
+    }
+
+    // The name of each declared parameter: what follows its modifiers and type.
+    private static List<String> parameterNames(List<String> parameters) {
+        final List<String> names = new ArrayList<>();
+        for (String parameter : parameters) {
+            names.add(parameter.substring(parameter.lastIndexOf(' ') + 1));
+        }
+        return names;
     }
 
     // The text with every run of whitespace removed but one between two identifier characters, so

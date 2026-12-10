@@ -42,6 +42,7 @@ import io.questdb.cairo.idx.PostingIndexBuildValidator;
 import io.questdb.cairo.idx.PostingIndexChainWriter;
 import io.questdb.cairo.idx.PostingIndexUtils;
 import io.questdb.cairo.idx.PostingIndexWriter;
+import io.questdb.cairo.idx.PostingSealPurgeSink;
 import io.questdb.cairo.mv.MatViewDefinition;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.AsyncWriterCommand;
@@ -181,7 +182,7 @@ import static io.questdb.std.Files.*;
 import static io.questdb.std.datetime.DateLocaleFactory.EN_LOCALE;
 import static io.questdb.tasks.TableWriterTask.*;
 
-public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
+public class TableWriter implements TableWriterAPI, MetadataService, PostingSealPurgeSink, Closeable {
     // Sink slot 8 when the write left the partition's geometry alone.
     public static final long NO_GEOMETRY_REF = 0L;
     public static final int O3_BLOCK_DATA = 2;
@@ -438,6 +439,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     // removePartitionDirAfterSavePoint().
     private final LongList partitionRemovalsAfterSavePoint = new LongList();
     private final LongList partitionRemoveCandidates = new LongList();
+    private final PostingIndexUtils.SealedFileTxns postingSealedFileTxns = new PostingIndexUtils.SealedFileTxns();
+    private final PostingSupersededFileRemover postingSupersededFileRemover = new PostingSupersededFileRemover();
     // indexed columns a FORCE REINDEX rebuilds in a partition
     private final IntList reindexColumnIndexes = new IntList();
     // (partition timestamp, replaced name txn) of the partitions a reindex replaced: the stale parquet ones an ADD
@@ -3062,6 +3065,30 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         return true;
     }
 
+    // Takes the seal purges of an index writer whose owner frees it before the commit lands (the O3 copy, the frame
+    // columns of a composite partition write or compaction, the in-place covering append, the parquet index rebuild):
+    // the writer hands them over at each commit. They join the deferred path the native reseal uses, so the
+    // post-commit publishDeferredPostingSealPurges and the scoreboard-gated PostingSealPurgeJob reclaim the superseded
+    // files when no reader is pinned in their [from, to) txn window. Called on O3 worker threads: publishPendingPurges
+    // only touches the thread-safe global queue and the writer's own outbox (lock-free); drainPendingFuturePurges
+    // mutates the shared deferredPostingSealPurges list and task pool under parquetSealPurgeLock -- the same lock every
+    // writer-side list/pool access now also takes.
+    @Override
+    public void deferPostingSealPurges(IndexWriter writer) {
+        final long currentTableTxn = txWriter.getTxn();
+        writer.publishPendingPurges(messageBus, tableToken, partitionBy, timestampType, currentTableTxn);
+        synchronized (parquetSealPurgeLock) {
+            writer.drainPendingFuturePurges(
+                    deferredPostingSealPurges,
+                    getDeferredPostingSealPurgeTaskPool(),
+                    tableToken,
+                    partitionBy,
+                    timestampType,
+                    currentTableTxn
+            );
+        }
+    }
+
     public void destroy() {
         // Closes all the files and makes this instance unusable e.g., it cannot return to the pool on close.
         LOG.info().$("closing table files [table=").$(tableToken).I$();
@@ -4591,7 +4618,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     /**
      * Keeps the covered values of the posting indexes that INCLUDE a column readable after the column moved to a new
      * name txn in a partition without its data changing, as DROP INDEX moves it, and UPDATE moves the column of an
-     * index it rebuilds. See {@link #linkCoveringSidecars(int, int, long, long, long)}.
+     * index it rebuilds. See {@link #linkCoveringSidecars(int, int, long, long, long, boolean)}.
      */
     public void linkCoveringSidecars(
             int coveredColumnIndex,
@@ -4603,7 +4630,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         try {
             setPathForNativePartition(path.trimTo(pathSize), timestampType, partitionBy, partitionTimestamp, partitionNameTxn);
             setPathForNativePartition(other.trimTo(pathSize), timestampType, partitionBy, partitionTimestamp, partitionNameTxn);
-            linkCoveringSidecars(path.size(), coveredColumnIndex, partitionTimestamp, coveredColumnNameTxn, newCoveredColumnNameTxn);
+            linkCoveringSidecars(path.size(), coveredColumnIndex, partitionTimestamp, coveredColumnNameTxn, newCoveredColumnNameTxn, false);
         } finally {
             path.trimTo(pathSize);
             other.trimTo(pathSize);
@@ -6308,6 +6335,26 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             return true;
         }
         return false;
+    }
+
+    /**
+     * Removes the links {@link #linkCoveringSidecars(int, long, long, long, long)} makes under the new name txn, for
+     * an operation that fails before the commit that names them.
+     */
+    public void unlinkCoveringSidecars(
+            int coveredColumnIndex,
+            long partitionTimestamp,
+            long partitionNameTxn,
+            long newCoveredColumnNameTxn
+    ) {
+        try {
+            setPathForNativePartition(path.trimTo(pathSize), timestampType, partitionBy, partitionTimestamp, partitionNameTxn);
+            setPathForNativePartition(other.trimTo(pathSize), timestampType, partitionBy, partitionTimestamp, partitionNameTxn);
+            linkCoveringSidecars(path.size(), coveredColumnIndex, partitionTimestamp, TableUtils.COLUMN_NAME_TXN_NONE, newCoveredColumnNameTxn, true);
+        } finally {
+            path.trimTo(pathSize);
+            other.trimTo(pathSize);
+        }
     }
 
     public void updateTableToken(TableToken tableToken) {
@@ -8844,6 +8891,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             // With no external ColumnTopSink the frame tracks its own tops and publishes them below, so
             // the source's lookups keep seeing the old directory's untouched state until then.
             targetFrame = frameFactory.openRW(other, partitionTs, metadata, columnVersionWriter, 0);
+            targetFrame.setPostingSealPurgeSink(this, newNameTxn);
             // Every piece below appends to the same column files: open each once for the whole REWRITE rather than
             // once per piece, so what a column learnt about its file - its length, its mapping - carries over.
             targetFrame.setKeepColumnsOpen(true);
@@ -9237,7 +9285,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
      * Points the live posting indexes that INCLUDE the column at its current name and name txn in the last open
      * partition, after RENAME or DROP INDEX moved it to a new one. A seal names the covered values it writes after
      * the name txn the index was configured with, while readers look them up under the column's current one. See
-     * {@link #linkCoveringSidecars(int, int, long, long, long)} for the values sealed before the move.
+     * {@link #linkCoveringSidecars(int, int, long, long, long, boolean)} for the values sealed before the move.
      */
     private void configureCoveringIndexesOf(int coveredColumnIndex) {
         if (lastOpenPartitionTs == Long.MIN_VALUE) {
@@ -9268,6 +9316,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         final long lastPartitionTs = txWriter.getLastPartitionTimestamp();
         final long lastPartitionNameTxn = txWriter.getPartitionNameTxnByPartitionTimestamp(lastPartitionTs);
         final long lastPartitionSize = txWriter.getPartitionRowCountByTimestamp(lastPartitionTs);
+        // A delta-active partition takes no direct appends: the O3 path routes its rows into the
+        // table-scoped delta, which serves its indexes once it exists, so its directory need not
+        // hold the key files. Release its writers, as for a row-less column below.
+        final boolean isLastPartitionDeltaActive = txWriter.isPartitionDeltaActiveByPartitionTimestamp(lastPartitionTs);
         setStateForTimestamp(path, lastPartitionTs);
         final int plen = path.size();
         try {
@@ -9291,7 +9343,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                     // append-blocked partition, so leaving it alone would strand it on whatever
                     // EARLIER partition it was last configured for. No truncate - those are another
                     // partition's files, and this writer is not the one that owns their extent.
-                    if (columnTop >= lastPartitionSize) {
+                    if (isLastPartitionDeltaActive || columnTop >= lastPartitionSize) {
                         indexer.releaseIndexWriterNoTruncate();
                         continue;
                     }
@@ -9564,6 +9616,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     private void createIndexFiles(CharSequence columnName, long columnNameTxn, int indexValueBlockCapacity, byte indexType, int plen, boolean force, boolean allowDestructiveRecovery) {
         try {
             keyFileName(indexType, path.trimTo(plen), columnName, columnNameTxn);
+            long sealTxn = 0;
 
             if (IndexType.isPosting(indexType)) {
                 // POSTING preserves chain history across the partition's
@@ -9593,11 +9646,15 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                     if (PostingIndexUtils.hasInitialisedKeyFileHeader(ff, path.$())) {
                         return;
                     }
-                    removeExistingOrFail(ff, path.$());
                 } else {
                     if (ff.exists(path.$())) {
                         return;
                     }
+                }
+                sealTxn = PostingIndexUtils.newChainSealTxn(ff, path, plen, columnName, columnNameTxn, postingSealedFileTxns);
+                keyFileName(indexType, path.trimTo(plen), columnName, columnNameTxn);
+                if (allowDestructiveRecovery) {
+                    removeExistingOrFail(ff, path.$());
                 }
             } else if (!force && ff.exists(path.$())) {
                 return;
@@ -9609,7 +9666,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             try {
                 ddlMem.smallFile(ff, path.$(), MemoryTag.MMAP_TABLE_WRITER);
                 ddlMem.truncate();
-                IndexFactory.initKeyMemory(indexType, ddlMem, indexValueBlockCapacity);
+                if (IndexType.isPosting(indexType)) {
+                    PostingIndexWriter.initKeyMemory(ddlMem, sealTxn);
+                } else {
+                    IndexFactory.initKeyMemory(indexType, ddlMem, indexValueBlockCapacity);
+                }
             } catch (CairoException e) {
                 // looks like we could not create the key file properly;
                 // let's not leave a half-baked file sitting around
@@ -9629,7 +9690,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                 ddlMem.close();
             }
             // A fresh key file needs a fresh value file, not one an older version may share through a hard link
-            final LPSZ valueFile = valueFileName(indexType, path.trimTo(plen), columnName, columnNameTxn, 0L);
+            final LPSZ valueFile = valueFileName(indexType, path.trimTo(plen), columnName, columnNameTxn, sealTxn);
             removeExistingOrFail(ff, valueFile);
             if (!ff.touch(valueFile)) {
                 LOG.error().$("could not create index [name=").$(path)
@@ -10453,7 +10514,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     }
 
     private void deferPendingPostingSealPurges(ColumnIndexer indexer, long currentTableTxn) {
-        // The native (writer-thread) reseal twin of deferParquetPostingSealPurges,
+        // The native (writer-thread) reseal twin of deferPostingSealPurges,
         // which is the O3-worker path. This one runs only post-join, so -- unlike the
         // parquet path -- no O3 worker is concurrently stashing into the list.
         assert o3PartitionUpdRemaining.get() == 0 : "native posting seal-purge defer ran with O3 partition workers in flight";
@@ -12270,7 +12331,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                         valueFileName(indexType, other.trimTo(plen), newName, newColumnNameTxn, newColumnNameTxn));
             }
         }
-        linkCoveringSidecars(plen, columnIndex, partitionTimestamp, columnNameTxn, newColumnNameTxn);
+        linkCoveringSidecars(plen, columnIndex, partitionTimestamp, columnNameTxn, newColumnNameTxn, false);
         // The links are the last names this rename adds to the partition directory.
         fsyncPartitionDirUnderSync(path, plen);
         path.trimTo(pathSize);
@@ -13019,13 +13080,14 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
 
     /**
      * Whether the last partition refuses to be opened and positioned for an in-place append, so every commit into it
-     * has to go through the O3 path instead: it is parquet, it is composite, or the table is a merge-append table.
-     * An empty table has no last partition to block. For the table-wide rule, which holds from the empty table on and
-     * says nothing about parquet or composite partitions, use {@link #isMergeAppendTable()}.
+     * has to go through the O3 path instead: it is parquet, it is composite, it is Delta-active, or the table is a
+     * merge-append table. An empty table has no last partition to block. For the table-wide rule, which holds from the
+     * empty table on and says nothing about parquet, composite or Delta-active partitions, use
+     * {@link #isMergeAppendTable()}.
      */
     private boolean isLastPartitionAppendBlocked() {
         return txWriter.getPartitionCount() > 0
-                && (isLastPartitionParquet() || isLastPartitionComposite() || isMergeAppendTable());
+                && (isLastPartitionParquet() || isLastPartitionComposite() || isLastPartitionDeltaActive() || isMergeAppendTable());
     }
 
     private boolean isLastPartitionClosed() {
@@ -13041,6 +13103,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     private boolean isLastPartitionComposite() {
         int partitionCount = txWriter.getPartitionCount();
         return partitionCount > 0 && txWriter.isPartitionComposite(partitionCount - 1);
+    }
+
+    private boolean isLastPartitionDeltaActive() {
+        final int partitionCount = txWriter.getPartitionCount();
+        return partitionCount > 0 && txWriter.isPartitionDeltaActive(partitionCount - 1);
     }
 
     private boolean isLastPartitionParquet() {
@@ -13213,10 +13280,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
      * {@code .pk}/{@code .pv.<colTxn>.<sealTxn>} plus the {@code .pci} sidecar
      * and per-column {@code .pc<N>.{colTxn}.{sealTxn}} files for the live
      * generation. {@code sealTxn} is resolved from the live chain head in
-     * {@code .pk}; the pre-seal empty-chain case falls back to {@code 0L}
-     * because live data sits in {@code .pv.<colTxn>.0} then. Throws
-     * {@link CairoException} if either the key or value file is missing in
-     * the source.
+     * {@code .pk}. A chain with no visible head names no value file:
+     * {@link #linkPostingIndexAuxFiles} links the pre-seal {@code .pv.<colTxn>.0}
+     * when there is one, as a RENAME does. Throws {@link CairoException} if the
+     * key file, or the value file the head names, is missing in the source.
      */
     private void linkColumnIndexFiles(
             int srcDirLen,
@@ -13229,18 +13296,20 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     ) {
         long linkSealTxn = columnNameTxn;
         long liveSealTxn = -1L;
+        boolean isValueFileNamed = true;
         if (IndexType.isPosting(indexType)) {
             liveSealTxn = dropFuturePostingIndexChainEntriesBeforeLink(srcDirLen, columnName, columnNameTxn, partitionTimestamp, partitionNameTxn);
-            linkSealTxn = liveSealTxn >= 0 ? liveSealTxn : 0L;
+            linkSealTxn = liveSealTxn;
+            isValueFileNamed = liveSealTxn >= 0;
         }
         if (
                 !linkFile(ff,
                         keyFileName(indexType, path.trimTo(srcDirLen), columnName, columnNameTxn),
                         keyFileName(indexType, other.trimTo(dstDirLen), columnName, columnNameTxn)
-                ) || !linkFile(ff,
+                ) || (isValueFileNamed && !linkFile(ff,
                         valueFileName(indexType, path.trimTo(srcDirLen), columnName, columnNameTxn, linkSealTxn),
                         valueFileName(indexType, other.trimTo(dstDirLen), columnName, columnNameTxn, linkSealTxn)
-                )) {
+                ))) {
             throw CairoException.critical(0)
                     .put("index files do not exist [path=")
                     .put(path.trimTo(srcDirLen))
@@ -13315,7 +13384,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             int coveredColumnIndex,
             long partitionTimestamp,
             long coveredColumnNameTxn,
-            long newCoveredColumnNameTxn
+            long newCoveredColumnNameTxn,
+            boolean isUnlink
     ) {
         for (int i = 0; i < columnCount; i++) {
             if (i == coveredColumnIndex || metadata.getColumnType(i) <= 0 || !metadata.isColumnIndexed(i)
@@ -13336,9 +13406,14 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                 if (coveredColumns.getQuick(includeIdx) != coveredColumnIndex) {
                     continue;
                 }
+                final LPSZ dst = PostingIndexUtils.coverDataFileName(other.trimTo(plen), indexColumnName, includeIdx, indexColumnNameTxn, newCoveredColumnNameTxn, sealTxn);
+                if (isUnlink) {
+                    ff.removeQuiet(dst);
+                    continue;
+                }
                 final LPSZ src = PostingIndexUtils.coverDataFileName(path.trimTo(plen), indexColumnName, includeIdx, indexColumnNameTxn, coveredColumnNameTxn, sealTxn);
                 if (ff.exists(src)) {
-                    linkFile(ff, src, PostingIndexUtils.coverDataFileName(other.trimTo(plen), indexColumnName, includeIdx, indexColumnNameTxn, newCoveredColumnNameTxn, sealTxn));
+                    linkFile(ff, src, dst);
                 }
             }
         }
@@ -13730,10 +13805,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     }
 
     /**
-     * Opens, validates, and mmaps every covering column file for the given
-     * partition, populating the {@code o3Seal*} scratch lists that will be
-     * passed to {@code indexer.configureCovering(...)}. Tombstoned slots
-     * (covCol &lt; 0) get sentinel entries with zero address.
+     * Opens, validates, and mmaps the file of every covering column the given
+     * partition holds rows of, populating the {@code o3Seal*} scratch lists that
+     * will be passed to {@code indexer.configureCovering(...)}. Tombstoned slots
+     * (covCol &lt; 0) get sentinel entries with zero address. A column without
+     * rows in the partition keeps a zero address as well: it may have no file
+     * there, and the index writer reads NULL for an address of zero.
      * <p>
      * The path object must already be positioned at the partition directory
      * up to {@code pathLen}; the helper only trims back to that length.
@@ -13744,10 +13821,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
      *
      * @param coveringCols       cover column indices; entries &lt; 0 are tombstones
      * @param partitionTimestamp partition this seal targets
+     * @param partitionRowCount  rows of the partition, file rows of a composite one
      * @param pathLen            length to trim {@code path} to before resolving each cover file
      * @param coverCount         length of the covering set
      */
-    private void mapCoveringColumnsForSeal(IntList coveringCols, long partitionTimestamp, int pathLen, int coverCount) {
+    private void mapCoveringColumnsForSeal(IntList coveringCols, long partitionTimestamp, long partitionRowCount, int pathLen, int coverCount) {
         o3SealAddrs.setPos(coverCount);
         o3SealAuxAddrs.setPos(coverCount);
         o3SealAuxMappedSizes.setPos(coverCount);
@@ -13775,6 +13853,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             o3SealTops.setQuick(c, columnVersionWriter.getColumnTopQuick(partitionTimestamp, covCol));
             long covColNameTxn = columnVersionWriter.getColumnNameTxn(partitionTimestamp, covCol);
             o3SealNameTxns.setQuick(c, covColNameTxn);
+            if (PostingIndexUtils.coveredColumnTop(columnVersionWriter.getColumnTop(partitionTimestamp, covCol)) >= partitionRowCount) {
+                continue;
+            }
             LPSZ colFile = TableUtils.dFile(path.trimTo(pathLen), metadata.getColumnName(covCol), covColNameTxn);
             long fd = ff.openRO(colFile);
             if (fd < 0) {
@@ -18730,7 +18811,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                     path.trimTo(coveringPathLen);
                     int coverCount = coveringCols.size();
                     try {
-                        mapCoveringColumnsForSeal(coveringCols, lastPartitionTimestamp, coveringPathLen, coverCount);
+                        mapCoveringColumnsForSeal(coveringCols, lastPartitionTimestamp, txWriter.getTransientRowCount(), coveringPathLen, coverCount);
                         // configureFollowerAndWriter would close+reopen the
                         // writer, dropping pending entries from
                         // updateIndexesParallel. configureCovering wires the
@@ -19356,6 +19437,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             attachIndexBuilder.of(Utf8String.EMPTY);
         }
 
+        attachIndexBuilder.setCommitMode(getFlushCommitMode());
         attachIndexBuilder.reindexColumn(
                 ff,
                 attachColumnVersionReader,
@@ -20296,6 +20378,29 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         } finally {
             partitionDir.trimTo(supersededParquetIndexDirLen);
             supersededParquetIndexDir = null;
+        }
+    }
+
+    private void removeSupersededPostingFiles(CharSequence columnName, int columnIndex, byte indexType) {
+        if (!IndexType.isPosting(indexType)) {
+            return;
+        }
+        if (!PartitionBy.isPartitioned(partitionBy)) {
+            final long timestamp = txWriter.getLastPartitionTimestamp();
+            removeSupersededPostingFilesInPartition(columnName, columnIndex, timestamp, txWriter.getPartitionNameTxnByPartitionTimestamp(timestamp));
+            return;
+        }
+        for (int i = 0, n = txWriter.getPartitionCount(); i < n; i++) {
+            removeSupersededPostingFilesInPartition(columnName, columnIndex, txWriter.getPartitionTimestampByIndex(i), txWriter.getPartitionNameTxn(i));
+        }
+    }
+
+    private void removeSupersededPostingFilesInPartition(CharSequence columnName, int columnIndex, long partitionTimestamp, long partitionNameTxn) {
+        try {
+            setPathForNativePartition(path.trimTo(pathSize), timestampType, partitionBy, partitionTimestamp, partitionNameTxn);
+            postingSupersededFileRemover.remove(ff, path, path.size(), columnName, columnVersionWriter.getColumnNameTxn(partitionTimestamp, columnIndex));
+        } finally {
+            path.trimTo(pathSize);
         }
     }
 
@@ -21617,7 +21722,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                     int coverCount = coveringCols.size();
 
                     try {
-                        mapCoveringColumnsForSeal(coveringCols, partitionTimestamp, plen, coverCount);
+                        mapCoveringColumnsForSeal(coveringCols, partitionTimestamp, partitionSize, plen, coverCount);
 
                         indexer.configureFollowerAndWriter(
                                 path.trimTo(plen), colName, colNameTxn,
@@ -24075,6 +24180,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                     // create index in last partition
                     indexLastPartition(indexer, columnName, columnNameTxn, columnIndex, indexValueBlockSize, indexType);
                 }
+                removeSupersededPostingFiles(columnName, columnIndex, indexType);
             } finally {
                 path.trimTo(pathSize);
             }
@@ -24421,30 +24527,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
 
     void closeActivePartition(long size) {
         closeActivePartition(size, false);
-    }
-
-    // Routes a parquet index rebuild's seal-purges into the same deferred path
-    // the native reseal uses, so the post-commit publishDeferredPostingSealPurges
-    // and the scoreboard-gated PostingSealPurgeJob reclaim the superseded .pv when
-    // no reader is pinned in its [from, to) txn window. Unlike the native reseal,
-    // updateParquetIndexes runs on parallel O3 workers and frees its pooled writer
-    // before the commit -- without this its outbox is discarded by close().
-    // publishPendingPurges only touches the thread-safe global queue and the
-    // writer's own outbox (lock-free); drainPendingFuturePurges mutates the shared
-    // deferredPostingSealPurges list and task pool under parquetSealPurgeLock -- the
-    // same lock every writer-side list/pool access now also takes.
-    void deferParquetPostingSealPurges(IndexWriter writer, long currentTableTxn) {
-        writer.publishPendingPurges(messageBus, tableToken, partitionBy, timestampType, currentTableTxn);
-        synchronized (parquetSealPurgeLock) {
-            writer.drainPendingFuturePurges(
-                    deferredPostingSealPurges,
-                    getDeferredPostingSealPurgeTaskPool(),
-                    tableToken,
-                    partitionBy,
-                    timestampType,
-                    currentTableTxn
-            );
-        }
     }
 
     long getColumnTop(int columnIndex) {

@@ -27,9 +27,10 @@ package io.questdb.test.cairo.lv;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.lv.LiveViewCheckpointLayout;
 import io.questdb.cairo.lv.LiveViewCheckpointSuperblock;
+import io.questdb.cairo.lv.LiveViewCheckpointTimelineStoreReader;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
@@ -85,11 +86,11 @@ public class LiveViewCheckpointReleaseExtremaCompatTest extends AbstractLiveView
     // A valid view holding correct rows is the ending of both a decode-path fallback and the
     // upgrade rebuild, so the state a case can read afterwards does not say which one ran. The
     // log and the route do.
-    private static final LogCapture capture = new LogCapture();
+    private static final LiveViewEventRecorder events = new LiveViewEventRecorder();
 
     @After
     public void resetClock() {
-        capture.stop();
+        events.stop();
         setCurrentMicros(-1);
     }
 
@@ -99,7 +100,7 @@ public class LiveViewCheckpointReleaseExtremaCompatTest extends AbstractLiveView
         // seals a boundary of its own rather than waiting for a row budget to fill.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
         setCurrentMicros(2 * FIXTURE_END_MICROS);
-        capture.start();
+        events.start();
     }
 
     @Test
@@ -125,12 +126,11 @@ public class LiveViewCheckpointReleaseExtremaCompatTest extends AbstractLiveView
             // The route that ran, and - the point of the case - the decode path that did not. The
             // function directory is never opened, so the identity mismatch the state-version bump
             // creates is never reached.
-            capture.drain();
-            capture.assertLogged("live view checkpoint timeline was written by an older format, rebuilding from base");
-            capture.assertLogged("live view restart rebuilding from applied base [view=" + VIEW_NAME + ", cause=timeline format upgrade");
-            capture.assertNotLogged("could not restore live view from checkpoint timeline, rebuilding derived state");
-            capture.assertNotLogged("root is missing a compiled function");
-            capture.assertNotLogged("could not write live view head checkpoint");
+            events.assertLogged(LiveViewEvent.STARTUP_TIMELINE_OLDER_FORMAT_REBUILDING);
+            events.assertLogged(LiveViewEvent.RESTART_REBUILD, "[view=" + VIEW_NAME + ", cause=timeline format upgrade");
+            events.assertNotLogged(LiveViewEvent.TIMELINE_RESTORE_FAILED);
+            events.assertNotLogged(LiveViewCheckpointTimelineStoreReader.MISSING_FUNCTION_MESSAGE);
+            events.assertNotLogged(LiveViewEvent.HEAD_CHECKPOINT_WRITE_FAILED);
             assertUpgradeRebuilt(VIEW_NAME);
             Assert.assertEquals(1, instance.getCheckpointRebuildAttempts());
             Assert.assertEquals("the rebuild retires the released directory once", 1, instance.getCheckpointTimelineResets());
@@ -146,11 +146,10 @@ public class LiveViewCheckpointReleaseExtremaCompatTest extends AbstractLiveView
 
             // And the next restart restores from that seal rather than rebuilding again: the cost
             // is paid once, on the first start after the upgrade.
-            capture.start();
+            events.start();
             restartCycle();
             assertRestoredFromTimeline(VIEW_NAME);
-            capture.drain();
-            capture.assertNotLogged("live view restart rebuilding from applied base");
+            events.assertNotLogged(LiveViewEvent.RESTART_REBUILD);
             assertViewMatchesRecompute("after a restart off the rebuilt view's own seal");
         });
     }
@@ -185,11 +184,10 @@ public class LiveViewCheckpointReleaseExtremaCompatTest extends AbstractLiveView
 
             // And the ladder it seals is this build's, so the next restart restores rather than
             // recomputing.
-            capture.start();
+            events.start();
             restartCycle();
             assertRestoredFromTimeline(VIEW_NAME);
-            capture.drain();
-            capture.assertNotLogged("live view restart rebuilding from applied base");
+            events.assertNotLogged(LiveViewEvent.RESTART_REBUILD);
             assertViewMatchesRecompute("after a restart off the re-created view's own seal");
         });
     }

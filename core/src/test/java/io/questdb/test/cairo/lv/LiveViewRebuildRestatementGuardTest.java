@@ -26,8 +26,8 @@ package io.questdb.test.cairo.lv;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
-import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
@@ -40,6 +40,7 @@ import io.questdb.cairo.lv.LiveViewCheckpointRepairMarker;
 import io.questdb.cairo.lv.LiveViewCheckpointRepairPlan;
 import io.questdb.cairo.lv.LiveViewCheckpointRepairRoute;
 import io.questdb.cairo.lv.LiveViewCheckpointRepairSession;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRebuildRestatementGuard;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
@@ -47,7 +48,6 @@ import io.questdb.cairo.lv.LiveViewState;
 import io.questdb.cairo.lv.LiveViewStateReader;
 import io.questdb.cairo.lv.LiveViewWindow;
 import io.questdb.cairo.pool.AbstractMultiTenantPool;
-import io.questdb.cairo.pool.PoolListener;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCMARW;
 import io.questdb.cairo.wal.WalPurgeJob;
@@ -58,16 +58,13 @@ import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
-import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
-import io.questdb.std.QuietCloseable;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.std.TestFilesFacadeImpl;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
 import org.junit.After;
@@ -128,9 +125,6 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             2026-01-03T09:00:00.000000Z\tacct-1\t16.0\t1
             2026-01-03T09:10:00.000000Z\tacct-2\t32.0\t1
             """;
-    // The line an out-of-order repair logs when the restore of the root it resumes from fails on
-    // a fault a retry may get past, and the repair hands the fault to the flush-retry accounting.
-    private static final String ANCHOR_RESTORE_RETRY_LINE = "could not restore live view O3 resume anchor, retrying [view=lv, ";
     // What the view holds once the late day-two row the parked-repair cases commit has been
     // repaired in. The correction re-accumulates day two alone - ANCHOR DAILY resets acct-1
     // at midnight - so the rows are the same whether or not the base still holds its oldest
@@ -334,18 +328,9 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
     // own: EACCES on Linux and macOS, a timeline file the process can no longer open for writing.
     // It is an OS error other than a missing file, so it reads as one a retry may get past.
     private static final int PERSISTENT_ERRNO = 13;
-    // The line a recovery logs when the guard refused the rebuild behind a restore that failed on
-    // an error naming no cause, and the recovery retries the restore instead of stopping the view.
-    // The recovery's cause follows it.
-    private static final String REFUSED_RESTORE_RETRY_LINE = "live view restore failed and its rebuild would drop rows "
-            + "the view retains, retrying the restore [view=lv, cause=";
     // The restart's own door into the whole-view rebuild, as its log lines name it. A recovery
     // whose restore kept failing until the flush-retry budget ran out names the same one.
     private static final String RESTART_RESTORE_CAUSE = "timeline restore failed";
-    // The line handleRefreshFailure logs when the flush-retry budget runs out on a restore that
-    // failed on a fault a retry may get past, and the view takes the rebuild instead.
-    private static final String RESTORE_RETRIES_EXHAUSTED_LINE = "live view refresh budget exhausted retrying a failed restore, "
-            + "rebuilding from the applied base [view=lv, retryCount=";
     // The errno a restore's failed timeline open reports in the cases whose fault a retry gets
     // past: EMFILE on Linux and macOS. Any OS error other than a missing file reads the same.
     private static final int TRANSIENT_ERRNO = 24;
@@ -364,11 +349,11 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             LiveViewCheckpointLayout.TIMELINE_FILE_NAME
     );
     private static final String VIEW_ROWS_QUERY = "SELECT created_at, account_id, cumulative_sum, cumulative_count FROM lv";
-    private static final LogCapture capture = new LogCapture();
+    private static final LiveViewEventRecorder events = new LiveViewEventRecorder();
 
     @After
     public void resetClock() {
-        capture.stop();
+        events.stop();
         setCurrentMicros(-1);
     }
 
@@ -378,7 +363,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
         // ladder rather than a single root.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
         setCurrentMicros(0);
-        capture.start();
+        events.start();
     }
 
     @Test
@@ -413,11 +398,9 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                 guard = job.rebuildRestatementGuardForTest();
             }
 
-            capture.drain();
-            capture.assertLogged("live view cannot restore its runtime from the checkpoint timeline, rebuilding from the applied base "
-                    + "[view=lv, cause=base table metadata change, reason=prefix preservation repair marker present]");
-            capture.assertLogged("live view rebuild from the applied base refused, it would drop rows the view retains");
-            capture.assertNotLogged("live view recomputed window state from applied base");
+            events.assertLogged(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING, "[view=lv, cause=base table metadata change, reason=prefix preservation repair marker present]");
+            events.assertLogged(LiveViewEvent.REBUILD_REFUSED);
+            events.assertNotLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED);
             final LiveViewInstance instance = instance("lv");
             assertRebuildBlocked(instance, "base table metadata change");
             Assert.assertEquals(0, instance.getCheckpointRuntimeRestores());
@@ -472,10 +455,9 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                 guard = job.rebuildRestatementGuardForTest();
             }
 
-            capture.drain();
-            capture.assertLogged("live view restored its runtime from the checkpoint timeline [view=lv, cause=base table metadata change");
-            capture.assertNotLogged("live view rebuild from the applied base refused");
-            capture.assertNotLogged("live view recomputed window state from applied base");
+            events.assertLogged(LiveViewEvent.RUNTIME_RESTORED, "[view=lv, cause=base table metadata change");
+            events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
+            events.assertNotLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED);
             Assert.assertEquals(
                     "no whole-view rebuild may have been asked for",
                     LiveViewRebuildRestatementGuard.ABSTAIN_NOT_EVALUATED,
@@ -515,9 +497,8 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
 
             final LiveViewRebuildRestatementGuard guard = restart();
 
-            capture.drain();
-            capture.assertLogged("live view rebuild from the applied base refused, it would drop rows the view retains");
-            capture.assertNotLogged("live view re-derived from the applied base after base WAL loss");
+            events.assertLogged(LiveViewEvent.REBUILD_REFUSED);
+            events.assertNotLogged(LiveViewEvent.REDERIVED_AFTER_WAL_LOSS, LiveViewEvent.REDERIVED_AFTER_WAL_LOSS_AND_METADATA_CHANGE);
             final LiveViewInstance instance = instance("lv");
             // The re-derive is the last step before a durable invalidation. A refusal is not a
             // failure, so the view stops without being invalidated, and the restart the operator
@@ -571,11 +552,10 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                 guard = job.rebuildRestatementGuardForTest();
             }
 
-            capture.drain();
-            capture.assertLogged("live view rebuild from the applied base refused, it would drop rows the view retains");
-            capture.assertNotLogged("live view re-derived from the applied base after base WAL loss");
-            capture.assertNotLogged("live view rebuild from the applied base runs without the restatement guard");
-            capture.assertNotLogged("live view rebuild from the applied base waits for the base table");
+            events.assertLogged(LiveViewEvent.REBUILD_REFUSED);
+            events.assertNotLogged(LiveViewEvent.REDERIVED_AFTER_WAL_LOSS, LiveViewEvent.REDERIVED_AFTER_WAL_LOSS_AND_METADATA_CHANGE);
+            events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
+            events.assertNotLogged(LiveViewEvent.REBUILD_WAITS_FOR_BASE_APPLY);
             assertRebuildBlocked(instance, "base WAL segment missing");
             Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_NONE, guard.getAbstention());
             Assert.assertEquals(LiveViewRebuildRestatementGuard.VERDICT_HISTORY_FLOOR, guard.getVerdict());
@@ -640,8 +620,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                 isWork = job.run();
             }
 
-            capture.drain();
-            capture.assertLogged("live view rebuild from the applied base refused, it would drop rows the view retains");
+            events.assertLogged(LiveViewEvent.REBUILD_REFUSED);
             // The peer turn ran inside the window: nothing else fails the drain for the last time.
             assertRebuildBlocked(instance, "base WAL segment missing");
             Assert.assertEquals(processedBefore, instance.getLastProcessedSeqTxn());
@@ -698,8 +677,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             Assert.assertEquals(6, guard.getReproducedRows());
             assertNoRefreshFaults("lv");
             assertViewRows(ALL_ROWS);
-            capture.drain();
-            capture.assertNotLogged("live view rebuild from the applied base refused");
+            events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
         });
     }
 
@@ -740,8 +718,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                 );
             }
             assertNoRefreshFaults("lv");
-            capture.drain();
-            capture.assertNotLogged("live view O3 head-miss replay completed");
+            events.assertNotLogged(LiveViewEvent.O3_HEAD_MISS_REPLAY_COMPLETED);
         });
     }
 
@@ -785,10 +762,9 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                 );
             }
             assertNoRefreshFaults("lv");
-            capture.drain();
-            capture.assertNotLogged("live view O3 head-miss replay completed");
-            capture.assertNotLogged("live view rebuild from the applied base runs without the restatement guard");
-            capture.assertNotLogged(ROW_SHORTFALL_STAND_DOWN_LINE);
+            events.assertNotLogged(LiveViewEvent.O3_HEAD_MISS_REPLAY_COMPLETED);
+            events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
+            events.assertNotLogged(LiveViewEvent.REBUILD_PARTIALLY_GUARDED);
 
             // The next restart asks the same question and gets the same answer.
             shutdown();
@@ -841,8 +817,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                 );
             }
             assertNoRefreshFaults("lv");
-            capture.drain();
-            capture.assertNotLogged("live view O3 head-miss replay completed");
+            events.assertNotLogged(LiveViewEvent.O3_HEAD_MISS_REPLAY_COMPLETED);
         });
     }
 
@@ -895,10 +870,9 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             isArmed.set(true);
             parkRepairAndRestart(false);
             Assert.assertFalse("the descriptor fault must have fired", isArmed.get());
-            capture.drain();
-            capture.assertLogged("live view checkpoint timeline repair capture unavailable, truncating instead [view=lv");
-            capture.assertLogged("live view O3 repair yielded on its turn budget [view=lv");
-            capture.assertNotLogged("live view rebuild from the applied base refused");
+            events.assertLogged(LiveViewEvent.REPAIR_CAPTURE_UNAVAILABLE, "[view=lv");
+            events.assertLogged(LiveViewEvent.O3_REPAIR_YIELDED, "[view=lv");
+            events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
         });
     }
 
@@ -908,6 +882,183 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             seedSixRows("");
             dropPartitionAndRefresh("2026-01-01");
             parkTruncatingRepairAndRestart(false);
+        });
+    }
+
+    @Test
+    public void testALocalizedNoPrefixRepairsReplacementCommitFaultRestoresInPlaceOverALostMiddleDay() throws Exception {
+        // An EOF localized repair holding no capture whose output floor sits below every root has
+        // no prefix to keep and replays through the primary runtime (dirtying window state). It
+        // writes a pre-commit repair marker with the view's current seqTxn and defers retiring the
+        // timeline until after the replacement commit lands. A commit fault therefore leaves the
+        // timeline untouched and the marker stale under the unchanged seqTxn, so in-place recovery
+        // restores the runtime from the timeline instead of stranding the view in REBUILD_BLOCKED
+        // over the lost middle day.
+        final ReplacementCommitFault fault = new ReplacementCommitFault();
+        assertMemoryLeak(fault, () -> {
+            execute("CREATE TABLE tx (created_at TIMESTAMP, account_id SYMBOL, amount DOUBLE) "
+                    + "TIMESTAMP(created_at) PARTITION BY DAY WAL");
+            execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM '2025-12-25T00:00:00.000000Z' AS "
+                    + "SELECT created_at, account_id, sum(amount) OVER w AS cumulative_sum, "
+                    + "count(account_id) OVER w AS cumulative_count "
+                    + "FROM tx WINDOW w AS (PARTITION BY account_id ORDER BY created_at "
+                    + "RANGE BETWEEN 3 DAY PRECEDING AND CURRENT ROW)");
+            final String[] rows = {
+                    "'2026-01-01T09:00:00.000000Z', 'acct-1', 1.0",
+                    "'2026-01-01T09:10:00.000000Z', 'acct-2', 2.0",
+                    "'2026-01-02T09:00:00.000000Z', 'acct-1', 4.0",
+                    "'2026-01-02T09:10:00.000000Z', 'acct-1', 8.0",
+                    "'2026-01-03T09:00:00.000000Z', 'acct-1', 16.0",
+                    "'2026-01-03T09:10:00.000000Z', 'acct-2', 32.0"
+            };
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveSeedToCompletion(job, "lv");
+                for (String row : rows) {
+                    execute("INSERT INTO tx (created_at, account_id, amount) VALUES (" + row + ")");
+                    drainWalQueue();
+                    driveRefreshToQuiescence(job);
+                }
+            }
+            Assert.assertEquals("one boundary per commit", 6, countSealedBoundaries("lv"));
+            execute("ALTER TABLE tx DROP PARTITION LIST '2026-01-02'");
+            drainWalQueue();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+            }
+            setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_MAX_CHAINED_BOUNDARIES, 0);
+            final LiveViewInstance instance = instance("lv");
+            final TableToken lvToken = instance.getLiveViewToken();
+            final long processedBefore = instance.getLastProcessedSeqTxn();
+            final long generationBefore = newestGeneration(instance);
+            final long lvSeqTxnBefore = engine.getTableSequencerAPI().lastTxn(lvToken);
+            // With RANGE 3 DAY and START FROM 2025-12-25: L=2025-12-29T08:55 > START FROM,
+            // R=2026-01-01T08:55 < first root (09:00), and H=2026-01-04T08:55 > frontier
+            // (2026-01-03T09:10), so the repair is EOF localized and replays through the primary
+            // runtime while the dropped middle day keeps the restatement guard armed.
+            execute("INSERT INTO tx (created_at, account_id, amount) VALUES ('2026-01-01T08:55:00.000000Z', 'acct-1', 64.0)");
+            drainWalQueue();
+            final String expectedRowsAfterRepair = """
+                    created_at\taccount_id\tcumulative_sum\tcumulative_count
+                    2026-01-01T08:55:00.000000Z\tacct-1\t64.0\t1
+                    2026-01-01T09:00:00.000000Z\tacct-1\t65.0\t2
+                    2026-01-01T09:10:00.000000Z\tacct-2\t2.0\t1
+                    2026-01-03T09:00:00.000000Z\tacct-1\t81.0\t3
+                    2026-01-03T09:10:00.000000Z\tacct-2\t34.0\t2
+                    """;
+            final boolean[] isMarkerOnDiskAtFault = {false};
+            final long[] generationAtFault = {Numbers.LONG_NULL};
+            final long[] lvSeqTxnAtFault = {Numbers.LONG_NULL};
+            try (Path checkpoints = checkpointsDir(instance).slash()) {
+                final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+                fault.arm(() -> {
+                    isMarkerOnDiskAtFault[0] = LiveViewCheckpointRepairMarker.exists(ff, checkpoints);
+                    generationAtFault[0] = newestGeneration(instance);
+                    lvSeqTxnAtFault[0] = engine.getTableSequencerAPI().lastTxn(lvToken);
+                });
+                CairoEngine.setRoleSwitchMintObserver(fault::onMint);
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveRefreshToQuiescence(job);
+                } finally {
+                    CairoEngine.setRoleSwitchMintObserver(null);
+                }
+                Assert.assertTrue("the localized no-prefix repair must reach its marker-guarded commit", fault.hasFired());
+                Assert.assertTrue("the marker must be durable ahead of the commit", isMarkerOnDiskAtFault[0]);
+                Assert.assertEquals("nothing may publish or retire ahead of the commit", generationBefore, generationAtFault[0]);
+                Assert.assertEquals("the fault must land ahead of the commit", lvSeqTxnBefore, lvSeqTxnAtFault[0]);
+                Assert.assertFalse("the view must keep refreshing", instance.isCheckpointRecoveryBlocked());
+                events.assertLogged(LiveViewEvent.RUNTIME_RESTORED, "[view=lv, cause=" + MID_DRAIN_CAUSE);
+                events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
+                events.assertLogged(LiveViewEvent.O3_HEAD_MISS_SPLICE_DECLINED, "[view=lv");
+                events.assertLogged("localized=true");
+                events.assertLogged("runtimeStatePreserved=false");
+                Assert.assertEquals(1, instance.getCheckpointRuntimeRestores());
+                Assert.assertEquals("the commit fault is the one fault", 1, instance.getRefreshFaultCount());
+                Assert.assertEquals("the retry must consume the correction", processedBefore + 1, instance.getLastProcessedSeqTxn());
+                Assert.assertFalse("the completed repair owes no marker", LiveViewCheckpointRepairMarker.exists(ff, checkpoints));
+                assertViewRows(expectedRowsAfterRepair);
+                shutdown();
+            }
+
+            restart();
+            assertRestoredFromTimeline("lv");
+            final LiveViewInstance restored = instance("lv");
+            Assert.assertFalse("the view must keep refreshing", restored.isCheckpointRecoveryBlocked());
+            Assert.assertEquals("the correction must stay consumed", processedBefore + 1, restored.getLastProcessedSeqTxn());
+            assertViewRows(expectedRowsAfterRepair);
+            assertNoRefreshFaults("lv");
+        });
+    }
+
+    @Test
+    public void testACrashAtALocalizedNoPrefixRepairsReplacementCommitRestoresOverALostMiddleDay() throws Exception {
+        // Same no-prefix localized window across a restart: the crash lands after the pre-commit
+        // marker is durable and before the replacement commit lands. Restart reads the marker as
+        // stale under the unchanged seqTxn, clears it, restores from the timeline, and retries the
+        // localized repair cleanly without losing the dropped middle day.
+        final ReplacementCommitFault fault = new ReplacementCommitFault();
+        assertMemoryLeak(fault, () -> failLocalizedNoPrefixReplacementCommitOverALostMiddleDay(fault));
+    }
+
+    @Test
+    public void testACrashBetweenALocalizedNoPrefixRepairsCommitAndItsRetireRebuildsBehindTheMarker() throws Exception {
+        // The post-commit side of the deferred retire on a localized repair with no surviving
+        // prefix: once the replacement commits, the view's WAL moves past the marker's recorded
+        // seqTxn while the timeline still stands on disk. A crash before the post-commit retire
+        // must leave the marker live so restart refuses to restore the stale roots.
+        final RetireAfterCommitWitness witness = new RetireAfterCommitWitness();
+        assertMemoryLeak(witness, () -> {
+            seedSixRows("");
+            setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_MAX_CHAINED_BOUNDARIES, 0);
+            final LiveViewInstance instance = instance("lv");
+            final TableToken lvToken = instance.getLiveViewToken();
+            final long generationBefore = newestGeneration(instance);
+            final long lvSeqTxnBefore = engine.getTableSequencerAPI().lastTxn(lvToken);
+            execute("INSERT INTO tx (created_at, account_id, amount) VALUES ('2026-01-01T08:55:00.000000Z', 'acct-1', 64.0)");
+            drainWalQueue();
+            final boolean[] isMarkerOnDiskAtCrash = {false};
+            final long[] generationAtCrash = {Numbers.LONG_NULL};
+            final long[] lvSeqTxnAtCrash = {Numbers.LONG_NULL};
+            try (
+                    Path crashImage = new Path().of(engine.getConfiguration().getDbRoot()).concat(CRASH_IMAGE_DIR_NAME).slash();
+                    Path checkpoints = checkpointsDir(instance).slash()
+            ) {
+                final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+                witness.arm(() -> {
+                    isMarkerOnDiskAtCrash[0] = LiveViewCheckpointRepairMarker.exists(ff, checkpoints);
+                    generationAtCrash[0] = newestGeneration(instance);
+                    lvSeqTxnAtCrash[0] = engine.getTableSequencerAPI().lastTxn(lvToken);
+                    TestUtils.copyDirectory(checkpoints, crashImage, engine.getConfiguration().getMkDirMode());
+                });
+                CairoEngine.setRoleSwitchMintObserver(witness::onMint);
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveRefreshToQuiescence(job);
+                } finally {
+                    CairoEngine.setRoleSwitchMintObserver(null);
+                }
+                Assert.assertTrue("the deferred retire must run after the replacement commit", witness.hasFired());
+                Assert.assertTrue("the pre-commit marker must still stand ahead of the retire", isMarkerOnDiskAtCrash[0]);
+                Assert.assertEquals("the timeline must stand at its pre-repair generation until retired", generationBefore, generationAtCrash[0]);
+                Assert.assertTrue("the replacement commit must have landed before the retire", lvSeqTxnAtCrash[0] > lvSeqTxnBefore);
+                shutdown();
+                Assert.assertTrue(ff.rmdir(checkpoints));
+                TestUtils.copyDirectory(crashImage, checkpoints, engine.getConfiguration().getMkDirMode());
+                Assert.assertTrue(ff.rmdir(crashImage));
+            }
+            restart();
+            events.assertLogged(LiveViewEvent.RESTART_REBUILD, "[view=lv, cause=prefix preservation repair marker present");
+            assertRebuiltFromAppliedBase("lv");
+            final LiveViewInstance restored = instance("lv");
+            Assert.assertFalse(restored.isCheckpointRecoveryBlocked());
+            assertViewRows("""
+                    created_at\taccount_id\tcumulative_sum\tcumulative_count
+                    2026-01-01T08:55:00.000000Z\tacct-1\t64.0\t1
+                    2026-01-01T09:00:00.000000Z\tacct-1\t65.0\t2
+                    2026-01-01T09:10:00.000000Z\tacct-2\t2.0\t1
+                    2026-01-02T09:00:00.000000Z\tacct-1\t4.0\t1
+                    2026-01-02T09:10:00.000000Z\tacct-1\t12.0\t2
+                    2026-01-03T09:00:00.000000Z\tacct-1\t16.0\t1
+                    2026-01-03T09:10:00.000000Z\tacct-2\t32.0\t1
+                    """);
         });
     }
 
@@ -953,10 +1104,8 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             Assert.assertEquals("the truncate publishes ahead of the commit", generationBefore + 1, generationAtFault[0]);
             Assert.assertEquals("the marker records the seqTxn the commit follows", lvSeqTxnBefore, recordedLvSeqTxn[0]);
             Assert.assertEquals("the failed commit must not land", lvSeqTxnBefore, engine.getTableSequencerAPI().lastTxn(lvToken));
-            capture.drain();
-            capture.assertLogged("live view O3 head miss declined the checkpoint splice, truncating instead [view=lv");
-            capture.assertLogged("live view cannot restore its runtime from the checkpoint timeline, rebuilding from the applied base "
-                    + "[view=lv, cause=mid-drain refresh failure, reason=prefix preservation repair marker present]");
+            events.assertLogged(LiveViewEvent.O3_HEAD_MISS_SPLICE_DECLINED, "[view=lv");
+            events.assertLogged(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING, "[view=lv, cause=mid-drain refresh failure, reason=prefix preservation repair marker present]");
             assertRebuildBlocked(instance, MID_DRAIN_CAUSE);
             Assert.assertEquals(processedBefore, instance.getLastProcessedSeqTxn());
             assertViewRows(ALL_ROWS);
@@ -1006,11 +1155,10 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                         LiveViewCheckpointRepairMarker.exists(ff, checkpoints)
                 );
             }
-            capture.drain();
-            capture.assertLogged("live view O3 head miss declined the checkpoint splice, truncating instead [view=lv");
-            capture.assertLogged("live view O3 repair yielded on its turn budget [view=lv");
+            events.assertLogged(LiveViewEvent.O3_HEAD_MISS_SPLICE_DECLINED, "[view=lv");
+            events.assertLogged(LiveViewEvent.O3_REPAIR_YIELDED, "[view=lv");
             Assert.assertEquals("the resumed turn must consume the correction", processedBefore + 1, instance.getLastProcessedSeqTxn());
-            Assert.assertEquals("no capture, no splice", 0, instance.getCheckpointRepairRootsVersioned());
+            Assert.assertEquals("no events, no splice", 0, instance.getCheckpointRepairRootsVersioned());
             assertViewRows(CORRECTED_ROWS);
             assertNoRefreshFaults("lv");
             // The truncate kept the three roots below the correction and dropped the three at or
@@ -1079,10 +1227,9 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                         Assert.assertNull("the repair must have no isolated runtime to replay through", parked.getRepairRuntime());
                     }
             );
-            capture.drain();
-            capture.assertLogged("live view O3 head miss declined the checkpoint splice, truncating instead [view=lv");
-            capture.assertLogged("live view O3 repair yielded on its turn budget [view=lv");
-            capture.assertNotLogged("live view rebuild from the applied base refused");
+            events.assertLogged(LiveViewEvent.O3_HEAD_MISS_SPLICE_DECLINED, "[view=lv");
+            events.assertLogged(LiveViewEvent.O3_REPAIR_YIELDED, "[view=lv");
+            events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
         });
     }
 
@@ -1103,12 +1250,11 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                 Assert.assertFalse("the repair must reach the end of the base", plan.isRuntimeStatePreserved());
                 Assert.assertTrue("the repair must replay through the primary runtime", parked.isWindowStateDirty());
             });
-            capture.drain();
-            capture.assertLogged("resumeFromAnchor=false");
-            capture.assertLogged("live view O3 head miss declined the checkpoint splice, truncating instead [view=lv");
-            capture.assertLogged("live view O3 repair yielded on its turn budget [view=lv");
-            capture.assertNotLogged("live view segment repair [view=lv");
-            capture.assertNotLogged("live view rebuild from the applied base refused");
+            events.assertLogged(LiveViewEvent.O3_REPLAY, "resumeFromAnchor=false");
+            events.assertLogged(LiveViewEvent.O3_HEAD_MISS_SPLICE_DECLINED, "[view=lv");
+            events.assertLogged(LiveViewEvent.O3_REPAIR_YIELDED, "[view=lv");
+            events.assertNotLogged(LiveViewEvent.SEGMENT_REPAIR);
+            events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
         });
     }
 
@@ -1177,8 +1323,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                 Assert.assertEquals(2, window.getCheckpointLastFreezeKeyCount());
                 assertNoRefreshFaults("lv");
             }
-            capture.drain();
-            capture.assertLogged("live view O3 resume declined the checkpoint chain, truncating instead [view=lv");
+            events.assertLogged(LiveViewEvent.O3_RESUME_CHAIN_DECLINED, "[view=lv");
             final String expectedRows = """
                     created_at\taccount_id\tcumulative_sum\tcumulative_count
                     2026-01-01T09:00:00.000000Z\tacct-1\t1.0\t1
@@ -1272,12 +1417,11 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             }
 
             Assert.assertFalse("the view must keep refreshing", instance.isCheckpointRecoveryBlocked());
-            capture.drain();
-            capture.assertLogged("resumeFromAnchor=false");
-            capture.assertLogged("live view restored its runtime from the checkpoint timeline [view=lv, cause=base table metadata change");
-            capture.assertLogged("live view O3 head-miss replay completed [view=lv");
-            capture.assertLogged("localized=false");
-            capture.assertNotLogged("live view rebuild from the applied base refused");
+            events.assertLogged(LiveViewEvent.O3_REPLAY, "resumeFromAnchor=false");
+            events.assertLogged(LiveViewEvent.RUNTIME_RESTORED, "[view=lv, cause=base table metadata change");
+            events.assertLogged(LiveViewEvent.O3_HEAD_MISS_REPLAY_COMPLETED, "[view=lv");
+            events.assertLogged("localized=false");
+            events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
             Assert.assertEquals(1, instance.getCheckpointRuntimeRestores());
             Assert.assertEquals("the drift is the one fault", 1, instance.getRefreshFaultCount());
             Assert.assertEquals("the retry must consume the correction", processedBefore + 1, instance.getLastProcessedSeqTxn());
@@ -1298,7 +1442,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
         // has emitted day two when its read of day three fails. The wipe left the runtime dirty,
         // so the mid-drain recovery restores it in place, from the timeline the replay had not
         // moved anything under yet.
-        final BasePartitionReadFault fault = new BasePartitionReadFault();
+        final LiveViewBasePartitionReadFault fault = new LiveViewBasePartitionReadFault();
         assertMemoryLeak(fault, () -> {
             seedUnlocalizedView();
             dropPartitionAndRefresh("2026-01-01", UNLOCALIZED_ROWS);
@@ -1307,9 +1451,403 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                     "INSERT INTO tx (created_at, account_id, amount) VALUES ('2026-01-02T09:05:00.000000Z', 'acct-1', 64.0)",
                     UNLOCALIZED_CORRECTED_ROWS
             );
-            capture.assertLogged("live view O3 head-miss replay completed [view=lv");
-            capture.assertLogged("localized=false");
+            events.assertLogged(LiveViewEvent.O3_HEAD_MISS_REPLAY_COMPLETED, "[view=lv");
+            events.assertLogged("localized=false");
         });
+    }
+
+    @Test
+    public void testAnUnlocalizedRepairOverACompleteBaseReportsNoLostRows() throws Exception {
+        // The base removed nothing, so the rebuild from the view's boundary recomputes every row from
+        // the rows it came from, and the repair reports no lost rows.
+        assertMemoryLeak(() -> {
+            seedUnlocalizedView();
+            repairUnlocalizedView("INSERT INTO tx (created_at, account_id, amount) VALUES ('2026-01-02T09:05:00.000000Z', 'acct-1', 64.0)");
+            assertUnlocalizedViewMatchesItsSelectOverTheBase();
+            events.assertNotLogged(LiveViewEvent.O3_REPAIR_RECOMPUTED_OVER_LOST_ROWS);
+            assertLostRowsRebuilds(0);
+            assertNoRefreshFaults("lv");
+        });
+    }
+
+    @Test
+    public void testAnUnlocalizedRepairOfAViewWithNoRowsReportsNoLostRows() throws Exception {
+        // The first commit the view drains holds a row below another of its rows, so the view repairs
+        // before its table holds a row, and has no row the base can have lost.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tx (created_at TIMESTAMP, account_id SYMBOL, amount DOUBLE) "
+                    + "TIMESTAMP(created_at) PARTITION BY DAY WAL");
+            createUnlocalizedView();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveSeedToCompletion(job, "lv");
+            }
+            repairUnlocalizedView("""
+                    INSERT INTO tx (created_at, account_id, amount) VALUES
+                        ('2026-01-01T09:10:00.000000Z', 'acct-1', 2.0),
+                        ('2026-01-01T09:00:00.000000Z', 'acct-1', 1.0)""");
+            assertUnlocalizedViewMatchesItsSelectOverTheBase();
+            assertLostRowsRebuilds(0);
+            assertNoRefreshFaults("lv");
+        });
+    }
+
+    @Test
+    public void testAnUnlocalizedRepairOverALostMiddleDayReportsTheDay() throws Exception {
+        // The base drops its middle day, and a row late against the last day's newest one has the repair
+        // rebuild the view from its boundary over the base that holds the first day and the last. The
+        // rebuild replaces the view from the first day up, so the view drops the middle day's rows and
+        // recomputes the last day's without them: it equals its SELECT over the base. The repair reports
+        // the middle day's first row as the earliest one the base lost.
+        assertMemoryLeak(() -> {
+            seedUnlocalizedView();
+            dropPartitionAndRefresh("2026-01-02", UNLOCALIZED_ROWS);
+            repairUnlocalizedView("INSERT INTO tx (created_at, account_id, amount) VALUES ('2026-01-03T09:05:00.000000Z', 'acct-1', 64.0)");
+            assertUnlocalizedViewMatchesItsSelectOverTheBase();
+            events.assertLogged(LiveViewEvent.O3_REPAIR_RECOMPUTED_OVER_LOST_ROWS, "[view=lv, lostRowTs=2026-01-02T09:00:00.000000Z, "
+                    + "baseMinTs=2026-01-01T09:00:00.000000Z, replaceLowTs=2026-01-01T09:00:00.000000Z]");
+            assertLostRowsRebuilds(1);
+            assertNoRefreshFaults("lv");
+        });
+    }
+
+    @Test
+    public void testAnUnlocalizedRepairOverALostOldestDayReportsTheDay() throws Exception {
+        // The repair keeps the oldest day's rows and recomputes every row above them without them, and
+        // reports the view's earliest row as the earliest one the base lost.
+        assertMemoryLeak(() -> {
+            seedUnlocalizedView();
+            dropPartitionAndRefresh("2026-01-01", UNLOCALIZED_ROWS);
+            repairUnlocalizedView("INSERT INTO tx (created_at, account_id, amount) VALUES ('2026-01-02T09:05:00.000000Z', 'acct-1', 64.0)");
+            assertViewRows(UNLOCALIZED_CORRECTED_ROWS);
+            events.assertLogged(LiveViewEvent.O3_REPAIR_RECOMPUTED_OVER_LOST_ROWS, "[view=lv, lostRowTs=2026-01-01T09:00:00.000000Z, "
+                    + "baseMinTs=2026-01-02T09:00:00.000000Z, replaceLowTs=2026-01-02T09:00:00.000000Z]");
+            assertLostRowsRebuilds(1);
+            assertNoRefreshFaults("lv");
+        });
+    }
+
+    @Test
+    public void testABusyViewReaderPoolUnderAnUnlocalizedRepairCommitsItOverTheDayTheBaseLost() throws Exception {
+        // The view's reader pool fills while the repair's scan reads day three, so the repair's
+        // check for rows the base lost - its next read of the view's table - finds the pool full.
+        // That check only feeds o3_lost_rows_rebuild_count, so the repair commits without its
+        // answer and logs why the count missed it. A repair that failed on the refusal instead
+        // would leave the view to the recovery, and one that had retired the timeline first would
+        // leave that recovery a rebuild from the applied base the guard refuses over the day the
+        // base lost: the view would stop on a fault that cleared at the refusal.
+        final LiveViewBasePartitionReadFault witness = new LiveViewBasePartitionReadFault();
+        assertMemoryLeak(witness, () -> {
+            seedUnlocalizedView();
+            dropPartitionAndRefresh("2026-01-01", UNLOCALIZED_ROWS);
+            final LiveViewInstance instance = instance("lv");
+            final long processedBefore = instance.getLastProcessedSeqTxn();
+            execute("INSERT INTO tx (created_at, account_id, amount) VALUES ('2026-01-02T09:05:00.000000Z', 'acct-1', 64.0)");
+            drainWalQueue();
+            // The base has applied the correction, and no pooled reader holds day three open, so the
+            // repair's own scan is the first to read it.
+            engine.releaseAllReaders();
+            try (LiveViewReaderPoolExhaustion busyPool = new LiveViewReaderPoolExhaustion(engine, instance.getLiveViewToken())) {
+                engine.setPoolListener(busyPool);
+                try {
+                    witness.runAtTheFirstRead(engine.verifyTableName("tx"), "2026-01-03", busyPool);
+                    try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                        driveRefreshToQuiescence(job);
+                    }
+                } finally {
+                    engine.setPoolListener(null);
+                }
+                Assert.assertTrue("the repair's scan must have read day three", witness.hasFired());
+                Assert.assertEquals("the full pool must have refused once", 1, busyPool.getRefusals());
+            }
+            Assert.assertFalse("a busy reader pool must not stop the view", instance.isCheckpointRecoveryBlocked());
+            events.assertLogged(LiveViewEvent.O3_HEAD_MISS_REPLAY_COMPLETED, "[view=lv");
+            events.assertLogged("localized=false");
+            events.assertLogged(LiveViewEvent.O3_REPAIR_LOST_ROW_CHECK_UNREADABLE, "[view=lv, errno=" + CairoException.NON_CRITICAL + ", error=table busy [reason=" + AbstractMultiTenantPool.POOL_SIZE + "]]");
+            events.assertNotLogged(LiveViewEvent.O3_REPAIR_RECOMPUTED_OVER_LOST_ROWS);
+            Assert.assertEquals("the repair must consume the correction", processedBefore + 1, instance.getLastProcessedSeqTxn());
+            assertViewRows(UNLOCALIZED_CORRECTED_ROWS);
+            assertLostRowsRebuilds(0);
+            assertNoRefreshFaults("lv");
+
+            shutdown();
+            restart();
+            assertRestoredFromTimeline("lv");
+            Assert.assertFalse(instance("lv").isCheckpointRecoveryBlocked());
+            assertViewRows(UNLOCALIZED_CORRECTED_ROWS);
+            assertNoRefreshFaults("lv");
+        });
+    }
+
+    @Test
+    public void testAViewReadFaultInAnUnlocalizedRepairsLostRowCheckCommitsItOverALostMiddleDay() throws Exception {
+        // The repair's check for rows the base lost walks the view's partitions for a row in a range
+        // no base partition covers, and the open of the middle day's first column file fails with an
+        // error a retry gets past. The check only feeds o3_lost_rows_rebuild_count, so the repair
+        // commits without its answer, as testAnUnlocalizedRepairOverALostMiddleDayReportsTheDay's
+        // does with it, and logs why the count missed it.
+        final LostRowCheckOpenFault fault = new LostRowCheckOpenFault();
+        assertMemoryLeak(fault, () -> {
+            final long processedBefore = failLostRowCheckOverALostMiddleDay(fault, false);
+            final LiveViewInstance instance = instance("lv");
+            events.assertLogged(LiveViewEvent.O3_REPAIR_LOST_ROW_CHECK_UNREADABLE, "[view=lv, errno=" + TRANSIENT_ERRNO + ", error=could not open read-only [file=");
+            events.assertNotLogged(LiveViewEvent.O3_REPAIR_RECOMPUTED_OVER_LOST_ROWS);
+            Assert.assertEquals("the repair must consume the correction", processedBefore + 1, instance.getLastProcessedSeqTxn());
+            assertUnlocalizedViewMatchesItsSelectOverTheBase();
+            assertLostRowsRebuilds(0);
+            assertNoRefreshFaults("lv");
+
+            shutdown();
+            restart();
+            assertRestoredFromTimeline("lv");
+            Assert.assertFalse(instance("lv").isCheckpointRecoveryBlocked());
+            assertUnlocalizedViewMatchesItsSelectOverTheBase();
+            assertNoRefreshFaults("lv");
+        });
+    }
+
+    @Test
+    public void testAnErrorInAnUnlocalizedRepairsLostRowCheckRestoresInPlaceOverALostMiddleDay() throws Exception {
+        // The same open throws an error the check does not take for a read fault, so the repair fails
+        // there. The check runs ahead of the timeline retire, so the mid-drain recovery restores the
+        // runtime in place from the timeline the repair had not moved anything under, and the retry
+        // repairs the correction and reports the day the base lost. A check that ran after the retire
+        // would leave that recovery a rebuild from the applied base, which the guard refuses over
+        // the day the base lost, on that turn and on every restart after it.
+        final LostRowCheckOpenFault fault = new LostRowCheckOpenFault();
+        assertMemoryLeak(fault, () -> {
+            final long processedBefore = failLostRowCheckOverALostMiddleDay(fault, true);
+            final LiveViewInstance instance = instance("lv");
+            events.assertLogged(LiveViewEvent.RUNTIME_RESTORED, "[view=lv, cause=" + MID_DRAIN_CAUSE);
+            events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
+            events.assertNotLogged(LiveViewEvent.O3_REPAIR_LOST_ROW_CHECK_UNREADABLE);
+            Assert.assertEquals(1, instance.getCheckpointRuntimeRestores());
+            Assert.assertEquals("the error is the one fault", 1, instance.getRefreshFaultCount());
+            Assert.assertEquals("the retry must consume the correction", processedBefore + 1, instance.getLastProcessedSeqTxn());
+            assertUnlocalizedViewMatchesItsSelectOverTheBase();
+            events.assertLogged(LiveViewEvent.O3_REPAIR_RECOMPUTED_OVER_LOST_ROWS, "values those rows fed may have changed [view=lv, lostRowTs=2026-01-02T09:00:00.000000Z, "
+                    + "baseMinTs=2026-01-01T09:00:00.000000Z, replaceLowTs=2026-01-01T09:00:00.000000Z]");
+            assertLostRowsRebuilds(1);
+
+            shutdown();
+            restart();
+            assertRestoredFromTimeline("lv");
+            Assert.assertFalse(instance("lv").isCheckpointRecoveryBlocked());
+            assertUnlocalizedViewMatchesItsSelectOverTheBase();
+            assertNoRefreshFaults("lv");
+        });
+    }
+
+    @Test
+    public void testAnUnlocalizedRepairsReplacementCommitFaultRestoresInPlaceOverALostMiddleDay() throws Exception {
+        // An unlocalized rebuild guards its replacement commit with a pre-commit repair marker and
+        // retires the timeline only after the commit lands. A commit fault leaves the timeline
+        // untouched and the marker stale under the unchanged seqTxn, so in-place recovery restores
+        // from the timeline and the retry commits and counts the day the base lost.
+        final ReplacementCommitFault fault = new ReplacementCommitFault();
+        assertMemoryLeak(fault, () -> failUnlocalizedReplacementCommitOverALostMiddleDay(fault, false));
+    }
+
+    @Test
+    public void testACrashAtAnUnlocalizedRepairsReplacementCommitRestoresOverALostMiddleDay() throws Exception {
+        // Same window across a restart: the crash lands after the pre-commit marker is durable and
+        // before the replacement commit lands. Restart reads the marker as stale under the unchanged
+        // seqTxn, clears it, restores from the timeline, and retries the unlocalized repair cleanly.
+        final ReplacementCommitFault fault = new ReplacementCommitFault();
+        assertMemoryLeak(fault, () -> failUnlocalizedReplacementCommitOverALostMiddleDay(fault, true));
+    }
+
+    @Test
+    public void testACrashBetweenAnUnlocalizedRepairsReplacementCommitAndItsRetireRebuildsBehindTheMarker() throws Exception {
+        // The other side of the marker's window on an unlocalized rebuild. Once the replacement has
+        // committed, the timeline on disk still stands at the generation the marker recorded while
+        // the view's WAL has moved past the seqTxn it recorded. A crash before the post-commit
+        // retire must leave the marker live so restart rebuilds from the applied base instead of
+        // restoring stale roots.
+        final RetireAfterCommitWitness witness = new RetireAfterCommitWitness();
+        assertMemoryLeak(witness, () -> crashBetweenUnlocalizedReplacementCommitAndRetire(witness, false));
+    }
+
+    @Test
+    public void testACrashThatLostTheViewsTxnLogTailOverAnUnlocalizedReplacementRebuildsBehindTheMarker() throws Exception {
+        // NOSYNC/ASYNC crash variant of the post-commit window: the view's txnlog loses the record
+        // of the unlocalized replacement while the view's table keeps the applied replacement. Only
+        // the table's applied seqTxn proves output moved; the marker must still read as live.
+        final RetireAfterCommitWitness witness = new RetireAfterCommitWitness();
+        assertMemoryLeak(witness, () -> crashBetweenUnlocalizedReplacementCommitAndRetire(witness, true));
+    }
+
+    @Test
+    public void testAnUnwritableMarkerRetiresAnUnlocalizedRepairAheadOfItsCommit() throws Exception {
+        // When the pre-commit marker cannot be written, the retiring commit helper falls back to
+        // retiring the timeline ahead of the commit so no stale root can outlive the replacement.
+        final AtomicBoolean isArmed = new AtomicBoolean();
+        final AtomicBoolean isTimelinePresentAtCommit = new AtomicBoolean(true);
+        final AtomicInteger markerAttempts = new AtomicInteger();
+        final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
+            @Override
+            public int rename(LPSZ from, LPSZ to) {
+                if (isArmed.get() && Utf8s.containsAscii(to, LiveViewCheckpointLayout.REPAIRING_MARKER_FILE_NAME)) {
+                    markerAttempts.incrementAndGet();
+                    return Files.FILES_RENAME_ERR_OTHER;
+                }
+                return super.rename(from, to);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            seedUnlocalizedView();
+            dropPartitionAndRefresh("2026-01-02", UNLOCALIZED_ROWS);
+            final LiveViewInstance instance = instance("lv");
+            final long processedBefore = instance.getLastProcessedSeqTxn();
+            execute("INSERT INTO tx (created_at, account_id, amount) VALUES ('2026-01-03T09:05:00.000000Z', 'acct-1', 64.0)");
+            drainWalQueue();
+            try (Path checkpoints = checkpointsDir(instance); Path timeline = new Path()) {
+                LiveViewCheckpointLayout.timelinePath(timeline, checkpoints);
+                isArmed.set(true);
+                CairoEngine.setRoleSwitchMintObserver(() -> {
+                    if (isArmed.get()) {
+                        isTimelinePresentAtCommit.set(ff.exists(timeline.$()));
+                    }
+                });
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveRefreshToQuiescence(job);
+                } finally {
+                    CairoEngine.setRoleSwitchMintObserver(null);
+                    isArmed.set(false);
+                }
+                Assert.assertEquals("the helper must attempt the marker once", 1, markerAttempts.get());
+                Assert.assertFalse("unwritable marker must retire the timeline ahead of the commit", isTimelinePresentAtCommit.get());
+                Assert.assertFalse(
+                        "a retired timeline owes no marker",
+                        LiveViewCheckpointRepairMarker.exists(ff, checkpoints)
+                );
+            }
+            events.assertLogged(LiveViewEvent.REPAIR_MARKER_WRITE_FAILED, "[view=lv");
+            events.assertLogged(LiveViewEvent.O3_HEAD_MISS_REPLAY_COMPLETED, "[view=lv");
+            events.assertLogged("localized=false");
+            Assert.assertEquals("the correction must be consumed", processedBefore + 1, instance.getLastProcessedSeqTxn());
+            Assert.assertFalse(instance.isCheckpointRecoveryBlocked());
+            assertUnlocalizedViewMatchesItsSelectOverTheBase();
+            assertLostRowsRebuilds(1);
+            assertNoRefreshFaults("lv");
+
+            shutdown();
+            restart();
+            assertRestoredFromTimeline("lv");
+            Assert.assertFalse(instance("lv").isCheckpointRecoveryBlocked());
+            assertUnlocalizedViewMatchesItsSelectOverTheBase();
+            assertNoRefreshFaults("lv");
+        });
+    }
+
+    @Test
+    public void testAnUnlocalizedRepairWithAPendingTimelineRetireRetiresAheadOfItsCommit() throws Exception {
+        // When an earlier retire left a refused _timeline on disk (isCheckpointTimelineRetirePending),
+        // the next retiring commit must not write a new pre-commit marker over it: it retries the
+        // retire ahead of its commit and clears the pending flag once _timeline is gone.
+        final AtomicBoolean isBlockingTimelineRemove = new AtomicBoolean();
+        final AtomicBoolean isTrackingSecondRepair = new AtomicBoolean();
+        final AtomicInteger markerWritesDuringSecondRepair = new AtomicInteger();
+        final AtomicBoolean isTimelinePresentAtSecondCommit = new AtomicBoolean(true);
+        final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean removeQuiet(LPSZ name) {
+                if (isBlockingTimelineRemove.get()
+                        && Utf8s.endsWithAscii(name, LiveViewCheckpointLayout.TIMELINE_FILE_NAME)) {
+                    return false;
+                }
+                return super.removeQuiet(name);
+            }
+
+            @Override
+            public int rename(LPSZ from, LPSZ to) {
+                if (isTrackingSecondRepair.get()
+                        && Utf8s.endsWithAscii(to, LiveViewCheckpointLayout.REPAIRING_MARKER_FILE_NAME)) {
+                    markerWritesDuringSecondRepair.incrementAndGet();
+                }
+                return super.rename(from, to);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            seedUnlocalizedView();
+            final LiveViewInstance instance = instance("lv");
+            // First unlocalized repair: block _timeline removal so its post-commit retire leaves
+            // _timeline on disk and arms isCheckpointTimelineRetirePending().
+            isBlockingTimelineRemove.set(true);
+            execute("INSERT INTO tx (created_at, account_id, amount) VALUES ('2026-01-03T09:05:00.000000Z', 'acct-1', 64.0)");
+            drainWalQueue();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+            }
+            Assert.assertTrue(
+                    "a blocked timeline unlink must leave retire pending",
+                    instance.isCheckpointTimelineRetirePending()
+            );
+
+            // Second unlocalized repair: lift the unlink block and verify the retiring commit
+            // skips writing a pre-commit marker and removes _timeline ahead of the commit.
+            isBlockingTimelineRemove.set(false);
+            execute("INSERT INTO tx (created_at, account_id, amount) VALUES ('2026-01-03T09:06:00.000000Z', 'acct-2', 128.0)");
+            drainWalQueue();
+            try (Path checkpoints = checkpointsDir(instance); Path timeline = new Path()) {
+                LiveViewCheckpointLayout.timelinePath(timeline, checkpoints);
+                isTrackingSecondRepair.set(true);
+                CairoEngine.setRoleSwitchMintObserver(() -> {
+                    if (isTrackingSecondRepair.get()) {
+                        isTimelinePresentAtSecondCommit.set(ff.exists(timeline.$()));
+                    }
+                });
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveRefreshToQuiescence(job);
+                } finally {
+                    CairoEngine.setRoleSwitchMintObserver(null);
+                    isTrackingSecondRepair.set(false);
+                }
+                Assert.assertEquals(
+                        "a pending retire must not write a new pre-commit marker",
+                        0,
+                        markerWritesDuringSecondRepair.get()
+                );
+                Assert.assertFalse(
+                        "a pending retire must remove _timeline ahead of the commit",
+                        isTimelinePresentAtSecondCommit.get()
+                );
+                Assert.assertFalse(
+                        "retire pending flag must clear once _timeline is removed",
+                        instance.isCheckpointTimelineRetirePending()
+                );
+                Assert.assertFalse(
+                        "no repair marker may remain once the timeline is gone",
+                        LiveViewCheckpointRepairMarker.exists(ff, checkpoints)
+                );
+            }
+            assertUnlocalizedViewMatchesItsSelectOverTheBase();
+            assertNoRefreshFaults("lv");
+
+            shutdown();
+            restart();
+            assertRestoredFromTimeline("lv");
+            Assert.assertFalse(instance("lv").isCheckpointRecoveryBlocked());
+            assertUnlocalizedViewMatchesItsSelectOverTheBase();
+            assertNoRefreshFaults("lv");
+        });
+    }
+
+    @Test
+    public void testAPureDeleteUnlocalizedRepairsReplacementCommitFaultRestoresInPlaceOverALostDay() throws Exception {
+        // The no-replay-row pure-delete arm of o3HeadMissReplay must not retire the timeline ahead
+        // of its commit either. A commit fault leaves the timeline intact behind a stale marker, so
+        // in-place recovery restores from the timeline over the dropped first day instead of hitting
+        // REBUILD_BLOCKED, and the retry clears only day two while keeping the frozen day-one row.
+        final ReplacementCommitFault fault = new ReplacementCommitFault();
+        assertMemoryLeak(fault, () -> failPureDeleteUnlocalizedReplacementCommitOverALostDay(fault, false));
+    }
+
+    @Test
+    public void testACrashAtAPureDeleteUnlocalizedRepairsReplacementCommitRestoresOverALostDay() throws Exception {
+        // Restart counterpart of the pure-delete commit fault: a crash inside the pre-commit marker
+        // window restores from the timeline on restart and then completes the pure-delete cleanly.
+        final ReplacementCommitFault fault = new ReplacementCommitFault();
+        assertMemoryLeak(fault, () -> failPureDeleteUnlocalizedReplacementCommitOverALostDay(fault, true));
     }
 
     @Test
@@ -1354,11 +1892,10 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             }
             Assert.assertTrue("the resume replay must have started", hasReplayStarted.get());
             Assert.assertEquals("the breaker must have ended the replay exactly once", 1, cancelled.getRefreshFaultCount());
-            capture.drain();
-            capture.assertLogged("resumeFromAnchor=true");
-            capture.assertLogged("live view O3 resume declined the checkpoint chain, truncating instead [view=lv");
-            capture.assertLogged("live view refresh cancelled [view=lv");
-            capture.assertNotLogged("live view O3 resume replay completed");
+            events.assertLogged(LiveViewEvent.O3_REPLAY, "resumeFromAnchor=true");
+            events.assertLogged(LiveViewEvent.O3_RESUME_CHAIN_DECLINED, "[view=lv");
+            events.assertLogged(LiveViewEvent.REFRESH_CANCELLED, "[view=lv");
+            events.assertNotLogged(LiveViewEvent.O3_RESUME_REPLAY_COMPLETED);
             Assert.assertEquals("a cancelled replay must not consume the correction", processedBefore, cancelled.getLastProcessedSeqTxn());
             assertViewRows(rowsWithRowsAhead);
             final long generationAfterCancel = newestGeneration(cancelled);
@@ -1375,9 +1912,8 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             Assert.assertEquals("the restart must consume the correction", processedBefore + 1, restored.getLastProcessedSeqTxn());
             assertViewRows(CORRECTED_DAY_THREE_ROWS_AHEAD);
             assertNoRefreshFaults("lv");
-            capture.drain();
-            capture.assertLogged("live view O3 resume replay completed [view=lv");
-            capture.assertNotLogged("live view rebuild from the applied base refused");
+            events.assertLogged(LiveViewEvent.O3_RESUME_REPLAY_COMPLETED, "[view=lv");
+            events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
 
             shutdown();
             restart();
@@ -1449,8 +1985,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                     CairoEngine.setRoleSwitchMintObserver(null);
                 }
                 Assert.assertTrue("the repair must have reached its replacement commit", fault.hasFired());
-                capture.drain();
-                capture.assertLogged("live view O3 head miss declined the checkpoint splice, truncating instead [view=lv");
+                events.assertLogged(LiveViewEvent.O3_HEAD_MISS_SPLICE_DECLINED, "[view=lv");
                 // The truncate published after the copy and ahead of the commit the fault stopped,
                 // which is what makes the copy the state a crash ahead of the rename leaves.
                 Assert.assertEquals("the truncate publishes ahead of the commit", generationBefore + 1, generationAtFault[0]);
@@ -1621,9 +2156,8 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             }
             isArmed.set(false);
 
-            capture.drain();
-            capture.assertLogged("resumeFromAnchor=true");
-            capture.assertLogged("could not write the live view checkpoint repair marker [view=lv");
+            events.assertLogged(LiveViewEvent.O3_REPLAY, "resumeFromAnchor=true");
+            events.assertLogged(LiveViewEvent.REPAIR_MARKER_WRITE_FAILED, "[view=lv");
             Assert.assertEquals("the resume attempts its marker once", 1, lvSeqTxnAtMarkerAttempts.size());
             Assert.assertTrue(
                     "the marker attempt must follow the replay's first staged root",
@@ -1756,13 +2290,13 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
         // The truncating head miss that reaches the end of the base replays through the primary
         // runtime and leaves it dirty, so a fault inside its replay unwinds into the in-place
         // recovery rather than costing only the candidate.
-        final BasePartitionReadFault fault = new BasePartitionReadFault();
+        final LiveViewBasePartitionReadFault fault = new LiveViewBasePartitionReadFault();
         assertMemoryLeak(fault, () -> {
             seedSixRows("");
             dropPartitionAndRefresh("2026-01-01");
             setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_MAX_CHAINED_BOUNDARIES, 0);
             failRepairReadAndRestoreInPlace(fault, EOF_CORRECTION, EOF_CORRECTED_ROWS);
-            capture.assertLogged("live view O3 head miss declined the checkpoint splice, truncating instead [view=lv");
+            events.assertLogged(LiveViewEvent.O3_HEAD_MISS_SPLICE_DECLINED, "[view=lv");
         });
     }
 
@@ -1782,10 +2316,9 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
 
             // Refused before the rebuild read a row: the view's first row is older than anything
             // the base still holds, which two transaction-file reads are enough to see.
-            capture.drain();
-            capture.assertLogged("live view restart rebuilding from applied base");
-            capture.assertLogged("live view rebuild from the applied base refused, it would drop rows the view retains");
-            capture.assertNotLogged("live view O3 head-miss replay completed");
+            events.assertLogged(LiveViewEvent.RESTART_REBUILD);
+            events.assertLogged(LiveViewEvent.REBUILD_REFUSED);
+            events.assertNotLogged(LiveViewEvent.O3_HEAD_MISS_REPLAY_COMPLETED);
             final LiveViewInstance instance = instance("lv");
             assertRebuildBlocked(instance, "timeline is absent");
             Assert.assertEquals("rebuild_blocked", LiveViewCheckpointRecoveryPhase.routeName(instance.getCheckpointRestoreRoute()));
@@ -1878,9 +2411,8 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                 driveRefreshToQuiescence(job);
             }
 
-            capture.drain();
-            capture.assertLogged("live view recomputed window state from applied base [view=lv, cause=mid-drain refresh failure]");
-            capture.assertNotLogged("live view rebuild from the applied base runs without the restatement guard");
+            events.assertLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED, "[view=lv, cause=mid-drain refresh failure]");
+            events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
             Assert.assertFalse(instance.isCheckpointRecoveryBlocked());
             Assert.assertFalse(instance.isInvalid());
             assertViewRows(ALL_ROWS + rowsAheadOutput(4));
@@ -1917,11 +2449,12 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                 setCurrentMicros(currentMicros + CLOCK_ADVANCE_MICROS);
                 engine.getLiveViewStateStore().notifyBaseTableCommit(engine.verifyTableName("tx"), baseApplied + 4);
                 drainJob(job);
-                capture.drain();
                 // The retry reached the gate: the restore declined a second time.
-                capture.assertLoggedRE("(?s)live view cannot restore its runtime from the checkpoint timeline.*"
-                        + "live view cannot restore its runtime from the checkpoint timeline");
-                capture.assertOnlyOnce("live view rebuild from the applied base waits for the base table to apply what the view consumed");
+                Assert.assertTrue(
+                        "the restore must have declined twice",
+                        events.count(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING) >= 2
+                );
+                events.assertOnlyOnce(LiveViewEvent.REBUILD_WAITS_FOR_BASE_APPLY);
                 Assert.assertTrue(instance.isWindowStateDirty());
                 Assert.assertEquals(baseApplied + 1, instance.getApplyLagDeferTargetSeqTxn());
                 Assert.assertEquals(1, instance.getRefreshFaultCount());
@@ -1942,9 +2475,8 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                 guard = job.rebuildRestatementGuardForTest();
             }
 
-            capture.drain();
-            capture.assertLogged("live view rebuild from the applied base refused, it would drop rows the view retains");
-            capture.assertNotLogged("live view rebuild from the applied base runs without the restatement guard");
+            events.assertLogged(LiveViewEvent.REBUILD_REFUSED);
+            events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
             assertRebuildBlocked(instance, "mid-drain refresh failure");
             Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_NONE, guard.getAbstention());
             Assert.assertEquals(LiveViewRebuildRestatementGuard.VERDICT_HISTORY_FLOOR, guard.getVerdict());
@@ -1994,8 +2526,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                 }
                 Assert.assertTrue(engine.isWalApplySuspended(baseToken));
                 Assert.assertEquals(baseApplied, engine.getTableSequencerAPI().getTxnTracker(baseToken).getWriterTxn());
-                capture.drain();
-                capture.assertOnlyOnce("live view rebuild from the applied base waits for the base table to apply what the view consumed");
+                events.assertOnlyOnce(LiveViewEvent.REBUILD_WAITS_FOR_BASE_APPLY);
                 Assert.assertTrue(instance.isCheckpointRebuildDeferred());
                 Assert.assertSame(deferralReason, instance.getCheckpointRecoveryReason());
                 // Three retries, one wait. base_apply_wait_micros measures from the deferral that
@@ -2026,8 +2557,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                 fault.armAppliedScan();
                 job.run();
                 Assert.assertTrue("the rebuild's scan must have been failed once", fault.hasAppliedScanFired());
-                capture.drain();
-                capture.assertLogged("live view window-state recompute failed [view=lv, cause=mid-drain refresh failure");
+                events.assertLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTE_FAILED, "[view=lv, cause=mid-drain refresh failure");
                 Assert.assertTrue(instance.isWindowStateDirty());
                 Assert.assertEquals(2, instance.getRefreshFaultCount());
                 Assert.assertEquals(1, instance.getFlushRetryCount());
@@ -2038,9 +2568,8 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                 driveRefreshToQuiescence(job);
             }
 
-            capture.drain();
-            capture.assertLogged("live view recomputed window state from applied base [view=lv, cause=mid-drain refresh failure]");
-            capture.assertNotLogged("live view rebuild from the applied base refused");
+            events.assertLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED, "[view=lv, cause=mid-drain refresh failure]");
+            events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
             assertLiveViewsReportsNoRecovery(instance);
             Assert.assertFalse(instance.isWindowStateDirty());
             Assert.assertEquals(baseApplied + 4, instance.getLastProcessedSeqTxn());
@@ -2073,9 +2602,8 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                 engine.getLiveViewStateStore().notifyBaseTableCommit(baseToken, baseApplied + 4);
                 drainJob(job);
 
-                capture.drain();
-                capture.assertLogged("live view restored its runtime from the checkpoint timeline [view=lv, cause=mid-drain refresh failure");
-                capture.assertNotLogged("live view recomputed window state from applied base");
+                events.assertLogged(LiveViewEvent.RUNTIME_RESTORED, "[view=lv, cause=mid-drain refresh failure");
+                events.assertNotLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED);
                 Assert.assertEquals(1, instance.getCheckpointRuntimeRestores());
                 Assert.assertEquals(
                         "no whole-view rebuild may have run",
@@ -2181,8 +2709,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                 setCurrentMicros(currentMicros + CLOCK_ADVANCE_MICROS);
                 engine.getLiveViewStateStore().notifyBaseTableCommit(baseToken, baseApplied + 3);
                 drainJob(job);
-                capture.drain();
-                capture.assertOnlyOnce("live view rebuild from the applied base waits for the base table to apply what the view consumed");
+                events.assertOnlyOnce(LiveViewEvent.REBUILD_WAITS_FOR_BASE_APPLY);
                 Assert.assertTrue(instance.isCheckpointRebuildDeferred());
                 Assert.assertSame(deferralReason, instance.getCheckpointRecoveryReason());
                 Assert.assertTrue(instance.isWindowStateDirty());
@@ -2202,9 +2729,8 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                 drainJob(job);
             }
 
-            capture.drain();
-            capture.assertNotLogged("live view recomputed window state from applied base");
-            capture.assertNotLogged("live view rebuild from the applied base refused");
+            events.assertNotLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED);
+            events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
             Assert.assertTrue(instance.isInvalid());
             TestUtils.assertContains(instance.getInvalidationReason(), "change column type operation [column=amount]");
             Assert.assertFalse(instance.isCheckpointRebuildDeferred());
@@ -2248,10 +2774,9 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                 guard = job.rebuildRestatementGuardForTest();
             }
 
-            capture.drain();
-            capture.assertLogged("live view rebuild from the applied base refused, it would drop rows the view retains");
-            capture.assertNotLogged("live view rebuild from the applied base waits for the base table");
-            capture.assertNotLogged("live view rebuild from the applied base runs without the restatement guard");
+            events.assertLogged(LiveViewEvent.REBUILD_REFUSED);
+            events.assertNotLogged(LiveViewEvent.REBUILD_WAITS_FOR_BASE_APPLY);
+            events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
             assertRebuildBlocked(instance, "mid-drain refresh failure");
             Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_NONE, guard.getAbstention());
             Assert.assertEquals(LiveViewRebuildRestatementGuard.VERDICT_HISTORY_FLOOR, guard.getVerdict());
@@ -2307,11 +2832,9 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             Assert.assertTrue("a breach of the view's own limit must invalidate it", instance.isInvalid());
             TestUtils.assertContains(instance.getInvalidationReason(), "query memory limit exceeded [workload=LIVE_VIEW_REFRESH");
             Assert.assertEquals(processedBefore, instance.getLastProcessedSeqTxn());
-            capture.drain();
-            capture.assertLogged("live view could not restore its runtime from the checkpoint timeline, rebuilding from the applied base "
-                    + "[view=lv, cause=" + MID_DRAIN_CAUSE + ", error=");
-            capture.assertLogged("live view rebuild from the applied base refused, it would drop rows the view retains");
-            capture.assertLogged("live view exceeded its refresh memory limit, invalidating [view=lv");
+            events.assertLogged(LiveViewEvent.RUNTIME_RESTORE_FAILED_REBUILDING, "[view=lv, cause=" + MID_DRAIN_CAUSE + ", error=");
+            events.assertLogged(LiveViewEvent.REBUILD_REFUSED);
+            events.assertLogged(LiveViewEvent.REFRESH_MEMORY_LIMIT_EXCEEDED, "[view=lv");
             // The breach, not the guard's refusal, is what live_views() reports the view stopped on.
             assertLiveViewsReportsTheBreach();
             // The view serves only the rows it flushed before the breach.
@@ -2478,10 +3001,9 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             Assert.assertFalse("a restore fault that persists must not invalidate the view", instance.isInvalid());
             Assert.assertFalse("the rebuild over a complete base must pass the guard", instance.isCheckpointRecoveryBlocked());
             Assert.assertEquals("the rebuild must consume the late row", processedBefore + 1, instance.getLastProcessedSeqTxn());
-            capture.drain();
-            capture.assertLogged(RESTORE_RETRIES_EXHAUSTED_LINE);
-            capture.assertLogged("live view recomputed window state from applied base [view=lv, cause=" + RESTART_RESTORE_CAUSE + ']');
-            capture.assertNotLogged("live view refresh budget exhausted, invalidating");
+            events.assertLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_FAILED_RESTORE, "[view=lv, retryCount=");
+            events.assertLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED, "[view=lv, cause=" + RESTART_RESTORE_CAUSE + ']');
+            events.assertNotLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED);
             assertLiveViewsReportsNoRecovery(instance);
             assertViewRows(CORRECTED_DAY_THREE_ROWS);
 
@@ -2531,10 +3053,9 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             Assert.assertEquals("the stop must keep the timeline", resetsBefore, instance.getCheckpointTimelineResets());
             Assert.assertEquals("the stop must keep the generation it found", generationBefore, newestGeneration(instance));
             Assert.assertEquals(processedBefore, instance.getLastProcessedSeqTxn());
-            capture.drain();
-            capture.assertLogged(RESTORE_RETRIES_EXHAUSTED_LINE);
-            capture.assertLogged("live view rebuild from the applied base refused");
-            capture.assertNotLogged("live view refresh budget exhausted, invalidating");
+            events.assertLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_FAILED_RESTORE, "[view=lv, retryCount=");
+            events.assertLogged(LiveViewEvent.REBUILD_REFUSED);
+            events.assertNotLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED);
             assertViewRows(ALL_ROWS);
 
             shutdown();
@@ -2574,7 +3095,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
 
             final LiveViewInstance instance = instance("lv");
             assertTransientRestoreFaultRetried(instance, guard);
-            capture.assertLogged("live view could not restore its runtime from the checkpoint timeline, retrying [view=lv, cause="
+            events.assertLogged(LiveViewEvent.RUNTIME_RESTORE_RETRYING, "[view=lv, cause="
                     + DRIFT_CAUSE + ", error=" + TRANSIENT_RESTORE_ERROR);
             // The day the base lost is still in the view, and the commit that met the drift is
             // materialized on top of the accumulation the retry put back.
@@ -2636,7 +3157,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             }
 
             assertTransientRestoreFaultRetried(instance, guard);
-            capture.assertLogged("live view could not restore its runtime from the checkpoint timeline, retrying [view=lv, cause="
+            events.assertLogged(LiveViewEvent.RUNTIME_RESTORE_RETRYING, "[view=lv, cause="
                     + MID_DRAIN_CAUSE + ", error=" + TRANSIENT_RESTORE_ERROR);
             assertViewRows(ALL_ROWS + rowsAheadOutput(3));
 
@@ -2688,7 +3209,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             }
 
             assertTransientRestoreFaultRetried(instance, guard);
-            capture.assertLogged("could not restore live view from checkpoint timeline, retrying [view=lv, error="
+            events.assertLogged(LiveViewEvent.TIMELINE_RESTORE_RETRYING, "[view=lv, error="
                     + TRANSIENT_RESTORE_ERROR);
             assertViewRows(ALL_ROWS + rowsAheadOutput(1));
 
@@ -2745,11 +3266,10 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             );
             Assert.assertEquals(0, instance.getCheckpointRuntimeRestores());
             Assert.assertEquals("the stop must keep the generation it found", generationBefore, newestGeneration(instance));
-            capture.drain();
-            capture.assertLogged(RESTORE_RETRIES_EXHAUSTED_LINE);
-            capture.assertLogged("live view rebuild from the applied base refused");
-            capture.assertNotLogged("live view refresh budget exhausted, invalidating");
-            capture.assertNotLogged(REFUSED_RESTORE_RETRY_LINE);
+            events.assertLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_FAILED_RESTORE, "[view=lv, retryCount=");
+            events.assertLogged(LiveViewEvent.REBUILD_REFUSED);
+            events.assertNotLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED);
+            events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED_RESTORE_RETRYING, "[view=lv, cause=");
             assertViewRows(ALL_ROWS + rowsAheadOutput(1));
 
             shutdown();
@@ -2815,11 +3335,10 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                     instance.getRefreshFaultCount()
             );
             Assert.assertFalse(instance.isCheckpointRecoveryBlocked());
-            capture.drain();
-            capture.assertLogged(RESTORE_RETRIES_EXHAUSTED_LINE);
-            capture.assertLogged("live view window-state recompute failed [view=lv, cause=" + RESTART_RESTORE_CAUSE + ", error=");
-            capture.assertLogged("live view refresh budget exhausted, invalidating [view=lv, retryCount=" + maxRetry);
-            capture.assertNotLogged("live view recomputed window state from applied base");
+            events.assertLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_FAILED_RESTORE, "[view=lv, retryCount=");
+            events.assertLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTE_FAILED, "[view=lv, cause=" + RESTART_RESTORE_CAUSE + ", error=");
+            events.assertLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED, "[view=lv, retryCount=" + maxRetry);
+            events.assertNotLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED);
         });
     }
 
@@ -2872,11 +3391,10 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             Assert.assertFalse("a rebuild over a complete base must not stop the view", instance.isCheckpointRecoveryBlocked());
             Assert.assertFalse("the rebuild must have settled the window-state debt", instance.isWindowStateDirty());
             Assert.assertEquals(0, instance.getCheckpointRuntimeRestores());
-            capture.drain();
-            capture.assertLogged(RESTORE_RETRIES_EXHAUSTED_LINE);
-            capture.assertLogged("live view recomputed window state from applied base [view=lv, cause=" + RESTART_RESTORE_CAUSE + "]");
-            capture.assertNotLogged("live view refresh budget exhausted, invalidating");
-            capture.assertNotLogged("live view rebuild from the applied base refused");
+            events.assertLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_FAILED_RESTORE, "[view=lv, retryCount=");
+            events.assertLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED, "[view=lv, cause=" + RESTART_RESTORE_CAUSE + "]");
+            events.assertNotLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED);
+            events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
             assertViewRows(ALL_ROWS + rowsAheadOutput(2));
 
             // The fault clears and the process restarts over the same rows.
@@ -2927,10 +3445,9 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             );
             Assert.assertEquals(0, instance.getCheckpointRuntimeRestores());
             Assert.assertEquals("the stop must keep the generation it found", generationBefore, newestGeneration(instance));
-            capture.drain();
-            capture.assertLogged(RESTORE_RETRIES_EXHAUSTED_LINE);
-            capture.assertLogged("live view rebuild from the applied base refused");
-            capture.assertNotLogged("live view refresh budget exhausted, invalidating");
+            events.assertLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_FAILED_RESTORE, "[view=lv, retryCount=");
+            events.assertLogged(LiveViewEvent.REBUILD_REFUSED);
+            events.assertNotLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED);
             assertViewRows(ALL_ROWS);
 
             shutdown();
@@ -2960,7 +3477,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             final LiveViewInstance instance = instance("lv");
             final long generationBefore = newestGeneration(instance);
             final LiveViewRebuildRestatementGuard guard;
-            try (ReaderPoolExhaustion busyPool = new ReaderPoolExhaustion(instance.getLiveViewToken())) {
+            try (LiveViewReaderPoolExhaustion busyPool = new LiveViewReaderPoolExhaustion(engine, instance.getLiveViewToken())) {
                 engine.setPoolListener(busyPool);
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                     // The first commit lands in the view's un-flushed lead, and the next two coalesce
@@ -2993,7 +3510,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             }
 
             assertTransientRestoreFaultRetried(instance, guard);
-            capture.assertLogged("live view could not restore its runtime from the checkpoint timeline, retrying [view=lv, cause="
+            events.assertLogged(LiveViewEvent.RUNTIME_RESTORE_RETRYING, "[view=lv, cause="
                     + MID_DRAIN_CAUSE + ", error=io.questdb.cairo.EntryUnavailableException: [-1] table busy [reason="
                     + AbstractMultiTenantPool.POOL_SIZE + "]");
             assertViewRows(ALL_ROWS + rowsAheadOutput(3));
@@ -3061,8 +3578,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             }
 
             assertRefusedRebuildRetried(instance, guard, MID_DRAIN_CAUSE, 0);
-            capture.assertLogged("live view could not restore its runtime from the checkpoint timeline, rebuilding from the applied base "
-                    + "[view=lv, cause=" + MID_DRAIN_CAUSE + ", error=" + UNCLASSIFIED_RESTORE_ERROR);
+            events.assertLogged(LiveViewEvent.RUNTIME_RESTORE_FAILED_REBUILDING, "[view=lv, cause=" + MID_DRAIN_CAUSE + ", error=" + UNCLASSIFIED_RESTORE_ERROR);
             assertViewRows(ALL_ROWS + rowsAheadOutput(3));
 
             shutdown();
@@ -3118,7 +3634,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             }
 
             assertRefusedRebuildRetried(instance, guard, RESTART_RESTORE_CAUSE, 1);
-            capture.assertLogged("could not restore live view from checkpoint timeline, rebuilding derived state [view=lv, error="
+            events.assertLogged(LiveViewEvent.TIMELINE_RESTORE_FAILED, "[view=lv, error="
                     + UNCLASSIFIED_RESTORE_ERROR);
             assertViewRows(ALL_ROWS + rowsAheadOutput(1));
 
@@ -3175,9 +3691,8 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             assertLiveViewsReportsTheBlock();
             Assert.assertEquals(0, instance.getCheckpointRuntimeRestores());
             Assert.assertEquals("the stop must keep the generation it found", generationBefore, newestGeneration(instance));
-            capture.drain();
-            capture.assertLogged(REFUSED_RESTORE_RETRY_LINE + MID_DRAIN_CAUSE);
-            capture.assertNotLogged("live view refresh budget exhausted, invalidating");
+            events.assertLogged(LiveViewEvent.REBUILD_REFUSED_RESTORE_RETRYING, "[view=lv, cause=" + MID_DRAIN_CAUSE);
+            events.assertNotLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED);
             assertViewRows(ALL_ROWS + rowsAheadOutput(1));
 
             shutdown();
@@ -3257,9 +3772,8 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             // so a restatement found later has a line explaining why the row shortfall did not
             // stop it. The history floor and the lost partition check held: the replacement left
             // a base row at the view's first timestamp, in the partition it replaced a row of.
-            capture.drain();
-            capture.assertLogged(ROW_SHORTFALL_STAND_DOWN_LINE + " [view=lv, reason=backlog may remove rows]");
-            capture.assertNotLogged("live view rebuild from the applied base refused");
+            events.assertLogged(LiveViewEvent.REBUILD_PARTIALLY_GUARDED, ROW_SHORTFALL_STAND_DOWN_LINE + " [view=lv, reason=backlog may remove rows]");
+            events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
             assertQuery("SELECT ts, sym, i FROM lv")
                     .noLeakCheck()
                     .timestamp("ts")
@@ -3428,9 +3942,8 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             );
             assertRebuiltFromAppliedBase("lv");
             Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_BACKLOG_MAY_REMOVE, guard.getAbstention());
-            capture.drain();
-            capture.assertLogged("live view rebuild from the applied base runs without the restatement guard [view=lv, reason=backlog may remove rows]");
-            capture.assertNotLogged(ROW_SHORTFALL_STAND_DOWN_LINE);
+            events.assertLogged(LiveViewEvent.REBUILD_UNGUARDED, "[view=lv, reason=backlog may remove rows]");
+            events.assertNotLogged(LiveViewEvent.REBUILD_PARTIALLY_GUARDED);
             final String rows = """
                     ts\tsym\ti\tv
                     2026-01-02T00:09:00.000000Z\ta\t900\t900.0
@@ -3507,10 +4020,9 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             assertRebuiltFromAppliedBase("lv");
             Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_BACKLOG_MAY_REMOVE, guard.getAbstention());
             Assert.assertEquals(LiveViewRebuildRestatementGuard.VERDICT_NONE, guard.getVerdict());
-            capture.drain();
             // The stand-down the lost partition check runs behind: the walk this case pins over the
             // base's partitions happens only under it.
-            capture.assertLogged(ROW_SHORTFALL_STAND_DOWN_LINE + " [view=lv, reason="
+            events.assertLogged(LiveViewEvent.REBUILD_PARTIALLY_GUARDED, ROW_SHORTFALL_STAND_DOWN_LINE + " [view=lv, reason="
                     + LiveViewRebuildRestatementGuard.abstentionName(LiveViewRebuildRestatementGuard.ABSTAIN_BACKLOG_MAY_REMOVE)
                     + "]");
             final String replacedRows = """
@@ -3924,9 +4436,8 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             );
             Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_NONE, guard.getAbstention());
             Assert.assertEquals(LiveViewRebuildRestatementGuard.VERDICT_ROW_SHORTFALL, guard.getVerdict());
-            capture.drain();
-            capture.assertNotLogged("live view rebuild from the applied base runs without the restatement guard");
-            capture.assertNotLogged(ROW_SHORTFALL_STAND_DOWN_LINE);
+            events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
+            events.assertNotLogged(LiveViewEvent.REBUILD_PARTIALLY_GUARDED);
             assertFilteredViewRows(FILTERED_THREE_DAY_ROWS);
 
             shutdown();
@@ -4006,9 +4517,8 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_NONE, guard.getAbstention());
             Assert.assertEquals(LiveViewRebuildRestatementGuard.VERDICT_HISTORY_FLOOR, guard.getVerdict());
             assertFilteredViewRows(FILTERED_TWO_DAY_ROWS);
-            capture.drain();
             assertDriftRestoreFoundNoGeneration();
-            capture.assertNotLogged("live view rebuild from the applied base runs without the restatement guard");
+            events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
         });
     }
 
@@ -4055,9 +4565,8 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             );
             assertRebuiltFromAppliedBase("lv");
             Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_BACKLOG_UNREADABLE, guard.getAbstention());
-            capture.drain();
-            capture.assertLogged("guardChecks=history floor and base partitions,");
-            capture.assertLogged(ROW_SHORTFALL_STAND_DOWN_LINE + " [view=lv, reason=backlog unreadable]");
+            events.assertLogged(LiveViewEvent.REBUILD_BASE_BACKLOG_UNREADABLE, "guardChecks=history floor and base partitions,");
+            events.assertLogged(LiveViewEvent.REBUILD_PARTIALLY_GUARDED, ROW_SHORTFALL_STAND_DOWN_LINE + " [view=lv, reason=backlog unreadable]");
             assertFilteredViewRows(FILTERED_REPLACED_ROWS);
             assertLiveViewsReportsNoRecovery(instance);
 
@@ -4094,9 +4603,8 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                     instance.isCheckpointRecoveryBlocked()
             );
             Assert.assertFalse(instance.isInvalid());
-            capture.drain();
-            capture.assertLogged("live view re-derived from the applied base after base WAL loss");
-            capture.assertNotLogged("live view rebuild from the applied base refused");
+            events.assertLogged("live view re-derived from the applied base after base WAL loss");
+            events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
             Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_BACKLOG_UNREADABLE, guard.getAbstention());
             assertFilteredViewRows(FILTERED_REPLACED_ROWS);
             assertLiveViewsReportsNoRecovery(instance);
@@ -4207,9 +4715,8 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_NONE, guard.getAbstention());
             Assert.assertEquals(LiveViewRebuildRestatementGuard.VERDICT_HISTORY_FLOOR, guard.getVerdict());
             assertFilteredViewRows(FILTERED_TWO_DAY_ROWS);
-            capture.drain();
-            capture.assertLogged("live view could not read the rebuild's base backlog [view=lv, fromSeqTxn=2, toSeqTxn=4, guardChecks=history floor, base partitions and row shortfall,");
-            capture.assertNotLogged("live view rebuild from the applied base runs without the restatement guard");
+            events.assertLogged(LiveViewEvent.REBUILD_BASE_BACKLOG_UNREADABLE, "[view=lv, fromSeqTxn=2, toSeqTxn=4, guardChecks=history floor, base partitions and row shortfall,");
+            events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
 
             shutdown();
             restart();
@@ -4373,9 +4880,8 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             Assert.assertEquals(LiveViewRebuildRestatementGuard.VERDICT_ROW_SHORTFALL, guard.getVerdict());
             assertFilteredViewRows(FILTERED_ROWS);
             Assert.assertTrue("the restart must have tried to read the dedup history", fault.getDedupHistoryFailures() > 0);
-            capture.drain();
-            capture.assertLogged("live view could not read a base schema change, the rebuild guard compares [view=lv");
-            capture.assertNotLogged("live view rebuild from the applied base runs without the restatement guard");
+            events.assertLogged(LiveViewEvent.REBUILD_GUARD_SCHEMA_CHANGE_UNREADABLE, "[view=lv");
+            events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
 
             // The history reads again, and the next restart finds the replacement ran under dedup.
             fault.disarmDedupHistory();
@@ -4781,9 +5287,8 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
      * when the recovery reads it.
      */
     private void assertDriftRestoreFoundNoGeneration() {
-        capture.assertLogged("live view could not restore its runtime from the checkpoint timeline, rebuilding from the applied base "
-                + "[view=lv, cause=base table metadata change, error=");
-        capture.assertLogged("live view checkpoint has no valid generation to restore");
+        events.assertLogged(LiveViewEvent.RUNTIME_RESTORE_FAILED_REBUILDING, "[view=lv, cause=base table metadata change, error=");
+        events.assertLogged("live view checkpoint has no valid generation to restore");
     }
 
     private void assertFilteredViewRows(String expected) throws Exception {
@@ -4859,20 +5364,19 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
         TestUtils.assertContains(instance.getCheckpointRecoveryReason(), FILTERED_LOST_DAY_EVIDENCE);
         Assert.assertEquals(abstention, guard.getAbstention());
         Assert.assertEquals(LiveViewRebuildRestatementGuard.VERDICT_HISTORY_FLOOR, guard.getVerdict());
-        capture.drain();
-        capture.assertNotLogged("live view rebuild from the applied base runs without the restatement guard");
+        events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
         if (abstention == LiveViewRebuildRestatementGuard.ABSTAIN_NONE) {
-            capture.assertNotLogged(ROW_SHORTFALL_STAND_DOWN_LINE);
+            events.assertNotLogged(LiveViewEvent.REBUILD_PARTIALLY_GUARDED);
         } else {
-            capture.assertLogged(ROW_SHORTFALL_STAND_DOWN_LINE + " [view=lv, reason="
+            events.assertLogged(LiveViewEvent.REBUILD_PARTIALLY_GUARDED, ROW_SHORTFALL_STAND_DOWN_LINE + " [view=lv, reason="
                     + LiveViewRebuildRestatementGuard.abstentionName(abstention) + "]");
         }
         if (isBaseWalLost) {
-            capture.assertLogged(abstention == LiveViewRebuildRestatementGuard.ABSTAIN_NONE
+            events.assertLogged(abstention == LiveViewRebuildRestatementGuard.ABSTAIN_NONE
                     ? "guardChecks=history floor, base partitions and row shortfall,"
                     : "guardChecks=history floor and base partitions,");
         } else {
-            capture.assertNotLogged("live view could not read the rebuild's base backlog");
+            events.assertNotLogged(LiveViewEvent.REBUILD_BASE_BACKLOG_UNREADABLE);
         }
         assertFilteredViewRows(FILTERED_TWO_DAY_ROWS);
 
@@ -4934,7 +5438,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                     FILTERED_LATER_DAYS_LOST_DAY_EVIDENCE,
                     FILTERED_LATER_DAYS_ROWS
             );
-            capture.assertNotLogged("live view could not read the rebuild's base backlog");
+            events.assertNotLogged(LiveViewEvent.REBUILD_BASE_BACKLOG_UNREADABLE);
 
             shutdown();
             restart();
@@ -4964,16 +5468,15 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
         Assert.assertEquals(abstention, guard.getAbstention());
         Assert.assertEquals(LiveViewRebuildRestatementGuard.VERDICT_LOST_PARTITION, guard.getVerdict());
         Assert.assertEquals("the lost partition check needs no scan", 0, guard.getReproducedRows());
-        capture.drain();
         if (abstention == LiveViewRebuildRestatementGuard.ABSTAIN_NONE) {
-            capture.assertNotLogged(ROW_SHORTFALL_STAND_DOWN_LINE);
+            events.assertNotLogged(LiveViewEvent.REBUILD_PARTIALLY_GUARDED);
         } else {
-            capture.assertLogged(ROW_SHORTFALL_STAND_DOWN_LINE + " [view=lv, reason="
+            events.assertLogged(LiveViewEvent.REBUILD_PARTIALLY_GUARDED, ROW_SHORTFALL_STAND_DOWN_LINE + " [view=lv, reason="
                     + LiveViewRebuildRestatementGuard.abstentionName(abstention) + "]");
         }
-        capture.assertNotLogged("live view rebuild from the applied base runs without the restatement guard");
+        events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
         if (abstention == LiveViewRebuildRestatementGuard.ABSTAIN_BACKLOG_UNREADABLE) {
-            capture.assertLogged("guardChecks=history floor and base partitions,");
+            events.assertLogged(LiveViewEvent.REBUILD_BASE_BACKLOG_UNREADABLE, "guardChecks=history floor and base partitions,");
         }
         assertFilteredViewRows(rows);
     }
@@ -5114,11 +5617,9 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             String cause,
             long baseApplied
     ) throws Exception {
-        capture.drain();
-        capture.assertLogged("live view rebuild from the applied base waits for the base table to apply what the view consumed "
-                + "[view=lv, cause=" + cause + ", rebuildSeqTxn=" + (baseApplied + 1)
+        events.assertLogged(LiveViewEvent.REBUILD_WAITS_FOR_BASE_APPLY, "[view=lv, cause=" + cause + ", rebuildSeqTxn=" + (baseApplied + 1)
                 + ", appliedSeqTxn=" + baseApplied + "]");
-        capture.assertNotLogged("live view recomputed window state from applied base");
+        events.assertNotLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED);
         Assert.assertEquals(
                 "no whole-view rebuild may have pinned a snapshot",
                 LiveViewRebuildRestatementGuard.ABSTAIN_NOT_EVALUATED,
@@ -5203,9 +5704,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                 guard = job.rebuildRestatementGuardForTest();
             }
 
-            capture.drain();
-            capture.assertLogged("live view could not restore its runtime from the checkpoint timeline, rebuilding from the applied base "
-                    + "[view=lv, cause=" + MID_DRAIN_CAUSE + ", error=");
+            events.assertLogged(LiveViewEvent.RUNTIME_RESTORE_FAILED_REBUILDING, "[view=lv, cause=" + MID_DRAIN_CAUSE + ", error=");
             Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_NONE, guard.getAbstention());
             Assert.assertEquals(verdict, guard.getVerdict());
             assertRebuildBlocked(instance, MID_DRAIN_CAUSE);
@@ -5327,11 +5826,10 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
         Assert.assertEquals("one turn must have faulted", 1, instance.getRefreshFaultCount());
         Assert.assertFalse("the retry must have settled the window-state debt", instance.isWindowStateDirty());
         Assert.assertEquals("the turn after the retry must have ended the retry streak", 0, instance.getFlushRetryCount());
-        capture.drain();
-        capture.assertLogged(REFUSED_RESTORE_RETRY_LINE + cause + ", evidence=the view holds rows from ");
-        capture.assertLogged("live view restored its runtime from the checkpoint timeline [view=lv, cause=");
-        capture.assertNotLogged("live view rebuild from the applied base refused");
-        capture.assertNotLogged("live view recomputed window state from applied base");
+        events.assertLogged(LiveViewEvent.REBUILD_REFUSED_RESTORE_RETRYING, "[view=lv, cause=" + cause + ", evidence=the view holds rows from ");
+        events.assertLogged(LiveViewEvent.RUNTIME_RESTORED, "[view=lv, cause=");
+        events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
+        events.assertNotLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED);
         assertLiveViewsReportsNoRecovery(instance);
     }
 
@@ -5355,12 +5853,44 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
         Assert.assertEquals("one turn must have faulted", 1, instance.getRefreshFaultCount());
         Assert.assertFalse("the retry must have settled the window-state debt", instance.isWindowStateDirty());
         Assert.assertEquals("the turn after the retry must have ended the retry streak", 0, instance.getFlushRetryCount());
-        capture.drain();
-        capture.assertLogged("live view restored its runtime from the checkpoint timeline [view=lv, cause=");
-        capture.assertNotLogged("live view rebuild from the applied base refused");
-        capture.assertNotLogged("live view restart rebuilding from applied base");
-        capture.assertNotLogged("live view recomputed window state from applied base");
+        events.assertLogged(LiveViewEvent.RUNTIME_RESTORED, "[view=lv, cause=");
+        events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
+        events.assertNotLogged(LiveViewEvent.RESTART_REBUILD);
+        events.assertNotLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED);
         assertLiveViewsReportsNoRecovery(instance);
+    }
+
+    private void assertLostRowsRebuilds(long expected) throws Exception {
+        assertQuery("SELECT o3_lost_rows_rebuild_count FROM live_views() WHERE view_name = 'lv'")
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns("o3_lost_rows_rebuild_count\n" + expected + "\n");
+    }
+
+    private void assertUnlocalizedViewMatchesItsSelectOverTheBase() throws Exception {
+        TestUtils.assertSqlCursors(
+                engine,
+                sqlExecutionContext,
+                "(SELECT created_at, account_id, "
+                        + "sum(amount) OVER (PARTITION BY account_id ORDER BY created_at ROWS BETWEEN 5 PRECEDING AND CURRENT ROW) AS cumulative_sum, "
+                        + "count(account_id) OVER (PARTITION BY account_id ORDER BY created_at ROWS BETWEEN 5 PRECEDING AND CURRENT ROW) AS cumulative_count "
+                        + "FROM tx) ORDER BY created_at, account_id",
+                "(" + VIEW_ROWS_QUERY + ") ORDER BY created_at, account_id",
+                LOG,
+                true
+        );
+    }
+
+    // Commits a row late against the unlocalized view's newest one and refreshes the view, whose repair
+    // rebuilds it from its boundary: the view has no root below the row.
+    private void repairUnlocalizedView(String lateRow) throws Exception {
+        execute(lateRow);
+        drainWalQueue();
+        try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+            driveRefreshToQuiescence(job);
+        }
+        events.assertLogged(LiveViewEvent.O3_HEAD_MISS_REPLAY_COMPLETED, "[view=lv");
+        events.assertLogged("localized=false");
     }
 
     private void assertViewRows(String expected) throws Exception {
@@ -5473,14 +6003,13 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                 .noRandomAccess()
                 .returns("view_status\tcheckpoint_recovery_phase\tlast_processed_seqtxn\n"
                         + "active\t\t" + (processedBefore + 1) + "\n");
-        capture.drain();
-        capture.assertLogged("resumeFromAnchor=true");
-        capture.assertLogged(ANCHOR_RESTORE_RETRY_LINE);
-        capture.assertLogged(TRANSIENT_RESTORE_ERROR);
-        capture.assertLogged("live view restored its runtime from the checkpoint timeline [view=lv, cause=" + MID_DRAIN_CAUSE);
-        capture.assertNotLogged("live view cannot restore its runtime from the checkpoint timeline");
-        capture.assertNotLogged("live view rebuild from the applied base refused");
-        capture.assertNotLogged("live view recomputed window state from applied base");
+        events.assertLogged(LiveViewEvent.O3_REPLAY, "resumeFromAnchor=true");
+        events.assertLogged(LiveViewEvent.O3_RESUME_ANCHOR_RESTORE_RETRYING, "[view=lv, ");
+        events.assertLogged(TRANSIENT_RESTORE_ERROR);
+        events.assertLogged(LiveViewEvent.RUNTIME_RESTORED, "[view=lv, cause=" + MID_DRAIN_CAUSE);
+        events.assertNotLogged(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING);
+        events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
+        events.assertNotLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED);
         Assert.assertFalse(instance.isInvalid());
         Assert.assertFalse(instance.isCheckpointRecoveryBlocked());
         Assert.assertEquals("a fault a retry gets past must not retire the timeline", resetsBefore, instance.getCheckpointTimelineResets());
@@ -5563,9 +6092,8 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
         }
         fault.disarm();
 
-        capture.drain();
-        capture.assertLogged("resumeFromAnchor=true");
-        capture.assertLogged("live view checkpoint timeline repair published [view=lv");
+        events.assertLogged(LiveViewEvent.O3_REPLAY, "resumeFromAnchor=true");
+        events.assertLogged(LiveViewEvent.TIMELINE_REPAIR_PUBLISHED, "[view=lv");
         Assert.assertEquals("the repair must clear its marker once", 1, fault.getRefusedClears());
         Assert.assertTrue("the repair must splice", instance.getCheckpointRepairRootsVersioned() > 0);
         Assert.assertEquals(generationBefore + generationsPublished, newestGeneration(instance));
@@ -5622,6 +6150,419 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
     }
 
     /**
+     * Seeds the unlocalized view, drops the base's middle day, and commits a row late against the
+     * last day's newest one, whose repair rebuilds the view from its boundary, with {@code fault}
+     * failing the open of a column file of the view's table that the repair's check for rows the
+     * base lost makes: with an error a retry gets past, or, when {@code isError}, with an error that
+     * is not a read fault. Returns the view's last processed seqTxn ahead of the late row.
+     */
+    private long failLostRowCheckOverALostMiddleDay(LostRowCheckOpenFault fault, boolean isError) throws Exception {
+        seedUnlocalizedView();
+        dropPartitionAndRefresh("2026-01-02", UNLOCALIZED_ROWS);
+        final LiveViewInstance instance = instance("lv");
+        final long processedBefore = instance.getLastProcessedSeqTxn();
+        execute("INSERT INTO tx (created_at, account_id, amount) VALUES ('2026-01-03T09:05:00.000000Z', 'acct-1', 64.0)");
+        drainWalQueue();
+        // No pooled reader of the view's table holds a partition open, so the check opens the
+        // column files of the partitions it walks.
+        engine.releaseAllReaders();
+        fault.arm(instance.getLiveViewToken(), isError);
+        try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+            driveRefreshToQuiescence(job);
+        }
+        Assert.assertTrue("the lost-row check must have met the open fault", fault.hasFired());
+        Assert.assertFalse("the view must keep refreshing", instance.isCheckpointRecoveryBlocked());
+        events.assertLogged(LiveViewEvent.O3_HEAD_MISS_REPLAY_COMPLETED, "[view=lv");
+        events.assertLogged("localized=false");
+        return processedBefore;
+    }
+
+    private void failLocalizedNoPrefixReplacementCommitOverALostMiddleDay(
+            ReplacementCommitFault fault
+    ) throws Exception {
+        seedSixRows("");
+        dropPartitionAndRefresh("2026-01-02");
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_MAX_CHAINED_BOUNDARIES, 0);
+        final LiveViewInstance instance = instance("lv");
+        final TableToken lvToken = instance.getLiveViewToken();
+        final long processedBefore = instance.getLastProcessedSeqTxn();
+        final long generationBefore = newestGeneration(instance);
+        final long lvSeqTxnBefore = engine.getTableSequencerAPI().lastTxn(lvToken);
+        execute("INSERT INTO tx (created_at, account_id, amount) VALUES ('2026-01-01T08:55:00.000000Z', 'acct-1', 64.0)");
+        drainWalQueue();
+        final String expectedRowsAfterRepair = """
+                created_at\taccount_id\tcumulative_sum\tcumulative_count
+                2026-01-01T08:55:00.000000Z\tacct-1\t64.0\t1
+                2026-01-01T09:00:00.000000Z\tacct-1\t65.0\t2
+                2026-01-01T09:10:00.000000Z\tacct-2\t2.0\t1
+                2026-01-02T09:00:00.000000Z\tacct-1\t4.0\t1
+                2026-01-02T09:10:00.000000Z\tacct-1\t12.0\t2
+                2026-01-03T09:00:00.000000Z\tacct-1\t16.0\t1
+                2026-01-03T09:10:00.000000Z\tacct-2\t32.0\t1
+                """;
+        final boolean[] isMarkerOnDiskAtFault = {false};
+        final long[] generationAtFault = {Numbers.LONG_NULL};
+        final long[] lvSeqTxnAtFault = {Numbers.LONG_NULL};
+        try (
+                Path crashImage = new Path().of(engine.getConfiguration().getDbRoot()).concat(CRASH_IMAGE_DIR_NAME).slash();
+                Path checkpoints = checkpointsDir(instance).slash()
+        ) {
+            final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+            fault.arm(() -> {
+                isMarkerOnDiskAtFault[0] = LiveViewCheckpointRepairMarker.exists(ff, checkpoints);
+                generationAtFault[0] = newestGeneration(instance);
+                lvSeqTxnAtFault[0] = engine.getTableSequencerAPI().lastTxn(lvToken);
+                TestUtils.copyDirectory(checkpoints, crashImage, engine.getConfiguration().getMkDirMode());
+            });
+            CairoEngine.setRoleSwitchMintObserver(fault::onMint);
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                for (int pass = 0; pass < REFRESH_QUIESCENCE_PASSES && !fault.hasFired(); pass++) {
+                    setCurrentMicros(currentMicros + CLOCK_ADVANCE_MICROS);
+                    drainWalQueue();
+                    job.processNotificationsForTest();
+                }
+            } finally {
+                CairoEngine.setRoleSwitchMintObserver(null);
+            }
+            Assert.assertTrue("the localized no-prefix repair must reach its marker-guarded commit", fault.hasFired());
+            Assert.assertTrue("the marker must be durable ahead of the commit", isMarkerOnDiskAtFault[0]);
+            Assert.assertEquals("nothing may publish or retire ahead of the commit", generationBefore, generationAtFault[0]);
+            Assert.assertEquals("the fault must land ahead of the commit", lvSeqTxnBefore, lvSeqTxnAtFault[0]);
+            Assert.assertEquals(processedBefore, instance.getLastProcessedSeqTxn());
+            Assert.assertEquals(lvSeqTxnBefore, engine.getTableSequencerAPI().lastTxn(lvToken));
+            assertViewRows(ALL_ROWS);
+            shutdown();
+            Assert.assertTrue(ff.rmdir(checkpoints));
+            TestUtils.copyDirectory(crashImage, checkpoints, engine.getConfiguration().getMkDirMode());
+            Assert.assertTrue(ff.rmdir(crashImage));
+        }
+
+        restart();
+        final LiveViewInstance restored = instance("lv");
+        Assert.assertEquals(LiveViewCheckpointRecoveryPhase.ROUTE_TIMELINE_RESTORE, restored.getCheckpointRestoreRoute());
+        Assert.assertEquals(0L, restored.getCheckpointRebuildAttempts());
+        Assert.assertEquals(1L, restored.getCheckpointTimelineResets());
+        Assert.assertEquals(generationBefore, restored.getCheckpointRestoreGeneration());
+        Assert.assertNotEquals(Numbers.LONG_NULL, restored.getCheckpointRestoreCheckpointId());
+        Assert.assertFalse("the view must keep refreshing", restored.isCheckpointRecoveryBlocked());
+        Assert.assertEquals("the correction must be consumed", processedBefore + 1, restored.getLastProcessedSeqTxn());
+        assertViewRows(expectedRowsAfterRepair);
+        assertNoRefreshFaults("lv");
+        try (Path dir = checkpointsDir(restored)) {
+            Assert.assertFalse(
+                    "no repair marker may remain after recovery",
+                    LiveViewCheckpointRepairMarker.exists(engine.getConfiguration().getFilesFacade(), dir)
+            );
+        }
+    }
+
+    private void failUnlocalizedReplacementCommitOverALostMiddleDay(
+            ReplacementCommitFault fault,
+            boolean isCrash
+    ) throws Exception {
+        seedUnlocalizedView();
+        dropPartitionAndRefresh("2026-01-02", UNLOCALIZED_ROWS);
+        final LiveViewInstance instance = instance("lv");
+        final TableToken lvToken = instance.getLiveViewToken();
+        final long processedBefore = instance.getLastProcessedSeqTxn();
+        final long generationBefore = newestGeneration(instance);
+        final long lvSeqTxnBefore = engine.getTableSequencerAPI().lastTxn(lvToken);
+        execute("INSERT INTO tx (created_at, account_id, amount) VALUES ('2026-01-03T09:05:00.000000Z', 'acct-1', 64.0)");
+        drainWalQueue();
+        final boolean[] isMarkerOnDiskAtFault = {false};
+        final long[] generationAtFault = {Numbers.LONG_NULL};
+        final long[] lvSeqTxnAtFault = {Numbers.LONG_NULL};
+        try (
+                Path crashImage = new Path().of(engine.getConfiguration().getDbRoot()).concat(CRASH_IMAGE_DIR_NAME).slash();
+                Path checkpoints = checkpointsDir(instance).slash()
+        ) {
+            final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+            fault.arm(() -> {
+                isMarkerOnDiskAtFault[0] = LiveViewCheckpointRepairMarker.exists(ff, checkpoints);
+                generationAtFault[0] = newestGeneration(instance);
+                lvSeqTxnAtFault[0] = engine.getTableSequencerAPI().lastTxn(lvToken);
+                if (isCrash) {
+                    TestUtils.copyDirectory(checkpoints, crashImage, engine.getConfiguration().getMkDirMode());
+                }
+            });
+            CairoEngine.setRoleSwitchMintObserver(fault::onMint);
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                if (isCrash) {
+                    for (int pass = 0; pass < REFRESH_QUIESCENCE_PASSES && !fault.hasFired(); pass++) {
+                        setCurrentMicros(currentMicros + CLOCK_ADVANCE_MICROS);
+                        drainWalQueue();
+                        job.processNotificationsForTest();
+                    }
+                } else {
+                    driveRefreshToQuiescence(job);
+                }
+            } finally {
+                CairoEngine.setRoleSwitchMintObserver(null);
+            }
+            Assert.assertTrue("the unlocalized repair must reach its marker-guarded commit", fault.hasFired());
+            Assert.assertTrue("the marker must be durable ahead of the commit", isMarkerOnDiskAtFault[0]);
+            Assert.assertEquals("nothing may publish or retire ahead of the commit", generationBefore, generationAtFault[0]);
+            Assert.assertEquals("the fault must land ahead of the commit", lvSeqTxnBefore, lvSeqTxnAtFault[0]);
+            if (isCrash) {
+                Assert.assertEquals(processedBefore, instance.getLastProcessedSeqTxn());
+                Assert.assertEquals(lvSeqTxnBefore, engine.getTableSequencerAPI().lastTxn(lvToken));
+                assertViewRows(UNLOCALIZED_ROWS);
+                shutdown();
+                Assert.assertTrue(ff.rmdir(checkpoints));
+                TestUtils.copyDirectory(crashImage, checkpoints, engine.getConfiguration().getMkDirMode());
+                Assert.assertTrue(ff.rmdir(crashImage));
+            } else {
+                Assert.assertFalse("the view must keep refreshing", instance.isCheckpointRecoveryBlocked());
+                events.assertLogged(LiveViewEvent.RUNTIME_RESTORED, "[view=lv, cause=" + MID_DRAIN_CAUSE);
+                events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
+                events.assertLogged(LiveViewEvent.O3_HEAD_MISS_REPLAY_COMPLETED, "[view=lv");
+                events.assertLogged("localized=false");
+                Assert.assertEquals(1, instance.getCheckpointRuntimeRestores());
+                Assert.assertEquals("the commit fault is the one fault", 1, instance.getRefreshFaultCount());
+                Assert.assertEquals("the retry must consume the correction", processedBefore + 1, instance.getLastProcessedSeqTxn());
+                Assert.assertFalse("the completed repair owes no marker", LiveViewCheckpointRepairMarker.exists(ff, checkpoints));
+                assertUnlocalizedViewMatchesItsSelectOverTheBase();
+                assertLostRowsRebuilds(1);
+                shutdown();
+            }
+        }
+
+        restart();
+        final LiveViewInstance restored = instance("lv");
+        if (isCrash) {
+            // Restart restored from the pre-crash timeline (clearing the stale marker), then the
+            // pending unlocalized repair ran and legitimately retired that timeline once.
+            Assert.assertEquals(LiveViewCheckpointRecoveryPhase.ROUTE_TIMELINE_RESTORE, restored.getCheckpointRestoreRoute());
+            Assert.assertEquals(0L, restored.getCheckpointRebuildAttempts());
+            Assert.assertEquals(1L, restored.getCheckpointTimelineResets());
+            Assert.assertEquals(generationBefore, restored.getCheckpointRestoreGeneration());
+            Assert.assertNotEquals(Numbers.LONG_NULL, restored.getCheckpointRestoreCheckpointId());
+        } else {
+            assertRestoredFromTimeline("lv");
+        }
+        Assert.assertFalse("the view must keep refreshing", restored.isCheckpointRecoveryBlocked());
+        Assert.assertEquals("the correction must be consumed", processedBefore + 1, restored.getLastProcessedSeqTxn());
+        assertUnlocalizedViewMatchesItsSelectOverTheBase();
+        if (isCrash) {
+            assertLostRowsRebuilds(1);
+        }
+        assertNoRefreshFaults("lv");
+        try (Path dir = checkpointsDir(restored)) {
+            Assert.assertFalse(
+                    "no repair marker may remain after recovery",
+                    LiveViewCheckpointRepairMarker.exists(engine.getConfiguration().getFilesFacade(), dir)
+            );
+        }
+
+        if (isCrash) {
+            shutdown();
+            restart();
+            assertRestoredFromTimeline("lv");
+            Assert.assertFalse(instance("lv").isCheckpointRecoveryBlocked());
+            assertUnlocalizedViewMatchesItsSelectOverTheBase();
+            assertNoRefreshFaults("lv");
+        }
+    }
+
+    private void crashBetweenUnlocalizedReplacementCommitAndRetire(
+            RetireAfterCommitWitness witness,
+            boolean isTxnLogTailLost
+    ) throws Exception {
+        seedUnlocalizedView();
+        final LiveViewInstance instance = instance("lv");
+        final TableToken lvToken = instance.getLiveViewToken();
+        final long processedBefore = instance.getLastProcessedSeqTxn();
+        final long generationBefore = newestGeneration(instance);
+        final long lvSeqTxnBefore = engine.getTableSequencerAPI().lastTxn(lvToken);
+        execute("INSERT INTO tx (created_at, account_id, amount) VALUES ('2026-01-03T09:05:00.000000Z', 'acct-1', 64.0)");
+        drainWalQueue();
+        final boolean[] isMarkerOnDiskAtCrash = {false};
+        final long[] generationAtCrash = {Numbers.LONG_NULL};
+        final long[] lvSeqTxnAtCrash = {Numbers.LONG_NULL};
+        try (
+                Path crashImage = new Path().of(engine.getConfiguration().getDbRoot()).concat(CRASH_IMAGE_DIR_NAME).slash();
+                Path checkpoints = checkpointsDir(instance).slash()
+        ) {
+            final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+            witness.arm(() -> {
+                isMarkerOnDiskAtCrash[0] = LiveViewCheckpointRepairMarker.exists(ff, checkpoints);
+                generationAtCrash[0] = newestGeneration(instance);
+                lvSeqTxnAtCrash[0] = engine.getTableSequencerAPI().lastTxn(lvToken);
+                TestUtils.copyDirectory(checkpoints, crashImage, engine.getConfiguration().getMkDirMode());
+            });
+            CairoEngine.setRoleSwitchMintObserver(witness::onMint);
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+            } finally {
+                CairoEngine.setRoleSwitchMintObserver(null);
+            }
+            Assert.assertTrue("the post-commit retire must have run", witness.hasFired());
+            events.assertLogged(LiveViewEvent.O3_HEAD_MISS_REPLAY_COMPLETED, "[view=lv");
+            events.assertLogged("localized=false");
+            assertUnlocalizedViewMatchesItsSelectOverTheBase();
+            assertNoRefreshFaults("lv");
+
+            shutdown();
+            Assert.assertTrue(ff.rmdir(checkpoints));
+            TestUtils.copyDirectory(crashImage, checkpoints, engine.getConfiguration().getMkDirMode());
+            Assert.assertTrue(ff.rmdir(crashImage));
+        }
+        if (isTxnLogTailLost) {
+            Assert.assertEquals(
+                    "the table must hold the replacement the txnlog loses",
+                    lvSeqTxnBefore + 1,
+                    loseLiveViewTxnLogTail(lvToken, lvSeqTxnBefore)
+            );
+        }
+        Assert.assertTrue("the crash must land after the marker is durable", isMarkerOnDiskAtCrash[0]);
+        Assert.assertEquals("the timeline must still stand at the marker's generation", generationBefore, generationAtCrash[0]);
+        Assert.assertEquals("the replacement must have committed ahead of the retire", lvSeqTxnBefore + 1, lvSeqTxnAtCrash[0]);
+
+        restart();
+        events.assertLogged(LiveViewEvent.RESTART_REBUILD, "[view=lv, cause=prefix preservation repair marker present");
+        assertRebuiltFromAppliedBase("lv");
+        final LiveViewInstance rebuilt = instance("lv");
+        Assert.assertFalse(rebuilt.isCheckpointRecoveryBlocked());
+        Assert.assertEquals(processedBefore + 1, rebuilt.getLastProcessedSeqTxn());
+        assertUnlocalizedViewMatchesItsSelectOverTheBase();
+        assertNoRefreshFaults("lv");
+        try (Path dir = checkpointsDir(rebuilt)) {
+            Assert.assertFalse(
+                    "the rebuild retires the timeline and the marker with it",
+                    LiveViewCheckpointRepairMarker.exists(engine.getConfiguration().getFilesFacade(), dir)
+            );
+        }
+    }
+
+    private void failPureDeleteUnlocalizedReplacementCommitOverALostDay(
+            ReplacementCommitFault fault,
+            boolean isCrash
+    ) throws Exception {
+        execute("CREATE TABLE tx (created_at TIMESTAMP, account_id SYMBOL, amount DOUBLE) "
+                + "TIMESTAMP(created_at) PARTITION BY DAY WAL DEDUP UPSERT KEYS(created_at, account_id)");
+        execute("""
+                CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS
+                SELECT created_at, account_id,
+                       sum(amount) OVER (PARTITION BY account_id ORDER BY created_at ROWS BETWEEN 5 PRECEDING AND CURRENT ROW) AS cumulative_sum,
+                       count(account_id) OVER (PARTITION BY account_id ORDER BY created_at ROWS BETWEEN 5 PRECEDING AND CURRENT ROW) AS cumulative_count,
+                       lag(amount, 1) IGNORE NULLS OVER (PARTITION BY account_id ORDER BY created_at ROWS BETWEEN 5 PRECEDING AND CURRENT ROW) AS previous_amount
+                FROM tx
+                WHERE amount > 0""");
+        final String twoDayRows = """
+                created_at\taccount_id\tcumulative_sum\tcumulative_count
+                2026-01-01T09:00:00.000000Z\tacct-1\t1.0\t1
+                2026-01-02T09:00:00.000000Z\tacct-1\t3.0\t2
+                """;
+        final String frozenDayOneRows = """
+                created_at\taccount_id\tcumulative_sum\tcumulative_count
+                2026-01-01T09:00:00.000000Z\tacct-1\t1.0\t1
+                """;
+        try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+            driveSeedToCompletion(job, "lv");
+            execute("""
+                    INSERT INTO tx (created_at, account_id, amount) VALUES
+                        ('2026-01-01T09:00:00.000000Z', 'acct-1', 1.0),
+                        ('2026-01-02T09:00:00.000000Z', 'acct-1', 2.0)""");
+            drainWalQueue();
+            driveRefreshToQuiescence(job);
+        }
+        assertViewRows(twoDayRows);
+        Assert.assertEquals("one boundary for the one commit", 1, countSealedBoundaries("lv"));
+        dropPartitionAndRefresh("2026-01-01", twoDayRows);
+
+        final LiveViewInstance instance = instance("lv");
+        final TableToken lvToken = instance.getLiveViewToken();
+        final long processedBefore = instance.getLastProcessedSeqTxn();
+        final long generationBefore = newestGeneration(instance);
+        final long lvSeqTxnBefore = engine.getTableSequencerAPI().lastTxn(lvToken);
+        // Replace day two's only row with one the filter rejects: the base now holds zero
+        // qualifying rows and the DATA trigger at day two authorises a pure-delete REPLACE_RANGE
+        // over [2026-01-02T09:00, +inf), leaving frozen day one standing.
+        execute("INSERT INTO tx (created_at, account_id, amount) VALUES ('2026-01-02T09:00:00.000000Z', 'acct-1', -1.0)");
+        drainWalQueue();
+
+        final boolean[] isMarkerOnDiskAtFault = {false};
+        final long[] generationAtFault = {Numbers.LONG_NULL};
+        final long[] lvSeqTxnAtFault = {Numbers.LONG_NULL};
+        try (
+                Path crashImage = new Path().of(engine.getConfiguration().getDbRoot()).concat(CRASH_IMAGE_DIR_NAME).slash();
+                Path checkpoints = checkpointsDir(instance).slash()
+        ) {
+            final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+            fault.arm(() -> {
+                isMarkerOnDiskAtFault[0] = LiveViewCheckpointRepairMarker.exists(ff, checkpoints);
+                generationAtFault[0] = newestGeneration(instance);
+                lvSeqTxnAtFault[0] = engine.getTableSequencerAPI().lastTxn(lvToken);
+                if (isCrash) {
+                    TestUtils.copyDirectory(checkpoints, crashImage, engine.getConfiguration().getMkDirMode());
+                }
+            });
+            CairoEngine.setRoleSwitchMintObserver(fault::onMint);
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                if (isCrash) {
+                    for (int pass = 0; pass < REFRESH_QUIESCENCE_PASSES && !fault.hasFired(); pass++) {
+                        setCurrentMicros(currentMicros + CLOCK_ADVANCE_MICROS);
+                        drainWalQueue();
+                        job.processNotificationsForTest();
+                    }
+                } else {
+                    driveRefreshToQuiescence(job);
+                }
+            } finally {
+                CairoEngine.setRoleSwitchMintObserver(null);
+            }
+            Assert.assertTrue("the pure-delete repair must reach its marker-guarded commit", fault.hasFired());
+            Assert.assertTrue("the marker must be durable ahead of the commit", isMarkerOnDiskAtFault[0]);
+            Assert.assertEquals("nothing may publish or retire ahead of the commit", generationBefore, generationAtFault[0]);
+            Assert.assertEquals("the fault must land ahead of the commit", lvSeqTxnBefore, lvSeqTxnAtFault[0]);
+            if (isCrash) {
+                Assert.assertEquals(processedBefore, instance.getLastProcessedSeqTxn());
+                Assert.assertEquals(lvSeqTxnBefore, engine.getTableSequencerAPI().lastTxn(lvToken));
+                assertViewRows(twoDayRows);
+                shutdown();
+                Assert.assertTrue(ff.rmdir(checkpoints));
+                TestUtils.copyDirectory(crashImage, checkpoints, engine.getConfiguration().getMkDirMode());
+                Assert.assertTrue(ff.rmdir(crashImage));
+            } else {
+                Assert.assertFalse("the view must keep refreshing", instance.isCheckpointRecoveryBlocked());
+                events.assertLogged(LiveViewEvent.RUNTIME_RESTORED, "[view=lv, cause=" + MID_DRAIN_CAUSE);
+                events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
+                events.assertLogged(LiveViewEvent.O3_HEAD_MISS_EMPTIED_RANGE_CLEARED, "[view=lv");
+                Assert.assertEquals(1, instance.getCheckpointRuntimeRestores());
+                Assert.assertEquals("the commit fault is the one fault", 1, instance.getRefreshFaultCount());
+                Assert.assertEquals("the retry must consume the correction", processedBefore + 1, instance.getLastProcessedSeqTxn());
+                Assert.assertFalse("the completed pure-delete owes no marker", LiveViewCheckpointRepairMarker.exists(ff, checkpoints));
+                try (Path timeline = new Path()) {
+                    LiveViewCheckpointLayout.timelinePath(timeline, checkpoints);
+                    Assert.assertFalse("the pure-delete must retire the timeline after committing", ff.exists(timeline.$()));
+                }
+                assertViewRows(frozenDayOneRows);
+                return;
+            }
+        }
+
+        restart();
+        final LiveViewInstance restored = instance("lv");
+        // Restart restored from the pre-crash timeline (clearing the stale marker), then the
+        // pending pure-delete repair ran and legitimately retired that timeline once.
+        Assert.assertEquals(LiveViewCheckpointRecoveryPhase.ROUTE_TIMELINE_RESTORE, restored.getCheckpointRestoreRoute());
+        Assert.assertEquals(0L, restored.getCheckpointRebuildAttempts());
+        Assert.assertEquals(1L, restored.getCheckpointTimelineResets());
+        Assert.assertEquals(generationBefore, restored.getCheckpointRestoreGeneration());
+        Assert.assertNotEquals(Numbers.LONG_NULL, restored.getCheckpointRestoreCheckpointId());
+        events.assertLogged(LiveViewEvent.O3_HEAD_MISS_EMPTIED_RANGE_CLEARED, "[view=lv");
+        Assert.assertFalse("the view must keep refreshing", restored.isCheckpointRecoveryBlocked());
+        Assert.assertEquals("the correction must be consumed", processedBefore + 1, restored.getLastProcessedSeqTxn());
+        assertViewRows(frozenDayOneRows);
+        assertNoRefreshFaults("lv");
+        try (Path dir = checkpointsDir(restored); Path timeline = new Path()) {
+            LiveViewCheckpointLayout.timelinePath(timeline, dir);
+            Assert.assertFalse("the completed pure-delete owes no marker", LiveViewCheckpointRepairMarker.exists(engine.getConfiguration().getFilesFacade(), dir));
+            Assert.assertFalse("the pure-delete must retire the timeline after committing", engine.getConfiguration().getFilesFacade().exists(timeline.$()));
+        }
+    }
+
+    /**
      * Commits {@code correction}, whose repair replays through the primary runtime, and has
      * {@code fault} fail that replay's read of day three: past the wipe that leaves the runtime
      * dirty, and past every row the replay reads below day three, ahead of the replacement commit.
@@ -5634,7 +6575,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
      * day the base lost and stop the view.
      */
     private void failRepairReadAndRestoreInPlace(
-            BasePartitionReadFault fault,
+            LiveViewBasePartitionReadFault fault,
             String correction,
             String correctedRows
     ) throws Exception {
@@ -5660,10 +6601,9 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
         Assert.assertTrue("the replay must have met the read fault", fault.hasFired());
         Assert.assertFalse("a replay that has not reached its replacement commit owes no repair marker", isMarkerOnDiskAtFault[0]);
         Assert.assertFalse("the view must keep refreshing", instance.isCheckpointRecoveryBlocked());
-        capture.drain();
-        capture.assertLogged("resumeFromAnchor=false");
-        capture.assertLogged("live view restored its runtime from the checkpoint timeline [view=lv, cause=mid-drain refresh failure");
-        capture.assertNotLogged("live view rebuild from the applied base refused");
+        events.assertLogged(LiveViewEvent.O3_REPLAY, "resumeFromAnchor=false");
+        events.assertLogged(LiveViewEvent.RUNTIME_RESTORED, "[view=lv, cause=mid-drain refresh failure");
+        events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
         Assert.assertEquals(1, instance.getCheckpointRuntimeRestores());
         Assert.assertEquals("the fault is the one fault", 1, instance.getRefreshFaultCount());
         Assert.assertEquals("the retry must consume the correction", processedBefore + 1, instance.getLastProcessedSeqTxn());
@@ -5722,8 +6662,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                 }
             }
             Assert.assertTrue("the replay must have reached its first staged root", fault.hasFired());
-            capture.drain();
-            capture.assertLogged("resumeFromAnchor=true");
+            events.assertLogged(LiveViewEvent.O3_REPLAY, "resumeFromAnchor=true");
             if (isCrash) {
                 // The turn the fault ended committed nothing, so the directory copied inside it is
                 // the whole durable state a crash at that point leaves.
@@ -5731,8 +6670,8 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                 assertViewRows(ALL_ROWS);
             } else {
                 Assert.assertFalse("the view must keep refreshing", instance.isCheckpointRecoveryBlocked());
-                capture.assertLogged("live view restored its runtime from the checkpoint timeline [view=lv, cause=mid-drain refresh failure");
-                capture.assertNotLogged("live view rebuild from the applied base refused");
+                events.assertLogged(LiveViewEvent.RUNTIME_RESTORED, "[view=lv, cause=mid-drain refresh failure");
+                events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
                 Assert.assertEquals(1, instance.getCheckpointRuntimeRestores());
                 Assert.assertEquals("the fault is the one fault", 1, instance.getRefreshFaultCount());
                 Assert.assertEquals("the retry must consume the correction", processedBefore + 1, instance.getLastProcessedSeqTxn());
@@ -5885,8 +6824,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                 CairoEngine.setRoleSwitchMintObserver(null);
             }
             Assert.assertTrue("the repair must have reached its replacement commit", fault.hasFired());
-            capture.drain();
-            capture.assertLogged("resumeFromAnchor=true");
+            events.assertLogged(LiveViewEvent.O3_REPLAY, "resumeFromAnchor=true");
             if (isCrash) {
                 // The turn the fault ended committed nothing, so the directory copied inside it is
                 // the whole durable state a crash at that point leaves.
@@ -5895,8 +6833,8 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                 assertViewRows(ALL_ROWS);
             } else {
                 Assert.assertFalse("the view must keep refreshing", instance.isCheckpointRecoveryBlocked());
-                capture.assertLogged("live view restored its runtime from the checkpoint timeline [view=lv, cause=mid-drain refresh failure");
-                capture.assertNotLogged("live view rebuild from the applied base refused");
+                events.assertLogged(LiveViewEvent.RUNTIME_RESTORED, "[view=lv, cause=mid-drain refresh failure");
+                events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
                 Assert.assertEquals(1, instance.getCheckpointRuntimeRestores());
                 Assert.assertEquals("the fault is the one fault", 1, instance.getRefreshFaultCount());
                 Assert.assertEquals("the retry must consume the correction", processedBefore + 1, instance.getLastProcessedSeqTxn());
@@ -5968,8 +6906,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                 CairoEngine.setRoleSwitchMintObserver(null);
             }
             Assert.assertTrue("the splice must have started its publication", witness.hasFired());
-            capture.drain();
-            capture.assertLogged("resumeFromAnchor=true");
+            events.assertLogged(LiveViewEvent.O3_REPLAY, "resumeFromAnchor=true");
             Assert.assertTrue("the splice must publish", instance.getCheckpointRepairRootsVersioned() > 0);
             assertViewRows(CORRECTED_DAY_THREE_ROWS);
             assertNoRefreshFaults("lv");
@@ -5993,8 +6930,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
         Assert.assertEquals("the replacement must have committed", lvSeqTxnBefore + 1, lvSeqTxnAtCrash[0]);
 
         restart();
-        capture.drain();
-        capture.assertLogged("live view restart rebuilding from applied base [view=lv, cause=prefix preservation repair marker present");
+        events.assertLogged(LiveViewEvent.RESTART_REBUILD, "[view=lv, cause=prefix preservation repair marker present");
         assertRebuiltFromAppliedBase("lv");
         final LiveViewInstance rebuilt = instance("lv");
         Assert.assertFalse(rebuilt.isCheckpointRecoveryBlocked());
@@ -6220,10 +7156,9 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
     private void parkTruncatingRepairAndRestart(boolean isCrash) throws Exception {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_MAX_CHAINED_BOUNDARIES, 0);
         parkRepairAndRestart(isCrash);
-        capture.drain();
-        capture.assertLogged("live view O3 head miss declined the checkpoint splice, truncating instead [view=lv");
-        capture.assertLogged("live view O3 repair yielded on its turn budget [view=lv");
-        capture.assertNotLogged("live view rebuild from the applied base refused");
+        events.assertLogged(LiveViewEvent.O3_HEAD_MISS_SPLICE_DECLINED, "[view=lv");
+        events.assertLogged(LiveViewEvent.O3_REPAIR_YIELDED, "[view=lv");
+        events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
     }
 
     /**
@@ -6269,10 +7204,9 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
         execute("INSERT INTO tx (created_at, account_id, amount) VALUES ('2026-01-02T09:05:00.000000Z', 'acct-1', 64.0)");
         drainWalQueue();
         cancelRefreshTurn(cancelled);
-        capture.drain();
-        capture.assertLogged("resumeFromAnchor=false");
-        capture.assertLogged("live view refresh cancelled [view=lv");
-        capture.assertNotLogged("live view O3 head-miss replay completed");
+        events.assertLogged(LiveViewEvent.O3_REPLAY, "resumeFromAnchor=false");
+        events.assertLogged(LiveViewEvent.REFRESH_CANCELLED, "[view=lv");
+        events.assertNotLogged(LiveViewEvent.O3_HEAD_MISS_REPLAY_COMPLETED);
         Assert.assertEquals("a cancelled replay must not consume the correction", processedBefore, cancelled.getLastProcessedSeqTxn());
         assertViewRows(UNLOCALIZED_ROWS);
         final boolean isTimelineOnDiskAfterCancel = new File(checkpointsRootByDirName(), LiveViewCheckpointLayout.TIMELINE_FILE_NAME).exists();
@@ -6294,10 +7228,9 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
         Assert.assertEquals(1, restored.getCheckpointTimelineResets());
         assertViewRows(UNLOCALIZED_CORRECTED_ROWS);
         assertNoRefreshFaults("lv");
-        capture.drain();
-        capture.assertLogged("live view O3 head-miss replay completed [view=lv");
-        capture.assertLogged("localized=false");
-        capture.assertNotLogged("live view rebuild from the applied base refused");
+        events.assertLogged(LiveViewEvent.O3_HEAD_MISS_REPLAY_COMPLETED, "[view=lv");
+        events.assertLogged("localized=false");
+        events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
 
         shutdown();
         restart();
@@ -6466,45 +7399,6 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
     }
 
     /**
-     * Once armed, fails the first read-only open of a column file in one base partition, which
-     * is what a bad partition read inside a repair replay looks like: a fault that is not a base
-     * metadata change, so the view recovers from it as a mid-drain failure. Only a reader opens a
-     * partition's column files read-only, and the cases arm it once the base has applied the
-     * commit they repair and every pooled reader is gone, so the replay's own scan is the first
-     * to read that partition.
-     */
-    private static final class BasePartitionReadFault extends TestFilesFacadeImpl {
-        private final AtomicBoolean hasFired = new AtomicBoolean();
-        private final AtomicBoolean isArmed = new AtomicBoolean();
-        private volatile Runnable onFault;
-        private volatile String partitionPathPart;
-
-        @Override
-        public long openRO(LPSZ name) {
-            if (isArmed.get()
-                    && Utf8s.containsAscii(name, partitionPathPart)
-                    && Utf8s.endsWithAscii(name, ".d")
-                    && isArmed.compareAndSet(true, false)) {
-                onFault.run();
-                hasFired.set(true);
-                return -1;
-            }
-            return super.openRO(name);
-        }
-
-        void arm(TableToken baseToken, String partitionName, Runnable onFault) {
-            this.partitionPathPart = Files.SEPARATOR + baseToken.getDirName() + Files.SEPARATOR + partitionName;
-            this.onFault = onFault;
-            hasFired.set(false);
-            isArmed.set(true);
-        }
-
-        boolean hasFired() {
-            return hasFired.get();
-        }
-    }
-
-    /**
      * A {@link TimelineOpenFault} that can also fail every read-only open of one table's
      * sequencer metadata change index, {@code _txnlog.meta.i}. Nothing else opens that file
      * read-only once the base has applied its backlog: the change log is what records which
@@ -6550,6 +7444,61 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
 
         int getDedupHistoryFailures() {
             return dedupHistoryFailures.get();
+        }
+    }
+
+    /**
+     * Once armed, fails the first read-only open of a column file of the view's table that an
+     * out-of-order repair's check for rows the base lost makes ({@code findDurableRowTheBaseLost}):
+     * the open reports {@link #TRANSIENT_ERRNO}, or, when armed with {@code isError}, throws a
+     * {@link CairoError}, which no handler of a read fault takes. The cases arm it once every
+     * pooled reader is gone, so the check opens the column files of the view partitions it walks.
+     */
+    private static final class LostRowCheckOpenFault extends TestFilesFacadeImpl {
+        private final AtomicBoolean hasFired = new AtomicBoolean();
+        private final AtomicBoolean isArmed = new AtomicBoolean();
+        private final AtomicBoolean isErrnoPending = new AtomicBoolean();
+        private volatile boolean isError;
+        private volatile String viewPathPart;
+
+        @Override
+        public int errno() {
+            return isErrnoPending.compareAndSet(true, false) ? TRANSIENT_ERRNO : super.errno();
+        }
+
+        @Override
+        public long openRO(LPSZ name) {
+            if (isArmed.get()
+                    && Utf8s.containsAscii(name, viewPathPart)
+                    && Utf8s.endsWithAscii(name, ".d")
+                    && isCheckingForLostRows()
+                    && isArmed.compareAndSet(true, false)) {
+                hasFired.set(true);
+                if (isError) {
+                    throw new CairoError("simulated open error in the lost-row check");
+                }
+                isErrnoPending.set(true);
+                return -1;
+            }
+            return super.openRO(name);
+        }
+
+        void arm(TableToken viewToken, boolean isError) {
+            this.viewPathPart = Files.SEPARATOR + viewToken.getDirName() + Files.SEPARATOR;
+            this.isError = isError;
+            hasFired.set(false);
+            isArmed.set(true);
+        }
+
+        boolean hasFired() {
+            return hasFired.get();
+        }
+
+        private static boolean isCheckingForLostRows() {
+            return StackWalker.getInstance().walk(frames -> frames.anyMatch(
+                    frame -> LiveViewRefreshJob.class.getName().equals(frame.getClassName())
+                            && "findDurableRowTheBaseLost".equals(frame.getMethodName())
+            ));
         }
     }
 
@@ -6649,59 +7598,6 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
     }
 
     /**
-     * Fills one table's reader pool when run, taking every reader the pool still has to give, so
-     * the next acquisition of that table's reader finds the pool full. Installed as the engine's
-     * pool listener, it gives them all back the moment the pool refuses that acquisition, before
-     * the refused caller can ask again - the way busy readers come back on their own.
-     * {@link #close()} gives back whatever it still holds.
-     */
-    private static final class ReaderPoolExhaustion implements PoolListener, Runnable, QuietCloseable {
-        private final ObjList<TableReader> heldReaders = new ObjList<>();
-        private final TableToken token;
-        private boolean isArmed;
-        private int refusals;
-
-        ReaderPoolExhaustion(TableToken token) {
-            this.token = token;
-        }
-
-        @Override
-        public void close() {
-            isArmed = false;
-            Misc.freeObjListAndClear(heldReaders);
-        }
-
-        @Override
-        public void onEvent(byte factoryType, long thread, TableToken tableToken, short event, short segment, short position) {
-            if (isArmed
-                    && factoryType == PoolListener.SRC_READER
-                    && event == PoolListener.EV_FULL
-                    && token.equals(tableToken)) {
-                refusals++;
-                close();
-            }
-        }
-
-        @Override
-        public void run() {
-            Assert.assertEquals("the pool must be filled once", 0, heldReaders.size());
-            try {
-                while (true) {
-                    heldReaders.add(engine.getReader(token));
-                }
-            } catch (EntryUnavailableException full) {
-                TestUtils.assertContains(full.getFlyweightMessage(), AbstractMultiTenantPool.POOL_SIZE);
-            }
-            Assert.assertTrue("the pool must have had readers to give", heldReaders.size() > 0);
-            isArmed = true;
-        }
-
-        int getRefusals() {
-            return refusals;
-        }
-    }
-
-    /**
      * Once armed, fails the first read-only open the refresh job makes while it compiles a
      * view's SELECT ({@code getWindowFactory}), and has it report {@link #TRANSIENT_ERRNO}. The
      * cases arm it on a restart, after every pooled reader is gone, where the compile is the
@@ -6781,6 +7677,60 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
 
         void arm(Runnable onPublication) {
             this.onPublication = onPublication;
+            hasFired.set(false);
+            isCommitMinted.set(false);
+            isMarkerPublished.set(false);
+            isArmed.set(true);
+        }
+
+        boolean hasFired() {
+            return hasFired.get();
+        }
+
+        void onMint() {
+            if (isMarkerPublished.get()) {
+                isCommitMinted.set(true);
+            }
+        }
+    }
+
+    /**
+     * Runs the armed action once, immediately before the first removal of {@code _timeline} that
+     * follows a marker-guarded replacement commit. The action observes the committed replacement,
+     * the live repair marker still on disk, and the timeline still standing at the generation the
+     * marker recorded. Fails nothing.
+     */
+    private static final class RetireAfterCommitWitness extends TestFilesFacadeImpl {
+        private final AtomicBoolean hasFired = new AtomicBoolean();
+        private final AtomicBoolean isArmed = new AtomicBoolean();
+        private final AtomicBoolean isCommitMinted = new AtomicBoolean();
+        private final AtomicBoolean isMarkerPublished = new AtomicBoolean();
+        private volatile Runnable onRetire;
+
+        @Override
+        public boolean removeQuiet(LPSZ name) {
+            if (isCommitMinted.get()
+                    && Utf8s.endsWithAscii(name, LiveViewCheckpointLayout.TIMELINE_FILE_NAME)
+                    && isArmed.compareAndSet(true, false)) {
+                onRetire.run();
+                hasFired.set(true);
+            }
+            return super.removeQuiet(name);
+        }
+
+        @Override
+        public int rename(LPSZ from, LPSZ to) {
+            final int result = super.rename(from, to);
+            if (result == Files.FILES_RENAME_OK
+                    && isArmed.get()
+                    && Utf8s.endsWithAscii(to, LiveViewCheckpointLayout.REPAIRING_MARKER_FILE_NAME)) {
+                isMarkerPublished.set(true);
+            }
+            return result;
+        }
+
+        void arm(Runnable onRetire) {
+            this.onRetire = onRetire;
             hasFired.set(false);
             isCommitMinted.set(false);
             isMarkerPublished.set(false);

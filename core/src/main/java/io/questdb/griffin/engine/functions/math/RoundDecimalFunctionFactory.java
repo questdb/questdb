@@ -28,13 +28,16 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.DecimalUtil;
 import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimal64;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
@@ -42,7 +45,8 @@ import java.math.RoundingMode;
 
 public class RoundDecimalFunctionFactory implements FunctionFactory {
     /**
-     * Generates a function that will round the provided value.
+     * Generates a function that will round the provided value. It closes its arguments the same way
+     * {@link FunctionFactory#newInstance} does.
      *
      * @param value         to be rounded
      * @param roundingScale is the position relative to the dot in the value that will be used for rounding, it may
@@ -52,7 +56,9 @@ public class RoundDecimalFunctionFactory implements FunctionFactory {
      */
     public static Function newInstance(Function value, Function roundingScale, RoundingMode roundingMode) {
         if (roundingScale.isConstant()) {
-            return newConstantInstance(value, roundingScale.getInt(null), roundingMode);
+            final Function result = newConstantInstance(value, roundingScale.getInt(null), roundingMode);
+            Misc.free(roundingScale);
+            return result;
         }
 
         // If the rounding scale is dynamic, we will keep the same target scale as the original type for representation
@@ -90,6 +96,7 @@ public class RoundDecimalFunctionFactory implements FunctionFactory {
         final int scale = ColumnType.getDecimalScale(type);
 
         if (roundingScale == Numbers.INT_NULL) {
+            Misc.free(value);
             return DecimalUtil.createNullDecimalConstant(1, 0);
         }
 
@@ -205,8 +212,33 @@ public class RoundDecimalFunctionFactory implements FunctionFactory {
                                       RoundingMode roundingMode) implements DecimalTransformer {
 
         @Override
+        public void close() {
+            Misc.free(scale);
+        }
+
+        @Override
+        public void cursorClosed() {
+            scale.cursorClosed();
+        }
+
+        @Override
         public String getName() {
             return "round";
+        }
+
+        @Override
+        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            scale.init(symbolTableSource, executionContext);
+        }
+
+        @Override
+        public boolean isConstant() {
+            return scale.isConstant();
+        }
+
+        @Override
+        public void toTop() {
+            scale.toTop();
         }
 
         @Override

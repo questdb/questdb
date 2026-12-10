@@ -387,6 +387,9 @@ public class MultiHorizonJoinRecordCursorFactory extends AbstractRecordCursorFac
                 for (int s = 0; s < count; s++) {
                     cleanupFailure = slaveStates.getQuick(s).cursorClosed(cleanupFailure);
                 }
+                cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, keyFunctions);
+                cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, recordFunctions);
+                cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, groupByFunctions);
                 CairoException.rethrowCleanupFailure(cleanupFailure);
             }
         }

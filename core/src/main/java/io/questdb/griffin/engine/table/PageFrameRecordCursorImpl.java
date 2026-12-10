@@ -40,6 +40,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Misc;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
     private static final long NO_SKIP_WALK = -1;
@@ -58,13 +59,17 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
     private long maxRowsAfterSkip = RecordCursor.UNBOUNDED_ROW_COUNT;
     private RowCursor rowCursor;
     private long rowsProducedSinceSkip;
+    // The rows the last skipRows() call passed one at a time through hasNext(), in its row-by-row branch; 0 when it
+    // passed them by page-frame row counts.
+    private long rowsSkippedRowByRow;
 
     public PageFrameRecordCursorImpl(
             CairoConfiguration configuration,
             @Transient RecordMetadata metadata,
             RowCursorFactory rowCursorFactory,
             boolean entityCursor,
-            // this cursor owns "toTop()" lifecycle of filter
+            // this cursor owns the toTop() and cursorClosed() lifecycle of filter; the factory
+            // initializes the filter after of()
             @Nullable Function filter
     ) {
         super(configuration, metadata);
@@ -77,17 +82,48 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
     public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, RecordCursor.Counter counter) {
         prepareRowCursorFactory();
 
-        // Mirrors the slow-path gate in skipRows(): pushdown pruning drops whole non-matching
-        // parquet row groups, so the metadata-only accounting below would count physical rows
-        // the cursor never yields and over-report the size. The row-by-row walk counts exactly
-        // the rows hasNext() yields, matching the pruned scan.
         if (!frameCursor.supportsSizeCalculation()
                 || filter != null
-                || rowCursorFactory.isUsingIndex()
-                || frameCursor.hasActivePushdownFilter()) {
+                || rowCursorFactory.isUsingIndex()) {
             while (hasNext()) {
                 counter.inc();
             }
+            return;
+        }
+
+        // Pushdown pruning drops whole non-matching parquet row groups, so the partition-level
+        // metadata accounting below would count physical rows the cursor never yields. Every frame
+        // next() returns yields all of its rows (a frame never spans two row groups), so summing
+        // frame sizes gives the exact count without decoding parquet pages.
+        if (frameCursor.hasActivePushdownFilter()) {
+            if (isExhausted) {
+                return;
+            }
+            if (rowCursor != null) {
+                while (rowCursor.hasNext() && rowsProducedSinceSkip < maxRowsAfterSkip) {
+                    rowCursor.next();
+                    rowsProducedSinceSkip++;
+                    counter.inc();
+                }
+                rowCursor = Misc.free(rowCursor);
+            }
+            if (rowsProducedSinceSkip >= maxRowsAfterSkip) {
+                isExhausted = true;
+                return;
+            }
+            PageFrame frame;
+            while ((frame = frameCursor.next()) != null) {
+                this.circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+                final long remaining = maxRowsAfterSkip - rowsProducedSinceSkip;
+                final long frameSize = frame.getPartitionHi() - frame.getPartitionLo();
+                final long take = Math.min(frameSize, remaining);
+                counter.add(take);
+                rowsProducedSinceSkip += take;
+                if (rowsProducedSinceSkip >= maxRowsAfterSkip) {
+                    break;
+                }
+            }
+            isExhausted = true;
             return;
         }
 
@@ -109,10 +145,32 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
     public void close() {
         rowCursor = Misc.free(rowCursor);
         super.close();
+        if (filter != null) {
+            filter.cursorClosed();
+        }
     }
 
     public RowCursorFactory getRowCursorFactory() {
         return rowCursorFactory;
+    }
+
+    /**
+     * The rows {@link #hasNext()} yielded since the cursor opened, went back to its top or last
+     * skipped: {@link #skipRows} zeroes the count as it starts, and again once a row-by-row skip
+     * lands. The rows that skip walked are {@link #getRowsSkippedRowByRow()}.
+     */
+    @TestOnly
+    public long getRowsProducedSinceSkip() {
+        return rowsProducedSinceSkip;
+    }
+
+    /**
+     * The rows the last {@link #skipRows} call passed one at a time through {@link #hasNext()}, in
+     * its row-by-row branch: 0 when it passed them by page-frame row counts.
+     */
+    @TestOnly
+    public long getRowsSkippedRowByRow() {
+        return rowsSkippedRowByRow;
     }
 
     @Override
@@ -237,6 +295,7 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
         final boolean canClamp = filter == null && rowCursorFactory.isEntity() && rowCursorFactory.isForwardScan();
         final long postSkipMaxRows = canClamp ? requestedMaxRowsAfterSkip : RecordCursor.UNBOUNDED_ROW_COUNT;
         rowsProducedSinceSkip = 0;
+        rowsSkippedRowByRow = 0;
 
         // The fast path below cuts frames at the skip target, so it must not run over frames a walk that
         // cut them elsewhere left in the address cache - it would read their addresses and page limits
@@ -257,10 +316,6 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
         // Use slow path when:
         // - filter is present (need to evaluate each row)
         // - using index (row order may not be sequential)
-        // - pushdown pruning is active: the cursor drops whole non-matching parquet row groups,
-        //   so the metadata-only frame-size accounting below would count physical rows the cursor
-        //   never yields and land the skip short (re-reading already-consumed rows). The row-by-row
-        //   walk skips exactly the rows hasNext() yields, matching the pruned scan.
         // - frames of an earlier walk are cached and this walk is already past its first frame: the cache
         //   cannot be renumbered from zero without stranding the frames this walk has already handed out,
         //   so skip row by row instead, which cuts frames exactly where the cached ones were cut. Those
@@ -268,8 +323,7 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
         //   the cache when it reproduced the cached layout's leading skip (or when neither walk skipped),
         //   and a skip that ran after that point recorded its own ordinal, which stops the next walk from
         //   reaching here at all.
-        if (filter != null || rowCursorFactory.isUsingIndex() || frameCursor.hasActivePushdownFilter()
-                || (hasFramesOfAnotherWalk && frameCount > 0)) {
+        if (filter != null || rowCursorFactory.isUsingIndex() || (hasFramesOfAnotherWalk && frameCount > 0)) {
             // hasNext() charges every row it yields against the clamp, but the rows this loop
             // walks are the skip itself, not reads after it. So walk unclamped and arm the
             // clamp only once the skip lands, mirroring ReadParquetRecordCursor.isInSkipRows.
@@ -281,6 +335,7 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
                 rowCount.dec();
             }
             maxRowsAfterSkip = postSkipMaxRows;
+            rowsSkippedRowByRow = rowsProducedSinceSkip;
             rowsProducedSinceSkip = 0;
             return;
         }
@@ -315,6 +370,9 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
         PageFrame pageFrame;
         while ((pageFrame = frameCursor.next(skipTarget)) != null) {
             final long frameSize = pageFrame.getPartitionHi() - pageFrame.getPartitionLo();
+            // Consult the breaker on each frame so a skip across many partitions or pruned parquet row
+            // groups stays cancellable, matching hasNext().
+            circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
             // A skip-only skeleton stands for a span the scan discards, so it must not take a slot in the
             // address cache: it carries no addresses, and its span is cut where the skip landed rather than
             // where a readable scan cuts a frame. The cache indexes frames by their position in the scan and
