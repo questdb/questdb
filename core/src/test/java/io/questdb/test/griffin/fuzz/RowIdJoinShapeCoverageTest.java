@@ -51,7 +51,10 @@ import java.util.regex.Pattern;
  * unstable within a cursor, which runs as a serial filter, so the filter copies the rows it passes for them, directly
  * over the scan or over an ORDER BY that skips its sort for it, and chains of runtime-constant and constant-true WHEREs
  * or a stable WHERE above that ORDER BY; {@link #testUnstableResidualSideKeepsRandomAccess} compiles those sides of
- * the corpus.
+ * the corpus. SPLICE JOIN, but not HORIZON JOIN, also reads a stream GROUP BY ordered by its designated timestamp under
+ * chains of unstable, runtime-constant and stable WHEREs (see {@link FuzzSource#rowIdJoinSide}), whose rows reach those
+ * WHEREs without page frames or random access, so the join copies them above every WHERE;
+ * {@link #testFilteredStreamSideCopiedAboveWhereClauses} compiles those sides of the corpus.
  * The generator is random, so each assertion runs over a corpus drawn from a fixed seed.
  */
 public class RowIdJoinShapeCoverageTest extends AbstractCairoTest {
@@ -60,7 +63,9 @@ public class RowIdJoinShapeCoverageTest extends AbstractCairoTest {
     // covering-index sides need; the run of the default seed has no such table.
     private static final long COVERING_CORPUS_SEED = 90;
     // A covering-index side takes one of six forms, so their corpus is larger than the WINDOW JOIN one: each form is a
-    // side of over a hundred SPLICE JOINs and HORIZON JOINs in it, which leaves a wide margin above the floor.
+    // side of over a hundred SPLICE JOINs and HORIZON JOINs in it, which leaves a wide margin above the floor. The
+    // five forms of a filtered stream GROUP BY side, which only SPLICE JOIN reads, share that corpus for the same
+    // reason.
     private static final int COVERING_CORPUS_SIZE = 100_000;
     // A constant-true WHERE above a runtime-constant one over an ORDER BY over the covering-index scan; group 1 is the
     // table.
@@ -97,6 +102,33 @@ public class RowIdJoinShapeCoverageTest extends AbstractCairoTest {
     // five, so the 20_000-query corpus holds over a hundred SPLICE JOINs and HORIZON JOINs over it. The floor leaves
     // a wide margin below that.
     private static final int MIN_QUERIES_PER_SHAPE = 40;
+    // The stream GROUP BY under an ORDER BY on its designated timestamp; group 1 is the bare stream GROUP BY.
+    private static final String ORDERED_STREAM = "\\(SELECT \\* FROM (\\(SELECT ts AS ts, count\\(\\) AS cnt FROM fuzz_t\\d+ SAMPLE BY \\w+\\)) ORDER BY ts\\)";
+    // The ordered stream GROUP BY under a runtime-constant WHERE; group 1 is the bare stream GROUP BY.
+    private static final String ORDERED_STREAM_UNDER_NOW = "\\(SELECT \\* FROM " + ORDERED_STREAM + " WHERE now\\(\\) > '1970-01-01'\\)";
+    // The unstable WHERE above another one over the ordered stream GROUP BY; group 1 is the bare stream GROUP BY.
+    private static final Pattern STREAM_ORDERED_PAIR_SIDE = Pattern.compile(
+            "\\(SELECT \\* FROM \\(SELECT \\* FROM " + ORDERED_STREAM + " WHERE rnd_double\\(\\) < 3\\.0\\) WHERE rnd_double\\(\\) < 2\\.0\\)"
+    );
+    // The unstable WHERE above a projection of a runtime-constant WHERE over the ordered stream GROUP BY; group 1 is the
+    // bare stream GROUP BY.
+    private static final Pattern STREAM_ORDERED_PROJECTED_SIDE = Pattern.compile(
+            "\\(SELECT \\* FROM \\(SELECT ts, cnt \\* 2 AS cnt FROM " + ORDERED_STREAM_UNDER_NOW + "\\) WHERE rnd_double\\(\\) < 2\\.0\\)"
+    );
+    // The unstable WHERE over the ordered stream GROUP BY; group 1 is the bare stream GROUP BY.
+    private static final Pattern STREAM_ORDERED_SIDE = Pattern.compile("\\(SELECT \\* FROM " + ORDERED_STREAM + " WHERE rnd_double\\(\\) < 2\\.0\\)");
+    // A sub-query filter, which is stable within a cursor, above a runtime-constant WHERE over the ordered stream GROUP
+    // BY; group 1 is the bare stream GROUP BY.
+    private static final Pattern STREAM_ORDERED_STABLE_SIDE = Pattern.compile(
+            "\\(SELECT \\* FROM " + ORDERED_STREAM_UNDER_NOW + " WHERE \\(SELECT count\\(\\) FROM fuzz_t\\d+\\) >= 0\\)"
+    );
+    // The unstable WHERE above a runtime-constant one over the ordered stream GROUP BY; group 1 is the bare stream
+    // GROUP BY.
+    private static final Pattern STREAM_ORDERED_STACKED_SIDE = Pattern.compile(
+            "\\(SELECT \\* FROM " + ORDERED_STREAM_UNDER_NOW + " WHERE rnd_double\\(\\) < 2\\.0\\)"
+    );
+    // Any filtered stream GROUP BY side.
+    private static final Pattern STREAM_SIDE = Pattern.compile(ORDERED_STREAM);
     private static final Pattern WINDOW_JOIN_SIDE = Pattern.compile("\\(SELECT t\\.\\*, count\\(\\) AS wc, sum\\(p\\.k\\) AS ws FROM fuzz_t\\d+ t WINDOW JOIN ");
 
     @Test
@@ -123,6 +155,117 @@ public class RowIdJoinShapeCoverageTest extends AbstractCairoTest {
                 assertCorpusCount(corpus, " SPLICE JOIN ", side);
                 assertCorpusCount(corpus, " HORIZON JOIN ", side);
             }
+        });
+    }
+
+    @Test
+    public void testCorpusCoversFilteredStreamSides() throws Exception {
+        assertMemoryLeak(() -> {
+            final ObjList<String> corpus = generateCorpus(new Rnd(COVERING_CORPUS_SEED, 0x7041), COVERING_CORPUS_SIZE);
+            for (Pattern side : new Pattern[]{
+                    STREAM_ORDERED_SIDE,
+                    STREAM_ORDERED_STACKED_SIDE,
+                    STREAM_ORDERED_PAIR_SIDE,
+                    STREAM_ORDERED_STABLE_SIDE,
+                    STREAM_ORDERED_PROJECTED_SIDE
+            }) {
+                assertCorpusCount(corpus, " SPLICE JOIN ", side);
+            }
+        });
+    }
+
+    @Test
+    public void testFilteredStreamSideCopiedAboveWhereClauses() throws Exception {
+        // A stream GROUP BY offers neither page frames nor random access, so no WHERE above its ORDER BY copies its rows
+        // for SPLICE JOIN: the join copies the whole side, directly under it and above every WHERE. So no unstable
+        // filter reads a copy, which it would filter again on a rewind, and no copy holds the rows that an unstable
+        // WHERE above a projection rejects. No such join may fail for the lack of random access where its twin
+        // compiles: the same query with each such side replaced by its stream GROUP BY alone, which the join copies
+        // itself. A time-series join that reads no column of a projection over a WHERE but its join keys fails to find
+        // the designated timestamp of the projection (a bug), so the twin of the projected side keeps the projection
+        // and the WHERE under it. The check counts the queries that read a stream GROUP BY; a WHERE pushed into the
+        // side can fold it to an empty table. A covering-index side copies its rows at its WHERE instead, so the check
+        // of where each copy sits skips the queries with one.
+        assertMemoryLeak(() -> {
+            final ObjList<String> corpus = generateCorpus(new Rnd(COVERING_CORPUS_SEED, 0x7041), COVERING_CORPUS_SIZE);
+            final Pattern[] streamSides = {
+                    STREAM_ORDERED_SIDE,
+                    STREAM_ORDERED_STACKED_SIDE,
+                    STREAM_ORDERED_PAIR_SIDE,
+                    STREAM_ORDERED_STABLE_SIDE,
+                    STREAM_ORDERED_PROJECTED_SIDE
+            };
+            // what the twin reads in place of each side
+            final String[] twinSides = {
+                    "$1",
+                    "$1",
+                    "$1",
+                    "$1",
+                    "(SELECT ts, cnt * 2 AS cnt FROM (SELECT * FROM $1 WHERE now() > '1970-01-01'))"
+            };
+            final Pattern[] coveringSides = {
+                    COVERING_RESIDUAL_SIDE,
+                    COVERING_STACKED_SIDE,
+                    COVERING_ORDERED_SIDE,
+                    COVERING_ORDERED_STACKED_SIDE,
+                    COVERING_ORDERED_CONSTANT_SIDE,
+                    COVERING_ORDERED_STABLE_SIDE
+            };
+            final boolean[] hasStreamSide = new boolean[streamSides.length];
+            final int[] streamSideCompiled = new int[streamSides.length];
+            int copiedByJoin = 0;
+            for (int i = 0, n = corpus.size(); i < n; i++) {
+                final String sql = corpus.getQuick(i);
+                boolean hasSide = false;
+                for (int k = 0; k < streamSides.length; k++) {
+                    hasStreamSide[k] = streamSides[k].matcher(sql).find();
+                    hasSide |= hasStreamSide[k];
+                }
+                if (!hasSide) {
+                    continue;
+                }
+                String twin = sql;
+                for (int k = 0; k < streamSides.length; k++) {
+                    if (hasStreamSide[k]) {
+                        twin = streamSides[k].matcher(twin).replaceAll(twinSides[k]);
+                    }
+                }
+                if (!compiles(twin)) {
+                    continue;
+                }
+                final StringSink plan = new StringSink();
+                try (RecordCursorFactory ignore = select(sql)) {
+                    printSql("EXPLAIN " + sql, plan);
+                } catch (SqlException e) {
+                    throw new AssertionError(sql + "\n" + e.getFlyweightMessage(), e);
+                }
+                if (!Chars.contains(plan, "Stream Group By")) {
+                    continue;
+                }
+                for (int k = 0; k < streamSides.length; k++) {
+                    streamSideCompiled[k] += hasStreamSide[k] ? 1 : 0;
+                }
+                // the copy of an unstable filter's input would hold the rows it rejects and filter them again on a rewind
+                Assert.assertFalse(sql + "\n" + plan, hasFilterDirectlyAbove(plan, "rnd_double()", "Materialize"));
+                boolean hasCoveringSide = false;
+                for (Pattern coveringSide : coveringSides) {
+                    hasCoveringSide |= coveringSide.matcher(sql).find();
+                }
+                if (!hasCoveringSide) {
+                    Assert.assertTrue(sql + "\n" + plan, isEveryCopyReadBySpliceJoin(plan));
+                    copiedByJoin += Chars.contains(plan, "Materialize") ? 1 : 0;
+                }
+            }
+            for (int k = 0; k < streamSides.length; k++) {
+                Assert.assertTrue(
+                        "only " + streamSideCompiled[k] + " SPLICE JOINs over the side " + streamSides[k] + " compiled to read its stream GROUP BY",
+                        streamSideCompiled[k] >= MIN_QUERIES_PER_SHAPE
+                );
+            }
+            Assert.assertTrue(
+                    "only " + copiedByJoin + " SPLICE JOINs over a filtered stream side copied it at the join",
+                    copiedByJoin >= MIN_QUERIES_PER_SHAPE
+            );
         });
     }
 
@@ -195,8 +338,9 @@ public class RowIdJoinShapeCoverageTest extends AbstractCairoTest {
                     // rewind
                     Assert.assertFalse(sql + "\n" + plan, hasFilterDirectlyAbove(plan, "rnd_double()<2.0", "Materialize"));
                     // COVERING_ORDERED_SIDE or COVERING_ORDERED_STACKED_SIDE, without the sides whose topmost WHERE
-                    // copies the rows or reads them as a parallel filter
-                    if ((hasTableSide[1] || hasTableSide[2]) && !hasTableSide[3] && !hasTableSide[4]) {
+                    // copies the rows or reads them as a parallel filter, and without the stream GROUP BY sides, whose
+                    // copies testFilteredStreamSideCopiedAboveWhereClauses() checks
+                    if ((hasTableSide[1] || hasTableSide[2]) && !hasTableSide[3] && !hasTableSide[4] && !STREAM_SIDE.matcher(sql).find()) {
                         Assert.assertTrue(sql + "\n" + plan, isEveryCopyDirectlyAbove(plan, "rnd_double()<2.0"));
                         copiedAboveOrderedFilter += Chars.contains(plan, "Materialize") ? 1 : 0;
                     }
@@ -315,6 +459,29 @@ public class RowIdJoinShapeCoverageTest extends AbstractCairoTest {
                     || !lines[i + 1].startsWith(" ".repeat(indent + 4) + "Filter filter: ")
                     || !lines[i + 1].contains(filter))) {
                 return false;
+            }
+        }
+        return true;
+    }
+
+    // Whether every copy in the plan is a child of a SPLICE JOIN, as the copy that the join makes of a whole side is.
+    // The parent of a node is the closest line above it that is indented one level less.
+    private static boolean isEveryCopyReadBySpliceJoin(CharSequence plan) {
+        final String[] lines = plan.toString().split("\n");
+        for (int i = 0; i < lines.length; i++) {
+            final int indent = lines[i].indexOf("Materialize");
+            if (indent > -1) {
+                final int parentIndent = indent - 4;
+                int parent = i - 1;
+                while (parent > -1 && !(parentIndent > -1
+                        && lines[parent].length() > parentIndent
+                        && lines[parent].startsWith(" ".repeat(parentIndent))
+                        && lines[parent].charAt(parentIndent) != ' ')) {
+                    parent--;
+                }
+                if (parent < 0 || !lines[parent].startsWith("Splice Join", parentIndent)) {
+                    return false;
+                }
             }
         }
         return true;
