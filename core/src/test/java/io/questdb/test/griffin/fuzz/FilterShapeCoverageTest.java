@@ -34,10 +34,12 @@ import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.griffin.fuzz.clauses.GroupByClause;
 import io.questdb.test.griffin.fuzz.clauses.SampleByClause;
+import io.questdb.test.griffin.fuzz.expr.BindContext;
 import io.questdb.test.griffin.fuzz.expr.ColumnRefExpr;
 import io.questdb.test.griffin.fuzz.expr.ExpressionGenerator;
 import io.questdb.test.griffin.fuzz.expr.FuzzExpr;
 import io.questdb.test.griffin.fuzz.types.BooleanType;
+import io.questdb.test.griffin.fuzz.types.ByteType;
 import io.questdb.test.griffin.fuzz.types.CharType;
 import io.questdb.test.griffin.fuzz.types.ColumnKind;
 import io.questdb.test.griffin.fuzz.types.DoubleType;
@@ -48,6 +50,7 @@ import io.questdb.test.griffin.fuzz.types.IPv4Type;
 import io.questdb.test.griffin.fuzz.types.IntType;
 import io.questdb.test.griffin.fuzz.types.Long256Type;
 import io.questdb.test.griffin.fuzz.types.LongType;
+import io.questdb.test.griffin.fuzz.types.ShortType;
 import io.questdb.test.griffin.fuzz.types.SymbolType;
 import io.questdb.test.griffin.fuzz.types.TimestampType;
 import io.questdb.test.griffin.fuzz.types.UuidType;
@@ -97,6 +100,10 @@ import java.util.regex.Pattern;
  * and compiles them, which takes the engine {@link AbstractCairoTest} starts.
  * They stand for the parallel filters of sub-query predicates, which ran
  * serially while the filter gates required stability within an execution.
+ * {@link #testSpatialLeafShapes} does the same for the spatial leaves, whose
+ * bind variant stands for the parallel filters of spatial predicates over bind
+ * variables, which ran serially while the spatial functions did not combine
+ * the stability of their arguments.
  * <p>
  * The generator is random, so each assertion runs over a large corpus rather
  * than a single draw; the seed is fixed so a failure is reproducible.
@@ -133,6 +140,9 @@ public class FilterShapeCoverageTest extends AbstractCairoTest {
     // Floor testFactoryDealsSameTypeColumnPairs holds each same-type pair count
     // to. That test states the seed sweep the margin comes from.
     private static final int MIN_SAME_TYPE_PAIR_TABLES = 40;
+    // Leaves testSpatialLeafShapes draws and compiles; enough for each function
+    // and the sub-query argument to come up many times.
+    private static final int SPATIAL_LEAF_DRAWS = 200;
     // Leaves testSubQueryLeafShapes draws and compiles per column type; enough
     // for each type to deal every shape it has.
     private static final int SUB_QUERY_LEAF_DRAWS = 20;
@@ -511,6 +521,99 @@ public class FilterShapeCoverageTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSpatialLeafShapes() throws Exception {
+        // A WHERE clause from appendWhere() can test numeric columns with
+        // within_box(), within_radius() and geo_within_radius_latlon(), the
+        // first point of which may stand under a CASE over a sub-query.
+        // generate(), which the ON clauses of HashJoinGroupByClause use, emits
+        // none of them.
+        final String whereCorpus = generateWhereCorpus();
+        assertMatches(whereCorpus, "within_box()", Pattern.compile("within_box\\(c_int, c_int, "));
+        assertMatches(whereCorpus, "within_radius()", Pattern.compile("within_radius\\(c_int, c_int, "));
+        assertMatches(
+                whereCorpus,
+                "geo_within_radius_latlon() over remainders in range",
+                Pattern.compile("geo_within_radius_latlon\\(\\(c_int % 90\\), \\(c_int % 180\\), ")
+        );
+        assertMatches(
+                whereCorpus,
+                "a spatial point under a CASE over a sub-query",
+                Pattern.compile("(within_box|within_radius|geo_within_radius_latlon)\\(CASE WHEN c_int (=|<|>) \\(SELECT .* THEN ")
+        );
+        Assert.assertFalse("generate() emits no spatial predicate", generateCorpus().contains("within_"));
+
+        // Each leaf over the numeric types compiles, as literals and with the
+        // bounds bound to variables. The bind variables, the columns and the
+        // sub-queries leave the filter of the bind variant stable within a
+        // cursor, so it runs parallel; a list without a numeric column takes
+        // no leaf.
+        final ObjList<FuzzColumn> columns = new ObjList<>();
+        columns.add(new FuzzColumn("c_byte", ByteType.INSTANCE));
+        columns.add(new FuzzColumn("c_short", ShortType.INSTANCE));
+        columns.add(new FuzzColumn("c_int", IntType.INSTANCE));
+        columns.add(new FuzzColumn("c_long", LongType.INSTANCE));
+        columns.add(new FuzzColumn("c_float", FloatType.INSTANCE));
+        columns.add(new FuzzColumn("c_double", DoubleType.INSTANCE));
+        columns.add(new FuzzColumn("sym", SymbolType.INSTANCE));
+        final ObjList<FuzzColumn> noNumeric = new ObjList<>();
+        noNumeric.add(new FuzzColumn("sym", SymbolType.INSTANCE));
+        noNumeric.add(new FuzzColumn("c_ts", TimestampType.INSTANCE));
+        Assert.assertFalse(new PredicateGenerator(new Rnd(), 2).appendSpatialPredicate(new StringSink(), noNumeric, null, null));
+        // the same seed draws the same leaf, as the bind draws come from the bind context
+        final PredicateGenerator literalGenerator = new PredicateGenerator(new Rnd(0x5eed, 0x5ba7), 2);
+        final PredicateGenerator bindGenerator = new PredicateGenerator(new Rnd(0x5eed, 0x5ba7), 2);
+        final Rnd bindRnd = new Rnd(0x5eed, 0xb1d);
+        assertMemoryLeak(() -> {
+            execute(
+                    "CREATE TABLE t (c_byte BYTE, c_short SHORT, c_int INT, c_long LONG, c_float FLOAT, c_double DOUBLE, sym SYMBOL, ts TIMESTAMP) "
+                            + "TIMESTAMP(ts) PARTITION BY DAY"
+            );
+            final StringSink literalLeaf = new StringSink();
+            final StringSink bindLeaf = new StringSink();
+            final int[] functionCounts = new int[3];
+            int subQueryCount = 0;
+            int bindFilterCount = 0;
+            for (int i = 0; i < SPATIAL_LEAF_DRAWS; i++) {
+                literalLeaf.clear();
+                bindLeaf.clear();
+                final BindContext bindContext = new BindContext(bindRnd, 100);
+                Assert.assertTrue(literalGenerator.appendSpatialPredicate(literalLeaf, columns, null, null));
+                Assert.assertTrue(bindGenerator.appendSpatialPredicate(bindLeaf, columns, null, bindContext));
+                // a garbled column name fails to compile by design
+                if (literalLeaf.toString().contains("bork_col")) {
+                    continue;
+                }
+                functionCounts[literalLeaf.toString().startsWith("within_box(") ? 0 : literalLeaf.toString().startsWith("within_radius(") ? 1 : 2]++;
+                if (literalLeaf.toString().contains("(SELECT ")) {
+                    subQueryCount++;
+                }
+                try (RecordCursorFactory factory = select("SELECT * FROM t WHERE " + literalLeaf)) {
+                    Assert.assertNotNull(literalLeaf.toString(), factory);
+                }
+                bindVariableService.clear();
+                final ObjList<String> bindNames = bindContext.getBindNames();
+                for (int j = 0, n = bindNames.size(); j < n; j++) {
+                    bindVariableService.setStr(bindNames.getQuick(j), bindContext.getBindValues().getQuick(j));
+                }
+                try (RecordCursorFactory factory = select("SELECT * FROM t WHERE " + bindLeaf)) {
+                    // a call whose bounds are all NULL literals folds into false and leaves no filter
+                    final Function filter = findFilter(factory);
+                    if (filter != null) {
+                        Assert.assertTrue("stable within a cursor: " + bindLeaf, filter.isStableWithinCursor());
+                        bindFilterCount++;
+                    }
+                }
+            }
+            bindVariableService.clear();
+            for (int count : functionCounts) {
+                Assert.assertTrue(count > SPATIAL_LEAF_DRAWS / 6);
+            }
+            Assert.assertTrue(subQueryCount > 0);
+            Assert.assertTrue(bindFilterCount > SPATIAL_LEAF_DRAWS / 2);
+        });
+    }
+
+    @Test
     public void testSubQueryLeafShapes() throws Exception {
         // A WHERE clause from appendWhere() can compare a column with an
         // uncorrelated sub-query: IN and NOT IN over an ORDER BY ... LIMIT for a
@@ -696,6 +799,17 @@ public class FilterShapeCoverageTest extends AbstractCairoTest {
             }
         }
         return pairs;
+    }
+
+    // Returns the filter of the first factory down the tree that has one, or
+    // null when none has.
+    private static Function findFilter(RecordCursorFactory factory) {
+        for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
+            if (f.getFilter() != null) {
+                return f.getFilter();
+            }
+        }
+        return null;
     }
 
     private static String generateCorpus() {

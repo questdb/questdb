@@ -11691,6 +11691,51 @@ create table tab as (
     }
 
     @Test
+    public void testSpatialFilterPreparedTwice() throws Exception {
+        // A prepared statement whose WHERE is within_box() over four bind variables. The parallel GROUP BY takes the
+        // filter over, and every execution returns the rows of the same query with the box written as plain
+        // comparisons of the bound values: twice with different bind values, then after an INSERT.
+        sharedQueryWorkerCount = 2;
+        try {
+            assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
+                execute("""
+                        CREATE TABLE points AS (
+                            SELECT timestamp_sequence('2024-01-01', 10_000_000L) ts,
+                                   (CASE x % 4 WHEN 0 THEN 'A' WHEN 1 THEN 'B' WHEN 2 THEN 'C' ELSE 'D' END)::SYMBOL k,
+                                   ((x * 37) % 200) - 100.0 x,
+                                   ((x * 53) % 200) - 100.0 y
+                            FROM long_sequence(1_000)
+                        ) TIMESTAMP(ts) PARTITION BY HOUR""");
+                mayDrainWalQueue();
+                final String query = "SELECT k, count() c FROM points WHERE within_box(x, y, ?, ?, ?, ?) GROUP BY k ORDER BY k";
+                final String reference = "SELECT k, count() c FROM points WHERE x >= %s AND y >= %s AND x <= %s AND y <= %s GROUP BY k ORDER BY k";
+                try (PreparedStatement explain = connection.prepareStatement("EXPLAIN " + query)) {
+                    explain.setDouble(1, -10.0);
+                    explain.setDouble(2, -20.0);
+                    explain.setDouble(3, 30.0);
+                    explain.setDouble(4, 40.0);
+                    try (ResultSet rs = explain.executeQuery()) {
+                        final StringSink plan = new StringSink();
+                        printToSink(plan, rs, null);
+                        TestUtils.assertContains(plan, "Async Group By workers: 2");
+                        TestUtils.assertContains(plan, "filter: within_box(");
+                    }
+                }
+                try (PreparedStatement ps = connection.prepareStatement(query)) {
+                    assertSpatialFilterRows(connection, ps, new double[]{-10.0, -20.0, 30.0, 40.0}, reference.formatted("-10.0", "-20.0", "30.0", "40.0"));
+                    assertSpatialFilterRows(connection, ps, new double[]{0.0, 0.0, 50.0, 50.0}, reference.formatted("0.0", "0.0", "50.0", "50.0"));
+                    // the first row falls inside the box, the second outside
+                    execute("INSERT INTO points VALUES ('2024-01-01T03:00:00.000000Z', 'A', 25.0, 25.0), ('2024-01-01T03:00:01.000000Z', 'D', 60.0, 25.0)");
+                    mayDrainWalQueue();
+                    assertSpatialFilterRows(connection, ps, new double[]{0.0, 0.0, 50.0, 50.0}, reference.formatted("0.0", "0.0", "50.0", "50.0"));
+                }
+            });
+        } finally {
+            sharedQueryWorkerCount = 0;
+        }
+    }
+
+    @Test
     public void testSubQueryFilterPreparedTwice() throws Exception {
         // A prepared statement whose WHERE holds an IN sub-query over a DISTINCT, which does not prove itself stable
         // within an execution, with a bind variable inside the sub-query and one beside it. The parallel GROUP BY takes
@@ -13388,6 +13433,25 @@ create table tab as (
                 }
             }
         });
+    }
+
+    // Binds the box, then asserts that the prepared statement returns the rows of the reference query.
+    private static void assertSpatialFilterRows(
+            Connection connection,
+            PreparedStatement ps,
+            double[] box,
+            String reference
+    ) throws SQLException {
+        final StringSink expected = new StringSink();
+        try (Statement stmt = connection.createStatement(); ResultSet rs = stmt.executeQuery(reference)) {
+            printToSink(expected, rs, null);
+        }
+        for (int i = 0; i < box.length; i++) {
+            ps.setDouble(i + 1, box[i]);
+        }
+        try (ResultSet rs = ps.executeQuery()) {
+            assertResultSet(expected, sink, rs);
+        }
     }
 
     // cancels the registered query of the statement from another session

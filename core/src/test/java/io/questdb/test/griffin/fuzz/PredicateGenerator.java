@@ -30,7 +30,9 @@ import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.griffin.fuzz.expr.BindContext;
 import io.questdb.test.griffin.fuzz.expr.ColumnRefExpr;
+import io.questdb.test.griffin.fuzz.expr.ConstantExpr;
 import io.questdb.test.griffin.fuzz.expr.ExpressionGenerator;
+import io.questdb.test.griffin.fuzz.expr.FuzzConstant;
 import io.questdb.test.griffin.fuzz.types.CharType;
 import io.questdb.test.griffin.fuzz.types.ColumnKind;
 import io.questdb.test.griffin.fuzz.types.DoubleType;
@@ -69,14 +71,19 @@ import io.questdb.test.griffin.fuzz.types.TimestampType;
  * for.
  * <p>
  * A WHERE clause that {@link #appendWhere} emits can also compare a column with
- * an uncorrelated sub-query, {@link #appendSubQueryPredicate}. Only that entry
- * point emits the leaf: the ON-clause predicates of
+ * an uncorrelated sub-query, {@link #appendSubQueryPredicate}, or test numeric
+ * columns with a spatial function, {@link #appendSpatialPredicate}. Only that
+ * entry point emits the two leaves: the ON-clause predicates of
  * {@code HashJoinGroupByClause} come from {@link #generate}, and an ON clause
  * takes no sub-query.
  */
 public final class PredicateGenerator {
     private static final String[] COMPARISON_OPS = {"=", "!=", "<", "<=", ">", ">="};
     private static final String[] EQUALITY_OPS = {"=", "!="};
+    private static final String[] SPATIAL_FUNCTIONS = {"within_box", "within_radius", "geo_within_radius_latlon"};
+    // One WHERE leaf in this many tests numeric columns with a spatial
+    // function, when the table holds a numeric column.
+    private static final int SPATIAL_LEAF_ODDS = 20;
     // The operators a scalar sub-query comparison takes: =(DC), <(NC) and the rest.
     private static final String[] SUB_QUERY_COMPARISON_OPS = {"=", "<", ">"};
     // Out of 10: how often a WHERE leaf whose anchor takes a sub-query compares
@@ -91,7 +98,7 @@ public final class PredicateGenerator {
     // (deferred) code path.
     private static final String[] UNQUOTED_NUMBER_LITERALS = {"5", "-5", "42", "-42"};
 
-    private final boolean isSubQueryLeafAllowed;
+    private final boolean isWhereClause;
     private final int maxDepth;
     private final Rnd rnd;
 
@@ -99,10 +106,10 @@ public final class PredicateGenerator {
         this(rnd, maxDepth, false);
     }
 
-    private PredicateGenerator(Rnd rnd, int maxDepth, boolean isSubQueryLeafAllowed) {
+    private PredicateGenerator(Rnd rnd, int maxDepth, boolean isWhereClause) {
         this.rnd = rnd;
         this.maxDepth = maxDepth;
-        this.isSubQueryLeafAllowed = isSubQueryLeafAllowed;
+        this.isWhereClause = isWhereClause;
     }
 
     /**
@@ -156,6 +163,18 @@ public final class PredicateGenerator {
         return column.getType() == SymbolType.INSTANCE || column.getType() == CharType.INSTANCE;
     }
 
+    // Returns the numeric column of the given ordinal among the numeric
+    // columns of the list.
+    private static FuzzColumn numericColumnAt(ObjList<FuzzColumn> columns, int ordinal) {
+        for (int i = 0, n = columns.size(), seen = 0; i < n; i++) {
+            final FuzzColumn column = columns.getQuick(i);
+            if (column.getType().getKind() == ColumnKind.NUMERIC && seen++ == ordinal) {
+                return column;
+            }
+        }
+        throw new AssertionError("the list holds no numeric column of ordinal " + ordinal);
+    }
+
     /**
      * Emits one BOOLEAN operand of the outer comparison in
      * {@link #appendNestedComparisonPredicate}: either the bare {@code true} /
@@ -188,6 +207,13 @@ public final class PredicateGenerator {
         exprGen.generateOfKind(kind).appendSql(sink, ctx);
         sink.put(' ').put(op).put(' ');
         exprGen.generateOfKind(kind).appendSql(sink, ctx);
+    }
+
+    // Emits a whole number of degrees from -maxDegrees to maxDegrees as a
+    // bindable DOUBLE constant.
+    private void appendDegrees(StringSink sink, BindContext ctx, int maxDegrees) {
+        final String degrees = (rnd.nextInt(2 * maxDegrees + 1) - maxDegrees) + ".0";
+        new ConstantExpr(ColumnKind.NUMERIC, new FuzzConstant(degrees, "DOUBLE", degrees)).appendSql(sink, ctx);
     }
 
     private void appendInPredicate(StringSink sink, ExpressionGenerator exprGen, BindContext ctx, ColumnKind kind) {
@@ -223,9 +249,14 @@ public final class PredicateGenerator {
 
         // Drawn only for a WHERE clause, so the leaves generate() makes for an
         // ON clause keep their draws.
-        if (isSubQueryLeafAllowed
+        if (isWhereClause
                 && rnd.nextInt(10) < SUB_QUERY_LEAF_TENTHS
                 && appendSubQueryPredicate(sink, anchor, qualifier, ctx)) {
+            return;
+        }
+        if (isWhereClause
+                && rnd.nextInt(SPATIAL_LEAF_ODDS) == 0
+                && appendSpatialPredicate(sink, columns, qualifier, ctx)) {
             return;
         }
 
@@ -375,6 +406,94 @@ public final class PredicateGenerator {
         sink.put(op);
         appendPredicate(sink, columns, exprGen, qualifier, ctx, depth + 1);
         sink.put(')');
+    }
+
+    // Emits the column as a point argument of a spatial function, its
+    // remainder of maxDegrees, which stays within the range of a latitude or
+    // a longitude, unless maxDegrees is 0.
+    private void appendSpatialPoint(StringSink sink, FuzzColumn column, String qualifier, BindContext ctx, int maxDegrees) {
+        if (maxDegrees == 0) {
+            new ColumnRefExpr(rnd, column, qualifier).appendSql(sink, ctx);
+            return;
+        }
+        sink.put('(');
+        new ColumnRefExpr(rnd, column, qualifier).appendSql(sink, ctx);
+        sink.put(" % ").put(maxDegrees).put(')');
+    }
+
+    /**
+     * Emits a spatial predicate over the numeric columns of the list and returns
+     * true, or emits nothing and returns false when the list holds none:
+     * <ul>
+     *     <li>{@code within_box(x, y, minX, minY, maxX, maxY)} and
+     *     {@code within_radius(x, y, centerX, centerY, radius)} over two numeric
+     *     columns, the same one when the list holds one, whose bounds are DOUBLE
+     *     constants or, one in four, numeric columns;</li>
+     *     <li>{@code geo_within_radius_latlon((a % 90), (b % 180), lat, lon,
+     *     radius)}, whose remainders keep every point in the valid range, as
+     *     the function throws for a latitude or longitude out of it, and whose
+     *     center and radius are DOUBLE constants in range.</li>
+     * </ul>
+     * In one leaf of four the first point argument stands under
+     * {@code CASE WHEN <col> <op> (SELECT ...) THEN <point> ELSE <constant> END},
+     * whose comparison {@link #appendSubQueryPredicate} builds over that column:
+     * the spatial function then hands the result of the sub-query to the worker
+     * clones of a parallel filter. The DOUBLE constants but NULL are bindable,
+     * so the bind variant passes the bounds as bind variables, which keep the
+     * filter parallel as they are stable within a cursor.
+     */
+    boolean appendSpatialPredicate(StringSink sink, ObjList<FuzzColumn> columns, String qualifier, BindContext ctx) {
+        int numericCount = 0;
+        for (int i = 0, n = columns.size(); i < n; i++) {
+            if (columns.getQuick(i).getType().getKind() == ColumnKind.NUMERIC) {
+                numericCount++;
+            }
+        }
+        if (numericCount == 0) {
+            return false;
+        }
+        final FuzzColumn x = numericColumnAt(columns, rnd.nextInt(numericCount));
+        final FuzzColumn y = numericColumnAt(columns, rnd.nextInt(numericCount));
+        final int function = rnd.nextInt(SPATIAL_FUNCTIONS.length);
+        final boolean isLatLon = function == 2;
+        sink.put(SPATIAL_FUNCTIONS[function]).put('(');
+        final StringSink subQueryCondition = new StringSink();
+        if (rnd.nextInt(4) == 0 && appendSubQueryPredicate(subQueryCondition, x, qualifier, ctx)) {
+            sink.put("CASE WHEN ").put(subQueryCondition).put(" THEN ");
+            appendSpatialPoint(sink, x, qualifier, ctx, isLatLon ? 90 : 0);
+            sink.put(" ELSE ");
+            if (isLatLon) {
+                appendDegrees(sink, ctx, 90);
+            } else {
+                new ConstantExpr(ColumnKind.NUMERIC, DoubleType.INSTANCE.generateConstant(rnd)).appendSql(sink, ctx);
+            }
+            sink.put(" END");
+        } else {
+            appendSpatialPoint(sink, x, qualifier, ctx, isLatLon ? 90 : 0);
+        }
+        sink.put(", ");
+        appendSpatialPoint(sink, y, qualifier, ctx, isLatLon ? 180 : 0);
+        if (isLatLon) {
+            sink.put(", ");
+            appendDegrees(sink, ctx, 90);
+            sink.put(", ");
+            appendDegrees(sink, ctx, 180);
+            // a radius of up to 20_000 km, half the circumference of the Earth
+            final String radius = (1 + rnd.nextInt(20_000_000)) + ".0";
+            sink.put(", ");
+            new ConstantExpr(ColumnKind.NUMERIC, new FuzzConstant(radius, "DOUBLE", radius)).appendSql(sink, ctx);
+        } else {
+            for (int i = 0, n = function == 0 ? 4 : 3; i < n; i++) {
+                sink.put(", ");
+                if (rnd.nextInt(4) == 0) {
+                    new ColumnRefExpr(rnd, numericColumnAt(columns, rnd.nextInt(numericCount)), qualifier).appendSql(sink, ctx);
+                } else {
+                    new ConstantExpr(ColumnKind.NUMERIC, DoubleType.INSTANCE.generateConstant(rnd)).appendSql(sink, ctx);
+                }
+            }
+        }
+        sink.put(')');
+        return true;
     }
 
     /**
