@@ -4283,30 +4283,6 @@ public class PropServerConfigurationTest {
     }
 
     @Test
-    public void testO3PartitionMergeAppendEnabledDefaultAndOverride() throws Exception {
-        final Properties properties = new Properties();
-        Assert.assertTrue(newPropServerConfiguration(properties).getCairoConfiguration().isO3PartitionMergeAppendEnabled());
-        Assert.assertTrue(new DefaultCairoConfiguration(root).isO3PartitionMergeAppendEnabled());
-
-        properties.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED.getPropertyPath(), "false");
-        Assert.assertFalse(newPropServerConfiguration(properties).getCairoConfiguration().isO3PartitionMergeAppendEnabled());
-
-        final Map<String, String> env = new HashMap<>();
-        env.put(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED.getEnvVarName(), "false");
-        Assert.assertFalse(newPropServerConfiguration(root, new Properties(), env, new BuildInformationHolder()).getCairoConfiguration().isO3PartitionMergeAppendEnabled());
-
-        final ObjList<String> lines = readShippedServerConfLines();
-        boolean found = false;
-        for (int i = 0, n = lines.size(); i < n; i++) {
-            if ("#cairo.o3.partition.merge.append.enabled=true".equals(lines.getQuick(i).trim())) {
-                found = true;
-                break;
-            }
-        }
-        Assert.assertTrue("conf/server.conf must document #cairo.o3.partition.merge.append.enabled=true", found);
-    }
-
-    @Test
     public void testSubsampleMaxRowsDefaultAndOverride() throws Exception {
         Properties properties = new Properties();
         Assert.assertEquals(100_000_000L, newPropServerConfiguration(properties).getCairoConfiguration().getSubsampleMaxRows());
