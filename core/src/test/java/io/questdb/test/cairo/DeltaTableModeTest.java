@@ -32,6 +32,7 @@ import io.questdb.cairo.MetadataCacheWriter;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableFlagResolverImpl;
 import io.questdb.cairo.TableNameRegistryRO;
+import io.questdb.cairo.TableNameRegistryStore;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
@@ -45,10 +46,12 @@ import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCMARW;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.SqlException;
+import io.questdb.std.Chars;
 import io.questdb.std.LowerCaseCharSequenceIntHashMap;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
+import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.std.TestFilesFacadeImpl;
@@ -57,8 +60,12 @@ import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.file.Files;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
 public class DeltaTableModeTest extends AbstractCairoTest {
@@ -105,6 +112,207 @@ public class DeltaTableModeTest extends AbstractCairoTest {
             Assert.assertEquals("keep", Files.readString(sentinel));
             Assert.assertFalse(engine.getCheckpointStatus().isInProgress());
             assertMeta(token, TableUtils.META_FORMAT_VERSION_DELTA, TableWriteMode.DELTA_RUNS);
+        });
+    }
+
+    @Test
+    public void testDropRacingReplaceTableTokenDoesNotResurrectDroppedName() throws Exception {
+        assertMemoryLeak(() -> {
+            for (int iter = 0; iter < 50; iter++) {
+                final String name = "race_drop_replace_" + iter;
+                execute("CREATE TABLE " + name + " (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final TableToken token = engine.verifyTableName(name);
+                final CountDownLatch ready = new CountDownLatch(2);
+                final CountDownLatch start = new CountDownLatch(1);
+                final AtomicReference<Throwable> failure = new AtomicReference<>();
+                final Thread dropper = new Thread(() -> {
+                    ready.countDown();
+                    try {
+                        start.await();
+                        engine.getTableNameRegistry().dropTable(token);
+                    } catch (Throwable th) {
+                        failure.compareAndSet(null, th);
+                    } finally {
+                        Path.clearThreadLocals();
+                    }
+                });
+                final Thread replacer = new Thread(() -> {
+                    ready.countDown();
+                    try {
+                        start.await();
+                        try {
+                            engine.getTableNameRegistry().replaceTableToken(token.withDelta());
+                        } catch (CairoException expected) {
+                            Assert.assertTrue(expected.isTableDoesNotExist());
+                        }
+                    } catch (Throwable th) {
+                        failure.compareAndSet(null, th);
+                    } finally {
+                        Path.clearThreadLocals();
+                    }
+                });
+                dropper.start();
+                replacer.start();
+                ready.await();
+                start.countDown();
+                dropper.join(10_000);
+                replacer.join(10_000);
+                Assert.assertFalse("dropper thread hung", dropper.isAlive());
+                Assert.assertFalse("replacer thread hung", replacer.isAlive());
+                if (failure.get() != null) {
+                    throw new AssertionError("race iteration " + iter + " failed", failure.get());
+                }
+                Assert.assertNull("dropped table must not remain live in registry", engine.getTableTokenIfExists(name));
+                Assert.assertNull("dropped table dir must not remain live in reverse map", engine.getTableTokenByDirName(token.getDirName()));
+            }
+            Assert.assertTrue(engine.reloadTableNames());
+            for (int iter = 0; iter < 50; iter++) {
+                Assert.assertNull(engine.getTableTokenIfExists("race_drop_replace_" + iter));
+            }
+        });
+    }
+
+    @Test
+    public void testLegacyRegistryKeepsWalTokenWhenMetaMissingOrZeroed() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_broken (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE t_healthy (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken broken = engine.verifyTableName("t_broken");
+            final TableToken healthy = engine.verifyTableName("t_healthy");
+            final java.nio.file.Path meta = java.nio.file.Path.of(root, broken.getDirName(), TableUtils.META_FILE_NAME);
+            final java.nio.file.Path backup = java.nio.file.Path.of(root, broken.getDirName(), "_meta.bak");
+            final byte[] originalMeta = Files.readAllBytes(meta);
+
+            // 1. Missing _meta (crash between _meta -> _meta.prev and _meta.swp -> _meta): keep WAL token.
+            replaceRegistryFlags(broken, 0);
+            Files.move(meta, backup);
+            try {
+                Assert.assertTrue(engine.reloadTableNames());
+                final TableToken reloaded = engine.verifyTableName("t_broken");
+                Assert.assertEquals(broken, reloaded);
+                Assert.assertFalse(reloaded.isDelta());
+                Assert.assertEquals(healthy, engine.verifyTableName("t_healthy"));
+            } finally {
+                Files.move(backup, meta);
+            }
+
+            // 2. Truncated _meta: keep WAL token.
+            replaceRegistryFlags(broken, 0);
+            Files.write(meta, new byte[10]);
+            try {
+                Assert.assertTrue(engine.reloadTableNames());
+                final TableToken reloaded = engine.verifyTableName("t_broken");
+                Assert.assertEquals(broken, reloaded);
+                Assert.assertFalse(reloaded.isDelta());
+            } finally {
+                Files.write(meta, originalMeta);
+            }
+
+            // 3. Zeroed _meta (NOSYNC power loss): keep WAL token.
+            replaceRegistryFlags(broken, 0);
+            Files.write(meta, new byte[originalMeta.length]);
+            try {
+                Assert.assertTrue(engine.reloadTableNames());
+                final TableToken reloaded = engine.verifyTableName("t_broken");
+                Assert.assertEquals(broken, reloaded);
+                Assert.assertFalse(reloaded.isDelta());
+            } finally {
+                Files.write(meta, originalMeta);
+            }
+
+            // 4. Unknown _meta format version: keep WAL token (exercises CairoException catch).
+            replaceRegistryFlags(broken, 0);
+            final byte[] unknownVersionMeta = originalMeta.clone();
+            ByteBuffer.wrap(unknownVersionMeta).order(ByteOrder.LITTLE_ENDIAN)
+                    .putInt((int) TableUtils.META_OFFSET_VERSION, TableUtils.META_FORMAT_VERSION_DELTA + 10);
+            Files.write(meta, unknownVersionMeta);
+            try {
+                Assert.assertTrue(engine.reloadTableNames());
+                final TableToken reloaded = engine.verifyTableName("t_broken");
+                Assert.assertEquals(broken, reloaded);
+                Assert.assertFalse(reloaded.isDelta());
+            } finally {
+                Files.write(meta, originalMeta);
+            }
+
+            // 5. Readable _meta with a mismatched table ID must still fail closed.
+            replaceRegistryFlags(broken, 0);
+            final byte[] wrongIdMeta = originalMeta.clone();
+            ByteBuffer.wrap(wrongIdMeta).order(ByteOrder.LITTLE_ENDIAN)
+                    .putInt((int) TableUtils.META_OFFSET_TABLE_ID, broken.getTableId() + 99);
+            Files.write(meta, wrongIdMeta);
+            try {
+                assertRefused(engine::reloadTableNames, "invalid legacy table registry identity");
+            } finally {
+                Files.write(meta, originalMeta);
+            }
+        });
+    }
+
+    @Test
+    public void testRenameRacingReplaceTableTokenPreservesDeltaFlag() throws Exception {
+        assertMemoryLeak(() -> {
+            for (int iter = 0; iter < 50; iter++) {
+                final String oldName = "race_ren_old_" + iter;
+                final String newName = "race_ren_new_" + iter;
+                execute("CREATE TABLE " + oldName + " (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final TableToken token = engine.verifyTableName(oldName);
+                final CountDownLatch ready = new CountDownLatch(2);
+                final CountDownLatch start = new CountDownLatch(1);
+                final AtomicReference<Throwable> failure = new AtomicReference<>();
+                final Thread renamer = new Thread(() -> {
+                    ready.countDown();
+                    try {
+                        start.await();
+                        engine.getTableNameRegistry().rename(oldName, newName, token);
+                    } catch (Throwable th) {
+                        failure.compareAndSet(null, th);
+                    } finally {
+                        Path.clearThreadLocals();
+                    }
+                });
+                final Thread replacer = new Thread(() -> {
+                    ready.countDown();
+                    try {
+                        start.await();
+                        try {
+                            engine.getTableNameRegistry().replaceTableToken(token.withDelta());
+                        } catch (CairoException expected) {
+                            Assert.assertTrue(expected.isTableDoesNotExist());
+                        }
+                    } catch (Throwable th) {
+                        failure.compareAndSet(null, th);
+                    } finally {
+                        Path.clearThreadLocals();
+                    }
+                });
+                renamer.start();
+                replacer.start();
+                ready.await();
+                start.countDown();
+                renamer.join(10_000);
+                replacer.join(10_000);
+                Assert.assertFalse("renamer thread hung", renamer.isAlive());
+                Assert.assertFalse("replacer thread hung", replacer.isAlive());
+                if (failure.get() != null) {
+                    throw new AssertionError("rename race iteration " + iter + " failed", failure.get());
+                }
+                final TableToken live = engine.verifyTableName(newName);
+                if (live.isDelta()) {
+                    Assert.assertTrue(engine.reloadTableNames());
+                    Assert.assertTrue("Delta flag lost on reload after rename race", engine.verifyTableName(newName).isDelta());
+                }
+            }
+            // Deterministic ordering: replaceTableToken completes before rename(oldToken, newToken) with stale WAL tokens.
+            execute("CREATE TABLE race_det_old (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken staleOld = engine.verifyTableName("race_det_old");
+            final TableToken staleAlias = engine.getTableNameRegistry().addTableAlias("race_det_new", staleOld);
+            Assert.assertFalse(staleAlias.isDelta());
+            engine.getTableNameRegistry().replaceTableToken(staleOld.withDelta());
+            engine.getTableNameRegistry().rename(staleOld, staleAlias);
+            Assert.assertTrue(engine.verifyTableName("race_det_new").isDelta());
+            Assert.assertTrue(engine.reloadTableNames());
+            Assert.assertTrue(engine.verifyTableName("race_det_new").isDelta());
         });
     }
 
@@ -627,12 +835,40 @@ public class DeltaTableModeTest extends AbstractCairoTest {
 
     private static long replaceRegistryFlags(TableToken token, long flags) {
         try (Path path = new Path(); MemoryCMARW mem = Vm.getCMARWInstance()) {
-            path.of(root).concat("tables.d.0");
+            path.of(root);
+            final int lastVersion = TableNameRegistryStore.findLastTablesFileVersion(
+                    configuration.getFilesFacade(),
+                    path,
+                    new StringSink()
+            );
+            path.of(root).concat("tables.d.").put(lastVersion);
             mem.smallFile(configuration.getFilesFacade(), path.$(), MemoryTag.MMAP_DEFAULT);
-            long offset = Long.BYTES + Integer.BYTES + Vm.getStorageLength(token.getTableName()) + Vm.getStorageLength(token.getDirName()) + 2L * Integer.BYTES;
-            long previous = mem.getLong(offset);
-            mem.putLong(offset, flags);
-            return previous;
+            try {
+                final long mapMem = mem.getLong(0);
+                long offset = Long.BYTES;
+                long foundOffset = -1;
+                while (offset < mapMem) {
+                    final int operation = mem.getInt(offset);
+                    offset += Integer.BYTES;
+                    final String tableName = Chars.toString(mem.getStrA(offset));
+                    offset += Vm.getStorageLength(tableName);
+                    final String dirName = Chars.toString(mem.getStrA(offset));
+                    offset += Vm.getStorageLength(dirName);
+                    offset += 2L * Integer.BYTES;
+                    if (operation == 0) {
+                        if (Chars.equals(tableName, token.getTableName()) && Chars.equals(dirName, token.getDirName())) {
+                            foundOffset = offset;
+                        }
+                        offset += 8L * Long.BYTES;
+                    }
+                }
+                Assert.assertTrue("table entry not found in tables.d." + lastVersion + ": " + token, foundOffset > 0);
+                final long previous = mem.getLong(foundOffset);
+                mem.putLong(foundOffset, flags);
+                return previous;
+            } finally {
+                mem.close(false);
+            }
         }
     }
 }

@@ -2754,6 +2754,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 // not rewrite them, so they stay parquet and remain readable either way.
             }
             if (!isCancel) {
+                if (tableToken.isWal()) {
+                    engine.getTableSequencerAPI().checkNoTableModeTransition(tableToken);
+                }
                 validateAlterTableSetType(pos, tableToken);
             }
 
@@ -2779,7 +2782,16 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     if (isCancel) {
                         ff.removeQuiet(path.concat(WalUtils.CONVERT_FILE_NAME).$());
                     } else {
-                        TableUtils.createConvertFile(ff, path, walFlag);
+                        synchronized (engine.getDependentViewGraph()) {
+                            final TableToken current = engine.verifyTableToken(tableToken);
+                            if (current.isDelta()) {
+                                throw SqlException.$(pos, "cannot change table type of a Delta table");
+                            }
+                            if (current.isWal()) {
+                                engine.getTableSequencerAPI().checkNoTableModeTransition(current);
+                            }
+                            TableUtils.createConvertFile(ff, path, walFlag);
+                        }
                     }
                 } finally {
                     lock.unlock();

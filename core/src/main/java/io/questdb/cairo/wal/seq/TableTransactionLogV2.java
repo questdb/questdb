@@ -229,7 +229,10 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
     @Override
     public long addDeltaTableSwitchEntry(long structureVersion, long timestamp) {
         openTxnPart();
-        long appendOffset = txnPartMem.getAppendOffset();
+        zeroPastTail();
+        startUnsyncedFrom();
+
+        final long recordStart = txnPartMem.getAppendOffset();
         try {
             txnPartMem.putLong(structureVersion);
             txnPartMem.putInt(DELTA_TABLE_SWITCH_WAL_ID);
@@ -239,17 +242,27 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
             txnPartMem.putLong(0L);
             txnPartMem.putLong(0L);
             txnPartMem.putLong(0L);
-            txnPartMem.putLong(0L);
+            // Write CRC over the body [recordStart, recordStart+RESERVED_OFFSET) in the reserved trailing slot.
+            txnPartMem.putLong(TableUtils.calculateCvAreaChecksum(txnPartMem.addressOf(recordStart), RESERVED_OFFSET));
             // The record lives in a separate mapping; syncing only the header cannot persist it.
             txnPartMem.sync(false);
+            if (configuration.getCommitMode() == CommitMode.ADAPTIVE) {
+                ff.fdatasync(txnPartMem.getFd());
+            }
         } catch (Throwable th) {
-            txnPartMem.jumpTo(appendOffset);
+            pastTailZeroedPartId = -1;
+            txnPartMem.jumpTo(recordStart);
             throw th;
         }
+        storeKnownMaxTxn(this.maxTxn.get() + 1);
         Unsafe.storeFence();
         long nextTxn = maxTxn.incrementAndGet();
         txnMem.putLong(MAX_TXN_OFFSET_64, nextTxn);
         txnMem.sync(false);
+        if (configuration.getCommitMode() == CommitMode.ADAPTIVE) {
+            ff.fdatasync(txnMem.getFd());
+            markFlushed(nextTxn);
+        }
         return nextTxn;
     }
 

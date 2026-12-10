@@ -54,11 +54,13 @@ import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 import java.util.Iterator;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Lock;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 
 import static io.questdb.cairo.TableUtils.WAL_2_TABLE_RESUME_REASON;
+import static io.questdb.cairo.wal.WalUtils.CONVERT_FILE_NAME;
 import static io.questdb.cairo.wal.WalUtils.SEQ_DIR;
 import static io.questdb.cairo.wal.WalUtils.TXNLOG_FILE_NAME;
 
@@ -78,6 +80,7 @@ public class TableSequencerAPI implements QuietCloseable {
     private final Function<CharSequence, SeqTxnTracker> createTxnTracker;
     private final CairoEngine engine;
     private final long inactiveTtlUs;
+    private final AtomicInteger pendingDeltaTableSwitchCount = new AtomicInteger();
     private final int recreateDistressedSequencerAttempts;
     private final ConcurrentHashMap<SeqTxnTracker> seqTxnTrackers = new ConcurrentHashMap<>(false);
     private final BiFunction<CharSequence, Object, TableSequencerImpl> openSequencerInstanceLambda = this::openSequencerInstance;
@@ -103,6 +106,10 @@ public class TableSequencerAPI implements QuietCloseable {
     }
 
     public long beginDeltaTableSwitch(TableToken tableToken, long validatedMetadataVersion) {
+        return beginDeltaTableSwitch(tableToken, validatedMetadataVersion, Long.MAX_VALUE);
+    }
+
+    public long beginDeltaTableSwitch(TableToken tableToken, long validatedMetadataVersion, long validatedSeqTxn) {
         final Lock roleLock = engine.getRoleSwitchReadLock();
         roleLock.lock();
         try {
@@ -113,17 +120,22 @@ public class TableSequencerAPI implements QuietCloseable {
             if (!tableToken.isWal() || tableToken.isMatView() || tableToken.isLiveView()) {
                 throw CairoException.nonCritical().put("Delta conversion requires an ordinary WAL table");
             }
-            // View creation and storage-policy writes use this monitor through publication.
-            // Recheck their F1 preconditions before acceptance in role -> graph -> sequencer order.
+            // View creation, storage-policy writes, and SET TYPE _convert writes use this monitor
+            // through publication. Recheck their preconditions in role -> graph -> sequencer order.
             synchronized (engine.getDependentViewGraph()) {
                 engine.validateDeltaTableSwitchDependencies(tableToken);
+                final Path convertPath = Path.getThreadLocal(engine.getConfiguration().getDbRoot())
+                        .concat(tableToken).concat(CONVERT_FILE_NAME);
+                if (engine.getConfiguration().getFilesFacade().exists(convertPath.$())) {
+                    throw CairoException.nonCritical().put("table already has a pending type conversion");
+                }
                 try (TableSequencerImpl sequencer = openSequencerLocked(tableToken, SequencerLockType.WRITE)) {
                     try {
                         if (!sequencer.getTableToken().equals(tableToken)) {
                             throw TableReferenceOutOfDateException.of(tableToken);
                         }
                         engine.fireRoleSwitchMintObserver();
-                        return sequencer.beginDeltaTableSwitch(validatedMetadataVersion);
+                        return sequencer.beginDeltaTableSwitch(validatedMetadataVersion, validatedSeqTxn);
                     } finally {
                         sequencer.unlockWrite();
                     }
@@ -265,6 +277,16 @@ public class TableSequencerAPI implements QuietCloseable {
 
     public CairoEngine getEngine() {
         return engine;
+    }
+
+    public long getLastNonStructuralTxn(final TableToken tableToken) {
+        try (TableSequencerImpl tableSequencer = openSequencerLocked(tableToken, SequencerLockType.READ)) {
+            try {
+                return tableSequencer.getLastNonStructuralTxn();
+            } finally {
+                tableSequencer.unlockRead();
+            }
+        }
     }
 
     public @NotNull TableMetadataChangeLog getMetadataChangeLog(final TableToken tableToken, long structureVersionLo) {
@@ -444,6 +466,9 @@ public class TableSequencerAPI implements QuietCloseable {
      * Reads the switch flag of an open sequencer only, without I/O; a closed sequencer reports false.
      */
     public boolean isDeltaTableSwitchPendingIfOpen(TableToken tableToken) {
+        if (pendingDeltaTableSwitchCount.get() == 0) {
+            return false;
+        }
         final TableSequencerImpl sequencer = seqRegistry.get(tableToken.getDirName());
         return sequencer != null && sequencer.isDeltaTableSwitchPending();
     }
@@ -1133,6 +1158,11 @@ public class TableSequencerAPI implements QuietCloseable {
 
     protected boolean releaseAll(long deadline) {
         return releaseEntries(deadline);
+    }
+
+    void updatePendingDeltaTableSwitchCount(int delta) {
+        int updated = pendingDeltaTableSwitchCount.addAndGet(delta);
+        assert updated >= 0 : "negative pending Delta switch count: " + updated;
     }
 
     enum SequencerLockType {

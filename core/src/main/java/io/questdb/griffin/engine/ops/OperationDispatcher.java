@@ -27,6 +27,7 @@ package io.questdb.griffin.engine.ops;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.EntryUnavailableException;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriteMode;
 import io.questdb.cairo.TableWriter;
@@ -34,6 +35,7 @@ import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.cairo.wal.seq.TableSequencerAPI;
+import io.questdb.cairo.wal.seq.WalTxnFiberWait;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.mp.SCSequence;
 import io.questdb.std.Os;
@@ -114,12 +116,13 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
                 final long deadline = engine.getConfiguration().getMillisecondClock().getTicks()
                         + engine.getConfiguration().getWriterAsyncCommandMaxTimeout();
                 long switchTxn;
+                final long[] validatedSeqTxnOut = new long[1];
                 while (true) {
-                    final long structureVersion = engine.validateDeltaTableSwitch(tableToken);
+                    final long structureVersion = engine.validateDeltaTableSwitch(tableToken, validatedSeqTxnOut);
                     if (sqlExecutionContext.isValidationOnly() || engine.isDeltaTableSwitchComplete(tableToken, -1)) {
                         return doneFuture.of(0);
                     }
-                    switchTxn = engine.getTableSequencerAPI().beginDeltaTableSwitch(tableToken, structureVersion);
+                    switchTxn = engine.getTableSequencerAPI().beginDeltaTableSwitch(tableToken, structureVersion, validatedSeqTxnOut[0]);
                     if (switchTxn != TableSequencerAPI.DELTA_SWITCH_SCHEMA_PENDING) {
                         break;
                     }
@@ -317,19 +320,36 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
     }
 
     private void awaitSchemaChangesApplied(TableToken tableToken, long deadline) {
-        final long acceptedTxn = engine.getTableSequencerAPI().lastTxn(tableToken);
-        final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(tableToken);
         final MillisecondClock clock = engine.getConfiguration().getMillisecondClock();
-        while (tracker.getWriterTxn() < acceptedTxn) {
+        if (deadline - clock.getTicks() <= 0) {
+            throw CairoException.nonCritical().put("table has unapplied schema changes, retry Delta conversion after they are applied [table=")
+                    .put(tableToken.getTableName()).put(']');
+        }
+        final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(tableToken);
+        final long acceptedVersion = tracker.getStructureVersion();
+        final long acceptedNonStructuralTxn = engine.getTableSequencerAPI().getLastNonStructuralTxn(tableToken);
+        final long targetTxn;
+        try (TableReader reader = engine.getReader(tableToken)) {
+            targetTxn = reader.getMetadataVersion() < acceptedVersion
+                    ? engine.getTableSequencerAPI().lastTxn(tableToken)
+                    : acceptedNonStructuralTxn;
+        }
+        while (tracker.getWriterTxn() < targetTxn) {
+            if (tracker.isDropped()) {
+                throw CairoException.tableDoesNotExist(tableToken.getTableName());
+            }
             if (tracker.isSuspended()) {
                 throw CairoException.nonCritical().put("cannot convert a suspended table to Delta, resume WAL first [table=")
                         .put(tableToken.getTableName()).put(", error=").put(tracker.getErrorMessage()).put(']');
             }
-            if (clock.getTicks() > deadline) {
+            final long remainingMs = deadline - clock.getTicks();
+            if (remainingMs <= 0) {
                 throw CairoException.nonCritical().put("table has unapplied schema changes, retry Delta conversion after they are applied [table=")
                         .put(tableToken.getTableName()).put(']');
             }
-            Os.sleep(1);
+            if (!WalTxnFiberWait.park(engine, tracker, targetTxn, remainingMs)) {
+                Os.sleep(1);
+            }
         }
     }
 

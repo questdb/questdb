@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
@@ -221,6 +222,38 @@ public class DeltaTableSwitchAdmissionTest extends AbstractCairoTest {
                     Assert.assertEquals(0, reader.size());
                 }
             }
+        });
+    }
+
+    @Test
+    public void testNonBlockingWriterAdmissionReturnsEntryUnavailableDuringSwitch() throws Exception {
+        assertMemoryLeak(() -> {
+            TableToken token = createWalTable();
+            TableSequencerAPI api = engine.getTableSequencerAPI();
+            Assert.assertEquals(1, api.beginDeltaTableSwitch(token, TestUtils.getSequencerMetadataVersion(engine, token)));
+            final long start = System.nanoTime();
+            EntryUnavailableException busy = Assert.assertThrows(
+                    EntryUnavailableException.class,
+                    () -> engine.getTableWriterAPINonBlocking(token, "ilpTcp")
+            );
+            final long elapsedMs = (System.nanoTime() - start) / 1_000_000L;
+            TestUtils.assertContains(busy.getFlyweightMessage(), "Delta table switch in progress");
+            Assert.assertTrue("non-blocking admission must not sleep: " + elapsedMs + "ms", elapsedMs < 500);
+        });
+    }
+
+    @Test
+    public void testSetTypeBypassWalRefusedWhileDeltaSwitchPending() throws Exception {
+        assertMemoryLeak(() -> {
+            TableToken token = createWalTable();
+            TableSequencerAPI api = engine.getTableSequencerAPI();
+            Assert.assertEquals(1, api.beginDeltaTableSwitch(token, TestUtils.getSequencerMetadataVersion(engine, token)));
+            SqlException error = Assert.assertThrows(
+                    SqlException.class,
+                    () -> execute("ALTER TABLE " + token.getTableName() + " SET TYPE BYPASS WAL")
+            );
+            TestUtils.assertContains(error.getFlyweightMessage(), "Delta table switch is pending");
+            assertNoConvertMarker(token);
         });
     }
 

@@ -53,6 +53,7 @@ import java.util.Map;
 import static io.questdb.cairo.TableUtils.*;
 import static io.questdb.cairo.wal.WalUtils.*;
 import static io.questdb.std.Files.DT_FILE;
+import static io.questdb.std.Files.DT_UNKNOWN;
 
 public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
     private static final Log LOG = LogFactory.getLog(TableNameRegistryStore.class);
@@ -76,15 +77,20 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
         if (findPtr == 0) {
             throw CairoException.critical(0).put("database root directory does not exist at ").put(path);
         }
+        final int plimit = path.size();
         try {
             int lastVersion = 0;
             do {
                 long pUtf8NameZ = ff.findName(findPtr);
-                if (ff.findType(findPtr) == DT_FILE) {
+                int type = ff.findType(findPtr);
+                if (type == DT_FILE || type == DT_UNKNOWN) {
                     nameSink.clear();
                     boolean validUtf8 = Utf8s.utf8ToUtf16Z(pUtf8NameZ, nameSink);
                     assert validUtf8 : "invalid UTF-8 in file name";
                     if (Chars.startsWith(nameSink, TABLE_REGISTRY_NAME_FILE) && nameSink.length() > TABLE_REGISTRY_NAME_FILE.length() + 1) {
+                        if (type == DT_UNKNOWN && ff.isDirOrSoftLinkDir(path.trimTo(plimit).concat(nameSink).$())) {
+                            continue;
+                        }
                         try {
                             int version = Numbers.parseInt(nameSink, TABLE_REGISTRY_NAME_FILE.length() + 1, nameSink.length());
                             if (version > lastVersion) {
@@ -99,6 +105,7 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
             return lastVersion;
         } finally {
             ff.findClose(findPtr);
+            path.trimTo(plimit);
         }
     }
 
@@ -652,8 +659,26 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
         for (int i = 0, n = legacyWalTokens.size(); i < n; i++) {
             TableToken token = legacyWalTokens.getQuick(i);
             if (tableNameToTableTokenMap.get(token.getTableName()) == token) {
-                long tableIdAndFlags = readTableIdAndFlags(path, token.getDirName(), ff);
-                if ((int) tableIdAndFlags != token.getTableId()) {
+                final long tableIdAndFlags;
+                try {
+                    tableIdAndFlags = readTableIdAndFlags(path, token.getDirName(), ff);
+                } catch (CairoException e) {
+                    // Unreadable or unknown-version _meta on a legacy entry must not take the whole
+                    // server down on upgrade; keep the WAL token so startup/writer repair can handle it.
+                    LOG.advisoryW().$("cannot inspect legacy table metadata during registry reload, keeping WAL token [table=")
+                            .$safe(token.getTableName()).$(", dirName=").$safe(token.getDirName())
+                            .$(", error=").$safe(e.getFlyweightMessage()).I$();
+                    continue;
+                }
+                final int tableId = (int) tableIdAndFlags;
+                if (tableId <= 0) {
+                    // Missing, short, or zeroed _meta (e.g. crash during _meta swap or NOSYNC power loss):
+                    // keep the legacy WAL token so startup/writer repair can recover the table.
+                    LOG.advisoryW().$("missing or unreadable legacy table metadata during registry reload, keeping WAL token [table=")
+                            .$safe(token.getTableName()).$(", dirName=").$safe(token.getDirName()).I$();
+                    continue;
+                }
+                if (tableId != token.getTableId()) {
                     throw CairoException.critical(0).put("invalid legacy table registry identity [table=").put(token.getTableName()).put(']');
                 }
                 // A legacy WAL-to-BYPASS conversion may already have changed the WAL bit;

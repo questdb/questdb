@@ -72,6 +72,7 @@ import io.questdb.cairo.wal.seq.TableMetadataChange;
 import io.questdb.cairo.wal.seq.TableMetadataChangeLog;
 import io.questdb.cairo.wal.seq.TableSequencerAPI;
 import io.questdb.cairo.wal.seq.TransactionLogCursor;
+import io.questdb.cairo.wal.seq.WalTxnFiberWait;
 import io.questdb.griffin.SymbolMapWriterLite;
 import io.questdb.griffin.engine.ops.AbstractOperation;
 import io.questdb.griffin.engine.ops.AlterOperation;
@@ -335,7 +336,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             // before the shared sequencer records it, then join the pending batch (W>0) so the
             // sequencer's pin is released by this writer's flush, or publish the durable txn (W=0).
             final int syncedMode = syncAdaptiveEventsBeforeSequencing();
-            final long seqTxn = getSequencerTxn();
+            final long seqTxn = getSequencerTxn(Long.MAX_VALUE, ANY_STRUCTURE_VERSION, true);
             if (syncedMode == CommitMode.ADAPTIVE) {
                 if (isDeviceFlushDeferred()) {
                     recordPendingDurable(seqTxn);
@@ -935,7 +936,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                     refreshIntervalsBaseTxn
             );
             final int syncedMode = syncAdaptiveEventsBeforeSequencing();
-            final long seqTxn = getSequencerTxn();
+            final long seqTxn = getSequencerTxn(Long.MAX_VALUE, ANY_STRUCTURE_VERSION, true);
             // W>0: the private events are already durable. Record the deferred sequencer flush as pending, so
             // the next commit or the background flusher runs it within W even if commits stop.
             if (syncedMode == CommitMode.ADAPTIVE && isDeviceFlushDeferred()) {
@@ -1263,7 +1264,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         try {
             lastSegmentTxn = events.truncate();
             final int syncedMode = syncAdaptiveEventsBeforeSequencing();
-            final long seqTxn = getSequencerTxn();
+            final long seqTxn = getSequencerTxn(Long.MAX_VALUE, ANY_STRUCTURE_VERSION, true);
             // W>0: private events are durable; record the remaining shared-sequencer barrier pending.
             if (syncedMode == CommitMode.ADAPTIVE && isDeviceFlushDeferred()) {
                 recordPendingDurable(seqTxn);
@@ -1459,7 +1460,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             // The check above passes against this writer's own structure version. Another WAL writer can commit a
             // structural change after it, which this writer takes while sequencing, so an operation compiled
             // against the structure has to be checked again there.
-            final long seqTxn = getSequencerTxn(Long.MAX_VALUE, verifyStructureVersion ? op.getTableVersion() : ANY_STRUCTURE_VERSION);
+            final long seqTxn = getSequencerTxn(Long.MAX_VALUE, verifyStructureVersion ? op.getTableVersion() : ANY_STRUCTURE_VERSION, true);
             if (seqTxn != NO_TXN) {
                 // W>0: start a pending batch for this txn, as commit0 does. The callers, apply(AlterOperation) and
                 // apply(UpdateOperation), have already flushed earlier pending data commits. Without the batch, the
@@ -2329,11 +2330,11 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     }
 
     private long getSequencerTxn() {
-        return getSequencerTxn(Long.MAX_VALUE, ANY_STRUCTURE_VERSION);
+        return getSequencerTxn(Long.MAX_VALUE, ANY_STRUCTURE_VERSION, false);
     }
 
     private long getSequencerTxn(long expectedSeqTxn) {
-        return getSequencerTxn(expectedSeqTxn, ANY_STRUCTURE_VERSION);
+        return getSequencerTxn(expectedSeqTxn, ANY_STRUCTURE_VERSION, false);
     }
 
     /**
@@ -2346,11 +2347,11 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
      * transaction depends on: once the writer has moved past it, the transaction stays unsequenced and the method
      * returns {@code NO_TXN}.
      */
-    private long getSequencerTxn(long expectedSeqTxn, long requiredStructureVersion) {
+    private long getSequencerTxn(long expectedSeqTxn, long requiredStructureVersion, boolean isNonStructural) {
         try {
             long seqTxn;
             do {
-                final long txnRowCount = segmentRowCount - currentTxnStartRowNum;
+                final long txnRowCount = isNonStructural ? 0L : segmentRowCount - currentTxnStartRowNum;
                 seqTxn = expectedSeqTxn == Long.MAX_VALUE
                         ? nextSeqTxn(getColumnStructureVersion(), txnMinTimestamp, txnMaxTimestamp, txnRowCount)
                         : nextSeqTxnIfLastTxn(expectedSeqTxn, getColumnStructureVersion(), txnMinTimestamp, txnMaxTimestamp, txnRowCount);
@@ -3206,22 +3207,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         if (transitionToken == null || transitionToken.getTableId() != tableToken.getTableId()) {
             throw TableReferenceOutOfDateException.of(tableToken);
         }
-        final long deadline = System.nanoTime() + configuration.getWriterAsyncCommandMaxTimeout() * 1_000_000L;
-        while (!engine.isDeltaTableSwitchComplete(transitionToken, switchTxn)) {
-            // every waiter refuses a demotion, so rows it holds cannot land after a re-promotion
-            if (engine.isReadOnlyMode()) {
-                throw CairoException.readOnlyAccess();
-            }
-            final var tracker = sequencer.getTxnTracker(tableToken);
-            if (tracker.isSuspended()) {
-                throw CairoException.nonCritical().put("Delta table switch is suspended [table=").put(tableToken)
-                        .put(", error=").put(tracker.getErrorMessage()).put(']');
-            }
-            if (System.nanoTime() - deadline >= 0) {
-                throw CairoException.nonCritical().put("timed out waiting for Delta table switch [table=").put(tableToken).put(']');
-            }
-            Os.sleep(1);
-        }
+        WalTxnFiberWait.awaitDeltaSwitchComplete(engine, tableToken, transitionToken, switchTxn);
         applyMetadataChangeLog(Long.MAX_VALUE);
         TableWriterAPI destination = engine.getTableWriterAPI(engine.getUpdatedTableToken(tableToken), "WAL to Delta handoff");
         try {

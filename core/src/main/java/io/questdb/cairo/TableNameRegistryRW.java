@@ -52,28 +52,32 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
     @Override
     public boolean dropTable(TableToken token) {
         assert !TableNameRegistry.isLocked(token);
-        final ReverseTableMapItem reverseMapItem = dirNameToTableTokenMap.get(token.getDirName());
+        boolean dropped;
+        synchronized (this) {
+            final ReverseTableMapItem reverseMapItem = dirNameToTableTokenMap.get(token.getDirName());
 
-        // we do not want to remove the token mapping and release the name of the table for another table create
-        // before the change saved in the name store. This is why we lock the name here for dropping.
-        if (reverseMapItem != null && tableNameToTableTokenMap.replace(token.getTableName(), token, LOCKED_DROP_TOKEN)) {
-            if (token.isWal()) {
-                nameStore.logDropTable(token);
-                dirNameToTableTokenMap.put(token.getDirName(), ReverseTableMapItem.ofDropped(token));
-            } else {
-                dirNameToTableTokenMap.remove(token.getDirName(), reverseMapItem);
+            // we do not want to remove the token mapping and release the name of the table for another table create
+            // before the change saved in the name store. This is why we lock the name here for dropping.
+            dropped = reverseMapItem != null && tableNameToTableTokenMap.replace(token.getTableName(), token, LOCKED_DROP_TOKEN);
+            if (dropped) {
+                if (token.isWal()) {
+                    nameStore.logDropTable(token);
+                    dirNameToTableTokenMap.put(token.getDirName(), ReverseTableMapItem.ofDropped(token));
+                } else {
+                    dirNameToTableTokenMap.remove(token.getDirName(), reverseMapItem);
+                }
+                // evict while this method holds the name: once it releases the name below, a new
+                // table can take the same directory name
+                engine.getTableDiskSizeCache().evict(token);
+                // remove the token from the map and release the name.
+                boolean removed = tableNameToTableTokenMap.remove(token.getTableName(), LOCKED_DROP_TOKEN);
+                assert removed;
             }
-            // evict while this method holds the name: once it releases the name below, a new
-            // table can take the same directory name
-            engine.getTableDiskSizeCache().evict(token);
-            // remove the token from the map and release the name.
-            boolean removed = tableNameToTableTokenMap.remove(token.getTableName(), LOCKED_DROP_TOKEN);
-            assert removed;
-
+        }
+        if (dropped) {
             try (MetadataCacheWriter metadataRW = engine.getMetadataCache().writeLock()) {
                 metadataRW.dropTable(token);
             }
-
             return true;
         }
         return false;
@@ -137,9 +141,15 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
     public TableToken swapTable(TableToken oldToken, String tableName, String newDirName, int newTableId, TableToken.Type type, boolean isWal) {
         // Reserve the (shared) logical name for the whole swap so no concurrent create/drop can grab it
         // while the old dir is repointed to the new one. Fails if the name is no longer bound to oldToken.
-        final ReverseTableMapItem oldReverse = dirNameToTableTokenMap.get(oldToken.getDirName());
-        if (oldReverse == null || !tableNameToTableTokenMap.replace(tableName, oldToken, LOCKED_DROP_TOKEN)) {
-            return null;
+        final TableToken effectiveOld;
+        synchronized (this) {
+            final ReverseTableMapItem oldReverse = dirNameToTableTokenMap.get(oldToken.getDirName());
+            final TableToken current = tableNameToTableTokenMap.get(tableName);
+            if (oldReverse == null || current == null || !current.equals(oldToken)
+                    || !tableNameToTableTokenMap.replace(tableName, current, LOCKED_DROP_TOKEN)) {
+                return null;
+            }
+            effectiveOld = current;
         }
         boolean published = false;
         boolean metadataCacheSwapped = false;
@@ -155,24 +165,26 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
 
             // Metadata cache first (unsafe, can throw), in registerName's order.
             try (MetadataCacheWriter metadataRW = engine.getMetadataCache().writeLock()) {
-                metadataRW.dropTable(oldToken);
+                metadataRW.dropTable(effectiveOld);
                 metadataCacheSwapped = true;
                 if (!newToken.isView()) {
                     metadataRW.hydrateTable(newToken);
                 }
             }
 
-            // Single durable step: DROP old + ADD new (see GrowOnlyTableNameRegistryStore.logSwapTable).
-            nameStore.logSwapTable(oldToken, newToken);
-            durablyCommitted = true;
+            synchronized (this) {
+                // Single durable step: DROP old + ADD new (see GrowOnlyTableNameRegistryStore.logSwapTable).
+                nameStore.logSwapTable(effectiveOld, newToken);
+                durablyCommitted = true;
 
-            // Reverse map: old dir marked dropped so the purge job reclaims it; new dir is live.
-            dirNameToTableTokenMap.put(oldToken.getDirName(), ReverseTableMapItem.ofDropped(oldToken));
-            dirNameToTableTokenMap.put(newDirName, ReverseTableMapItem.of(newToken));
+                // Reverse map: old dir marked dropped so the purge job reclaims it; new dir is live.
+                dirNameToTableTokenMap.put(effectiveOld.getDirName(), ReverseTableMapItem.ofDropped(effectiveOld));
+                dirNameToTableTokenMap.put(newDirName, ReverseTableMapItem.of(newToken));
 
-            // Publish: from here the name resolves to the new dir and the table is queryable.
-            published = tableNameToTableTokenMap.replace(tableName, LOCKED_DROP_TOKEN, newToken);
-            assert published;
+                // Publish: from here the name resolves to the new dir and the table is queryable.
+                published = tableNameToTableTokenMap.replace(tableName, LOCKED_DROP_TOKEN, newToken);
+                assert published;
+            }
             return newToken;
         } finally {
             if (!published && !durablyCommitted) {
@@ -186,8 +198,8 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
                         if (newToken != null) {
                             metadataRW.dropTable(newToken);
                         }
-                        if (!oldToken.isView()) {
-                            metadataRW.hydrateTable(oldToken);
+                        if (!effectiveOld.isView()) {
+                            metadataRW.hydrateTable(effectiveOld);
                         }
                     } catch (Throwable ignored) {
                         // Rollback is advisory; the authoritative state is the name restored below.
@@ -195,7 +207,9 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
                 }
                 // Restore the name to the old table so it is not stranded as LOCKED_DROP_TOKEN
                 // (mirrors registerName's finally-unlock intent).
-                tableNameToTableTokenMap.replace(tableName, LOCKED_DROP_TOKEN, oldToken);
+                synchronized (this) {
+                    tableNameToTableTokenMap.replace(tableName, LOCKED_DROP_TOKEN, effectiveOld);
+                }
             }
             // A failure after logSwapTable is not rolled back: the durable registry already reads "old
             // dropped, new registered", and restoring the old name in memory would contradict what the next
@@ -228,8 +242,10 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
             throw CairoException.tableDoesNotExist(tableToken.getTableName());
         }
         nameStore.replaceTableToken(tableToken);
+        if (!tableNameToTableTokenMap.replace(tableToken.getTableName(), current, tableToken)) {
+            throw CairoException.tableDoesNotExist(tableToken.getTableName());
+        }
         dirNameToTableTokenMap.put(tableToken.getDirName(), ReverseTableMapItem.of(tableToken));
-        tableNameToTableTokenMap.put(tableToken.getTableName(), tableToken);
     }
 
     @Override
@@ -238,8 +254,9 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
         TableToken renamedTableToken = tableToken.renamed(newTableNameStr);
 
         if (tableNameToTableTokenMap.putIfAbsent(newTableNameStr, renamedTableToken) == null) {
-            if (renameToNew(tableToken, renamedTableToken)) {
-                return renamedTableToken;
+            TableToken effectiveNew = renameToNew(tableToken, renamedTableToken);
+            if (effectiveNew != null) {
+                return effectiveNew;
             } else {
                 // Already renamed by another thread. Revert new name reservation.
                 tableNameToTableTokenMap.remove(newTableNameStr, renamedTableToken);
@@ -260,28 +277,44 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
         tableNameToTableTokenMap.remove(tableToken.getTableName(), LOCKED_TOKEN);
     }
 
-    private boolean renameToNew(TableToken oldToken, TableToken newToken) {
-        // Mark the old name as about to be released, do not release the new name in
-        // the map before it is logged in name store file.
-        if (tableNameToTableTokenMap.replace(oldToken.getTableName(), oldToken, LOCKED_DROP_TOKEN)) {
-            // Log the change in the name store file.
-            nameStore.logDropTable(oldToken);
-            nameStore.logAddTable(newToken);
+    private @Nullable TableToken renameToNew(TableToken oldToken, TableToken newToken) {
+        TableToken effectiveOld = oldToken;
+        TableToken effectiveNew = newToken;
+        boolean renamed = false;
+        synchronized (this) {
+            final TableToken current = tableNameToTableTokenMap.get(oldToken.getTableName());
+            if (current != null && current.equals(oldToken)) {
+                effectiveOld = current;
+                if (current.isDelta() && !newToken.isDelta()) {
+                    effectiveNew = newToken.withDelta();
+                }
+                // Mark the old name as about to be released, do not release the new name in
+                // the map before it is logged in name store file.
+                renamed = tableNameToTableTokenMap.replace(oldToken.getTableName(), current, LOCKED_DROP_TOKEN);
+                if (renamed) {
+                    if (effectiveNew != newToken) {
+                        tableNameToTableTokenMap.replace(effectiveNew.getTableName(), newToken, effectiveNew);
+                    }
+                    // Log the change in the name store file.
+                    nameStore.logDropTable(effectiveOld);
+                    nameStore.logAddTable(effectiveNew);
 
-            // Update the reverse map.
-            dirNameToTableTokenMap.put(newToken.getDirName(), ReverseTableMapItem.of(newToken));
+                    // Update the reverse map.
+                    dirNameToTableTokenMap.put(effectiveNew.getDirName(), ReverseTableMapItem.of(effectiveNew));
 
-            // Release the new name in the map.
-            boolean removed = tableNameToTableTokenMap.remove(oldToken.getTableName(), LOCKED_DROP_TOKEN);
-            assert removed;
-
+                    // Release the old name in the map.
+                    boolean removed = tableNameToTableTokenMap.remove(oldToken.getTableName(), LOCKED_DROP_TOKEN);
+                    assert removed;
+                }
+            }
+        }
+        if (renamed) {
             try (MetadataCacheWriter metadataRW = engine.getMetadataCache().writeLock()) {
                 // Save the new name in the table dir.
-                metadataRW.renameTable(oldToken, newToken);
+                metadataRW.renameTable(effectiveOld, effectiveNew);
             }
-
-            return true;
+            return effectiveNew;
         }
-        return false;
+        return null;
     }
 }

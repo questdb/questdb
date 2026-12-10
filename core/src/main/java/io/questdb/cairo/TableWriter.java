@@ -23843,6 +23843,18 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                 if (Files.notDots(name)) {
                     int type = ff.findType(find);
                     syncPath.trimTo(len).concat(name);
+                    if (type == Files.DT_UNKNOWN) {
+                        if (ff.isSoftLink(syncPath.$())) {
+                            type = Files.DT_LNK;
+                        } else if (ff.isDirOrSoftLinkDir(syncPath.$())) {
+                            type = Files.DT_DIR;
+                        } else if (ff.exists(syncPath.$())) {
+                            type = Files.DT_FILE;
+                        } else {
+                            // Entry vanished concurrently (e.g. background purge) before stat.
+                            continue;
+                        }
+                    }
                     if (type == Files.DT_DIR) {
                         syncDeltaTableFiles(syncPath);
                     } else if (type == Files.DT_FILE) {

@@ -331,7 +331,6 @@ public class TableWriterMetadata extends AbstractRecordMetadata implements Table
         this.tableToken = tableToken;
     }
 
-
     void addColumn(
             CharSequence name,
             int type,

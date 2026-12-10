@@ -184,14 +184,11 @@ public class TableTransactionLogV1 implements TableTransactionLogFile {
     public long addDeltaTableSwitchEntry(long structureVersion, long timestamp) {
         long appendOffset = txnMem.getAppendOffset();
         try {
-            txnMem.putLong(structureVersion);
-            txnMem.putInt(DELTA_TABLE_SWITCH_WAL_ID);
-            txnMem.putInt(DELTA_TABLE_SWITCH_VERSION);
-            txnMem.putInt(TableWriteMode.DELTA_RUNS);
-            txnMem.putLong(timestamp);
+            putRecord(structureVersion, DELTA_TABLE_SWITCH_WAL_ID, DELTA_TABLE_SWITCH_VERSION, TableWriteMode.DELTA_RUNS, timestamp);
             // The first sync leaves maxTxn unchanged, including when the record shares its page.
             txnMem.sync(false);
         } catch (Throwable th) {
+            isPastTailUnchecked = true;
             txnMem.jumpTo(appendOffset);
             throw th;
         }
@@ -199,6 +196,10 @@ public class TableTransactionLogV1 implements TableTransactionLogFile {
         long nextTxn = maxTxn.incrementAndGet();
         txnMem.putLong(MAX_TXN_OFFSET_64, nextTxn);
         txnMem.sync(false);
+        if (configuration.getCommitMode() == CommitMode.ADAPTIVE) {
+            ff.fdatasync(txnMem.getFd());
+        }
+        markFlushed();
         return nextTxn;
     }
 

@@ -75,8 +75,10 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
     protected SecurityContext securityContext = DenyAllSecurityContext.INSTANCE;
     private boolean goodMeasurement;
     private long lastQueueFullLogMillis = 0;
+    private long lastTableBusyLogMillis = 0;
     private long nextCheckIdleTime;
     private long nextCommitTime;
+    private boolean tableBusy;
 
     public LineTcpConnectionContext(LineTcpReceiverConfiguration configuration, LineTcpMeasurementScheduler scheduler) {
         super(
@@ -114,6 +116,9 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
             final Utf8String tableNameUtf8 = tableUpdateDetailsUtf8.keys().get(n);
             final TableUpdateDetails tud = tableUpdateDetailsUtf8.get(tableNameUtf8);
             if (millis - tud.getLastMeasurementMillis() >= idleTimeout) {
+                if (tud.isWal() && tud.getWriter() != null && !tud.isWriterInError() && scheduler.isDeltaTableSwitchPending(tud.getTableToken())) {
+                    continue;
+                }
                 tableUpdateDetailsUtf8.remove(tableNameUtf8);
                 tud.close();
             }
@@ -128,10 +133,16 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
         Misc.free(recvBuffer);
         peerDisconnected = false;
         goodMeasurement = true;
+        tableBusy = false;
+        lastTableBusyLogMillis = 0;
         ObjList<Utf8String> keys = tableUpdateDetailsUtf8.keys();
         for (int n = keys.size() - 1; n >= 0; --n) {
             final Utf8String tableNameUtf8 = keys.get(n);
             final TableUpdateDetails tud = tableUpdateDetailsUtf8.get(tableNameUtf8);
+            if (tud.isWal() && tud.getWriter() != null && !tud.isWriterInError() && scheduler.isDeltaTableSwitchPending(tud.getTableToken())) {
+                // Avoid blocking the IODispatcher thread on client disconnect during a pending Delta switch.
+                tud.releaseWriter(false);
+            }
             tud.close();
             tableUpdateDetailsUtf8.remove(tableNameUtf8);
         }
@@ -151,6 +162,14 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
             final TableUpdateDetails tud = tableUpdateDetailsUtf8.get(tableNameUtf8);
 
             if (tud.isWal()) {
+                if (tud.getWriter() != null && !tud.isWriterInError() && scheduler.isDeltaTableSwitchPending(tud.getTableToken())) {
+                    // Defer commit until the Delta switch completes so this I/O worker does not block.
+                    long retryAt = wallClockMillis + checkIdleInterval;
+                    if (retryAt < minTableNextCommitTime) {
+                        minTableNextCommitTime = retryAt;
+                    }
+                    continue;
+                }
                 final MillisecondClock millisecondClock = tud.getMillisecondClock();
                 try {
                     long tableNextCommitTime = tud.commitIfIntervalElapsed(wallClockMillis);
@@ -359,7 +378,15 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
                 switch (rc) {
                     case MEASUREMENT_COMPLETE: {
                         if (goodMeasurement) {
+                            tableBusy = false;
                             if (scheduler.scheduleEvent(getSecurityContext(), netIoJob, this, parser)) {
+                                if (tableBusy) {
+                                    tableBusy = false;
+                                    if (checkQueueFullLogHysteresis()) {
+                                        LOG.debug().$('[').$(getFd()).$("] table busy").$();
+                                    }
+                                    return IOContextResult.TABLE_BUSY;
+                                }
                                 // Waiting for writer threads to drain queue, request callback as soon as possible
                                 if (checkQueueFullLogHysteresis()) {
                                     LOG.debug().$('[').$(getFd()).$("] queue full").$();
@@ -440,6 +467,15 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
         return !peerDisconnected;
     }
 
+    boolean checkTableBusyLogHysteresis() {
+        long millis = milliClock.getTicks();
+        if ((millis - lastTableBusyLogMillis) >= QUEUE_FULL_LOG_HYSTERESIS_IN_MS) {
+            lastTableBusyLogMillis = millis;
+            return true;
+        }
+        return false;
+    }
+
     TableUpdateDetails removeTableUpdateDetails(DirectUtf8Sequence tableNameUtf8) {
         final int keyIndex = tableUpdateDetailsUtf8.keyIndex(tableNameUtf8);
         if (keyIndex < 0) {
@@ -450,8 +486,12 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
         return null;
     }
 
+    void setTableBusy() {
+        tableBusy = true;
+    }
+
     public enum IOContextResult {
-        NEEDS_READ, NEEDS_WRITE, QUEUE_FULL, NEEDS_DISCONNECT
+        NEEDS_READ, NEEDS_WRITE, QUEUE_FULL, TABLE_BUSY, NEEDS_DISCONNECT
     }
 
     private static class DummyPrincipalContext implements PrincipalContext {

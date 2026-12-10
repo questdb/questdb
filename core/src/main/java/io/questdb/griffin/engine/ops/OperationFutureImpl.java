@@ -26,12 +26,14 @@ package io.questdb.griffin.engine.ops;
 
 import io.questdb.cairo.AlterTableContextException;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.sql.AsyncWriterCommand;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
+import io.questdb.cairo.wal.seq.WalTxnFiberWait;
 import io.questdb.griffin.QueryFutureUpdateListener;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -210,14 +212,21 @@ class OperationFutureImpl extends AbstractSelfReturningObject<OperationFutureImp
         final long start = clock.getTicks();
         final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(tableToken);
         while (!engine.isDeltaTableSwitchComplete(tableToken, deltaSwitchTxn)) {
+            if (tracker.isDropped()) {
+                throw CairoException.tableDoesNotExist(tableToken.getTableName());
+            }
             if (tracker.isSuspended()) {
                 throw SqlException.$(tableNamePositionInSql, "Delta table switch is suspended: ").put(tracker.getErrorMessage());
             }
-            if (clock.getTicks() - start > timeout) {
+            final long elapsed = clock.getTicks() - start;
+            if (elapsed > timeout) {
                 queryFutureUpdateListener.reportBusyWaitExpired(tableToken, correlationId);
                 return QUERY_STARTED;
             }
-            Os.pause();
+            final long remainingMs = timeout - elapsed;
+            if (remainingMs <= 0 || !WalTxnFiberWait.park(engine, tracker, deltaSwitchTxn, remainingMs)) {
+                Os.pause();
+            }
         }
         queryFutureUpdateListener.reportProgress(correlationId, QUERY_COMPLETE);
         return QUERY_COMPLETE;
