@@ -27,14 +27,25 @@ package io.questdb.test.griffin;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.security.ReadOnlySecurityContext;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.log.LogFactory;
 import io.questdb.std.ObjHashSet;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 
 import static io.questdb.cairo.TableUtils.TABLE_DOES_NOT_EXIST;
 import static io.questdb.cairo.TableUtils.TABLE_EXISTS;
@@ -48,7 +59,100 @@ import static io.questdb.test.tools.TestUtils.getSystemTablesCount;
  * - MATERIALIZED VIEW name [;] (these are in MatViewTest)
  */
 public class DropStatementTest extends AbstractCairoTest {
+    private static final String DROP_ALL_FAILURE_LINE = "Error while dropping table, view or materialized view [";
+    private static final String DROP_ALL_FAILURES = "Failures while dropping tables, views and materialized views [";
     private final ObjHashSet<TableToken> tableBucket = new ObjHashSet<>();
+
+    @Test
+    public void testDropAllDropsTheRestWhenItCannotLockATableWithANonAsciiName() throws Exception {
+        // The low byte of U+00F8 is no UTF-8 on its own. The failure line wrote the name a byte per
+        // char, so under JUnit the log rejected the line with a LogError, which escaped the catch in
+        // DROP ALL and left the remaining tables neither dropped nor reported.
+        final String busyTable = "t\u00f8";
+        final String cyrillicTable = "\u0436\u0438\u0432";
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE \"" + busyTable + "\" (s STRING)");
+            execute("CREATE TABLE \"" + cyrillicTable + "\" (s STRING)");
+            execute("CREATE TABLE ascii_t (s STRING)");
+            final LogCapture capture = startDropAllLogCapture();
+            try (TableWriter ignored = getWriter(busyTable)) {
+                try {
+                    execute("DROP ALL");
+                    Assert.fail("DROP ALL must report the table it cannot lock");
+                } catch (CairoException e) {
+                    TestUtils.assertEquals(
+                            DROP_ALL_FAILURES + "'t\u00f8': [-1] could not lock 't\u00f8~' [reason='test']]",
+                            e.getFlyweightMessage()
+                    );
+                }
+                capture.waitFor(DROP_ALL_FAILURE_LINE + "t\u00f8, error=io.questdb.cairo.CairoException: [-1] could not lock 't\u00f8~' [reason='test']");
+            } finally {
+                stopDropAllLogCapture(capture);
+            }
+            tableBucket.clear();
+            engine.getTableTokens(tableBucket, true);
+            Assert.assertEquals(1 + getSystemTablesCount(engine), tableBucket.size());
+            assertTableBucketContains(busyTable);
+            execute("INSERT INTO \"" + busyTable + "\" VALUES ('a')");
+            assertQuery("SELECT * FROM \"" + busyTable + "\"")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            s
+                            a
+                            """);
+        });
+    }
+
+    @Test
+    public void testDropAllLogsTheNonAsciiNamesOfObjectsItMayNotDrop() throws Exception {
+        // Each object kind takes a name of its own value class: a 2-byte char whose low byte is no
+        // UTF-8 on its own; 2-byte chars whose low bytes are printable ASCII, which a byte-per-char
+        // write garbles silently; 3-byte chars; a surrogate pair, 4 bytes; ASCII.
+        final String walTable = "t\u00f8";
+        final String nonWalTable = "\u0436\u0438\u0432";
+        final String view = "\u89c6\u56fe";
+        final String matView = "mv\uD83D\uDE00";
+        final String liveView = "lv\u00f8";
+        final String asciiTable = "ascii_t";
+        final String[] names = {walTable, nonWalTable, view, matView, liveView, asciiTable};
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE \"" + walTable + "\" (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE \"" + nonWalTable + "\" (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("CREATE TABLE " + asciiTable + " (s STRING)");
+            execute("CREATE VIEW \"" + view + "\" AS (SELECT ts, x FROM \"" + walTable + "\")");
+            execute("CREATE MATERIALIZED VIEW \"" + matView + "\" AS (SELECT ts, max(x) mx FROM \"" + walTable
+                    + "\" SAMPLE BY 1d) PARTITION BY DAY");
+            execute("CREATE LIVE VIEW \"" + liveView + "\" FLUSH EVERY 1s START FROM NOW AS SELECT ts, x, "
+                    + "count(*) OVER (PARTITION BY x ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rn FROM \"" + walTable + "\"");
+            drainWalAndMatViewQueues();
+            final LogCapture capture = startDropAllLogCapture();
+            try (
+                    SqlExecutionContext readOnlyContext = new SqlExecutionContextImpl(engine, 1)
+                            .with(ReadOnlySecurityContext.INSTANCE, bindVariableService, null, -1, null)
+            ) {
+                try {
+                    execute("DROP ALL", readOnlyContext);
+                    Assert.fail("DROP ALL must report the objects a read-only user may not drop");
+                } catch (CairoException e) {
+                    assertDropAllFailures(e.getFlyweightMessage(), names, "[-1] Write permission denied");
+                }
+                for (String name : names) {
+                    capture.waitFor(DROP_ALL_FAILURE_LINE + name + ", error=io.questdb.cairo.CairoException: [-1] Write permission denied");
+                }
+            } finally {
+                stopDropAllLogCapture(capture);
+            }
+            for (String name : names) {
+                Assert.assertNotNull(name, engine.getTableTokenIfExists(name));
+            }
+            execute("DROP ALL");
+            drainWalAndMatViewQueues();
+            for (String name : names) {
+                Assert.assertNull(name, engine.getTableTokenIfExists(name));
+            }
+        });
+    }
 
     @Test
     public void testDropDatabase0() throws Exception {
@@ -248,6 +352,38 @@ public class DropStatementTest extends AbstractCairoTest {
             Assert.assertEquals(1 + getSystemTablesCount(engine), tableBucket.size());
             assertTableBucketContains(tab0);
         });
+    }
+
+    // DROP ALL lists its failures in the order it meets the objects, which the table name registry's
+    // hash order decides, so the comparison ignores the order.
+    private static void assertDropAllFailures(CharSequence message, String[] names, String error) {
+        final String text = message.toString();
+        Assert.assertTrue(text, text.startsWith(DROP_ALL_FAILURES) && text.endsWith("]"));
+        final List<String> actual = Arrays.asList(text.substring(DROP_ALL_FAILURES.length(), text.length() - 1).split(", "));
+        final List<String> expected = new ArrayList<>();
+        for (String name : names) {
+            expected.add("'" + name + "': " + error);
+        }
+        Collections.sort(actual);
+        Collections.sort(expected);
+        Assert.assertEquals(text, expected, actual);
+    }
+
+    // SqlCompilerImpl logs a DROP ALL failure at ERROR, a level the async log drops when its ring is
+    // full. Guaranteed logging makes the line wait for a ring slot, so the capture cannot miss it.
+    private static LogCapture startDropAllLogCapture() {
+        LogFactory.enableGuaranteedLogging(SqlCompilerImpl.class);
+        final LogCapture capture = new LogCapture();
+        capture.start();
+        return capture;
+    }
+
+    private static void stopDropAllLogCapture(LogCapture capture) {
+        try {
+            capture.stop();
+        } finally {
+            LogFactory.disableGuaranteedLogging(SqlCompilerImpl.class);
+        }
     }
 
     private void assertTableBucketContains(String tableName) {
