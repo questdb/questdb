@@ -1090,7 +1090,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     // Only a replica replaying a VIEW_DEFINITION event reaches this write; a primary writes
                     // _view through SqlCompilerImpl. As for _mv, the local durability policy resolves the mode.
                     blockFileWriter.setCommitMode(engine.getResolvedCommitMode());
-                    engine.updateViewDefinition(viewToken, info.getViewSql(), info.getViewDependencies(), seqTxn, blockFileWriter, path);
+                    engine.updateViewDefinition(viewToken, info.getViewSql(), info.getViewDependencies(), info.getFormatVersion(), seqTxn, blockFileWriter, path);
                 } catch (CairoException e) {
                     LOG.error().$("could not update view definition [view=").$(viewToken)
                             .$(", msg=").$safe(e.getFlyweightMessage())

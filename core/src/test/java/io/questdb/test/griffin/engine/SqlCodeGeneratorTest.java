@@ -1925,6 +1925,61 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFilterOnSubQueryIndexedUnderTimestampRequirement() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE xi (ts TIMESTAMP, k SYMBOL INDEX, a LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO xi VALUES
+                        ('2024-01-01T00:00:00', 'k1', 1),
+                        ('2024-01-01T00:30:00', 'k2', 2),
+                        ('2024-01-01T00:45:00', 'k1', 5),
+                        ('2024-01-01T01:00:00', 'k3', 3),
+                        ('2024-01-01T02:00:00', 'k1', 4)
+                    """);
+            // a table with no designated timestamp, which a plan of it cannot give
+            execute("CREATE TABLE keys (k SYMBOL, v LONG)");
+            execute("INSERT INTO keys VALUES ('k1', 1), ('k2', 0), ('k3', 5)");
+            // The sub-query of an IN whose values a scan looks up in the index of k requires no timestamp of its
+            // source, as the ASOF JOIN and the SAMPLE BY require the timestamp of the scan, not of the sub-query.
+            assertQuery("SELECT l.ts, l.k, l.a, r.a ra FROM xi l ASOF JOIN xi r ON (k) WHERE l.k IN (SELECT k FROM keys WHERE v > 0)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .withPlanContaining("FilterOnSubQuery")
+                    .returns("""
+                            ts\tk\ta\tra
+                            2024-01-01T00:00:00.000000Z\tk1\t1\t1
+                            2024-01-01T00:45:00.000000Z\tk1\t5\t5
+                            2024-01-01T01:00:00.000000Z\tk3\t3\t3
+                            2024-01-01T02:00:00.000000Z\tk1\t4\t4
+                            """);
+            assertQuery("SELECT ts, count() FROM xi WHERE k IN (SELECT k FROM keys WHERE v > 0) SAMPLE BY 1h ALIGN TO FIRST OBSERVATION")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .withPlanContaining("FilterOnSubQuery")
+                    .returns("""
+                            ts\tcount
+                            2024-01-01T00:00:00.000000Z\t2
+                            2024-01-01T01:00:00.000000Z\t1
+                            2024-01-01T02:00:00.000000Z\t1
+                            """);
+            // and so does the one of a LATEST ON
+            assertQuery("SELECT l.ts, l.k, l.a, r.a ra FROM (SELECT * FROM xi WHERE k IN (SELECT k FROM keys WHERE v > 0) LATEST ON ts PARTITION BY k) l ASOF JOIN xi r ON (k)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("LatestBySubQuery")
+                    .returns("""
+                            ts\tk\ta\tra
+                            2024-01-01T01:00:00.000000Z\tk3\t3\t3
+                            2024-01-01T02:00:00.000000Z\tk1\t4\t4
+                            """);
+        });
+    }
+
+    @Test
     public void testFilterOnSymInList() throws Exception {
         // no index
         final String expected = """

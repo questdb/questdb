@@ -2304,7 +2304,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         if (viewExpr == null) {
             return false;
         }
-        // SqlParser.compileViewQuery() stamps the name of every view it expands, and only it names a view of a model
+        // SqlParser.compileViewQuery() stamps the name of every view it expands, and only it creates the name of a view
+        // a model reads through, which SqlOptimiser.optimiseExpressionModels() hands to the sub-queries the view writes
         assert viewExpr.tableFunctionView != null;
         return viewExpr.tableFunctionView.isReadOverridden();
     }
@@ -8943,6 +8944,23 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
     }
 
+    // Generates the sub-query of an IN list whose values a scan looks up in the index of its key column. The scan
+    // takes only the values of its first column, so the sub-query requires no timestamp of its source, whatever the
+    // query around the scan requires, as FunctionParser.createCursorFunction() generates the sub-query of an IN that
+    // a filter evaluates. A scan of the timestamp would read a column the sub-query does not name, which a view the
+    // sub-query reads through does not lend, see SqlUtil.collectTableColumnReads().
+    private RecordCursorFactory generateKeySubQuery(
+            IntrinsicModel intrinsicModel,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        executionContext.pushTimestampRequiredFlag(false);
+        try {
+            return generate(intrinsicModel.keySubQuery, executionContext);
+        } finally {
+            executionContext.popTimestampRequiredFlag();
+        }
+    }
+
     @NotNull
     private RecordCursorFactory generateLatestBy(RecordCursorFactory factory, IQueryModel model) throws SqlException {
         final ObjList<ExpressionNode> latestBy = model.getLatestBy();
@@ -9132,7 +9150,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     RecordCursorFactory rcf = null;
                     final Record.CharSequenceFunction func;
                     try {
-                        rcf = generate(intrinsicModel.keySubQuery, executionContext);
+                        rcf = generateKeySubQuery(intrinsicModel, executionContext);
                         func = validateSubQueryColumnAndGetGetter(intrinsicModel, rcf.getMetadata());
                     } catch (Throwable th) {
                         Misc.free(rcf);
@@ -14637,7 +14655,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         final Record.CharSequenceFunction func;
                         Function filter;
                         try {
-                            rcf = generate(intrinsicModel.keySubQuery, executionContext);
+                            rcf = generateKeySubQuery(intrinsicModel, executionContext);
                             func = validateSubQueryColumnAndGetGetter(intrinsicModel, rcf.getMetadata());
                             filter = compileFilter(intrinsicModel, queryMeta, executionContext);
                         } catch (Throwable th) {

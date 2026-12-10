@@ -106,6 +106,7 @@ public class ViewGraph implements Mutable {
             TableToken viewToken,
             @NotNull String viewSql,
             @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies,
+            int formatVersion,
             long seqTxn,
             BlockFileWriter blockFileWriter,
             Path path
@@ -123,7 +124,7 @@ public class ViewGraph implements Mutable {
         final ViewDefinition newDefinition = new ViewDefinition();
         // A redefinition, by ALTER VIEW or CREATE OR REPLACE VIEW or the WAL replay of one,
         // carries the audit setting over: only CREATE VIEW decides it.
-        newDefinition.init(viewToken, viewSql, dependencies, seqTxn, currentDefinition.isAudited());
+        newDefinition.init(viewToken, viewSql, dependencies, formatVersion, seqTxn, currentDefinition.isAudited());
 
         try (BlockFileWriter definitionWriter = blockFileWriter) {
             path.concat(viewToken).concat(ViewDefinition.VIEW_DEFINITION_FILE_NAME);
