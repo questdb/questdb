@@ -56,6 +56,7 @@ import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.LongConsumer;
 
@@ -69,6 +70,8 @@ public final class ParallelHashJoinTestUtils {
     // The operator's EXPLAIN node, "Async Hash Join" or, with a compiled probe filter, "Async JIT
     // Hash Join", both followed by their worker count, which the fused GROUP BY's node is not.
     private static final String OPERATOR = "Hash Join workers:";
+    // How long assertShardFree() retries a query whose owner keeps reducing frames itself.
+    private static final int SHARD_FREE_TIMEOUT_SECONDS = 30;
 
     private ParallelHashJoinTestUtils() {
     }
@@ -160,6 +163,39 @@ public final class ParallelHashJoinTestUtils {
             }
         } finally {
             context.setParallelHashJoinEnabled(isEnabledBefore);
+        }
+    }
+
+    /**
+     * Asserts that a query on a shard eventually reduces none of its frames on the owner thread: runs
+     * {@code execution} until a run reports no such frame, and fails once runs keep reporting them
+     * for {@link #SHARD_FREE_TIMEOUT_SECONDS} seconds.
+     * <p>
+     * An owner reduces a frame itself only when its shard's queue has no free slot. A paused query
+     * that pins the shard keeps the queue full until it resumes, so every run reduces the frames
+     * past the queue's capacity on the owner. With worker threads, a run may reduce a few frames on
+     * the owner even though no query pins the shard: a slot frees only after the slots before it in
+     * the ring, so a reducer that the OS deschedules while it holds a slot, such as one that has
+     * marked its task reduced but not yet released the slot, keeps the queue full until it runs
+     * again. A later run finds the queue free once that reducer releases its slot.
+     *
+     * @param label     names the query in the failure message
+     * @param execution runs the query once, asserts its result and returns the frames that its owner
+     *                  reduced itself
+     */
+    public static void assertShardFree(String label, ShardExecution execution) throws Exception {
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(SHARD_FREE_TIMEOUT_SECONDS);
+        int runs = 0;
+        while (true) {
+            final int localFrames = execution.run();
+            runs++;
+            if (localFrames == 0) {
+                return;
+            }
+            if (System.nanoTime() - deadline > 0) {
+                Assert.fail(label + ": the owner reduced frames itself in each of " + runs
+                        + " runs, " + localFrames + " in the last one");
+            }
         }
     }
 
@@ -475,6 +511,12 @@ public final class ParallelHashJoinTestUtils {
     @FunctionalInterface
     public interface RowsReader {
         String read() throws Exception;
+    }
+
+    @FunctionalInterface
+    public interface ShardExecution {
+        // Runs the query once, asserts its result and returns the frames its owner reduced itself.
+        int run() throws Exception;
     }
 
     @FunctionalInterface

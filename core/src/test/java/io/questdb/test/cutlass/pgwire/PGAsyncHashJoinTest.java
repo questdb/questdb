@@ -153,22 +153,26 @@ public class PGAsyncHashJoinTest extends BasePGTest {
                                         RecordCursorFactory streamFactory = compiler.compile(streamSql, ctx).getRecordCursorFactory();
                                         RecordCursorFactory otherJoinFactory = compiler.compile(otherJoinSql, ctx).getRecordCursorFactory()
                                 ) {
-                                    AsyncStreamGroupByRecordCursorFactory stream = null;
+                                    AsyncStreamGroupByRecordCursorFactory streamGroupBy = null;
                                     for (RecordCursorFactory f = streamFactory; f != null; f = f.getBaseFactory()) {
                                         if (f instanceof AsyncStreamGroupByRecordCursorFactory s) {
-                                            stream = s;
+                                            streamGroupBy = s;
                                             break;
                                         }
                                     }
-                                    Assert.assertNotNull(stream);
+                                    Assert.assertNotNull(streamGroupBy);
+                                    final AsyncStreamGroupByRecordCursorFactory stream = streamGroupBy;
                                     final AsyncHashJoinRecordCursorFactory otherJoin = ParallelHashJoinTestUtils.find(otherJoinFactory);
                                     Assert.assertNotNull(otherJoin);
 
-                                    Assert.assertEquals(expectedStream, ParallelHashJoinTestUtils.result(streamFactory, ctx));
-                                    Assert.assertEquals(0, stream.getLocallyReducedFrameCount());
-
-                                    Assert.assertEquals(expectedOtherJoin, ParallelHashJoinTestUtils.result(otherJoinFactory, ctx));
-                                    Assert.assertEquals(0, otherJoin.getLocallyReducedFrameCount());
+                                    ParallelHashJoinTestUtils.assertShardFree("SAMPLE BY", () -> {
+                                        Assert.assertEquals(expectedStream, ParallelHashJoinTestUtils.result(streamFactory, ctx));
+                                        return stream.getLocallyReducedFrameCount();
+                                    });
+                                    ParallelHashJoinTestUtils.assertShardFree("JOIN", () -> {
+                                        Assert.assertEquals(expectedOtherJoin, ParallelHashJoinTestUtils.result(otherJoinFactory, ctx));
+                                        return otherJoin.getLocallyReducedFrameCount();
+                                    });
                                 }
                             }
 

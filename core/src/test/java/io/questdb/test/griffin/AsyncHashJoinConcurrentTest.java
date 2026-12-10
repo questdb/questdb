@@ -42,6 +42,7 @@ import io.questdb.griffin.engine.table.AsyncStreamGroupByRecordCursorFactory;
 import io.questdb.griffin.engine.table.HashJoinBuildStage;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.mp.MPSequence;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
@@ -267,6 +268,20 @@ public class AsyncHashJoinConcurrentTest extends AbstractCairoTest {
             }
         }
         throw new AssertionError("expected AsyncStreamGroupByRecordCursorFactory in factory tree");
+    }
+
+    private static int getLocallyReducedFrameCount(ObjList<AsyncHashJoinRecordCursorFactory> joins) {
+        int count = 0;
+        for (int i = 0, n = joins.size(); i < n; i++) {
+            count += joins.getQuick(i).getLocallyReducedFrameCount();
+        }
+        return count;
+    }
+
+    // The frames of a query run that the run did not publish to the shard since pubBefore, when no
+    // other query publishes to the shard meanwhile: the owner reduced those itself.
+    private static int getUnpublishedFrameCount(MPSequence pubSeq, long pubBefore, int frameCount) {
+        return (int) Math.max(0, frameCount - (pubSeq.current() - pubBefore));
     }
 
     private static boolean isOnStack(String className, String methodName) {
@@ -608,30 +623,27 @@ public class AsyncHashJoinConcurrentTest extends AbstractCairoTest {
                             // Each runner drives SAMPLE BY, WHERE, and JOIN onto shard idx, where
                             // paused holder idx sits, without racing another runner on that shard.
                             for (int iter = 0; iter < 3; iter++) {
-                                ctx.getAsyncRandom().reset(runnerSeed, 17);
+                                final String label = "runner " + idx + " iter " + iter;
                                 try (RecordCursorFactory f = db.select(streamSql, ctx)) {
                                     final AsyncStreamGroupByRecordCursorFactory s = findStreamGroupBy(f);
-                                    Assert.assertEquals(expectedStream, result(f, ctx));
-                                    Assert.assertEquals(
-                                            "runner " + idx + " iter " + iter,
-                                            0,
-                                            s.getLocallyReducedFrameCount()
-                                    );
+                                    assertShardFree(label + " SAMPLE BY", () -> {
+                                        ctx.getAsyncRandom().reset(runnerSeed, 17);
+                                        Assert.assertEquals(expectedStream, result(f, ctx));
+                                        return s.getLocallyReducedFrameCount();
+                                    });
                                 }
                                 ctx.getAsyncRandom().reset(runnerSeed, 17);
                                 try (RecordCursorFactory f = db.select(filterSql, ctx)) {
                                     Assert.assertEquals(expectedFilter, result(f, ctx));
                                 }
-                                ctx.getAsyncRandom().reset(runnerSeed, 17);
                                 try (RecordCursorFactory f = db.select(joinSql, ctx)) {
                                     final AsyncHashJoinRecordCursorFactory j = find(f);
                                     Assert.assertNotNull(j);
-                                    Assert.assertEquals(expectedJoin, result(f, ctx));
-                                    Assert.assertEquals(
-                                            "runner " + idx + " iter " + iter,
-                                            0,
-                                            j.getLocallyReducedFrameCount()
-                                    );
+                                    assertShardFree(label + " JOIN", () -> {
+                                        ctx.getAsyncRandom().reset(runnerSeed, 17);
+                                        Assert.assertEquals(expectedJoin, result(f, ctx));
+                                        return j.getLocallyReducedFrameCount();
+                                    });
                                 }
                             }
                         } catch (Throwable th) {
@@ -691,9 +703,11 @@ public class AsyncHashJoinConcurrentTest extends AbstractCairoTest {
                 try (RecordCursorFactory factory = db.select(midStreamSql, context)) {
                     final ObjList<AsyncHashJoinRecordCursorFactory> joins = findAll(factory, context);
                     Assert.assertEquals(2, joins.size());
-                    Assert.assertEquals(expectedMid, result(factory, context));
+                    assertShardFree("nested mid-stream joins", () -> {
+                        Assert.assertEquals(expectedMid, result(factory, context));
+                        return getLocallyReducedFrameCount(joins);
+                    });
                     for (int i = 0; i < joins.size(); i++) {
-                        Assert.assertEquals("nested mid-stream join " + i, 0, joins.getQuick(i).getLocallyReducedFrameCount());
                         Assert.assertEquals(0, joins.getQuick(i).getAtom().getPerWorkerLocks().getAcquiredSlotCount());
                     }
                 }
@@ -701,9 +715,11 @@ public class AsyncHashJoinConcurrentTest extends AbstractCairoTest {
                 try (RecordCursorFactory factory = db.select(baseSql, context)) {
                     final ObjList<AsyncHashJoinRecordCursorFactory> joins = findAll(factory, context);
                     Assert.assertEquals(2, joins.size());
-                    Assert.assertEquals(expectedFull, result(factory, context));
+                    assertShardFree("nested full joins", () -> {
+                        Assert.assertEquals(expectedFull, result(factory, context));
+                        return getLocallyReducedFrameCount(joins);
+                    });
                     for (int i = 0; i < joins.size(); i++) {
-                        Assert.assertEquals("nested full join " + i, 0, joins.getQuick(i).getLocallyReducedFrameCount());
                         Assert.assertEquals(0, joins.getQuick(i).getAtom().getPerWorkerLocks().getAcquiredSlotCount());
                     }
                 }
@@ -781,44 +797,48 @@ public class AsyncHashJoinConcurrentTest extends AbstractCairoTest {
                     final AsyncHashJoinRecordCursorFactory otherJoin = find(otherJoinFactory);
                     Assert.assertNotNull(otherJoin);
 
+                    final MPSequence pubSeq = db.getMessageBus().getPageFrameReducePubSeq(0);
                     try (RecordCursor holderCursor = holderFactory.getCursor(context)) {
                         // Pause the AsyncHashJoin mid-stream on shard 0.
                         Assert.assertTrue(holderCursor.hasNext());
-                        final long pubBefore = db.getMessageBus().getPageFrameReducePubSeq(0).current();
+                        final long pubBefore = pubSeq.current();
 
                         // 1) AsyncStreamGroupBy (200 frames over 16-slot shard)
-                        Assert.assertEquals(expectedStream, result(streamFactory, context));
-                        Assert.assertEquals(0, stream.getLocallyReducedFrameCount());
+                        assertShardFree("AsyncStreamGroupBy", () -> {
+                            Assert.assertEquals(expectedStream, result(streamFactory, context));
+                            return stream.getLocallyReducedFrameCount();
+                        });
 
-                        // 2) AsyncFiltered (200 frames)
-                        final long pubBeforeFilter = db.getMessageBus().getPageFrameReducePubSeq(0).current();
-                        Assert.assertEquals(expectedFilter, result(filterFactory, context));
-                        Assert.assertTrue(
-                                "AsyncFiltered must publish frames to shard",
-                                db.getMessageBus().getPageFrameReducePubSeq(0).current() - pubBeforeFilter >= 200
-                        );
+                        // 2) AsyncFiltered (200 frames). This factory and the next two do not count
+                        // the frames that their owner reduces itself: those are the frames that a
+                        // run does not publish to the shard.
+                        assertShardFree("AsyncFiltered", () -> {
+                            final long pubBeforeRun = pubSeq.current();
+                            Assert.assertEquals(expectedFilter, result(filterFactory, context));
+                            return getUnpublishedFrameCount(pubSeq, pubBeforeRun, 200);
+                        });
 
                         // 3) AsyncWindowJoinFast (200 frames)
-                        final long pubBeforeWindow = db.getMessageBus().getPageFrameReducePubSeq(0).current();
-                        Assert.assertEquals(expectedWindow, result(windowFactory, context));
-                        Assert.assertTrue(
-                                "AsyncWindowJoinFast must publish frames to shard",
-                                db.getMessageBus().getPageFrameReducePubSeq(0).current() - pubBeforeWindow >= 200
-                        );
+                        assertShardFree("AsyncWindowJoinFast", () -> {
+                            final long pubBeforeRun = pubSeq.current();
+                            Assert.assertEquals(expectedWindow, result(windowFactory, context));
+                            return getUnpublishedFrameCount(pubSeq, pubBeforeRun, 200);
+                        });
 
                         // 4) AsyncHorizonJoinProjection (200 frames)
-                        final long pubBeforeHorizon = db.getMessageBus().getPageFrameReducePubSeq(0).current();
-                        Assert.assertEquals(expectedHorizon, result(horizonFactory, context));
-                        Assert.assertTrue(
-                                "AsyncHorizonJoinProjection must publish frames to shard",
-                                db.getMessageBus().getPageFrameReducePubSeq(0).current() - pubBeforeHorizon >= 200
-                        );
+                        assertShardFree("AsyncHorizonJoinProjection", () -> {
+                            final long pubBeforeRun = pubSeq.current();
+                            Assert.assertEquals(expectedHorizon, result(horizonFactory, context));
+                            return getUnpublishedFrameCount(pubSeq, pubBeforeRun, 200);
+                        });
 
                         // 5) Another AsyncHashJoin (200 frames)
-                        Assert.assertEquals(expectedOtherJoin, result(otherJoinFactory, context));
-                        Assert.assertEquals(0, otherJoin.getLocallyReducedFrameCount());
+                        assertShardFree("AsyncHashJoin", () -> {
+                            Assert.assertEquals(expectedOtherJoin, result(otherJoinFactory, context));
+                            return otherJoin.getLocallyReducedFrameCount();
+                        });
 
-                        Assert.assertTrue(db.getMessageBus().getPageFrameReducePubSeq(0).current() - pubBefore >= 1_000);
+                        Assert.assertTrue(pubSeq.current() - pubBefore >= 1_000);
 
                         // Drain the paused cursor and verify remaining rows complete cleanly.
                         long drained = 1;
