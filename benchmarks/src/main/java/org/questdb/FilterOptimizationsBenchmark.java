@@ -66,7 +66,13 @@ import java.util.concurrent.TimeUnit;
  * Benchmarks Tier 1 filter execution optimizations:
  * - #8: discard-resize of filter row-id lists across growing frames (jit_growing_frames)
  * - #21: batched dispatch for LIMIT / negative LIMIT scans (limit_early, limit_sparse,
- * limit_large, neg_limit_early)
+ * limit_large, neg_limit_early); over 16 and 32 frames of 100k rows: a sparse LIMIT whose
+ * matches lie in the last frame (limit_sparse_16f, limit_sparse_32f, and their VARCHAR LIKE
+ * forms limit_sparse_like_16f, limit_sparse_like_32f), a LIMIT that frame 0 half meets and
+ * the last frame meets (limit_half_16f, limit_half_32f, limit_half_like_16f,
+ * limit_half_like_32f), a LIMIT -N whose matches lie in the frame the backward scan reaches
+ * last (neg_limit_sparse_16f), and the 16-frame JIT rows at dispatch limit 16 instead of the
+ * worker count, 8 (limit_sparse_16f_dl16, limit_half_16f_dl16)
  * - #3.1: static filter condition ordering (order_q21_clustered, order_q21_uniform, order_q22)
  * - #25: SWAR LIKE '%const%' rare-byte anchor and overlapping tail (like_dot_google,
  * like_google, like_1b, like_short_str)
@@ -90,6 +96,17 @@ public class FilterOptimizationsBenchmark {
             "limit_sparse",
             "limit_large",
             "neg_limit_early",
+            "limit_sparse_16f",
+            "limit_sparse_32f",
+            "limit_sparse_like_16f",
+            "limit_sparse_like_32f",
+            "limit_half_16f",
+            "limit_half_32f",
+            "limit_half_like_16f",
+            "limit_half_like_32f",
+            "neg_limit_sparse_16f",
+            "limit_sparse_16f_dl16",
+            "limit_half_16f_dl16",
             "order_q21_clustered",
             "order_q21_uniform",
             "order_q22",
@@ -140,6 +157,7 @@ public class FilterOptimizationsBenchmark {
             case "jit_growing_frames" -> 1_000_000;
             default -> 100_000;
         };
+        final int dispatchLimit = workload.endsWith("_dl16") ? 16 : workers;
         try {
             final DefaultCairoConfiguration configuration = new DefaultCairoConfiguration(root.toString()) {
                 @Override
@@ -154,7 +172,7 @@ public class FilterOptimizationsBenchmark {
 
                 @Override
                 public int getSqlParallelFilterDispatchLimit() {
-                    return workers;
+                    return dispatchLimit;
                 }
 
                 @Override
@@ -207,6 +225,34 @@ public class FilterOptimizationsBenchmark {
                         case "limit_sparse" -> "SELECT v FROM t WHERE v > 9_500_000 LIMIT 10";
                         case "limit_large" -> "SELECT v FROM t WHERE d < 30 LIMIT 500000";
                         case "neg_limit_early" -> "SELECT v FROM t WHERE d < 3 LIMIT -10";
+                        default -> throw new IllegalStateException();
+                    };
+                    factory = compiler.compile(sql, context).getRecordCursorFactory();
+                }
+                case "limit_sparse_16f", "limit_sparse_32f", "limit_sparse_like_16f", "limit_sparse_like_32f",
+                     "limit_half_16f", "limit_half_32f", "limit_half_like_16f", "limit_half_like_32f",
+                     "neg_limit_sparse_16f", "limit_sparse_16f_dl16", "limit_half_16f_dl16" -> {
+                    // A single day partition of 16 or 32 frames of 100k rows. The needle columns match in the
+                    // last frame only (s_sparse), or in rows 1..5 of frame 0 too (s_half).
+                    final long rowCount = (workload.contains("_32f") ? 32 : 16) * 100_000L;
+                    final long lastFrameStart = rowCount - 100_000L;
+                    engine.execute(
+                            "CREATE TABLE t AS (SELECT timestamp_sequence('2024-01-01', 1_000L) ts, x v,"
+                                    + " CASE WHEN x > " + lastFrameStart + " THEN 'needle_' || x ELSE 'hay_' || x END::VARCHAR s_sparse,"
+                                    + " CASE WHEN x <= 5 OR x > " + lastFrameStart + " THEN 'needle_' || x ELSE 'hay_' || x END::VARCHAR s_half"
+                                    + " FROM long_sequence(" + rowCount + ")) TIMESTAMP(ts) PARTITION BY DAY",
+                            context
+                    );
+                    final String sql = switch (workload) {
+                        case "limit_sparse_16f", "limit_sparse_32f", "limit_sparse_16f_dl16" ->
+                                "SELECT v FROM t WHERE v > " + lastFrameStart + " LIMIT 10";
+                        case "limit_half_16f", "limit_half_32f", "limit_half_16f_dl16" ->
+                                "SELECT v FROM t WHERE v <= 5 OR v > " + lastFrameStart + " LIMIT 10";
+                        case "limit_sparse_like_16f", "limit_sparse_like_32f" ->
+                                "SELECT v FROM t WHERE s_sparse LIKE '%needle%' LIMIT 10";
+                        case "limit_half_like_16f", "limit_half_like_32f" ->
+                                "SELECT v FROM t WHERE s_half LIKE '%needle%' LIMIT 10";
+                        case "neg_limit_sparse_16f" -> "SELECT v FROM t WHERE v <= 100_000 LIMIT -10";
                         default -> throw new IllegalStateException();
                     };
                     factory = compiler.compile(sql, context).getRecordCursorFactory();

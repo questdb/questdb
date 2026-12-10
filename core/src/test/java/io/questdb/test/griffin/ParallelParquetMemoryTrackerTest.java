@@ -26,15 +26,25 @@ package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
+import io.questdb.cairo.sql.async.PageFrameSequence;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
+import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncGroupByRecordCursorFactory;
 import io.questdb.mp.WorkerPool;
+import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.Misc;
+import io.questdb.std.Os;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.sql.async.SlotGatedWorkStealingStrategy;
 import io.questdb.test.mp.TestWorkerPool;
@@ -42,6 +52,10 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
+
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 
 /**
  * Exercises the per-query memory limit on the one path that drives both sides of the
@@ -467,5 +481,145 @@ public class ParallelParquetMemoryTrackerTest extends AbstractCairoTest {
                     LOG
             );
         });
+    }
+
+    @Test
+    public void testZeroMatchLimitOverParquetBreachesMemoryLimit() throws Exception {
+        // tab holds 24_000 rows of ~1 KB values in s, which ZSTD stores compressed, so every frame that reads s decodes
+        // it. In 1_000-row row groups the parquet partition makes 24 tasks, and a task in flight keeps its decoded row
+        // group until the owner collects it. Tasks 0 and 1 match nothing, so at task 1 a filtered LIMIT scan widens to
+        // the dispatch limit: 16 tasks, as a scan without LIMIT batching dispatches from its first task. While the
+        // owner waits on task 1, they all hold their row groups, which breaches a limit that fits about 8.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 1_000);
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_REDUCE_QUEUE_CAPACITY, 32);
+        final String query = "SELECT v FROM tab WHERE v > 2_000 AND s != 'zzz' LIMIT 5";
+        final AtomicBoolean isBreached = new AtomicBoolean();
+        PageFrameSequence.setReducerErrorHookForTesting(sequence -> isBreached.set(true));
+        try {
+            for (WorkerPoolMode mode : new WorkerPoolMode[]{WorkerPoolMode.FIBER_HOST, WorkerPoolMode.LEGACY}) {
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 256 * 1024 * 1024L);
+                assertMemoryLeak(() -> TestUtils.execute(
+                        new TestWorkerPool(4, mode),
+                        (engine, compiler, context) -> {
+                            context.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+                            // Pruning by min/max would skip the row groups that match nothing.
+                            context.setParquetRowGroupPruningEnabled(false);
+                            engine.execute("DROP TABLE IF EXISTS tab", context);
+                            engine.execute("CREATE TABLE tab (s VARCHAR, ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY", context);
+                            engine.execute(
+                                    "INSERT INTO tab SELECT rpad(x::varchar, 1024, 'a'), (x * 1_000_000L)::timestamp, x FROM long_sequence(24_000)",
+                                    context
+                            );
+                            engine.execute("INSERT INTO tab VALUES ('z', '1970-01-02T00:00:00.000000Z', -1)", context);
+                            engine.execute("ALTER TABLE tab CONVERT PARTITION TO PARQUET LIST '1970-01-01'", context);
+
+                            // The memory the query holds while the owner waits on task 1 with 1 and then 2 tasks in
+                            // flight: dispatch limits of 1 and 2 keep the window at tasks 0..1 and 0..2.
+                            final long oneRowGroupBytes = measureHeldBytes(compiler, context, query, 1, mode);
+                            final long twoRowGroupsBytes = measureHeldBytes(compiler, context, query, 2, mode);
+                            final long rowGroupBytes = twoRowGroupsBytes - oneRowGroupBytes;
+                            Assert.assertTrue(mode + ": decoded row group of " + rowGroupBytes + " bytes", rowGroupBytes > 0);
+                            final long baseBytes = oneRowGroupBytes - rowGroupBytes;
+
+                            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 16);
+                            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, baseBytes + 8 * rowGroupBytes);
+                            try (RecordCursorFactory factory = compiler.compile(query, context).getRecordCursorFactory()) {
+                                final AsyncFilteredRecordCursorFactory asyncFilter = findAsyncFilter(factory);
+                                PageFrameSequence.setReducedCheckHookForTesting(taskIndex -> {
+                                    if (taskIndex == 1) {
+                                        awaitOnOwner(
+                                                () -> isBreached.get() || asyncFilter.getReducedTaskCount() >= asyncFilter.getDispatchedTaskCount(),
+                                                mode + ": the tasks in flight did not end"
+                                        );
+                                    }
+                                });
+                                try {
+                                    for (int i = 0; i < 2; i++) {
+                                        isBreached.set(false);
+                                        try (RecordCursor cursor = factory.getCursor(context)) {
+                                            final StringSink rows = new StringSink();
+                                            CursorPrinter.println(cursor, factory.getMetadata(), rows, true, false);
+                                            Assert.fail(mode + " run " + i + ": expected per-query memory breach, got rows: " + rows);
+                                        } catch (CairoException e) {
+                                            Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
+                                            TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                                        }
+                                    }
+
+                                    // The same factory, now with room for the window.
+                                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 256 * 1024 * 1024L);
+                                    try (RecordCursor cursor = factory.getCursor(context)) {
+                                        final StringSink rows = new StringSink();
+                                        CursorPrinter.println(cursor, factory.getMetadata(), rows, true, false);
+                                        TestUtils.assertEquals("v\n2001\n2002\n2003\n2004\n2005\n", rows);
+                                    }
+                                } finally {
+                                    PageFrameSequence.setReducedCheckHookForTesting(null);
+                                }
+                            }
+                        },
+                        configuration,
+                        LOG
+                ));
+            }
+        } finally {
+            PageFrameSequence.setReducedCheckHookForTesting(null);
+            PageFrameSequence.setReducerErrorHookForTesting(null);
+        }
+    }
+
+    // Spins on the owner thread, inside the reduced-check hook, until the condition holds.
+    private static void awaitOnOwner(BooleanSupplier condition, String timeoutMessage) {
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+        while (!condition.getAsBoolean()) {
+            if (System.nanoTime() > deadline) {
+                throw new AssertionError(timeoutMessage);
+            }
+            Os.pause();
+        }
+    }
+
+    private static AsyncFilteredRecordCursorFactory findAsyncFilter(RecordCursorFactory factory) {
+        for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
+            if (f instanceof AsyncFilteredRecordCursorFactory asyncFilter) {
+                return asyncFilter;
+            }
+        }
+        throw new AssertionError("no Async Filter in the factory tree");
+    }
+
+    // Runs the LIMIT query under the dispatch limit, which leaves that many tasks in flight while the owner waits on
+    // task 1, and returns the memory the query holds once they have ended.
+    private static long measureHeldBytes(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String query,
+            int dispatchLimit,
+            WorkerPoolMode mode
+    ) throws SqlException {
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, dispatchLimit);
+        final long[] heldBytes = {-1};
+        try (RecordCursorFactory factory = compiler.compile(query, context).getRecordCursorFactory()) {
+            final AsyncFilteredRecordCursorFactory asyncFilter = findAsyncFilter(factory);
+            PageFrameSequence.setReducedCheckHookForTesting(taskIndex -> {
+                if (taskIndex == 1 && heldBytes[0] == -1) {
+                    awaitOnOwner(
+                            () -> asyncFilter.getReducedTaskCount() >= asyncFilter.getDispatchedTaskCount(),
+                            mode + ": the tasks in flight did not end"
+                    );
+                    Assert.assertEquals(1 + dispatchLimit, asyncFilter.getDispatchedTaskCount());
+                    heldBytes[0] = context.getMemoryTracker().getUsed();
+                }
+            });
+            try (RecordCursor cursor = factory.getCursor(context)) {
+                final StringSink rows = new StringSink();
+                CursorPrinter.println(cursor, factory.getMetadata(), rows, true, false);
+                TestUtils.assertEquals("v\n2001\n2002\n2003\n2004\n2005\n", rows);
+            } finally {
+                PageFrameSequence.setReducedCheckHookForTesting(null);
+            }
+        }
+        Assert.assertTrue(mode + ": no measurement", heldBytes[0] > 0);
+        return heldBytes[0];
     }
 }

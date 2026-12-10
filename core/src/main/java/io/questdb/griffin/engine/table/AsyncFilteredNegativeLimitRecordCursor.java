@@ -64,13 +64,11 @@ import org.jetbrains.annotations.NotNull;
  */
 class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCursorFactory.RecordFreer, RecordCursor {
     private static final Log LOG = LogFactory.getLog(AsyncFilteredNegativeLimitRecordCursor.class);
-    private final int dispatchLimit;
     // Used for random access: we may have to deserialize Parquet page frame.
     private final PageFrameMemoryPool frameMemoryPool;
     private final boolean hasDescendingOrder;
+    private final AsyncFilterLimitBatcher limitBatcher;
     private final PageFrameMemoryRecord record;
-    private int batchEndTaskIndex;
-    private int batchSize;
     private int frameIndex;
     private int frameLimit;
     private PageFrameSequence<?> frameSequence;
@@ -85,6 +83,8 @@ class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCurso
     private DirectLongList rows;
 
     public AsyncFilteredNegativeLimitRecordCursor(@NotNull CairoConfiguration configuration, int scanDirection) {
+        // Ahead of the natives below, so that a failure here leaves nothing to free.
+        this.limitBatcher = new AsyncFilterLimitBatcher(configuration.getSqlParallelFilterDispatchLimit());
         // close() only frees these once isOpen (set in of()), so a ctor failure must free the
         // already-allocated natives here; build them into locals so the catch can release them.
         PageFrameMemoryRecord record = null;
@@ -100,7 +100,6 @@ class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCurso
         this.record = record;
         this.hasDescendingOrder = scanDirection == RecordCursorFactory.SCAN_DIRECTION_BACKWARD;
         this.frameMemoryPool = frameMemoryPool;
-        this.dispatchLimit = configuration.getSqlParallelFilterDispatchLimit();
     }
 
     @Override
@@ -207,32 +206,6 @@ class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCurso
         return frameSequence.buildInterruptionException();
     }
 
-    private int effectiveDispatchLimit(long remaining) {
-        final int collected = frameSequence.getCollectedTaskCount();
-        if (collected < batchEndTaskIndex) {
-            return batchEndTaskIndex - collected;
-        }
-        if (batchSize >= dispatchLimit) {
-            return dispatchLimit;
-        }
-        long rows = 0;
-        final int taskCount = frameSequence.getTaskCount();
-        int t = collected;
-        while (t < taskCount && rows < remaining && (t - collected) < dispatchLimit) {
-            rows += frameSequence.getTaskRowCount(t);
-            t++;
-        }
-        final int minTasksNeeded = Math.max(1, t - collected);
-        final int currentBatch = Math.min(dispatchLimit, Math.max(batchSize, minTasksNeeded));
-        if (currentBatch >= dispatchLimit) {
-            batchSize = dispatchLimit;
-            return dispatchLimit;
-        }
-        batchEndTaskIndex = (int) Math.min(taskCount, (long) collected + currentBatch);
-        batchSize = (int) Math.min(dispatchLimit, (long) currentBatch << 1);
-        return currentBatch;
-    }
-
     private void fetchAllFrames() {
         if (frameLimit == -1) {
             frameSequence.prepareForDispatch();
@@ -242,7 +215,10 @@ class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCurso
         boolean allFramesActive = true;
         try {
             do {
-                final long cursor = frameSequence.next(effectiveDispatchLimit(Math.max(0L, rowLimit - rowCount)), false);
+                final long cursor = frameSequence.next(
+                        limitBatcher.nextDispatchLimit(frameSequence, rowCount, Math.max(0L, rowLimit - rowCount)),
+                        false
+                );
                 if (cursor > -1) {
                     PageFrameReduceTask task = frameSequence.getTask(cursor);
                     LOG.debug()
@@ -314,8 +290,7 @@ class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCurso
         this.frameSequence = frameSequence;
         this.frameIndex = -1;
         this.frameLimit = -1;
-        this.batchSize = 1;
-        this.batchEndTaskIndex = 0;
+        limitBatcher.clear();
         this.rowLimit = rowLimit;
         this.rows = negativeLimitRows;
         this.rowIndex = negativeLimitRows.getCapacity();

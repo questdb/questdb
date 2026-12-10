@@ -857,6 +857,9 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 10);
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 10);
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 16);
+        // Cases 2 and 8 count the dispatched tasks against this queue. Cairo clears setUpStatic()'s properties after
+        // the first test method, so set it again.
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_REDUCE_QUEUE_CAPACITY, QUEUE_CAPACITY);
 
         final AtomicLong minSeenX = new AtomicLong(Long.MAX_VALUE);
         final AtomicLong maxSeenX = new AtomicLong(Long.MIN_VALUE);
@@ -904,10 +907,11 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                     }
                 }
 
-                // 2. Frames 0 and 1 match 0 rows, frame 2 matches: batch 1 = [0], batch 2 = [1, 2].
-                //    Frame 3+ must never be dispatched (maxX <= 30).
+                // 2. Frames 0 and 1 match 0 rows, frame 2 matches: frame 0 goes alone, and since it matches nothing,
+                //    the window widens to the dispatch limit at task 1. The 4-slot queue bounds it to tasks 0..4 there
+                //    and to tasks 0..5 at task 2; tasks 4 and 5 reuse the queue slots of tasks 0 and 1, see
+                //    assertDispatchedTaskCount().
                 matchThresholdMin.set(21);
-                maxSeenX.set(Long.MIN_VALUE);
                 try (RecordCursorFactory factory = compiler.compile(
                         "SELECT x FROM x WHERE test_latched_counter() LIMIT 5",
                         context
@@ -916,10 +920,10 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                     actual.clear();
                     CursorPrinter.println(cursor, factory.getMetadata(), actual, true, false);
                     Assert.assertEquals("x\n21\n22\n23\n24\n25\n", actual.toString());
-                    Assert.assertTrue("dispatched past frame 2: maxX=" + maxSeenX.get(), maxSeenX.get() <= 30);
+                    assertDispatchedTaskCount(factory, 4, 6);
                 }
 
-                // 3. Low-selectivity ramp past full dispatchLimit (1 + 2 + 4 + 8 = 15 frames -> steady-state 16).
+                // 3. Frames 0..16 match 0 rows: after frame 0 the window widens to the dispatch limit and slides.
                 matchThresholdMin.set(171);
                 try (RecordCursorFactory factory = compiler.compile(
                         "SELECT x FROM x WHERE test_latched_counter() LIMIT 5",
@@ -1054,9 +1058,10 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                     Assert.assertTrue("LIMIT -5 dispatched more than 1 frame: minX=" + minSeenX.get(), minSeenX.get() >= 291);
                 }
 
-                // 8. Negative LIMIT -5 where last 2 frames have 0 matches: dispatches only 3 frames (minX >= 271).
+                // 8. Negative LIMIT -5 where last 2 frames have 0 matches: the last frame goes alone, and since it
+                //    matches nothing, the window widens to the dispatch limit, bounded by the 4-slot queue as in case 2.
+                //    Frame 2 of the backward scan meets the LIMIT, and nothing is dispatched after it.
                 matchThresholdMax.set(280);
-                minSeenX.set(Long.MAX_VALUE);
                 try (RecordCursorFactory factory = compiler.compile(
                         "SELECT x FROM x WHERE test_latched_counter() LIMIT -5",
                         context
@@ -1065,7 +1070,7 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                     actual.clear();
                     CursorPrinter.println(cursor, factory.getMetadata(), actual, true, false);
                     Assert.assertEquals("x\n276\n277\n278\n279\n280\n", actual.toString());
-                    Assert.assertTrue("LIMIT -5 (sparse) dispatched more than 3 frames: minX=" + minSeenX.get(), minSeenX.get() >= 271);
+                    assertDispatchedTaskCount(factory, 4, 6);
                 }
 
                 // 9. Large negative LIMIT -200 (ramps past dispatchLimit=16 into steady state).
@@ -1119,8 +1124,8 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                 }
             });
             PageFrameSequence.setReducedCheckHookForTesting(taskIndex -> {
-                // In query 1, frame 0 produces 0 rows so batch 2 dispatches frames 1 and 2 together;
-                // wait on task 1 until prefetched frame 2 fails. In query 2 (LIMIT 25), batch 1
+                // In query 1, frame 0 matches nothing, so at task 1 the window widens to the dispatch limit and
+                // covers frame 2; wait on task 1 until prefetched frame 2 fails. In query 2 (LIMIT 25), batch 1
                 // dispatches frames 0, 1, 2 together; wait on task 0 until both fail.
                 if (isSkipFrame0.get() ? taskIndex == 1 : taskIndex == 0) {
                     final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
@@ -1455,6 +1460,24 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                 Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_CANCELLED, e.getInterruptionReason());
             }
         }
+    }
+
+    // Asserts the tasks that the Async Filter in the tree dispatched. The scan may dispatch up to max tasks, and it
+    // surely dispatches the first QUEUE_CAPACITY ones, whose queue slots earlier scans have freed. A later task takes
+    // the slot of the task QUEUE_CAPACITY before it, which its reducer frees only after it marks the task reduced, so
+    // the owner can collect that task and move on before the slot is back.
+    private static void assertDispatchedTaskCount(RecordCursorFactory factory, int min, int max) {
+        for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
+            if (f instanceof AsyncFilteredRecordCursorFactory asyncFilter) {
+                final int dispatched = asyncFilter.getDispatchedTaskCount();
+                Assert.assertTrue(
+                        "dispatched " + dispatched + " tasks, expected " + min + ".." + max,
+                        dispatched >= min && dispatched <= max
+                );
+                return;
+            }
+        }
+        Assert.fail("no Async Filter in the factory tree");
     }
 
     private static boolean containsFactory(RecordCursorFactory factory, Class<?> factoryClass) {
