@@ -96,6 +96,8 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     private final QwpResultBatchBuffer batchBuffer = new QwpResultBatchBuffer();
     private final BindVariableServiceImpl bindVariableService;
     private final CairoConfiguration cairoConfiguration;
+    // Hears the client cancel a query that holds the connection: see QwpEgressCancelProbe.
+    private final QwpEgressCancelProbe cancelProbe = new QwpEgressCancelProbe();
     private final ObjList<QwpEgressColumnDef> columnDefsPool = new ObjList<>();
     // Connection-scoped SYMBOL dictionary shared across all queries on this connection.
     // Holds the concatenated UTF-8 bytes of every unique symbol value and a parallel
@@ -239,6 +241,9 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     private long queryRowCount = -1;
     private long queryStartNanos;
     private int recvBufferLen;
+    // Offset of the first recv-buffer byte the frame loop has yet to process. The frames before it are
+    // unmasked and handled. Zero outside the frame loop, which compacts the buffer when it returns.
+    private int recvBufferPos;
     // Rows the stream has taken from the cursor, into the batch buffer.
     private long rowWindowAppended;
     // Rows the stream may still take from the cursor before the row window
@@ -610,6 +615,7 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     public void clear() {
         endStreaming();
         recvBufferLen = 0;
+        recvBufferPos = 0;
         wsHandshakeSent = false;
         handshakeFlushPending = false;
         hasQueryTimeout = false;
@@ -882,6 +888,10 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         return bindVariableService;
     }
 
+    public QwpEgressCancelProbe getCancelProbe() {
+        return cancelProbe;
+    }
+
     public byte getCompressionCodec() {
         return compressionCodec;
     }
@@ -976,6 +986,10 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
 
     public int getRecvBufferLen() {
         return recvBufferLen;
+    }
+
+    public int getRecvBufferPos() {
+        return recvBufferPos;
     }
 
     /**
@@ -1370,6 +1384,10 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
 
     public void setRecvBufferLen(int recvBufferLen) {
         this.recvBufferLen = recvBufferLen;
+    }
+
+    public void setRecvBufferPos(int recvBufferPos) {
+        this.recvBufferPos = recvBufferPos;
     }
 
     public void setWsHandshakeSent(boolean wsHandshakeSent) {

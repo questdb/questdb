@@ -46,6 +46,7 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
     private final CairoEngine engine;
     private final NetworkFacade nf;
     private final int throttle;
+    private @Nullable CancelRequestProbe cancelRequestProbe;
     private long fd = -1;
     private boolean isClosed;
     // Wall-clock time (millis) of the last heavy connection probe; gates the throttled probes in
@@ -121,7 +122,7 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
             return true;
         }
         lastConnectionCheckTime = now;
-        return testConnection(fd);
+        return probeConnection(fd);
     }
 
     @Override
@@ -134,6 +135,7 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
     }
 
     public void clear() {
+        cancelRequestProbe = null;
         secret = -1;
         powerUpTime = Long.MAX_VALUE;
         testCount = 0;
@@ -208,7 +210,7 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
             return STATE_CANCELLED;
         }
         if (testConnectionTimeThrottled(now, fd)) {
-            return STATE_BROKEN_CONNECTION;
+            return isCancelled() ? STATE_CANCELLED : STATE_BROKEN_CONNECTION;
         }
         return STATE_OK;
     }
@@ -285,6 +287,15 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
         resetCooperativePoll();
     }
 
+    /**
+     * Sets what tells this breaker that the client of its connection has asked, on that connection, for
+     * the running query to stop, or {@code null} for none. A request the probe reports cancels the query as
+     * {@link #cancel()} does, and the breaker trips as for a cancellation. {@link #clear()} removes it.
+     */
+    public void setCancelRequestProbe(@Nullable CancelRequestProbe cancelRequestProbe) {
+        this.cancelRequestProbe = cancelRequestProbe;
+    }
+
     @Override
     public synchronized void setCancelledFlag(AtomicBoolean cancelledFlag) {
         cancellationBinding.set(cancelledFlag);
@@ -342,8 +353,8 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
         testTimeout(now);
         testCancelled();
         lastConnectionCheckTime = now;
-        if (testConnection(fd)) {
-            throw CairoException.queryDisconnected(fd);
+        if (probeConnection(fd)) {
+            throw connectionProbeTrip();
         }
     }
 
@@ -359,7 +370,7 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
         // query, so the probe fires at most once per window for the whole query - a big CROSS JOIN small
         // that re-scans the slave once per master row can no longer turn into one syscall per master row.
         if (testConnectionTimeThrottled(now, fd)) {
-            throw CairoException.queryDisconnected(fd);
+            throw connectionProbeTrip();
         }
     }
 
@@ -374,10 +385,28 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
         powerUpTime = Long.MAX_VALUE;
     }
 
+    // What a tripped connection probe throws: a cancel request it found is a cancellation, anything else a
+    // dropped connection.
+    private CairoException connectionProbeTrip() {
+        return isCancelled() ? CairoException.queryCancelled(fd) : CairoException.queryDisconnected(fd);
+    }
+
     private void cooperativePoll() {
         if (cooperativePoller != null) {
             cooperativePoller.poll();
         }
+    }
+
+    // The connection probe, which also hears a client that asks for its query to stop on the connection the
+    // query runs on: that connection reads nothing else until the query yields. The request cancels the
+    // query, so per-worker copies of this breaker, which share its cancelled flag, stop as well.
+    private boolean probeConnection(long fd) {
+        final CancelRequestProbe probe = cancelRequestProbe;
+        if (probe != null && fd != -1 && fd == this.fd && probe.isCancelRequested()) {
+            cancel();
+            return true;
+        }
+        return testConnection(fd);
     }
 
     private void resetCooperativePoll() {
@@ -400,7 +429,7 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
     private boolean testConnectionTimeThrottled(long now, long fd) {
         if (now - lastConnectionCheckTime >= connectionCheckThrottle) {
             lastConnectionCheckTime = now;
-            return testConnection(fd);
+            return probeConnection(fd);
         }
         return false;
     }
@@ -421,5 +450,17 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
             return false;
         }
         return nf.testConnection(fd, 0, 0);
+    }
+
+    /**
+     * Tells a breaker whether the client of its connection has asked, on that same connection, for the
+     * running query to stop, as a QWP client does with {@code CANCEL}. The connection serves the query
+     * until the query yields, so nothing else hears such a request while the query runs. The breaker
+     * consults the probe with its connection probe, at the same throttle, on the thread that drives the
+     * connection.
+     */
+    @FunctionalInterface
+    public interface CancelRequestProbe {
+        boolean isCancelRequested();
     }
 }

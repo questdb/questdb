@@ -989,6 +989,9 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             // this connection had queued: either a QUERY_ERROR after endStreaming,
             // or the RESULT_END frame (streamResults calls endStreaming before the
             // final send, so a parked RESULT_END leaves streaming inactive).
+            if (state != null) {
+                processFramesReadByCancelProbe(context, state);
+            }
             return;
         }
 
@@ -1032,6 +1035,8 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             } catch (Throwable ignored) {
             }
         }
+        // The stream has ended, or awaits credit.
+        processFramesReadByCancelProbe(context, state);
     }
 
     /**
@@ -1386,15 +1391,14 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
      * {@code STATUS_CANCELLED}). Cancels against non-matching or absent queries
      * are logged and dropped.
      * <p>
-     * Known limitation (not yet fixed): the IO dispatcher registers each fd for
-     * a single operation (read OR write). While a streaming query is parked on
-     * write backpressure, inbound CANCEL frames queue in the kernel recv buffer
-     * but this handler is only invoked once write completes. That makes
-     * mid-stream CANCEL effectively ineffective over slow consumers today -- the
-     * query finishes before CANCEL is seen. Fixing it requires registering for
-     * both read and write during streaming, which is a dispatcher-level change.
-     * The in-place plumbing (flag + streamResults check + STATUS_CANCELLED
-     * mapping) is ready for that fix.
+     * The frame loop reaches this handler only while no query holds the
+     * connection: a stream that awaits credit. While a query runs, or a stream
+     * runs on the send path after write backpressure, the IO dispatcher does
+     * not read the connection, so the query's circuit breaker hears the CANCEL
+     * through {@link QwpEgressCancelProbe} and cancels the query. The frame
+     * loop later drops that CANCEL here, as one for a query that has ended. A
+     * stream parked on write backpressure still hears it only once the send
+     * resumes.
      */
     private void handleCancel(HttpConnectionContext context, QwpEgressProcessorState state, long payload, int length) {
         try {
@@ -1609,6 +1613,11 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             SqlExecutionContextImpl sqlCtx = context.getOrCreateSqlExecutionContext(engine, sharedWorkerCount);
             NetworkSqlExecutionCircuitBreaker circuitBreaker = context.getOrCreateCircuitBreaker(engine);
             circuitBreaker.resetTimer();
+            // The query holds the connection until it yields, so the frame loop cannot hear the client
+            // cancel it meanwhile. The breaker does, with its connection probe.
+            final QwpEgressCancelProbe cancelProbe = state.getCancelProbe();
+            cancelProbe.of(context, state, forceRecvFragmentationChunkSize);
+            circuitBreaker.setCancelRequestProbe(cancelProbe);
             sqlCtx.with(
                     context.getSecurityContext(),
                     state.getBindVariableService(),
@@ -1902,12 +1911,26 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         return negotiated;
     }
 
+    // Frames the cancel probe read while a query streamed on the send path have left the socket, so no
+    // read event brings them to the frame loop: a CREDIT, CLOSE, PING or the next QUERY_REQUEST would wait
+    // for whatever the client sends next. Runs once the stream has ended or awaits credit.
+    private void processFramesReadByCancelProbe(HttpConnectionContext context, QwpEgressProcessorState state)
+            throws ServerDisconnectException, PeerDisconnectedException, PeerIsSlowToReadException {
+        if (state.getRecvBufferLen() > 0) {
+            processWebSocketFrames(context, state, context.getRecvBuffer(), state.getRecvBufferLen());
+        }
+    }
+
     private void processWebSocketFrames(HttpConnectionContext context, QwpEgressProcessorState state, long buffer, int bufferLen)
             throws ServerDisconnectException, PeerDisconnectedException, PeerIsSlowToReadException {
-        long bufferEnd = buffer + bufferLen;
+        // While a frame below runs a query, the query's cancel probe appends what the client sends
+        // meanwhile to the buffer: the loop reads the length back after every frame, and processes those
+        // frames too, in order.
+        state.setRecvBufferLen(bufferLen);
         long pos = buffer;
         try {
-            while (pos < bufferEnd) {
+            while (pos < buffer + state.getRecvBufferLen()) {
+                final long bufferEnd = buffer + state.getRecvBufferLen();
                 frameParser.reset();
                 int consumed = frameParser.parse(pos, bufferEnd);
 
@@ -1939,14 +1962,17 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                     frameParser.unmaskPayload(payloadPtr, payloadLen);
                 }
                 pos += consumed;
+                // The cancel probe scans the frames from here on: those before are unmasked and handled.
+                state.setRecvBufferPos((int) (pos - buffer));
                 handleWebSocketFrame(context, state, opcode, frameParser.isFin(), payloadPtr, payloadLen);
             }
         } finally {
-            int remaining = (int) (bufferEnd - pos);
+            int remaining = (int) (buffer + state.getRecvBufferLen() - pos);
             if (remaining > 0 && pos > buffer) {
                 Unsafe.copyMemory(pos, buffer, remaining);
             }
             state.setRecvBufferLen(remaining);
+            state.setRecvBufferPos(0);
         }
     }
 
@@ -2459,9 +2485,10 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                         .$(", rowsEmitted=").$(state.getStreamingRowsEmitted()).I$();
                 throw PeerDisconnectedException.INSTANCE;
             }
-            // CANCEL arriving while the query is streaming sets a flag on state.
-            // We observe it between batches (not mid-batch -- Phase 1 doesn't plumb
-            // a circuit breaker into the SQL layer) and abort with STATUS_CANCELLED.
+            // A CANCEL the frame loop dispatched while the stream awaited credit
+            // sets a flag on state, observed here between batches. One sent while
+            // the stream runs cancels the query through its circuit breaker
+            // instead, see QwpEgressCancelProbe. Both abort with STATUS_CANCELLED.
             if (state.isStreamingCancelRequested()) {
                 LOG.info().$("Egress streaming cancelled by client [fd=").$(context.getFd())
                         .$(", requestId=").$(requestId)
