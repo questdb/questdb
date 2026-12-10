@@ -80,6 +80,11 @@ class LiveViewTableReadFault extends TestFilesFacadeImpl {
         return super.openRW(name, opts);
     }
 
+    // The opens of the view's _txn the fault failed since the last call, which forgets them.
+    int consumeFailedTxnOpens() {
+        return failedTxnOpens.getAndSet(0);
+    }
+
     // Fails every read of the view's table, as failTheNextViewTableRead fails the next one, until
     // stopFailingViewTableReads.
     void failEveryViewTableRead(CairoEngine engine, LiveViewInstance instance) {
@@ -109,6 +114,8 @@ class LiveViewTableReadFault extends TestFilesFacadeImpl {
         return failedTxnOpens.get();
     }
 
+    // Ends the failures failEveryViewTableRead started, and disarms the fault
+    // failTheNextViewTableRead armed if it has not fired.
     void stopFailingViewTableReads() {
         isTxnFailureLasting = false;
         txnDirName.set(null);

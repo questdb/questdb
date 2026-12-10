@@ -195,7 +195,10 @@ public class BwdTableReaderPageFrameCursor implements TablePageFrameCursor {
                 }
             }
 
-            final PartitionFrame partitionFrame = partitionFrameCursor.next(skipTarget);
+            final boolean isPushdownActive = hasActivePushdownFilter();
+            final PartitionFrame partitionFrame = isPushdownActive
+                    ? partitionFrameCursor.next(skipTarget, true)
+                    : partitionFrameCursor.next(skipTarget);
             if (partitionFrame != null) {
                 reenterPartitionIndex = partitionFrame.getPartitionIndex();
                 // Track highest partition index seen (for backward cursor, first partition seen has highest index)
@@ -206,8 +209,9 @@ public class BwdTableReaderPageFrameCursor implements TablePageFrameCursor {
                 final long hi = partitionFrame.getRowHi();
                 final long partitionFrameState = partitionFrame.getPartitionFrameState();
                 final boolean hasCustomFrames = partitionFrameState != 0;
+                final boolean isPrunedParquet = isPushdownActive && partitionFrame.getPartitionFormat() == PartitionFormat.PARQUET;
 
-                if (hi - lo <= skipTarget && !hasCustomFrames) {
+                if (hi - lo <= skipTarget && !hasCustomFrames && !isPrunedParquet) {
                     frame.partitionIndex = reenterPartitionIndex;
                     frame.partitionLo = lo;
                     frame.partitionHi = hi;

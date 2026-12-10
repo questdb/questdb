@@ -166,7 +166,8 @@ public final class QwpConstants {
      */
     public static final int MAX_COLUMNS_PER_TABLE = 2048;
     /**
-     * Maximum column name length in bytes.
+     * Default maximum column name length in bytes. The server uses
+     * {@code cairo.max.file.name.length} instead.
      */
     public static final int MAX_COLUMN_NAME_LENGTH = 127;
     /**
@@ -174,7 +175,8 @@ public final class QwpConstants {
      */
     public static final int MAX_SYMBOL_DICTIONARY_SIZE = 2_000_000;
     /**
-     * Maximum table name length in bytes.
+     * Default maximum table name length in bytes. The server uses
+     * {@code cairo.max.file.name.length} instead.
      */
     public static final int MAX_TABLE_NAME_LENGTH = 127;
     /**
