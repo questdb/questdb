@@ -1694,13 +1694,13 @@ public class DedupSkipTest extends AbstractCairoTest {
             } finally {
                 Unsafe.setRssMemLimit(savedLimit);
             }
-            // the commit fails as a whole, the decode error shows in the log of O3PartitionJob
-            assertQuery("SELECT suspended, errorTag, errorMessage FROM wal_tables() WHERE name = 't'")
+            // the commit fails as a whole, and wal_tables() shows the decode error of O3PartitionJob
+            assertQuery("SELECT suspended, errorTag, errorMessage LIKE '%memory limit exceeded%' AS memoryLimit FROM wal_tables() WHERE name = 't'")
                     .noLeakCheck()
                     .noRandomAccess()
                     .returns("""
-                            suspended\terrorTag\terrorMessage
-                            true\tOUT OF MEMORY\tbulk update failed and will be rolled back
+                            suspended\terrorTag\tmemoryLimit
+                            true\tOUT OF MEMORY\ttrue
                             """);
             Assert.assertEquals(partitions, readTxnToString(tableToken, false, true, true, true));
             Assert.assertEquals(partitionDirs, listPartitionDirs(tableToken));

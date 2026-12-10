@@ -539,6 +539,16 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public long getLiveViewCheckpointRepairKeyedScanIndexOpenRows() {
+        return getDelegate().getLiveViewCheckpointRepairKeyedScanIndexOpenRows();
+    }
+
+    @Override
+    public int getLiveViewCheckpointRepairMaxChainedBoundaries() {
+        return getDelegate().getLiveViewCheckpointRepairMaxChainedBoundaries();
+    }
+
+    @Override
     public long getLiveViewCheckpointRepairReplayMaxRows() {
         return getDelegate().getLiveViewCheckpointRepairReplayMaxRows();
     }
@@ -581,6 +591,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     @Override
     public long getLiveViewInMemoryMaxMicros() {
         return getDelegate().getLiveViewInMemoryMaxMicros();
+    }
+
+    @Override
+    public int getLiveViewPartitionCompactStalePercent() {
+        return getDelegate().getLiveViewPartitionCompactStalePercent();
     }
 
     @Override
@@ -1112,6 +1127,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     @Override
     public int getPostingIndexAdaptiveDeltaAtOrAbove() {
         return getDelegate().getPostingIndexAdaptiveDeltaAtOrAbove();
+    }
+
+    @Override
+    public int getPostingIndexDirectKeyFloor() {
+        return getDelegate().getPostingIndexDirectKeyFloor();
     }
 
     @Override
@@ -1720,6 +1740,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public long getTableStorageCacheTTL() {
+        return getDelegate().getTableStorageCacheTTL();
+    }
+
+    @Override
     public @NotNull TelemetryConfiguration getTelemetryConfiguration() {
         return getDelegate().getTelemetryConfiguration();
     }
@@ -2010,8 +2035,48 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public boolean isLiveViewCheckpointAdaptiveCadenceEnabled() {
+        return getDelegate().isLiveViewCheckpointAdaptiveCadenceEnabled();
+    }
+
+    @Override
+    public boolean isLiveViewCheckpointRepairIsolatedRuntimeEnabled() {
+        return getDelegate().isLiveViewCheckpointRepairIsolatedRuntimeEnabled();
+    }
+
+    @Override
+    public boolean isLiveViewCheckpointRepairKeyedReplayEnabled() {
+        return getDelegate().isLiveViewCheckpointRepairKeyedReplayEnabled();
+    }
+
+    @Override
+    public boolean isLiveViewCheckpointRepairOpenSegmentKeyedReplayEnabled() {
+        return getDelegate().isLiveViewCheckpointRepairOpenSegmentKeyedReplayEnabled();
+    }
+
+    @Override
+    public boolean isLiveViewCheckpointRepairPerSegmentEnabled() {
+        return getDelegate().isLiveViewCheckpointRepairPerSegmentEnabled();
+    }
+
+    @Override
+    public boolean isLiveViewCheckpointRepairSegmentYieldEnabled() {
+        return getDelegate().isLiveViewCheckpointRepairSegmentYieldEnabled();
+    }
+
+    @Override
+    public boolean isLiveViewCheckpointRepairSparsePublicationEnabled() {
+        return getDelegate().isLiveViewCheckpointRepairSparsePublicationEnabled();
+    }
+
+    @Override
     public boolean isLiveViewEnabled() {
         return getDelegate().isLiveViewEnabled();
+    }
+
+    @Override
+    public boolean isLiveViewRebuildRestatementGuardEnabled() {
+        return getDelegate().isLiveViewRebuildRestatementGuardEnabled();
     }
 
     @Override

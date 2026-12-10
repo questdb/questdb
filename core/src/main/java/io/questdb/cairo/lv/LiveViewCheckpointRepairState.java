@@ -101,6 +101,8 @@ import java.io.Closeable;
  * it exists to clean up.
  */
 public final class LiveViewCheckpointRepairState implements Closeable {
+    private static final HighBoundTag[] HIGH_BOUND_TAGS = HighBoundTag.values();
+    private static final RepairPublicationStage[] REPAIR_PUBLICATION_STAGES = RepairPublicationStage.values();
 
     /**
      * Descriptor format version. Bump on an incompatible framing change.
@@ -220,7 +222,9 @@ public final class LiveViewCheckpointRepairState implements Closeable {
             if (findPtr == 0) {
                 return SweepResult.EMPTY;
             }
-            final StringSink name = new StringSink();
+            // Thread-local: the sweep fills and consumes the sink inside its own loop and
+            // nothing it calls reaches for the same sink, so it needs no instance of its own.
+            final StringSink name = Misc.getThreadLocalSink();
             try {
                 do {
                     final long namePtr = ff.findName(findPtr);
@@ -273,7 +277,7 @@ public final class LiveViewCheckpointRepairState implements Closeable {
             }
         }
         if (discarded > 0 || failed > 0) {
-            LOG.info().$("swept live view checkpoint repair descriptors [path=").$(checkpointsDir)
+            LiveViewEvent.REPAIR_DESCRIPTORS_SWEPT.info(LOG).$("swept live view checkpoint repair descriptors [path=").$(checkpointsDir)
                     .$(", discarded=").$(discarded)
                     .$(", segments=").$(segments)
                     .$(", failed=").$(failed).I$();
@@ -540,20 +544,18 @@ public final class LiveViewCheckpointRepairState implements Closeable {
             if (Zip.crc32(0, reader.addressOf(0), crcCoverage) != reader.getInt(crcCoverage)) {
                 return false;
             }
-            final RepairPublicationStage[] stages = RepairPublicationStage.values();
             final int storedStage = reader.getInt(STAGE_OFFSET);
-            final HighBoundTag[] tags = HighBoundTag.values();
             final int storedTag = reader.getInt(HIGH_BOUND_TAG_OFFSET);
             if (storedStage < NO_STAGE
-                    || storedStage >= stages.length
+                    || storedStage >= REPAIR_PUBLICATION_STAGES.length
                     || storedTag < 0
-                    || storedTag >= tags.length
+                    || storedTag >= HIGH_BOUND_TAGS.length
                     || reader.getLong(REPAIR_ID_OFFSET) != repairId) {
                 return false;
             }
             this.repairId = repairId;
-            this.stage = storedStage == NO_STAGE ? null : stages[storedStage];
-            this.highBoundTag = tags[storedTag];
+            this.stage = storedStage == NO_STAGE ? null : REPAIR_PUBLICATION_STAGES[storedStage];
+            this.highBoundTag = HIGH_BOUND_TAGS[storedTag];
             this.definitionTxn = reader.getLong(DEFINITION_TXN_OFFSET);
             this.historyEpoch = reader.getLong(HISTORY_EPOCH_OFFSET);
             this.generation = reader.getLong(GENERATION_OFFSET);
@@ -607,11 +609,11 @@ public final class LiveViewCheckpointRepairState implements Closeable {
         int removed = 0;
         try (LiveViewCheckpointRepairState state = new LiveViewCheckpointRepairState(configuration)) {
             if (!state.load(checkpointsDir, repairId)) {
-                LOG.error().$("live view checkpoint repair descriptor is unreadable, discarding it [path=")
+                LiveViewEvent.REPAIR_DESCRIPTOR_UNREADABLE.error(LOG).$("live view checkpoint repair descriptor is unreadable, discarding it [path=")
                         .$(checkpointsDir).$(", repairId=").$(repairId).I$();
                 return 0;
             }
-            LOG.info().$("discarding a crashed live view checkpoint repair [path=").$(checkpointsDir)
+            LiveViewEvent.CRASHED_REPAIR_DISCARDED.info(LOG).$("discarding a crashed live view checkpoint repair [path=").$(checkpointsDir)
                     .$(", repairId=").$(repairId)
                     .$(", stage=").$(state.stage == null ? "NONE" : state.stage.name())
                     .$(", pinnedBaseSeqTxn=").$(state.pinnedBaseSeqTxn)
@@ -638,7 +640,7 @@ public final class LiveViewCheckpointRepairState implements Closeable {
     }
 
     private static void logRemoveFailure(FilesFacade ff, Path path) {
-        LOG.error().$("could not remove a live view checkpoint repair descriptor [path=")
+        LiveViewEvent.REPAIR_DESCRIPTOR_REMOVE_FAILED.error(LOG).$("could not remove a live view checkpoint repair descriptor [path=")
                 .$(path).$(", errno=").$(ff.errno()).I$();
     }
 
@@ -774,7 +776,7 @@ public final class LiveViewCheckpointRepairState implements Closeable {
         try {
             persist();
         } catch (CairoException e) {
-            LOG.critical().$("could not update a live view checkpoint repair descriptor, disabling it [path=")
+            LiveViewEvent.REPAIR_DESCRIPTOR_UPDATE_FAILED.critical(LOG).$("could not update a live view checkpoint repair descriptor, disabling it [path=")
                     .$(checkpointsDir)
                     .$(", repairId=").$(repairId)
                     .$(", error=").$safe(e.getFlyweightMessage()).I$();

@@ -25,9 +25,9 @@
 package io.questdb.test.cairo.lv;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
@@ -193,13 +193,13 @@ public class LiveViewStatelessLastValueTieTest extends AbstractLiveViewTest {
         // ever extends the timeline strictly upwards. That is ordinary data, so the seal
         // is skipped rather than attempted and reported as a failure - which is what it
         // used to be, one CRITICAL log line per such cycle.
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         assertMemoryLeak(() -> {
             // Commit index of the tie: one commit per ten seconds, so the tie at
             // TIE_SECOND is the tieCommit-th of them.
             final int tieCommit = TIE_SECOND / 10;
             createBaseAndView(RANGE_FRAME);
-            capture.start();
+            events.start();
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 for (int commit = 1; commit < tieCommit; commit++) {
                     commitInOrder(job, commit);
@@ -216,16 +216,18 @@ public class LiveViewStatelessLastValueTieTest extends AbstractLiveViewTest {
                 assertViewMatchesBase(2 * (tieCommit - 1) + 4);
 
                 // The cadence stayed armed rather than being consumed by the skip: the
-                // next cycle above the tie seals, and it seals both cycles' rows.
+                // next cycle above the tie seals, and it seals both cycles' rows. The root
+                // on the tie holds only its first half, so that seal takes its place
+                // rather than stacking above it.
                 commitInOrder(job, tieCommit + 1);
                 driveRefreshToQuiescence(job);
-                assertTimelineEntries(tieCommit + 1);
+                assertTimelineEntries(tieCommit);
                 assertViewMatchesBase(2 * tieCommit + 4);
                 assertNoRefreshFaults("lv");
             } finally {
-                capture.stop();
+                events.stop();
             }
-            capture.assertNotLogged("could not write live view head checkpoint");
+            events.assertNotLogged(LiveViewEvent.HEAD_CHECKPOINT_WRITE_FAILED);
         });
     }
 

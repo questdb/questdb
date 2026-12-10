@@ -36,6 +36,7 @@ import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 
@@ -60,6 +61,7 @@ public class Base64FunctionFactory implements FunctionFactory {
 
         Function func = args.get(0);
         final int length = Math.min(maxLength, configuration.getBinaryEncodingMaxLength());
+        Misc.free(args.getQuick(1));
         return new Base64Func(func, length);
     }
 

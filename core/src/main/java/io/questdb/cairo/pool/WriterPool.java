@@ -336,7 +336,9 @@ public class WriterPool extends AbstractPool {
                 continue;
             }
 
-            LOG.error().$("could not lock, busy [table=").$(tableToken)
+            // A busy WAL table writer is business as usual: the apply jobs take it, see getWriterEntry().
+            final LogRecord log = tableToken.isWal() ? LOG.info() : LOG.error();
+            log.$("could not lock, busy [table=").$(tableToken)
                     .$(", owner=").$(owner)
                     .$(", thread=").$(thread).I$();
             notifyListener(thread, tableToken, PoolListener.EV_LOCK_BUSY);
@@ -589,7 +591,7 @@ public class WriterPool extends AbstractPool {
                     .I$();
             e.ownershipReason = OWNERSHIP_REASON_WRITER_ERROR;
             e.owner = UNALLOCATED;
-            notifyListener(e.owner, tableToken, PoolListener.EV_CREATE_EX);
+            notifyListener(thread, tableToken, PoolListener.EV_CREATE_EX);
             throw ex;
         } catch (CairoError ex) {
             LOG.critical().$("could not open [table=").$(tableToken)
@@ -598,14 +600,14 @@ public class WriterPool extends AbstractPool {
                     .I$();
             e.ownershipReason = OWNERSHIP_REASON_WRITER_ERROR;
             e.owner = UNALLOCATED;
-            notifyListener(e.owner, tableToken, PoolListener.EV_CREATE_EX);
+            notifyListener(thread, tableToken, PoolListener.EV_CREATE_EX);
             throw ex;
         } catch (Throwable th) {
             // Required completion during construction can fail outside the Cairo exception hierarchy too.
             // Release ownership even when no writer was published.
             e.ownershipReason = OWNERSHIP_REASON_WRITER_ERROR;
             e.owner = UNALLOCATED;
-            notifyListener(e.owner, tableToken, PoolListener.EV_CREATE_EX);
+            notifyListener(thread, tableToken, PoolListener.EV_CREATE_EX);
             throw th;
         }
     }
