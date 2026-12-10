@@ -5298,7 +5298,7 @@ public class LiveViewCheckpointTimelineStoreWriter implements Closeable {
      * The state one localized repair froze, and the generation it was frozen
      * against. Created by {@link #beginRepair}, given its schedule by
      * {@link RepairCapture#collectBoundaries}, filled by the replay through
-     * {@link #capture} as it crosses each logical boundary in {@code [C, H)},
+     * {@link #capture} as it crosses each logical boundary in {@code [R, H)},
      * and consumed by {@link #publishRepair}.
      * <p>
      * Everything it writes lands in one temporary data segment, so a capture that
@@ -5614,7 +5614,7 @@ public class LiveViewCheckpointTimelineStoreWriter implements Closeable {
          * {@code lowTsInclusive <= maxTimestamp < highTsExclusive} in the
          * generation this capture was opened against - the same one
          * {@link #publishRepair} refuses to splice past. That is the repaired
-         * {@code [C, H)} interval - the prefix below {@code C} and the
+         * {@code [R, H)} interval - the prefix below {@code R} and the
          * converged suffix at or above {@code H} keep their existing payload
          * roots, so neither appears here.
          * <p>
