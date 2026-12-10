@@ -28,6 +28,7 @@ import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.PartitionFrame;
 import io.questdb.cairo.sql.PartitionFrameCursor;
 import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
 import io.questdb.std.LongList;
@@ -58,6 +59,11 @@ public class CompositeAwarePartitionFrameCursor implements PartitionFrameCursor 
     }
 
     @Override
+    public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, RecordCursor.Counter counter) {
+        delegate.calculateSize(circuitBreaker, counter);
+    }
+
+    @Override
     public void close() {
         delegate = Misc.free(delegate);
         clearPending();
@@ -76,6 +82,11 @@ public class CompositeAwarePartitionFrameCursor implements PartitionFrameCursor 
     @Override
     public @Nullable LongList getIntervals() {
         return delegate.getIntervals();
+    }
+
+    @Override
+    public boolean hasInexactRowCount() {
+        return delegate.hasInexactRowCount();
     }
 
     @Override
@@ -162,6 +173,16 @@ public class CompositeAwarePartitionFrameCursor implements PartitionFrameCursor 
     @Override
     public long size() {
         return delegate.size();
+    }
+
+    @Override
+    public long sizeEstimate() {
+        return delegate.sizeEstimate();
+    }
+
+    @Override
+    public long sizeUpperBound() {
+        return delegate.sizeUpperBound();
     }
 
     @Override

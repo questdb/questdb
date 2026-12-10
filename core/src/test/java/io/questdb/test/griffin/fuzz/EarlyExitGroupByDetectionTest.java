@@ -31,7 +31,6 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.engine.groupby.GroupByNotKeyedRecordCursorFactory;
 import io.questdb.griffin.engine.table.HashJoinGroupByBuildChoiceRecordCursorFactory;
 import io.questdb.std.ObjList;
-import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Test;
 
@@ -209,9 +208,11 @@ public class EarlyExitGroupByDetectionTest extends AbstractCairoTest {
                 false, false, false, false, null, true, new ObjList<>(), null
         );
         final String sql = "SELECT count() FROM l JOIN r ON l.k = r.k";
-        final StringSink rows = new StringSink();
-        rows.put("0\n");
-        final StringSink empty = new StringSink();
+        final RowSetDigest rows = new RowSetDigest();
+        rows.of(new boolean[]{false});
+        rows.addCell("0");
+        rows.endRow();
+        final RowSetDigest empty = new RowSetDigest();
 
         final QueryRunner.Outcome succeedingEmptyInner = QueryRunner.Outcome.ok(
                 1, false, false, true, true, false, new boolean[0]

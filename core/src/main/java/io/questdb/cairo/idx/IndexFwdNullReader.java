@@ -37,6 +37,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.str.Path;
 
 public class IndexFwdNullReader implements IndexReader {
+    private final AllMatchFrameCursor allMatchFrameCursor = new AllMatchFrameCursor();
     private final ObjList<NullCursor> freeCursors = new ObjList<>();
     private long columnTxn;
     private long operatingThreadId = -1L;
@@ -95,6 +96,9 @@ public class IndexFwdNullReader implements IndexReader {
 
     @Override
     public IndexFrameCursor getFrameCursor(int key, long minValue, long maxValue) {
+        if (key == 0 && minValue <= maxValue) {
+            return allMatchFrameCursor.reset();
+        }
         return NullIndexFrameCursor.INSTANCE;
     }
 
@@ -160,6 +164,24 @@ public class IndexFwdNullReader implements IndexReader {
 
     private void stampOperatingThread() {
         operatingThreadId = Thread.currentThread().threadId();
+    }
+
+    private static final class AllMatchFrameCursor implements IndexFrameCursor {
+        private boolean ready;
+
+        @Override
+        public IndexFrame nextIndexFrame() {
+            if (ready) {
+                ready = false;
+                return IndexFrame.ALL_MATCH;
+            }
+            return IndexFrame.NULL_INSTANCE;
+        }
+
+        private AllMatchFrameCursor reset() {
+            ready = true;
+            return this;
+        }
     }
 
     private class NullCursor implements RowCursor {

@@ -122,13 +122,33 @@ timestamps.
 ```
 partition directory
   ts.d  sym.d  ...          the column files, shared by every piece
-  _geometry.0               [rec@0][rec@104][rec@256] ...  append-only
+  _geometry.0               [rec@0][rec@112][rec@280] ...  append-only
                                             ^
 _txn slot 3 for this partition:  [composite flag | generation | byte offset ]
 ```
 
-Every record is a FULL snapshot (56-byte header + 48 bytes per piece), never a delta, so a reader seeks
-to the one offset `_txn` publishes and is done. The writer appends and syncs the record, THEN commits
+Every record is a FULL snapshot (56-byte `GEOM` header + 48 bytes per piece, plus an optional self-checked
+`DSV1` trailer of `24 + 8 * N` bytes when any piece carries a dedup sort version), never a delta, so a reader
+seeks to the one offset `_txn` publishes and is done. A piece carries its timestamp bounds, file row range, the
+txn and time its bytes last moved, and its DEDUP SORT VERSION:
+
+- The table's dedup version (`_meta` offset 64) whose keys order the piece's rows within each timestamp,
+  or -1 for no claim. Keys compare in column id order, as WAL apply compares them.
+- NEW_PIECE and MERGE of a dedup commit claim the commit's dedup sort version (`-1` if keys are not in
+  column id order): the commit's rows arrive in key order, and a MERGE writes its piece through a merge
+  index that is put in key order first. A no-op MERGE degrades to KEEP.
+- APPEND keeps the claim when the piece and commit share the version and timestamps strictly advance; KEEP
+  and a cut carry the piece's claim; JOIN keeps it only when every folded piece has the same version and no
+  two share a timestamp.
+- A plain partition records the claim as one bit in `_txn` (`TxReader.PARTITION_DEDUP_SORTED_BIT`). O3
+  merge-append translates it when a plain partition turns composite, and MAKE-PLAIN or a single-piece O3
+  commit sets the bit from its piece when staying plain.
+- Every record starts with the `GEOM` magic and 48-byte pieces, so older releases (4.1.x, 4.2.0-4.2.2) read
+  and purge the file natively. When any piece claims a dedup sort version, a `DSV1` trailer (bound to the
+  `GEOM` record's checksum and piece count) immediately follows the pieces; records without a valid trailer
+  read with every piece's dedup sort version unset.
+
+The writer appends and syncs the record, THEN commits
 `_txn` - a crash between the two leaves an unreferenced record, which is harmless. Bytes past the
 committed offset are unreachable by construction. A generation rotates when a record would push the
 file past its size cap.
@@ -228,7 +248,7 @@ file rows   0            300                      900        1000
 after
 file rows   0                                                1000
             +------------------------------------------------+
-            | p0 (900)    the very same bytes, one entry     |
+            | p0 (1000)   the very same bytes, one entry     |
             +------------------------------------------------+
 ```
 
@@ -319,25 +339,18 @@ writer can then overwrite the partition's last committed row.
 
 Bit 61 of the `_txn` slot-3 word carries the composite flag, with no `META_FORMAT_MINOR_VERSION`
 bump - the same way the parquet flag was introduced. The `_txn` flag alone does not gate downgrade;
-the `_meta` storage version does. While a table holds any composite partition, its `_meta` records
-`ColumnType.MAX_STORAGE_VERSION` (430) instead of `ColumnType.VERSION` (426): `TableWriter` stamps 430
-via `maybeUpgradeStorageVersion` BEFORE the `_txn` commit that publishes the composite flag, and drops
-it back to 426 via `maybeDowngradeStorageVersion` only AFTER a commit clears the last composite flag
-(see `commitTxWithStorageVersionSync`). An older binary validates `_meta` with an exact-match check
-(`TableUtils.validateMetaVersion`: `expectedVersion != metaVersion` throws), so it does NOT open such a
-table and read its pieces as flat `[0, liveRows)` - it refuses the table outright with
-`metadataVersionMismatch` (expected 426, actual 430). This is the safe outcome: the older binary never
-misreads composite pieces, and its checkpoint scrub never touches the geometry pointer, because it
-cannot open the table at all. A checkpoint or backup image is the second producer of a (`_meta`, `_txn`)
-pair, so `DatabaseCheckpointAgent` derives the image's `META_OFFSET_VERSION` stamp from
-`hasCompositePartitions()` on the `_txn` it ships instead of copying it from the reader, whose metadata
-may be a private snapshot that predates `TableWriter`'s in-place storage version write.
+the `_meta` storage version does. While a table holds any composite partition, its `_meta` records `ColumnType.COMPOSITE_STORAGE_VERSION`
+(430, or 432 when downgrade-locked, via `ColumnType.storageVersion`) instead of `ColumnType.VERSION` (426,
+or 431 when downgrade-locked): `TableWriter` upgrades the version via `maybeUpgradeStorageVersion` BEFORE
+the `_txn` commit that publishes the composite flag, and lowers it via `maybeDowngradeStorageVersion` only
+AFTER a commit clears the last composite flag (see `commitTxWithStorageVersionSync`). An older binary
+validates `_meta` with an exact-match check (`TableUtils.validateMetaVersion`), so it refuses the table
+with `metadataVersionMismatch` instead of misreading composite pieces. A checkpoint or backup image derives
+`META_OFFSET_VERSION` via `ColumnType.storageVersion(...)` from the shipped `_txn` and downgrade-lock mode
+instead of copying a potentially stale reader snapshot.
 
-The practical consequence for a rollback plan: an older binary hard-fails on any table that currently
-holds a composite partition. To downgrade, first fold every composite partition back to plain on a
-current binary (which restores `_meta` to 426), then roll back. A table that never went composite, or
-that has been fully compacted back to plain, carries version 426 and opens on the older binary
-unchanged.
+To downgrade to an older binary, fold every composite partition back to plain and run with
+`cairo.commit.mode.adaptive.downgrade=true` so `_meta` returns to 426.
 
 Turning the flag back OFF on a current binary is safe: a fresh writer folds every composite partition
 back to plain at open, in its own transaction, before it processes a row
