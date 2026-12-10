@@ -127,8 +127,9 @@ partition directory
 _txn slot 3 for this partition:  [composite flag | generation | byte offset ]
 ```
 
-Every record is a FULL snapshot (56-byte header + 56 bytes per piece), never a delta, so a reader seeks
-to the one offset `_txn` publishes and is done. A piece carries its timestamp bounds, file row range, the
+Every record is a FULL snapshot (56-byte `GEOM` header + 48 bytes per piece, plus an optional self-checked
+`DSV1` trailer of `24 + 8 * N` bytes when any piece carries a dedup sort version), never a delta, so a reader
+seeks to the one offset `_txn` publishes and is done. A piece carries its timestamp bounds, file row range, the
 txn and time its bytes last moved, and its DEDUP SORT VERSION:
 
 - The table's dedup version (`_meta` offset 64) whose keys order the piece's rows within each timestamp,
@@ -142,8 +143,10 @@ txn and time its bytes last moved, and its DEDUP SORT VERSION:
 - A plain partition records the claim as one bit in `_txn` (`TxReader.PARTITION_DEDUP_SORTED_BIT`). O3
   merge-append translates it when a plain partition turns composite, and MAKE-PLAIN or a single-piece O3
   commit sets the bit from its piece when staying plain.
-- Records with the magic `GEOM` have 48-byte pieces without the field and read as unset. The writer stamps
-  `GEO2` normally, and `GEOM` when `cairo.commit.mode.adaptive.downgrade=true`.
+- Every record starts with the `GEOM` magic and 48-byte pieces, so older releases (4.1.x, 4.2.0-4.2.2) read
+  and purge the file natively. When any piece claims a dedup sort version, a `DSV1` trailer (bound to the
+  `GEOM` record's checksum and piece count) immediately follows the pieces; records without a valid trailer
+  read with every piece's dedup sort version unset.
 
 The writer appends and syncs the record, THEN commits
 `_txn` - a crash between the two leaves an unreferenced record, which is harmless. Bytes past the

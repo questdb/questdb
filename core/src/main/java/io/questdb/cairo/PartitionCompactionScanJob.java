@@ -1608,7 +1608,7 @@ public class PartitionCompactionScanJob extends SynchronizedJob implements Close
                         parquetBloomFilterIndexes,
                         -1L,
                         seqTxn,
-                        TableUtils.getParquetDedupSortVersion(configuration, reader.getMetadata(), reader.getMetadata().getDedupVersion()),
+                        TableUtils.getParquetDedupSortVersion(reader.getMetadata(), reader.getMetadata().getDedupVersion()),
                         // the copy keeps the rows and their order, so the dedup key order the partition claims holds;
                         // without the claim, each row group checks its rows
                         !txFile.isPartitionDedupSorted(partitionIndex)

@@ -3011,7 +3011,7 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
             record.read(ff, path, sourceGeneration, 0);
             for (int generation = 0; generation <= LAST_GEOMETRY_GENERATION; generation++) {
                 if (generation != sourceGeneration) {
-                    record.append(ff, path, generation, 0, engine.getConfiguration().getCommitMode(), false);
+                    record.append(ff, path, generation, 0, engine.getConfiguration().getCommitMode());
                 }
             }
         }

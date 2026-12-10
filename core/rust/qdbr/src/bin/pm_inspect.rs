@@ -202,9 +202,6 @@ fn print_one_footer(reader: &ParquetMetaReader, depth: usize) {
     if footer_flags.has_scratchpad() {
         print!(" [SCRATCHPAD]");
     }
-    if footer_flags.has_dedup_sort_version() {
-        print!(" [DEDUP_SORT_VERSION]");
-    }
     if footer_flags.has_header_ascii_valid() {
         print!(" [HEADER_ASCII_VALID]");
     }
@@ -223,7 +220,7 @@ fn print_one_footer(reader: &ParquetMetaReader, depth: usize) {
 
 fn print_dedup_sort_versions(reader: &ParquetMetaReader) {
     let footer = reader.footer();
-    if !footer.feature_flags().has_dedup_sort_version() {
+    if !footer.has_dedup_sort_version() {
         return;
     }
     print!("Dedup sort versions: [");

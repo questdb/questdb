@@ -254,11 +254,17 @@ public final class TableUtils {
     // bytes [116,128). The txn-derived stamp distinguishes this layout from files written by older binaries.
     public static final long TX_BASE_OFFSET_GEOMETRY_VERSION_A_32 = TX_BASE_OFFSET_PARTITIONS_SIZE_A_32 + 4;
     public static final long TX_BASE_OFFSET_GEOMETRY_VERSION_STAMP_A_32 = TX_BASE_OFFSET_GEOMETRY_VERSION_A_32 + 4;
+    // Per-slot writer-version stamp in the remaining 4 bytes of base-header padding (bytes 28..31 for A, 52..55 for B).
+    // Each release generation that introduces a new _txn bit or invariant stamps mix32(areaTxn) ^ XOR_V<n> here before
+    // the storeFence() and baseVersion bump; older binaries never touch these offsets, so their commits leave the stamp
+    // behind areaTxn and let newer binaries invalidate hints the older binary does not maintain (e.g. bit 57).
+    public static final long TX_BASE_OFFSET_WRITER_STAMP_A_32 = TX_BASE_OFFSET_GEOMETRY_VERSION_STAMP_A_32 + 4;
     public static final long TX_BASE_OFFSET_B_32 = TX_BASE_OFFSET_PARTITIONS_SIZE_A_32 + 4 + TX_BASE_HEADER_SECTION_PADDING;
     public static final long TX_BASE_OFFSET_SYMBOLS_SIZE_B_32 = TX_BASE_OFFSET_B_32 + 4;
     public static final long TX_BASE_OFFSET_PARTITIONS_SIZE_B_32 = TX_BASE_OFFSET_SYMBOLS_SIZE_B_32 + 4;
     public static final long TX_BASE_OFFSET_GEOMETRY_VERSION_B_32 = TX_BASE_OFFSET_PARTITIONS_SIZE_B_32 + 4;
     public static final long TX_BASE_OFFSET_GEOMETRY_VERSION_STAMP_B_32 = TX_BASE_OFFSET_GEOMETRY_VERSION_B_32 + 4;
+    public static final long TX_BASE_OFFSET_WRITER_STAMP_B_32 = TX_BASE_OFFSET_GEOMETRY_VERSION_STAMP_B_32 + 4;
     public static final int TX_BASE_HEADER_SIZE = (int) Math.max(TX_BASE_OFFSET_PARTITIONS_SIZE_B_32 + 4 + TX_BASE_HEADER_SECTION_PADDING, 64);
     public static final long TX_OFFSET_MAP_WRITER_COUNT_32 = 128;
     public static final long TX_OFFSET_TXN_64 = 0;
@@ -289,6 +295,11 @@ public final class TableUtils {
     public static final int TX_BODY_CHECKSUM_LEGACY_STAMP_XOR = 0x8000_0000;
     public static final int TX_BODY_CHECKSUM_STAMP_XOR = 0xA13F_7C29;
     public static final int TX_GEOMETRY_VERSION_STAMP_XOR = 0x4745_4F4D;
+    // Writer version 1 maintains PARTITION_DEDUP_SORTED_BIT (bit 57) in _txn. Future writer versions reuse
+    // TX_BASE_OFFSET_WRITER_STAMP_A_32/_B_32 with a new distinct 32-bit XOR constant.
+    public static final int TX_WRITER_VERSION_DEDUP_SORT = 1;
+    public static final int TX_WRITER_VERSION_CURRENT = TX_WRITER_VERSION_DEDUP_SORT;
+    public static final int TX_WRITER_STAMP_V1_XOR = 0x5458_5731; // "TXW1"
     // @formatter:on
     public static final int TX_RECORD_HEADER_SIZE = (int) TX_OFFSET_MAP_WRITER_COUNT_32 + Integer.BYTES;
     // Magic of the 16-byte checksum trailer after each _cv area; spells " CVCHKSM" little-endian.
@@ -1232,8 +1243,10 @@ public final class TableUtils {
         txMem.putInt(TX_BASE_OFFSET_PARTITIONS_SIZE_A_32, 0);
         txMem.putInt(TX_BASE_OFFSET_GEOMETRY_VERSION_A_32, 0);
         txMem.putInt(TX_BASE_OFFSET_GEOMETRY_VERSION_STAMP_A_32, 0);
+        txMem.putInt(TX_BASE_OFFSET_WRITER_STAMP_A_32, 0);
         txMem.putInt(TX_BASE_OFFSET_GEOMETRY_VERSION_B_32, 0);
         txMem.putInt(TX_BASE_OFFSET_GEOMETRY_VERSION_STAMP_B_32, 0);
+        txMem.putInt(TX_BASE_OFFSET_WRITER_STAMP_B_32, 0);
         resetTxn(
                 txMem,
                 TX_BASE_HEADER_SIZE,
@@ -1550,25 +1563,20 @@ public final class TableUtils {
     /**
      * The dedup version that parquet row groups claim, see {@link ParquetMetaFileReader#getRowGroupDedupSortVersion},
      * for rows in the key order of dedup {@code dedupVersion} of a table with the given metadata: that version, or no
-     * claim when the table does not deduplicate, when a start in adaptive downgrade mode writes no claims, or when a
-     * key has a type that parquet does not give back as the rows were sorted.
+     * claim when the table does not deduplicate, or when a key has a type that parquet does not give back as the rows
+     * were sorted.
      * <p>
      * The claim is for the rows as a reader decodes them, while the writer orders the values it holds in memory. The
      * two orders are the same when the parquet encoder and decoder give every key back with the bytes it had, as they
      * do for the types listed below: the NULL of each, if it has one, is a single value, which the decoder restores.
      * FLOAT and DOUBLE are among them although the encoder stores every NaN as a NULL and the decoder gives one NaN for
      * a NULL: WAL apply compares every NaN as that one NaN. A type that is not listed makes no claim.
-     * <p>
-     * A downgrade start ({@link CairoConfiguration#isCommitModeAdaptiveDowngrade()}) makes no claim: an older release
-     * that does not know the {@code _pm} dedup sort section reads the index row map after it from the wrong offset, so
-     * that start drops the section from every local parquet partition and writes none itself.
      */
-    public static long getParquetDedupSortVersion(CairoConfiguration configuration, RecordMetadata metadata, long dedupVersion) {
+    public static long getParquetDedupSortVersion(RecordMetadata metadata, long dedupVersion) {
         final int timestampIndex = metadata.getTimestampIndex();
         if (dedupVersion == ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET
                 || timestampIndex < 0
-                || !metadata.isDedupKey(timestampIndex)
-                || configuration.isCommitModeAdaptiveDowngrade()) {
+                || !metadata.isDedupKey(timestampIndex)) {
             return ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET;
         }
         for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
@@ -3547,6 +3555,16 @@ public final class TableUtils {
     public static int toIndexKey(int symbolKey) {
         assert symbolKey != Integer.MAX_VALUE;
         return symbolKey == SymbolTable.VALUE_IS_NULL ? 0 : symbolKey + 1;
+    }
+
+    /**
+     * Computes the non-zero 32-bit base-header writer stamp binding a {@code _txn} slot to {@code areaTxn}
+     * and the writer-version XOR constant. Remaps {@code 0} to {@code 1} so untouched zero padding bytes
+     * from older binaries never match.
+     */
+    public static int txnWriterStamp(long areaTxn, int xor) {
+        final int stamp = ((int) (areaTxn ^ (areaTxn >>> 32))) ^ xor;
+        return stamp != 0 ? stamp : 1;
     }
 
     public static void validateIndexValueBlockSize(int position, int indexValueBlockSize) throws SqlException {

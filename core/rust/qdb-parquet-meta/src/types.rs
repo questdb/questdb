@@ -72,7 +72,22 @@ pub const FOOTER_FEATURE_FLAGS_OFF: usize = 32;
 /// Number of footer-flag-gated section offsets `Footer` tracks. Indexed by
 /// the gating flag's bit position; grow when adding sections at higher
 /// bit positions.
-pub const SUPPORTED_FOOTER_SECTIONS: usize = 4;
+pub const SUPPORTED_FOOTER_SECTIONS: usize = 3;
+
+/// Reserved scratchpad entry code (`"DEDP"`) storing per-row-group dedup sort claims
+/// inside the `SCRATCHPAD` footer section (bit 1), bound to the footer's
+/// `(parquet_footer_offset, parquet_footer_length)`.
+///
+/// Encoding dedup sort metadata inside the existing TLV scratchpad keeps `INDEX_ROW_MAP`
+/// (bit 32) immediately before the CRC so both 4.2.0-4.2.2's Rust forward section walker
+/// and Java backward offset calculation locate `INDEX_ROW_MAP` accurately. Binding the
+/// entry to `(parquet_footer_offset, parquet_footer_length)` automatically invalidates it
+/// if an older release copies the scratchpad across an in-place O3 update.
+pub const DEDUP_SORT_SCRATCHPAD_CODE: u32 = 0x4445_4450;
+
+/// Fixed prefix size of the `DEDUP_SORT_SCRATCHPAD_CODE` entry content:
+/// `[u64 bound_parquet_footer_offset][u32 bound_parquet_footer_length]`.
+pub const DEDUP_SORT_SCRATCHPAD_HEADER_SIZE: usize = 12;
 
 /// Per-row-group dedup sort version meaning "no claim": the row group's rows with equal
 /// designated timestamps are not known to be in dedup key order.
@@ -268,18 +283,6 @@ impl FooterFeatureFlags {
     /// length])*]`.
     pub const SCRATCHPAD_BIT: u64 = 1 << 1;
 
-    /// Per-row-group dedup sort section:
-    /// `[u32 key_offset_shifted; row_group_count][i64 version; row_group_count]`
-    /// (fixed `12 * row_group_count` bytes). Entry `i`'s `version` is the table's
-    /// dedup version (`_meta` offset 64) whose keys sort the rows of row group `i`
-    /// within each designated timestamp, in column id order with WAL apply's
-    /// physical comparisons (`DEDUP_SORT_VERSION_UNSET` makes no claim).
-    /// Non-zero `key_offset_shifted` shifts left by `BLOCK_ALIGNMENT_SHIFT` to an
-    /// 8-byte-aligned `[u32 first_len][u32 last_len][first][last]` entry written
-    /// once in row group `i`'s out-of-line region; `0` means no keys are stored.
-    /// Absent means every entry is unset.
-    pub const DEDUP_SORT_VERSION_BIT: u64 = 1 << 3;
-
     /// Required: row group `i` occupies `num_rows[i]` index rows from `index_row_lo[i]`.
     /// Section: `[u64 index_row_count][u64 index_row_lo; row_group_count]`. Absent means the
     /// identity map. A reader ignoring it would resolve index rows at the wrong row group.
@@ -327,14 +330,6 @@ impl FooterFeatureFlags {
 
     pub const fn with_scratchpad(self) -> Self {
         Self(self.0 | Self::SCRATCHPAD_BIT)
-    }
-
-    pub const fn has_dedup_sort_version(self) -> bool {
-        self.0 & Self::DEDUP_SORT_VERSION_BIT != 0
-    }
-
-    pub const fn with_dedup_sort_version(self) -> Self {
-        Self(self.0 | Self::DEDUP_SORT_VERSION_BIT)
     }
 
     pub const fn has_header_ascii_valid(self) -> bool {

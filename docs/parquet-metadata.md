@@ -219,9 +219,8 @@ file otherwise. Feature sections are ordered by bit position.
 | bit | name               | footer section                                                                                                                                   |
 | --- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
 | 0   | SEQ_TXN            | 8 bytes: `i64` per-snapshot apply-time `seqTxn`. Set when ≠ -1.                                                                                  |
-| 1   | SCRATCHPAD         | Variable size: `[u32 entry_count][(u32 code, u32 length, u8[length] content)*]`. Opaque TLV. Capped at `MAX_SCRATCHPAD_SIZE` (1 MiB) per footer. |
+| 1   | SCRATCHPAD         | Variable size: `[u32 entry_count][(u32 code, u32 length, u8[length] content)*]`. Opaque TLV. Capped at `MAX_SCRATCHPAD_SIZE` (1 MiB) per footer. Also carries the reserved `DEDP` (`0x44454450`) dedup sort entry when present. |
 | 2   | HEADER_ASCII_VALID | None. Readers trust the `IS_ASCII` column flags of the header for every row group of this snapshot. See "ASCII flags" below.                     |
-| 3   | DEDUP_SORT_VERSION | `12 * ROW_GROUP_COUNT` bytes: `[u32 key_offset_shifted; ROW_GROUP_COUNT][i64 dedup_sort_version; ROW_GROUP_COUNT]`. Shifted (`>> 3`) offsets into `_pm` (`0` = absent). See "Dedup sort version" below. |
 | 32  | INDEX_ROW_MAP      | Required. `8 + 8 * ROW_GROUP_COUNT` bytes: `[u64 index_row_count][u64 index_row_lo; ROW_GROUP_COUNT]`. See "Index row map" below.               |
 
 Header bit 2 (SORTING_IS_DTS_ASC) indicates that the partition's sorting order is implicitly the designated timestamp column in ascending order. The
@@ -237,7 +236,12 @@ file-level `column_top` metadata.
 
 Entry `i` claims that the rows of row group `i` are in dedup key order within each designated timestamp.
 
-- Layout: `[u32 key_offset_shifted; ROW_GROUP_COUNT][i64 dedup_sort_version; ROW_GROUP_COUNT]` (`12 * ROW_GROUP_COUNT` bytes).
+- Layout: stored as the last TLV entry of the `SCRATCHPAD` section (bit 1) with reserved code `0x44454450` (`"DEDP"`):
+  `[u64 bound_parquet_footer_offset][u32 bound_parquet_footer_length][u32 key_offset_shifted; ROW_GROUP_COUNT][i64 dedup_sort_version; ROW_GROUP_COUNT]` (`12 + 12 * ROW_GROUP_COUNT` bytes).
+  - Binding the entry to `(parquet_footer_offset, parquet_footer_length)` ensures that if an older release copies the
+    scratchpad across an in-place O3 update, the moved footer offset invalidates the entry on re-upgrade. Keeping it
+    inside `SCRATCHPAD` leaves `INDEX_ROW_MAP` (bit 32) immediately before the CRC so older Rust and Java readers both
+    locate `INDEX_ROW_MAP` accurately.
   - Each `key_offset_shifted` stores the absolute `_pm` byte offset right-shifted by 3 (`actual = value << 3`) of the
     row group's out-of-line boundary keys entry, or `0` when the row group stores no keys. In-place updates reuse the
     prior offset for kept row groups without copying their key bytes.
@@ -277,8 +281,6 @@ Entry `i` claims that the rows of row group `i` are in dedup key order within ea
     plain and has the dedup sorted bit in `_txn`. Otherwise it checks the rows of each row group, and writes the
     version for a row group in key order and `-1` for any other.
   - Delta base compaction writes every row group under the dedup version it captured (whenever dedup is enabled).
-  - A start in adaptive downgrade commit mode writes no section, and drops it from writable, non-Delta local parquet
-    partitions of unlocked tables: an older release reads the index row map after it from the wrong offset.
 - Key types: the claim is for the rows as a reader decodes them. OSS writers write `-1` for every row group when a
   key has a type whose values parquet does not give back with the bytes the commit sorted them by: `BINARY`,
   `LONG128` and `ARRAY` keys make no claim (Delta base compaction does not filter these out). `FLOAT` and `DOUBLE`
@@ -606,7 +608,7 @@ offset 0. It is located via `FOOTER_LENGTH`: `CRC offset = footer_start + FOOTER
 | 32     | 8    | FOOTER_FEATURE_FLAGS         | u64  | per-footer feature flags; independent of the header's FEATURE_FLAGS                                                                                    |
 | 40     | ..   | ROW_GROUP_ENTRIES            |      | ROW_GROUP_COUNT * Row group entry (4B each)                                                                                                            |
 | ..     | ..   | HEADER_FLAG_FEATURE_SECTIONS |      | Header-flag-gated sections (currently: bloom filter offsets if `BLOOM_FILTERS` set), in bit order                                                      |
-| ..     | ..   | FOOTER_FLAG_FEATURE_SECTIONS |      | Footer-flag-gated sections in ascending bit order (`SEQ_TXN`, `SCRATCHPAD`, `DEDUP_SORT_VERSION`, `INDEX_ROW_MAP`). May be empty.                      |
+| ..     | ..   | FOOTER_FLAG_FEATURE_SECTIONS |      | Footer-flag-gated sections in ascending bit order (`SEQ_TXN`, `SCRATCHPAD`, `INDEX_ROW_MAP`). May be empty.                                            |
 | ..     | 4    | CHECKSUM                     | u32  | CRC32 over bytes `[8, this field)` — all content after `PARQUET_META_FILE_SIZE`                                                                        |
 | ..     | 4    | FOOTER_LENGTH                | u32  | total bytes from footer start through CHECKSUM (inclusive); NOT covered by CHECKSUM                                                                    |
 
