@@ -326,6 +326,119 @@ public class TableSequencerImplTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testEvictSequencerRaceWithInFlightComputeIfAbsent() throws Exception {
+        final Set<Long> txnLogFds = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        final AtomicInteger txnLogOpenCount = new AtomicInteger();
+        final AtomicInteger txnLogCloseCount = new AtomicInteger();
+        final AtomicBoolean isOpenHoldArmed = new AtomicBoolean();
+        final CountDownLatch openHeld = new CountDownLatch(1);
+        final CountDownLatch releaseOpen = new CountDownLatch(1);
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                if (txnLogFds.remove(fd)) {
+                    txnLogCloseCount.incrementAndGet();
+                }
+                return super.close(fd);
+            }
+
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                final long fd = super.openRW(name, opts);
+                if (fd > -1 && Utf8s.endsWithAscii(name, WalUtils.TXNLOG_FILE_NAME)) {
+                    txnLogFds.add(fd);
+                    txnLogOpenCount.incrementAndGet();
+                    if (isOpenHoldArmed.compareAndSet(true, false)) {
+                        // Holding here keeps Thread B inside ConcurrentHashMap.computeIfAbsent()
+                        // while the bin holds its ReservationNode.
+                        openHeld.countDown();
+                        TestUtils.await(releaseOpen);
+                    }
+                }
+                return fd;
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE evict_reservation_race (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO evict_reservation_race VALUES (1, '2024-01-01')");
+            drainWalQueue();
+
+            final TableToken token = engine.verifyTableName("evict_reservation_race");
+            final TableSequencerAPI api = engine.getTableSequencerAPI();
+            final long expectedLastTxn = api.lastTxn(token);
+
+            // Start from an empty registry entry so Thread B installs a ReservationNode in computeIfAbsent.
+            api.evictSequencer(token);
+            Assert.assertEquals(0, txnLogFds.size());
+            final int opensBeforeRace = txnLogOpenCount.get();
+            final int closesBeforeRace = txnLogCloseCount.get();
+
+            final AtomicLong threadBLastTxn = new AtomicLong(-1);
+            final AtomicReference<Throwable> threadBFailure = new AtomicReference<>();
+            final Thread opener = new Thread(() -> {
+                try {
+                    threadBLastTxn.set(api.lastTxn(token));
+                } catch (Throwable th) {
+                    threadBFailure.set(th);
+                } finally {
+                    openHeld.countDown();
+                    Path.clearThreadLocals();
+                }
+            });
+
+            final CountDownLatch evictDone = new CountDownLatch(1);
+            final AtomicReference<Throwable> evictorFailure = new AtomicReference<>();
+            final Thread evictor = new Thread(() -> {
+                try {
+                    api.evictSequencer(token);
+                } catch (Throwable th) {
+                    evictorFailure.set(th);
+                } finally {
+                    evictDone.countDown();
+                    Path.clearThreadLocals();
+                }
+            });
+
+            isOpenHoldArmed.set(true);
+            opener.start();
+            try {
+                TestUtils.await(openHeld);
+                Assert.assertNull(threadBFailure.get());
+                Assert.assertFalse("precondition: opener is paused inside computeIfAbsent", isOpenHoldArmed.get());
+
+                evictor.start();
+                // evictSequencer() uses seqRegistry.remove(), which must synchronize on the ReservationNode
+                // and block until Thread B finishes publishing S1 rather than returning early on a null get().
+                final long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                while (evictor.getState() != Thread.State.BLOCKED && evictDone.getCount() > 0 && System.nanoTime() < deadlineNanos) {
+                    Os.pause();
+                }
+                Assert.assertEquals("evictSequencer must block on ReservationNode instead of returning early", 1, evictDone.getCount());
+                Assert.assertEquals(Thread.State.BLOCKED, evictor.getState());
+            } finally {
+                releaseOpen.countDown();
+                opener.join();
+                evictor.join();
+            }
+
+            Assert.assertNull(threadBFailure.get());
+            Assert.assertNull(evictorFailure.get());
+            Assert.assertEquals(expectedLastTxn, threadBLastTxn.get());
+            Assert.assertEquals("in-flight sequencer S1 must be closed by evictSequencer", closesBeforeRace + 1, txnLogCloseCount.get());
+
+            // Subsequent lookup must observe a freshly opened sequencer S2 rather than the evicted S1.
+            Assert.assertEquals(expectedLastTxn, api.lastTxn(token));
+            Assert.assertEquals("fresh sequencer S2 must have been opened after evicting S1", opensBeforeRace + 2, txnLogOpenCount.get());
+            Assert.assertEquals(closesBeforeRace + 1, txnLogCloseCount.get());
+            Assert.assertEquals(1, txnLogFds.size());
+
+            Assert.assertTrue(api.releaseAll());
+            Assert.assertEquals(0, txnLogFds.size());
+            Assert.assertEquals(closesBeforeRace + 2, txnLogCloseCount.get());
+        });
+    }
+
+    @Test
     public void testGetCurrentWalId() throws Exception {
         assertMemoryLeak(() -> {
             String tableName = testName.getMethodName();

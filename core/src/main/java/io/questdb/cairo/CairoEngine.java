@@ -3534,6 +3534,18 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     /**
+     * Reports whether the given table or materialized view is frozen read-only on this node.
+     * The OSS base engine always returns {@code false}; Enterprise overrides this for tables
+     * and materialized views that became frozen read-only after leaving {@code default}
+     * replication under a prior ownership generation. Background maintenance jobs (materialized
+     * view refresh/invalidation, timers, and WAL purge retention) skip frozen views rather than
+     * failing writes or pinning base-table WAL segments.
+     */
+    public boolean isTableFrozenReadOnly(TableToken tableToken) {
+        return false;
+    }
+
+    /**
      * Whether the table is hard-suspended from WAL apply, either by the reloadable
      * {@code cairo.wal.apply.suspended.tables} config list or by a runtime
      * {@code ALTER TABLE ... SUSPEND WAL}. The ApplyWal2Table job skips such tables. Resuming

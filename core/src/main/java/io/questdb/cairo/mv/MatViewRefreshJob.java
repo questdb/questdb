@@ -543,7 +543,9 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         // demote's quiesce drain stays finite. After a demote completes, the store is the no-op one and
         // the wake enqueues nothing.
         final boolean isFullRefreshHandoffClaimed = viewState.claimPendingFullRefreshHandoff();
-        final Object pendingMarker = engine.isReadOnlyMode() ? null : viewState.getPendingInvalidationMarker();
+        final Object pendingMarker = engine.isReadOnlyMode() || engine.isTableFrozenReadOnly(viewToken)
+                ? null
+                : viewState.getPendingInvalidationMarker();
         Throwable markerWakeFailure = null;
         try {
             if (pendingMarker != null) {
@@ -675,7 +677,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             TableToken viewToken,
             MatViewState viewState
     ) {
-        if (viewState.claimPendingIncrementalRefresh()) {
+        if (viewState.claimPendingIncrementalRefresh() && !engine.isTableFrozenReadOnly(viewToken)) {
             try {
                 stateStore.enqueueIncrementalRefresh(viewToken);
             } catch (Throwable th) {
@@ -950,7 +952,10 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         childViewSink2.clear();
         graph.getDependentViews(viewToken, childViewSink2);
         for (int v = 0, n = childViewSink2.size(); v < n; v++) {
-            stateStore.enqueueInvalidate(childViewSink2.get(v), invalidationReason);
+            final TableToken childViewToken = childViewSink2.get(v);
+            if (!engine.isTableFrozenReadOnly(childViewToken)) {
+                stateStore.enqueueInvalidate(childViewToken, invalidationReason);
+            }
         }
     }
 
@@ -1262,6 +1267,12 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             return false;
         }
 
+        if (engine.isTableFrozenReadOnly(viewToken)) {
+            clearBlockedFullRefresh(viewToken, viewState, refreshTask.fullRefreshOwner);
+            LOG.debug().$("skipping materialized view full refresh, view is frozen read-only [view=").$(viewToken).I$();
+            return false;
+        }
+
         if (isRefreshBlocked(viewToken)) {
             clearBlockedFullRefresh(viewToken, viewState, refreshTask.fullRefreshOwner);
             LOG.info().$("skipping materialized view full refresh, view is in the refresh block list [view=").$(viewToken).I$();
@@ -1310,6 +1321,15 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         // the rename branch below re-enqueues this invocation's owner under the updated token; the
         // finally hands it to finalizeAndUnlock0, which suppresses only that owner's wake.
         Object suppressedFullRefreshOwner = null;
+        if (engine.isTableFrozenReadOnly(viewToken)) {
+            try {
+                viewState.clearPendingFullRefresh(fullRefreshOwner);
+            } finally {
+                finalizeAndUnlock0(engine, stateStore, viewToken, viewState, true, null, fullRefreshOwner);
+            }
+            LOG.debug().$("skipping full refresh, materialized view is frozen read-only [view=").$(viewToken).I$();
+            return false;
+        }
         try (WalWriter walWriter = engine.getWalWriter(viewToken)) {
             final TableToken baseTableToken = verifyBaseTableToken(viewDefinition, viewState, walWriter);
             if (baseTableToken == null) {
@@ -1416,6 +1436,10 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 return false;
             }
         } catch (Throwable th) {
+            if (engine.isTableFrozenReadOnly(viewToken)) {
+                LOG.info().$("skipping full refresh, materialized view is frozen read-only [view=").$(viewToken).I$();
+                return false;
+            }
             if (isTableSuspendedError(th)) {
                 isFullRefreshDeferred = true;
                 LOG.info().$("skipping full refresh, materialized view is suspended [view=").$(viewToken).I$();
@@ -1744,7 +1768,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 // read-only window is pure wasted work that only traps the quiesce drain. The refresh
                 // job runs under the internal all-access context, so an authorization error here can
                 // only be the read-only gate; a genuine ACL denial cannot reach this path.
-                if (stateStore != null && !engine.isReadOnlyMode()) {
+                if (stateStore != null && !engine.isReadOnlyMode() && !engine.isTableFrozenReadOnly(viewToken)) {
                     if (refreshTask == null || refreshTask.operation == MatViewRefreshTask.INCREMENTAL_REFRESH) {
                         stateStore.enqueueIncrementalRefresh(viewToken);
                     } else if (refreshTask.operation == MatViewRefreshTask.FULL_REFRESH) {
@@ -1775,7 +1799,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 TableToken updatedToken = engine.getUpdatedTableToken(viewToken);
                 if (updatedToken != null && updatedToken != viewToken) {
                     // The table was renamed, so we need to update the state
-                    if (stateStore != null) {
+                    if (stateStore != null && !engine.isTableFrozenReadOnly(updatedToken)) {
                         if (refreshTask == null || refreshTask.operation == MatViewRefreshTask.INCREMENTAL_REFRESH) {
                             stateStore.enqueueIncrementalRefresh(updatedToken);
                         } else if (refreshTask.operation == MatViewRefreshTask.FULL_REFRESH) {
@@ -2364,6 +2388,13 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         final boolean isInvalid = viewState != null && viewState.isInvalid();
         final boolean isInvalidViewRecovery = isInvalid && isFullRefreshPending;
         if (viewState != null && !viewState.isDropped() && (!isInvalid || isInvalidViewRecovery)) {
+            if (engine.isTableFrozenReadOnly(viewToken)) {
+                // Frozen read-only views refuse writes (getWalWriter throws). Return cleanly without
+                // publishing a pending marker or acquiring a WalWriter so finalizeAndUnlock0 /
+                // wakePendingMarker cannot re-enqueue INVALIDATE in an infinite loop.
+                LOG.debug().$("skipping materialized view invalidation, view is frozen read-only [view=").$(viewToken).I$();
+                return;
+            }
             assert invalidationReason != null : DEFERRED_INVALIDATION_NEEDS_REASON;
 
             // Publish intent before attempting the latch. This ordering forms a two-sided handoff with
@@ -2425,6 +2456,11 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                     while (true) {
                         // Just in case the view is being concurrently renamed.
                         viewToken = engine.getUpdatedTableToken(viewToken);
+                        if (engine.isTableFrozenReadOnly(viewToken)) {
+                            LOG.debug().$("skipping materialized view invalidation, view is frozen read-only [view=").$(viewToken).I$();
+                            viewState.clearPendingInvalidation(pendingMarker);
+                            return;
+                        }
                         try (WalWriter walWriter = engine.getWalWriter(viewToken)) {
                             final long invalidationTimestamp = microsecondClock.getTicks();
                             LOG.error().$("marking materialized view as invalid [view=").$(viewToken)
@@ -2439,6 +2475,11 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                             isInvalidated = true;
                             break;
                         } catch (CairoException ex) {
+                            if (engine.isTableFrozenReadOnly(viewToken)) {
+                                LOG.info().$("skipping materialized view invalidation, view is frozen read-only [view=").$(viewToken).I$();
+                                viewState.clearPendingInvalidation(pendingMarker);
+                                return;
+                            }
                             if (isTableSuspendedError(ex)) {
                                 // The view was suspended between the isViewWriteSuspended gate and the
                                 // getWalWriter acquire. Retain the marker so RESUME WAL can re-drive it.
@@ -2510,6 +2551,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         return !viewState.hasPendingInvalidationReason()
                 && !viewState.isInvalid()
                 && !viewState.isDropped()
+                && !engine.isTableFrozenReadOnly(viewState.getViewDefinition().getMatViewToken())
                 && (!isRefreshDueRequired || viewState.isRefreshDue(microsecondClock.getTicks()));
     }
 
@@ -2736,6 +2778,11 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             return false;
         }
 
+        if (engine.isTableFrozenReadOnly(viewToken)) {
+            LOG.debug().$("skipping range refresh, materialized view is frozen read-only [view=").$(viewToken).I$();
+            return false;
+        }
+
         if (isRefreshBlocked(viewToken)) {
             LOG.info().$("skipping materialized view range refresh, view is in the refresh block list [view=").$(viewToken).I$();
             return false;
@@ -2855,6 +2902,10 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 return false;
             }
         } catch (Throwable th) {
+            if (engine.isTableFrozenReadOnly(viewToken)) {
+                LOG.info().$("skipping range refresh, materialized view is frozen read-only [view=").$(viewToken).I$();
+                return false;
+            }
             if (isTableSuspendedError(th)) {
                 LOG.info().$("skipping range refresh, materialized view is suspended [view=").$(viewToken).I$();
                 return false;
@@ -2915,6 +2966,10 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             final TableToken viewToken = childViewSink.get(v);
             final MatViewState viewState = stateStore.getViewState(viewToken);
             if (viewState != null && !viewState.hasPendingInvalidationReason() && !viewState.isInvalid() && !viewState.isDropped()) {
+                if (engine.isTableFrozenReadOnly(viewToken)) {
+                    LOG.debug().$("skipping incremental refresh, materialized view is frozen read-only [view=").$(viewToken).I$();
+                    continue;
+                }
                 if (isRefreshBlocked(viewToken)) {
                     // View is in the configured refresh block list (e.g. its refresh keeps crashing);
                     // skip it without invalidating. The base table WAL retention can stay pinned at
@@ -2973,6 +3028,10 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                         }
                     }
                 } catch (Throwable th) {
+                    if (engine.isTableFrozenReadOnly(viewToken)) {
+                        LOG.info().$("skipping incremental refresh, materialized view is frozen read-only [view=").$(viewToken).I$();
+                        continue;
+                    }
                     if (isTableSuspendedError(th)) {
                         // The view was suspended between the isViewWriteSuspended gate and the getWalWriter
                         // acquire. Skip without invalidating; resume re-triggers the refresh.
@@ -3086,6 +3145,11 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             return skipIncrementalRefresh(viewState);
         }
 
+        if (engine.isTableFrozenReadOnly(viewToken)) {
+            LOG.debug().$("skipping incremental refresh, materialized view is frozen read-only [view=").$(viewToken).I$();
+            return skipIncrementalRefresh(viewState);
+        }
+
         if (isRefreshBlocked(viewToken)) {
             LOG.info().$("skipping materialized view incremental refresh, view is in the refresh block list [view=").$(viewToken).I$();
             return skipIncrementalRefresh(viewState);
@@ -3147,6 +3211,10 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 return false;
             }
         } catch (Throwable th) {
+            if (engine.isTableFrozenReadOnly(viewToken)) {
+                LOG.info().$("skipping incremental refresh, materialized view is frozen read-only [view=").$(viewToken).I$();
+                return false;
+            }
             if (isTableSuspendedError(th)) {
                 // The view was suspended between the isViewWriteSuspended gate and the getWalWriter acquire.
                 // Skip without invalidating; resume re-triggers the refresh.
@@ -3422,6 +3490,10 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         final TableToken viewToken = refreshTask.matViewToken;
         final MatViewState viewState = stateStore.getViewState(viewToken);
         if (viewState != null && !viewState.hasPendingInvalidationReason() && !viewState.isInvalid() && !viewState.isDropped()) {
+            if (engine.isTableFrozenReadOnly(viewToken)) {
+                LOG.debug().$("skipping refresh intervals update, materialized view is frozen read-only [view=").$(viewToken).I$();
+                return;
+            }
             if (isViewWriteSuspended(viewToken)) {
                 // The view is hard-suspended and writes are denied. Skip the cached-interval update (which
                 // persists via a WAL state mint) rather than fail into invalidation; the intervals refresh
@@ -3455,6 +3527,10 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 final long lastTxn = baseSeqTracker.getWriterTxn();
                 updateRefreshIntervals0(lastTxn, baseTableToken, viewDefinition, viewState, walWriter);
             } catch (Throwable th) {
+                if (engine.isTableFrozenReadOnly(viewToken)) {
+                    LOG.info().$("skipping refresh intervals update, materialized view is frozen read-only [view=").$(viewToken).I$();
+                    return;
+                }
                 if (isTableSuspendedError(th)) {
                     // The view was suspended between the isViewWriteSuspended gate and the getWalWriter
                     // acquire. Skip without invalidating; resume re-triggers the interval update.

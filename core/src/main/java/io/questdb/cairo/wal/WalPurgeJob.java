@@ -523,7 +523,7 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
         // never produce a state for an LV token.
         for (int v = 0, n = childViewSink.size(); v < n; v++) {
             final TableToken viewToken = childViewSink.get(v);
-            if (viewToken.isLiveView()) {
+            if (viewToken.isLiveView() || engine.isTableFrozenReadOnly(viewToken)) {
                 continue;
             }
             final MatViewState state = engine.getMatViewStateStore().getViewState(viewToken);

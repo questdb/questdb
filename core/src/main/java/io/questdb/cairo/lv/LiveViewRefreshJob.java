@@ -995,6 +995,16 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
     }
 
     /**
+     * Per-base-table variant of {@link #prefersAppliedBaseRefresh()}. Defaults to
+     * {@link #prefersAppliedBaseRefresh()} for backwards compatibility; Enterprise overrides
+     * this when specific base tables on a writable node require reading from the applied
+     * base table rather than raw WAL.
+     */
+    protected boolean prefersAppliedBaseRefresh(TableToken baseTableToken) {
+        return prefersAppliedBaseRefresh();
+    }
+
+    /**
      * Publishes one logical checkpoint root into the versioned timeline for the seal
      * in progress, advancing the generation watermarks and the timeline WAL floor.
      * <p>
@@ -20121,11 +20131,13 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     // which ensureLeadEligible rejects one-shot; and a DEDUP base, which
                     // isDedupBase re-derives each cycle (mutable via ALTER). A dedup base
                     // additionally reads the applied (post-dedup) base instead of raw WAL.
+                    final TableToken baseTableToken = instance.getDefinition().getBaseTableToken();
                     final boolean dedupBase = isDedupBase(instance);
-                    // A read-only replica reads the applied base (see prefersAppliedBaseRefresh) via the
-                    // coupled drainAppliedBase path, exactly like a DEDUP base: no un-flushed in-RAM lead,
-                    // the tier stays a subset of disk. So it is never lead-eligible.
-                    final boolean appliedBase = prefersAppliedBaseRefresh();
+                    // A read-only replica (or a table receiving replicated/remote WAL) reads the applied base
+                    // (see prefersAppliedBaseRefresh) via the coupled drainAppliedBase path, exactly like a
+                    // DEDUP base: no un-flushed in-RAM lead, the tier stays a subset of disk. So it is never
+                    // lead-eligible.
+                    final boolean appliedBase = prefersAppliedBaseRefresh(baseTableToken);
                     final boolean leadEligible = ensureLeadEligible(instance) && !dedupBase && !appliedBase;
                     final long nowUs = engine.getConfiguration().getMicrosecondClock().getTicks();
                     final long lastFlushUs = instance.getLastFlushTimeUs();
@@ -20189,7 +20201,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                                 // raw-WAL shortcut: a replica has no settled raw WAL to fast-path against.
                                 drainAppliedBase(instance, lastSeqTxn, seqTxn);
                             } else if (dedupBase) {
-                                if (isRangeProvablyClean(instance.getDefinition().getBaseTableToken(), lastSeqTxn, seqTxn)) {
+                                if (isRangeProvablyClean(baseTableToken, lastSeqTxn, seqTxn)) {
                                     // The applied base provably equals the raw WAL over this
                                     // range (nothing deduped / skipped / removed). Take the
                                     // proven raw-WAL path -- it appends additive same-ts rows without
