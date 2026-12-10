@@ -207,7 +207,7 @@ public class MatViewFrozenReadOnlyTest extends AbstractCairoTest {
                 Assert.assertTrue("refresh queue must be empty", stateStore.isRefreshQueueEmpty());
                 Assert.assertFalse("follow-up pass must do no work", refreshJob.run());
             }
-            Assert.assertEquals("getWalWriter must not be called after mid-lock freeze", 0, frozenWalWriterCalls.get());
+            Assert.assertEquals("mid-lock freeze must fail fast at getWalWriter without looping", 1, frozenWalWriterCalls.get());
             Assert.assertFalse(frozenState.isLocked());
             Assert.assertFalse(frozenState.isInvalid());
             Assert.assertFalse(frozenState.hasPendingInvalidationReason());
@@ -649,12 +649,13 @@ public class MatViewFrozenReadOnlyTest extends AbstractCairoTest {
                 setCurrentMicros(0);
                 Assert.assertFalse(job.runNow());
                 Assert.assertTrue("mid-sweep freeze hook must have fired", frozenDirNames.contains(mvToken.getDirName()));
-                Assert.assertEquals("pre-WalWriter frozen guard must avoid getWalWriter", 0, frozenWalWriterCalls.get());
+                Assert.assertEquals("mid-sweep freeze must fail fast at getWalWriter without looping", 1, frozenWalWriterCalls.get());
                 Assert.assertEquals(seqBefore, engine.getTableSequencerAPI().lastTxn(mvToken));
 
                 // Case 2: MV becomes frozen after getWalWriter succeeded, right before commitWithFence locks.
                 onSqlCompilerAcquire = null;
                 frozenDirNames.remove(mvToken.getDirName());
+                frozenWalWriterCalls.set(0);
                 onRoleSwitchReadLock = () -> frozenDirNames.add(mvToken.getDirName());
                 setCurrentMicros(5_000_000L);
                 Assert.assertFalse(job.runNow());

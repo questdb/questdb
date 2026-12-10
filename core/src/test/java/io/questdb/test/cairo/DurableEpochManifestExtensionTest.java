@@ -61,15 +61,13 @@ import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Verifies {@link DurableEpochManifest} {@code FORMAT_VERSION_V3} vs {@code FORMAT_VERSION_V4}
- * extension snapshots, corruption guards, {@code v3 -> v4} 2-slot upgrade + tie-breaking, legacy
- * {@code v3} recovery reconciliation, abrupt forward-version fail-closed, and documented downgrade exit.
+ * extension snapshots, corruption guards, abrupt forward-version fail-closed, and documented downgrade exit.
  */
 public class DurableEpochManifestExtensionTest extends AbstractCairoTest {
     private static final AtomicReference<TableDefinitionExtension> ACTIVE_EXTENSION =
             new AtomicReference<>(TableDefinitionExtension.NONE);
     private static final int BODY_SIZE = 104;
     private static final String EXT_FILE = "_ext_state";
-    private static final String EXT_FILE_ABSENT = "_ext_state_opt";
     private static final int OFFSET_CV_SIZE = 64;
     private static final int OFFSET_EXT_SIZE = 20;
     private static final int OFFSET_FORMAT_VERSION = 8;
@@ -211,21 +209,7 @@ public class DurableEpochManifestExtensionTest extends AbstractCairoTest {
                 Assert.assertEquals(expectedLen, bytes.length);
             }
 
-            try (Path p = new Path()) {
-                p.of(configuration.getDbRoot()).concat(token);
-                Assert.assertTrue(
-                        "v3 manifest must satisfy required format when no snapshot file exists on disk",
-                        DurableEpochManifest.hasCurrentFormatCandidate(
-                                configuration.getFilesFacade(),
-                                p,
-                                p.size(),
-                                token.getTableId(),
-                                ext
-                        )
-                );
-            }
-
-            // Reopening TableWriter must not trigger a v3 -> v4 upgrade rewrite.
+            // Reopening TableWriter must not trigger any rewrite when no snapshot file exists.
             node1.setProperty(PropertyKey.CAIRO_ADAPTIVE_EPOCH_FLUSH_ON_CLOSE, "false");
             final long advancesBeforeReopen = TestUtils.getMetricValue(engine, "questdb_wal_adaptive_epoch_advances_total");
             try (TableWriter writer = getWriter(token)) {
@@ -270,149 +254,6 @@ public class DurableEpochManifestExtensionTest extends AbstractCairoTest {
                         + readLongLE(bytes, OFFSET_META_SIZE);
                 Assert.assertEquals(expectedLen, bytes.length);
             }
-        });
-    }
-
-    @Test
-    public void testV3LegacyRecoveryInvokesReconcileLegacyAdaptiveEpoch() throws Exception {
-        assertMemoryLeak(() -> {
-            ACTIVE_EXTENSION.set(TableDefinitionExtension.NONE);
-            node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "adaptive");
-            node1.setProperty(PropertyKey.CAIRO_ADAPTIVE_EPOCH_FLUSH_ON_CLOSE, "true");
-
-            execute("CREATE TABLE legacy_v3 (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            execute("INSERT INTO legacy_v3 VALUES ('2025-01-01T00:00:00.000000Z', 1)");
-            drainWalQueue();
-            engine.releaseInactive();
-
-            final TableToken token = engine.verifyTableName("legacy_v3");
-            final DurableEpochManifest.Candidate[] v3Candidates = loadCandidates(token);
-            Assert.assertTrue(v3Candidates.length >= 1);
-            Assert.assertEquals(DurableEpochManifest.FORMAT_VERSION_V3, v3Candidates[0].formatVersion);
-            final long expectedEpochSeqTxn = v3Candidates[0].epochSeqTxn;
-
-            final RecordingExtension ext = new RecordingExtension(EXT_FILE);
-            ACTIVE_EXTENSION.set(ext);
-
-            // Case 1: reconcileLegacyAdaptiveEpoch returns false -> no recovery event counted.
-            ext.legacyReconcileResult.set(false);
-            final long eventsBeforeNoop = recoveryEvents();
-            new RecoveryCoordinator(engine).recover();
-            Assert.assertEquals(1, ext.legacyReconcileCalls.get());
-            Assert.assertEquals(expectedEpochSeqTxn, ext.lastLegacyEpochSeqTxn.get());
-            Assert.assertEquals(eventsBeforeNoop, recoveryEvents());
-
-            // Case 2: reconcileLegacyAdaptiveEpoch returns true -> recovery event counted.
-            ext.legacyReconcileResult.set(true);
-            final long eventsBeforeRewind = recoveryEvents();
-            new RecoveryCoordinator(engine).recover();
-            Assert.assertEquals(2, ext.legacyReconcileCalls.get());
-            Assert.assertEquals(expectedEpochSeqTxn, ext.lastLegacyEpochSeqTxn.get());
-            Assert.assertEquals(eventsBeforeRewind + 1, recoveryEvents());
-        });
-    }
-
-    @Test
-    public void testV3ToV4UpgradePromotesBothSlotsAndTieBreaks() throws Exception {
-        assertMemoryLeak(() -> {
-            ACTIVE_EXTENSION.set(TableDefinitionExtension.NONE);
-            node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "adaptive");
-            node1.setProperty(PropertyKey.CAIRO_ADAPTIVE_EPOCH_FLUSH_ON_CLOSE, "true");
-
-            execute("CREATE TABLE upgrade_v3_v4 (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            execute("INSERT INTO upgrade_v3_v4 VALUES ('2025-01-01T00:00:00.000000Z', 1)");
-            drainWalQueue();
-            engine.releaseInactive();
-
-            final TableToken token = engine.verifyTableName("upgrade_v3_v4");
-            final java.nio.file.Path tableDir = Paths.get(configuration.getDbRoot(), token.getDirName());
-            // Ensure gen 0 holds a v3 manifest and gen 1 is absent (pre-upgrade steady state).
-            final DurableEpochManifest.Candidate[] initial = loadCandidates(token);
-            Assert.assertTrue(initial.length >= 1);
-            final DurableEpochManifest.Candidate v3Base = initial[0];
-            Assert.assertEquals(DurableEpochManifest.FORMAT_VERSION_V3, v3Base.formatVersion);
-            if (v3Base.generation != 0) {
-                Files.deleteIfExists(manifestPath(token, 0));
-            }
-            Files.deleteIfExists(manifestPath(token, 1));
-            // Rewrite gen 0 directly at the current cut using NONE so gen 0 is guaranteed v3.
-            try (Path p = new Path()) {
-                p.of(configuration.getDbRoot()).concat(token);
-                final int rootLen = p.size();
-                DurableEpochManifest.write(
-                        configuration,
-                        token,
-                        p,
-                        rootLen,
-                        0,
-                        v3Base.epochSeqTxn,
-                        v3Base.epochTxn,
-                        0,
-                        0,
-                        TableDefinitionExtension.NONE
-                );
-            }
-
-            final RecordingExtension ext = new RecordingExtension(EXT_FILE);
-            ACTIVE_EXTENSION.set(ext);
-            final byte[] extPayload = "upgraded-v4-state".getBytes(StandardCharsets.UTF_8);
-            Files.write(tableDir.resolve(EXT_FILE), extPayload);
-
-            // Part 1: Verify loadCandidates tie-breaks equal (epochSeqTxn, epochTxn) in favor of v4 over v3,
-            // even when gen 0 is v3 and gen 1 is v4!
-            try (Path p = new Path()) {
-                p.of(configuration.getDbRoot()).concat(token);
-                final int rootLen = p.size();
-                DurableEpochManifest.write(
-                        configuration,
-                        token,
-                        p,
-                        rootLen,
-                        1,
-                        v3Base.epochSeqTxn,
-                        v3Base.epochTxn,
-                        0,
-                        0,
-                        ext
-                );
-            }
-            final DurableEpochManifest.Candidate[] tieBreak = loadCandidates(token);
-            Assert.assertEquals(2, tieBreak.length);
-            Assert.assertEquals("v4 in gen 1 must beat equal-cut v3 in gen 0", DurableEpochManifest.FORMAT_VERSION_V4, tieBreak[0].formatVersion);
-            Assert.assertEquals(1, tieBreak[0].generation);
-            Assert.assertEquals(DurableEpochManifest.FORMAT_VERSION_V3, tieBreak[1].formatVersion);
-            Assert.assertEquals(0, tieBreak[1].generation);
-
-            // Part 2: Remove gen 1 so ONLY gen 0 (v3) remains, then open TableWriter ->
-            // TableWriter must immediately upgrade BOTH gen 0 and gen 1 to FORMAT_VERSION_V4!
-            Files.delete(manifestPath(token, 1));
-            try (Path p = new Path()) {
-                p.of(configuration.getDbRoot()).concat(token);
-                Assert.assertFalse(DurableEpochManifest.hasCurrentFormatCandidate(
-                        configuration.getFilesFacade(),
-                        p,
-                        p.size(),
-                        token.getTableId(),
-                        ext
-                ));
-            }
-            node1.setProperty(PropertyKey.CAIRO_ADAPTIVE_EPOCH_FLUSH_ON_CLOSE, "false");
-            engine.getTableSequencerAPI().resetForReboot(token);
-            new RecoveryCoordinator(engine).recover();
-            try (TableWriter writer = getWriter(token)) {
-                Assert.assertNotNull(writer);
-            }
-            engine.releaseInactive();
-
-            final DurableEpochManifest.Candidate[] promoted = loadCandidates(token);
-            Assert.assertEquals("both generations must be populated after v3->v4 upgrade", 2, promoted.length);
-            Assert.assertEquals(DurableEpochManifest.FORMAT_VERSION_V4, promoted[0].formatVersion);
-            Assert.assertEquals(DurableEpochManifest.FORMAT_VERSION_V4, promoted[1].formatVersion);
-
-            // Corrupt the live extension file after upgrade without flushing -> RecoveryCoordinator restores exact v4 bytes.
-            Files.write(tableDir.resolve(EXT_FILE), "stale-mutated".getBytes(StandardCharsets.UTF_8));
-            new RecoveryCoordinator(engine).recover();
-            Assert.assertArrayEquals(extPayload, Files.readAllBytes(tableDir.resolve(EXT_FILE)));
         });
     }
 
@@ -494,23 +335,23 @@ public class DurableEpochManifestExtensionTest extends AbstractCairoTest {
             // 8. Invalid filenames: empty, ".", "..", path traversal, backslash, NUL, non-ASCII
             final String[] badNames = {"", ".", "..", "a/b", "a\\b", "a\0b", "bad\u0080name"};
             for (String badName : badNames) {
-                final byte[] payload = buildExtEntryPayload(new String[]{badName}, new byte[][]{null});
+                final byte[] payload = buildExtEntryPayload(new String[]{badName}, new byte[][]{new byte[0]});
                 assertManifestSectionInvalid(token, cand, mPath,
                         withSignedExtPayload(original, extOffset, payload), "bad filename: " + badName);
             }
 
             // 9. Duplicate filename
             {
-                final byte[] payload = buildExtEntryPayload(new String[]{EXT_FILE, EXT_FILE}, new byte[][]{null, null});
+                final byte[] payload = buildExtEntryPayload(new String[]{EXT_FILE, EXT_FILE}, new byte[][]{new byte[0], new byte[0]});
                 assertManifestSectionInvalid(token, cand, mPath,
                         withSignedExtPayload(original, extOffset, payload), "duplicate filename");
             }
 
-            // 10. dataSize == -2
-            {
-                final byte[] payload = buildRawSingleEntry(EXT_FILE, -2L, new byte[0]);
+            // 10. Negative dataSize (-1 and -2)
+            for (long badSize : new long[]{-1L, -2L}) {
+                final byte[] payload = buildRawSingleEntry(EXT_FILE, badSize, new byte[0]);
                 assertManifestSectionInvalid(token, cand, mPath,
-                        withSignedExtPayload(original, extOffset, payload), "dataSize == -2");
+                        withSignedExtPayload(original, extOffset, payload), "dataSize == " + badSize);
             }
 
             // 11. Truncated payload (declared dataSize exceeds payloadLen)
@@ -527,9 +368,9 @@ public class DurableEpochManifestExtensionTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testV4WriteValidateRestorePresentAndAbsent() throws Exception {
+    public void testV4WriteValidateRestorePresent() throws Exception {
         assertMemoryLeak(() -> {
-            final RecordingExtension ext = new RecordingExtension(EXT_FILE, EXT_FILE_ABSENT);
+            final RecordingExtension ext = new RecordingExtension(EXT_FILE);
             ACTIVE_EXTENSION.set(ext);
             node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "adaptive");
             node1.setProperty(PropertyKey.CAIRO_ADAPTIVE_EPOCH_FLUSH_ON_CLOSE, "true");
@@ -538,37 +379,26 @@ public class DurableEpochManifestExtensionTest extends AbstractCairoTest {
             final TableToken token = engine.verifyTableName("ext_v4");
             final java.nio.file.Path tableDir = Paths.get(configuration.getDbRoot(), token.getDirName());
             final java.nio.file.Path extPath = tableDir.resolve(EXT_FILE);
-            final java.nio.file.Path extAbsentPath = tableDir.resolve(EXT_FILE_ABSENT);
 
-            // Step 1: Save point with _ext_state PRESENT (payload A) and _ext_state_opt ABSENT.
+            // Step 1: Save point with _ext_state present (payload A).
             final byte[] payloadA = "payload-alpha-v1".getBytes(StandardCharsets.UTF_8);
             Files.write(extPath, payloadA);
             execute("INSERT INTO ext_v4 VALUES ('2025-01-01T00:00:00.000000Z', 1)");
             drainWalQueue();
             engine.releaseInactive();
 
-            final DurableEpochManifest.Candidate[] absentCands = loadCandidates(token);
-            Assert.assertTrue(absentCands.length >= 1);
-            Assert.assertEquals(DurableEpochManifest.FORMAT_VERSION_V4, absentCands[0].formatVersion);
+            final DurableEpochManifest.Candidate[] cands = loadCandidates(token);
+            Assert.assertTrue(cands.length >= 1);
+            Assert.assertEquals(DurableEpochManifest.FORMAT_VERSION_V4, cands[0].formatVersion);
             Assert.assertTrue(Files.exists(extPath));
-            Assert.assertFalse(Files.exists(extAbsentPath));
 
-            // Clean restart with PRESENT + ABSENT matching disk -> 0 recovery events.
-            final long eventsBeforeCleanAbsent = recoveryEvents();
+            // Clean restart with matching disk -> 0 recovery events.
+            final long eventsBeforeClean = recoveryEvents();
             new RecoveryCoordinator(engine).recover();
-            Assert.assertEquals(eventsBeforeCleanAbsent, recoveryEvents());
+            Assert.assertEquals(eventsBeforeClean, recoveryEvents());
             Assert.assertArrayEquals(payloadA, Files.readAllBytes(extPath));
 
-            // Simulate tentative creation of ABSENT entry after save point -> recovery removes it and counts 1 event.
-            Files.write(extAbsentPath, "post-savepoint-init".getBytes(StandardCharsets.UTF_8));
-            Assert.assertTrue(Files.exists(extAbsentPath));
-            final long eventsBeforeAbsentRestore = recoveryEvents();
-            new RecoveryCoordinator(engine).recover();
-            Assert.assertFalse("recovery must remove file recorded ABSENT in v4 manifest", Files.exists(extAbsentPath));
-            Assert.assertArrayEquals(payloadA, Files.readAllBytes(extPath));
-            Assert.assertEquals(eventsBeforeAbsentRestore + 1, recoveryEvents());
-
-            // Step 2: PRESENT mutations on _ext_state.
+            // Step 2: Mutated / truncated / deleted mutations on _ext_state.
             // Case 2a: Mutated payload B -> restored to payload A.
             Files.write(extPath, "payload-beta-mutated-longer".getBytes(StandardCharsets.UTF_8));
             final long evBeforeMut = recoveryEvents();
@@ -590,7 +420,7 @@ public class DurableEpochManifestExtensionTest extends AbstractCairoTest {
             Assert.assertArrayEquals(payloadA, Files.readAllBytes(extPath));
             Assert.assertEquals(evBeforeDel + 1, recoveryEvents());
 
-            // Step 3: 0-byte extension file round-trip & restore (M6).
+            // Step 3: 0-byte extension file round-trip & restore.
             Files.write(extPath, new byte[0]);
             execute("INSERT INTO ext_v4 VALUES ('2025-01-03T00:00:00.000000Z', 3)");
             drainWalQueue();
@@ -612,7 +442,7 @@ public class DurableEpochManifestExtensionTest extends AbstractCairoTest {
     private static byte[] buildExtEntryPayload(String[] names, byte[][] contents) {
         int size = Integer.BYTES;
         for (int i = 0; i < names.length; i++) {
-            size += Integer.BYTES + names[i].length() + Long.BYTES + (contents[i] != null ? contents[i].length : 0);
+            size += Integer.BYTES + names[i].length() + Long.BYTES + contents[i].length;
         }
         final byte[] out = new byte[size];
         int pos = 0;
@@ -625,15 +455,10 @@ public class DurableEpochManifestExtensionTest extends AbstractCairoTest {
             for (int c = 0; c < name.length(); c++) {
                 out[pos++] = (byte) name.charAt(c);
             }
-            if (contents[i] == null) {
-                putLongLE(out, pos, -1L);
-                pos += Long.BYTES;
-            } else {
-                putLongLE(out, pos, contents[i].length);
-                pos += Long.BYTES;
-                System.arraycopy(contents[i], 0, out, pos, contents[i].length);
-                pos += contents[i].length;
-            }
+            putLongLE(out, pos, contents[i].length);
+            pos += Long.BYTES;
+            System.arraycopy(contents[i], 0, out, pos, contents[i].length);
+            pos += contents[i].length;
         }
         return out;
     }
@@ -801,17 +626,6 @@ public class DurableEpochManifestExtensionTest extends AbstractCairoTest {
         }
 
         @Override
-        public boolean reconcileLegacyAdaptiveEpoch(
-                FilesFacade ff,
-                Path tableDirPath,
-                int dirLen,
-                TableToken tableToken,
-                long epochSeqTxn
-        ) {
-            return ACTIVE_EXTENSION.get().reconcileLegacyAdaptiveEpoch(ff, tableDirPath, dirLen, tableToken, epochSeqTxn);
-        }
-
-        @Override
         public void reconcileUncommittedDefinitionFiles(
                 FilesFacade ff,
                 Path tableDirPath,
@@ -838,9 +652,6 @@ public class DurableEpochManifestExtensionTest extends AbstractCairoTest {
 
     private static final class RecordingExtension implements TableDefinitionExtension {
         private final ObjList<String> adaptiveFiles = new ObjList<>();
-        private final AtomicLong lastLegacyEpochSeqTxn = new AtomicLong(-1);
-        private final AtomicInteger legacyReconcileCalls = new AtomicInteger();
-        private final AtomicBoolean legacyReconcileResult = new AtomicBoolean();
 
         private RecordingExtension(String... files) {
             for (String f : files) {
@@ -877,19 +688,6 @@ public class DurableEpochManifestExtensionTest extends AbstractCairoTest {
         @Override
         public Reader newReader() {
             return Reader.NONE;
-        }
-
-        @Override
-        public boolean reconcileLegacyAdaptiveEpoch(
-                FilesFacade ff,
-                Path tableDirPath,
-                int dirLen,
-                TableToken tableToken,
-                long epochSeqTxn
-        ) {
-            legacyReconcileCalls.incrementAndGet();
-            lastLegacyEpochSeqTxn.set(epochSeqTxn);
-            return legacyReconcileResult.get();
         }
 
         @Override

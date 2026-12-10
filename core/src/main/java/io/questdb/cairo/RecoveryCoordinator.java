@@ -669,16 +669,6 @@ public class RecoveryCoordinator {
                 otherEpochTxn = candidates[i].epochTxn;
             }
         }
-        if (selected.formatVersion == DurableEpochManifest.FORMAT_VERSION_V3) {
-            tablePath(dir, token);
-            restored |= engine.getTableDefinitionExtension().reconcileLegacyAdaptiveEpoch(
-                    ff,
-                    dir,
-                    dir.size(),
-                    token,
-                    epochSeqTxn
-            );
-        }
 
         // The lineage guard rejects a save point ahead of the live _txn, not one below a live _txn that a
         // restore made diverge: seqTxn carries no lineage tag, so that save point looks like the past cut of

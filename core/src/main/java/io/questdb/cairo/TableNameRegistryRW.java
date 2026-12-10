@@ -26,13 +26,10 @@ package io.questdb.cairo;
 
 import io.questdb.std.Chars;
 import io.questdb.std.ConcurrentHashMap;
-import io.questdb.std.ConcurrentIntHashMap;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
-import org.jetbrains.annotations.TestOnly;
 
 public class TableNameRegistryRW extends AbstractTableNameRegistry {
-    private volatile boolean hasSharedTableIds;
 
     public TableNameRegistryRW(CairoEngine engine, TableFlagResolver tableFlagResolver) {
         super(engine, tableFlagResolver);
@@ -43,7 +40,6 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
         }
         this.tableNameToTableTokenMap = new ConcurrentHashMap<>(false);
         this.dirNameToTableTokenMap = new ConcurrentHashMap<>();
-        this.tableIdToTableTokenMap = new ConcurrentIntHashMap<>();
     }
 
     @Override
@@ -71,7 +67,6 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
             } else {
                 dirNameToTableTokenMap.remove(token.getDirName(), reverseMapItem);
             }
-            unindexTableId(token);
             // evict while this method holds the name: once it releases the name below, a new
             // table can take the same directory name
             engine.getTableDiskSizeCache().evict(token);
@@ -86,11 +81,6 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
             return true;
         }
         return false;
-    }
-
-    @TestOnly
-    public boolean hasSharedTableIds() {
-        return hasSharedTableIds;
     }
 
     @Override
@@ -121,7 +111,6 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
         synchronized (nameStore) {
             dirNameToTableTokenMap.remove(token.getDirName());
         }
-        unindexTableId(token);
         // WalPurgeJob also purges tables that only the sequencer reports dropped
         engine.getTableDiskSizeCache().evict(token);
     }
@@ -144,7 +133,6 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
             nameStore.logAddTable(tableToken);
         }
         dirNameToTableTokenMap.put(tableToken.getDirName(), ReverseTableMapItem.of(tableToken));
-        indexTableId(tableToken);
 
         // Finish the name registration, table is queryable from this moment.
         boolean stillLocked = tableNameToTableTokenMap.replace(tableName, LOCKED_TOKEN, tableToken);
@@ -187,12 +175,6 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
             // Reverse map: old dir marked dropped so the purge job reclaims it; new dir is live.
             dirNameToTableTokenMap.put(oldToken.getDirName(), ReverseTableMapItem.ofDropped(oldToken));
             dirNameToTableTokenMap.put(newDirName, ReverseTableMapItem.of(newToken));
-            if (oldToken.getTableId() == newToken.getTableId()) {
-                replaceTableId(oldToken, newToken);
-            } else {
-                unindexTableId(oldToken);
-                indexTableId(newToken);
-            }
 
             // Publish: from here the name resolves to the new dir and the table is queryable.
             published = tableNameToTableTokenMap.replace(tableName, LOCKED_DROP_TOKEN, newToken);
@@ -236,7 +218,6 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
             nameStore.lock();
         }
         final boolean isConsistent = nameStore.reload(tableNameToTableTokenMap, dirNameToTableTokenMap, convertedTables);
-        hasSharedTableIds = indexTableIds(dirNameToTableTokenMap, tableIdToTableTokenMap);
         engine.getTableDiskSizeCache().evictDroppedTables();
         return isConsistent;
     }
@@ -266,132 +247,12 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
 
     @Override
     public void rename(TableToken oldToken, TableToken newToken) {
-        if (oldToken.isWal()) {
-            renameToNew(oldToken, newToken);
-        } else {
-            renameNonWal(oldToken, newToken);
-        }
+        renameToNew(oldToken, newToken);
     }
 
     @Override
     public void unlockTableName(TableToken tableToken) {
         tableNameToTableTokenMap.remove(tableToken.getTableName(), LOCKED_TOKEN);
-    }
-
-    protected void onBeforeSharedTableIdReplace(TableToken candidate) {
-    }
-
-    protected void onSharedTableIdDetected(TableToken token) {
-    }
-
-    private @Nullable TableToken findLiveTokenByTableId(int tableId) {
-        for (ReverseTableMapItem item : dirNameToTableTokenMap.values()) {
-            if (!item.isDropped() && item.getToken().getTableId() == tableId) {
-                return item.getToken();
-            }
-        }
-        return null;
-    }
-
-    private void indexTableId(TableToken token) {
-        final int tableId = token.getTableId();
-        final TableToken indexedToken = tableIdToTableTokenMap.putIfAbsent(tableId, token);
-        if (indexedToken != null && !indexedToken.getDirName().equals(token.getDirName())) {
-            onSharedTableIdDetected(token);
-            hasSharedTableIds = true;
-            // Re-attempt insert after publishing hasSharedTableIds so a concurrent drop of
-            // indexedToken either runs after this bin-locked check (and observes hasSharedTableIds)
-            // or already removed indexedToken (so this call inserts token).
-            tableIdToTableTokenMap.putIfAbsent(tableId, token);
-        }
-    }
-
-    private void reconcileReplacedTableId(int tableId, TableToken newToken) {
-        TableToken indexed = newToken;
-        for (; ; ) {
-            final ReverseTableMapItem after = dirNameToTableTokenMap.get(indexed.getDirName());
-            if (after == null || after.isDropped()) {
-                unindexTableId(indexed);
-                return;
-            }
-            final TableToken currentToken = after.getToken();
-            if (currentToken.equals(indexed)) {
-                return;
-            }
-            if (!tableIdToTableTokenMap.replace(tableId, indexed, currentToken)) {
-                return;
-            }
-            indexed = currentToken;
-        }
-    }
-
-    private void reindexSharedTableId(int tableId, @Nullable TableToken published) {
-        for (; ; ) {
-            if (published == null) {
-                published = findLiveTokenByTableId(tableId);
-                if (published == null || tableIdToTableTokenMap.putIfAbsent(tableId, published) != null) {
-                    return;
-                }
-            }
-            final ReverseTableMapItem current = dirNameToTableTokenMap.get(published.getDirName());
-            if (current != null && !current.isDropped() && current.getToken().getTableId() == tableId) {
-                final TableToken currentToken = current.getToken();
-                if (currentToken.equals(published)) {
-                    return;
-                }
-                // A concurrent WAL rename updated the token under the same dirName.
-                // Replace the index entry in place without a null window, then re-verify.
-                if (!tableIdToTableTokenMap.replace(tableId, published, currentToken)) {
-                    return;
-                }
-                published = currentToken;
-                continue;
-            }
-            if (!tableIdToTableTokenMap.remove(tableId, published)) {
-                return;
-            }
-            published = null;
-        }
-    }
-
-    private void renameNonWal(TableToken oldToken, TableToken newToken) {
-        final String newTableName = newToken.getTableName();
-        if (tableNameToTableTokenMap.get(newTableName) != LOCKED_TOKEN) {
-            throw CairoException.critical(0).put("cannot register table, name is not locked [name=").put(newTableName).put(']');
-        }
-
-        final ReverseTableMapItem oldReverse = dirNameToTableTokenMap.get(oldToken.getDirName());
-        if (oldReverse == null || !tableNameToTableTokenMap.replace(oldToken.getTableName(), oldToken, LOCKED_DROP_TOKEN)) {
-            throw CairoException.tableDoesNotExist(oldToken.getTableName());
-        }
-
-        boolean isPublished = false;
-        try {
-            // Hydrate before updating the registry maps because metadata hydration reads from disk and can throw.
-            try (MetadataCacheWriter metadataRW = engine.getMetadataCache().writeLock()) {
-                if (!newToken.isView()) {
-                    metadataRW.hydrateTable(newToken);
-                }
-                metadataRW.dropTable(oldToken);
-            }
-
-            dirNameToTableTokenMap.put(newToken.getDirName(), ReverseTableMapItem.of(newToken));
-            dirNameToTableTokenMap.remove(oldToken.getDirName(), oldReverse);
-            replaceTableId(oldToken, newToken);
-
-            // Evict while holding LOCKED_DROP_TOKEN on the old name, before releasing it for reuse.
-            engine.getTableDiskSizeCache().evict(oldToken);
-
-            // Publish the new name and release the old name.
-            isPublished = tableNameToTableTokenMap.replace(newTableName, LOCKED_TOKEN, newToken);
-            assert isPublished;
-            boolean isRemoved = tableNameToTableTokenMap.remove(oldToken.getTableName(), LOCKED_DROP_TOKEN);
-            assert isRemoved;
-        } finally {
-            if (!isPublished) {
-                tableNameToTableTokenMap.replace(oldToken.getTableName(), LOCKED_DROP_TOKEN, oldToken);
-            }
-        }
     }
 
     private boolean renameToNew(TableToken oldToken, TableToken newToken) {
@@ -415,17 +276,11 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
                         // Concurrently dropped or purged via the new alias during WAL rename I/O:
                         // log DROP for oldToken so tables.d also releases oldToken's logical name on reload
                         // (dropTable(newToken) only logged DROP for newToken's name), without logging ADD
-                        // or resurrecting dirNameToTableTokenMap / tableIdToTableTokenMap.
+                        // or resurrecting dirNameToTableTokenMap.
                         nameStore.logDropTable(oldToken);
                         loggedDrop = true;
                         isLive = false;
                     }
-                }
-                if (isLive) {
-                    replaceTableId(oldToken, newToken);
-                } else {
-                    // Ensure no stale entry for this directory survives in tableIdToTableTokenMap.
-                    unindexTableId(newToken);
                 }
 
                 // Update MetadataCache before releasing LOCKED_DROP_TOKEN on oldToken's name so a
@@ -452,63 +307,5 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
             }
         }
         return false;
-    }
-
-    private void replaceTableId(TableToken oldToken, TableToken newToken) {
-        final int tableId = newToken.getTableId();
-        assert oldToken.getTableId() == tableId;
-        for (; ; ) {
-            final ReverseTableMapItem current = dirNameToTableTokenMap.get(newToken.getDirName());
-            if (current == null || current.isDropped() || !current.getToken().equals(newToken)) {
-                // Concurrently dropped, purged, or superseded by a newer rename.
-                return;
-            }
-            final TableToken indexedToken = tableIdToTableTokenMap.putIfAbsent(tableId, newToken);
-            if (indexedToken == null) {
-                reconcileReplacedTableId(tableId, newToken);
-                return;
-            }
-            if (indexedToken.getDirName().equals(oldToken.getDirName())) {
-                if (tableIdToTableTokenMap.replace(tableId, indexedToken, newToken)) {
-                    reconcileReplacedTableId(tableId, newToken);
-                    return;
-                }
-                continue;
-            }
-            // Another live table with a different dirName owns this tableId entry.
-            hasSharedTableIds = true;
-            if (tableIdToTableTokenMap.putIfAbsent(tableId, newToken) == null) {
-                reconcileReplacedTableId(tableId, newToken);
-            }
-            return;
-        }
-    }
-
-    private void unindexTableId(TableToken token) {
-        final int tableId = token.getTableId();
-        final String dirName = token.getDirName();
-        for (; ; ) {
-            final TableToken indexedToken = tableIdToTableTokenMap.get(tableId);
-            if (indexedToken == null || !indexedToken.getDirName().equals(dirName)) {
-                return;
-            }
-            if (hasSharedTableIds) {
-                final TableToken replacement = findLiveTokenByTableId(tableId);
-                if (replacement != null && !replacement.getDirName().equals(dirName)) {
-                    onBeforeSharedTableIdReplace(replacement);
-                    if (tableIdToTableTokenMap.replace(tableId, indexedToken, replacement)) {
-                        reindexSharedTableId(tableId, replacement);
-                        return;
-                    }
-                    continue;
-                }
-            }
-            if (tableIdToTableTokenMap.remove(tableId, indexedToken)) {
-                if (hasSharedTableIds) {
-                    reindexSharedTableId(tableId, null);
-                }
-                return;
-            }
-        }
     }
 }

@@ -982,31 +982,19 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
     }
 
     /**
-     * Reports whether this node refreshes off the APPLIED base table rather than the raw base WAL.
+     * Reports whether this node refreshes the given base table off the APPLIED base table rather than
+     * the raw base WAL.
      * <p>
      * The primary default is {@code false}: a primary owns its base WAL, so the raw-WAL drain
-     * ({@link #drainBaseWal}) is the fresh, settled source. A read-only replica overrides this to
-     * {@code true}: it downloads and applies its base WAL asynchronously, so the raw segments can still
-     * be settling (mid-download / post-apply purge) when the sequencer head already advertises the
-     * commit -- a raw read would transiently miss applied rows. Under symmetric local refresh the
-     * replica runs the full refresh + flush locally, so
-     * {@link #refreshInstance} routes it through the coupled applied-base drain
+     * ({@link #drainBaseWal}) is the fresh, settled source. Subclasses may override this to
+     * {@code true} for read-only replicas or base tables receiving asynchronously applied WAL:
+     * {@link #refreshInstance} routes those through the coupled applied-base drain
      * ({@link #drainAppliedBase}), which pins the applied base reader behind the cooperative apply-lag
      * gate and routes any timestamp overlap through {@code o3Replay} -- the same well-tested path a
-     * DEDUP base already uses, just selected by node role instead of by dedup.
-     */
-    protected boolean prefersAppliedBaseRefresh() {
-        return false;
-    }
-
-    /**
-     * Per-base-table variant of {@link #prefersAppliedBaseRefresh()}. Defaults to
-     * {@link #prefersAppliedBaseRefresh()} for backwards compatibility; Enterprise overrides
-     * this when specific base tables on a writable node require reading from the applied
-     * base table rather than raw WAL.
+     * DEDUP base already uses.
      */
     protected boolean prefersAppliedBaseRefresh(TableToken baseTableToken) {
-        return prefersAppliedBaseRefresh();
+        return false;
     }
 
     /**

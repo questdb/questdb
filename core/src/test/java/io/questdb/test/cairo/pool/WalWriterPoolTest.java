@@ -286,7 +286,7 @@ public class WalWriterPoolTest extends AbstractCairoTest {
                 writer.getColumnPrimaryMemory(0).putInt(999);
                 writer.getColumnPrimaryMemory(1).putStr("poison_str");
                 writer.getColumnSecondaryMemory(1).putLong(12345L);
-                writer.getDesignatedTimestampMemory().putLong128(parseFloorPartialTimestamp("2026-01-01T00:05:00.000000Z"), 1L);
+                writer.getColumnPrimaryMemory(writer.getMetadata().getTimestampIndex()).putLong128(parseFloorPartialTimestamp("2026-01-01T00:05:00.000000Z"), 1L);
                 writer.resolveSymbolForRemote(2, "poisoned_sym");
                 writer.resolveSymbolForRemote(2, null);
             }

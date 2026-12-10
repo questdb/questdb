@@ -1321,15 +1321,6 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         // the rename branch below re-enqueues this invocation's owner under the updated token; the
         // finally hands it to finalizeAndUnlock0, which suppresses only that owner's wake.
         Object suppressedFullRefreshOwner = null;
-        if (engine.isTableFrozenReadOnly(viewToken)) {
-            try {
-                viewState.clearPendingFullRefresh(fullRefreshOwner);
-            } finally {
-                finalizeAndUnlock0(engine, stateStore, viewToken, viewState, true, null, fullRefreshOwner);
-            }
-            LOG.debug().$("skipping full refresh, materialized view is frozen read-only [view=").$(viewToken).I$();
-            return false;
-        }
         try (WalWriter walWriter = engine.getWalWriter(viewToken)) {
             final TableToken baseTableToken = verifyBaseTableToken(viewDefinition, viewState, walWriter);
             if (baseTableToken == null) {
@@ -2456,11 +2447,6 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                     while (true) {
                         // Just in case the view is being concurrently renamed.
                         viewToken = engine.getUpdatedTableToken(viewToken);
-                        if (engine.isTableFrozenReadOnly(viewToken)) {
-                            LOG.debug().$("skipping materialized view invalidation, view is frozen read-only [view=").$(viewToken).I$();
-                            viewState.clearPendingInvalidation(pendingMarker);
-                            return;
-                        }
                         try (WalWriter walWriter = engine.getWalWriter(viewToken)) {
                             final long invalidationTimestamp = microsecondClock.getTicks();
                             LOG.error().$("marking materialized view as invalid [view=").$(viewToken)

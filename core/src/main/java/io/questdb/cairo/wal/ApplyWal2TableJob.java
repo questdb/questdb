@@ -507,9 +507,6 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     WHILE_TRANSACTION_CURSOR:
                     while (!isTerminating && ((finishedAll = microClock.getTicks() <= timeLimit) || firstRun) && transactionLogCursor.hasNext()) {
                         firstRun = false;
-                        if (writer.isAdaptiveFormatUpgradeNeeded()) {
-                            writer.completeAdaptiveFormatUpgrade();
-                        }
                         final int walId = transactionLogCursor.getWalId();
                         final int segmentId = transactionLogCursor.getSegmentId();
                         final long segmentTxn = transactionLogCursor.getSegmentTxn();
@@ -563,18 +560,26 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                                 && alterOp.getRemoteSourceTxn() >= 0;
                                         if (hasRemoteAlter) {
                                             final AlterOperation alterOp = (AlterOperation) metadataChangeOp;
-                                            writer.stageRemoteSourceTxnCommit(
+                                            final long srcEpoch = alterOp.getRemoteSourceEpoch();
+                                            final long srcTxn = alterOp.getRemoteSourceTxn();
+                                            writer.stagePreTxnCommitAction(
                                                     seqTxn,
-                                                    alterOp.getRemoteSourceEpoch(),
-                                                    alterOp.getRemoteSourceTxn(),
-                                                    Numbers.LONG_NULL
+                                                    (tok, committedSeqTxn, targetSeqTxn, commitMode) -> engine.getTableDefinitionExtension().onBeforeRemoteSourceTxnCommit(
+                                                            tok,
+                                                            committedSeqTxn,
+                                                            targetSeqTxn,
+                                                            srcEpoch,
+                                                            srcTxn,
+                                                            Numbers.LONG_NULL,
+                                                            commitMode
+                                                    )
                                             );
                                         }
                                         try {
                                             metadataChangeOp.apply(writer, true);
                                         } finally {
                                             if (hasRemoteAlter) {
-                                                writer.clearPendingRemoteCommit();
+                                                writer.clearPendingPreTxnCommitAction();
                                             }
                                         }
                                         final String matViewInvalidationReason = metadataChangeOp.matViewInvalidationReason();
@@ -962,9 +967,6 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 walTelemetryFacade.store(WAL_TXN_APPLY_START, tableToken, walId, seqTxn, -1L, -1L, start - commitTimestamp, txnDetails.getMinTimestamp(seqTxn), txnDetails.getMaxTimestamp(seqTxn));
                 boolean skipped = false;
                 if (isDuplicateRemoteTxn) {
-                    if (writer.hasWalLag()) {
-                        writer.commitWalLag(pressureControl);
-                    }
                     skipped = writer.trySkipWalTransactions(seqTxn, 1);
                     assert skipped;
                 } else {

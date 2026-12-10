@@ -609,7 +609,6 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         }
         final long newSegmentRowCount = segmentRowCount + rowCount;
         final long lastExpectedRow = newSegmentRowCount - 1;
-        boolean needsBackfill = false;
 
         // Pass 1: validate every active column before mutating any column buffer or writer state.
         for (int i = 0; i < columnCount; i++) {
@@ -659,7 +658,6 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                                 .put(']');
                     }
                 }
-                needsBackfill = true;
                 continue;
             }
             throw CairoException.nonCritical()
@@ -671,52 +669,21 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                     .put(']');
         }
 
-        // Pass 2: backfill omitted active columns and mark every active column written through lastExpectedRow.
-        if (needsBackfill) {
-            for (int i = 0; i < columnCount; i++) {
-                final int colType = metadata.getColumnType(i);
-                if (colType <= 0) {
-                    continue;
-                }
-                final boolean writtenDirectly;
-                if (ColumnType.isVarSize(colType)) {
-                    writtenDirectly = getAuxColumn(i).getAppendOffset() == ColumnType.getDriver(colType).getAuxVectorSize(newSegmentRowCount);
-                } else {
-                    writtenDirectly = getDataColumn(i).getAppendOffset() == (newSegmentRowCount << ColumnType.getWalDataColumnShl(colType, i == timestampIndex));
-                }
-                if (!writtenDirectly) {
-                    final Runnable nullSetter = nullSetters.getQuick(i);
-                    for (long r = 0; r < rowCount; r++) {
-                        nullSetter.run();
-                    }
-                }
+        // Pass 2: mark columns that were written directly; finishColumnarWrite() backfills the rest
+        // and updates transaction timestamps and segmentRowCount.
+        for (int i = 0; i < columnCount; i++) {
+            final int colType = metadata.getColumnType(i);
+            if (colType <= 0) {
+                continue;
+            }
+            final boolean writtenDirectly = ColumnType.isVarSize(colType)
+                    ? getAuxColumn(i).getAppendOffset() == ColumnType.getDriver(colType).getAuxVectorSize(newSegmentRowCount)
+                    : getDataColumn(i).getAppendOffset() == (newSegmentRowCount << ColumnType.getWalDataColumnShl(colType, i == timestampIndex));
+            if (writtenDirectly) {
                 rowValueIsNotNull.setQuick(i, lastExpectedRow);
             }
-        } else {
-            for (int i = 0; i < columnCount; i++) {
-                if (metadata.getColumnType(i) > 0) {
-                    rowValueIsNotNull.setQuick(i, lastExpectedRow);
-                }
-            }
         }
-
-        if (!inTransaction()) {
-            txnMinTimestamp = minTimestamp;
-            txnMaxTimestamp = maxTimestamp;
-            txnOutOfOrder = outOfOrder;
-        } else {
-            if (minTimestamp < txnMaxTimestamp) {
-                txnOutOfOrder = true;
-            }
-            if (minTimestamp < txnMinTimestamp) {
-                txnMinTimestamp = minTimestamp;
-            }
-            if (maxTimestamp > txnMaxTimestamp) {
-                txnMaxTimestamp = maxTimestamp;
-            }
-            txnOutOfOrder |= outOfOrder;
-        }
-        segmentRowCount = newSegmentRowCount;
+        finishColumnarWrite(rowCount, minTimestamp, maxTimestamp, outOfOrder);
         isRemoteColumnarDirty = false;
     }
 
@@ -730,13 +697,6 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     public MemoryMA getColumnSecondaryMemory(int columnIndex) {
         rollSegmentIfNeeded();
         final MemoryMA mem = getAuxColumn(columnIndex);
-        isRemoteColumnarDirty = true;
-        return mem;
-    }
-
-    public MemoryMA getDesignatedTimestampMemory() {
-        rollSegmentIfNeeded();
-        final MemoryMA mem = getDataColumn(timestampIndex);
         isRemoteColumnarDirty = true;
         return mem;
     }
@@ -3573,13 +3533,16 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     /**
      * Finishes a columnar write operation. Package-private for columnar appender.
      */
-    void finishColumnarWrite(int rowCount, long minTimestamp, long maxTimestamp, boolean outOfOrder) {
+    void finishColumnarWrite(long rowCount, long minTimestamp, long maxTimestamp, boolean outOfOrder) {
+        if (rowCount == 0) {
+            return;
+        }
         // Fill in nulls for any columns that weren't written
-        long lastExpectedRow = segmentRowCount + rowCount - 1;
+        final long lastExpectedRow = segmentRowCount + rowCount - 1;
         for (int i = 0; i < columnCount; i++) {
-            long lastWrittenRow = rowValueIsNotNull.getQuick(i);
+            final long lastWrittenRow = rowValueIsNotNull.getQuick(i);
             if (lastWrittenRow < lastExpectedRow) {
-                if (rowCount > 0 && i == timestampIndex) {
+                if (i == timestampIndex) {
                     throw CairoException.nonCritical()
                             .put("columnar write did not write designated timestamp column [table=")
                             .put(tableToken.getTableName())
@@ -3587,26 +3550,31 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                             .put(']');
                 }
                 // Calculate how many nulls are needed
-                long nullsNeeded = lastExpectedRow - Math.max(lastWrittenRow, segmentRowCount - 1);
-                Runnable nullSetter = nullSetters.getQuick(i);
+                final long nullsNeeded = lastExpectedRow - Math.max(lastWrittenRow, segmentRowCount - 1);
+                final Runnable nullSetter = nullSetters.getQuick(i);
                 for (long r = 0; r < nullsNeeded; r++) {
                     nullSetter.run();
                 }
+                rowValueIsNotNull.setQuick(i, lastExpectedRow);
             }
         }
 
-        if (rowCount > 0 && txnMaxTimestamp != -1 && minTimestamp < txnMaxTimestamp) {
-            txnOutOfOrder = true;
-        }
-
-        // Update min/max timestamps
-        if (minTimestamp < txnMinTimestamp) {
+        if (!inTransaction()) {
             txnMinTimestamp = minTimestamp;
-        }
-        if (maxTimestamp > txnMaxTimestamp) {
             txnMaxTimestamp = maxTimestamp;
+            txnOutOfOrder = outOfOrder;
+        } else {
+            if (minTimestamp < txnMaxTimestamp) {
+                txnOutOfOrder = true;
+            }
+            if (minTimestamp < txnMinTimestamp) {
+                txnMinTimestamp = minTimestamp;
+            }
+            if (maxTimestamp > txnMaxTimestamp) {
+                txnMaxTimestamp = maxTimestamp;
+            }
+            txnOutOfOrder |= outOfOrder;
         }
-        txnOutOfOrder |= outOfOrder;
 
         // Update row count
         segmentRowCount += rowCount;

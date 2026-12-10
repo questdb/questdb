@@ -1903,7 +1903,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
             }
 
             if (isNormalPath) {
-                state.processPreparedMessage(seq);
+                state.processPreparedMessage();
 
                 if (state.isOk() && !deferCommit) {
                     // Capture BEFORE commit(): a successful commitAll() clears the
@@ -1916,7 +1916,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
                     // a frame commits through commit(), which clears the rowless
                     // marker, and never opens a commit batch.
                     closesDeferredGroup = state.hasUncommittedDeferredRows() || state.hasWithheldRowlessDeferredFrame();
-                    state.commit(seq);
+                    state.commit();
                 }
                 if (state.isOk() && deferCommit) {
                     // Capture BEFORE the refresh below, for the same reason the
@@ -1924,7 +1924,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
                     // frames are still withheld, an ack that finally covers them
                     // must flush eagerly rather than wait for unrelated traffic.
                     closesDeferredGroup = state.hasUncommittedDeferredRows();
-                    state.commitIfMaxUncommittedRowsReached(seq);
+                    state.commitIfMaxUncommittedRowsReached();
                     if (state.isOk()) {
                         // The force-commit above fires per-table at the
                         // max-uncommitted-rows cap, so it may have covered

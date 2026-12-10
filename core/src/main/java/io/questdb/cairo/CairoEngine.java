@@ -1388,9 +1388,9 @@ public class CairoEngine implements Closeable, WriterSource {
 
     /**
      * Refuses {@code ALTER TABLE ... RESUME WAL}, with or without {@code FROM TXN}, on a table that
-     * cannot go on applying its WAL, whatever the client is authorized to do. Overridden by Enterprise
-     * for a remote table, whose source must still let it follow; the check may read beyond this node,
-     * so a statement that is only validated does not consult it.
+     * cannot go on applying its WAL, whatever the client is authorized to do. Subclasses may override
+     * this hook; the check may read beyond this node, so a statement that is only validated does not
+     * consult it.
      */
     public void checkTableResumable(TableToken tableToken, int tableNamePosition) {
     }
@@ -2938,13 +2938,6 @@ public class CairoEngine implements Closeable, WriterSource {
         return tableNameRegistry.getTableTokenByDirName(dirName);
     }
 
-    /**
-     * The token of a live table with this table id, or null. See {@link TableNameRegistry#getTableTokenByTableId(int)}.
-     */
-    public @Nullable TableToken getTableTokenByTableId(int tableId) {
-        return tableNameRegistry.getTableTokenByTableId(tableId);
-    }
-
     public int getTableTokenCount(boolean includeDropped) {
         return tableNameRegistry.getTableTokenCount(includeDropped);
     }
@@ -3485,9 +3478,7 @@ public class CairoEngine implements Closeable, WriterSource {
     /**
      * Whether a {@code DROP TABLE} or {@code DROP MATERIALIZED VIEW} of the table or materialized view of this name
      * drops only this node's copy, which a read-only node then accepts: {@link io.questdb.griffin.ReadOnlyStatementGate}
-     * lets it through, and the edition's drop path takes it. Only consulted while {@link #isReadOnlyMode()} is true.
-     * The base engine has no such table; Enterprise lets a replica drop its copy of a table or materialized view that
-     * no longer replicates.
+     * lets it through, and the subclass drop path takes it. Only consulted while {@link #isReadOnlyMode()} is true.
      */
     public boolean isLocalTableDrop(CharSequence tableName) {
         return false;
@@ -3551,9 +3542,8 @@ public class CairoEngine implements Closeable, WriterSource {
 
     /**
      * Reports whether the given table or materialized view is frozen read-only on this node.
-     * The OSS base engine always returns {@code false}; Enterprise overrides this for tables
-     * and materialized views that became frozen read-only after leaving {@code default}
-     * replication under a prior ownership generation. Background maintenance jobs (materialized
+     * The base engine always returns {@code false}; subclasses may override this for tables and
+     * materialized views that are frozen read-only. Background maintenance jobs (materialized
      * view refresh/invalidation, timers, and WAL purge retention) skip frozen views rather than
      * failing writes or pinning base-table WAL segments.
      */
@@ -4141,8 +4131,8 @@ public class CairoEngine implements Closeable, WriterSource {
 
     /**
      * {@link #rename} without the read-only client gate, as {@link #getWalWriterUnsafe} is to {@link #getWalWriter}:
-     * for engine-internal renames that legitimately run on a read-only node, such as a replica's table that follows
-     * a rename its replication does not carry. Callers are responsible for the read-only/role gating themselves.
+     * for engine-internal renames that legitimately run on a read-only node. Callers are responsible for read-only
+     * and role gating themselves.
      */
     public TableToken renameUnsafe(
             SecurityContext securityContext,
@@ -4153,6 +4143,114 @@ public class CairoEngine implements Closeable, WriterSource {
             CharSequence toTableName
     ) {
         return rename(securityContext, fromPath, memory, fromTableName, toPath, toTableName, true);
+    }
+
+    private TableToken rename(
+            SecurityContext securityContext,
+            Path fromPath,
+            MemoryMARW memory,
+            CharSequence fromTableName,
+            Path toPath,
+            CharSequence toTableName,
+            boolean unsafe
+    ) {
+        validNameOrThrow(fromTableName);
+        validNameOrThrow(toTableName);
+
+        final TableToken fromTableToken = verifyTableName(fromTableName);
+        // a table the principal may not see fails exactly like a missing one does in verifyTableName()
+        if (!securityContext.isTableVisible(fromTableToken)) {
+            throw CairoException.tableDoesNotExist(fromTableName);
+        }
+        if (Chars.equalsIgnoreCaseNc(fromTableName, toTableName)) {
+            return fromTableToken;
+        }
+
+        securityContext.authorizeTableRename(fromTableToken);
+        TableToken toTableToken;
+        if (fromTableToken != null) {
+            if (fromTableToken.isWal()) {
+                String toTableNameStr = Chars.toString(toTableName);
+                toTableToken = tableNameRegistry.addTableAlias(toTableNameStr, fromTableToken);
+                if (toTableToken != null) {
+                    boolean renamed = false;
+                    try {
+                        try (WalWriter walWriter = unsafe ? getWalWriterUnsafe(fromTableToken) : getWalWriter(fromTableToken)) {
+                            long seqTxn = walWriter.renameTable(fromTableName, toTableNameStr, securityContext);
+                            LOG.info().$("renaming table [from='").$safe(fromTableName)
+                                    .$("', to='").$safe(toTableName)
+                                    .$("', wal=").$(walWriter.getWalId())
+                                    .$("', seqTxn=").$(seqTxn)
+                                    .I$();
+                            renamed = true;
+                        }
+                        TableUtils.overwriteTableNameFile(
+                                fromPath.of(configuration.getDbRoot()).concat(toTableToken),
+                                memory,
+                                configuration.getFilesFacade(),
+                                toTableToken.getTableName()
+                        );
+                    } finally {
+                        if (renamed) {
+                            tableNameRegistry.rename(fromTableToken, toTableToken);
+                            if (toTableToken.isMatView()) {
+                                dependentViewGraph.updateToken(toTableToken);
+                            }
+                            if (fromTableToken.isWal()) {
+                                matViewStateStore.enqueueInvalidateDependentViews(fromTableToken, "table rename operation");
+                            }
+                            invalidateLiveViewsForBaseTable(fromTableToken, "base table rename");
+                        } else {
+                            LOG.info()
+                                    .$("failed to rename table [from=").$safe(fromTableName)
+                                    .$(", to=").$safe(toTableName)
+                                    .I$();
+                            tableNameRegistry.removeAlias(toTableToken);
+                        }
+                    }
+                } else {
+                    throw CairoException.nonCritical()
+                            .put("cannot rename table, new name is already in use [table=").put(fromTableName)
+                            .put(", toTableName=").put(toTableName)
+                            .put(']');
+                }
+            } else {
+                String lockedReason = lockAllAfterViewCompiles(fromTableToken, "renameTable");
+                if (lockedReason == null) {
+                    try {
+                        // No readers exist for the table, no checkpoint
+                        // it is ok to remove the scoreboard in case it's in memory implementation
+                        scoreboardPool.remove(fromTableToken);
+                        toTableToken = rename0(fromPath, fromTableToken, toPath, toTableName);
+                        TableUtils.overwriteTableNameFile(
+                                fromPath.of(configuration.getDbRoot()).concat(toTableToken),
+                                memory,
+                                configuration.getFilesFacade(),
+                                toTableToken.getTableName()
+                        );
+                    } finally {
+                        unlock(securityContext, fromTableToken, null, false);
+                    }
+                    tableNameRegistry.dropTable(fromTableToken);
+                } else {
+                    LOG.error()
+                            .$("could not lock and rename [from=").$safe(fromTableName)
+                            .$("', to=").$safe(toTableName)
+                            .$("', reason=").$(lockedReason)
+                            .I$();
+                    throw EntryUnavailableException.instance(lockedReason);
+                }
+            }
+
+            enqueueCompileView(fromTableToken);
+            enqueueCompileView(toTableToken);
+            getDdlListener(fromTableToken).onTableRenamed(fromTableToken, toTableToken);
+
+            return toTableToken;
+        } else {
+            LOG.error().$("cannot rename, table does not exist [table=").$safe(fromTableName).I$();
+            throw CairoException.nonCritical().put("cannot rename, table does not exist [table=").put(fromTableName).put(']');
+        }
     }
 
     public void replaceViewDefinition(
@@ -5994,113 +6092,6 @@ public class CairoEngine implements Closeable, WriterSource {
         }
     }
 
-    private TableToken rename(
-            SecurityContext securityContext,
-            Path fromPath,
-            MemoryMARW memory,
-            CharSequence fromTableName,
-            Path toPath,
-            CharSequence toTableName,
-            boolean unsafe
-    ) {
-        validNameOrThrow(fromTableName);
-        validNameOrThrow(toTableName);
-
-        final TableToken fromTableToken = verifyTableName(fromTableName);
-        // a table the principal may not see fails exactly like a missing one does in verifyTableName()
-        if (!securityContext.isTableVisible(fromTableToken)) {
-            throw CairoException.tableDoesNotExist(fromTableName);
-        }
-        if (Chars.equalsIgnoreCaseNc(fromTableName, toTableName)) {
-            return fromTableToken;
-        }
-
-        securityContext.authorizeTableRename(fromTableToken);
-        TableToken toTableToken;
-        if (fromTableToken != null) {
-            if (fromTableToken.isWal()) {
-                String toTableNameStr = Chars.toString(toTableName);
-                toTableToken = tableNameRegistry.addTableAlias(toTableNameStr, fromTableToken);
-                if (toTableToken != null) {
-                    boolean renamed = false;
-                    try {
-                        try (WalWriter walWriter = unsafe ? getWalWriterUnsafe(fromTableToken) : getWalWriter(fromTableToken)) {
-                            long seqTxn = walWriter.renameTable(fromTableName, toTableNameStr, securityContext);
-                            LOG.info().$("renaming table [from='").$safe(fromTableName)
-                                    .$("', to='").$safe(toTableName)
-                                    .$("', wal=").$(walWriter.getWalId())
-                                    .$("', seqTxn=").$(seqTxn)
-                                    .I$();
-                            renamed = true;
-                        }
-                        TableUtils.overwriteTableNameFile(
-                                fromPath.of(configuration.getDbRoot()).concat(toTableToken),
-                                memory,
-                                configuration.getFilesFacade(),
-                                toTableToken.getTableName()
-                        );
-                    } finally {
-                        if (renamed) {
-                            tableNameRegistry.rename(fromTableToken, toTableToken);
-                            if (toTableToken.isMatView()) {
-                                dependentViewGraph.updateToken(toTableToken);
-                            }
-                            if (fromTableToken.isWal()) {
-                                matViewStateStore.enqueueInvalidateDependentViews(fromTableToken, "table rename operation");
-                            }
-                            invalidateLiveViewsForBaseTable(fromTableToken, "base table rename");
-                        } else {
-                            LOG.info()
-                                    .$("failed to rename table [from=").$safe(fromTableName)
-                                    .$(", to=").$safe(toTableName)
-                                    .I$();
-                            tableNameRegistry.removeAlias(toTableToken);
-                        }
-                    }
-                } else {
-                    throw CairoException.nonCritical()
-                            .put("cannot rename table, new name is already in use [table=").put(fromTableName)
-                            .put(", toTableName=").put(toTableName)
-                            .put(']');
-                }
-            } else {
-                String lockedReason = lockAllAfterViewCompiles(fromTableToken, "renameTable");
-                if (lockedReason == null) {
-                    try {
-                        // No readers exist for the table, no checkpoint
-                        // it is ok to remove the scoreboard in case it's in memory implementation
-                        scoreboardPool.remove(fromTableToken);
-                        toTableToken = rename0(fromPath, fromTableToken, toPath, toTableName);
-                        TableUtils.overwriteTableNameFile(
-                                fromPath.of(configuration.getDbRoot()).concat(toTableToken),
-                                memory,
-                                configuration.getFilesFacade(),
-                                toTableToken.getTableName()
-                        );
-                    } finally {
-                        unlockTableUnsafe(fromTableToken, null, false);
-                    }
-                } else {
-                    LOG.error()
-                            .$("could not lock and rename [from=").$safe(fromTableName)
-                            .$("', to=").$safe(toTableName)
-                            .$("', reason=").$(lockedReason)
-                            .I$();
-                    throw EntryUnavailableException.instance(lockedReason);
-                }
-            }
-
-            enqueueCompileView(fromTableToken);
-            enqueueCompileView(toTableToken);
-            getDdlListener(fromTableToken).onTableRenamed(fromTableToken, toTableToken);
-
-            return toTableToken;
-        } else {
-            LOG.error().$("cannot rename, table does not exist [table=").$safe(fromTableName).I$();
-            throw CairoException.nonCritical().put("cannot rename, table does not exist [table=").put(fromTableName).put(']');
-        }
-    }
-
     private TableToken rename0(Path fromPath, TableToken fromTableToken, Path toPath, CharSequence toTableName) {
 
         // !!! we do not care what is inside the path1 & path2, we will reset them anyway
@@ -6138,7 +6129,7 @@ public class CairoEngine implements Closeable, WriterSource {
                         .put("', to='").put(toPath)
                         .put(']');
             }
-            tableNameRegistry.rename(fromTableToken, toTableToken);
+            tableNameRegistry.registerName(toTableToken);
             return toTableToken;
         } finally {
             tableNameRegistry.unlockTableName(toTableToken);
@@ -6467,8 +6458,7 @@ public class CairoEngine implements Closeable, WriterSource {
 
     /**
      * The id of the table, view, materialized view or live view that {@code struct} describes, taken when it
-     * is created. Enterprise overrides it to number the tables that never leave the node apart from the
-     * replicated ones.
+     * is created. Subclasses may override this hook to allocate IDs from separate ranges.
      */
     protected int nextTableId(TableStructure struct) {
         return getNextTableId();

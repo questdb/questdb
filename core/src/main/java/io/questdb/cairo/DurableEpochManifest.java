@@ -37,14 +37,14 @@ import org.jetbrains.annotations.Nullable;
 /**
  * One save point generation of one table, in one file: a {@link #FILE_SIZE}-byte header, then byte copies
  * (sections) of the live {@code _txn}, {@code _cv} and {@code _meta}, in that order, optionally followed (in
- * {@link #FORMAT_VERSION_V4}) by a checksummed extension section carrying adaptive-tracked definition files
- * (each recorded as present bytes or absent). The header binds the sections to one table and cut and carries
- * the size and checksum of each, so every reader rejects a file whose sections did not all land. A table has
- * two generations, {@code 0} and {@code 1}. The table stands on one of them, the current save point: the
- * generation recovery selected, or the one its writer last published, which the table's {@code SeqTxnTracker}
- * records with the save point's pin; without a pin it is the valid generation with the higher
- * (seqTxn, txn, formatVersion). A new save point is always written into the other generation. The header is
- * written last, once the sections and the file's name are durable, so its fsync publishes the generation.
+ * {@link #FORMAT_VERSION_V4}) by a checksummed extension section carrying adaptive-tracked definition files.
+ * The header binds the sections to one table and cut and carries the size and checksum of each, so every reader
+ * rejects a file whose sections did not all land. A table has two generations, {@code 0} and {@code 1}. The
+ * table stands on one of them, the current save point: the generation recovery selected, or the one its writer
+ * last published, which the table's {@code SeqTxnTracker} records with the save point's pin; without a pin it
+ * is the valid generation with the higher (seqTxn, txn). A new save point is always written into the other
+ * generation. The header is written last, once the sections and the file's name are durable, so its fsync
+ * publishes the generation.
  */
 public final class DurableEpochManifest {
     public static final String FILE_NAME = "_epoch.manifest";
@@ -111,35 +111,8 @@ public final class DurableEpochManifest {
     }
 
     /**
-     * Whether at least one header-valid save point generation exists on disk and every valid generation carries
-     * at least the format version that {@code extension} requires for {@code tablePath}
-     * ({@link #FORMAT_VERSION_V4} when an adaptive-tracked definition file exists in {@code tablePath},
-     * {@link #FORMAT_VERSION_V3} otherwise). Leaves the path at {@code rootLen}.
-     */
-    public static boolean hasCurrentFormatCandidate(
-            FilesFacade ff,
-            Path tablePath,
-            int rootLen,
-            int tableId,
-            @Nullable TableDefinitionExtension extension
-    ) {
-        final int requiredVersion = requiredFormatVersion(ff, tablePath, rootLen, extension);
-        final Candidate[] candidates = loadCandidates(ff, tablePath, rootLen, tableId);
-        if (candidates.length == 0) {
-            return false;
-        }
-        for (int i = 0; i < candidates.length; i++) {
-            if (candidates[i].formatVersion < requiredVersion) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    /**
-     * The generations whose header is valid, the current one (the higher seqTxn, then txn, then formatVersion)
-     * first. Reads only the headers; {@link #validateSections} checks the rest. A {@code tableId} of {@code -1}
-     * accepts any table.
+     * The generations whose header is valid, the current one (the higher seqTxn, then txn) first. Reads only the
+     * headers; {@link #validateSections} checks the rest. A {@code tableId} of {@code -1} accepts any table.
      */
     public static Candidate[] loadCandidates(FilesFacade ff, Path tablePath, int rootLen, int tableId) {
         final long scratch = Unsafe.malloc(FILE_SIZE, MemoryTag.NATIVE_DEFAULT);
@@ -158,9 +131,7 @@ public final class DurableEpochManifest {
                     if (current == null) {
                         current = candidate;
                     } else if (candidate.epochSeqTxn > current.epochSeqTxn
-                            || (candidate.epochSeqTxn == current.epochSeqTxn
-                            && (candidate.epochTxn > current.epochTxn
-                            || (candidate.epochTxn == current.epochTxn && candidate.formatVersion > current.formatVersion)))) {
+                            || (candidate.epochSeqTxn == current.epochSeqTxn && candidate.epochTxn > current.epochTxn)) {
                         other = current;
                         current = candidate;
                     } else {
@@ -237,15 +208,6 @@ public final class DurableEpochManifest {
             CairoConfiguration configuration,
             TableToken tableToken,
             int timestampType,
-            int partitionBy
-    ) {
-        publishBaseline(configuration, tableToken, null, timestampType, partitionBy, TableDefinitionExtension.NONE);
-    }
-
-    public static void publishInitial(
-            CairoConfiguration configuration,
-            TableToken tableToken,
-            int timestampType,
             int partitionBy,
             @Nullable TableDefinitionExtension extension
     ) {
@@ -266,37 +228,10 @@ public final class DurableEpochManifest {
             TableToken tableToken,
             Path tableDirPath,
             int timestampType,
-            int partitionBy
-    ) {
-        return publishBaseline(configuration, tableToken, tableDirPath, timestampType, partitionBy, TableDefinitionExtension.NONE);
-    }
-
-    public static long publishInitialAt(
-            CairoConfiguration configuration,
-            TableToken tableToken,
-            Path tableDirPath,
-            int timestampType,
             int partitionBy,
             @Nullable TableDefinitionExtension extension
     ) {
         return publishBaseline(configuration, tableToken, tableDirPath, timestampType, partitionBy, extension);
-    }
-
-    /**
-     * Format version required for {@code tablePath}: {@link #FORMAT_VERSION_V4} when at least one
-     * adaptive-tracked definition file named by {@code extension} exists in {@code tablePath}, and
-     * {@link #FORMAT_VERSION_V3} otherwise so tables without such files remain byte-exact v3 and
-     * rollback-compatible with v3 releases. Leaves {@code tablePath} at {@code rootLen}.
-     */
-    public static int requiredFormatVersion(
-            FilesFacade ff,
-            Path tablePath,
-            int rootLen,
-            @Nullable TableDefinitionExtension extension
-    ) {
-        return hasAdaptiveSnapshotFiles(ff, tablePath, rootLen, extension)
-                ? FORMAT_VERSION_V4
-                : FORMAT_VERSION_V3;
     }
 
     private static long publishBaseline(
@@ -565,20 +500,6 @@ public final class DurableEpochManifest {
             long seqTxn,
             long txn,
             long columnVersion,
-            long metadataVersion
-    ) {
-        write(configuration, tableToken, tablePath, rootLen, generation, seqTxn, txn, columnVersion, metadataVersion, TableDefinitionExtension.NONE);
-    }
-
-    public static void write(
-            CairoConfiguration configuration,
-            TableToken tableToken,
-            Path tablePath,
-            int rootLen,
-            int generation,
-            long seqTxn,
-            long txn,
-            long columnVersion,
             long metadataVersion,
             @Nullable TableDefinitionExtension extension
     ) {
@@ -609,15 +530,10 @@ public final class DurableEpochManifest {
             offset = writeSection(ff, tablePath, rootLen, TableUtils.TXN_FILE_NAME, fd, offset, header, OFFSET_TXN_SIZE);
             offset = writeSection(ff, tablePath, rootLen, TableUtils.COLUMN_VERSION_FILE_NAME, fd, offset, header, OFFSET_CV_SIZE);
             offset = writeSection(ff, tablePath, rootLen, TableUtils.META_FILE_NAME, fd, offset, header, OFFSET_META_SIZE);
-            final int formatVersion;
-            final int extSize;
-            if (requiredFormatVersion(ff, tablePath, rootLen, ext) == FORMAT_VERSION_V4) {
-                extSize = writeExtensionSection(ff, tablePath, rootLen, extFiles, fd, offset);
-                formatVersion = FORMAT_VERSION_V4;
-            } else {
-                extSize = 0;
-                formatVersion = FORMAT_VERSION_V3;
-            }
+            final int extSize = hasAdaptiveSnapshotFiles(ff, tablePath, rootLen, ext)
+                    ? writeExtensionSection(ff, tablePath, rootLen, extFiles, fd, offset)
+                    : 0;
+            final int formatVersion = extSize > 0 ? FORMAT_VERSION_V4 : FORMAT_VERSION_V3;
             ff.fsync(fd);
             if (!nameDurable) {
                 fsyncDirectory(configuration, tablePath, rootLen);
@@ -923,17 +839,10 @@ public final class DurableEpochManifest {
                 pos += nameLen;
                 final long dataSize = Unsafe.getUnsafe().getLong(extBaseAddr + pos);
                 pos += Long.BYTES;
-                if (dataSize < 0) {
-                    if (ff.exists(tablePath.trimTo(rootLen).concat(nameSink).$())) {
-                        return true;
-                    }
-                    tablePath.trimTo(rootLen);
-                } else {
-                    if (!liveFileEquals(ff, tablePath, rootLen, nameSink, extBaseAddr + pos, dataSize)) {
-                        return true;
-                    }
-                    pos += dataSize;
+                if (!liveFileEquals(ff, tablePath, rootLen, nameSink, extBaseAddr + pos, dataSize)) {
+                    return true;
                 }
+                pos += dataSize;
             }
             assert pos == extSize - EXT_TRAILER_SIZE;
             return false;
@@ -1122,23 +1031,10 @@ public final class DurableEpochManifest {
                 pos += nameLen;
                 final long dataSize = Unsafe.getUnsafe().getLong(extBaseAddr + pos);
                 pos += Long.BYTES;
-                if (dataSize < 0) {
-                    tablePath.trimTo(rootLen).concat(nameSink);
-                    if (ff.exists(tablePath.$()) && !ff.removeQuiet(tablePath.$())) {
-                        final int removeErrno = ff.errno();
-                        if (ff.exists(tablePath.$())) {
-                            throw CairoException.critical(removeErrno)
-                                    .put("adaptive epoch roll-forward could not remove [table=")
-                                    .put(tableToken.getTableName()).put(", path=").put(tablePath).put(']');
-                        }
-                    }
-                    tablePath.trimTo(rootLen);
-                } else {
-                    if (!liveFileEquals(ff, tablePath, rootLen, nameSink, extBaseAddr + pos, dataSize)) {
-                        restoreSection(configuration, tableToken, tablePath, rootLen, nameSink, manifestFd, extFileOffset + pos, dataSize);
-                    }
-                    pos += dataSize;
+                if (!liveFileEquals(ff, tablePath, rootLen, nameSink, extBaseAddr + pos, dataSize)) {
+                    restoreSection(configuration, tableToken, tablePath, rootLen, nameSink, manifestFd, extFileOffset + pos, dataSize);
                 }
+                pos += dataSize;
             }
             assert pos == extSize - EXT_TRAILER_SIZE;
         } finally {
@@ -1330,12 +1226,10 @@ public final class DurableEpochManifest {
             pos += nameLen;
             final long dataSize = Unsafe.getUnsafe().getLong(baseAddr + pos);
             pos += Long.BYTES;
-            if (dataSize < -1L || (dataSize > 0 && dataSize > payloadLen - pos)) {
+            if (dataSize < 0L || dataSize > payloadLen - pos) {
                 return false;
             }
-            if (dataSize > 0) {
-                pos += dataSize;
-            }
+            pos += dataSize;
         }
         return pos == payloadLen;
     }
@@ -1350,6 +1244,7 @@ public final class DurableEpochManifest {
     ) {
         final int count = extFiles.size();
         final long[] sizes = new long[count];
+        int presentCount = 0;
         long totalLen = Integer.BYTES + EXT_TRAILER_SIZE;
         try {
             for (int i = 0; i < count; i++) {
@@ -1359,32 +1254,39 @@ public final class DurableEpochManifest {
                     throw CairoException.critical(0).put("invalid adaptive extension file name [name=").put(name).put(']');
                 }
                 tablePath.trimTo(rootLen).concat(name);
-                final long size;
                 if (!ff.exists(tablePath.$())) {
-                    size = -1L;
-                } else {
-                    size = ff.length(tablePath.$());
-                    if (size < 0) {
-                        throw CairoException.critical(ff.errno())
-                                .put("could not stat adaptive extension file [path=").put(tablePath).put(']');
-                    }
+                    sizes[i] = -1L;
+                    continue;
+                }
+                final long size = ff.length(tablePath.$());
+                if (size < 0) {
+                    throw CairoException.critical(ff.errno())
+                            .put("could not stat adaptive extension file [path=").put(tablePath).put(']');
                 }
                 sizes[i] = size;
+                presentCount++;
                 if (size > Integer.MAX_VALUE) {
                     throw CairoException.critical(0).put("adaptive extension file exceeds maximum size [size=").put(size).put(']');
                 }
-                totalLen += Integer.BYTES + nameLen + Long.BYTES + Math.max(0L, size);
+                totalLen += Integer.BYTES + nameLen + Long.BYTES + size;
                 if (totalLen > Integer.MAX_VALUE) {
                     throw CairoException.critical(0).put("adaptive extension section exceeds maximum size [size=").put(totalLen).put(']');
                 }
+            }
+            if (presentCount == 0) {
+                return 0;
             }
             final int extSize = (int) totalLen;
             final long buf = Unsafe.malloc(extSize, MemoryTag.NATIVE_TABLE_WRITER);
             try {
                 long pos = 0;
-                Unsafe.getUnsafe().putInt(buf, count);
+                Unsafe.getUnsafe().putInt(buf, presentCount);
                 pos += Integer.BYTES;
                 for (int i = 0; i < count; i++) {
+                    final long size = sizes[i];
+                    if (size < 0) {
+                        continue;
+                    }
                     final String name = extFiles.getQuick(i);
                     final int nameLen = name.length();
                     Unsafe.getUnsafe().putInt(buf + pos, nameLen);
@@ -1397,7 +1299,6 @@ public final class DurableEpochManifest {
                         Unsafe.getUnsafe().putByte(buf + pos + c, (byte) ch);
                     }
                     pos += nameLen;
-                    final long size = sizes[i];
                     Unsafe.getUnsafe().putLong(buf + pos, size);
                     pos += Long.BYTES;
                     if (size > 0) {

@@ -442,6 +442,14 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         return freePooledTableNameFunctions(queryModelPool, failure);
     }
 
+    public static boolean isColumnConversionSupported(int fromType, int toType) {
+        final int fromTag = ColumnType.tagOf(fromType);
+        final int toTag = ColumnType.tagOf(toType);
+        return fromTag >= 0 && fromTag < ColumnType.NULL
+                && toTag >= 0 && toTag < ColumnType.NULL
+                && columnConversionSupport[fromTag][toTag];
+    }
+
     @TestOnly
     public static void removeExpiryRowOnlyFunctionForTesting(CharSequence name) {
         EXPIRY_ROW_ONLY_FUNCTIONS.remove(name);
@@ -7235,7 +7243,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     private boolean isCompatibleColumnTypeChange(int from, int to) {
-        return columnConversionSupport[ColumnType.tagOf(from)][ColumnType.tagOf(to)];
+        return isColumnConversionSupported(from, to);
     }
 
     private void lightlyValidateInsertModel(InsertModel model) throws SqlException {

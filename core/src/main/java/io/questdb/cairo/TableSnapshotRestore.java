@@ -125,10 +125,6 @@ public class TableSnapshotRestore implements QuietCloseable {
     private TxWriter txWriter;
     private final FindVisitor removePartitionDirsNotAttached = this::removePartitionDirsNotAttached;
 
-    public TableSnapshotRestore(CairoConfiguration configuration) {
-        this(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames());
-    }
-
     /**
      * @param definitionFileNames the names of the definition files the engine's extension keeps for a table,
      *                            see {@link TableDefinitionExtension#getDefinitionFileNames()}

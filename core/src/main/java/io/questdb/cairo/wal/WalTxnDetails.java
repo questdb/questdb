@@ -302,46 +302,11 @@ public class WalTxnDetails implements QuietCloseable {
      *                            only to appending data). Pass Long.MAX_VALUE when the last partition is parquet
      *                            to disable in-order optimization entirely and batch more aggressively.
      * @param isCommitDedupMode   true when the table applies the block with deduplication, which always sorts it
+     * @param budget              optional per-transaction budget; ends the block before the first transaction it rejects
+     * @param definitionExtension extension used to end the block at remote data epoch/order/duplicate boundaries
+     * @param tableToken          optional table token for extension boundary checks
+     * @param committedSeqTxn     table's currently committed seqTxn for duplicate checks
      * @return the number of transactions to apply in one go, e.g. the block size
-     */
-    public int calculateInsertTransactionBlock(
-            long seqTxn,
-            TableWriterPressureControl pressureControl,
-            long maxBlockRecordCount,
-            long inOrderMinTimestamp,
-            boolean isCommitDedupMode
-    ) {
-        return calculateInsertTransactionBlock(seqTxn, pressureControl, maxBlockRecordCount, inOrderMinTimestamp, isCommitDedupMode, null);
-    }
-
-    /**
-     * Same as {@link #calculateInsertTransactionBlock(long, TableWriterPressureControl, long, long, boolean)}, and also
-     * ends the block before the first transaction that {@code budget} rejects.
-     */
-    public int calculateInsertTransactionBlock(
-            long seqTxn,
-            TableWriterPressureControl pressureControl,
-            long maxBlockRecordCount,
-            long inOrderMinTimestamp,
-            boolean isCommitDedupMode,
-            @Nullable WalBlockBudget budget
-    ) {
-        return calculateInsertTransactionBlock(
-                seqTxn,
-                pressureControl,
-                maxBlockRecordCount,
-                inOrderMinTimestamp,
-                isCommitDedupMode,
-                budget,
-                TableDefinitionExtension.NONE,
-                null,
-                -1L
-        );
-    }
-
-    /**
-     * Same as {@link #calculateInsertTransactionBlock(long, TableWriterPressureControl, long, long, boolean, WalBlockBudget)},
-     * and also ends the block at remote data epoch/order/duplicate boundaries using {@code definitionExtension}.
      */
     public int calculateInsertTransactionBlock(
             long seqTxn,

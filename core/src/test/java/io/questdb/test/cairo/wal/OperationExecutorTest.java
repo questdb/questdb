@@ -24,15 +24,36 @@
 
 package io.questdb.test.cairo.wal;
 
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.wal.OperationExecutor;
+import io.questdb.cairo.wal.WalEventCursor;
+import io.questdb.cairo.wal.WalTxnTypeHandler;
+import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.SqlException;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
+import org.junit.BeforeClass;
 import org.junit.Test;
 
+import java.util.concurrent.atomic.AtomicReference;
+
 public class OperationExecutorTest extends AbstractCairoTest {
+    private static final byte TEST_EVENT_TYPE = 70;
+    private static final AtomicReference<WalTxnTypeHandler> HANDLER_REF = new AtomicReference<>();
+
+    @BeforeClass
+    public static void setUpStatic() throws Exception {
+        engineFactory = configuration -> new CairoEngine(configuration) {
+            @Override
+            public WalTxnTypeHandler getWalTxnTypeHandler() {
+                final WalTxnTypeHandler handler = HANDLER_REF.get();
+                return handler != null ? handler : super.getWalTxnTypeHandler();
+            }
+        };
+        AbstractCairoTest.setUpStatic();
+    }
 
     @Test
     public void testExecuteAlterNonRecoverableSqlExceptionDoesNotAdvanceCommittedSeqTxn() throws Exception {
@@ -42,24 +63,41 @@ public class OperationExecutorTest extends AbstractCairoTest {
             drainWalQueue();
 
             final TableToken token = engine.verifyTableName("t");
-            try (
-                    TableWriter writer = getWriter(token);
-                    OperationExecutor executor = new OperationExecutor(engine, 1)
-            ) {
-                final long committedBefore = writer.getCommittedSeqTxn();
-                final long nextSeqTxn = committedBefore + 1;
+            final AtomicReference<Throwable> failure = new AtomicReference<>();
+            final AtomicReference<Boolean> ran = new AtomicReference<>(false);
+            HANDLER_REF.set((walTxnType, writer, cursor, seqTxn, operationExecutor) -> {
                 try {
-                    executor.executeAlter(writer, "ALTER TABLE t SET PARAM maxUncommittedRows = -1", nextSeqTxn);
-                    Assert.fail("expected non-recoverable SqlException");
-                } catch (SqlException ex) {
-                    Assert.assertFalse("expected non-WAL-recoverable SqlException", ex.isWalRecoverable());
+                    Assert.assertNotNull("ApplyWal2TableJob must pass OperationExecutor", operationExecutor);
+                    final long committedBefore = writer.getCommittedSeqTxn();
+                    try {
+                        operationExecutor.executeAlter(writer, "ALTER TABLE t SET PARAM maxUncommittedRows = -1", seqTxn);
+                        Assert.fail("expected non-recoverable SqlException");
+                    } catch (SqlException ex) {
+                        Assert.assertFalse("expected non-WAL-recoverable SqlException", ex.isWalRecoverable());
+                    }
+                    Assert.assertEquals(
+                            "non-recoverable SqlException must not advance committedSeqTxn",
+                            committedBefore,
+                            writer.getCommittedSeqTxn()
+                    );
+                    ran.set(true);
+                } catch (Throwable th) {
+                    failure.set(th);
                 }
-                Assert.assertEquals(
-                        "non-recoverable SqlException must not advance committedSeqTxn",
-                        committedBefore,
-                        writer.getCommittedSeqTxn()
-                );
+                return 0;
+            });
+            try {
+                try (WalWriter w = engine.getWalWriter(token)) {
+                    w.appendCustomEvent(TEST_EVENT_TYPE, mem -> mem.putLong(1L));
+                }
+                drainWalQueue();
+            } finally {
+                HANDLER_REF.set(null);
             }
+            if (failure.get() != null) {
+                throw new AssertionError(failure.get());
+            }
+            Assert.assertTrue("custom WAL event handler must have executed", ran.get());
         });
     }
 
@@ -71,24 +109,40 @@ public class OperationExecutorTest extends AbstractCairoTest {
             drainWalQueue();
 
             final TableToken token = engine.verifyTableName("t");
-            try (
-                    TableWriter writer = getWriter(token);
-                    OperationExecutor executor = new OperationExecutor(engine, 1)
-            ) {
-                final long committedBefore = writer.getCommittedSeqTxn();
-                final long nextSeqTxn = committedBefore + 1;
+            final AtomicReference<Throwable> failure = new AtomicReference<>();
+            final AtomicReference<Boolean> ran = new AtomicReference<>(false);
+            HANDLER_REF.set((walTxnType, writer, cursor, seqTxn, operationExecutor) -> {
                 try {
-                    executor.executeAlter(writer, "ALTER TABLE t ALTER COLUMN x SYMBOL CAPACITY 128", nextSeqTxn);
-                    Assert.fail("expected WAL-recoverable SqlException");
-                } catch (SqlException ex) {
-                    Assert.assertTrue("expected WAL-recoverable SqlException", ex.isWalRecoverable());
+                    Assert.assertNotNull("ApplyWal2TableJob must pass OperationExecutor", operationExecutor);
+                    try {
+                        operationExecutor.executeAlter(writer, "ALTER TABLE t ALTER COLUMN x SYMBOL CAPACITY 128", seqTxn);
+                        Assert.fail("expected WAL-recoverable SqlException");
+                    } catch (SqlException ex) {
+                        Assert.assertTrue("expected WAL-recoverable SqlException", ex.isWalRecoverable());
+                    }
+                    Assert.assertEquals(
+                            "WAL-recoverable SqlException must advance committedSeqTxn",
+                            seqTxn,
+                            writer.getCommittedSeqTxn()
+                    );
+                    ran.set(true);
+                } catch (Throwable th) {
+                    failure.set(th);
                 }
-                Assert.assertEquals(
-                        "WAL-recoverable SqlException must advance committedSeqTxn",
-                        nextSeqTxn,
-                        writer.getCommittedSeqTxn()
-                );
+                return 0;
+            });
+            try {
+                try (WalWriter w = engine.getWalWriter(token)) {
+                    w.appendCustomEvent(TEST_EVENT_TYPE, mem -> mem.putLong(2L));
+                }
+                drainWalQueue();
+            } finally {
+                HANDLER_REF.set(null);
             }
+            if (failure.get() != null) {
+                throw new AssertionError(failure.get());
+            }
+            Assert.assertTrue("custom WAL event handler must have executed", ran.get());
         });
     }
 }

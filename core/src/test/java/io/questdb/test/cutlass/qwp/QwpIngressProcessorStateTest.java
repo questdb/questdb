@@ -6719,13 +6719,15 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                 FakeConsumerTudCache fake = installFakeTudCache(state, engine, lineConfig);
 
                 // Frame 0 commits to alpha (still uploading); Frame 1 commits to beta (temporarily unreplicable).
+                long seq0 = state.nextMessageSequence();
                 fake.queueCommit(new String[]{"alpha"}, new String[]{"alpha~1"}, new long[]{1L});
-                state.commit(0L);
-                state.setHighestProcessedSequence(0L);
+                state.commit();
+                state.setHighestProcessedSequence(seq0);
 
+                long seq1 = state.nextMessageSequence();
                 fake.queueCommit(new String[]{"beta"}, new String[]{"beta~1"}, new long[]{1L});
-                state.commit(1L);
-                state.setHighestProcessedSequence(1L);
+                state.commit();
+                state.setHighestProcessedSequence(seq1);
 
                 final HashMap<String, Long> frontiers = new HashMap<>();
                 final HashMap<String, Long> ceilings = new HashMap<>();

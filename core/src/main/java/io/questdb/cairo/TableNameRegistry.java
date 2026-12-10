@@ -95,15 +95,6 @@ public interface TableNameRegistry extends Closeable {
     @Nullable TableToken getTableTokenByDirName(CharSequence dirName);
 
     /**
-     * Returns the token of a live table with this table id, or null when no live table has it. When several live
-     * tables share the id, which only a damaged node allows, returns one of them.
-     *
-     * @param tableId table id
-     * @return the token of a live table with the id, or null
-     */
-    @Nullable TableToken getTableTokenByTableId(int tableId);
-
-    /**
      * Returns total count of table tokens. Among live tables it can count dropped tables which are not fully deleted yet.
      *
      * @param includeDropped if true, count dropped tables
@@ -222,15 +213,7 @@ public interface TableNameRegistry extends Closeable {
      */
     TableToken rename(CharSequence oldName, CharSequence newName, TableToken tableToken);
 
-    /**
-     * Completes a table rename in the registry, transitioning from {@code oldToken} to {@code newToken}.
-     * Callers register WAL targets via {@link #addTableAlias(String, TableToken)} and lock non-WAL targets
-     * via {@link #lockTableName} before invoking this method.
-     *
-     * @param oldToken previous table token
-     * @param newToken replacement table token
-     */
-    void rename(TableToken oldToken, TableToken newToken);
+    void rename(TableToken alias, TableToken replaceWith);
 
     /**
      * Resets table name storage memory to initial value. Used to not false detect memory leaks in tests.

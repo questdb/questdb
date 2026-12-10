@@ -48,7 +48,6 @@ public abstract class AbstractOperation implements AsyncWriterCommand, QuietClos
     private String cmdName;
     private int cmdType;
     private long correlationId;
-    private boolean isAuthorized;
     private int tableId;
     private long tableVersion;
 
@@ -60,40 +59,17 @@ public abstract class AbstractOperation implements AsyncWriterCommand, QuietClos
     }
 
     /**
-     * Authorizes the operation against the current security context, at most once per
-     * {@link #withContext(SqlExecutionContext)} / {@link #withSecurityContext(SecurityContext)}
-     * binding. Cached operations must be re-authorized on every execution.
+     * Authorizes the operation against the current security context.
+     * Cached operations must be re-authorized on every execution.
      */
-    public final void authorize() {
-        if (isAuthorized) {
-            return;
-        }
-        authorize0();
-        isAuthorized = true;
-    }
-
-    /**
-     * Clears any cached authorization result and re-authorizes the operation against the current
-     * security context. Used inside the role-switch fence for WAL-bypass operations whose initial
-     * authorization ran before the fence, so a concurrent role switch is enforced against the live
-     * security context.
-     */
-    public final void reauthorize() {
-        isAuthorized = false;
-        authorize0();
-        isAuthorized = true;
-    }
-
-    /**
-     * Performs the operation-specific authorization check against {@link #securityContext}.
-     */
-    protected abstract void authorize0();
+    public abstract void authorize();
 
     /**
      * Prepares one execution of the operation, on the thread that executes it, before the dispatcher takes
      * the table's writer and the role-switch fence: the place for work that must not hold them up, such as
-     * I/O. Runs once per execution, so an operation compiled but never executed prepares nothing. Throws to
-     * fail the execution. Does nothing by default.
+     * I/O. Subclasses that perform external side effects here must call {@link #authorize()} first. Runs
+     * once per execution, so an operation compiled but never executed prepares nothing. Throws to fail the
+     * execution. Does nothing by default.
      */
     public void beforeApply() {
     }
@@ -103,7 +79,6 @@ public abstract class AbstractOperation implements AsyncWriterCommand, QuietClos
     }
 
     public void clearSecurityContext() {
-        isAuthorized = false;
         securityContext = Misc.clear(securityContext);
     }
 
@@ -171,10 +146,6 @@ public abstract class AbstractOperation implements AsyncWriterCommand, QuietClos
         return false;
     }
 
-    public boolean isSharedAsync() {
-        return false;
-    }
-
     @Override
     public void serialize(TableWriterTask task) {
         task.of(cmdType, tableId, tableToken);
@@ -187,13 +158,11 @@ public abstract class AbstractOperation implements AsyncWriterCommand, QuietClos
     }
 
     public void withContext(@NotNull SqlExecutionContext sqlExecutionContext) {
-        this.isAuthorized = false;
         this.sqlExecutionContext = sqlExecutionContext;
         this.securityContext = sqlExecutionContext.getSecurityContext();
     }
 
     public void withSecurityContext(@Nullable SecurityContext securityContext) {
-        this.isAuthorized = false;
         this.securityContext = securityContext;
     }
 
@@ -209,7 +178,6 @@ public abstract class AbstractOperation implements AsyncWriterCommand, QuietClos
             long tableVersion,
             int tableNamePosition
     ) {
-        this.isAuthorized = false;
         this.cmdType = cmdType;
         this.cmdName = cmdName;
         this.tableToken = tableToken;

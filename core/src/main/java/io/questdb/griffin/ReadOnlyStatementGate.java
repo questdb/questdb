@@ -69,9 +69,8 @@ import io.questdb.griffin.engine.ops.Operation;
  * <p>
  * A second DROP shape is exempt when the engine says so: a {@code DROP TABLE} or {@code DROP MATERIALIZED VIEW}
  * of a table or materialized view whose drop removes only this node's copy ({@link CairoEngine#isLocalTableDrop}).
- * The open-source engine has no such table; the enterprise edition lets a replica drop its copy of a table or
- * materialized view that no longer replicates. Again the downstream {@code authorizeTableDrop} or
- * {@code authorizeMatViewDrop} check and the engine's drop path decide.
+ * The base engine has no such table; subclasses may override this hook to exempt node-local drops. Again the
+ * downstream {@code authorizeTableDrop} or {@code authorizeMatViewDrop} check and the engine's drop path decide.
  */
 public final class ReadOnlyStatementGate {
 
@@ -104,32 +103,23 @@ public final class ReadOnlyStatementGate {
      * Returns true when a statement of the given compiled-query {@code sqlType} must be refused on a
      * read-only (demoting/replica) node. The caller is expected to gate this behind a cheap
      * {@code engine.isReadOnlyMode()} read; this predicate answers only the type-classification half
-     * of the gate so the pg-wire and HTTP callers cannot drift apart.
+     * of the gate so the pg-wire, HTTP, and QWP egress callers cannot drift apart.
      *
-     * @param sqlType       one of the {@link CompiledQuery} type constants
-     * @param operation     the compiled native operation, or null; only inspected for the
-     *                      export-temp-table DROP exemption
-     * @param configuration provides the parquet-export temp-table name prefix used by the DROP
-     *                      exemption
-     * @return true if the statement type is a write/DDL refused on a read-only node (and is not the
-     * exempt parquet-export temp-table DROP)
+     * @param sqlType   one of the {@link CompiledQuery} type constants
+     * @param operation the compiled native operation, or null; inspected for DROP exemptions
+     * @param engine    the engine providing configuration and local-drop policy
+     * @return true if the statement type is a write/DDL refused on a read-only node (and is not an
+     * exempt DROP)
      */
-    public static boolean isRefusedOnReadOnly(int sqlType, Operation operation, CairoConfiguration configuration) {
+    public static boolean isRefusedOnReadOnly(int sqlType, Operation operation, CairoEngine engine) {
         if (sqlType < 0 || sqlType >= Long.SIZE || (REFUSED_TYPES_MASK & (1L << sqlType)) == 0) {
             return false;
         }
-        // DROP is the one refused type with an exemption: the HTTP parquet exporter's temp-table
-        // cleanup DROP is allowed on a read-only node. Every other refused type is unconditional.
-        return sqlType != CompiledQuery.DROP || !isExportTempTableDrop(operation, configuration);
-    }
-
-    /**
-     * {@link #isRefusedOnReadOnly(int, Operation, CairoConfiguration)}, but a {@code DROP TABLE} or
-     * {@code DROP MATERIALIZED VIEW} the engine reports as local ({@link CairoEngine#isLocalTableDrop}) is not refused
-     * either.
-     */
-    public static boolean isRefusedOnReadOnly(int sqlType, Operation operation, CairoEngine engine) {
-        return isRefusedOnReadOnly(sqlType, operation, engine.getConfiguration()) && !isLocalTableDrop(sqlType, operation, engine);
+        // DROP is the one refused type with exemptions: the HTTP parquet exporter's temp-table
+        // cleanup DROP and node-local drops reported by engine.isLocalTableDrop(). Every other
+        // refused type is unconditional.
+        return sqlType != CompiledQuery.DROP
+                || (!isExportTempTableDrop(operation, engine.getConfiguration()) && !isLocalTableDrop(operation, engine));
     }
 
     private static long bit(int sqlType) {
@@ -141,9 +131,8 @@ public final class ReadOnlyStatementGate {
                 && drop.isExportTempTableDrop(configuration.getParquetExportTableNamePrefix());
     }
 
-    private static boolean isLocalTableDrop(int sqlType, Operation operation, CairoEngine engine) {
-        if (sqlType != CompiledQuery.DROP
-                || !(operation instanceof GenericDropOperation drop)
+    private static boolean isLocalTableDrop(Operation operation, CairoEngine engine) {
+        if (!(operation instanceof GenericDropOperation drop)
                 || drop.getOperationCode() != OperationCodes.DROP_TABLE && drop.getOperationCode() != OperationCodes.DROP_MAT_VIEW) {
             return false;
         }

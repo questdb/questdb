@@ -83,7 +83,7 @@ public class UpdateOperation extends AbstractOperation {
     }
 
     @Override
-    protected void authorize0() {
+    public void authorize() {
         final SecurityContext securityContext = this.securityContext;
         if (securityContext == null) {
             throw CairoException.nonCritical()
@@ -132,11 +132,6 @@ public class UpdateOperation extends AbstractOperation {
 
     public RecordCursorFactory getFactory() {
         return factory;
-    }
-
-    @Override
-    public boolean isSharedAsync() {
-        return true;
     }
 
     @Override

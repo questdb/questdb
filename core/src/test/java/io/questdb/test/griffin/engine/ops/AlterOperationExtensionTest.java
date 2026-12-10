@@ -405,7 +405,7 @@ public class AlterOperationExtensionTest extends AbstractCairoTest {
                 }
             };
 
-            // 1. Authorization failure prevents beforeApply() from running at all.
+            // 1. Authorization failure inside beforeApply() prevents side effects and does not call abortApply().
             final AlterOperation denied = new AlterOperation(new LongList(), new ObjList<>()) {
                 @Override
                 public void abortApply() {
@@ -414,6 +414,7 @@ public class AlterOperationExtensionTest extends AbstractCairoTest {
 
                 @Override
                 public void beforeApply() {
+                    authorize();
                     beforeApplyCount.incrementAndGet();
                 }
 

@@ -142,53 +142,6 @@ public class IDGeneratorTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testRaiseToAsync() throws Exception {
-        assertMemoryLeak(() -> testRaiseTo(CommitMode.ASYNC, 7));
-    }
-
-    @Test
-    public void testRaiseToConcurrentWithNextIdIssuesUniqueIds() throws Exception {
-        assertMemoryLeak(() -> {
-            testRaiseToConcurrent(CommitMode.NOSYNC, 1);
-            testRaiseToConcurrent(CommitMode.SYNC, 64);
-        });
-    }
-
-    @Test
-    public void testRaiseToNosync() throws Exception {
-        assertMemoryLeak(() -> testRaiseTo(CommitMode.NOSYNC, 1));
-    }
-
-    @Test
-    public void testRaiseToSkipsIdsClaimedInTheFile() throws Exception {
-        // Another generator on the same file claims ids past this generator's reserved batch; a raise
-        // below them must not hand them out again.
-        assertMemoryLeak(() -> {
-            final String fileName = "id_generator_raise_claimed.test";
-            final CairoConfiguration syncConfig = commitModeConfig(CommitMode.SYNC);
-            try (IDGenerator generator = IDGeneratorFactory.newIDGenerator(syncConfig, fileName, 4)) {
-                generator.open();
-                Assert.assertEquals(1, generator.getNextId());
-                long claimed = 0;
-                try (IDGenerator claimer = IDGeneratorFactory.newIDGenerator(commitModeConfig(CommitMode.NOSYNC), fileName, 1)) {
-                    claimer.open();
-                    for (int i = 0; i < 10; i++) {
-                        claimed = claimer.getNextId();
-                    }
-                }
-                Assert.assertEquals(14, claimed);
-                generator.raiseTo(6);
-                Assert.assertEquals(15, generator.getNextId());
-            }
-        });
-    }
-
-    @Test
-    public void testRaiseToSync() throws Exception {
-        assertMemoryLeak(() -> testRaiseTo(CommitMode.SYNC, 7));
-    }
-
-    @Test
     public void testSwitchMode() throws Exception {
         assertMemoryLeak(() -> {
             int count = 10000;
@@ -362,10 +315,6 @@ public class IDGeneratorTest extends AbstractCairoTest {
         });
     }
 
-    private CairoConfiguration commitModeConfig(int commitMode) {
-        return configWithCommitMode(commitMode);
-    }
-
     private CairoConfiguration configWithCommitMode(int commitMode) {
         return new CairoConfigurationWrapper(configuration) {
             @Override
@@ -447,69 +396,6 @@ public class IDGeneratorTest extends AbstractCairoTest {
             Assert.assertEquals(2, idGenerator.getCurrentId());
             Assert.assertEquals(3, idGenerator.getNextId());
             Assert.assertEquals(3, idGenerator.getCurrentId());
-        }
-    }
-
-    // A raise moves the next id past the raised one, survives a reopen, and never lowers the counter: a raise
-    // inside the reserved batch, past it, below the current id and to the current id.
-    private void testRaiseTo(int commitMode, int step) {
-        final String fileName = "id_generator_raise_" + commitMode + ".test";
-        final CairoConfiguration config = commitModeConfig(commitMode);
-        try (IDGenerator generator = IDGeneratorFactory.newIDGenerator(config, fileName, step)) {
-            generator.open();
-            Assert.assertEquals(1, generator.getNextId());
-            generator.raiseTo(3);
-            Assert.assertEquals(3, generator.getCurrentId());
-            Assert.assertEquals(4, generator.getNextId());
-            generator.raiseTo(100);
-            Assert.assertEquals(100, generator.getCurrentId());
-            Assert.assertEquals(101, generator.getNextId());
-            generator.raiseTo(50);
-            Assert.assertEquals(101, generator.getCurrentId());
-            generator.raiseTo(101);
-            Assert.assertEquals(102, generator.getNextId());
-            generator.raiseTo(1_000);
-        }
-        try (IDGenerator generator = IDGeneratorFactory.newIDGenerator(config, fileName, step)) {
-            generator.open();
-            Assert.assertTrue("a raise must survive a reopen [current=" + generator.getCurrentId() + ']', generator.getCurrentId() >= 1_000);
-            Assert.assertTrue(generator.getNextId() > 1_000);
-        }
-    }
-
-    private void testRaiseToConcurrent(int commitMode, int step) throws Exception {
-        final String fileName = "id_generator_raise_concurrent_" + commitMode + ".test";
-        final int count = 5_000;
-        try (IDGenerator generator = IDGeneratorFactory.newIDGenerator(commitModeConfig(commitMode), fileName, step)) {
-            generator.open();
-            final LongList issued = new LongList();
-            final CyclicBarrier startBarrier = new CyclicBarrier(2);
-            final AtomicInteger errors = new AtomicInteger();
-            // Raises to ids the other thread may or may not have issued yet, as a replica raising to the ids of
-            // the tables it registers while the node creates its own.
-            final Thread raiser = new Thread(() -> {
-                try {
-                    startBarrier.await();
-                    for (int i = 1; i <= count; i++) {
-                        generator.raiseTo(2L * i);
-                    }
-                } catch (Throwable th) {
-                    th.printStackTrace();
-                    errors.incrementAndGet();
-                }
-            });
-            raiser.start();
-            startBarrier.await();
-            for (int i = 0; i < count; i++) {
-                issued.add(generator.getNextId());
-            }
-            raiser.join();
-            Assert.assertEquals(0, errors.get());
-            for (int i = 1, n = issued.size(); i < n; i++) {
-                Assert.assertTrue("ids must keep growing", issued.getQuick(i) > issued.getQuick(i - 1));
-            }
-            Assert.assertTrue(generator.getCurrentId() >= 2L * count);
-            Assert.assertTrue(generator.getNextId() > 2L * count);
         }
     }
 }

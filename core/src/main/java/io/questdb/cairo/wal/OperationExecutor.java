@@ -49,7 +49,7 @@ public class OperationExecutor implements Closeable {
     private final int maxRecompilationAttempts;
     private final Rnd rnd;
 
-    public OperationExecutor(
+    OperationExecutor(
             CairoEngine engine,
             int sharedQueryWorkerCount
     ) {

@@ -34,6 +34,7 @@ import io.questdb.cairo.EmptySymbolMapReader;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.SymbolMapReader;
+import io.questdb.cairo.TableDefinitionExtension;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.CommitMode;
@@ -5904,7 +5905,11 @@ public class WalWriterTest extends AbstractCairoTest {
                         TableWriterPressureControl.EMPTY,
                         Long.MAX_VALUE,
                         Long.MIN_VALUE,
-                        false
+                        false,
+                        null,
+                        TableDefinitionExtension.NONE,
+                        null,
+                        -1L
                 );
 
                 assertEquals(2, blockSize);

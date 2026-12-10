@@ -544,9 +544,6 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
                         // Bounds wipe: the whole logical partition is below the designated-ts threshold, so
                         // every row (incl. any concurrent back-fill) is expired. Reclaim with a no-scan empty
                         // REPLACE_RANGE (pure delete of the range).
-                        if (engine.isTableFrozenReadOnly(tableToken)) {
-                            break;
-                        }
                         if (walWriter == null) {
                             walWriter = engine.getWalWriter(tableToken);
                         }
@@ -587,9 +584,6 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
                         if (action == ACTION_DROP) {
                             // Fully expired -> no-scan empty REPLACE_RANGE wipe, gated on the sequencer txn so a
                             // row a concurrent writer back-filled since the survivor scan is never deleted.
-                            if (engine.isTableFrozenReadOnly(tableToken)) {
-                                break;
-                            }
                             if (walWriter == null) {
                                 walWriter = engine.getWalWriter(tableToken);
                             }
@@ -608,9 +602,6 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
                                 break;
                             }
                         } else if (action == ACTION_REPLACE) {
-                            if (engine.isTableFrozenReadOnly(tableToken)) {
-                                break;
-                            }
                             if (walWriter == null) {
                                 walWriter = engine.getWalWriter(tableToken);
                             }

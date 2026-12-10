@@ -25,7 +25,6 @@
 package io.questdb.cairo;
 
 import io.questdb.std.ConcurrentHashMap;
-import io.questdb.std.ConcurrentIntHashMap;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjHashSet;
 import org.jetbrains.annotations.Nullable;
@@ -38,8 +37,6 @@ public abstract class AbstractTableNameRegistry implements TableNameRegistry {
     protected final TableNameRegistryStore nameStore;
     protected final TableFlagResolver tableFlagResolver;
     protected ConcurrentHashMap<ReverseTableMapItem> dirNameToTableTokenMap;
-    // the live tables of dirNameToTableTokenMap by table id
-    protected ConcurrentIntHashMap<TableToken> tableIdToTableTokenMap;
     protected ConcurrentHashMap<TableToken> tableNameToTableTokenMap;
 
     public AbstractTableNameRegistry(CairoEngine engine, TableFlagResolver tableFlagResolver) {
@@ -52,7 +49,6 @@ public abstract class AbstractTableNameRegistry implements TableNameRegistry {
     public synchronized void close() {
         tableNameToTableTokenMap.clear();
         dirNameToTableTokenMap.clear();
-        tableIdToTableTokenMap.clear();
         Misc.free(nameStore);
     }
 
@@ -73,11 +69,6 @@ public abstract class AbstractTableNameRegistry implements TableNameRegistry {
             return rmi.getToken();
         }
         return null;
-    }
-
-    @Override
-    public @Nullable TableToken getTableTokenByTableId(int tableId) {
-        return tableIdToTableTokenMap.get(tableId);
     }
 
     @Override
@@ -172,33 +163,11 @@ public abstract class AbstractTableNameRegistry implements TableNameRegistry {
         nameStore.resetMemory();
     }
 
-    /**
-     * Fills the table id index with the live tables of the directory map.
-     *
-     * @return true when two live tables share a table id
-     */
-    static boolean indexTableIds(
-            ConcurrentHashMap<ReverseTableMapItem> dirNameToTableTokenMap,
-            ConcurrentIntHashMap<TableToken> tableIdToTableTokenMap
-    ) {
-        tableIdToTableTokenMap.clear();
-        boolean hasSharedTableIds = false;
-        for (ReverseTableMapItem item : dirNameToTableTokenMap.values()) {
-            if (!item.isDropped()) {
-                final TableToken token = item.getToken();
-                hasSharedTableIds |= tableIdToTableTokenMap.putIfAbsent(token.getTableId(), token) != null;
-            }
-        }
-        return hasSharedTableIds;
-    }
-
     void setNameMaps(
             ConcurrentHashMap<TableToken> tableNameToTableTokenMap,
-            ConcurrentHashMap<ReverseTableMapItem> dirNameToTableTokenMap,
-            ConcurrentIntHashMap<TableToken> tableIdToTableTokenMap
+            ConcurrentHashMap<ReverseTableMapItem> dirNameToTableTokenMap
     ) {
         this.tableNameToTableTokenMap = tableNameToTableTokenMap;
         this.dirNameToTableTokenMap = dirNameToTableTokenMap;
-        this.tableIdToTableTokenMap = tableIdToTableTokenMap;
     }
 }

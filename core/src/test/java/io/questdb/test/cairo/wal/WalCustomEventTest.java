@@ -30,6 +30,7 @@ import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.wal.OperationExecutor;
 import io.questdb.cairo.wal.UnsupportedWalTxnTypeHandler;
 import io.questdb.cairo.wal.WalEventCursor;
 import io.questdb.cairo.wal.WalEventReader;
@@ -370,7 +371,13 @@ public class WalCustomEventTest extends AbstractCairoTest {
         final byte customTruncateType = 69;
         final WalTxnTypeHandler handler = new WalTxnTypeHandler() {
             @Override
-            public int applyUnknownWalTxn(byte walTxnType, TableWriter writer, WalEventCursor cursor, long seqTxn) {
+            public int applyUnknownWalTxn(
+                    byte walTxnType,
+                    TableWriter writer,
+                    WalEventCursor cursor,
+                    long seqTxn,
+                    OperationExecutor operationExecutor
+            ) {
                 return 0;
             }
 
@@ -483,7 +490,7 @@ public class WalCustomEventTest extends AbstractCairoTest {
     @Test
     public void testUnsupportedHandlerThrowsMetadataValidation() {
         try {
-            UnsupportedWalTxnTypeHandler.INSTANCE.applyUnknownWalTxn((byte) 64, null, null, 0);
+            UnsupportedWalTxnTypeHandler.INSTANCE.applyUnknownWalTxn((byte) 64, null, null, 0, null);
             fail("expected CairoException");
         } catch (CairoException e) {
             assertEquals(CairoException.METADATA_VALIDATION, e.getErrno());
@@ -493,7 +500,7 @@ public class WalCustomEventTest extends AbstractCairoTest {
 
     @Test
     public void testWalTxnTypeHandlerDefaultIsTruncateIsFalse() {
-        final WalTxnTypeHandler lambdaHandler = (walTxnType, writer, cursor, seqTxn) -> 0;
+        final WalTxnTypeHandler lambdaHandler = (walTxnType, writer, cursor, seqTxn, operationExecutor) -> 0;
         for (byte type : new byte[]{WalTxnType.DATA, WalTxnType.TRUNCATE, CUSTOM_TYPE_LONG, (byte) 69, (byte) 127}) {
             assertFalse(UnsupportedWalTxnTypeHandler.INSTANCE.isTruncate(type));
             assertFalse(lambdaHandler.isTruncate(type));

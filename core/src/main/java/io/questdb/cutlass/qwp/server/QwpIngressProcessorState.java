@@ -865,11 +865,6 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     }
 
     public void commit() {
-        commit(Math.max(0L, messageSequence - 1L));
-    }
-
-    public void commit(long seq) {
-        pendingCommitSequence = seq;
         try {
             tudCache.commitAll(committedTxnConsumer);
             // commitAll covers every table this connection buffered rows for,
@@ -884,25 +879,16 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             tudCache.setDistressed();
             LOG.error().$('[').$(fd).$("] commit error: ").$(th).$();
             rejectCommitError(th);
-        } finally {
-            pendingCommitSequence = -1;
         }
     }
 
     public void commitIfMaxUncommittedRowsReached() {
-        commitIfMaxUncommittedRowsReached(Math.max(0L, messageSequence - 1L));
-    }
-
-    public void commitIfMaxUncommittedRowsReached(long seq) {
-        pendingCommitSequence = seq;
         try {
             uncommittedDeferredRows = tudCache.commitIfMaxUncommittedRowsReached(committedTxnConsumer);
         } catch (Throwable th) {
             tudCache.setDistressed();
             LOG.error().$('[').$(fd).$("] deferred commit error: ").$(th).$();
             rejectCommitError(th);
-        } finally {
-            pendingCommitSequence = -1;
         }
     }
 
@@ -1920,15 +1906,11 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     }
 
     public void processPreparedMessage() {
-        processPreparedMessage(Math.max(0L, messageSequence - 1L));
-    }
-
-    public void processPreparedMessage(long seq) {
         if (!isOk() || preparedMessageCursor == null) {
             return;
         }
         final boolean isDeferred = isDeferCommit();
-        pendingCommitSequence = seq;
+        final long seq = Math.max(0L, messageSequence - 1L);
         try {
             // A boundary commit may separate preparation from engine access.
             if (!isLiveWriteAllowed()) {
@@ -1972,8 +1954,6 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             }
         } catch (Throwable e) {
             rejectMessageError(e);
-        } finally {
-            pendingCommitSequence = -1;
         }
     }
 

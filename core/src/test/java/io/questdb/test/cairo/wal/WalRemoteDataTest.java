@@ -48,6 +48,7 @@ import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.vm.api.MemoryMA;
 import io.questdb.cairo.wal.ApplyWal2TableJob;
 import io.questdb.cairo.wal.ColumnarRowAppender;
+import io.questdb.cairo.wal.OperationExecutor;
 import io.questdb.cairo.wal.TableWriterPressureControl;
 import io.questdb.cairo.wal.WalEventCursor;
 import io.questdb.cairo.wal.WalTxnDetails;
@@ -253,274 +254,6 @@ public class WalRemoteDataTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testCommitWalLagDirectAndEdgeCases() throws Exception {
-        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
-        setProperty(PropertyKey.CAIRO_WAL_APPLY_TABLE_TIME_QUOTA, 0);
-        setProperty(PropertyKey.CAIRO_WAL_APPLY_BLOCK_SIZE, 0);
-        setProperty(PropertyKey.DEBUG_WAL_APPLY_MAX_TXN_BLOCK_SIZE, 1);
-        assertMemoryLeak(() -> {
-            final long day1 = parseFloorPartialTimestamp("2026-01-01T00:00:00.000000Z");
-            final long day2 = parseFloorPartialTimestamp("2026-01-02T00:00:00.000000Z");
-
-            // 1. No-op when !hasWalLag(), and distress + throw when called with an open uncommitted row (hasO3()).
-            execute("CREATE TABLE t_noop (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            final TableToken tNoop = engine.verifyTableName("t_noop");
-            final TableWriterPressureControl pc = engine.getTableSequencerAPI().getTxnTracker(tNoop).getMemPressureControl();
-            try (TableWriter tw = getWriter(tNoop)) {
-                Assert.assertFalse(tw.hasWalLag());
-                tw.commitWalLag(pc);
-            }
-
-            // Park 1 row in WAL lag, then start an uncommitted TableWriter row (hasO3() == true) and call commitWalLag.
-            try (WalWriter w = engine.getWalWriter(tNoop)) {
-                appendIntRow(w, 1, day1 + 2_000_000L);
-                w.commit();
-                appendIntRow(w, 2, day1 + 1_000_000L);
-                w.commit();
-            }
-            runApplyOnce(tNoop);
-            try (TableWriter tw = getWriter(tNoop)) {
-                Assert.assertTrue(tw.hasWalLag());
-                tw.getColumnVersionWriter().upsertColumnTop(day1, 0, 1);
-                TestUtils.assertContains(
-                        Assert.assertThrows(CairoException.class, () -> tw.commitWalLag(pc)).getFlyweightMessage(),
-                        "cannot process WAL while in transaction"
-                );
-                Assert.assertTrue(tw.isDistressed());
-            }
-            drainWalQueue();
-
-            // 2. Case A1: walLagRowCount == 0 && lagTxnCount > 0 on an empty table with artificial 0-row placeholder partition.
-            execute("CREATE TABLE t_zero_empty (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            final TableToken tZeroEmpty = engine.verifyTableName("t_zero_empty");
-            EXTENSION.setWatermark(tZeroEmpty, 1L, 5L);
-            try (WalWriter w = engine.getWalWriter(tZeroEmpty)) {
-                w.commitRebaseSeed();
-                appendIntRow(w, 999, 0L);
-                w.commitRemoteData(1L, 5L, Numbers.LONG_NULL);
-            }
-            runApplyOnce(tZeroEmpty);
-            try (TableWriter tw = getWriter(tZeroEmpty)) {
-                Assert.assertTrue("hasWalLag must be true when lagRowCount==0 && lagTxnCount>0", tw.hasWalLag());
-                Assert.assertEquals(0, tw.getTxWriter().getLagRowCount());
-                Assert.assertEquals(1, tw.getTxWriter().getLagTxnCount());
-                Assert.assertEquals(1, tw.getTxWriter().getPartitionCount());
-                tw.commitWalLag(engine.getTableSequencerAPI().getTxnTracker(tZeroEmpty).getMemPressureControl());
-                Assert.assertFalse(tw.hasWalLag());
-                Assert.assertEquals(0, tw.getTxWriter().getPartitionCount());
-            }
-            drainWalQueue();
-            assertQuery("SELECT x, ts FROM t_zero_empty")
-                    .noLeakCheck()
-                    .timestamp("ts")
-                    .expectSize()
-                    .returns("x\tts\n");
-
-            // 3. Case A2: walLagRowCount == 0 && lagTxnCount > 0 on a non-empty multi-partition indexed table.
-            execute("CREATE TABLE t_zero_idx (sym SYMBOL INDEX, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            final TableToken tZeroIdx = engine.verifyTableName("t_zero_idx");
-            try (WalWriter w = engine.getWalWriter(tZeroIdx)) {
-                appendSymIntRow(w, "p1", 1, day1 + 1_000_000L);
-                appendSymIntRow(w, "p2", 2, day2 + 1_000_000L);
-                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
-            }
-            drainWalQueue();
-            try (WalWriter w = engine.getWalWriter(tZeroIdx)) {
-                w.commitRebaseSeed();
-                appendSymIntRow(w, "dup", 999, 0L);
-                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
-            }
-            runApplyOnce(tZeroIdx);
-            try (TableWriter tw = getWriter(tZeroIdx)) {
-                Assert.assertTrue(tw.hasWalLag());
-                Assert.assertEquals(0, tw.getTxWriter().getLagRowCount());
-                Assert.assertEquals(1, tw.getTxWriter().getLagTxnCount());
-                tw.commitWalLag(engine.getTableSequencerAPI().getTxnTracker(tZeroIdx).getMemPressureControl());
-                Assert.assertFalse(tw.hasWalLag());
-            }
-            drainWalQueue();
-            assertQuery("SELECT sym, x, ts FROM t_zero_idx WHERE sym = 'p2'")
-                    .noLeakCheck()
-                    .timestamp("ts")
-                    .returns("""
-                            sym\tx\tts
-                            p2\t2\t2026-01-02T00:00:01.000000Z
-                            """);
-
-            // 4. Closed last partition + flipped merge-append enabled while lag exists + non-duplicate DEDUP lag.
-            execute("CREATE TABLE t_closed_dedup (vk VARCHAR, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, vk)");
-            final TableToken tClosedDedup = engine.verifyTableName("t_closed_dedup");
-            try (WalWriter w = engine.getWalWriter(tClosedDedup)) {
-                final TableWriter.Row r = w.newRow(day1 + 10_000_000L);
-                r.putVarchar(0, new Utf8String("k1"));
-                r.putInt(1, 1);
-                r.append();
-                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
-            }
-            drainWalQueue();
-            try (WalWriter w = engine.getWalWriter(tClosedDedup)) {
-                final TableWriter.Row r1 = w.newRow(day1 + 20_000_000L);
-                r1.putVarchar(0, new Utf8String("k2"));
-                r1.putInt(1, 2);
-                r1.append();
-                final TableWriter.Row r2 = w.newRow(day1 + 21_000_000L);
-                r2.putVarchar(0, new Utf8String("k3"));
-                r2.putInt(1, 3);
-                r2.append();
-                w.commit();
-                final TableWriter.Row dup = w.newRow(day1 + 15_000_000L);
-                dup.putVarchar(0, new Utf8String("k_dup"));
-                dup.putInt(1, 999);
-                dup.append();
-                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
-            }
-            runApplyOnce(tClosedDedup);
-            Assert.assertEquals(2, readLagRowCount(tClosedDedup));
-            // Close active partition and toggle merge-append enabled while lag exists to exercise both
-            // isLastPartitionClosed() reopen AND isMergeAppendTable() in noLag.
-            try (TableWriter tw = getWriter(tClosedDedup)) {
-                tw.closeActivePartition(false);
-            }
-            setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
-            try {
-                runApplyOnce(tClosedDedup);
-                drainWalQueue();
-            } finally {
-                setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
-            }
-            assertQuery("SELECT vk, v, ts FROM t_closed_dedup ORDER BY ts")
-                    .noLeakCheck()
-                    .timestamp("ts")
-                    .expectSize()
-                    .returns("""
-                            vk\tv\tts
-                            k1\t1\t2026-01-01T00:00:10.000000Z
-                            k2\t2\t2026-01-01T00:00:20.000000Z
-                            k3\t3\t2026-01-01T00:00:21.000000Z
-                            """);
-
-            // 5. Regular O3 WAL merge with existing var-size WAL lag (exercises cthMergeWalVarColumnWithLag mappedRowHi > mappedRowLo).
-            execute("CREATE TABLE t_var_merge (s STRING, v VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            final TableToken tVarMerge = engine.verifyTableName("t_var_merge");
-            try (WalWriter w = engine.getWalWriter(tVarMerge)) {
-                final TableWriter.Row r1 = w.newRow(day1 + 20_000_000L);
-                r1.putStr(0, "lag_str");
-                r1.putVarchar(1, new Utf8String("lag_vc"));
-                r1.append();
-                w.commit();
-                final TableWriter.Row r2 = w.newRow(day1 + 10_000_000L);
-                r2.putStr(0, "new_str");
-                r2.putVarchar(1, new Utf8String("new_vc"));
-                r2.append();
-                w.commit();
-            }
-            runApplyOnce(tVarMerge);
-            Assert.assertEquals(1, readLagRowCount(tVarMerge));
-            runApplyOnce(tVarMerge);
-            drainWalQueue();
-            assertQuery("SELECT s, v, ts FROM t_var_merge ORDER BY ts")
-                    .noLeakCheck()
-                    .timestamp("ts")
-                    .expectSize()
-                    .returns("""
-                            s\tv\tts
-                            new_str\tnew_vc\t2026-01-01T00:00:10.000000Z
-                            lag_str\tlag_vc\t2026-01-01T00:00:20.000000Z
-                            """);
-        });
-
-        // 6. compositeFrameCache == null + commitWalLag CairoException (non-OOM and OOM) catch paths.
-        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_FRAME_CACHE_SIZE, 0);
-        final AtomicBoolean failOom = new AtomicBoolean(false);
-        final AtomicBoolean failNonOom = new AtomicBoolean(false);
-        final FilesFacade faultFf = new TestFilesFacadeImpl() {
-            @Override
-            public long openRW(LPSZ name, int opts) {
-                if (failOom.compareAndSet(true, false)) {
-                    throw CairoException.nonCritical().put("injected oom during commitWalLag").setOutOfMemory(true);
-                }
-                if (failNonOom.compareAndSet(true, false)) {
-                    throw CairoException.nonCritical().put("injected io error during commitWalLag");
-                }
-                return super.openRW(name, opts);
-            }
-        };
-        assertMemoryLeak(faultFf, () -> {
-            final long day1 = parseFloorPartialTimestamp("2026-01-01T00:00:00.000000Z");
-            execute("CREATE TABLE t_fault_lag (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            final TableToken token = engine.verifyTableName("t_fault_lag");
-            try (WalWriter w = engine.getWalWriter(token)) {
-                appendIntRow(w, 1, day1 + 20_000_000L);
-                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
-            }
-            drainWalQueue();
-            try (WalWriter w = engine.getWalWriter(token)) {
-                appendIntRow(w, 2, day1 + 10_000_000L);
-                w.commit();
-                appendIntRow(w, 3, day1 + 5_000_000L);
-                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
-            }
-            runApplyOnce(token);
-            Assert.assertEquals(1, readLagRowCount(token));
-            final TableWriterPressureControl pc = engine.getTableSequencerAPI().getTxnTracker(token).getMemPressureControl();
-
-            // Non-OOM CairoException propagates without setting distressed.
-            try (TableWriter tw = getWriter(token)) {
-                failNonOom.set(true);
-                try {
-                    Assert.assertThrows(CairoException.class, () -> tw.commitWalLag(pc));
-                } finally {
-                    failNonOom.set(false);
-                }
-                Assert.assertFalse(tw.isDistressed());
-            }
-
-            // OOM CairoException latches distressed = true and rethrows.
-            execute("CREATE TABLE t_fault_oom (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            final TableToken oomToken = engine.verifyTableName("t_fault_oom");
-            try (WalWriter w = engine.getWalWriter(oomToken)) {
-                appendIntRow(w, 1, day1 + 20_000_000L);
-                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
-            }
-            drainWalQueue();
-            try (WalWriter w = engine.getWalWriter(oomToken)) {
-                appendIntRow(w, 2, day1 + 10_000_000L);
-                w.commit();
-                appendIntRow(w, 3, day1 + 5_000_000L);
-                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
-            }
-            runApplyOnce(oomToken);
-            Assert.assertEquals(1, readLagRowCount(oomToken));
-            final TableWriterPressureControl oomPc = engine.getTableSequencerAPI().getTxnTracker(oomToken).getMemPressureControl();
-            try (TableWriter tw = getWriter(oomToken)) {
-                tw.closeActivePartition(false);
-                failOom.set(true);
-                try {
-                    TestUtils.assertContains(
-                            Assert.assertThrows(CairoException.class, () -> tw.commitWalLag(oomPc)).getFlyweightMessage(),
-                            "injected oom during commitWalLag"
-                    );
-                } finally {
-                    failOom.set(false);
-                }
-                Assert.assertTrue(tw.isDistressed());
-            }
-
-            // Clean follow-up apply succeeds on fresh writer with compositeFrameCache == null.
-            drainWalQueue();
-            assertQuery("SELECT x, ts FROM t_fault_lag ORDER BY ts")
-                    .noLeakCheck()
-                    .timestamp("ts")
-                    .expectSize()
-                    .returns("""
-                            x\tts
-                            2\t2026-01-01T00:00:10.000000Z
-                            1\t2026-01-01T00:00:20.000000Z
-                            """);
-        });
-    }
-
-    @Test
     public void testDuplicateRemoteDataReplaceRangeNotDoubleSkipped() throws Exception {
         assertMemoryLeak(() -> {
             // Case 1: Retried duplicate REMOTE_DATA(epoch=1, sourceTxn=50, REPLACE_RANGE, [t0, t1))
@@ -589,10 +322,11 @@ public class WalRemoteDataTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testDuplicateRemoteDataSkippedWithO3Lag() throws Exception {
+    public void testRemoteDataAlwaysForcesFullCommitAndSkipsDuplicate() throws Exception {
         for (boolean mergeAppendEnabled : new boolean[]{false, true}) {
             setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, String.valueOf(mergeAppendEnabled));
             setProperty(PropertyKey.CAIRO_WAL_APPLY_TABLE_TIME_QUOTA, 0);
+            setProperty(PropertyKey.DEBUG_WAL_APPLY_MAX_TXN_BLOCK_SIZE, 1);
             assertMemoryLeak(() -> {
                 EXTENSION.reset();
                 final String tableName = mergeAppendEnabled ? "t_merge_on" : "t_merge_off";
@@ -600,32 +334,31 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                 final TableToken token = engine.verifyTableName(tableName);
                 final long baseTs = parseFloorPartialTimestamp("2026-01-01T00:00:00.000000Z");
 
-                // Commit baseline REMOTE_DATA(1, 10) and apply so watermark is 10.
+                // Commit baseline tagged REMOTE_DATA(1, 10) so watermark is 10.
                 try (WalWriter writer = engine.getWalWriter(token)) {
                     appendIntRow(writer, 10, baseTs);
                     writer.commitRemoteData(1L, 10L, Numbers.LONG_NULL);
                 }
                 drainWalQueue();
                 Assert.assertEquals(1, EXTENSION.appliedEvents.size());
+                Assert.assertEquals(0, readLagRowCount(token));
 
-                // Queue an untagged txn at baseTs+2s followed by an O3 duplicate REMOTE_DATA(1, 10) at baseTs+1s.
-                // Under mergeAppendEnabled=false, applying the first txn puts it in WAL lag (lagRowCount=1)
-                // because lookahead sees baseTs+1s < baseTs+2s.
+                // Queue an untagged REMOTE_DATA at baseTs+2s followed by an O3 duplicate REMOTE_DATA(1, 10) at baseTs+1s.
+                // Both tagged and untagged REMOTE_DATA force full commit, so lag stays 0 and duplicate skip succeeds cleanly.
                 EXTENSION.appliedEvents.clear();
                 try (WalWriter writer = engine.getWalWriter(token)) {
                     appendIntRow(writer, 20, baseTs + 2_000_000L);
-                    writer.commit();
+                    writer.commitRemoteData(1L, -1L, Numbers.LONG_NULL);
                     appendIntRow(writer, 999, baseTs + 1_000_000L);
                     writer.commitRemoteData(1L, 10L, Numbers.LONG_NULL);
                 }
 
                 runApplyOnce(token);
-                if (!mergeAppendEnabled) {
-                    Assert.assertEquals("txn 2 must be parked in WAL lag before duplicate txn 3 runs", 1, readLagRowCount(token));
-                }
+                Assert.assertEquals("untagged REMOTE_DATA must force full commit and leave zero WAL lag", 0, readLagRowCount(token));
                 runApplyOnce(token);
                 drainWalQueue();
 
+                engine.releaseInactive();
                 assertQuery("SELECT x, ts FROM " + tableName + " ORDER BY ts")
                         .noLeakCheck()
                         .timestamp("ts")
@@ -647,223 +380,6 @@ public class WalRemoteDataTest extends AbstractCairoTest {
             execute("DROP TABLE IF EXISTS t_merge_on");
             execute("DROP TABLE IF EXISTS t_merge_off");
         }
-    }
-
-    @Test
-    public void testDuplicateRemoteDataWithO3LagMatrixAndReopen() throws Exception {
-        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
-        setProperty(PropertyKey.CAIRO_WAL_APPLY_TABLE_TIME_QUOTA, 0);
-        assertMemoryLeak(() -> {
-            final long day1 = parseFloorPartialTimestamp("2026-01-01T00:00:00.000000Z");
-            final long day2 = parseFloorPartialTimestamp("2026-01-02T00:00:00.000000Z");
-
-            // (a) Indexed SYMBOL table: fast-lag path AND full O3-lag path, followed by another commit & indexed query.
-            execute("CREATE TABLE t_idx (sym SYMBOL INDEX, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            final TableToken tIdx = engine.verifyTableName("t_idx");
-            try (WalWriter w = engine.getWalWriter(tIdx)) {
-                appendSymIntRow(w, "a", 1, day1 + 10_000_000L);
-                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
-            }
-            drainWalQueue();
-
-            // Fast-lag path: in-order lag at +20s (> maxTs +10s) followed by duplicate at +15s (< +20s).
-            try (WalWriter w = engine.getWalWriter(tIdx)) {
-                appendSymIntRow(w, "b", 2, day1 + 20_000_000L);
-                w.commit();
-                appendSymIntRow(w, "dup_fast", 999, day1 + 15_000_000L);
-                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
-            }
-            runApplyOnce(tIdx);
-            Assert.assertEquals(1, readLagRowCount(tIdx));
-            runApplyOnce(tIdx);
-            drainWalQueue();
-            Assert.assertEquals(0, readLagRowCount(tIdx));
-
-            // Full O3-lag path: out-of-order lag at +5s (< maxTs +20s) followed by duplicate at +4s (< +5s).
-            try (WalWriter w = engine.getWalWriter(tIdx)) {
-                appendSymIntRow(w, "a", 3, day1 + 5_000_000L);
-                w.commit();
-                appendSymIntRow(w, "dup_o3", 888, day1 + 4_000_000L);
-                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
-            }
-            runApplyOnce(tIdx);
-            Assert.assertEquals(1, readLagRowCount(tIdx));
-            runApplyOnce(tIdx);
-            drainWalQueue();
-            Assert.assertEquals(0, readLagRowCount(tIdx));
-
-            // Follow-up commit after both fast-lag and O3-lag flushes, then indexed lookup.
-            try (WalWriter w = engine.getWalWriter(tIdx)) {
-                appendSymIntRow(w, "a", 4, day1 + 30_000_000L);
-                w.commitRemoteData(1L, 2L, Numbers.LONG_NULL);
-            }
-            drainWalQueue();
-
-            assertQuery("SELECT sym, v, ts FROM t_idx WHERE sym = 'a' ORDER BY ts")
-                    .noLeakCheck()
-                    .timestamp("ts")
-                    .returns("""
-                            sym\tv\tts
-                            a\t3\t2026-01-01T00:00:05.000000Z
-                            a\t1\t2026-01-01T00:00:10.000000Z
-                            a\t4\t2026-01-01T00:00:30.000000Z
-                            """);
-            assertQuery("SELECT sym, v, ts FROM t_idx WHERE sym = 'b' ORDER BY ts")
-                    .noLeakCheck()
-                    .timestamp("ts")
-                    .returns("""
-                            sym\tv\tts
-                            b\t2\t2026-01-01T00:00:20.000000Z
-                            """);
-            assertQuery("SELECT sym, v, ts FROM t_idx ORDER BY ts")
-                    .noLeakCheck()
-                    .timestamp("ts")
-                    .expectSize()
-                    .returns("""
-                            sym\tv\tts
-                            a\t3\t2026-01-01T00:00:05.000000Z
-                            a\t1\t2026-01-01T00:00:10.000000Z
-                            b\t2\t2026-01-01T00:00:20.000000Z
-                            a\t4\t2026-01-01T00:00:30.000000Z
-                            """);
-
-            // (b) DEDUP table with var-size (VARCHAR and STRING) dedup keys under non-empty O3 lag + duplicate REMOTE_DATA.
-            execute("CREATE TABLE t_dedup (vk VARCHAR, sk STRING, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, vk, sk)");
-            final TableToken tDedup = engine.verifyTableName("t_dedup");
-            try (WalWriter w = engine.getWalWriter(tDedup)) {
-                appendVarDedupRow(w, "k1", "s1", 1, day1 + 10_000_000L);
-                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
-            }
-            drainWalQueue();
-
-            // Two overlapping rows in WAL lag at +20s (deduplicating against each other), followed by duplicate at +15s.
-            try (WalWriter w = engine.getWalWriter(tDedup)) {
-                appendVarDedupRow(w, "k2", "s2", 10, day1 + 20_000_000L);
-                appendVarDedupRow(w, "k2", "s2", 20, day1 + 20_000_000L);
-                w.commit();
-                appendVarDedupRow(w, "k_dup", "s_dup", 999, day1 + 15_000_000L);
-                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
-            }
-            runApplyOnce(tDedup);
-            Assert.assertEquals(2, readLagRowCount(tDedup));
-            runApplyOnce(tDedup);
-            drainWalQueue();
-
-            assertQuery("SELECT vk, sk, v, ts FROM t_dedup ORDER BY ts")
-                    .noLeakCheck()
-                    .timestamp("ts")
-                    .expectSize()
-                    .returns("""
-                            vk\tsk\tv\tts
-                            k1\ts1\t1\t2026-01-01T00:00:10.000000Z
-                            k2\ts2\t20\t2026-01-01T00:00:20.000000Z
-                            """);
-            Assert.assertEquals(0L, engine.getRecentWriteTracker().getWriteStats(tDedup).getWalRowCount());
-
-            // (c) Empty table artificial placeholder partition with walLagRowCount > 0 flushed by duplicate REMOTE_DATA.
-            execute("CREATE TABLE t_empty_lag (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            final TableToken tEmptyLag = engine.verifyTableName("t_empty_lag");
-            EXTENSION.setWatermark(tEmptyLag, 1L, 5L);
-            try (WalWriter w = engine.getWalWriter(tEmptyLag)) {
-                appendIntRow(w, 77, day1 + 2_000_000L);
-                w.commit();
-                appendIntRow(w, 999, day1 + 1_000_000L);
-                w.commitRemoteData(1L, 5L, Numbers.LONG_NULL);
-            }
-            runApplyOnce(tEmptyLag);
-            Assert.assertEquals(1, readLagRowCount(tEmptyLag));
-            runApplyOnce(tEmptyLag);
-            drainWalQueue();
-
-            // Reopen persistence: release inactive writers/readers and verify flushed lag survives and duplicate is not replayed.
-            engine.releaseInactive();
-            assertQuery("SELECT x, ts FROM t_empty_lag ORDER BY ts")
-                    .noLeakCheck()
-                    .timestamp("ts")
-                    .expectSize()
-                    .returns("""
-                            x\tts
-                            77\t2026-01-01T00:00:02.000000Z
-                            """);
-
-            // (d) Parquet partitions with O3 lag merging into earlier Parquet partition + Parquet last partition receiving duplicate.
-            execute("CREATE TABLE t_pq (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            final TableToken tPq = engine.verifyTableName("t_pq");
-            try (WalWriter w = engine.getWalWriter(tPq)) {
-                appendIntRow(w, 1, day1 + 1_000_000L);
-                appendIntRow(w, 2, day2 + 1_000_000L);
-                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
-            }
-            drainWalQueue();
-            execute("ALTER TABLE t_pq CONVERT PARTITION TO PARQUET LIST '2026-01-01'");
-            drainWalQueue();
-
-            // O3 lag row targeting earlier Parquet partition (day1 + 2s), followed by duplicate at day1 + 1s.
-            try (WalWriter w = engine.getWalWriter(tPq)) {
-                appendIntRow(w, 3, day1 + 2_000_000L);
-                w.commit();
-                appendIntRow(w, 999, day1 + 1_000_000L);
-                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
-            }
-            runApplyOnce(tPq);
-            Assert.assertEquals(1, readLagRowCount(tPq));
-            runApplyOnce(tPq);
-            drainWalQueue();
-
-            // Convert last partition to Parquet too, then receive duplicate REMOTE_DATA(1, 1).
-            execute("ALTER TABLE t_pq CONVERT PARTITION TO PARQUET LIST '2026-01-02'");
-            drainWalQueue();
-            try (WalWriter w = engine.getWalWriter(tPq)) {
-                appendIntRow(w, 888, day2 + 3_000_000L);
-                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
-            }
-            drainWalQueue();
-
-            assertQuery("SELECT x, ts FROM t_pq ORDER BY ts")
-                    .noLeakCheck()
-                    .timestamp("ts")
-                    .expectSize()
-                    .returns("""
-                            x\tts
-                            1\t2026-01-01T00:00:01.000000Z
-                            3\t2026-01-01T00:00:02.000000Z
-                            2\t2026-01-02T00:00:01.000000Z
-                            """);
-
-            // (e) Read-only last partition with O3 lag targeting an earlier writable partition + duplicate REMOTE_DATA.
-            execute("CREATE TABLE t_ro (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            final TableToken tRo = engine.verifyTableName("t_ro");
-            try (WalWriter w = engine.getWalWriter(tRo)) {
-                appendIntRow(w, 1, day1 + 1_000_000L);
-                appendIntRow(w, 2, day2 + 1_000_000L);
-                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
-            }
-            drainWalQueue();
-            try (WalWriter w = engine.getWalWriter(tRo)) {
-                appendIntRow(w, 3, day1 + 2_000_000L);
-                w.commit();
-                appendIntRow(w, 999, day1 + 1_000_000L);
-                w.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
-            }
-            runApplyOnce(tRo);
-            Assert.assertEquals(1, readLagRowCount(tRo));
-            try (TableWriter tw = getWriter(tRo)) {
-                tw.getTxWriter().setPartitionReadOnly(1, true);
-            }
-            runApplyOnce(tRo);
-            drainWalQueue();
-
-            assertQuery("SELECT x, ts FROM t_ro ORDER BY ts")
-                    .noLeakCheck()
-                    .timestamp("ts")
-                    .expectSize()
-                    .returns("""
-                            x\tts
-                            1\t2026-01-01T00:00:01.000000Z
-                            3\t2026-01-01T00:00:02.000000Z
-                            2\t2026-01-02T00:00:01.000000Z
-                            """);
-        });
     }
 
     @Test
@@ -893,7 +409,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
 
                 // Write 1 row so segmentRowCount == 1, then test (Long.MAX_VALUE >>> 5) - segmentRowCount + 1 overflow.
                 writer.getColumnPrimaryMemory(0).putInt(10);
-                writer.getDesignatedTimestampMemory().putLong128(baseTs, 0L);
+                writer.getColumnPrimaryMemory(1).putLong128(baseTs, 0L);
                 writer.finishRemoteColumnarWrite(1, baseTs, baseTs, false);
                 writer.commitRemoteData(0L, -1L, Numbers.LONG_NULL);
 
@@ -905,7 +421,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
 
                 // Multi-batch finishRemoteColumnarWrite in the same txn (rowCount=2 then rowCount=3, with OOO merge).
                 final MemoryMA xMem = writer.getColumnPrimaryMemory(0);
-                final MemoryMA tsMem = writer.getDesignatedTimestampMemory();
+                final MemoryMA tsMem = writer.getColumnPrimaryMemory(1);
                 xMem.putInt(20);
                 xMem.putInt(30);
                 tsMem.putLong128(baseTs + 2_000_000L, 1L);
@@ -973,7 +489,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                             "during columnar write"
                     );
                     TestUtils.assertContains(
-                            Assert.assertThrows(CairoException.class, writer::getDesignatedTimestampMemory).getFlyweightMessage(),
+                            Assert.assertThrows(CairoException.class, () -> writer.getColumnPrimaryMemory(3)).getFlyweightMessage(),
                             "during columnar write"
                     );
                     TestUtils.assertContains(
@@ -1023,7 +539,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                 // 2. Over-written fixed column (2 ints written for rowCount=1).
                 writer.getColumnPrimaryMemory(0).putInt(1);
                 writer.getColumnPrimaryMemory(0).putInt(2);
-                writer.getDesignatedTimestampMemory().putLong128(baseTs, 0L);
+                writer.getColumnPrimaryMemory(5).putLong128(baseTs, 0L);
                 TestUtils.assertContains(
                         Assert.assertThrows(CairoException.class, () -> writer.finishRemoteColumnarWrite(1, baseTs, baseTs, false)).getFlyweightMessage(),
                         "size mismatch"
@@ -1032,8 +548,8 @@ public class WalRemoteDataTest extends AbstractCairoTest {
 
                 // 3. Partial fixed column (1 int written for rowCount=2).
                 writer.getColumnPrimaryMemory(0).putInt(1);
-                writer.getDesignatedTimestampMemory().putLong128(baseTs, 0L);
-                writer.getDesignatedTimestampMemory().putLong128(baseTs + 1_000L, 1L);
+                writer.getColumnPrimaryMemory(5).putLong128(baseTs, 0L);
+                writer.getColumnPrimaryMemory(5).putLong128(baseTs + 1_000L, 1L);
                 TestUtils.assertContains(
                         Assert.assertThrows(CairoException.class, () -> writer.finishRemoteColumnarWrite(2, baseTs, baseTs + 1_000L, false)).getFlyweightMessage(),
                         "size mismatch"
@@ -1041,7 +557,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                 writer.rollback();
 
                 // 4. Lied setRowValueNotNullColumnar without writing bytes.
-                writer.getDesignatedTimestampMemory().putLong128(baseTs, 0L);
+                writer.getColumnPrimaryMemory(5).putLong128(baseTs, 0L);
                 writer.setRowValueNotNullColumnar(0, 0L);
                 TestUtils.assertContains(
                         Assert.assertThrows(CairoException.class, () -> writer.finishRemoteColumnarWrite(1, baseTs, baseTs, false)).getFlyweightMessage(),
@@ -1060,7 +576,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                         // Over-write: write 2 values for rowCount=1.
                         writeVarColValue(writer, varCol, "v1", arr);
                         writeVarColValue(writer, varCol, "v2", arr);
-                        writer.getDesignatedTimestampMemory().putLong128(baseTs, 0L);
+                        writer.getColumnPrimaryMemory(5).putLong128(baseTs, 0L);
                         TestUtils.assertContains(
                                 Assert.assertThrows(CairoException.class, () -> writer.finishRemoteColumnarWrite(1, baseTs, baseTs, false)).getFlyweightMessage(),
                                 "size mismatch"
@@ -1069,8 +585,8 @@ public class WalRemoteDataTest extends AbstractCairoTest {
 
                         // Partial: write 1 value for rowCount=2.
                         writeVarColValue(writer, varCol, "v1", arr);
-                        writer.getDesignatedTimestampMemory().putLong128(baseTs, 0L);
-                        writer.getDesignatedTimestampMemory().putLong128(baseTs + 1_000L, 1L);
+                        writer.getColumnPrimaryMemory(5).putLong128(baseTs, 0L);
+                        writer.getColumnPrimaryMemory(5).putLong128(baseTs + 1_000L, 1L);
                         TestUtils.assertContains(
                                 Assert.assertThrows(CairoException.class, () -> writer.finishRemoteColumnarWrite(2, baseTs, baseTs + 1_000L, false)).getFlyweightMessage(),
                                 "size mismatch"
@@ -1079,7 +595,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
 
                         // Var-size primary-only dirty write at segmentRowCount == 0.
                         writer.getColumnPrimaryMemory(varCol).putLong(0xDEADBEEFL);
-                        writer.getDesignatedTimestampMemory().putLong128(baseTs, 0L);
+                        writer.getColumnPrimaryMemory(5).putLong128(baseTs, 0L);
                         TestUtils.assertContains(
                                 Assert.assertThrows(CairoException.class, () -> writer.finishRemoteColumnarWrite(1, baseTs, baseTs, false)).getFlyweightMessage(),
                                 "data size mismatch"
@@ -1093,13 +609,13 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                     writeVarColValue(writer, 2, "row0_b", arr);
                     writeVarColValue(writer, 3, "row0_v_long_string_out_of_line", arr);
                     writeVarColValue(writer, 4, null, arr);
-                    writer.getDesignatedTimestampMemory().putLong128(baseTs, 0L);
+                    writer.getColumnPrimaryMemory(5).putLong128(baseTs, 0L);
                     writer.finishRemoteColumnarWrite(1, baseTs, baseTs, false);
                     writer.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
 
                     for (int varCol : new int[]{1, 2, 3, 4}) {
                         writer.getColumnPrimaryMemory(varCol).putLong(0xCAFEBABEL);
-                        writer.getDesignatedTimestampMemory().putLong128(baseTs + 1_000_000L, 1L);
+                        writer.getColumnPrimaryMemory(5).putLong128(baseTs + 1_000_000L, 1L);
                         TestUtils.assertContains(
                                 Assert.assertThrows(CairoException.class, () -> writer.finishRemoteColumnarWrite(1, baseTs + 1_000_000L, baseTs + 1_000_000L, false)).getFlyweightMessage(),
                                 "data size mismatch"
@@ -1110,7 +626,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                     // Follow up with a clean row where var-size columns are omitted (backfilled with nulls)
                     // to prove rollback restored both .d and .i cleanly.
                     writer.getColumnPrimaryMemory(0).putInt(20);
-                    writer.getDesignatedTimestampMemory().putLong128(baseTs + 2_000_000L, 1L);
+                    writer.getColumnPrimaryMemory(5).putLong128(baseTs + 2_000_000L, 1L);
                     writer.finishRemoteColumnarWrite(1, baseTs + 2_000_000L, baseTs + 2_000_000L, false);
                     writer.commitRemoteData(1L, 2L, Numbers.LONG_NULL);
                 }
@@ -1590,9 +1106,9 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                 Assert.assertEquals(Long.BYTES, writer.getColumnSecondaryMemory(1).getAppendOffset());
                 writer.rollback();
 
-                writer.getDesignatedTimestampMemory().putLong128(baseTs, 0L);
+                writer.getColumnPrimaryMemory(3).putLong128(baseTs, 0L);
                 writer.rollback();
-                Assert.assertEquals(0L, writer.getDesignatedTimestampMemory().getAppendOffset());
+                Assert.assertEquals(0L, writer.getColumnPrimaryMemory(3).getAppendOffset());
                 writer.rollback();
 
                 writer.resolveSymbolForRemote(2, "leaked_sym");
@@ -1610,7 +1126,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                 writer.getColumnPrimaryMemory(0).putInt(999);
                 writer.getColumnPrimaryMemory(1).putStr("discard");
                 writer.getColumnSecondaryMemory(1).putLong(9999L);
-                writer.getDesignatedTimestampMemory().putLong128(baseTs + 1_000_000L, 1L);
+                writer.getColumnPrimaryMemory(3).putLong128(baseTs + 1_000_000L, 1L);
                 writer.rollbackToSavepoint();
 
                 final TableWriter.Row row2 = writer.newRow(baseTs + 2_000_000L);
@@ -1622,7 +1138,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
 
                 // 3. Empty WAL_DEDUP_MODE_REPLACE_RANGE commit with dirty remote columnar write must rewind offsets.
                 writer.getColumnPrimaryMemory(0).putInt(555);
-                writer.getDesignatedTimestampMemory().putLong128(baseTs + 3_000_000L, 2L);
+                writer.getColumnPrimaryMemory(3).putLong128(baseTs + 3_000_000L, 2L);
                 writer.resolveSymbolForRemote(2, "leaked_empty_replace");
                 writer.commitRemoteData(1L, 10L, Numbers.LONG_NULL, baseTs + 10_000_000L, baseTs + 20_000_000L, WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE);
 
@@ -1843,20 +1359,18 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                 writer.getColumnSecondaryMemory(15).putLong(writer.getColumnPrimaryMemory(15).putBin(new ByteArrayBin(new byte[]{1, 2, 3})));
                 VarcharTypeDriver.appendValue(writer.getColumnSecondaryMemory(16), writer.getColumnPrimaryMemory(16), new Utf8String("vc_value_long_enough"));
                 ArrayTypeDriver.appendValue(writer.getColumnSecondaryMemory(17), writer.getColumnPrimaryMemory(17), arr);
-                writer.getDesignatedTimestampMemory().putLong128(baseTs + 20_000_000L, 0L);
+                writer.getColumnPrimaryMemory(18).putLong128(baseTs + 20_000_000L, 0L);
                 writer.finishRemoteColumnarWrite(1, baseTs + 20_000_000L, baseTs + 20_000_000L, false);
                 writer.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
 
                 // Row 1: omit all non-timestamp columns -> null backfill (including SYMBOL null flag).
-                writer.getDesignatedTimestampMemory().putLong128(baseTs + 10_000_000L, 1L);
+                writer.getColumnPrimaryMemory(18).putLong128(baseTs + 10_000_000L, 1L);
                 writer.finishRemoteColumnarWrite(1, baseTs + 10_000_000L, baseTs + 10_000_000L, false);
-                writer.commit();
+                writer.commitRemoteData(1L, -1L, Numbers.LONG_NULL);
             }
             drainWalQueue();
 
             // Row 2: another all-types row at +15s followed by O3 duplicate REMOTE_DATA(1, 1) at +12s.
-            // Row 2 enters O3 WAL lag; duplicate REMOTE_DATA(1, 1) triggers commitWalLag full O3 merge across
-            // all 6 fixed-width kernels + all 4 var-size kernels!
             try (WalWriter writer = engine.getWalWriter(token);
                  DirectArray arr = new DirectArray(configuration)) {
                 arr.setType(ColumnType.encodeArrayType(ColumnType.DOUBLE, 1));
@@ -1883,17 +1397,17 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                 writer.getColumnSecondaryMemory(15).putLong(writer.getColumnPrimaryMemory(15).putBin(new ByteArrayBin(new byte[]{4, 5})));
                 VarcharTypeDriver.appendValue(writer.getColumnSecondaryMemory(16), writer.getColumnPrimaryMemory(16), new Utf8String("vc_row2_long_string"));
                 ArrayTypeDriver.appendValue(writer.getColumnSecondaryMemory(17), writer.getColumnPrimaryMemory(17), arr);
-                writer.getDesignatedTimestampMemory().putLong128(baseTs + 15_000_000L, 0L);
+                writer.getColumnPrimaryMemory(18).putLong128(baseTs + 15_000_000L, 0L);
                 writer.finishRemoteColumnarWrite(1, baseTs + 15_000_000L, baseTs + 15_000_000L, false);
-                writer.commit();
+                writer.commitRemoteData(1L, 2L, Numbers.LONG_NULL);
 
-                // Duplicate REMOTE_DATA(1, 1) at +12s (< +15s) keeps row 2 in WAL lag until duplicate skip runs.
-                writer.getDesignatedTimestampMemory().putLong128(baseTs + 12_000_000L, 1L);
+                // Duplicate REMOTE_DATA(1, 1) at +12s (< +15s) is skipped cleanly because REMOTE_DATA leaves zero lag.
+                writer.getColumnPrimaryMemory(18).putLong128(baseTs + 12_000_000L, 1L);
                 writer.finishRemoteColumnarWrite(1, baseTs + 12_000_000L, baseTs + 12_000_000L, false);
                 writer.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
             }
             runApplyOnce(token);
-            Assert.assertEquals(1, readLagRowCount(token));
+            Assert.assertEquals(0, readLagRowCount(token));
             runApplyOnce(token);
             drainWalQueue();
 
@@ -1912,30 +1426,30 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                 Assert.assertTrue("null backfill of SYMBOL column must update null flag", reader.getSymbolMapReader(13).containsNullValue());
             }
 
-            // TIMESTAMP_NS table test (designated nanosecond timestamp columnar write + O3 lag flush).
+            // TIMESTAMP_NS table test (designated nanosecond timestamp columnar write + duplicate skip).
             execute("CREATE TABLE ts_ns_tbl (x INT, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY WAL");
             final TableToken nsToken = engine.verifyTableName("ts_ns_tbl");
             final long nsBase = parseFloorPartialTimestamp("2026-01-01T00:00:00.000000Z") * 1000L;
             try (WalWriter writer = engine.getWalWriter(nsToken)) {
                 writer.getColumnPrimaryMemory(0).putInt(100);
-                writer.getDesignatedTimestampMemory().putLong128(nsBase + 2_000_000_000L, 0L);
+                writer.getColumnPrimaryMemory(1).putLong128(nsBase + 2_000_000_000L, 0L);
                 writer.finishRemoteColumnarWrite(1, nsBase + 2_000_000_000L, nsBase + 2_000_000_000L, false);
                 writer.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
             }
             drainWalQueue();
             try (WalWriter writer = engine.getWalWriter(nsToken)) {
                 writer.getColumnPrimaryMemory(0).putInt(50);
-                writer.getDesignatedTimestampMemory().putLong128(nsBase + 1_500_000_000L, 0L);
+                writer.getColumnPrimaryMemory(1).putLong128(nsBase + 1_500_000_000L, 0L);
                 writer.finishRemoteColumnarWrite(1, nsBase + 1_500_000_000L, nsBase + 1_500_000_000L, false);
-                writer.commit();
+                writer.commitRemoteData(1L, 2L, Numbers.LONG_NULL);
 
                 writer.getColumnPrimaryMemory(0).putInt(999);
-                writer.getDesignatedTimestampMemory().putLong128(nsBase + 1_000_000_000L, 1L);
+                writer.getColumnPrimaryMemory(1).putLong128(nsBase + 1_000_000_000L, 1L);
                 writer.finishRemoteColumnarWrite(1, nsBase + 1_000_000_000L, nsBase + 1_000_000_000L, false);
                 writer.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
             }
             runApplyOnce(nsToken);
-            Assert.assertEquals(1, readLagRowCount(nsToken));
+            Assert.assertEquals(0, readLagRowCount(nsToken));
             runApplyOnce(nsToken);
             drainWalQueue();
 
@@ -2019,7 +1533,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             final long baseTs = parseFloorPartialTimestamp("2026-01-01T00:00:00.000000Z");
 
-            // 1. Direct 6-arg WalTxnDetails.calculateInsertTransactionBlock overload (delegates with NONE, null)
+            // 1. Direct WalTxnDetails.calculateInsertTransactionBlock with NONE/null
             //    + coalescing REMOTE_DATA followed by regular DATA (exercises isNextRemoteData==false and
             //    ApplyWal2TableJob non-REMOTE_DATA txn in a block).
             execute("CREATE TABLE t_mix (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -2040,7 +1554,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                 tempPath.of(root).concat(tMix);
                 details.readObservableTxnMeta(tempPath, cursor, tempPath.size(), 0, Long.MIN_VALUE, Long.MAX_VALUE);
                 final TableWriterPressureControl pc = engine.getTableSequencerAPI().getTxnTracker(tMix).getMemPressureControl();
-                final int blockSize = details.calculateInsertTransactionBlock(1, pc, 1000, Long.MIN_VALUE, false, null);
+                final int blockSize = details.calculateInsertTransactionBlock(1, pc, 1000, Long.MIN_VALUE, false, null, TableDefinitionExtension.NONE, null, -1L);
                 Assert.assertEquals(3, blockSize);
             }
             drainWalQueue();
@@ -2135,15 +1649,16 @@ public class WalRemoteDataTest extends AbstractCairoTest {
 
             try (WalWriter writer = engine.getWalWriter(token)) {
                 // 1. All active columns written directly with a dropped column present (needsBackfill == false).
+                final int tsIdx = writer.getMetadata().getTimestampIndex();
                 writer.getColumnPrimaryMemory(0).putInt(1);
                 StringTypeDriver.appendValue(writer.getColumnSecondaryMemory(2), writer.getColumnPrimaryMemory(2), "direct");
-                writer.getDesignatedTimestampMemory().putLong128(baseTs, 0L);
+                writer.getColumnPrimaryMemory(tsIdx).putLong128(baseTs, 0L);
                 writer.finishRemoteColumnarWrite(1, baseTs, baseTs, false);
                 writer.commitRemoteData(1L, 1L, Numbers.LONG_NULL);
 
                 // 2. Var-size column written directly while fixed column omitted + dropped column present (needsBackfill == true).
                 StringTypeDriver.appendValue(writer.getColumnSecondaryMemory(2), writer.getColumnPrimaryMemory(2), "var_direct");
-                writer.getDesignatedTimestampMemory().putLong128(baseTs + 1_000_000L, 1L);
+                writer.getColumnPrimaryMemory(tsIdx).putLong128(baseTs + 1_000_000L, 1L);
                 writer.finishRemoteColumnarWrite(1, baseTs + 1_000_000L, baseTs + 1_000_000L, false);
                 writer.commitRemoteData(1L, 2L, Numbers.LONG_NULL);
 
@@ -2190,21 +1705,6 @@ public class WalRemoteDataTest extends AbstractCairoTest {
     private static void appendIntRow(WalWriter writer, int x, long ts) {
         final TableWriter.Row row = writer.newRow(ts);
         row.putInt(0, x);
-        row.append();
-    }
-
-    private static void appendSymIntRow(WalWriter writer, CharSequence sym, int v, long ts) {
-        final TableWriter.Row row = writer.newRow(ts);
-        row.putSym(0, sym);
-        row.putInt(1, v);
-        row.append();
-    }
-
-    private static void appendVarDedupRow(WalWriter writer, String vk, String sk, int v, long ts) {
-        final TableWriter.Row row = writer.newRow(ts);
-        row.putVarchar(0, new Utf8String(vk));
-        row.putStr(1, sk);
-        row.putInt(2, v);
         row.append();
     }
 
@@ -2323,7 +1823,7 @@ public class WalRemoteDataTest extends AbstractCairoTest {
         }
 
         @Override
-        protected boolean prefersAppliedBaseRefresh() {
+        protected boolean prefersAppliedBaseRefresh(TableToken baseTableToken) {
             return true;
         }
     }
@@ -2481,7 +1981,13 @@ public class WalRemoteDataTest extends AbstractCairoTest {
         private final List<Byte> truncateTypes = new ArrayList<>();
 
         @Override
-        public int applyUnknownWalTxn(byte walTxnType, TableWriter writer, WalEventCursor cursor, long seqTxn) {
+        public int applyUnknownWalTxn(
+                byte walTxnType,
+                TableWriter writer,
+                WalEventCursor cursor,
+                long seqTxn,
+                @Nullable OperationExecutor operationExecutor
+        ) {
             if (walTxnType == CUSTOM_TRUNCATE_TYPE) {
                 writer.truncate();
                 writer.markSeqTxnCommitted(seqTxn);

@@ -256,23 +256,6 @@ public interface TableDefinitionExtension {
     }
 
     /**
-     * Reconciles adaptive-tracked definition files when recovering from a legacy v3 save point
-     * that predates extension-section snapshots. Implementations must leave {@code tablePath} at
-     * {@code rootLen}.
-     *
-     * @return true when any definition file on disk was modified
-     */
-    default boolean reconcileLegacyAdaptiveEpoch(
-            FilesFacade ff,
-            Path tablePath,
-            int rootLen,
-            TableToken tableToken,
-            long epochSeqTxn
-    ) {
-        return false;
-    }
-
-    /**
      * Reconciles any uncommitted tentative write in the extension's adaptive-tracked definition files
      * back to {@code seqTxn} before a save point snapshots them. Only rewrites a file when it holds
      * a tentative write ahead of {@code seqTxn}. Leaves {@code tablePath} at {@code rootLen}.

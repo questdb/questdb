@@ -215,7 +215,7 @@ public class AlterOperation extends AbstractOperation implements Mutable {
     }
 
     @Override
-    protected void authorize0() {
+    public void authorize() {
         final SecurityContext securityContext = this.securityContext;
         if (securityContext == null) {
             throw CairoException.nonCritical()

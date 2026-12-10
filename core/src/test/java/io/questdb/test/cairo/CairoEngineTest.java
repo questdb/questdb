@@ -734,7 +734,7 @@ public class CairoEngineTest extends AbstractCairoTest {
     @Test
     public void testRenameUnsafe() throws Exception {
         // renameUnsafe renames a WAL table as rename does: the registry, the sequencer's log and the _name file.
-        // It skips the read-only gate the enterprise engine puts on getWalWriter, which a replica test covers.
+        // It skips the read-only gate that a read-only engine override puts on getWalWriter.
         assertMemoryLeak(() -> {
             final TableToken x = TestUtils.createTable(
                     engine,

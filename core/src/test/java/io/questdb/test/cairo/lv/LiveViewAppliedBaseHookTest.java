@@ -33,16 +33,14 @@ import org.junit.Test;
 
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Verifies the per-base-table {@link LiveViewRefreshJob#prefersAppliedBaseRefresh(TableToken)} hook
- * and its default delegation to the no-arg {@link LiveViewRefreshJob#prefersAppliedBaseRefresh()}.
+ * Verifies the per-base-table {@link LiveViewRefreshJob#prefersAppliedBaseRefresh(TableToken)} hook.
  */
 public class LiveViewAppliedBaseHookTest extends AbstractLiveViewTest {
 
     @Test
-    public void testPerTablePrefersAppliedBaseRefreshDelegationAndRouting() throws Exception {
+    public void testPerTablePrefersAppliedBaseRefreshRouting() throws Exception {
         assertMemoryLeak(() -> {
             currentMicros = 1_700_000_000_000_000L;
             execute("CREATE TABLE base_a (sym SYMBOL, v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -67,19 +65,11 @@ public class LiveViewAppliedBaseHookTest extends AbstractLiveViewTest {
             Assert.assertNotNull(lvA);
             Assert.assertNotNull(lvB);
 
-            // Seed both live views cleanly.
-            final AtomicInteger noArgCalls = new AtomicInteger();
-            try (LiveViewRefreshJob seedJob = new LiveViewRefreshJob(0, engine, 1) {
-                @Override
-                protected boolean prefersAppliedBaseRefresh() {
-                    noArgCalls.incrementAndGet();
-                    return false;
-                }
-            }) {
+            // Seed both live views cleanly using the default hook (false).
+            try (LiveViewRefreshJob seedJob = new LiveViewRefreshJob(0, engine, 1)) {
                 while (seedJob.run()) {
                     // drain seed
                 }
-                // Trigger one incremental refresh so default prefersAppliedBaseRefresh(TableToken) delegates to no-arg.
                 execute("INSERT INTO base_a VALUES ('s', 10.0, '2024-01-01T00:01:00.000000Z')");
                 execute("INSERT INTO base_b VALUES ('s', 20.0, '2024-01-01T00:01:00.000000Z')");
                 drainWalQueue();
@@ -88,7 +78,6 @@ public class LiveViewAppliedBaseHookTest extends AbstractLiveViewTest {
                     // drain flush
                 }
             }
-            Assert.assertTrue("default prefersAppliedBaseRefresh(TableToken) must delegate to no-arg", noArgCalls.get() > 0);
 
             // Now route ONLY base_a through applied-base refresh (coupled, gated by FLUSH EVERY)
             // while base_b stays on the raw-WAL lead path (refreshes into in-memory lead before FLUSH EVERY elapses).

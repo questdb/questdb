@@ -24,13 +24,17 @@
 
 package io.questdb.griffin.engine.ops;
 
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.OperationFuture;
+import io.questdb.griffin.ReadOnlyStatementGate;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.mp.SCSequence;
 import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
+
+import java.util.concurrent.locks.Lock;
 
 /**
  * Operation represents immutable user request to execute a DDL against the database. It aims to
@@ -41,6 +45,52 @@ import org.jetbrains.annotations.Nullable;
  * When operation is no longer needed, it must be closed to release resources.
  */
 public interface Operation extends QuietCloseable {
+
+    /**
+     * Executes a DDL {@link Operation} behind the shared read-only / role-switch fence:
+     * fast-refuses when read-only, runs {@link #beforeExecute} outside the fence, re-checks
+     * {@link ReadOnlyStatementGate#isRefusedOnReadOnly} under the role-switch read lock, and
+     * runs {@link #rollbackBeforeExecute} if execution aborts before {@link #execute} is entered.
+     */
+    static OperationFuture executeFenced(
+            Operation op,
+            int sqlType,
+            CairoEngine engine,
+            SqlExecutionContext sqlExecutionContext,
+            @Nullable SCSequence eventSubSequence
+    ) throws SqlException {
+        if (engine.isReadOnlyMode()
+                && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine)) {
+            throw CairoException.readOnlyAccess();
+        }
+        op.beforeExecute(sqlExecutionContext);
+        boolean executeEntered = false;
+        try {
+            final Lock lock = engine.getRoleSwitchReadLock();
+            lock.lock();
+            try {
+                // Authoritative in-lock re-check against the role flip, which holds the WRITE side of this
+                // lock around the read-only flag publish. op.execute() runs inside the read hold so the flip
+                // cannot interleave (its write acquire waits), while other commits share the read side.
+                if (engine.isReadOnlyMode()
+                        && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine)) {
+                    throw CairoException.readOnlyAccess();
+                }
+                executeEntered = true;
+                return op.execute(sqlExecutionContext, eventSubSequence);
+            } finally {
+                lock.unlock();
+            }
+        } finally {
+            if (!executeEntered) {
+                try {
+                    op.rollbackBeforeExecute();
+                } catch (Throwable ignored) {
+                    // Do not mask the primary failure.
+                }
+            }
+        }
+    }
 
     /**
      * Runs preparatory work (such as external I/O) before acquiring the role-switch fence for

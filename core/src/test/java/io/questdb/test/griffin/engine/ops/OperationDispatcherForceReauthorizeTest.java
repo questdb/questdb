@@ -103,13 +103,12 @@ public class OperationDispatcherForceReauthorizeTest extends AbstractCairoTest {
 
             final TableToken token = engine.verifyTableName("t");
             final AtomicInteger authorizeCalls = new AtomicInteger();
-            final AtomicBoolean sawReadLockOnSecondAuth = new AtomicBoolean();
+            final AtomicBoolean sawReadLockOnAuth = new AtomicBoolean();
             final SecurityContext dynamicCtx = new AllowAllSecurityContext() {
                 @Override
                 public void authorizeAlterTableDropPartition(TableToken tableToken) {
-                    if (authorizeCalls.incrementAndGet() == 2) {
-                        sawReadLockOnSecondAuth.set(ROLE_SWITCH_LOCK.getReadHoldCount() > 0);
-                    }
+                    authorizeCalls.incrementAndGet();
+                    sawReadLockOnAuth.set(ROLE_SWITCH_LOCK.getReadHoldCount() > 0);
                     if (SIMULATED_REPLICA.get()) {
                         throw CairoException.readOnlyAccess();
                     }
@@ -145,8 +144,8 @@ public class OperationDispatcherForceReauthorizeTest extends AbstractCairoTest {
                 }
             }
 
-            Assert.assertEquals(2, authorizeCalls.get());
-            Assert.assertTrue("second authorize must run while holding roleSwitchReadLock", sawReadLockOnSecondAuth.get());
+            Assert.assertEquals(1, authorizeCalls.get());
+            Assert.assertTrue("authorize must run while holding roleSwitchReadLock", sawReadLockOnAuth.get());
             assertQuery("SELECT * FROM t")
                     .noLeakCheck()
                     .timestamp("ts")
@@ -164,13 +163,12 @@ public class OperationDispatcherForceReauthorizeTest extends AbstractCairoTest {
 
             final TableToken token = engine.verifyTableName("t");
             final AtomicInteger authorizeCalls = new AtomicInteger();
-            final AtomicBoolean sawReadLockOnSecondAuth = new AtomicBoolean();
+            final AtomicBoolean sawReadLockOnAuth = new AtomicBoolean();
             final SecurityContext dynamicCtx = new AllowAllSecurityContext() {
                 @Override
                 public void authorizeAlterTableDropPartition(TableToken tableToken) {
-                    if (authorizeCalls.incrementAndGet() == 2) {
-                        sawReadLockOnSecondAuth.set(ROLE_SWITCH_LOCK.getReadHoldCount() > 0);
-                    }
+                    authorizeCalls.incrementAndGet();
+                    sawReadLockOnAuth.set(ROLE_SWITCH_LOCK.getReadHoldCount() > 0);
                     if (SIMULATED_REPLICA.get()) {
                         throw CairoException.readOnlyAccess();
                     }
@@ -202,53 +200,14 @@ public class OperationDispatcherForceReauthorizeTest extends AbstractCairoTest {
                 }
             }
 
-            Assert.assertEquals("initial authorize + in-fence reauthorize", 2, authorizeCalls.get());
-            Assert.assertTrue("re-authorization must run inside roleSwitchReadLock", sawReadLockOnSecondAuth.get());
+            Assert.assertEquals(1, authorizeCalls.get());
+            Assert.assertTrue("authorization must run inside roleSwitchReadLock", sawReadLockOnAuth.get());
             // Partition must NOT have been dropped.
             assertQuery("SELECT * FROM t")
                     .noLeakCheck()
                     .timestamp("ts")
                     .expectSize()
                     .returns("ts\tv\n2024-01-01T00:00:00.000000Z\t1\n2024-01-02T00:00:00.000000Z\t2\n");
-        });
-    }
-
-    @Test
-    public void testWithContextAndReauthorizeResetAuthorizationLatch() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE t (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            final TableToken token = engine.verifyTableName("t");
-
-            final AtomicInteger authorizeCalls = new AtomicInteger();
-            final SecurityContext countingCtx = new AllowAllSecurityContext() {
-                @Override
-                public void authorizeAlterTableDropPartition(TableToken tableToken) {
-                    authorizeCalls.incrementAndGet();
-                }
-            };
-
-            final AlterOperationBuilder builder = new AlterOperationBuilder()
-                    .ofForceDropPartition(0, token, token.getTableId());
-            builder.addPartitionToList(MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z"), 0);
-            try (
-                    AlterOperation op = builder.build();
-                    SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1).with(countingCtx)
-            ) {
-                op.withContext(ctx);
-                op.authorize();
-                op.authorize();
-                Assert.assertEquals("authorize() latches within one context binding", 1, authorizeCalls.get());
-
-                op.withContext(ctx);
-                op.authorize();
-                Assert.assertEquals("withContext() resets isAuthorized", 2, authorizeCalls.get());
-
-                op.reauthorize();
-                Assert.assertEquals("reauthorize() bypasses latch and re-runs authorize0()", 3, authorizeCalls.get());
-
-                op.authorize();
-                Assert.assertEquals("reauthorize() re-latches on success", 3, authorizeCalls.get());
-            }
         });
     }
 }

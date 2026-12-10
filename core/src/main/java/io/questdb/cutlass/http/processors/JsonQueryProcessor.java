@@ -73,7 +73,6 @@ import io.questdb.std.str.DirectUtf8Sequence;
 import io.questdb.std.str.Path;
 
 import java.io.Closeable;
-import java.util.concurrent.locks.Lock;
 
 import static io.questdb.cutlass.http.HttpConstants.URL_PARAM_LIMIT;
 import static io.questdb.cutlass.http.HttpConstants.URL_PARAM_QUERY;
@@ -711,39 +710,7 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
             SCSequence eventSubSequence,
             long awaitTimeout
     ) throws SqlException {
-        if (engine.isReadOnlyMode()
-                && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine)) {
-            throw CairoException.readOnlyAccess();
-        }
-        op.beforeExecute(sqlExecutionContext);
-        boolean executeEntered = false;
-        final OperationFuture future;
-        try {
-            final Lock lock = engine.getRoleSwitchReadLock();
-            lock.lock();
-            try {
-                // Authoritative in-lock re-check against the role flip, which holds the WRITE side of this
-                // lock around the REPLICA flag publish. op.execute() runs inside the read hold so the flip
-                // cannot interleave (its write acquire waits), while other commits share the read side.
-                if (engine.isReadOnlyMode()
-                        && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine)) {
-                    throw CairoException.readOnlyAccess();
-                }
-                executeEntered = true;
-                future = op.execute(sqlExecutionContext, eventSubSequence);
-            } finally {
-                lock.unlock();
-            }
-        } finally {
-            if (!executeEntered) {
-                try {
-                    op.rollbackBeforeExecute();
-                } catch (Throwable ignored) {
-                    // Do not mask the primary failure.
-                }
-            }
-        }
-        try (future) {
+        try (OperationFuture future = Operation.executeFenced(op, sqlType, engine, sqlExecutionContext, eventSubSequence)) {
             return future.await(awaitTimeout);
         }
     }
