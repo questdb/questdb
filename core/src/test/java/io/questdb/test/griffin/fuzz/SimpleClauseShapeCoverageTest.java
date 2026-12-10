@@ -83,6 +83,7 @@ public class SimpleClauseShapeCoverageTest {
         boolean hasConjunctAlone = false;
         boolean hasConjunctUnderNegativeLimit = false;
         boolean hasDeterministicNegativeLimit = false;
+        boolean hasTailComparedWithReference = false;
         for (int i = 0; i < CORPUS_SIZE; i++) {
             final GeneratedQuery query = SimpleClause.generate(rnd, source, null, false);
             final String sql = query.sql();
@@ -93,6 +94,10 @@ public class SimpleClauseShapeCoverageTest {
             hasConjunctAlone |= sql.contains(" WHERE " + SimpleClause.UNSTABLE_CONJUNCT);
             hasConjunctUnderNegativeLimit |= isNegativeLimit && hasUnstableConjunct(sql);
             hasDeterministicNegativeLimit |= isNegativeLimit && query.deterministic();
+            hasTailComparedWithReference |= isNegativeLimit
+                    && hasUnstableConjunct(sql)
+                    && query.deterministic()
+                    && query.referenceSql() != null;
         }
         Assert.assertTrue("a negative LIMIT", hasNegativeLimit);
         Assert.assertTrue("a positive LIMIT", hasPositiveLimit);
@@ -100,6 +105,8 @@ public class SimpleClauseShapeCoverageTest {
         Assert.assertTrue("the conjunct as the whole WHERE", hasConjunctAlone);
         Assert.assertTrue("the conjunct under a negative LIMIT", hasConjunctUnderNegativeLimit);
         Assert.assertTrue("a negative LIMIT compared row for row", hasDeterministicNegativeLimit);
+        // the runner compares the rows of the tail read, not only their count, with those of the reference
+        Assert.assertTrue("the conjunct under a negative LIMIT compared row for row with its reference", hasTailComparedWithReference);
     }
 
     @Test

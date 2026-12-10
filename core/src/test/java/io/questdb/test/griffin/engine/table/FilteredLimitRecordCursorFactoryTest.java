@@ -482,6 +482,31 @@ public class FilteredLimitRecordCursorFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFilterFreedWithFactory() throws Exception {
+        // The factory owns the filter once it is built, so closing the factory frees it, whether its cursors read the
+        // tail or the head. alloc_ts() holds native memory, so a leak of the filter shows. x::TIMESTAMP is at most
+        // 10_000 micros, before 2024, so the WHERE keeps every row.
+        assertMemoryLeak(() -> {
+            createTable();
+            bindVariableService.clear();
+            try (RecordCursorFactory factory = select("SELECT x FROM t WHERE rnd_double() < 2 AND x::TIMESTAMP < alloc_ts('2024-01-01T00:00:00.000000Z'::TIMESTAMP) LIMIT $1")) {
+                bindVariableService.setLong(0, -3);
+                TestUtils.assertEquals("""
+                        Filter
+                          limit: 3
+                          filter: (rnd_double()<2 and x::timestamp<alloc_ts(1704067200000000))
+                            PageFrame
+                                Row backward scan
+                                Frame backward scan on: t
+                        """, planOf(factory, sqlExecutionContext));
+                assertRows("-3", factory, rangeOf(9_998, ROW_COUNT));
+                bindVariableService.setLong(0, 3);
+                assertRows("3", factory, rangeOf(1, 3));
+            }
+        });
+    }
+
+    @Test
     public void testLimitFunctionFreedOnConstructorFault() throws Exception {
         // The generator owns the LIMIT function until the factory is built, and frees it, with the filter and the scan,
         // when the build fails: here at the first configuration getter the constructor reads, the capacity of its row
@@ -510,6 +535,57 @@ public class FilteredLimitRecordCursorFactoryTest extends AbstractCairoTest {
                 try (RecordCursorFactory factory = faultEngine.select(query, context)) {
                     try (RecordCursor cursor = factory.getCursor(context)) {
                         Assert.assertEquals(rangeOf(1, 100), readLongs(cursor));
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testLimitFunctionFreedOnCoveringConstructorFault() throws Exception {
+        // The fault of testLimitFunctionFreedOnConstructorFault over a single-key covering scan, whose residual WHERE
+        // gets the factory from wrapCoveringWithFilter(): the generator frees the LIMIT function, the filter and the
+        // covering scan when the constructor fails, and alloc_ts() makes a leak of the LIMIT function show. Once the
+        // fault is off, the LIMIT, the micros of 2024-01-01, keeps every row of A.
+        final FaultInjectingConfiguration faultConfiguration = new FaultInjectingConfiguration(
+                configuration,
+                FaultInjectingConfiguration.FaultMethod.PAGE_FRAME_REDUCE_ROW_ID_LIST_CAPACITY,
+                null,
+                false
+        );
+        TestUtils.assertMemoryLeak(() -> {
+            try (
+                    CairoEngine faultEngine = new CairoEngine(faultConfiguration);
+                    SqlExecutionContext context = TestUtils.createSqlExecutionCtx(faultEngine, 1)
+            ) {
+                faultEngine.execute("CREATE TABLE ci (x LONG, sym SYMBOL INDEX TYPE POSTING EF INCLUDE (x), ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR", context);
+                faultEngine.execute("""
+                        INSERT INTO ci
+                            SELECT
+                                x,
+                                CASE WHEN x % 3 = 0 THEN 'A' WHEN x % 3 = 1 THEN 'B' ELSE 'C' END,
+                                timestamp_sequence(0, 1_000_000)
+                            FROM long_sequence(10_000)""", context);
+                final String query = "SELECT x FROM ci WHERE sym = 'A' AND rnd_double() < 2 LIMIT alloc_ts('2024-01-01T00:00:00.000000Z'::TIMESTAMP)::LONG";
+                faultConfiguration.setArmed(true);
+                try (RecordCursorFactory ignored = faultEngine.select(query, context)) {
+                    Assert.fail("expected the injected fault");
+                } catch (FaultInjectedException expected) {
+                    // the generator freed the LIMIT function, the filter and the covering scan on the way out
+                } finally {
+                    faultConfiguration.setArmed(false);
+                }
+                try (RecordCursorFactory factory = faultEngine.select(query, context)) {
+                    TestUtils.assertEquals("""
+                            SelectedRecord
+                                Filter
+                                  limit: 1704067200000000
+                                  filter: rnd_double()<2
+                                    CoveringIndex on: sym with: x
+                                      filter: sym='A'
+                            """, planOf(factory, context));
+                    try (RecordCursor cursor = factory.getCursor(context)) {
+                        Assert.assertEquals(rangeOf(3, ROW_COUNT, 3), readLongs(cursor));
                     }
                 }
             }

@@ -155,6 +155,8 @@ public final class QueryFuzzDriver {
         int faultGen = 0;
         int skipped = 0;
         int serial = 0;
+        // SIMPLE queries that carry a reference: the same query without the always-true rnd_double() conjunct.
+        int simpleReferenceGen = 0;
         int spellingGen = 0;
         // Per-shape differential-query counts, so a generator that emits nothing the engine can
         // compile cannot hide behind the aggregate (see MIN_ACCEPTED_PCT_PER_SHAPE). Fault queries
@@ -218,6 +220,9 @@ public final class QueryFuzzDriver {
                     }
                 } else {
                     generatedByShape[query.shape().ordinal()]++;
+                    if (query.shape() == QueryShape.SIMPLE && query.referenceSql() != null) {
+                        simpleReferenceGen++;
+                    }
                     // Regenerate the same query in plain spelling for the spelling axis. The
                     // rewind makes the second call draw the same rnd ops as the first, so the
                     // trees match and rnd ends where the first call left it; the assertion
@@ -337,8 +342,9 @@ public final class QueryFuzzDriver {
         LOG.info().$("fuzz stream axis: ").$(runner.getStreamAxisRuns()).$(" comparisons against the hash GROUP BY").$();
         LOG.info().$("fuzz reference axis: ").$(runner.getReferenceAxisRuns(QueryShape.GROUPING_SETS)).$(" comparisons across ")
                 .$(generatedByShape[QueryShape.GROUPING_SETS.ordinal()]).$(" grouping sets queries, ")
-                .$(runner.getReferenceAxisRuns(QueryShape.SIMPLE)).$(" across ")
-                .$(generatedByShape[QueryShape.SIMPLE.ordinal()]).$(" simple queries")
+                .$(runner.getReferenceAxisRuns(QueryShape.SIMPLE)).$(" across the ")
+                .$(simpleReferenceGen).$(" of ").$(generatedByShape[QueryShape.SIMPLE.ordinal()])
+                .$(" simple queries that carry a reference")
                 .$();
 
         if (failures.size() > 0) {
@@ -441,6 +447,16 @@ public final class QueryFuzzDriver {
                     "the reference axis compared none of the " + groupingSetsGenerated
                             + " grouping sets queries; the UNION ALL rewrite looks out of step with the engine",
                     runner.getReferenceAxisRuns(QueryShape.GROUPING_SETS) > 0
+            );
+        }
+        // The same guard for the simple queries that carry a reference, the query without the always-true
+        // rnd_double() conjunct. That axis alone compares the tail the serial filter reads for a negative LIMIT
+        // with the rows of another read path, and a reference that stops compiling would leave it comparing nothing.
+        if (simpleReferenceGen >= MIN_SHAPE_QUERIES_FOR_ACCEPT_FLOOR) {
+            Assert.assertTrue(
+                    "the reference axis compared none of the " + simpleReferenceGen
+                            + " simple queries with a reference; the query without the rnd_double() conjunct looks out of step with the engine",
+                    runner.getReferenceAxisRuns(QueryShape.SIMPLE) > 0
             );
         }
         // Guard the spelling axis the same way: a plain spelling that stopped compiling would

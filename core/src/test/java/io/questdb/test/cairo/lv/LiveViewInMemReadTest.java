@@ -1994,6 +1994,35 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testNegativeLimitUnstableFilterWalksLeadIntoDisk() throws Exception {
+        // LIMIT -5 asks for more rows than the un-flushed lead holds: the tail read takes x = 7, 6 from the lead frame,
+        // goes on into the disk frames for x = 5, 4, 3, and returns the rows in scan order, from the disk frames back
+        // into the lead frame. The overlap rows x = 4, 5 sit both in the slot and on disk, and come back once. The
+        // forward read of the same WHERE returns five rows, so its last five are all of them. Each arm skips the leak
+        // check, which would drop the live-view registry and the lead with it.
+        assertMemoryLeak(() -> {
+            buildEvictedOverlapPlusLead(); // disk x = 1..5; slot = overlap x = 4, 5 then lead x = 6, 7
+            final String query = "SELECT ts, x FROM lv WHERE x > 2 AND rnd_double() < 2 LIMIT -5";
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlanContaining("limit: 5", "LiveView", "inMemory: true", "Row backward scan");
+            assertQuery(query)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tx
+                            2023-11-14T22:13:20.000003Z\t3
+                            2023-11-14T22:13:25.000001Z\t4
+                            2023-11-14T22:13:25.000002Z\t5
+                            2023-11-14T22:13:25.000003Z\t6
+                            2023-11-14T22:13:25.000004Z\t7
+                            """);
+            assertLvMatchesOracle(query, "SELECT ts, x FROM lv WHERE x > 2");
+        });
+    }
+
+    @Test
     public void testIntervalCutsTheLeadIntoTwoBandsAndWalksBoth() throws Exception {
         // Two intervals landing inside the LEAD with a gap between them cut its band into
         // two, and the record path's walk has to cross that boundary. Nothing else here
