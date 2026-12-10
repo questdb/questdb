@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CommitMode;
+import io.questdb.cairo.RowExpiryCleanupJob;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.mv.MatViewRefreshJob;
@@ -37,9 +38,11 @@ import io.questdb.cairo.mv.MatViewTimerJob;
 import io.questdb.cairo.wal.WalPurgeJob;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
+import io.questdb.griffin.SqlCompiler;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.LogCapture;
 import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.BeforeClass;
@@ -48,6 +51,7 @@ import org.junit.Test;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.Lock;
 
 /**
  * Verifies OSS hooks for tables/materialized views that report {@link CairoEngine#isTableFrozenReadOnly(TableToken)}:
@@ -64,16 +68,36 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class MatViewFrozenReadOnlyTest extends AbstractCairoTest {
     private static final Set<String> frozenDirNames = ConcurrentHashMap.newKeySet();
     private static final AtomicInteger frozenWalWriterCalls = new AtomicInteger();
+    private static volatile Runnable onRoleSwitchReadLock;
+    private static volatile Runnable onSqlCompilerAcquire;
 
     @BeforeClass
     public static void setUpStatic() throws Exception {
         AbstractCairoTest.engineFactory = conf -> new CairoEngine(conf) {
             @Override
+            public Lock getRoleSwitchReadLock() {
+                final Runnable hook = onRoleSwitchReadLock;
+                if (hook != null) {
+                    hook.run();
+                }
+                return super.getRoleSwitchReadLock();
+            }
+
+            @Override
+            public SqlCompiler getSqlCompiler() {
+                final Runnable hook = onSqlCompilerAcquire;
+                if (hook != null) {
+                    hook.run();
+                }
+                return super.getSqlCompiler();
+            }
+
+            @Override
             public @NotNull WalWriter getWalWriter(TableToken tableToken) {
                 if (isTableFrozenReadOnly(tableToken)) {
                     frozenWalWriterCalls.incrementAndGet();
                     throw CairoException.nonCritical()
-                            .put("table is frozen read-only after leaving replication [table=")
+                            .put("table is frozen read-only [table=")
                             .put(tableToken.getTableName())
                             .put(']');
                 }
@@ -94,6 +118,8 @@ public class MatViewFrozenReadOnlyTest extends AbstractCairoTest {
         setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
         frozenDirNames.clear();
         frozenWalWriterCalls.set(0);
+        onRoleSwitchReadLock = null;
+        onSqlCompilerAcquire = null;
     }
 
     @Test
@@ -423,6 +449,227 @@ public class MatViewFrozenReadOnlyTest extends AbstractCairoTest {
                 purgeJob.drain(0);
             }
             Assert.assertFalse("frozen MV must not pin base table WAL retention", baseWalDirExists(baseToken));
+        });
+    }
+
+    @Test
+    public void testFrozenMvRefreshRejectedSynchronously() throws Exception {
+        assertMemoryLeak(() -> {
+            execute(
+                    "CREATE TABLE base_t (" +
+                            "  sym SYMBOL," +
+                            "  price DOUBLE," +
+                            "  ts TIMESTAMP" +
+                            ") TIMESTAMP(ts) PARTITION BY DAY WAL"
+            );
+            execute(
+                    "CREATE MATERIALIZED VIEW mv_frozen REFRESH MANUAL AS (" +
+                            "  SELECT ts, sym, max(price) AS max_price FROM base_t SAMPLE BY 1h" +
+                            ") PARTITION BY DAY"
+            );
+            execute(
+                    "CREATE MATERIALIZED VIEW mv_active REFRESH MANUAL AS (" +
+                            "  SELECT ts, sym, max(price) AS max_price FROM base_t SAMPLE BY 1h" +
+                            ") PARTITION BY DAY"
+            );
+
+            execute("INSERT INTO base_t VALUES ('btc', 100.0, '2024-09-10T10:00:00.000000Z')");
+            drainWalAndMatViewQueues();
+            execute("REFRESH MATERIALIZED VIEW mv_frozen FULL");
+            execute("REFRESH MATERIALIZED VIEW mv_active FULL");
+            drainWalAndMatViewQueues();
+            drainMatViewQueue(engine);
+
+            final TableToken frozenToken = engine.verifyTableName("mv_frozen");
+            final MatViewStateStore stateStore = engine.getMatViewStateStore();
+            Assert.assertTrue("refresh queue must be empty before testing frozen refusal", stateStore.isRefreshQueueEmpty());
+            final MatViewState frozenState = stateStore.getViewState(frozenToken);
+            Assert.assertNotNull(frozenState);
+
+            // Seed non-zero EMA stats so we can verify REFRESH ... STATS does not clear them.
+            Assert.assertTrue(frozenState.tryLock());
+            try {
+                frozenState.setRefreshMetricsForTesting(12_345L, 67_890L, 1_000_000L);
+            } finally {
+                frozenState.unlock();
+            }
+
+            final long refreshSeqBefore = frozenState.getRefreshSeq();
+            final long avgCommitBefore = frozenState.getAvgCommitNanos();
+            final long avgScanSampleBefore = frozenState.getAvgScanSampleNanos();
+            final long avgScanRangeBefore = frozenState.getAvgScanRangeTsUnits();
+            Assert.assertEquals(12_345L, avgCommitBefore);
+            Assert.assertEquals(67_890L, avgScanSampleBefore);
+            Assert.assertEquals(1_000_000L, avgScanRangeBefore);
+
+            frozenDirNames.add(frozenToken.getDirName());
+            frozenWalWriterCalls.set(0);
+
+            final String[] refreshStatements = {
+                    "REFRESH MATERIALIZED VIEW mv_frozen FULL",
+                    "REFRESH MATERIALIZED VIEW mv_frozen INCREMENTAL",
+                    "REFRESH MATERIALIZED VIEW mv_frozen RANGE FROM '2024-09-10T00:00:00.000000Z' TO '2024-09-11T00:00:00.000000Z'",
+                    "REFRESH MATERIALIZED VIEW mv_frozen STATS"
+            };
+            for (String sql : refreshStatements) {
+                try {
+                    execute(sql);
+                    Assert.fail("Expected frozen read-only refusal for: " + sql);
+                } catch (CairoException e) {
+                    Assert.assertTrue(
+                            "Unexpected error message for " + sql + ": " + e.getFlyweightMessage(),
+                            e.getMessage().contains("table is frozen read-only [table=mv_frozen]")
+                    );
+                }
+                Assert.assertTrue("No refresh task must be enqueued for: " + sql, stateStore.isRefreshQueueEmpty());
+                Assert.assertEquals("refreshSeq must stay untouched for: " + sql, refreshSeqBefore, frozenState.getRefreshSeq());
+                Assert.assertEquals("avgCommitNanos must stay untouched for: " + sql, avgCommitBefore, frozenState.getAvgCommitNanos());
+                Assert.assertEquals("avgScanSampleNanos must stay untouched for: " + sql, avgScanSampleBefore, frozenState.getAvgScanSampleNanos());
+                Assert.assertEquals("avgScanRangeTsUnits must stay untouched for: " + sql, avgScanRangeBefore, frozenState.getAvgScanRangeTsUnits());
+            }
+            Assert.assertEquals(0, frozenWalWriterCalls.get());
+
+            // Active sibling MV still accepts REFRESH normally.
+            execute("INSERT INTO base_t VALUES ('btc', 250.0, '2024-09-10T11:00:00.000000Z')");
+            drainWalQueue();
+            execute("REFRESH MATERIALIZED VIEW mv_active INCREMENTAL");
+            drainMatViewQueue(engine);
+            drainWalQueue();
+            assertQuery("SELECT ts, sym, max_price FROM mv_active")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns(
+                            "ts\tsym\tmax_price\n" +
+                                    "2024-09-10T10:00:00.000000Z\tbtc\t100.0\n" +
+                                    "2024-09-10T11:00:00.000000Z\tbtc\t250.0\n"
+                    );
+        });
+    }
+
+    @Test
+    public void testFrozenMvRowExpiryCleanupSkipsWithoutErrorsOrScans() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base_t (ts TIMESTAMP, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO base_t VALUES
+                    ('1970-01-01T00:00:00.000000Z', 1.0),
+                    ('1970-01-02T00:00:00.000000Z', 2.0),
+                    ('1970-01-03T00:00:00.000000Z', 3.0)""");
+            drainWalAndMatViewQueues();
+
+            // Scalar predicate (normally requires SELECT count() survivor scans) on frozen MV.
+            execute("CREATE MATERIALIZED VIEW mv_frozen_scalar REFRESH IMMEDIATE AS (SELECT * FROM base_t)"
+                    + " PARTITION BY DAY EXPIRE ROWS WHEN v < 3 CLEANUP EVERY 1s");
+            // Bounds-based predicate on frozen MV.
+            execute("CREATE MATERIALIZED VIEW mv_frozen_bounds REFRESH IMMEDIATE AS (SELECT * FROM base_t)"
+                    + " PARTITION BY DAY EXPIRE ROWS WHEN ts < '1970-01-03T00:00:00.000000Z' CLEANUP EVERY 1s");
+            drainWalAndMatViewQueues();
+
+            final TableToken scalarToken = engine.verifyTableName("mv_frozen_scalar");
+            final TableToken boundsToken = engine.verifyTableName("mv_frozen_bounds");
+            final long scalarSeqBefore = engine.getTableSequencerAPI().lastTxn(scalarToken);
+            final long boundsSeqBefore = engine.getTableSequencerAPI().lastTxn(boundsToken);
+
+            frozenDirNames.add(scalarToken.getDirName());
+            frozenDirNames.add(boundsToken.getDirName());
+            frozenWalWriterCalls.set(0);
+
+            final LogCapture logCapture = new LogCapture();
+            try (RowExpiryCleanupJob job = new RowExpiryCleanupJob(engine)) {
+                logCapture.start();
+                setCurrentMicros(0);
+                // Frozen MVs are skipped completely during discovery/loop start.
+                Assert.assertFalse(job.runNow());
+                setCurrentMicros(5_000_000L);
+                Assert.assertFalse(job.runNow());
+                // Direct cleanupTable() on frozen MVs also skips immediately without scanning or writing.
+                Assert.assertFalse(job.cleanupTable(scalarToken, "v < 3"));
+                Assert.assertFalse(job.cleanupTable(boundsToken, "ts < '1970-01-03T00:00:00.000000Z'"));
+
+                Assert.assertEquals("frozen MVs must trigger zero survivor scans", 0, job.getScalarPartitionScanCount());
+                Assert.assertEquals("frozen MVs must trigger zero WalWriter acquisitions", 0, frozenWalWriterCalls.get());
+                Assert.assertEquals(scalarSeqBefore, engine.getTableSequencerAPI().lastTxn(scalarToken));
+                Assert.assertEquals(boundsSeqBefore, engine.getTableSequencerAPI().lastTxn(boundsToken));
+
+                // Active sibling policied MV is still reclaimed normally alongside frozen MVs.
+                execute("CREATE MATERIALIZED VIEW mv_active_policied REFRESH IMMEDIATE AS (SELECT * FROM base_t)"
+                        + " PARTITION BY DAY EXPIRE ROWS WHEN ts < '1970-01-03T00:00:00.000000Z' CLEANUP EVERY 1s");
+                drainWalAndMatViewQueues();
+                final TableToken activeToken = engine.verifyTableName("mv_active_policied");
+                final long activeSeqBefore = engine.getTableSequencerAPI().lastTxn(activeToken);
+
+                setCurrentMicros(10_000_000L);
+                Assert.assertTrue(job.runNow());
+                Assert.assertEquals("frozen MVs must still trigger zero WalWriter acquisitions", 0, frozenWalWriterCalls.get());
+                Assert.assertEquals(scalarSeqBefore, engine.getTableSequencerAPI().lastTxn(scalarToken));
+                Assert.assertEquals(boundsSeqBefore, engine.getTableSequencerAPI().lastTxn(boundsToken));
+                Assert.assertEquals(activeSeqBefore + 2, engine.getTableSequencerAPI().lastTxn(activeToken));
+
+                logCapture.drain();
+                logCapture.assertNotLogged("row-expiry partition cleanup failed");
+                logCapture.assertNotLogged("row-expiry cleanup failed");
+                logCapture.assertNotLogged("table is frozen read-only");
+            } finally {
+                logCapture.stop();
+            }
+        });
+    }
+
+    @Test
+    public void testFrozenMvRowExpiryCleanupMidSweepFreezeSkipsWithoutError() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base_t (ts TIMESTAMP, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO base_t VALUES
+                    ('1970-01-01T00:00:00.000000Z', 1.0),
+                    ('1970-01-02T00:00:00.000000Z', 2.0),
+                    ('1970-01-03T00:00:00.000000Z', 3.0)""");
+            drainWalAndMatViewQueues();
+
+            execute("CREATE MATERIALIZED VIEW mv_mid_sweep REFRESH IMMEDIATE AS (SELECT * FROM base_t)"
+                    + " PARTITION BY DAY EXPIRE ROWS WHEN v < 3 CLEANUP EVERY 1s");
+            drainWalAndMatViewQueues();
+
+            final TableToken mvToken = engine.verifyTableName("mv_mid_sweep");
+            final long seqBefore = engine.getTableSequencerAPI().lastTxn(mvToken);
+
+            // Case 1: MV becomes frozen mid-sweep after survivor count compilation, right before getWalWriter.
+            final AtomicInteger compilerCalls = new AtomicInteger();
+            onSqlCompilerAcquire = () -> {
+                // 1st call validates the predicate inside the reader block; 2nd call compiles the survivor
+                // count query inside the partition loop, immediately before getWalWriter would run.
+                if (compilerCalls.incrementAndGet() == 2) {
+                    frozenDirNames.add(mvToken.getDirName());
+                }
+            };
+            final LogCapture logCapture = new LogCapture();
+            try (RowExpiryCleanupJob job = new RowExpiryCleanupJob(engine)) {
+                logCapture.start();
+                setCurrentMicros(0);
+                Assert.assertFalse(job.runNow());
+                Assert.assertTrue("mid-sweep freeze hook must have fired", frozenDirNames.contains(mvToken.getDirName()));
+                Assert.assertEquals("pre-WalWriter frozen guard must avoid getWalWriter", 0, frozenWalWriterCalls.get());
+                Assert.assertEquals(seqBefore, engine.getTableSequencerAPI().lastTxn(mvToken));
+
+                // Case 2: MV becomes frozen after getWalWriter succeeded, right before commitWithFence locks.
+                onSqlCompilerAcquire = null;
+                frozenDirNames.remove(mvToken.getDirName());
+                onRoleSwitchReadLock = () -> frozenDirNames.add(mvToken.getDirName());
+                setCurrentMicros(5_000_000L);
+                Assert.assertFalse(job.runNow());
+                Assert.assertTrue("commit-fence freeze hook must have fired", frozenDirNames.contains(mvToken.getDirName()));
+                Assert.assertEquals(0, frozenWalWriterCalls.get());
+                Assert.assertEquals(seqBefore, engine.getTableSequencerAPI().lastTxn(mvToken));
+
+                logCapture.drain();
+                logCapture.assertNotLogged("row-expiry partition cleanup failed");
+                logCapture.assertNotLogged("row-expiry cleanup failed");
+            } finally {
+                onSqlCompilerAcquire = null;
+                onRoleSwitchReadLock = null;
+                logCapture.stop();
+            }
         });
     }
 

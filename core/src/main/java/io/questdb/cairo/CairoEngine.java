@@ -540,7 +540,22 @@ public class CairoEngine implements Closeable, WriterSource {
                 assert sqlExecutionContext.getCairoEngine() == compiler.getEngine();
                 try (Operation op = cq.getOperation()) {
                     assert op != null;
-                    try (OperationFuture fut = op.execute(sqlExecutionContext, null)) {
+                    op.beforeExecute(sqlExecutionContext);
+                    boolean executeEntered = false;
+                    final OperationFuture fut;
+                    try {
+                        executeEntered = true;
+                        fut = op.execute(sqlExecutionContext, null);
+                    } finally {
+                        if (!executeEntered) {
+                            try {
+                                op.rollbackBeforeExecute();
+                            } catch (Throwable ignored) {
+                                // Do not mask the primary failure.
+                            }
+                        }
+                    }
+                    try (fut) {
                         fut.await();
                     }
                 }
@@ -3531,6 +3546,20 @@ public class CairoEngine implements Closeable, WriterSource {
 
     public boolean isTableDropped(TableToken tableToken) {
         return tableNameRegistry.isTableDropped(tableToken);
+    }
+
+    /**
+     * Rejects write operations targeting a table or materialized view that is currently
+     * frozen read-only. Subclasses may override this hook to customize the writability check
+     * or error message.
+     */
+    public void checkTableWritable(TableToken tableToken) {
+        if (tableToken != null && isTableFrozenReadOnly(tableToken)) {
+            throw CairoException.nonCritical()
+                    .put("table is frozen read-only [table=")
+                    .put(tableToken.getTableName())
+                    .put(']');
+        }
     }
 
     /**

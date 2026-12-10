@@ -5199,6 +5199,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 // writes to a node that is already demoting and loses the write once it settles.
                 throw CairoException.readOnlyAccess();
             }
+            engine.checkTableWritable(matViewToken);
             final MatViewStateStore matViewStateStore = engine.getMatViewStateStore();
             if (isStatsReset) {
                 final MatViewState viewState = matViewStateStore.getViewState(matViewToken);

@@ -273,6 +273,7 @@ public class HttpExecDdlDemoteFenceTest extends AbstractCairoTest {
                 Operation.class.getClassLoader(),
                 new Class[]{Operation.class},
                 (proxy, method, args) -> switch (method.getName()) {
+                    case "beforeExecute", "rollbackBeforeExecute" -> null;
                     case "execute" -> {
                         executeCalled.incrementAndGet();
                         yield fut;
@@ -328,6 +329,7 @@ public class HttpExecDdlDemoteFenceTest extends AbstractCairoTest {
                 Operation.class.getClassLoader(),
                 new Class[]{Operation.class},
                 (proxy, method, args) -> switch (method.getName()) {
+                    case "beforeExecute", "rollbackBeforeExecute" -> null;
                     case "execute" -> future;
                     case "close" -> null;
                     default -> throw new UnsupportedOperationException(method.getName() + " not stubbed");

@@ -715,20 +715,33 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
                 && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine)) {
             throw CairoException.readOnlyAccess();
         }
-        final Lock lock = engine.getRoleSwitchReadLock();
+        op.beforeExecute(sqlExecutionContext);
+        boolean executeEntered = false;
         final OperationFuture future;
-        lock.lock();
         try {
-            // Authoritative in-lock re-check against the role flip, which holds the WRITE side of this
-            // lock around the REPLICA flag publish. op.execute() runs inside the read hold so the flip
-            // cannot interleave (its write acquire waits), while other commits share the read side.
-            if (engine.isReadOnlyMode()
-                    && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine)) {
-                throw CairoException.readOnlyAccess();
+            final Lock lock = engine.getRoleSwitchReadLock();
+            lock.lock();
+            try {
+                // Authoritative in-lock re-check against the role flip, which holds the WRITE side of this
+                // lock around the REPLICA flag publish. op.execute() runs inside the read hold so the flip
+                // cannot interleave (its write acquire waits), while other commits share the read side.
+                if (engine.isReadOnlyMode()
+                        && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine)) {
+                    throw CairoException.readOnlyAccess();
+                }
+                executeEntered = true;
+                future = op.execute(sqlExecutionContext, eventSubSequence);
+            } finally {
+                lock.unlock();
             }
-            future = op.execute(sqlExecutionContext, eventSubSequence);
         } finally {
-            lock.unlock();
+            if (!executeEntered) {
+                try {
+                    op.rollbackBeforeExecute();
+                } catch (Throwable ignored) {
+                    // Do not mask the primary failure.
+                }
+            }
         }
         try (future) {
             return future.await(awaitTimeout);

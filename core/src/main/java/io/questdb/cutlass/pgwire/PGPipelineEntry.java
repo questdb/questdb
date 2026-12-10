@@ -1587,20 +1587,33 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         long affectedRowCount = 0;
         engine.getMetrics().pgWireMetrics().markStart();
         try {
-            final Lock lock = engine.getRoleSwitchReadLock();
+            operation.beforeExecute(sqlExecutionContext);
+            boolean executeEntered = false;
             final OperationFuture future;
-            lock.lock();
             try {
-                // Authoritative in-lock re-check against the role flip, which holds the WRITE side of this
-                // lock around the REPLICA flag publish. The execute runs inside the read hold so the flip
-                // cannot interleave (its write acquire waits), while other commits share the read side.
-                if (engine.isReadOnlyMode()
-                        && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine)) {
-                    throw CairoException.readOnlyAccess();
+                final Lock lock = engine.getRoleSwitchReadLock();
+                lock.lock();
+                try {
+                    // Authoritative in-lock re-check against the role flip, which holds the WRITE side of this
+                    // lock around the REPLICA flag publish. The execute runs inside the read hold so the flip
+                    // cannot interleave (its write acquire waits), while other commits share the read side.
+                    if (engine.isReadOnlyMode()
+                            && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine)) {
+                        throw CairoException.readOnlyAccess();
+                    }
+                    executeEntered = true;
+                    future = operation.execute(sqlExecutionContext, tempSequence);
+                } finally {
+                    lock.unlock();
                 }
-                future = operation.execute(sqlExecutionContext, tempSequence);
             } finally {
-                lock.unlock();
+                if (!executeEntered) {
+                    try {
+                        operation.rollbackBeforeExecute();
+                    } catch (Throwable ignored) {
+                        // Do not mask the primary failure.
+                    }
+                }
             }
             try (future) {
                 future.await();

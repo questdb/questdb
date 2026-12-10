@@ -63,12 +63,26 @@ public final class QueryBuilder implements Mutable {
     }
 
     public TableToken createTable(SqlExecutionContext executionContext) throws SqlException {
-        try (
-                final Operation op = compiler.compile(sink, executionContext).getOperation();
-                final CreateTableOperationFuture fut = (CreateTableOperationFuture) op.execute(executionContext, null)
-        ) {
-            fut.await();
-            return fut.getTableToken();
+        try (final Operation op = compiler.compile(sink, executionContext).getOperation()) {
+            op.beforeExecute(executionContext);
+            boolean executeEntered = false;
+            final CreateTableOperationFuture fut;
+            try {
+                executeEntered = true;
+                fut = (CreateTableOperationFuture) op.execute(executionContext, null);
+            } finally {
+                if (!executeEntered) {
+                    try {
+                        op.rollbackBeforeExecute();
+                    } catch (Throwable ignored) {
+                        // Do not mask the primary failure.
+                    }
+                }
+            }
+            try (fut) {
+                fut.await();
+                return fut.getTableToken();
+            }
         }
     }
 

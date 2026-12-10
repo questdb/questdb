@@ -43,6 +43,21 @@ import org.jetbrains.annotations.Nullable;
 public interface Operation extends QuietCloseable {
 
     /**
+     * Runs preparatory work (such as external I/O) before acquiring the role-switch fence for
+     * {@link #execute(SqlExecutionContext, SCSequence)}.
+     */
+    default void beforeExecute(SqlExecutionContext sqlExecutionContext) throws SqlException, CairoException {
+    }
+
+    /**
+     * Rolls back state acquired by {@link #beforeExecute(SqlExecutionContext)} when execution is
+     * aborted before {@link #execute(SqlExecutionContext, SCSequence)} is entered (for example,
+     * if the in-lock read-only re-check refuses the statement). Runs outside the role-switch lock.
+     */
+    default void rollbackBeforeExecute() {
+    }
+
+    /**
      * Executes the operation. Typically, to execute an operation a compiler
      * infrastructure is going to be required. Operation objects are kept lightweight and
      * rely on shared compilers to execute. To keep things simple, compiler instance is

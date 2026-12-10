@@ -1265,11 +1265,25 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             case CompiledQuery.CREATE_MAT_VIEW:
             case CompiledQuery.CREATE_LIVE_VIEW:
             case CompiledQuery.CREATE_VIEW: {
-                try (
-                        Operation op = cq.getOperation();
-                        OperationFuture fut = op.execute(sqlCtx, state.getEventSubSequence())
-                ) {
-                    awaitOperation(fut);
+                try (Operation op = cq.getOperation()) {
+                    op.beforeExecute(sqlCtx);
+                    boolean executeEntered = false;
+                    final OperationFuture fut;
+                    try {
+                        executeEntered = true;
+                        fut = op.execute(sqlCtx, state.getEventSubSequence());
+                    } finally {
+                        if (!executeEntered) {
+                            try {
+                                op.rollbackBeforeExecute();
+                            } catch (Throwable ignored) {
+                                // Do not mask the primary failure.
+                            }
+                        }
+                    }
+                    try (fut) {
+                        awaitOperation(fut);
+                    }
                 }
                 break;
             }
