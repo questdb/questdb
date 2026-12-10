@@ -7435,6 +7435,69 @@ public class LateralCorrelationTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testScalarLateralTypedNullConstant() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (k INT)");
+            execute("INSERT INTO o VALUES (1), (2), (3), (4)");
+            execute("CREATE TABLE i (k INT, v INT)");
+            execute("INSERT INTO i VALUES (1, 10), (1, 20), (2, 30)");
+
+            assertQuery("""
+                    SELECT o.k, l.c, l.n
+                    FROM o
+                    LEFT JOIN LATERAL (
+                        SELECT count() c, NULL::INT n FROM i WHERE i.k = o.k
+                    ) l ON true
+                    ORDER BY o.k
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            k\tc\tn
+                            1\t2\tnull
+                            2\t1\tnull
+                            3\t0\tnull
+                            4\t0\tnull
+                            """);
+
+            assertQuery("""
+                    SELECT o.k, l.c, l.ni, l.ns, l.nt, l.tag
+                    FROM o
+                    LEFT JOIN LATERAL (
+                        SELECT count() c, NULL::INT ni, NULL::STRING ns, NULL::TIMESTAMP nt, 7 tag
+                        FROM i
+                        WHERE i.k = o.k
+                    ) l ON true
+                    ORDER BY o.k
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            k\tc\tni\tns\tnt\ttag
+                            1\t2\tnull\t\t\t7
+                            2\t1\tnull\t\t\t7
+                            3\t0\tnull\t\t\t7
+                            4\t0\tnull\t\t\t7
+                            """);
+
+            assertQuery("""
+                    SELECT o.k, l.c, l.n
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT count() c, NULL::INT n FROM i WHERE i.k = o.k
+                    ) l
+                    ORDER BY o.k
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            k\tc\tn
+                            1\t2\tnull
+                            2\t1\tnull
+                            3\t0\tnull
+                            4\t0\tnull
+                            """);
+        });
+    }
+
     private static void collectCarrierProjects(LogicalPlan plan, ObjList<ProjectPlan> carriers) {
         if (plan instanceof ProjectPlan project) {
             for (int i = 0; i < project.getExpressions().size(); i++) {

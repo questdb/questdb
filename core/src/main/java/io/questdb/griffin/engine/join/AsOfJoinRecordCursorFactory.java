@@ -229,17 +229,18 @@ public class AsOfJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory
             // Free the maps regardless of isOpen. Map.close() is idempotent, so this costs nothing when
             // of() never ran, and it keeps the factory leak-free no matter which openOnInit the maps use.
             // The factory can be closed without ever handing out a cursor - EXPLAIN does exactly that.
-            joinKeyMapA.close();
-            if (joinKeyMapB != null) {
-                joinKeyMapB.close();
-            }
+            Throwable failure = Misc.freeBestEffort(null, joinKeyMapA);
+            failure = Misc.freeBestEffort(failure, joinKeyMapB);
             if (isOpen) {
                 isOpen = false;
-                if (keyCheck != null) {
-                    keyCheck.cursorClosed();
+                try {
+                    super.close();
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailure(failure, th);
                 }
-                super.close();
+                failure = Function.cursorClosedBestEffort(failure, keyCheck);
             }
+            CairoException.rethrowCleanupFailure(failure);
         }
 
         @Override

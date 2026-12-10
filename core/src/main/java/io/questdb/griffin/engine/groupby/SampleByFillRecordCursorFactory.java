@@ -469,7 +469,6 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
         private static final int DISPATCH_PREV_SLOT = 3;
         private static final int DISPATCH_TIMESTAMP_FILL = 4;
         private static final int SYMBOL_FILL_NONE = -1;
-        private static final int SYMBOL_FILL_SHIFT = SymbolTable.VALUE_NOT_FOUND;
 
         protected final SampleByFillGrid grid;
         // A gap row is the SAMPLE BY source's current row with the gap's timestamp.
@@ -642,6 +641,7 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
             prevRecord = null;
             fillSymbolTables.clear();
             nullSymbolTables.clear();
+            symbolCache.clear();
             Throwable failure = Misc.freeBestEffort(null, recordChain);
             if (recordChain != null) {
                 recordChain.setMemoryTracker(null);
@@ -1023,7 +1023,7 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
                 for (int col = 0, n = resolvedSymbolFillKeys.length; col < n; col++) {
                     final CharSequence fillValue = nonNullSymbolFillValue(col);
                     resolvedSymbolFillKeys[col] = fillValue != null
-                            ? FillValueSymbolTable.resolveExistingKey(baseCursor.getSymbolTable(col), fillValue)
+                            ? FillValueSymbolTable.resolveFillKey(baseCursor.getSymbolTable(col), fillValue)
                             : SYMBOL_FILL_NONE;
                 }
             }
@@ -1070,6 +1070,10 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
             symbolCache.setAll(columnCount, null);
             int symTableSize = symbolTableColIndices.size();
             for (int col = 0; col < columnCount; col++) {
+                if (resolvedSymbolFillKeys != null && resolvedSymbolFillKeys[col] == FillValueSymbolTable.SHIFT_DYNAMIC) {
+                    symbolCache.setQuick(col, baseCursor.getSymbolTable(col));
+                    continue;
+                }
                 int code = fillDispatchCode[col];
                 if (code != DISPATCH_KEY_SLOT && code != DISPATCH_PREV_CACHE_SLOT) {
                     continue;
@@ -1292,7 +1296,7 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
         }
 
         private boolean isSymbolShifted(int columnIndex) {
-            return resolvedSymbolFillKeys != null && resolvedSymbolFillKeys[columnIndex] == SYMBOL_FILL_SHIFT;
+            return resolvedSymbolFillKeys != null && FillValueSymbolTable.isShifted(resolvedSymbolFillKeys[columnIndex]);
         }
 
         /**
@@ -1418,7 +1422,19 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
                     return getGapInt(col);
                 }
                 final int key = baseRecord.getInt(col);
-                return key != SymbolTable.VALUE_IS_NULL && isSymbolShifted(col) ? key + 1 : key;
+                if (resolvedSymbolFillKeys == null) {
+                    return key;
+                }
+                final int resolved = resolvedSymbolFillKeys[col];
+                if (!FillValueSymbolTable.isShifted(resolved)) {
+                    return key;
+                }
+                return FillValueSymbolTable.mapDataKey(
+                        key,
+                        resolved,
+                        symbolCache.getQuick(col),
+                        dispatchConstant.getQuick(col).getSymbol(null)
+                );
             }
 
             @Override

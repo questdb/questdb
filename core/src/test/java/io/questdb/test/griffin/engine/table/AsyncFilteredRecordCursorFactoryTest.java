@@ -1113,130 +1113,136 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testStatefulFilterResetsPerWorkerClonesOnToTopAndNegativeLimit() throws Exception {
-        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 100);
         setProperty(PropertyKey.CAIRO_SQL_MAX_NEGATIVE_LIMIT, 4);
         withPool((engine, compiler, context) -> {
             context.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
-            engine.execute(
-                    "CREATE TABLE m AS (SELECT x::INT i, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(10_000)) TIMESTAMP(ts) PARTITION BY DAY",
-                    context
-            );
-            engine.execute("CREATE TABLE s_early AS (SELECT 1::INT k)", context);
-            engine.execute("CREATE TABLE s_late AS (SELECT 5_000::INT k)", context);
-
-            // Force a worker thread to park inside a per-worker filter clone while cursor.toTop() runs,
-            // proving frameSequence.toTop() drains workers before AsyncFilterAtom.toTop() resets clones.
-            final int workerCount = 2;
-            final AtomicBoolean parkWorker = new AtomicBoolean(true);
-            final AtomicBoolean toTopWhileInFlight = new AtomicBoolean(false);
-            final AtomicInteger toTopCalls = new AtomicInteger(0);
-            final CountDownLatch workerParked = new CountDownLatch(1);
-            final CountDownLatch releaseWorker = new CountDownLatch(1);
-            final CountDownLatch toTopStarted = new CountDownLatch(1);
-
-            final LatchedStatefulFilter ownerFilter = new LatchedStatefulFilter(
-                    false, parkWorker, toTopWhileInFlight, toTopCalls, workerParked, releaseWorker
-            );
-            final ObjList<Function> perWorkerFilters = new ObjList<>(workerCount);
-            final ObjList<LatchedStatefulFilter> workerClones = new ObjList<>(workerCount);
-            for (int i = 0; i < workerCount; i++) {
-                final LatchedStatefulFilter clone = new LatchedStatefulFilter(
-                        true, parkWorker, toTopWhileInFlight, toTopCalls, workerParked, releaseWorker
+            final int savedMinRows = context.getPageFrameMinRows();
+            final int savedMaxRows = context.getPageFrameMaxRows();
+            context.changePageFrameSizes(100, 100);
+            try {
+                engine.execute(
+                        "CREATE TABLE m AS (SELECT x::INT i, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(10_000)) TIMESTAMP(ts) PARTITION BY DAY",
+                        context
                 );
-                perWorkerFilters.add(clone);
-                workerClones.add(clone);
-            }
+                engine.execute("CREATE TABLE s_early AS (SELECT 1::INT k)", context);
+                engine.execute("CREATE TABLE s_late AS (SELECT 5_000::INT k)", context);
 
-            final RecordCursorFactory base = compiler.compile("SELECT i FROM m", context).getRecordCursorFactory();
-            try (
-                    RecordCursorFactory factory = new AsyncFilteredRecordCursorFactory(
-                            engine,
-                            engine.getConfiguration(),
-                            engine.getMessageBus(),
-                            base,
-                            ownerFilter,
-                            new IntHashSet(),
-                            () -> new PageFrameReduceTask(engine.getConfiguration(), MemoryTag.NATIVE_SQL_COMPILER),
-                            perWorkerFilters,
-                            null,
-                            0,
-                            workerCount,
-                            false
+                // Force a worker thread to park inside a per-worker filter clone while cursor.toTop() runs,
+                // proving frameSequence.toTop() drains workers before AsyncFilterAtom.toTop() resets clones.
+                final int workerCount = 2;
+                final AtomicBoolean parkWorker = new AtomicBoolean(true);
+                final AtomicBoolean toTopWhileInFlight = new AtomicBoolean(false);
+                final AtomicInteger toTopCalls = new AtomicInteger(0);
+                final CountDownLatch workerParked = new CountDownLatch(1);
+                final CountDownLatch releaseWorker = new CountDownLatch(1);
+                final CountDownLatch toTopStarted = new CountDownLatch(1);
+
+                final LatchedStatefulFilter ownerFilter = new LatchedStatefulFilter(
+                        false, parkWorker, toTopWhileInFlight, toTopCalls, workerParked, releaseWorker
+                );
+                final ObjList<Function> perWorkerFilters = new ObjList<>(workerCount);
+                final ObjList<LatchedStatefulFilter> workerClones = new ObjList<>(workerCount);
+                for (int i = 0; i < workerCount; i++) {
+                    final LatchedStatefulFilter clone = new LatchedStatefulFilter(
+                            true, parkWorker, toTopWhileInFlight, toTopCalls, workerParked, releaseWorker
                     );
-                    RecordCursor cursor = factory.getCursor(context)
-            ) {
-                try {
-                    Assert.assertTrue(cursor.hasNext());
-                    Assert.assertTrue("timed out waiting for worker to enter filter", workerParked.await(30, TimeUnit.SECONDS));
-
-                    final AtomicReference<Throwable> toTopError = new AtomicReference<>();
-                    final Thread toTopThread = new Thread(() -> {
-                        toTopStarted.countDown();
-                        try {
-                            cursor.toTop();
-                        } catch (Throwable t) {
-                            toTopError.set(t);
-                        }
-                    });
-                    toTopThread.start();
-                    Assert.assertTrue(toTopStarted.await(30, TimeUnit.SECONDS));
-
-                    final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-                    while (!isInPageFrameSequenceAwait(toTopThread)) {
-                        if (System.nanoTime() > deadline) {
-                            releaseWorker.countDown();
-                            toTopThread.join(TimeUnit.SECONDS.toMillis(10));
-                            Assert.fail("timed out waiting for cursor.toTop() to reach PageFrameSequence.await()");
-                        }
-                        Os.pause();
-                    }
-
-                    releaseWorker.countDown();
-                    toTopThread.join(TimeUnit.SECONDS.toMillis(30));
-                    Assert.assertFalse("cursor.toTop() thread did not finish", toTopThread.isAlive());
-                    if (toTopError.get() != null) {
-                        throw new AssertionError("cursor.toTop() failed", toTopError.get());
-                    }
-
-                    Assert.assertFalse("AsyncFilterAtom.toTop() ran while a worker was still inside the filter", toTopWhileInFlight.get());
-                    Assert.assertEquals("every filter instance must be reset on toTop()", workerCount + 1, toTopCalls.get());
-                    Assert.assertEquals(0, ownerFilter.calls);
-                    for (int i = 0; i < workerCount; i++) {
-                        Assert.assertEquals(0, workerClones.getQuick(i).calls);
-                    }
-
-                    long count = 0;
-                    while (cursor.hasNext()) {
-                        count++;
-                    }
-                    Assert.assertTrue("pass after toTop() dropped rows due to unreset perWorkerFilters: count=" + count, count >= 50);
-                } finally {
-                    releaseWorker.countDown();
+                    perWorkerFilters.add(clone);
+                    workerClones.add(clone);
                 }
-            }
 
-            final String earlySql = "SELECT m.i, s.k FROM (SELECT * FROM m WHERE timestamp_sequence(0, 1) < 5_000::TIMESTAMP) m JOIN s_early s ON m.i = s.k LIMIT -1";
-            final String lateSql = "SELECT m.i, s.k FROM (SELECT * FROM m WHERE timestamp_sequence(0, 1) < 5_000::TIMESTAMP) m JOIN s_late s ON m.i = s.k LIMIT -1";
-            assertQuery(earlySql)
-                    .noLeakCheck()
-                    .withCompiler(compiler)
-                    .withContext(context)
-                    .noRandomAccess()
-                    .expectSize()
-                    .returns("""
-                            i\tk
-                            1\t1
-                            """);
-            assertQuery(lateSql)
-                    .noLeakCheck()
-                    .withCompiler(compiler)
-                    .withContext(context)
-                    .noRandomAccess()
-                    .expectSize()
-                    .returns("""
-                            i\tk
-                            5000\t5000
-                            """);
+                final RecordCursorFactory base = compiler.compile("SELECT i FROM m", context).getRecordCursorFactory();
+                try (
+                        RecordCursorFactory factory = new AsyncFilteredRecordCursorFactory(
+                                engine,
+                                engine.getConfiguration(),
+                                engine.getMessageBus(),
+                                base,
+                                ownerFilter,
+                                new IntHashSet(),
+                                () -> new PageFrameReduceTask(engine.getConfiguration(), MemoryTag.NATIVE_SQL_COMPILER),
+                                perWorkerFilters,
+                                null,
+                                0,
+                                workerCount,
+                                false
+                        );
+                        RecordCursor cursor = factory.getCursor(context)
+                ) {
+                    try {
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertTrue("timed out waiting for worker to enter filter", workerParked.await(30, TimeUnit.SECONDS));
+
+                        final AtomicReference<Throwable> toTopError = new AtomicReference<>();
+                        final Thread toTopThread = new Thread(() -> {
+                            toTopStarted.countDown();
+                            try {
+                                cursor.toTop();
+                            } catch (Throwable t) {
+                                toTopError.set(t);
+                            }
+                        });
+                        toTopThread.start();
+                        Assert.assertTrue(toTopStarted.await(30, TimeUnit.SECONDS));
+
+                        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+                        while (!isInPageFrameSequenceAwait(toTopThread)) {
+                            if (System.nanoTime() > deadline) {
+                                releaseWorker.countDown();
+                                toTopThread.join(TimeUnit.SECONDS.toMillis(10));
+                                Assert.fail("timed out waiting for cursor.toTop() to reach PageFrameSequence.await()");
+                            }
+                            Os.pause();
+                        }
+
+                        releaseWorker.countDown();
+                        toTopThread.join(TimeUnit.SECONDS.toMillis(30));
+                        Assert.assertFalse("cursor.toTop() thread did not finish", toTopThread.isAlive());
+                        if (toTopError.get() != null) {
+                            throw new AssertionError("cursor.toTop() failed", toTopError.get());
+                        }
+
+                        Assert.assertFalse("AsyncFilterAtom.toTop() ran while a worker was still inside the filter", toTopWhileInFlight.get());
+                        Assert.assertEquals("every filter instance must be reset on toTop()", workerCount + 1, toTopCalls.get());
+                        Assert.assertEquals(0, ownerFilter.calls);
+                        for (int i = 0; i < workerCount; i++) {
+                            Assert.assertEquals(0, workerClones.getQuick(i).calls);
+                        }
+
+                        long count = 0;
+                        while (cursor.hasNext()) {
+                            count++;
+                        }
+                        Assert.assertTrue("pass after toTop() dropped rows due to unreset perWorkerFilters: count=" + count, count >= 50);
+                    } finally {
+                        releaseWorker.countDown();
+                    }
+                }
+
+                final String earlySql = "SELECT m.i, s.k FROM (SELECT * FROM m WHERE timestamp_sequence(0, 1) < 5_000::TIMESTAMP) m JOIN s_early s ON m.i = s.k LIMIT -1";
+                final String lateSql = "SELECT m.i, s.k FROM (SELECT * FROM m WHERE timestamp_sequence(0, 1) < 5_000::TIMESTAMP) m JOIN s_late s ON m.i = s.k LIMIT -1";
+                assertQuery(earlySql)
+                        .noLeakCheck()
+                        .withCompiler(compiler)
+                        .withContext(context)
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("""
+                                i\tk
+                                1\t1
+                                """);
+                assertQuery(lateSql)
+                        .noLeakCheck()
+                        .withCompiler(compiler)
+                        .withContext(context)
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("""
+                                i\tk
+                                5000\t5000
+                                """);
+            } finally {
+                context.changePageFrameSizes(savedMinRows, savedMaxRows);
+            }
         });
     }
 
@@ -2176,15 +2182,31 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
         public boolean getBool(Record rec) {
             inFlight.set(true);
             try {
-                if (isWorkerClone && rec.getInt(0) > 100 && parkWorker.compareAndSet(true, false)) {
-                    workerParked.countDown();
-                    try {
-                        if (!releaseWorker.await(30, TimeUnit.SECONDS)) {
-                            throw new AssertionError("timed out waiting for releaseWorker");
+                if (rec.getInt(0) > 100) {
+                    if (isWorkerClone) {
+                        if (parkWorker.compareAndSet(true, false)) {
+                            workerParked.countDown();
+                            try {
+                                if (!releaseWorker.await(30, TimeUnit.SECONDS)) {
+                                    throw new AssertionError("timed out waiting for releaseWorker");
+                                }
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new AssertionError(e);
+                            }
                         }
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        throw new AssertionError(e);
+                    } else {
+                        // When the owner thread steals a frame beyond frame 0 while a worker is
+                        // still finishing frame 0, wait for a worker to claim one of the remaining
+                        // queued frames (QUEUE_CAPACITY == 4) and park instead of stealing all of them.
+                        try {
+                            if (!workerParked.await(30, TimeUnit.SECONDS)) {
+                                throw new AssertionError("timed out waiting for worker to park before owner steal");
+                            }
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new AssertionError(e);
+                        }
                     }
                 }
                 // Always match row 1 so frame 0 (i in 1..100) never turns empty even if a worker

@@ -177,12 +177,14 @@ public class SampleByFillRecord implements Record {
     @Override
     public int getInt(int col) {
         if (resolvedSymbolFillKeys != null && FillValueSymbolTable.isFillConstant(functionsB.getQuick(col))) {
-            final int existingKey = resolvedSymbolFillKeys[col];
+            final int resolved = resolvedSymbolFillKeys[col];
             if (current == functionsA) {
-                final int value = functionsA.getQuick(col).getInt(base);
-                return existingKey < 0 && value != SymbolTable.VALUE_IS_NULL ? value + 1 : value;
+                final Function dataFn = functionsA.getQuick(col);
+                final int value = dataFn.getInt(base);
+                final SymbolTable st = dataFn instanceof SymbolTable symbolTable ? symbolTable : null;
+                return FillValueSymbolTable.mapDataKey(value, resolved, st, functionsB.getQuick(col).getSymbol(null));
             }
-            return existingKey >= 0 ? existingKey : FillValueSymbolTable.FILL_KEY;
+            return resolved >= 0 ? resolved : FillValueSymbolTable.FILL_KEY;
         }
         return getFunction(col).getInt(base);
     }
@@ -200,7 +202,7 @@ public class SampleByFillRecord implements Record {
             if (FillValueSymbolTable.isFillConstant(fill)) {
                 final Function dataFn = functionsA.getQuick(i);
                 final SymbolTable st = dataFn instanceof SymbolTable symbolTable ? symbolTable : null;
-                resolvedSymbolFillKeys[i] = FillValueSymbolTable.resolveExistingKey(st, fill.getSymbol(null));
+                resolvedSymbolFillKeys[i] = FillValueSymbolTable.resolveFillKey(st, fill.getSymbol(null));
             }
         }
     }

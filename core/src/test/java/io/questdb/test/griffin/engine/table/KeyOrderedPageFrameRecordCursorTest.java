@@ -2900,10 +2900,6 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
 
                     // Skip the bad row via bind variable and confirm the cached factory/cursor matches the independent oracle.
                     bindVariableService.setLong(0, 2L);
-                    final StringSink reusedOutput = new StringSink();
-                    try (RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                        CursorPrinter.println(cursor, factory.getBaseFactory().getMetadata(), reusedOutput, true, false);
-                    }
                     final ArrayList<Integer> sortedBuckets = new ArrayList<>(150);
                     for (int bucket = 0; bucket < 150; bucket++) {
                         sortedBuckets.add(bucket);
@@ -2918,7 +2914,10 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                             }
                         }
                     }
-                    TestUtils.assertEquals(expectedOutput, reusedOutput);
+                    assertFactory(factory.getBaseFactory())
+                            .withContext(sqlExecutionContext)
+                            .noLeakCheck()
+                            .returns(expectedOutput.toString());
                     Assert.assertEquals(0L, tracker.getUsed());
                 } finally {
                     sqlExecutionContext.setMemoryTracker(null);

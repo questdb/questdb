@@ -4481,11 +4481,19 @@ public class SampleByFillTest extends AbstractCairoTest {
     @Test
     public void testNonKeyedFillGapRowsPollCircuitBreaker() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t (ts TIMESTAMP, x DOUBLE) TIMESTAMP(ts) PARTITION BY YEAR");
+            execute("CREATE TABLE t (ts TIMESTAMP, k SYMBOL, x DOUBLE) TIMESTAMP(ts) PARTITION BY YEAR");
             execute("""
                     INSERT INTO t VALUES
+                    ('2000-01-01T00:00:00.000000Z', 'a', 1.0),
+                    ('2100-01-01T00:00:00.000000Z', 'a', 2.0)
+                    """);
+            execute("CREATE TABLE t1 (ts TIMESTAMP, x DOUBLE) TIMESTAMP(ts) PARTITION BY YEAR");
+            execute("INSERT INTO t1 VALUES ('2000-01-01T00:00:00.000000Z', 1.0)");
+            execute("CREATE TABLE t_lin_cb (ts TIMESTAMP, x DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t_lin_cb VALUES
                     ('2000-01-01T00:00:00.000000Z', 1.0),
-                    ('2100-01-01T00:00:00.000000Z', 2.0)
+                    ('2000-01-01T01:00:00.000000Z', 2.0)
                     """);
             final AtomicLong clockTime = new AtomicLong(0);
             final DefaultSqlExecutionCircuitBreakerConfiguration cbConfig = new DefaultSqlExecutionCircuitBreakerConfiguration() {
@@ -4499,27 +4507,53 @@ public class SampleByFillTest extends AbstractCairoTest {
                     return 1;
                 }
             };
-            final String[] queries = {
-                    "SELECT * FROM (SELECT ts, avg(x) a FROM t SAMPLE BY 1s FILL(PREV)) WHERE a = 999.0",
-                    "SELECT * FROM (SELECT ts, avg(x) a FROM t SAMPLE BY 1s FILL(0)) WHERE a = 999.0",
-                    "SELECT * FROM (SELECT ts, avg(x) a FROM t SAMPLE BY 1s FILL(PREV) ALIGN TO FIRST OBSERVATION) WHERE a = 999.0",
-                    "SELECT * FROM (SELECT ts, avg(x) a FROM t SAMPLE BY 1s FILL(0) ALIGN TO FIRST OBSERVATION) WHERE a = 999.0",
-                    "SELECT * FROM (SELECT ts, avg(x) a FROM t SAMPLE BY 1s FILL(LINEAR)) WHERE a = 999.0"
+            final String[] streamingQueries = {
+                    "SELECT ts, avg(x) a FROM t SAMPLE BY 1s FILL(PREV)",
+                    "SELECT ts, avg(x) a FROM t SAMPLE BY 1s FILL(0)",
+                    "SELECT ts, avg(x) a FROM t SAMPLE BY 1s FILL(PREV) ALIGN TO FIRST OBSERVATION",
+                    "SELECT ts, avg(x) a FROM t SAMPLE BY 1s FILL(0) ALIGN TO FIRST OBSERVATION",
+                    "SELECT ts, k, avg(x) a FROM t SAMPLE BY 1s FILL(0) ALIGN TO FIRST OBSERVATION",
+                    "SELECT ts, k, avg(x) a FROM t SAMPLE BY 1s FILL(PREV) ALIGN TO FIRST OBSERVATION",
+                    "SELECT ts, avg(x) a, sum(x) s FROM t SAMPLE BY 1s FILL(LINEAR, 0)",
+                    "SELECT ts, avg(x) a, sum(x) s FROM t1 SAMPLE BY 1s FROM '2000-01-01' TO '2100-01-01' FILL(LINEAR, 0)",
+                    "SELECT ts, avg(x) a FROM t_lin_cb SAMPLE BY 1s FILL(LINEAR)"
             };
             try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1)) {
                 final NetworkSqlExecutionCircuitBreaker cb = new NetworkSqlExecutionCircuitBreaker(engine, cbConfig);
                 ctx.with(AllowAllSecurityContext.INSTANCE, null, null, -1, cb);
-                for (String sql : queries) {
+                for (String sql : streamingQueries) {
                     clockTime.set(0);
                     cb.resetTimer();
                     try (RecordCursorFactory factory = select(sql, ctx)) {
                         try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            // Advance past the first 1,024-row poll while clockTime == 0 so the check
+                            // runs cleanly before tripping, then advance the clock so the next 1,024-row
+                            // poll fires inside the gap-row loop rather than during base cursor init.
+                            for (int i = 0; i < 1_025; i++) {
+                                Assert.assertTrue(sql, cursor.hasNext());
+                            }
                             clockTime.set(100);
-                            cursor.hasNext();
-                            fail("expected timeout for: " + sql);
+                            int gapRows = 0;
+                            while (gapRows < 2_048 && cursor.hasNext()) {
+                                gapRows++;
+                            }
+                            fail("expected timeout while emitting gap rows for: " + sql + " (emitted " + gapRows + ")");
                         } catch (CairoException e) {
-                            Assert.assertTrue(e.isInterruption());
+                            Assert.assertTrue(sql, e.isInterruption());
                         }
+                    }
+                }
+                // Pure FILL(LINEAR) builds its interpolated map eagerly inside the first hasNext().
+                final String interpolateSql = "SELECT ts, avg(x) a FROM t SAMPLE BY 1s FILL(LINEAR)";
+                clockTime.set(0);
+                cb.resetTimer();
+                try (RecordCursorFactory factory = select(interpolateSql, ctx)) {
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        clockTime.set(100);
+                        cursor.hasNext();
+                        fail("expected timeout for: " + interpolateSql);
+                    } catch (CairoException e) {
+                        Assert.assertTrue(interpolateSql, e.isInterruption());
                     }
                 }
             }
@@ -4743,6 +4777,107 @@ public class SampleByFillTest extends AbstractCairoTest {
                             alpha\t1
                             beta\t1
                             """);
+
+            // Non-filled INT and SYMBOL columns alongside a constant-filled SYMBOL column must never shift by +1.
+            execute("CREATE TABLE t_int (ts TIMESTAMP, k INT, ks SYMBOL, v INT, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t_int VALUES
+                        ('2025-01-01T00:00:00.000000Z', 10, 'g1', 100, 'alpha'),
+                        ('2025-01-01T02:00:00.000000Z', 10, 'g1', 200, 'beta')
+                    """);
+            final String expectedIntAndSym = """
+                    ts\tk\tks\tmv\tsv\tf
+                    2025-01-01T00:00:00.000000Z\t10\tg1\t100\t100\talpha
+                    2025-01-01T01:00:00.000000Z\t10\tg1\t0\t0\tmissing
+                    2025-01-01T02:00:00.000000Z\t10\tg1\t200\t200\tbeta
+                    """;
+            assertQuery("SELECT ts, k, ks, min(v) mv, sum(v) sv, first(sym) f FROM t_int SAMPLE BY 1h FILL(0, 0, 'missing')")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns(expectedIntAndSym);
+            assertQuery("SELECT ts, k, ks, min(v) mv, sum(v) sv, first(sym) f FROM t_int SAMPLE BY 1h FILL(0, 0, 'missing') ALIGN TO FIRST OBSERVATION")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns(expectedIntAndSym);
+            assertQuery("SELECT ts, avg(v) a, min(v) mv, first(sym) f FROM t_int SAMPLE BY 1h FILL(LINEAR, 0, 'missing')")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\ta\tmv\tf
+                            2025-01-01T00:00:00.000000Z\t100.0\t100\talpha
+                            2025-01-01T01:00:00.000000Z\t150.0\t0\tmissing
+                            2025-01-01T02:00:00.000000Z\t200.0\t200\tbeta
+                            """);
+
+            // Dynamic (non-static) SYMBOL sources (e.g. v::SYMBOL or UNION ALL of stored SYMBOL columns)
+            // must assign the same key to data rows matching the fill literal and gap rows so GROUP BY,
+            // DISTINCT, count_distinct, and window partitions do not split the literal into two groups.
+            execute("CREATE TABLE t_dyn (ts TIMESTAMP, k INT, v STRING, d DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t_dyn VALUES
+                        ('2025-01-01T00:00:00.000000Z', 1, 'a', 1.0),
+                        ('2025-01-01T02:00:00.000000Z', 1, 'b', 3.0),
+                        ('2025-01-01T03:00:00.000000Z', 1, NULL, 4.0)
+                    """);
+            execute("CREATE TABLE t_u1 (ts TIMESTAMP, k INT, s SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE t_u2 (ts TIMESTAMP, k INT, s SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t_u1 VALUES ('2025-01-01T00:00:00.000000Z', 1, 'a')");
+            execute("""
+                    INSERT INTO t_u2 VALUES
+                        ('2025-01-01T02:00:00.000000Z', 1, 'b'),
+                        ('2025-01-01T03:00:00.000000Z', 1, NULL)
+                    """);
+            final String[] dynamicShapes = {
+                    "SELECT ts, first(s) f FROM (SELECT ts, v::SYMBOL s FROM t_dyn) SAMPLE BY 1h FILL('a')",
+                    "SELECT ts, first(s) f FROM (SELECT ts, v::SYMBOL s FROM t_dyn) SAMPLE BY 1h FILL('a') ALIGN TO FIRST OBSERVATION",
+                    "SELECT ts, k, first(s) f FROM (SELECT ts, k, v::SYMBOL s FROM t_dyn) SAMPLE BY 1h FILL('a')",
+                    "SELECT ts, k, first(s) f FROM (SELECT ts, k, v::SYMBOL s FROM t_dyn) SAMPLE BY 1h FROM '2025-01-01T00:00:00Z' TO '2025-01-01T04:00:00Z' FILL('a')",
+                    "SELECT ts, avg(d) a, first(s) f FROM (SELECT ts, d, v::SYMBOL s FROM t_dyn) SAMPLE BY 1h FILL(LINEAR, 'a')",
+                    "SELECT ts, first(s) f FROM (SELECT ts, s FROM t_u1 UNION ALL SELECT ts, s FROM t_u2 ORDER BY ts) TIMESTAMP(ts) SAMPLE BY 1h FILL('a')",
+                    "SELECT ts, k, first(s) f FROM (SELECT ts, k, s FROM t_u1 UNION ALL SELECT ts, k, s FROM t_u2 ORDER BY ts) TIMESTAMP(ts) SAMPLE BY 1h FILL('a')"
+            };
+            for (String shape : dynamicShapes) {
+                assertQuery("SELECT f, count() c FROM (" + shape + ") GROUP BY f ORDER BY f")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                f\tc
+                                \t1
+                                a\t2
+                                b\t1
+                                """);
+                assertQuery("SELECT DISTINCT f FROM (" + shape + ") ORDER BY f")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                f
+                                
+                                a
+                                b
+                                """);
+                assertQuery("SELECT count_distinct(f) cd FROM (" + shape + ")")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("""
+                                cd
+                                2
+                                """);
+                assertQuery("SELECT ts, f, count() OVER (PARTITION BY f) cnt FROM (" + shape + ") ORDER BY ts")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                ts\tf\tcnt
+                                2025-01-01T00:00:00.000000Z\ta\t2
+                                2025-01-01T01:00:00.000000Z\ta\t2
+                                2025-01-01T02:00:00.000000Z\tb\t1
+                                2025-01-01T03:00:00.000000Z\t\t1
+                                """);
+            }
         });
     }
 

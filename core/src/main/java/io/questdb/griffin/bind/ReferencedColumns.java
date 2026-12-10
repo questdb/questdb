@@ -39,6 +39,7 @@ import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.LongList;
 import io.questdb.std.Mutable;
+import io.questdb.std.RetainedCapacity;
 
 /**
  * Records on the scans of a bound query level the columns its text references, with the text position of the first
@@ -70,15 +71,18 @@ final class ReferencedColumns implements ExpressionVisitor, PlanExpressionVisito
     };
     private final PlanVisitor passedReads = this::passReferences;
     private final IntIntHashMap positions = new IntIntHashMap();
+    private final RetainedCapacity retainedCapacity = new RetainedCapacity(OutputSchema.MAX_RETAINED_CAPACITY);
     private final PlanVisitor scans = this::markScan;
     private final PlanVisitor statedReads = this::collect;
     private int passedPosition;
 
     @Override
     public void clear() {
-        if (positions.capacity() > OutputSchema.MAX_RETAINED_CAPACITY) {
+        final int used = positions.size();
+        final int retained = retainedCapacity.endUse(used);
+        if (positions.capacity() > retained * 4) {
             positions.restoreInitialCapacity();
-        } else if (positions.size() > 0) {
+        } else if (used > 0) {
             positions.clear();
         }
         passedPosition = 0;

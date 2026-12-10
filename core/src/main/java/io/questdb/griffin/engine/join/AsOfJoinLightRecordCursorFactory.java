@@ -218,16 +218,20 @@ public class AsOfJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
 
         @Override
         public void close() {
+            Throwable failure = null;
             if (isOpen) {
                 isOpen = false;
-                joinKeyToRowId.close();
-                Misc.free(symbolTranslatingRecord);
-                Misc.free(symbolJoinKeyMapping);
-                if (keyCheck != null) {
-                    keyCheck.cursorClosed();
+                failure = Misc.freeBestEffort(null, joinKeyToRowId);
+                failure = Misc.freeBestEffort(failure, symbolTranslatingRecord);
+                failure = Misc.freeBestEffort(failure, symbolJoinKeyMapping);
+                try {
+                    super.close();
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailure(failure, th);
                 }
-                super.close();
+                failure = Function.cursorClosedBestEffort(failure, keyCheck);
             }
+            CairoException.rethrowCleanupFailure(failure);
         }
 
         @Override

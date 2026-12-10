@@ -231,7 +231,11 @@ public final class OutputSchema implements Mutable {
      * statement needed.
      */
     public void clearAndTrim() {
-        if (columnIds.capacity() > MAX_RETAINED_CAPACITY) {
+        clearAndTrim(MAX_RETAINED_CAPACITY);
+    }
+
+    public void clearAndTrim(int maxRetainedCapacity) {
+        if (columnIds.capacity() > maxRetainedCapacity) {
             columnIds.restoreInitialCapacity();
             columnMetadata.restoreInitialCapacity();
             columnNames.restoreInitialCapacity();

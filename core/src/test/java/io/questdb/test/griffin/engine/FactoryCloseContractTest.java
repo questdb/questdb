@@ -62,6 +62,7 @@ import io.questdb.griffin.engine.join.AsOfJoinLightNoKeyRecordCursorFactory;
 import io.questdb.griffin.engine.join.AsyncWindowJoinRecordCursorFactory;
 import io.questdb.griffin.engine.join.HashJoinRecordCursorFactory;
 import io.questdb.griffin.engine.join.JoinRecordMetadata;
+import io.questdb.griffin.engine.join.NestedLoopFullJoinRecordCursorFactory;
 import io.questdb.griffin.engine.join.WindowJoinRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.SortedRecordCursorFactory;
 import io.questdb.griffin.engine.table.AbstractAsyncFilteredRecordCursorFactory;
@@ -1124,6 +1125,142 @@ public class FactoryCloseContractTest extends AbstractCairoTest {
             Assert.assertEquals(1, firstCast.closeCount);
             Assert.assertEquals(1, secondCast.closeCount);
         });
+    }
+
+    @Test
+    public void testNestedLoopFullJoinCursorCloseCallsFilterOnceAndFreesResourcesOnFailure() throws Exception {
+        assertMemoryLeak(() -> {
+            final GenericRecordMetadata meta = new GenericRecordMetadata();
+            meta.add(new TableColumnMetadata("x", ColumnType.INT));
+            final GenericRecordMetadata joinedMeta = new GenericRecordMetadata();
+            joinedMeta.add(new TableColumnMetadata("x", ColumnType.INT));
+            joinedMeta.add(new TableColumnMetadata("x1", ColumnType.INT));
+
+            // Normal close invokes filter.cursorClosed() once, and closing again is a no-op.
+            final AtomicInteger cursorClosedCalls = new AtomicInteger();
+            final AtomicInteger masterCloses = new AtomicInteger();
+            final AtomicInteger slaveCloses = new AtomicInteger();
+            final BooleanFunction trackingFilter = new BooleanFunction() {
+                @Override
+                public void cursorClosed() {
+                    cursorClosedCalls.incrementAndGet();
+                }
+
+                @Override
+                public boolean getBool(Record rec) {
+                    return true;
+                }
+            };
+            final RecordCursorFactory masterFactory = countingCursorFactory(meta, masterCloses);
+            final RecordCursorFactory slaveFactory = countingCursorFactory(meta, slaveCloses);
+            try (NestedLoopFullJoinRecordCursorFactory factory = new NestedLoopFullJoinRecordCursorFactory(
+                    configuration,
+                    joinedMeta,
+                    masterFactory,
+                    slaveFactory,
+                    1,
+                    trackingFilter,
+                    new Record() {
+                    },
+                    new Record() {
+                    }
+            )) {
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertFalse(cursor.hasNext());
+                }
+                Assert.assertEquals(1, cursorClosedCalls.get());
+                Assert.assertEquals(1, masterCloses.get());
+                Assert.assertEquals(1, slaveCloses.get());
+            }
+            Assert.assertEquals(1, cursorClosedCalls.get());
+
+            // A throwing filter.cursorClosed() still closes both child cursors and frees matchedSlaveRows.
+            final AtomicInteger failMasterCloses = new AtomicInteger();
+            final AtomicInteger failSlaveCloses = new AtomicInteger();
+            final RuntimeException filterCloseFailure = new RuntimeException("filter close failed");
+            final BooleanFunction failingFilter = new BooleanFunction() {
+                @Override
+                public void cursorClosed() {
+                    throw filterCloseFailure;
+                }
+
+                @Override
+                public boolean getBool(Record rec) {
+                    return true;
+                }
+            };
+            final RecordCursorFactory failMasterFactory = countingCursorFactory(meta, failMasterCloses);
+            final RecordCursorFactory failSlaveFactory = countingCursorFactory(meta, failSlaveCloses);
+            try (NestedLoopFullJoinRecordCursorFactory factory = new NestedLoopFullJoinRecordCursorFactory(
+                    configuration,
+                    joinedMeta,
+                    failMasterFactory,
+                    failSlaveFactory,
+                    1,
+                    failingFilter,
+                    new Record() {
+                    },
+                    new Record() {
+                    }
+            )) {
+                final RecordCursor cursor = factory.getCursor(sqlExecutionContext);
+                try {
+                    cursor.close();
+                    Assert.fail("expected filter close failure");
+                } catch (RuntimeException e) {
+                    Assert.assertSame(filterCloseFailure, e);
+                }
+                Assert.assertEquals(1, failMasterCloses.get());
+                Assert.assertEquals(1, failSlaveCloses.get());
+            }
+        });
+    }
+
+    private static RecordCursorFactory countingCursorFactory(RecordMetadata metadata, AtomicInteger cursorCloses) {
+        return new CloseTrackingFactory(metadata, null) {
+            @Override
+            public RecordCursor getCursor(SqlExecutionContext executionContext) {
+                return new RecordCursor() {
+                    @Override
+                    public void close() {
+                        cursorCloses.incrementAndGet();
+                    }
+
+                    @Override
+                    public Record getRecord() {
+                        return EmptyTableRecordCursor.INSTANCE.getRecord();
+                    }
+
+                    @Override
+                    public Record getRecordB() {
+                        return EmptyTableRecordCursor.INSTANCE.getRecordB();
+                    }
+
+                    @Override
+                    public boolean hasNext() {
+                        return false;
+                    }
+
+                    @Override
+                    public long preComputedStateSize() {
+                        return 0;
+                    }
+
+                    @Override
+                    public void recordAt(Record record, long atRowId) {
+                    }
+
+                    @Override
+                    public long size() {
+                        return 0;
+                    }
+
+                    @Override
+                    public void toTop() {
+                    }
+                };
+            }
+        };
     }
 
     @Test

@@ -201,6 +201,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         if (generationFrames.size() > retainedFrameCount) {
             generationFrames.remove(retainedFrameCount, generationFrames.size() - 1);
         }
+        for (int i = 0, n = generationFrames.size(); i < n; i++) {
+            generationFrames.getQuick(i).trimRetainedCapacity();
+        }
         generationDepth = 0;
         usedFrameCount = 0;
         failure = Misc.clearBestEffort(failure, joinGenerator);

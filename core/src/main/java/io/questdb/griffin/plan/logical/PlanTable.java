@@ -36,6 +36,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.LowerCaseCharSequenceIntHashMap;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
+import io.questdb.std.RetainedCapacity;
 
 /**
  * A table as one compilation plans it: the columns of the metadata version the binder bound, and the access facts of
@@ -46,6 +47,7 @@ import io.questdb.std.ObjList;
  */
 public final class PlanTable implements Mutable, TableAccessInfo {
     private final ObjList<Column> columns = new ObjList<>();
+    private final RetainedCapacity retainedColumnCapacity = new RetainedCapacity(OutputSchema.MAX_RETAINED_CAPACITY);
     private final IntList symbolColumnIndexes = new IntList();
     private int columnCount;
     private LowerCaseCharSequenceIntHashMap columnIndexes = new LowerCaseCharSequenceIntHashMap();
@@ -65,11 +67,12 @@ public final class PlanTable implements Mutable, TableAccessInfo {
 
     @Override
     public void clear() {
-        if (columns.size() > OutputSchema.MAX_RETAINED_CAPACITY) {
+        final int retained = retainedColumnCapacity.endUse(columnCount);
+        if (columns.size() > retained) {
             columns.restoreInitialCapacity();
             columnIndexes = new LowerCaseCharSequenceIntHashMap();
             symbolColumnIndexes.restoreInitialCapacity();
-        } else {
+        } else if (columnCount > 0) {
             for (int i = 0, n = Math.min(columnCount, columns.size()); i < n; i++) {
                 columns.getQuick(i).clear();
             }

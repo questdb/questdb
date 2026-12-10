@@ -155,9 +155,6 @@ public class SampleByFillValueNotKeyedRecordCursor extends AbstractSampleByFillR
         firstRun = false;
 
         if (endFill) {
-            if ((++gapRowCount & 0x3FF) == 0) {
-                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
-            }
             // the bucket that TO ends can follow the last bucket with rows without a gap
             setActiveB(expectedLocalEpoch);
             sampleLocalEpoch = expectedLocalEpoch;

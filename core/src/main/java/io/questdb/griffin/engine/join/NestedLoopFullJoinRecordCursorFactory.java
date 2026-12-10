@@ -165,13 +165,18 @@ public class NestedLoopFullJoinRecordCursorFactory extends AbstractJoinRecordCur
 
         @Override
         public void close() {
+            Throwable failure = null;
             if (isOpen) {
-                filter.cursorClosed();
-                super.close();
-                Misc.free(matchedSlaveRows);
                 isOpen = false;
+                try {
+                    super.close();
+                } catch (Throwable th) {
+                    failure = th;
+                }
+                failure = Misc.freeBestEffort(failure, matchedSlaveRows);
+                failure = Function.cursorClosedBestEffort(failure, filter);
             }
-            filter.cursorClosed();
+            CairoException.rethrowCleanupFailure(failure);
         }
 
         @Override

@@ -59,6 +59,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjObjHashMap;
+import io.questdb.std.RetainedCapacity;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.Closeable;
@@ -130,6 +131,11 @@ final class GenerationFrame implements Closeable, Mutable {
     private final IntList projectionReferenceOffsets = new IntList();
     private final ObjList<ProjectPlan> projectionReferencePlans = new ObjList<>();
     private final ObjList<TableColumnMetadata> projectionSlotColumns = new ObjList<>();
+    private final RetainedCapacity retainedColumnRefCounts = new RetainedCapacity(OutputSchema.MAX_RETAINED_CAPACITY);
+    private final RetainedCapacity retainedProjectionPlans = new RetainedCapacity(OutputSchema.MAX_RETAINED_CAPACITY);
+    private final RetainedCapacity retainedProjectionRefCounts = new RetainedCapacity(OutputSchema.MAX_RETAINED_CAPACITY);
+    private final RetainedCapacity retainedSchemaColumns = new RetainedCapacity(OutputSchema.MAX_RETAINED_CAPACITY);
+    private final RetainedCapacity retainedSlotColumns = new RetainedCapacity(OutputSchema.MAX_RETAINED_CAPACITY);
     /**
      * The next shared id of the factory at each entry.
      */
@@ -162,6 +168,11 @@ final class GenerationFrame implements Closeable, Mutable {
      * The master scan of the join a MASTER_SUFFIX LIMIT is generated over, matched by its output schema.
      */
     ScanPlan masterSuffixScan;
+    private int peakColumnRefCounts;
+    private int peakProjectionPlans;
+    private int peakProjectionRefCounts;
+    private int peakSchemaColumns;
+    private int peakSlotColumns;
     private int preparedFilterCount;
 
     GenerationFrame(CairoConfiguration configuration) {
@@ -196,23 +207,22 @@ final class GenerationFrame implements Closeable, Mutable {
         masterSuffixRows = null;
         masterSuffixScan = null;
         expressions.clear();
-        schema.clearAndTrim();
+        peakSchemaColumns = Math.max(peakSchemaColumns, schema.getColumnCount());
+        schema.clear();
         columnNames.clear();
-        columnReferenceCounts.clearAndTrim(OutputSchema.MAX_RETAINED_CAPACITY);
-        if (projectionReferencePlans.size() > OutputSchema.MAX_RETAINED_CAPACITY) {
-            projectionReferencePlans.restoreInitialCapacity();
-        } else {
-            projectionReferencePlans.clear();
-        }
-        projectionReferenceOffsets.clearAndTrim(OutputSchema.MAX_RETAINED_CAPACITY);
-        projectionReferenceCounts.clearAndTrim(OutputSchema.MAX_RETAINED_CAPACITY);
+        peakColumnRefCounts = Math.max(peakColumnRefCounts, columnReferenceCounts.size());
+        columnReferenceCounts.clear();
+        peakProjectionPlans = Math.max(peakProjectionPlans, projectionReferencePlans.size());
+        projectionReferencePlans.clear();
+        projectionReferenceOffsets.clear();
+        peakProjectionRefCounts = Math.max(peakProjectionRefCounts, projectionReferenceCounts.size());
+        projectionReferenceCounts.clear();
         failure = freePendingProducers(failure);
         placements.clear();
         placedScans.clear();
         placedTables.clear();
-        if (projectionSlotColumns.size() > OutputSchema.MAX_RETAINED_CAPACITY) {
-            projectionSlotColumns.restoreInitialCapacity();
-        }
+        peakSlotColumns = Math.max(peakSlotColumns, projectionSlotColumns.size());
+        projectionSlotColumns.clear();
         sharedConsumerCounts.clear();
         sharedConsumerEntries.clear();
         sharedConsumers.clear();
@@ -236,6 +246,30 @@ final class GenerationFrame implements Closeable, Mutable {
     @Override
     public void close() {
         clear();
+    }
+
+    void trimRetainedCapacity() {
+        schema.clearAndTrim(retainedCapacityLimit(retainedSchemaColumns, peakSchemaColumns));
+        columnReferenceCounts.clearAndTrim(retainedCapacityLimit(retainedColumnRefCounts, peakColumnRefCounts));
+        final int projectionPlansLimit = retainedCapacityLimit(retainedProjectionPlans, peakProjectionPlans);
+        if (projectionReferencePlans.capacity() > projectionPlansLimit) {
+            projectionReferencePlans.restoreInitialCapacity();
+        }
+        projectionReferenceOffsets.clearAndTrim(projectionPlansLimit);
+        projectionReferenceCounts.clearAndTrim(retainedCapacityLimit(retainedProjectionRefCounts, peakProjectionRefCounts));
+        if (projectionSlotColumns.capacity() > retainedCapacityLimit(retainedSlotColumns, peakSlotColumns)) {
+            projectionSlotColumns.restoreInitialCapacity();
+        }
+        peakSchemaColumns = 0;
+        peakColumnRefCounts = 0;
+        peakProjectionPlans = 0;
+        peakProjectionRefCounts = 0;
+        peakSlotColumns = 0;
+    }
+
+    private static int retainedCapacityLimit(RetainedCapacity retainedCapacity, int used) {
+        final int retained = retainedCapacity.endUse(used);
+        return retained > OutputSchema.MAX_RETAINED_CAPACITY ? retained * 2 : OutputSchema.MAX_RETAINED_CAPACITY;
     }
 
     /**

@@ -886,6 +886,7 @@ public class SampleByInterpolateRecordCursorFactory extends AbstractRecordCursor
             private final GridRecord recordA;
             private final GridRecord recordB;
             private long bucket;
+            private int emittedRowCount;
             private int key;
             private long row;
             private int rowKeys;
@@ -911,6 +912,9 @@ public class SampleByInterpolateRecordCursorFactory extends AbstractRecordCursor
 
             @Override
             public boolean hasNext() {
+                if ((++emittedRowCount & 0x3FF) == 0) {
+                    circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+                }
                 if (++key == keyCount) {
                     key = 0;
                     bucket++;
@@ -945,6 +949,7 @@ public class SampleByInterpolateRecordCursorFactory extends AbstractRecordCursor
             @Override
             public void toTop() {
                 bucket = 0;
+                emittedRowCount = 0;
                 key = -1;
             }
 

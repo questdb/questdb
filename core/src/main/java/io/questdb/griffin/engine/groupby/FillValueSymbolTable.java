@@ -28,6 +28,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.engine.functions.constants.SymbolConstant;
+import io.questdb.std.Chars;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
@@ -40,6 +41,8 @@ import org.jetbrains.annotations.Nullable;
  */
 public final class FillValueSymbolTable implements SymbolTable, QuietCloseable {
     public static final int FILL_KEY = 0;
+    public static final int SHIFT_DYNAMIC = -3;
+    public static final int SHIFT_STATIC = SymbolTable.VALUE_NOT_FOUND;
     private final SymbolTable delegate;
     private final CharSequence fillValue;
     private final boolean isOwned;
@@ -58,18 +61,43 @@ public final class FillValueSymbolTable implements SymbolTable, QuietCloseable {
         return value == null ? SymbolConstant.NULL : new FillSymbolConstant(value);
     }
 
+    static boolean isShifted(int resolvedKey) {
+        return resolvedKey <= SHIFT_STATIC;
+    }
+
+    static int mapDataKey(
+            int rawKey,
+            int resolvedKey,
+            @Nullable SymbolTable symbolTable,
+            @Nullable CharSequence fillValue
+    ) {
+        if (rawKey == SymbolTable.VALUE_IS_NULL || !isShifted(resolvedKey)) {
+            return rawKey;
+        }
+        if (resolvedKey == SHIFT_DYNAMIC
+                && fillValue != null
+                && symbolTable != null
+                && Chars.equalsNc(fillValue, symbolTable.valueBOf(rawKey))) {
+            return FILL_KEY;
+        }
+        return rawKey + 1;
+    }
+
     /**
      * Resolves an existing key for {@code fillValue} in {@code symbolTable} when it exposes a
-     * {@link StaticSymbolTable}, or {@link SymbolTable#VALUE_NOT_FOUND} when keys must be shifted.
+     * {@link StaticSymbolTable}, {@link #SHIFT_STATIC} when the static table does not contain
+     * {@code fillValue}, or {@link #SHIFT_DYNAMIC} when {@code symbolTable} is non-static and
+     * data rows may match {@code fillValue} by text.
      */
-    static int resolveExistingKey(@Nullable SymbolTable symbolTable, @Nullable CharSequence fillValue) {
+    static int resolveFillKey(@Nullable SymbolTable symbolTable, @Nullable CharSequence fillValue) {
         if (fillValue != null && symbolTable != null) {
             final StaticSymbolTable staticTable = symbolTable.getStaticSymbolTable();
             if (staticTable != null) {
-                return staticTable.keyOf(fillValue);
+                final int existingKey = staticTable.keyOf(fillValue);
+                return existingKey >= 0 ? existingKey : SHIFT_STATIC;
             }
         }
-        return SymbolTable.VALUE_NOT_FOUND;
+        return SHIFT_DYNAMIC;
     }
 
     static @Nullable SymbolTable wrapBorrowed(

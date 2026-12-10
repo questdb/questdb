@@ -169,9 +169,11 @@ public class HashJoinGroupByRuntimeConstantTest extends AbstractCairoTest {
                     (2, '2024-01-01T00:00:00Z')
                     """);
 
-            final String[] queries = {
+            final String[] declinedQueries = {
                     "SELECT a_k, sum(x + y) s FROM (SELECT a.k AS a_k, a.x, null::int AS y FROM a JOIN b ON a.k = b.k) GROUP BY a_k ORDER BY a_k",
-                    "SELECT a_k, sum(x + y) s FROM (SELECT a.k AS a_k, a.x, null::int AS y FROM a LEFT JOIN b ON a.k = b.k) GROUP BY a_k ORDER BY a_k",
+                    "SELECT a_k, sum(x + y) s FROM (SELECT a.k AS a_k, a.x, null::int AS y FROM a LEFT JOIN b ON a.k = b.k) GROUP BY a_k ORDER BY a_k"
+            };
+            final String[] fusedQueries = {
                     "SELECT a_k, sum(CASE flg WHEN true THEN 1 WHEN false THEN 2 ELSE x END) s FROM (SELECT a.k AS a_k, a.x, true AS flg FROM a JOIN b ON a.k = b.k) GROUP BY a_k ORDER BY a_k",
                     "SELECT a_k, sum(CASE flg WHEN true THEN 1 WHEN false THEN 2 ELSE x END) s FROM (SELECT a.k AS a_k, a.x, false AS flg FROM a JOIN b ON a.k = b.k) GROUP BY a_k ORDER BY a_k"
             };
@@ -182,16 +184,37 @@ public class HashJoinGroupByRuntimeConstantTest extends AbstractCairoTest {
             try (SqlExecutionContextImpl context = bindingContext()) {
                 for (boolean paranoia : new boolean[]{true, false}) {
                     ParanoiaState.PLAN_PARANOIA_MODE = paranoia;
-                    for (String sql : queries) {
+                    for (String sql : declinedQueries) {
                         final String expected = ordinary(engine, sql, context);
                         try (RecordCursorFactory factory = engine.select(sql, context)) {
+                            final String actualPlan = plan(factory, context);
+                            Assert.assertFalse("EXPLAIN must succeed for " + sql, actualPlan.isEmpty());
+                            Assert.assertFalse("must not fuse into Hash Join Group By for " + sql + "\n" + actualPlan, actualPlan.contains("Hash Join Group By"));
                             Assert.assertEquals(sql, expected, result(factory, context));
                             Assert.assertEquals(sql, expected, result(factory, context));
                         }
                     }
-                    for (String sql : new String[]{todayQuery, todayFilterQuery}) {
+                    for (String sql : fusedQueries) {
+                        final String expected = ordinary(engine, sql, context);
+                        try (RecordCursorFactory factory = engine.select(sql, context)) {
+                            final String actualPlan = plan(factory, context);
+                            Assert.assertTrue("expected Hash Join Group By for " + sql + "\n" + actualPlan, actualPlan.contains("Hash Join Group By"));
+                            Assert.assertEquals(sql, expected, result(factory, context));
+                            Assert.assertEquals(sql, expected, result(factory, context));
+                        }
+                    }
+                    for (int i = 0; i < 2; i++) {
+                        final String sql = i == 0 ? todayQuery : todayFilterQuery;
+                        final boolean isFused = i == 0;
                         setNow(context, "2024-01-01T12:00:00.000000Z");
                         try (RecordCursorFactory factory = engine.select(sql, context)) {
+                            final String actualPlan = plan(factory, context);
+                            Assert.assertFalse("EXPLAIN must succeed for " + sql, actualPlan.isEmpty());
+                            Assert.assertEquals(
+                                    (isFused ? "expected" : "must not fuse into") + " Hash Join Group By for " + sql + "\n" + actualPlan,
+                                    isFused,
+                                    actualPlan.contains("Hash Join Group By")
+                            );
                             assertExecution(sql, factory, context);
                             setNow(context, "2024-01-02T12:00:00.000000Z");
                             assertExecution(sql, factory, context);

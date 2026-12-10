@@ -81,12 +81,12 @@ public final class PlanTables implements Mutable {
 
     @Override
     public void clear() {
-        for (int i = 0; i < tableCount; i++) {
-            tables.getQuick(i).clear();
-        }
         final int retained = retainedCapacity.endUse(tableCount);
         if (tables.size() > retained) {
             tables.remove(retained, tables.size() - 1);
+        }
+        for (int i = 0, n = tables.size(); i < n; i++) {
+            tables.getQuick(i).clear();
         }
         tableCount = 0;
     }

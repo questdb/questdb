@@ -213,8 +213,8 @@ public class StreamGroupByRecordCursorFactory extends AbstractRecordCursorFactor
             mapCursor = null;
             th = Misc.freeBestEffort(th, segmentMap);
             th = Misc.freeBestEffort(th, memory);
-            Function.cursorClosed(recordFunctions);
-            Function.cursorClosed(keyFunctions);
+            th = Function.cursorClosedBestEffort(th, recordFunctions);
+            th = Function.cursorClosedBestEffort(th, keyFunctions);
             CairoException.rethrowCleanupFailure(th);
         }
 

@@ -212,15 +212,19 @@ public class LtJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFact
 
         @Override
         public void close() {
+            Throwable failure = null;
             if (isOpen) {
-                joinKeyMap.close();
-                Misc.free(symbolTranslatingRecord);
-                if (keyCheck != null) {
-                    keyCheck.cursorClosed();
-                }
-                super.close();
                 isOpen = false;
+                failure = Misc.freeBestEffort(null, joinKeyMap);
+                failure = Misc.freeBestEffort(failure, symbolTranslatingRecord);
+                try {
+                    super.close();
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailure(failure, th);
+                }
+                failure = Function.cursorClosedBestEffort(failure, keyCheck);
             }
+            CairoException.rethrowCleanupFailure(failure);
         }
 
         @Override

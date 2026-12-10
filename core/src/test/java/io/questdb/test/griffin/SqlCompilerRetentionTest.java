@@ -773,6 +773,47 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testWideTableRetainsAndDecaysCompilerBuffers() throws Exception {
+        assertMemoryLeak(() -> {
+            final int colCount = OutputSchema.MAX_RETAINED_CAPACITY + 88;
+            final StringSink create = new StringSink();
+            create.put("CREATE TABLE wide (");
+            final StringSink insert = new StringSink();
+            insert.put("INSERT INTO wide VALUES (");
+            for (int i = 0; i < colCount; i++) {
+                if (i > 0) {
+                    create.put(", ");
+                    insert.put(", ");
+                }
+                create.put('c').put(i).put(" INT");
+                insert.put(i);
+            }
+            create.put(')');
+            insert.put(')');
+            execute(create);
+            execute(insert);
+
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                compileAndClose(compiler, "SELECT * FROM wide");
+                compiler.clear();
+                compileAndClose(compiler, "SELECT c0 FROM wide");
+                compiler.clear();
+                clearPastRetention(compiler);
+                compiler.releaseRetainedCapacity();
+
+                assertQuery("SELECT c0, c599 FROM wide")
+                        .withCompiler(compiler)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                c0\tc599
+                                0\t599
+                                """);
+            }
+        });
+    }
+
     private static void assertRecurringStatementCreatesNoPooledObjects(
             CharSequence sql,
             ToIntFunction<SqlCompilerImpl> grownCapacity,

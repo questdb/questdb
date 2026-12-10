@@ -208,24 +208,24 @@ public class AsyncStreamGroupByAtom implements StatefulAtom, PerWorkerLockOwner,
     @Override
     public void clear() {
         releaseAllResults();
-        CairoException.rethrowCleanupFailure(closeMaps(null));
-        if (filterContext != null) {
-            filterContext.clear();
-        }
-        cursorClosed(groupByFunctions);
-        cursorClosed(keyFunctions);
+        Throwable th = closeMaps(null);
+        th = Misc.clearBestEffort(th, filterContext);
+        th = cursorClosedBestEffort(th, groupByFunctions);
+        th = cursorClosedBestEffort(th, keyFunctions);
         Misc.clearObjList(groupByFunctions);
         if (perWorkerFunctions != null) {
             for (int i = 0, n = perWorkerFunctions.size(); i < n; i++) {
-                cursorClosed(perWorkerFunctions.getQuick(i));
-                PerWorkerFunctionList.clear(perWorkerFunctions.getQuick(i));
+                final ObjList<GroupByFunction> workerFunctions = perWorkerFunctions.getQuick(i);
+                th = cursorClosedBestEffort(th, workerFunctions);
+                PerWorkerFunctionList.clear(workerFunctions);
             }
         }
         if (perWorkerKeys != null) {
             for (int i = 0, n = perWorkerKeys.size(); i < n; i++) {
-                cursorClosed(perWorkerKeys.getQuick(i));
+                th = cursorClosedBestEffort(th, perWorkerKeys.getQuick(i));
             }
         }
+        CairoException.rethrowCleanupFailure(th);
     }
 
     @Override
@@ -592,6 +592,7 @@ public class AsyncStreamGroupByAtom implements StatefulAtom, PerWorkerLockOwner,
     }
 
     private Throwable closeMaps(Throwable th) {
+        memoryTracker = null;
         mergeSources.clear();
         for (int i = 0, n = destShards.size(); i < n; i++) {
             th = Misc.freeBestEffort(th, destShards.getQuick(i));
@@ -613,12 +614,15 @@ public class AsyncStreamGroupByAtom implements StatefulAtom, PerWorkerLockOwner,
         return th;
     }
 
-    private static void cursorClosed(ObjList<? extends Function> functions) {
-        for (int i = 0, n = functions.size(); i < n; i++) {
-            if (PerWorkerFunctionList.isOwned(functions, i)) {
-                functions.getQuick(i).cursorClosed();
+    private static Throwable cursorClosedBestEffort(Throwable th, ObjList<? extends Function> functions) {
+        if (functions != null) {
+            for (int i = 0, n = functions.size(); i < n; i++) {
+                if (PerWorkerFunctionList.isOwned(functions, i)) {
+                    th = Function.cursorClosedBestEffort(th, functions.getQuick(i));
+                }
             }
         }
+        return th;
     }
 
     // Merges the second half of a bucket's span maps, which the caller sorts largest first, into the first half, a pair per task.
