@@ -54,6 +54,7 @@ import static io.questdb.cutlass.qwp.protocol.QwpConstants.*;
 public class QwpTableBlockCursor implements Mutable {
     // Column cursors (reused across table blocks)
     private final ObjList<QwpColumnCursor> columnCursors = new ObjList<>();
+    private final int maxNameLength;
     private final QwpSchema.ParseResult parseResult = new QwpSchema.ParseResult();
     private final QwpTableHeader tableHeader;
     private int arrayColumnCount;
@@ -99,7 +100,17 @@ public class QwpTableBlockCursor implements Mutable {
     }
 
     public QwpTableBlockCursor(int maxRowsPerTable) {
-        this.tableHeader = new QwpTableHeader(maxRowsPerTable);
+        this(maxRowsPerTable, MAX_COLUMN_NAME_LENGTH);
+    }
+
+    /**
+     * @param maxRowsPerTable maximum row count accepted in a table block
+     * @param maxNameLength   maximum table and column name length in bytes,
+     *                        normally the server's {@code cairo.max.file.name.length}
+     */
+    public QwpTableBlockCursor(int maxRowsPerTable, int maxNameLength) {
+        this.tableHeader = new QwpTableHeader(maxRowsPerTable, maxNameLength);
+        this.maxNameLength = maxNameLength;
     }
 
     @Override
@@ -362,7 +373,7 @@ public class QwpTableBlockCursor implements Mutable {
                 // entry pairing it with this block's bytes, nor keep it alive.
                 entry.schema = null;
             }
-            QwpSchema.parse(dataAddress + offset, dataLength - offset, columnCount, parseResult);
+            QwpSchema.parse(dataAddress + offset, dataLength - offset, columnCount, maxNameLength, parseResult);
             final int n = parseResult.bytesConsumed;
             schema = parseResult.schema;
             if (entry != null) {
