@@ -277,6 +277,8 @@ public class O3ParquetLastPartitionTest extends AbstractCairoTest {
             execute("INSERT INTO x VALUES ('2022-02-26T00:00:00', 10_002, 'k')");
             drainWalQueue();
             Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("x")));
+            // nothing reopens day 1 after the transition, so only the transition close can trim a's append page
+            Assert.assertEquals(Files.ceilPageSize(10_001L * Long.BYTES), columnFileLength("x", "2022-02-25T00:00:00.000000Z", "a"));
 
             engine.releaseInactive();
             assertQuery("SELECT ts, a, s FROM x WHERE s = 'k'")
