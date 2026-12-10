@@ -210,6 +210,11 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
         }
 
         @Override
+        public boolean isInfallible() {
+            return Function.isInfallibleTextArg(value);
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val(value);
             sink.val(" like ");
@@ -380,6 +385,11 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
         }
 
         @Override
+        public boolean isInfallible() {
+            return Function.isInfallibleTextArg(value);
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val(value);
             sink.val(" like ");
@@ -448,6 +458,11 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
         }
 
         @Override
+        public boolean isInfallible() {
+            return Function.isInfallibleTextArg(value);
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val(value);
             sink.val(" like ");
@@ -483,6 +498,11 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
         }
 
         @Override
+        public boolean isInfallible() {
+            return Function.isInfallibleTextArg(value);
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val(value);
             sink.val(" like ");
@@ -514,6 +534,11 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
         @Override
         public int getComplexity() {
             return Function.addComplexity(COMPLEXITY_STRING_OP, UnaryFunction.super.getComplexity());
+        }
+
+        @Override
+        public boolean isInfallible() {
+            return Function.isInfallibleTextArg(value);
         }
 
         @Override
@@ -552,6 +577,11 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
         }
 
         @Override
+        public boolean isInfallible() {
+            return Function.isInfallibleTextArg(value);
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val(value);
             sink.val(" ilike ");
@@ -583,6 +613,11 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
         @Override
         public int getComplexity() {
             return Function.addComplexity(COMPLEXITY_STRING_AFFIX, UnaryFunction.super.getComplexity());
+        }
+
+        @Override
+        public boolean isInfallible() {
+            return Function.isInfallibleTextArg(value);
         }
 
         @Override

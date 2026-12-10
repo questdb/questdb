@@ -158,6 +158,12 @@ public class EqTimestampFunctionFactory implements FunctionFactory {
         public boolean getBool(Record rec) {
             return negated != (left.getTimestamp(rec) == right.getTimestamp(rec));
         }
+
+        @Override
+        public boolean isInfallible() {
+            return Function.isInfallibleArg(left, ColumnType.TIMESTAMP)
+                    && Function.isInfallibleArg(right, ColumnType.TIMESTAMP);
+        }
     }
 
     private static class LeftConstFunc extends AbstractEqBinaryFunction {
@@ -171,6 +177,11 @@ public class EqTimestampFunctionFactory implements FunctionFactory {
         @Override
         public boolean getBool(Record rec) {
             return negated != (value == right.getTimestamp(rec));
+        }
+
+        @Override
+        public boolean isInfallible() {
+            return Function.isInfallibleArg(right, ColumnType.TIMESTAMP);
         }
     }
 
@@ -192,6 +203,12 @@ public class EqTimestampFunctionFactory implements FunctionFactory {
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             super.init(symbolTableSource, executionContext);
             rightValue = right.getTimestamp(null);
+        }
+
+        @Override
+        public boolean isInfallible() {
+            // Both sides are read once, in init(); getBool() compares the two values.
+            return true;
         }
     }
 
@@ -323,6 +340,12 @@ public class EqTimestampFunctionFactory implements FunctionFactory {
             super.init(symbolTableSource, executionContext);
             value = driver.from(left.getTimestamp(null), fromTimestampType);
         }
+
+        @Override
+        public boolean isInfallible() {
+            // init() converts the left value; getBool() reads the right one, which needs no conversion.
+            return Function.isInfallibleArg(right, ColumnType.TIMESTAMP);
+        }
     }
 
     private static class MatchedBothRunTimeConstFunc extends AbstractEqBinaryFunction {
@@ -344,6 +367,12 @@ public class EqTimestampFunctionFactory implements FunctionFactory {
             leftValue = left.getTimestamp(null);
             rightValue = right.getTimestamp(null);
         }
+
+        @Override
+        public boolean isInfallible() {
+            // Both sides are read once, in init(); getBool() compares the two values.
+            return true;
+        }
     }
 
     private static class MatchedLeftRunTimeConstFunc extends AbstractEqBinaryFunction {
@@ -362,6 +391,11 @@ public class EqTimestampFunctionFactory implements FunctionFactory {
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             super.init(symbolTableSource, executionContext);
             value = left.getTimestamp(null);
+        }
+
+        @Override
+        public boolean isInfallible() {
+            return Function.isInfallibleArg(right, ColumnType.TIMESTAMP);
         }
     }
 }

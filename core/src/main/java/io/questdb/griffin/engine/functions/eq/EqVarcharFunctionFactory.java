@@ -119,6 +119,11 @@ public class EqVarcharFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean isInfallible() {
+            return Function.isInfallibleTextArg(arg);
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val(arg);
             if (negated) {
@@ -148,6 +153,11 @@ public class EqVarcharFunctionFactory implements FunctionFactory {
         @Override
         public int getComplexity() {
             return Function.addComplexity(COMPLEXITY_STRING_EQ, UnaryFunction.super.getComplexity());
+        }
+
+        @Override
+        public boolean isInfallible() {
+            return Function.isInfallibleTextArg(arg);
         }
 
         @Override
@@ -190,6 +200,11 @@ public class EqVarcharFunctionFactory implements FunctionFactory {
                 return "=";
             }
         }
+
+        @Override
+        public boolean isInfallible() {
+            return Function.isInfallibleTextArg(left) && Function.isInfallibleTextArg(right);
+        }
     }
 
     static class HalfRuntimeConstFunc extends AbstractEqBinaryFunction {
@@ -230,6 +245,12 @@ public class EqVarcharFunctionFactory implements FunctionFactory {
             cachedRuntimeConst = right.getVarcharA(null);
             cachedSixPrefix = cachedRuntimeConst != null ? cachedRuntimeConst.zeroPaddedSixPrefix() : 0L;
         }
+
+        @Override
+        public boolean isInfallible() {
+            // init() reads the runtime constant; getBool() reads the left value alone.
+            return Function.isInfallibleTextArg(left);
+        }
     }
 
     public static class NullCheckFunc extends NegatableBooleanFunction implements UnaryFunction {
@@ -247,6 +268,11 @@ public class EqVarcharFunctionFactory implements FunctionFactory {
         @Override
         public boolean getBool(Record rec) {
             return negated != (arg.getVarcharSize(rec) == -1L);
+        }
+
+        @Override
+        public boolean isInfallible() {
+            return Function.isInfallibleTextArg(arg);
         }
 
         @Override

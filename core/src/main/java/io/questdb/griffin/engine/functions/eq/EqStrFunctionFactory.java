@@ -105,6 +105,11 @@ public class EqStrFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean isInfallible() {
+            return Function.isInfallibleTextArg(arg);
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val(arg);
             if (negated) {
@@ -142,6 +147,11 @@ public class EqStrFunctionFactory implements FunctionFactory {
                 return "=";
             }
         }
+
+        @Override
+        public boolean isInfallible() {
+            return Function.isInfallibleTextArg(left) && Function.isInfallibleTextArg(right);
+        }
     }
 
     public static class NullCheckFunc extends NegatableBooleanFunction implements UnaryFunction {
@@ -159,6 +169,11 @@ public class EqStrFunctionFactory implements FunctionFactory {
         @Override
         public boolean getBool(Record rec) {
             return negated != (arg.getStrLen(rec) == -1L);
+        }
+
+        @Override
+        public boolean isInfallible() {
+            return Function.isInfallibleTextArg(arg);
         }
 
         @Override

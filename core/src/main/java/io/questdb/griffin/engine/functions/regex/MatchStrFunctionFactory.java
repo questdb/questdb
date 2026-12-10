@@ -104,6 +104,11 @@ public class MatchStrFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean isInfallible() {
+            return Function.isInfallibleTextArg(value);
+        }
+
+        @Override
         public boolean isThreadSafe() {
             return false;
         }
@@ -167,6 +172,12 @@ public class MatchStrFunctionFactory implements FunctionFactory {
         @Override
         public boolean isConstant() {
             return false;
+        }
+
+        @Override
+        public boolean isInfallible() {
+            // init() compiles the bound pattern; getBool() reads the value alone.
+            return Function.isInfallibleTextArg(fun);
         }
 
         @Override

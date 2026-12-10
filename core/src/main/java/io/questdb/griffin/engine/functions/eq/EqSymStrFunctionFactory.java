@@ -176,6 +176,11 @@ public class EqSymStrFunctionFactory implements FunctionFactory {
             valueIndex = staticSymbolTable.keyOf(constant);
             exists = (valueIndex != SymbolTable.VALUE_NOT_FOUND);
         }
+
+        @Override
+        public boolean isInfallible() {
+            return Function.isInfallibleTextArg(arg);
+        }
     }
 
     static class Func extends AbstractEqBinaryFunction {
@@ -197,6 +202,11 @@ public class EqSymStrFunctionFactory implements FunctionFactory {
             }
             return negated != Chars.equalsNc(a, b);
         }
+
+        @Override
+        public boolean isInfallible() {
+            return Function.isInfallibleTextArg(left) && Function.isInfallibleTextArg(right);
+        }
     }
 
     public static class NullCheckFunc extends NegatableBooleanFunction implements UnaryFunction {
@@ -214,6 +224,11 @@ public class EqSymStrFunctionFactory implements FunctionFactory {
         @Override
         public boolean getBool(Record rec) {
             return negated != (arg.getSymbol(rec) == null);
+        }
+
+        @Override
+        public boolean isInfallible() {
+            return Function.isInfallibleTextArg(arg);
         }
 
         @Override

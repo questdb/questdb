@@ -163,6 +163,43 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
         }
     }
 
+    /**
+     * Returns true when {@code arg} cannot fail on a row and its parent reads it through the getter
+     * of {@code readTag} without a conversion that can fail: {@code arg} is NULL, or a BOOLEAN, BYTE,
+     * SHORT, INT, LONG, FLOAT, DOUBLE, DATE or TIMESTAMP value whose tag is {@code readTag} or
+     * widens to it. The base classes of those types compute exactly the widening getters that
+     * {@link ColumnType#isBuiltInWideningCast(int, int)} allows and throw for every other one. A
+     * CHAR, STRING or VARCHAR value parses when read as a number, so it never qualifies.
+     */
+    static boolean isInfallibleArg(Function arg, short readTag) {
+        if (!arg.isInfallible()) {
+            return false;
+        }
+        final short argTag = ColumnType.tagOf(arg.getType());
+        return switch (argTag) {
+            case ColumnType.NULL -> true;
+            case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG,
+                 ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.DATE, ColumnType.TIMESTAMP ->
+                    argTag == readTag || ColumnType.isBuiltInWideningCast(argTag, readTag);
+            default -> false;
+        };
+    }
+
+    /**
+     * Returns true when {@code arg} cannot fail on a row and is NULL or a STRING, VARCHAR or SYMBOL
+     * value: the text getters of those types return the value or NULL and never fail. A parent that
+     * reads the key of a SYMBOL takes a {@code SymbolFunction}, whose key getter cannot fail either.
+     */
+    static boolean isInfallibleTextArg(Function arg) {
+        if (!arg.isInfallible()) {
+            return false;
+        }
+        return switch (ColumnType.tagOf(arg.getType())) {
+            case ColumnType.NULL, ColumnType.STRING, ColumnType.VARCHAR, ColumnType.SYMBOL -> true;
+            default -> false;
+        };
+    }
+
     default void assignType(int type, BindVariableService bindVariableService) throws SqlException {
         throw new UnsupportedOperationException();
     }
@@ -387,6 +424,23 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
      */
     default boolean isEquivalentTo(Function obj) {
         return this == obj;
+    }
+
+    /**
+     * Returns true only when no record of a page-frame record source makes this function fail once
+     * {@link #init(SymbolTableSource, SqlExecutionContext)} succeeded: reading it through the getter
+     * of {@link #getType()} returns a value. For a BOOLEAN, BYTE, SHORT, INT, LONG, FLOAT, DOUBLE,
+     * DATE or TIMESTAMP function the same holds for every getter that
+     * {@link ColumnType#isBuiltInWideningCast(int, int)} allows from its type.
+     * <p>
+     * {@code BooleanFilterReorderer} moves only such a conjunct ahead of the conjuncts written before
+     * it: those may reject the rows on which a conjunct that can fail would fail. A function that no
+     * one audited keeps the default, false, and so keeps its place.
+     *
+     * @return true if the function cannot fail on a row of a page-frame record source
+     */
+    default boolean isInfallible() {
+        return false;
     }
 
     /**

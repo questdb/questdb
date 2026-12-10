@@ -254,6 +254,11 @@ public class InSymbolFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean isInfallible() {
+            return Function.isInfallibleTextArg(arg);
+        }
+
+        @Override
         public void offerStateTo(Function that) {
             if (testFunc == intTest && that instanceof Func thatFunc) {
                 keys.offerTo(thatFunc.keys);

@@ -100,6 +100,12 @@ public class LtTimestampFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean isInfallible() {
+            return Function.isInfallibleArg(leftFunc, ColumnType.TIMESTAMP)
+                    && Function.isInfallibleArg(rightFunc, ColumnType.TIMESTAMP);
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val(leftFunc);
             if (negated) {

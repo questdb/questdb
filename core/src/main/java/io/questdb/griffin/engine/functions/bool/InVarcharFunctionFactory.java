@@ -160,6 +160,11 @@ public class InVarcharFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean isInfallible() {
+            return Function.isInfallibleTextArg(arg);
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val(arg).val(" in ").val(set);
         }
@@ -190,6 +195,12 @@ public class InVarcharFunctionFactory implements FunctionFactory {
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             MultiArgFunction.super.init(symbolTableSource, executionContext);
             parseToVarchar(args, argPositions, set);
+        }
+
+        @Override
+        public boolean isInfallible() {
+            // init() reads the IN list; getBool() reads the key alone.
+            return Function.isInfallibleTextArg(args.getQuick(0));
         }
 
         @Override

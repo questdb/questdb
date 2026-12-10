@@ -132,5 +132,10 @@ public class EqVarcharStrFunctionFactory implements FunctionFactory {
                 return "=";
             }
         }
+
+        @Override
+        public boolean isInfallible() {
+            return Function.isInfallibleTextArg(left) && Function.isInfallibleTextArg(right);
+        }
     }
 }

@@ -37,6 +37,14 @@ public interface ConstantFunction extends Function {
         return true;
     }
 
+    /**
+     * A constant returns the value it holds.
+     */
+    @Override
+    default boolean isInfallible() {
+        return true;
+    }
+
     @Override
     default boolean isThreadSafe() {
         return true;
