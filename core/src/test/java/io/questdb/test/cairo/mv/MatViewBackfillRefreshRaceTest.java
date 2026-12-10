@@ -89,8 +89,10 @@ import java.util.function.Consumer;
  * <li>Group C: a refresh read its definition before ALTER ... SET REFRESH LIMIT added the view's first limit, so the
  * check, which reads the current definition, takes backfill while the refresh runs without a limit. A FULL publishes a
  * running floor below every row, 1970-01-01, before it reads the definition again, which decides its truncate, and
- * every refresh but a user REFRESH ... RANGE publishes the floor of its lowest bucket once it planned without a limit.
- * An incremental or period refresh then reads the definition again and plans under a limit that appeared.</li>
+ * every refresh planned without a limit (incremental, period, and user REFRESH ... RANGE, which merged empty base
+ * partition gaps) publishes the floor of its lowest bucket once it planned without a limit, then reads the definition
+ * again and re-plans under a limit that appeared. A user RANGE that already read a REFRESH LIMIT keeps every gap
+ * unmerged and publishes no floor.</li>
  * </ul>
  * Expected floors, frontiers and rows come from {@code floor(min(max(base_ts), now) - LIMIT)} on the view's bucket
  * grid and {@code safeBackfillAnchor(bucketEnd, LIMIT) = bucketEnd + LIMIT} (hours), worked out by hand in each test.
@@ -1877,12 +1879,108 @@ public class MatViewBackfillRefreshRaceTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testUserRangeRefreshWithoutLimitPublishesNoFloor() throws Exception {
-        // A user REFRESH ... RANGE overwrites its range whatever the limit, as documented, so it publishes no floor when
-        // it reads no limit either: it holds none at its batch commits and fires neither publication seam.
+    public void testUserRangeReplansUnderLimitAddedWhilePlanningKeepsGapBackfill() throws Exception {
+        // A user RANGE refresh planned without REFRESH LIMIT merges empty base partition gaps. If ALTER ... SET
+        // REFRESH LIMIT applies and a user backfills into such a gap before the RANGE publishes its floor, the RANGE
+        // reads the definition again, sees the limit and re-plans with every gap kept, so the gap backfill survives.
+        assertMemoryLeak(() -> {
+            createBase("""
+                    ('a', 1.0, '2024-09-08T08:30'),
+                    ('c', 3.0, '2024-09-10T10:30'),
+                    ('e', 5.0, '2024-09-12T12:30')
+                    """);
+            createView();
+            setClock("2024-09-12T15:00:00");
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            drainWalAndMatViewQueues();
+            final MatViewState state = viewState();
+            final AtomicBoolean isSeamFired = new AtomicBoolean();
+            final AtomicReference<Throwable> seamFailure = new AtomicReference<>();
+            runRefresh("REFRESH MATERIALIZED VIEW price_1h RANGE FROM '2024-09-08T00:00' TO '2024-09-13T00:00'", job ->
+                    job.setOnBeforeRunningRefreshFloorPublishForTesting(guarded(seamFailure, () -> {
+                        job.setOnBeforeRunningRefreshFloorPublishForTesting(null);
+                        isSeamFired.set(true);
+                        Assert.assertEquals(Numbers.LONG_NULL, state.getRunningRefreshFrozenBoundaryFloor());
+                        // base max 2024-09-12T12:30 - 2d = 2024-09-10T12:30 -> floor 2024-09-10T12:00
+                        setRefreshLimit("2 DAYS");
+                        // 2024-09-09 is a base partition gap in the frozen zone
+                        insertBackfill("g", "2024-09-09T05:20:00");
+                    }))
+            );
+            rethrow(seamFailure);
+            Assert.assertTrue("unlimited user RANGE must hit the floor-publish seam and re-read the definition", isSeamFired.get());
+            Assert.assertEquals(Numbers.LONG_NULL, state.getRunningRefreshFrozenBoundaryFloor());
+            drainWalQueue();
+            Assert.assertFalse(state.isInvalid());
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t1.0\t2024-09-08T08:00:00.000000Z
+                    g\t99.0\t2024-09-09T05:20:00.000000Z
+                    c\t3.0\t2024-09-10T10:00:00.000000Z
+                    e\t5.0\t2024-09-12T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testUserRangeWithoutLimitCapsGapBackfillAddedMidExecution() throws Exception {
+        // A user RANGE refresh that planned without REFRESH LIMIT and saw no limit on its re-read keeps its lowest
+        // bucket floor published until unlock: if ALTER ... SET REFRESH LIMIT applies mid-execution, a backfill into a
+        // merged gap above that floor is refused instead of accepted and silently deleted, while a backfill below the
+        // floor is accepted and survives. Once the RANGE finishes, the gap backfill succeeds.
+        oneBucketPerCommit();
+        assertMemoryLeak(() -> {
+            createBase("""
+                    ('a', 1.0, '2024-09-08T08:30'),
+                    ('c', 3.0, '2024-09-10T10:30'),
+                    ('e', 5.0, '2024-09-12T12:30')
+                    """);
+            createView();
+            setClock("2024-09-12T15:00:00");
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            drainWalAndMatViewQueues();
+            final MatViewState state = viewState();
+            final AtomicBoolean isCheckedMidRange = new AtomicBoolean();
+            final AtomicReference<Throwable> seamFailure = new AtomicReference<>();
+            runRefresh("REFRESH MATERIALIZED VIEW price_1h RANGE FROM '2024-09-08T00:00' TO '2024-09-13T00:00'", job ->
+                    job.setOnBatchCommittedForTesting(guarded(seamFailure, () -> {
+                        if (isCheckedMidRange.compareAndSet(false, true)) {
+                            Assert.assertEquals(ts("2024-09-08T08:00:00"), state.getRunningRefreshFrozenBoundaryFloor());
+                            setRefreshLimit("2 DAYS");
+                            // gap row above the RANGE's lowest bucket 2024-09-08T08:00 must be refused while RANGE runs
+                            assertBackfillRefused("g", "2024-09-09T05:20:00", "2024-09-09T05:00:00", "2024-09-09T06:00:00", "2024-09-08T08:00:00");
+                            // row below the RANGE's lowest bucket is accepted and survives
+                            insertBackfill("o", "2024-09-07T05:20:00");
+                        }
+                    }))
+            );
+            rethrow(seamFailure);
+            Assert.assertTrue(isCheckedMidRange.get());
+            Assert.assertEquals(Numbers.LONG_NULL, state.getRunningRefreshFrozenBoundaryFloor());
+            // after unlock, the gap backfill succeeds
+            insertBackfill("g", "2024-09-09T05:20:00");
+            drainWalQueue();
+            Assert.assertFalse(state.isInvalid());
+            assertViewRows("""
+                    sym\tprice\tts
+                    o\t99.0\t2024-09-07T05:20:00.000000Z
+                    a\t1.0\t2024-09-08T08:00:00.000000Z
+                    g\t99.0\t2024-09-09T05:20:00.000000Z
+                    c\t3.0\t2024-09-10T10:00:00.000000Z
+                    e\t5.0\t2024-09-12T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testUserRangeRefreshWithLimitPublishesNoFloor() throws Exception {
+        // A user REFRESH ... RANGE that already reads a REFRESH LIMIT keeps every base partition gap unmerged and
+        // overwrites base-partition buckets in its range whatever the limit, so it publishes no floor and fires
+        // neither publication seam.
         oneBucketPerCommit();
         assertMemoryLeak(() -> {
             createUnlimitedView();
+            setRefreshLimit("1 HOUR");
             execute("REFRESH MATERIALIZED VIEW price_1h FULL");
             drainWalAndMatViewQueues();
             final MatViewState state = viewState();
@@ -1896,6 +1994,39 @@ public class MatViewBackfillRefreshRaceTest extends AbstractCairoTest {
             Assert.assertEquals(0, publications.get());
             // three buckets with rows, three commits; the seam fires after every commit but the last
             assertNoFloors(batchFloors, 2);
+            drainWalQueue();
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t1.0\t2024-09-10T08:00:00.000000Z
+                    a\t2.0\t2024-09-10T11:00:00.000000Z
+                    a\t3.0\t2024-09-10T14:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testUserRangeRefreshWithoutLimitPublishesLowestBucketFloor() throws Exception {
+        // A user REFRESH ... RANGE that plans without a REFRESH LIMIT merges empty base partition gaps, so it
+        // publishes its lowest bucket floor and fires both publication seams to close the race with a concurrent
+        // ALTER ... SET REFRESH LIMIT.
+        oneBucketPerCommit();
+        assertMemoryLeak(() -> {
+            createUnlimitedView();
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            drainWalAndMatViewQueues();
+            final MatViewState state = viewState();
+            final AtomicInteger publications = new AtomicInteger();
+            final LongList batchFloors = new LongList();
+            runRefresh("REFRESH MATERIALIZED VIEW price_1h RANGE FROM '2024-09-10T08:00' TO '2024-09-10T15:00'", job -> {
+                job.setOnBeforeRunningRefreshFloorPublishForTesting(publications::incrementAndGet);
+                job.setOnLowestBucketRunningRefreshFloorPublishedForTesting(publications::incrementAndGet);
+                job.setOnBatchCommittedForTesting(() -> batchFloors.add(state.getRunningRefreshFrozenBoundaryFloor()));
+            });
+            Assert.assertEquals(2, publications.get());
+            Assert.assertEquals(2, batchFloors.size());
+            Assert.assertEquals(ts("2024-09-10T08:00:00"), batchFloors.getQuick(0));
+            Assert.assertEquals(ts("2024-09-10T08:00:00"), batchFloors.getQuick(1));
+            Assert.assertEquals(Numbers.LONG_NULL, state.getRunningRefreshFrozenBoundaryFloor());
             drainWalQueue();
             assertViewRows("""
                     sym\tprice\tts

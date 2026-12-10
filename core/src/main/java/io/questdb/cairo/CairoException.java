@@ -274,7 +274,9 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
      * a later write of rows with the same timestamps can pass. It is also the refusal of a write into a view without
      * REFRESH LIMIT while an ALTER MATERIALIZED VIEW ... SET REFRESH LIMIT waits in the view's WAL: the whole view is
      * managed until the WAL apply installs the limit, without user action. Protocol layers answer it as a write the
-     * client retries: QWP as an unmarked non-critical refusal (STATUS_WRITE_ERROR), ILP/HTTP with 503, and ILP/TCP
+     * client retries: QWP as an unmarked non-critical refusal (STATUS_WRITE_ERROR), except once the unacked frame or
+     * deferred group already committed materialized view rows (where QWP answers STATUS_SCHEMA_MISMATCH so retries do
+     * not duplicate those frozen-zone rows), ILP/HTTP with 503, and ILP/TCP
      * logs it as a refused write, not as a server fault. A view row without a designated timestamp takes the server's
      * time, past the boundary at every write: the appenders refuse it before this check, with the
      * {@link #schemaMismatch()} marker. Every such site uses this factory, so {@link #isManagedZoneRefusal()} is

@@ -2079,15 +2079,18 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             }
         }
 
-        if (rangeFrom == Numbers.LONG_NULL && isRefreshWithoutLimit(viewDefinition)) {
-            // A refresh that planned without REFRESH LIMIT takes no part in the frozen-zone protocol, while the
-            // backfill check reads the current definition: an ALTER that adds a limit lets the check accept rows that
-            // this refresh replaces. The refresh publishes the floor of its lowest bucket, where its first
+        if (isRefreshWithoutLimit(viewDefinition)) {
+            // A refresh that planned without REFRESH LIMIT takes no part in the frozen-zone protocol (and, for
+            // non-FULL refreshes, merges empty base partition gaps), while the backfill check reads the current
+            // definition: an ALTER that adds a limit lets the check accept rows that this refresh replaces,
+            // including rows in merged gaps. The refresh publishes the floor of its lowest bucket, where its first
             // REPLACE_RANGE starts at the earliest, which caps the check, and reads the definition again. An
-            // incremental or period refresh writes nothing before insertAsSelect(), so it plans again under a limit
-            // that appeared, through the protocol, which folds the backfills accepted before this publication. A FULL
-            // has truncated by now and rebuilds the view whole, see readFullRefreshDefinition(). A user REFRESH ...
-            // RANGE overwrites its range whatever the limit, so it publishes nothing.
+            // incremental, period or user RANGE refresh writes nothing before insertAsSelect(), so it plans again
+            // under a limit that appeared (for incremental and period, through the protocol, which folds backfills
+            // accepted before this publication; for user RANGE, with every base partition gap kept unmerged). A FULL
+            // has truncated by now and rebuilds the view whole, see readFullRefreshDefinition(). A user RANGE that
+            // already read a REFRESH LIMIT keeps every gap unmerged and overwrites base-partition buckets in its
+            // range whatever the limit, so it does not enter this block.
             runBeforeRunningRefreshFloorPublishSeamForTesting();
             viewState.setRunningRefreshFrozenBoundaryFloor(
                     refreshContext.intervalIterator != null ? refreshContext.intervalIterator.getMinTimestamp() : Numbers.LONG_NULL

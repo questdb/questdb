@@ -4281,6 +4281,253 @@ public class QwpSenderE2ETest extends AbstractQwpWebSocketTest {
     }
 
     @Test
+    public void testMatViewBackfillDeferredGroupCapCommitMakesManagedZoneRefusalTerminal() throws Exception {
+        // A deferred group where view rows already committed at qwp.max.uncommitted.rows while another table holds
+        // back the ack must answer a subsequent managed-zone refusal with a terminal SCHEMA_MISMATCH instead of a
+        // retriable WRITE_ERROR: otherwise the client replays from ackedFsn+1 on every retry and stores the same
+        // frozen-zone view rows once per attempt.
+        qwpMaxUncommittedRows = 100;
+        runInContext((port) -> {
+            createBackfillableView("TIMESTAMP");
+            final long tSeqTxn = seqTxn("t");
+            final long viewSeqTxn = seqTxn("v");
+            final long baseFrozenTs = parseFloorPartialTimestamp("2024-09-10T01:00");
+            final long tTs = parseFloorPartialTimestamp("2024-09-10T00:00");
+            final CopyOnWriteArrayList<SenderError> errors = new CopyOnWriteArrayList<>();
+            final CompletableFuture<SenderError> terminalFut = new CompletableFuture<>();
+            // allow multiple retries so a retriable WRITE_ERROR would replay and duplicate the committed view rows
+            final QwpWebSocketSender sender = connectWs(port, err -> {
+                errors.add(err);
+                if (err.getAppliedPolicy() == SenderError.Policy.TERMINAL) {
+                    terminalFut.complete(err);
+                }
+            }, 5);
+            SenderError.Category expectedTerminalCategory = null;
+            try {
+                sender.setDeferCommit(true);
+                for (int i = 0; i < 10; i++) {
+                    sender.table("t").longColumn("x", i).at(tTs + i * 1_000_000L, ChronoUnit.MICROS);
+                }
+                Assert.assertEquals(0, sender.flushAndGetSequence());
+
+                for (int i = 0; i < 150; i++) {
+                    sender.table("v").symbol("sym", "b").doubleColumn("price", 10.0 + i)
+                            .at(baseFrozenTs + i * 1_000_000L, ChronoUnit.MICROS);
+                }
+                Assert.assertEquals(1, sender.flushAndGetSequence());
+
+                writeManagedViewRow(sender);
+                try {
+                    sender.flushAndGetSequence();
+                } catch (LineSenderServerException e) {
+                    // the I/O thread latched the terminal before the flush's own error poll ran
+                }
+                final SenderError terminal = terminalFut.get(15, TimeUnit.SECONDS);
+                Assert.assertEquals("a single terminal refusal with zero retries: " + errors, 1, errors.size());
+                Assert.assertSame(SenderError.Category.SCHEMA_MISMATCH, terminal.getCategory());
+                Assert.assertSame(SenderError.Policy.TERMINAL, terminal.getAppliedPolicy());
+                Assert.assertEquals(MANAGED_ZONE_MESSAGE, terminal.getServerMessage());
+                Assert.assertEquals("nothing of the group is acknowledged", -1, sender.getAckedFsn());
+                expectedTerminalCategory = SenderError.Category.SCHEMA_MISMATCH;
+            } finally {
+                assertRejectionTerminalOnClose(sender, terminalFut, expectedTerminalCategory, MANAGED_ZONE_MESSAGE);
+            }
+            Assert.assertEquals(tSeqTxn, seqTxn("t"));
+            Assert.assertEquals(viewSeqTxn + 1, seqTxn("v"));
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT count() FROM t").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
+            // 2 initial view rows + 150 committed once (no duplicates from retries)
+            assertQuery("SELECT count() FROM v").noLeakCheck().noRandomAccess().expectSize().returns("count\n152\n");
+        });
+    }
+
+    @Test
+    public void testMatViewBackfillDeferredGroupAckedCapCommitRemainsRetriable() throws Exception {
+        // Once every table of a deferred group has committed at the cap so the cumulative ack covers the cap-committed
+        // view rows, a later frame's managed-zone refusal has no unacked view rows behind it and stays a retriable
+        // WRITE_ERROR; the client replays only from that later frame and does not duplicate the earlier view rows.
+        qwpMaxUncommittedRows = 100;
+        runInContext((port) -> {
+            createBackfillableView("TIMESTAMP");
+            final long baseFrozenTs = parseFloorPartialTimestamp("2024-09-10T01:00");
+            final long tTs = parseFloorPartialTimestamp("2024-09-10T00:00");
+            final CopyOnWriteArrayList<SenderError> errors = new CopyOnWriteArrayList<>();
+            final CompletableFuture<SenderError> terminalFut = new CompletableFuture<>();
+            final QwpWebSocketSender sender = connectWs(port, err -> {
+                errors.add(err);
+                if (err.getAppliedPolicy() == SenderError.Policy.TERMINAL) {
+                    terminalFut.complete(err);
+                }
+            }, 2);
+            SenderError.Category expectedTerminalCategory = null;
+            try {
+                sender.setDeferCommit(true);
+                for (int i = 0; i < 10; i++) {
+                    sender.table("t").longColumn("x", i).at(tTs + i * 1_000_000L, ChronoUnit.MICROS);
+                }
+                Assert.assertEquals(0, sender.flushAndGetSequence());
+
+                for (int i = 0; i < 150; i++) {
+                    sender.table("v").symbol("sym", "b").doubleColumn("price", 10.0 + i)
+                            .at(baseFrozenTs + i * 1_000_000L, ChronoUnit.MICROS);
+                }
+                Assert.assertEquals(1, sender.flushAndGetSequence());
+
+                // push t past the cap so the whole group is committed and covered by the ack
+                for (int i = 10; i < 110; i++) {
+                    sender.table("t").longColumn("x", i).at(tTs + i * 1_000_000L, ChronoUnit.MICROS);
+                }
+                Assert.assertEquals(2, sender.flushAndGetSequence());
+                Assert.assertTrue("all deferred frames must be acknowledged once every table committed at cap",
+                        sender.awaitAckedFsn(2, 10_000));
+
+                sender.setDeferCommit(false);
+                writeManagedViewRow(sender);
+                try {
+                    sender.flushAndGetSequence();
+                } catch (LineSenderServerException e) {
+                    // the I/O thread latched the terminal before the flush's own error poll ran
+                }
+                final SenderError terminal = terminalFut.get(15, TimeUnit.SECONDS);
+                Assert.assertEquals("two retriable refusals, then the poisoned-frame terminal: " + errors, 3, errors.size());
+                for (int i = 0; i < 2; i++) {
+                    Assert.assertSame(SenderError.Category.WRITE_ERROR, errors.get(i).getCategory());
+                    Assert.assertSame(SenderError.Policy.RETRIABLE, errors.get(i).getAppliedPolicy());
+                    Assert.assertEquals(MANAGED_ZONE_MESSAGE, errors.get(i).getServerMessage());
+                    Assert.assertEquals(3, errors.get(i).getFromFsn());
+                    Assert.assertEquals(3, errors.get(i).getToFsn());
+                }
+                Assert.assertSame(SenderError.Category.PROTOCOL_VIOLATION, terminal.getCategory());
+                Assert.assertEquals(poisonedFrameMessage(3, 2, MANAGED_ZONE_MESSAGE), terminal.getServerMessage());
+                expectedTerminalCategory = SenderError.Category.PROTOCOL_VIOLATION;
+            } finally {
+                assertRejectionTerminalOnClose(sender, terminalFut, expectedTerminalCategory, MANAGED_ZONE_MESSAGE);
+            }
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT count() FROM t").noLeakCheck().noRandomAccess().expectSize().returns("count\n110\n");
+            assertQuery("SELECT count() FROM v").noLeakCheck().noRandomAccess().expectSize().returns("count\n152\n");
+        });
+    }
+
+    @Test
+    public void testMatViewBackfillSingleFrameCapCommitThenManagedZoneRefusalIsTerminal() throws Exception {
+        // Even in a non-deferred single frame, if an earlier block committed view rows at qwp.max.uncommitted.rows
+        // and a later block of the same frame hits a managed-zone refusal, the refusal must be terminal SCHEMA_MISMATCH
+        // so the sender does not replay the frame and duplicate the committed view rows.
+        qwpMaxUncommittedRows = 100;
+        runInContext((port) -> {
+            createBackfillableView("TIMESTAMP");
+            execute("CREATE MATERIALIZED VIEW v2 AS (SELECT sym, last(price) price, ts FROM base_price SAMPLE BY 1h)");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW v2 SET REFRESH LIMIT 1 HOUR");
+            drainWalAndMatViewQueues();
+            final long baseFrozenTs = parseFloorPartialTimestamp("2024-09-10T01:00");
+            final CopyOnWriteArrayList<SenderError> errors = new CopyOnWriteArrayList<>();
+            final CompletableFuture<SenderError> terminalFut = new CompletableFuture<>();
+            final QwpWebSocketSender sender = connectWs(port, err -> {
+                errors.add(err);
+                if (err.getAppliedPolicy() == SenderError.Policy.TERMINAL) {
+                    terminalFut.complete(err);
+                }
+            }, 5);
+            final String v2ManagedMsg = MANAGED_ZONE_MESSAGE.replace("view=v,", "view=v2,");
+            SenderError.Category expectedTerminalCategory = null;
+            try {
+                for (int i = 0; i < 150; i++) {
+                    sender.table("v").symbol("sym", "b").doubleColumn("price", 10.0 + i)
+                            .at(baseFrozenTs + i * 1_000_000L, ChronoUnit.MICROS);
+                }
+                sender.table("v2").symbol("sym", "a").doubleColumn("price", 95.0)
+                        .at(parseFloorPartialTimestamp("2024-09-10T12:45"), ChronoUnit.MICROS);
+                try {
+                    sender.flushAndGetSequence();
+                } catch (LineSenderServerException e) {
+                    // the I/O thread latched the terminal before the flush's own error poll ran
+                }
+                final SenderError terminal = terminalFut.get(15, TimeUnit.SECONDS);
+                Assert.assertEquals("a single terminal refusal with zero retries: " + errors, 1, errors.size());
+                Assert.assertSame(SenderError.Category.SCHEMA_MISMATCH, terminal.getCategory());
+                Assert.assertSame(SenderError.Policy.TERMINAL, terminal.getAppliedPolicy());
+                Assert.assertEquals(v2ManagedMsg, terminal.getServerMessage());
+                expectedTerminalCategory = SenderError.Category.SCHEMA_MISMATCH;
+            } finally {
+                assertRejectionTerminalOnClose(sender, terminalFut, expectedTerminalCategory, v2ManagedMsg);
+            }
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT count() FROM v").noLeakCheck().noRandomAccess().expectSize().returns("count\n152\n");
+            assertQuery("SELECT count() FROM v2").noLeakCheck().noRandomAccess().expectSize().returns("count\n2\n");
+        });
+    }
+
+    @Test
+    public void testMatViewBackfillCommitAllPartialMatViewCommitMakesManagedZoneRefusalTerminal() throws Exception {
+        // On a group-closing commit (commitAll), if an earlier view committed and a later view fails at commit time
+        // with a managed-zone refusal, the refusal must be terminal SCHEMA_MISMATCH so the sender does not replay
+        // the group and duplicate the earlier view's committed rows.
+        runInContext((port) -> {
+            createBackfillableView("TIMESTAMP");
+            execute("CREATE MATERIALIZED VIEW v2 AS (SELECT sym, last(price) price, ts FROM base_price SAMPLE BY 1h)");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW v2 SET REFRESH LIMIT 1 HOUR");
+            drainWalAndMatViewQueues();
+            final TableToken v2Token = engine.verifyTableName("v2");
+            final AtomicInteger v2Checks = new AtomicInteger();
+            final MatViewBackfillValidator v2Validator = new MatViewBackfillValidator(engine, v2Token);
+            // Refuse v2 on its commit check (2nd check, after the early block check passes)
+            try (WalWriter v2Writer = engine.getWalWriter(v2Token)) {
+                v2Writer.setPreCommitValidator((txnType, dedupMode, txnMinTs, txnMaxTs) -> {
+                    if (txnType == WalTxnType.DATA && dedupMode == WalUtils.WAL_DEDUP_MODE_DEFAULT
+                            && v2Checks.incrementAndGet() == 2) {
+                        throw CairoException.managedZoneRefusal().put("frozen zone moved [view=v2]");
+                    }
+                    v2Validator.validate(txnType, dedupMode, txnMinTs, txnMaxTs);
+                });
+            }
+            final long baseFrozenTs = parseFloorPartialTimestamp("2024-09-10T01:00");
+            final CopyOnWriteArrayList<SenderError> errors = new CopyOnWriteArrayList<>();
+            final CompletableFuture<SenderError> terminalFut = new CompletableFuture<>();
+            final QwpWebSocketSender sender = connectWs(port, err -> {
+                errors.add(err);
+                if (err.getAppliedPolicy() == SenderError.Policy.TERMINAL) {
+                    terminalFut.complete(err);
+                }
+            }, 5);
+            SenderError.Category expectedTerminalCategory = null;
+            try {
+                sender.setDeferCommit(true);
+                for (int i = 0; i < 10; i++) {
+                    sender.table("v").symbol("sym", "b").doubleColumn("price", 10.0 + i)
+                            .at(baseFrozenTs + i * 1_000_000L, ChronoUnit.MICROS);
+                }
+                Assert.assertEquals(0, sender.flushAndGetSequence());
+
+                sender.setDeferCommit(false);
+                sender.table("v2").symbol("sym", "c").doubleColumn("price", 20.0)
+                        .at(baseFrozenTs, ChronoUnit.MICROS);
+                try {
+                    sender.flushAndGetSequence();
+                } catch (LineSenderServerException e) {
+                    // the I/O thread latched the terminal before the flush's own error poll ran
+                }
+                final SenderError terminal = terminalFut.get(15, TimeUnit.SECONDS);
+                Assert.assertEquals("a single terminal refusal with zero retries: " + errors, 1, errors.size());
+                Assert.assertSame(SenderError.Category.SCHEMA_MISMATCH, terminal.getCategory());
+                Assert.assertSame(SenderError.Policy.TERMINAL, terminal.getAppliedPolicy());
+                Assert.assertEquals("frozen zone moved [view=v2]", terminal.getServerMessage());
+                expectedTerminalCategory = SenderError.Category.SCHEMA_MISMATCH;
+            } finally {
+                assertRejectionTerminalOnClose(sender, terminalFut, expectedTerminalCategory, "frozen zone moved [view=v2]");
+                try (WalWriter v2Writer = engine.getWalWriter(v2Token)) {
+                    v2Writer.setPreCommitValidator(new MatViewBackfillValidator(engine, v2Token));
+                }
+            }
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT count() FROM v").noLeakCheck().noRandomAccess().expectSize().returns("count\n12\n");
+            assertQuery("SELECT count() FROM v2").noLeakCheck().noRandomAccess().expectSize().returns("count\n2\n");
+        });
+    }
+
+    @Test
     public void testMatViewBackfillManagedZoneRowRefusedInDeferredGroup() throws Exception {
         runInContext((port) -> {
             // A deferred group commits whole or not at all. A managed-zone view row in a later frame of the group is

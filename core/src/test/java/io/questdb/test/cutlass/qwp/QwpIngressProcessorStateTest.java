@@ -8306,6 +8306,225 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
         Assert.assertTrue(engine.isBackfillableMatView(engine.verifyTableName("v")));
     }
 
+    @Test
+    public void testMatViewCapCommitThenEvictionKeepsUnackedFlag() throws Exception {
+        // When a view commits at the cap inside QwpWalAppender and is evicted before reportCommittedTxn runs,
+        // onEntryRemoved latches the unacked-mat-view-commit flag so a subsequent managed-zone refusal on another
+        // view still escalates to terminal SCHEMA_MISMATCH.
+        assertMemoryLeak(() -> {
+            createBackfillableView();
+            execute("CREATE MATERIALIZED VIEW v2 AS (SELECT last(price) price, ts FROM base_price SAMPLE BY 1h)");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW v2 SET REFRESH LIMIT 1 HOUR");
+            drainWalAndMatViewQueues();
+            final LineHttpProcessorConfiguration capConfig = new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration) {
+                @Override
+                public long getQwpMaxUncommittedRows() {
+                    return 2;
+                }
+            };
+            final long frozenTs = parseFloorPartialTimestamp("2024-09-10T01:00");
+            try (QwpIngressProcessorState state = new QwpIngressProcessorState(4096, 4096, engine, capConfig)) {
+                state.of(1, AllowAllSecurityContext.INSTANCE);
+                prepareNamedViewFrame(state, "v", frozenTs, frozenTs + 1_000_000L, frozenTs + 2_000_000L);
+                state.processPreparedMessage();
+                Assert.assertTrue(state.getErrorText(), state.isOk());
+                state.clearMessageState();
+
+                // Drop and recreate v so the next lookup evicts v's cached TUD before reportCommittedTxn runs.
+                execute("DROP MATERIALIZED VIEW v");
+                execute("CREATE MATERIALIZED VIEW v AS (SELECT last(price) price, ts FROM base_price SAMPLE BY 1h)");
+                drainWalAndMatViewQueues();
+                execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 1 HOUR");
+                drainWalAndMatViewQueues();
+
+                prepareTwoNamedViewsFrame(state, "v", frozenTs, "v2", parseFloorPartialTimestamp("2024-09-10T12:45"));
+                state.processPreparedMessage();
+                Assert.assertEquals(QwpIngressProcessorState.Status.SCHEMA_MISMATCH, state.getStatus());
+                state.clear();
+            }
+        });
+    }
+
+    @Test
+    public void testMatViewCommitBatchNonOverlappingRemainsRetriable() throws Exception {
+        // Under nosync (no prepare phase), commitBatchEntriesUnderFence commits entry 0 (v) before validating
+        // entry 1 (v2). Because v only received rows in frame 0 and v2 fails with managedZoneRefusal in frame 1,
+        // onCommitBatchFailed advances the cumulative ack watermark to 0, covering v's committed rows. Frame 1's
+        // refusal therefore stays retriable NOT_ACCEPTING_WRITES.
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        assertMemoryLeak(() -> {
+            createBackfillableView();
+            execute("CREATE MATERIALIZED VIEW v2 AS (SELECT last(price) price, ts FROM base_price SAMPLE BY 1h)");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW v2 SET REFRESH LIMIT 1 HOUR");
+            drainWalAndMatViewQueues();
+            final TableToken v2Token = engine.verifyTableName("v2");
+            final LineHttpProcessorConfiguration config =
+                    new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);
+            final long frozenTs = parseFloorPartialTimestamp("2024-09-10T01:00");
+            try (QwpIngressProcessorState state = new QwpIngressProcessorState(4096, 4096, engine, config)) {
+                state.of(1, AllowAllSecurityContext.INSTANCE);
+                prepareNamedViewFrame(state, "v", frozenTs);
+                Assert.assertTrue(state.joinCommitBatch(0));
+                state.clearMessageState();
+
+                prepareNamedViewFrame(state, "v2", frozenTs);
+                Assert.assertTrue(state.joinCommitBatch(1));
+                state.clearMessageState();
+
+                final WalWriter v2Writer = state.getCommitBatchWriter(1);
+                v2Writer.setPreCommitValidator((txnType, dedupMode, txnMinTs, txnMaxTs) -> {
+                    throw CairoException.managedZoneRefusal().put("frozen zone moved [view=v2]");
+                });
+                try {
+                    Assert.assertFalse(state.commitBatch());
+                    Assert.assertEquals(QwpIngressProcessorState.Status.NOT_ACCEPTING_WRITES, state.getStatus());
+                    Assert.assertEquals(0, state.getHighestProcessedSequence());
+                    Assert.assertEquals(1, state.getCommitBatchFailureSequence());
+                } finally {
+                    v2Writer.setPreCommitValidator(new MatViewBackfillValidator(engine, v2Token));
+                    state.abandonCommitBatch();
+                    state.clear();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testMatViewCommitBatchOverlappingBecomesTerminal() throws Exception {
+        // Under nosync (no prepare phase), commitBatchEntriesUnderFence commits entry 0 (v) before validating
+        // entry 1 (v2). Because v received rows in both frame 0 and frame 1 and v2 fails with managedZoneRefusal
+        // in frame 1, v's frame-1 rows are already committed above the ack watermark (0). Frame 1's refusal must
+        // escalate to terminal SCHEMA_MISMATCH so the client does not replay frame 1 and duplicate v's rows.
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        assertMemoryLeak(() -> {
+            createBackfillableView();
+            execute("CREATE MATERIALIZED VIEW v2 AS (SELECT last(price) price, ts FROM base_price SAMPLE BY 1h)");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW v2 SET REFRESH LIMIT 1 HOUR");
+            drainWalAndMatViewQueues();
+            final TableToken v2Token = engine.verifyTableName("v2");
+            final LineHttpProcessorConfiguration config =
+                    new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);
+            final long frozenTs = parseFloorPartialTimestamp("2024-09-10T01:00");
+            try (QwpIngressProcessorState state = new QwpIngressProcessorState(4096, 4096, engine, config)) {
+                state.of(1, AllowAllSecurityContext.INSTANCE);
+                prepareNamedViewFrame(state, "v", frozenTs);
+                Assert.assertTrue(state.joinCommitBatch(0));
+                state.clearMessageState();
+
+                prepareTwoNamedViewsFrame(state, "v", frozenTs + 1_000_000L, "v2", frozenTs);
+                Assert.assertTrue(state.joinCommitBatch(1));
+                state.clearMessageState();
+
+                final WalWriter v2Writer = state.getCommitBatchWriter(1);
+                v2Writer.setPreCommitValidator((txnType, dedupMode, txnMinTs, txnMaxTs) -> {
+                    throw CairoException.managedZoneRefusal().put("frozen zone moved [view=v2]");
+                });
+                try {
+                    Assert.assertFalse(state.commitBatch());
+                    Assert.assertEquals(QwpIngressProcessorState.Status.SCHEMA_MISMATCH, state.getStatus());
+                    Assert.assertEquals(0, state.getHighestProcessedSequence());
+                    Assert.assertEquals(1, state.getCommitBatchFailureSequence());
+                } finally {
+                    v2Writer.setPreCommitValidator(new MatViewBackfillValidator(engine, v2Token));
+                    state.abandonCommitBatch();
+                    state.clear();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testMatViewRowlessDeferredFrameKeepsCommittedViewRowsUnacked() throws Exception {
+        // When a rowless deferred frame clamps setHighestProcessedSequence below a cap-committed view frame,
+        // the unacked-mat-view-commit flag must stay set so a later managed-zone refusal is terminal SCHEMA_MISMATCH.
+        assertMemoryLeak(() -> {
+            createBackfillableView();
+            final LineHttpProcessorConfiguration capConfig = new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration) {
+                @Override
+                public long getQwpMaxUncommittedRows() {
+                    return 2;
+                }
+            };
+            final long frozenTs = parseFloorPartialTimestamp("2024-09-10T01:00");
+            try (QwpIngressProcessorState state = new QwpIngressProcessorState(4096, 4096, engine, capConfig)) {
+                state.of(1, AllowAllSecurityContext.INSTANCE);
+                // Frame 0: rowless deferred frame clamps the cumulative watermark at -1.
+                state.markRowlessDeferredSequence(0);
+
+                // Frame 1: view rows commit at cap (3 >= 2).
+                prepareNamedViewFrame(state, "v", frozenTs, frozenTs + 1_000_000L, frozenTs + 2_000_000L);
+                state.processPreparedMessage();
+                Assert.assertTrue(state.getErrorText(), state.isOk());
+                state.commitIfMaxUncommittedRowsReached();
+                Assert.assertTrue(state.getErrorText(), state.isOk());
+                Assert.assertTrue(state.refreshDeferredAckCoverage());
+                // Clamped by firstRowlessDeferredSequence=0; does not cover frame 1.
+                state.setHighestProcessedSequence(1);
+                Assert.assertEquals(-1, state.getHighestProcessedSequence());
+                state.clearMessageState();
+
+                // Frame 2: managed-zone refusal must be terminal SCHEMA_MISMATCH.
+                prepareNamedViewFrame(state, "v", parseFloorPartialTimestamp("2024-09-10T12:45"));
+                state.processPreparedMessage();
+                Assert.assertEquals(QwpIngressProcessorState.Status.SCHEMA_MISMATCH, state.getStatus());
+                state.clear();
+            }
+        });
+    }
+
+    private static void prepareNamedViewFrame(QwpIngressProcessorState state, String viewName, long... viewTimestamps) {
+        try (QwpWebSocketEncoder encoder = new QwpWebSocketEncoder()) {
+            encoder.beginMessage(1, new GlobalSymbolDictionary(), -1, -1);
+            try (QwpTableBuffer view = new QwpTableBuffer(viewName)) {
+                final QwpTableBuffer.ColumnBuffer price = view.getOrCreateColumn("price", QwpConstants.TYPE_DOUBLE, false);
+                final QwpTableBuffer.ColumnBuffer timestamp = view.getOrCreateDesignatedTimestampColumn(QwpConstants.TYPE_TIMESTAMP);
+                for (long viewTimestamp : viewTimestamps) {
+                    price.addDouble(5.0);
+                    timestamp.addLong(viewTimestamp);
+                    view.nextRow();
+                }
+                encoder.addTable(view);
+            }
+            final int length = encoder.finishMessage();
+            final long address = encoder.getBuffer().getBufferPtr();
+            state.addData(address, address + length);
+        }
+        state.prepareMessage();
+        Assert.assertTrue(state.getErrorText(), state.isOk());
+    }
+
+    private static void prepareTwoNamedViewsFrame(
+            QwpIngressProcessorState state,
+            String firstViewName,
+            long firstTs,
+            String secondViewName,
+            long secondTs
+    ) {
+        try (QwpWebSocketEncoder encoder = new QwpWebSocketEncoder()) {
+            encoder.beginMessage(2, new GlobalSymbolDictionary(), -1, -1);
+            try (QwpTableBuffer v1 = new QwpTableBuffer(firstViewName)) {
+                v1.getOrCreateColumn("price", QwpConstants.TYPE_DOUBLE, false).addDouble(5.0);
+                v1.getOrCreateDesignatedTimestampColumn(QwpConstants.TYPE_TIMESTAMP).addLong(firstTs);
+                v1.nextRow();
+                encoder.addTable(v1);
+            }
+            try (QwpTableBuffer v2 = new QwpTableBuffer(secondViewName)) {
+                v2.getOrCreateColumn("price", QwpConstants.TYPE_DOUBLE, false).addDouble(6.0);
+                v2.getOrCreateDesignatedTimestampColumn(QwpConstants.TYPE_TIMESTAMP).addLong(secondTs);
+                v2.nextRow();
+                encoder.addTable(v2);
+            }
+            final int length = encoder.finishMessage();
+            final long address = encoder.getBuffer().getBufferPtr();
+            state.addData(address, address + length);
+        }
+        state.prepareMessage();
+        Assert.assertTrue(state.getErrorText(), state.isOk());
+    }
+
     // Prepares a frame with a block of the plain table, when named, of one row, then a block of view v with one row
     // per timestamp.
     private static void prepareViewFrame(QwpIngressProcessorState state, String plainTableName, long... viewTimestamps) {
