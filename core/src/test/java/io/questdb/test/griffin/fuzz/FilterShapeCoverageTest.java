@@ -118,7 +118,12 @@ import java.util.regex.Pattern;
  * {@link #testNoSymbolSubQueryLeafOverSourcesThatKeyASymbol} pin the WHEREs
  * and the sources it stays out of, and
  * {@link #testLeavesBesideSymbolSubQueryLeafKeepTheirForms} pins the leaves
- * that still stand beside it.
+ * that still stand beside it. A scalar sub-query leaf and a key with constants
+ * keep no key off: {@link #testSymbolKeysStandAfterScalarSubQueryLeaf} and
+ * {@link #testTwoSymbolKeysStandWithoutSymbolSubQueryLeaf} pin the SYMBOL keys
+ * that still follow them, and
+ * {@link #testFilteredInnerQueryMarksItsSymbolKeyAndKeepsTheBaseSchema} pins
+ * the table of an inner query that keys a SYMBOL column.
  * <p>
  * The generator is random, so each assertion runs over a large corpus rather
  * than a single draw; the seed is fixed so a failure is reproducible.
@@ -134,6 +139,9 @@ public class FilterShapeCoverageTest extends AbstractCairoTest {
     // yield is what buys the real lower bound below; 400 runs yielded about 20,
     // too few to bound with a margin that does not flake.
     private static final int FACTORY_SWEEP_RUNS = 2_000;
+    // The inner query of FuzzSource's filtered shape over table t, which a
+    // sub-query or a CTE wraps; group 1 is the column it tests for NULL.
+    private static final Pattern FILTERED_INNER_QUERY = Pattern.compile("SELECT \\* FROM t WHERE (\\w+) IS (?:NOT )?NULL");
     // Identifier key slots testIdentifierKeySlotLandsOnARealColumn draws per
     // table. Four over the sweep's ~5_000 tables give ~20_000 draws, enough
     // that the fill rate moves by well under a point between seeds.
@@ -157,6 +165,14 @@ public class FilterShapeCoverageTest extends AbstractCairoTest {
     // string, cast to a STRING_LIKE type or not, a number spelled without
     // quotes, or NULL.
     private static final String KEY_CONSTANT = "(?:'(?:[^']|'')*'(?:::(?:SYMBOL|STRING|VARCHAR))?|-?\\d+|null)";
+    // Floor of the WHEREs testSymbolKeysStandAfterScalarSubQueryLeaf counts with
+    // a key on sym or s2 with constants after a scalar sub-query leaf: the
+    // pinned seeds give 614.
+    private static final int MIN_CONSTANT_SYMBOL_KEYS_AFTER_SCALAR_SUB_QUERY_LEAF = 300;
+    // Floor of the leaves that key sym or s2 with constants in the WHEREs
+    // testNoSymbolSubQueryLeafOverSourcesThatKeyASymbol draws over inner
+    // queries that test a SYMBOL column for NULL: the pinned seed gives 240.
+    private static final int MIN_CONSTANT_SYMBOL_KEYS_OVER_SYMBOL_FILTERED_INNER_QUERIES = 120;
     // Floor testIdentifierKeySlotLandsOnARealColumn holds the share of
     // identifier key-slot draws that reach a real column to. That test states
     // the seed sweep the margin comes from.
@@ -170,6 +186,11 @@ public class FilterShapeCoverageTest extends AbstractCairoTest {
     // Floor of each count testNoSymbolSubQueryLeafOverSourcesThatKeyASymbol
     // takes: the pinned seed gives 64 to 658 leaves a source.
     private static final int MIN_SUB_QUERY_LEAVES_PER_KEYED_SOURCE = 30;
+    // Floor of the sub-queries and of the CTEs whose inner query tests sym, and
+    // of those whose inner query tests s2, for NULL, that
+    // testFilteredInnerQueryMarksItsSymbolKeyAndKeepsTheBaseSchema checks: the
+    // pinned seed gives 19 to 32 sources each.
+    private static final int MIN_SYMBOL_FILTERED_INNER_QUERIES = 10;
     // Floor of the queries testSymbolSubQueryLeafIsTheOnlySymbolKeyOfItsScan
     // runs over a leaf before the SYMBOL sub-query leaf, and over a STRING_LIKE
     // ordering comparison after it: the pinned seeds give 872 and 948.
@@ -181,6 +202,14 @@ public class FilterShapeCoverageTest extends AbstractCairoTest {
     // testSymbolSubQueryLeafHasNoOtherSymbolKey reads: the pinned seeds give
     // 7_642.
     private static final int MIN_SYMBOL_SUB_QUERY_LEAF_WHERES = 3_800;
+    // Floor of the WHEREs testSymbolKeysStandAfterScalarSubQueryLeaf counts with
+    // a SYMBOL sub-query leaf after a scalar sub-query leaf: the pinned seeds
+    // give 141.
+    private static final int MIN_SYMBOL_SUB_QUERY_LEAVES_AFTER_SCALAR_SUB_QUERY_LEAF = 70;
+    // Floor of the WHEREs without a SYMBOL sub-query leaf that key sym or s2
+    // with constants twice, which testTwoSymbolKeysStandWithoutSymbolSubQueryLeaf
+    // counts: the pinned seeds give 1_866.
+    private static final int MIN_WHERES_WITH_TWO_CONSTANT_SYMBOL_KEYS = 900;
     // Leaves testSpatialLeafShapes draws and compiles; enough for each function
     // and the sub-query argument to come up many times.
     private static final int SPATIAL_LEAF_DRAWS = 200;
@@ -192,6 +221,9 @@ public class FilterShapeCoverageTest extends AbstractCairoTest {
     // testLeavesBesideSymbolSubQueryLeafKeepTheirForms read: a leaf of a given
     // form after a SYMBOL sub-query leaf is rare.
     private static final int SYMBOL_KEY_CORPUS_DRAWS = 200_000;
+    // A whole leaf that keys sym or s2 of symbolKeyColumns(), see
+    // symbolKeyLeaf().
+    private static final Pattern SYMBOL_KEY_LEAF = symbolKeyLeaf("sym|s2");
     // WHERE draws per form of the corpus that
     // testSymbolSubQueryLeafIsTheOnlySymbolKeyOfItsScan runs, the start of the
     // one above. The join form needs them all to reorder a key after the leaf
@@ -398,6 +430,60 @@ public class FilterShapeCoverageTest extends AbstractCairoTest {
                         + FACTORY_SWEEP_RUNS + " runs, want at least " + MIN_SAME_TYPE_PAIR_TABLES,
                 pairs[1] >= MIN_SAME_TYPE_PAIR_TABLES
         );
+    }
+
+    @Test
+    public void testFilteredInnerQueryMarksItsSymbolKeyAndKeepsTheBaseSchema() {
+        // An inner query of a sub-query or a CTE that tests sym or s2 for NULL
+        // keys that column, so the table the source hands the outer query marks
+        // it, and no other column, as keyed by the source, and marks no column as
+        // the key of a covering-index scan. Otherwise the table is t's: the same
+        // column names, types and indexes in the same order, and the designated
+        // timestamp, without which the outer query takes no SAMPLE BY, LATEST ON
+        // or window function.
+        final FuzzTable table = symbolKeyTable();
+        final String[] wrappers = {"sub-queries", "CTEs"};
+        final String[] keys = {"sym", "s2"};
+        final int[][] checked = new int[wrappers.length][keys.length];
+        final Rnd rnd = new Rnd(0x5eed, 0xf17e);
+        for (int i = 0; i < KEYED_SOURCE_DRAWS; i++) {
+            final int wrapper = rnd.nextInt(wrappers.length);
+            final FuzzSource source = wrapper == 0
+                    ? FuzzSource.subquery(rnd, FuzzSource.direct(table))
+                    : FuzzSource.cte(rnd, FuzzSource.direct(table), 0);
+            final String sql = source.getPrefixSql() + source.getFromSql();
+            final Matcher matcher = FILTERED_INNER_QUERY.matcher(sql);
+            if (!matcher.find()) {
+                continue;
+            }
+            final int key = matcher.group(1).equals(keys[0]) ? 0 : matcher.group(1).equals(keys[1]) ? 1 : -1;
+            if (key < 0) {
+                continue;
+            }
+            final FuzzTable keyed = source.getTable();
+            Assert.assertEquals(sql, wrapper == 0 ? "t" : "cte0", keyed.getName());
+            Assert.assertEquals(sql, "ts", keyed.getTsColumnName());
+            Assert.assertEquals(sql, table.getColumnCount(), keyed.getColumnCount());
+            for (int c = 0, n = table.getColumnCount(); c < n; c++) {
+                final FuzzColumn base = table.getColumn(c);
+                final FuzzColumn column = keyed.getColumn(c);
+                Assert.assertEquals(sql, base.getName(), column.getName());
+                Assert.assertSame(sql, base.getType(), column.getType());
+                Assert.assertSame(sql, base.getIndex(), column.getIndex());
+                Assert.assertEquals(sql + ": " + base.getName() + " keyed by the source", base.getName().equals(keys[key]), column.isKeyedBySource());
+                Assert.assertFalse(sql + ": " + base.getName() + " the key of a covering-index scan", column.isCoveringScanKey());
+            }
+            checked[wrapper][key]++;
+        }
+        for (int wrapper = 0; wrapper < wrappers.length; wrapper++) {
+            for (int key = 0; key < keys.length; key++) {
+                Assert.assertTrue(
+                        "the generator produced " + checked[wrapper][key] + " " + wrappers[wrapper] + " whose inner query tests " + keys[key]
+                                + " for NULL, want at least " + MIN_SYMBOL_FILTERED_INNER_QUERIES,
+                        checked[wrapper][key] >= MIN_SYMBOL_FILTERED_INNER_QUERIES
+                );
+            }
+        }
     }
 
     @Test
@@ -644,13 +730,12 @@ public class FilterShapeCoverageTest extends AbstractCairoTest {
         // appendWhere() draws none over such a source. It still draws them over
         // the table itself, over a WINDOW JOIN side and over an inner query that
         // tests another column, and the INT column still takes its scalar
-        // sub-query leaf over the sources that key a SYMBOL.
-        final ObjList<String> covered = new ObjList<>();
-        covered.add("vk");
-        covered.add("c_int");
-        final ObjList<FuzzColumn> columns = symbolKeyColumns();
-        columns.setQuick(0, new FuzzColumn("sym", SymbolType.INSTANCE, new FuzzIndex(FuzzIndex.Kind.POSTING, covered)));
-        final FuzzTable table = new FuzzTable("t", columns, "ts");
+        // sub-query leaf over the sources that key a SYMBOL. Over an inner query
+        // that tests a SYMBOL column for NULL, the outer WHERE still keys sym and
+        // s2 with constants, as it did before the sub-query leaf: of these
+        // sources, only a covering-index side turns such leaves into ordering
+        // comparisons.
+        final FuzzTable table = symbolKeyTable();
         final String[] sources = {
                 "covering-index sides",
                 "inner queries that test a SYMBOL column for NULL",
@@ -660,9 +745,10 @@ public class FilterShapeCoverageTest extends AbstractCairoTest {
         };
         final int[] symbolSubQueryLeaves = new int[sources.length];
         final int[] scalarSubQueryLeaves = new int[sources.length];
-        final Pattern filteredInnerQuery = Pattern.compile("SELECT \\* FROM t WHERE (\\w+) IS (?:NOT )?NULL");
+        int constantSymbolKeysOverSymbolFilteredInnerQueries = 0;
         final Pattern symbolSubQueryLeaf = Pattern.compile("(?:sym|s2) (?:NOT )?IN \\(SELECT CASE ");
         final Pattern scalarSubQueryLeaf = Pattern.compile("c_int (?:=|<|>) \\(SELECT ");
+        final ObjList<String> leaves = new ObjList<>();
         final Rnd rnd = new Rnd(0x5eed, 0xc0de);
         final StringSink where = new StringSink();
         for (int i = 0; i < 2 * KEYED_SOURCE_DRAWS; i++) {
@@ -675,7 +761,7 @@ public class FilterShapeCoverageTest extends AbstractCairoTest {
                         : 3;
             } else {
                 source = rnd.nextBoolean() ? FuzzSource.subquery(rnd, FuzzSource.direct(table)) : FuzzSource.cte(rnd, FuzzSource.direct(table), 0);
-                final Matcher matcher = filteredInnerQuery.matcher(source.getPrefixSql() + source.getFromSql());
+                final Matcher matcher = FILTERED_INNER_QUERY.matcher(source.getPrefixSql() + source.getFromSql());
                 if (!matcher.find()) {
                     continue;
                 }
@@ -689,6 +775,15 @@ public class FilterShapeCoverageTest extends AbstractCairoTest {
                 }
                 for (Matcher matcher = scalarSubQueryLeaf.matcher(where); matcher.find(); ) {
                     scalarSubQueryLeaves[kind]++;
+                }
+                if (kind == 1 && where.length() > 0) {
+                    leaves.clear();
+                    appendLeaves(where.toString().substring(" WHERE ".length()), leaves);
+                    for (int k = 0, m = leaves.size(); k < m; k++) {
+                        if (isConstantSymbolKey(leaves.getQuick(k))) {
+                            constantSymbolKeysOverSymbolFilteredInnerQueries++;
+                        }
+                    }
                 }
             }
         }
@@ -708,6 +803,11 @@ public class FilterShapeCoverageTest extends AbstractCairoTest {
                 );
             }
         }
+        Assert.assertTrue(
+                "the generator produced " + constantSymbolKeysOverSymbolFilteredInnerQueries + " leaves that key sym or s2 with constants over "
+                        + sources[1] + ", want at least " + MIN_CONSTANT_SYMBOL_KEYS_OVER_SYMBOL_FILTERED_INNER_QUERIES,
+                constantSymbolKeysOverSymbolFilteredInnerQueries >= MIN_CONSTANT_SYMBOL_KEYS_OVER_SYMBOL_FILTERED_INNER_QUERIES
+        );
     }
 
     @Test
@@ -908,6 +1008,52 @@ public class FilterShapeCoverageTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSymbolKeysStandAfterScalarSubQueryLeaf() {
+        // Only a SYMBOL sub-query leaf keeps the other keys off the SYMBOL
+        // columns of its WHERE. A comparison of the INT or the TIMESTAMP column
+        // with a sub-query keys no SYMBOL column, so in the WHEREs of
+        // generateSymbolKeyCorpus() a later leaf still keys sym or s2 with
+        // constants, and a SYMBOL sub-query leaf still follows one.
+        final Pattern scalarSubQueryLeaf = Pattern.compile("(?:\\w+\\.)?(?:c_int|ts) (?:(?:=|<|>) \\(SELECT |BETWEEN \\(SELECT ).*");
+        final ObjList<String> leaves = new ObjList<>();
+        int withConstantKeyAfter = 0;
+        int withSymbolSubQueryLeafAfter = 0;
+        for (int form = 0; form < 2; form++) {
+            final ObjList<String> corpus = generateSymbolKeyCorpus(form == 1, SYMBOL_KEY_CORPUS_DRAWS);
+            for (int i = 0, n = corpus.size(); i < n; i++) {
+                leaves.clear();
+                appendLeaves(corpus.getQuick(i), leaves);
+                int scalarLeaf = 0;
+                while (scalarLeaf < leaves.size() && !scalarSubQueryLeaf.matcher(leaves.getQuick(scalarLeaf)).matches()) {
+                    scalarLeaf++;
+                }
+                boolean hasConstantKeyAfter = false;
+                boolean hasSymbolSubQueryLeafAfter = false;
+                for (int j = scalarLeaf + 1, m = leaves.size(); j < m; j++) {
+                    hasConstantKeyAfter |= isConstantSymbolKey(leaves.getQuick(j));
+                    hasSymbolSubQueryLeafAfter |= SYMBOL_SUB_QUERY_LEAF.matcher(leaves.getQuick(j)).matches();
+                }
+                if (hasConstantKeyAfter) {
+                    withConstantKeyAfter++;
+                }
+                if (hasSymbolSubQueryLeafAfter) {
+                    withSymbolSubQueryLeafAfter++;
+                }
+            }
+        }
+        Assert.assertTrue(
+                "the generator produced " + withConstantKeyAfter + " WHEREs that key sym or s2 with constants after a scalar sub-query leaf, "
+                        + "want at least " + MIN_CONSTANT_SYMBOL_KEYS_AFTER_SCALAR_SUB_QUERY_LEAF,
+                withConstantKeyAfter >= MIN_CONSTANT_SYMBOL_KEYS_AFTER_SCALAR_SUB_QUERY_LEAF
+        );
+        Assert.assertTrue(
+                "the generator produced " + withSymbolSubQueryLeafAfter + " WHEREs with a SYMBOL sub-query leaf after a scalar sub-query leaf, "
+                        + "want at least " + MIN_SYMBOL_SUB_QUERY_LEAVES_AFTER_SCALAR_SUB_QUERY_LEAF,
+                withSymbolSubQueryLeafAfter >= MIN_SYMBOL_SUB_QUERY_LEAVES_AFTER_SCALAR_SUB_QUERY_LEAF
+        );
+    }
+
+    @Test
     public void testSymbolSubQueryLeafHasNoOtherSymbolKey() {
         // In a WHERE that holds a SYMBOL sub-query leaf, no other leaf is a key
         // on a SYMBOL column, the leaf's or another: an equality or inequality
@@ -1044,6 +1190,40 @@ public class FilterShapeCoverageTest extends AbstractCairoTest {
                     withLaterStringOrdering >= MIN_SYMBOL_SUB_QUERY_LEAF_NEIGHBOURS
             );
         });
+    }
+
+    @Test
+    public void testTwoSymbolKeysStandWithoutSymbolSubQueryLeaf() {
+        // A key with constants keeps no other key off the SYMBOL columns of its
+        // WHERE: without a SYMBOL sub-query leaf, two leaves of a WHERE of
+        // generateSymbolKeyCorpus() still key sym or s2 with constants, a pair the
+        // generator drew before the sub-query leaf.
+        final ObjList<String> leaves = new ObjList<>();
+        int withTwoKeys = 0;
+        for (int form = 0; form < 2; form++) {
+            final ObjList<String> corpus = generateSymbolKeyCorpus(form == 1, SYMBOL_KEY_CORPUS_DRAWS);
+            for (int i = 0, n = corpus.size(); i < n; i++) {
+                leaves.clear();
+                appendLeaves(corpus.getQuick(i), leaves);
+                if (indexOfSymbolSubQueryLeaf(leaves) >= 0) {
+                    continue;
+                }
+                int keys = 0;
+                for (int j = 0, m = leaves.size(); j < m; j++) {
+                    if (isConstantSymbolKey(leaves.getQuick(j))) {
+                        keys++;
+                    }
+                }
+                if (keys > 1) {
+                    withTwoKeys++;
+                }
+            }
+        }
+        Assert.assertTrue(
+                "the generator produced " + withTwoKeys + " WHEREs that key sym or s2 with constants twice, want at least "
+                        + MIN_WHERES_WITH_TWO_CONSTANT_SYMBOL_KEYS,
+                withTwoKeys >= MIN_WHERES_WITH_TWO_CONSTANT_SYMBOL_KEYS
+        );
     }
 
     @Test
@@ -1306,6 +1486,12 @@ public class FilterShapeCoverageTest extends AbstractCairoTest {
         return -1;
     }
 
+    // True when the leaf keys sym or s2 of symbolKeyColumns() with constants: a
+    // key form of symbolKeyLeaf() other than a sub-query.
+    private static boolean isConstantSymbolKey(String leaf) {
+        return SYMBOL_KEY_LEAF.matcher(leaf).matches() && !leaf.contains(" IN (SELECT ");
+    }
+
     /**
      * Matches an ordering comparison over {@code column} that stands as the
      * operand of an outer equality, on either side of it and with the column on
@@ -1426,5 +1612,17 @@ public class FilterShapeCoverageTest extends AbstractCairoTest {
         columns.add(new FuzzColumn("c_ip", IPv4Type.INSTANCE));
         columns.add(new FuzzColumn("ts", TimestampType.INSTANCE));
         return columns;
+    }
+
+    // symbolKeyColumns() as table t, whose sym has a posting index that covers
+    // vk and c_int, so that FuzzSource.rowIdJoinSide() can read it through a
+    // covering-index scan.
+    private static FuzzTable symbolKeyTable() {
+        final ObjList<String> covered = new ObjList<>();
+        covered.add("vk");
+        covered.add("c_int");
+        final ObjList<FuzzColumn> columns = symbolKeyColumns();
+        columns.setQuick(0, new FuzzColumn("sym", SymbolType.INSTANCE, new FuzzIndex(FuzzIndex.Kind.POSTING, covered)));
+        return new FuzzTable("t", columns, "ts");
     }
 }
