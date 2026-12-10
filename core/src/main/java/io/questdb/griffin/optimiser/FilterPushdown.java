@@ -511,6 +511,43 @@ final class FilterPushdown implements OptimiserPass {
         return result;
     }
 
+    /**
+     * Whether {@link #deriveTransitiveFilter} may copy {@code call} from its column of {@code sourceType} onto a
+     * joined column of {@code targetType}. A text column parses non-text constants on the column side, failing on text
+     * that does not parse, and SYMBOL compares integer constants by formatted text while STRING and VARCHAR parse the
+     * column; a text join key therefore copies only text constants, or integer constants when both columns are SYMBOL.
+     * TIMESTAMP and TIMESTAMP_NS read constants at different precisions, so a timestamp join key copies only when both
+     * columns share one precision. Regex predicates match text identically across all text types.
+     */
+    private static boolean isTransitiveFilterTypeSafe(
+            FunctionExpression call,
+            ColumnExpression column,
+            int sourceType,
+            int targetType
+    ) {
+        assert LogicalPlans.isJoinKeyTypeCompatible(sourceType, targetType);
+        if (call.getPatternMatch() == FunctionFactory.PatternMatch.REGEX) {
+            return true;
+        }
+        final BoundExpression value = call.argumentAt(call.argumentAt(0) == column ? 1 : 0);
+        final int valueType = value.getDataType();
+        if (ColumnType.isSymbolOrStringOrVarchar(sourceType)) {
+            if (ColumnType.isSymbolOrStringOrVarchar(valueType) || ColumnType.isChar(valueType)) {
+                return true;
+            }
+            return ColumnType.isSymbol(sourceType)
+                    && ColumnType.isSymbol(targetType)
+                    && switch (valueType) {
+                case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG -> true;
+                default -> false;
+            };
+        }
+        if (ColumnType.isTimestamp(sourceType)) {
+            return sourceType == targetType;
+        }
+        return true;
+    }
+
     private static ColumnExpression transitiveFilterColumn(BoundExpression predicate) {
         if (predicate instanceof FunctionExpression call && call.getArgumentCount() == 2) {
             if (call.argumentAt(0) instanceof ColumnExpression column && column.isDirectReference()) {
@@ -597,7 +634,7 @@ final class FilterPushdown implements OptimiserPass {
             return;
         }
         final int slaveType = target.getOutput().getColumnType(index);
-        if (slaveType != column.getDataType() && !LogicalPlans.isJoinKeyTypeCompatible(column.getDataType(), slaveType)) {
+        if (!isTransitiveFilterTypeSafe((FunctionExpression) predicate, column, column.getDataType(), slaveType)) {
             return;
         }
         columnMap.clear();

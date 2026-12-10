@@ -1237,6 +1237,26 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """,
                     3
             );
+            // swapped aliases across a SELECT_MODEL_NONE wrapper must not double-map column types:
+            // outer "wide" maps to inner "narrow" (BYTE), which is narrower than outer "narrow" (VARCHAR)
+            execute("CREATE TABLE swap_t (wide VARCHAR, narrow BYTE)");
+            execute("INSERT INTO swap_t VALUES ('hello', 1)");
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT wide, narrow FROM (SELECT narrow AS wide, wide AS narrow FROM swap_t))) WHERE b = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: swap_t
+                                    columns: []
+                            """,
+                    1
+            );
         });
     }
 
@@ -8344,6 +8364,67 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                         Row forward scan
                                         Interval forward scan on: trades
                                           intervals: [("2024-08-11T10:13:00.000000Z","2024-08-11T10:15:59.999999Z")]
+                            """);
+        });
+    }
+
+    @Test
+    public void testSampleByJoinSubqueryQuotedDottedAliasResolvesTimestampPrecision() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (id INT, ts TIMESTAMP)");
+            execute("CREATE TABLE y (id INT, ts TIMESTAMP_NS)");
+            execute("CREATE TABLE r_us (ts TIMESTAMP)");
+            execute("CREATE TABLE r_ns (ts TIMESTAMP_NS)");
+            execute("INSERT INTO x VALUES (1, '1970-01-01T00:01:00.000000Z')");
+            execute("INSERT INTO y VALUES (1, '1970-01-01T00:01:00.000000000Z')");
+            execute("INSERT INTO r_us VALUES ('1970-01-01T00:01:00.000000Z')");
+            execute("INSERT INTO r_ns VALUES ('1970-01-01T00:01:00.000000000Z')");
+
+            // Quoted dotted table alias "y.t".ts in a SAMPLE BY join subquery resolves y.ts as TIMESTAMP_NS:
+            // numeric filter 60_000_000_000 (1m in ns) matches r_us (60_000_000 us) when converted and
+            // pushes directly onto r_ns (TIMESTAMP_NS) without corrupting r_us as 60_000_000_000 us.
+            assertQuery("""
+                    SELECT a.ts, r_us.ts
+                    FROM (
+                        SELECT ts, count() c
+                        FROM (SELECT "y.t".ts AS ts FROM x JOIN y "y.t" ON x.id = "y.t".id) TIMESTAMP(ts)
+                        SAMPLE BY 1m
+                    ) a
+                    JOIN r_us ON a.ts = r_us.ts
+                    WHERE a.ts = 60_000_000_000""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("""
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: r_us
+                            """)
+                    .returns("""
+                            ts\tts1
+                            1970-01-01T00:01:00.000000000Z\t1970-01-01T00:01:00.000000Z
+                            """);
+
+            assertQuery("""
+                    SELECT a.ts, r_ns.ts
+                    FROM (
+                        SELECT ts, count() c
+                        FROM (SELECT "y.t".ts AS ts FROM x JOIN y "y.t" ON x.id = "y.t".id) TIMESTAMP(ts)
+                        SAMPLE BY 1m
+                    ) a
+                    JOIN r_ns ON a.ts = r_ns.ts
+                    WHERE a.ts = 60_000_000_000""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("""
+                                          filter: ts=60000000000L
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: r_ns
+                            """)
+                    .returns("""
+                            ts\tts1
+                            1970-01-01T00:01:00.000000000Z\t1970-01-01T00:01:00.000000000Z
                             """);
         });
     }

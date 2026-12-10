@@ -2827,7 +2827,8 @@ public class SqlKeywords {
     }
 
     public static boolean startsWithDecimalKeyword(CharSequence tok) {
-        return isDecimalKeywordInternal(tok);
+        return tok.length() >= 7
+                && isDecimalKeywordInternal(tok);
     }
 
     public static boolean startsWithGeoHashKeyword(CharSequence tok) {

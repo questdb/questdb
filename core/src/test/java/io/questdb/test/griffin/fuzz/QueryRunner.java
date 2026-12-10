@@ -58,6 +58,7 @@ import io.questdb.griffin.engine.table.AsyncGroupByRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHashJoinGroupByRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncStreamGroupByRecordCursorFactory;
 import io.questdb.griffin.engine.table.FilteredRecordCursorFactory;
+import io.questdb.griffin.engine.table.HashJoinGroupByBuildChoiceRecordCursorFactory;
 import io.questdb.griffin.engine.table.SelectedRecordCursorFactory;
 import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
 import io.questdb.std.Chars;
@@ -790,6 +791,22 @@ public class QueryRunner {
     }
 
     /**
+     * Erroring side threw a per-row runtime cast error on a non-fused plan while the
+     * succeeding side ran a fused INNER hash join GROUP BY whose chosen build was empty.
+     * {@code AsyncHashJoinGroupByRecordCursor} skips probing when an INNER build produces
+     * zero rows ({@code !atom.isProbeNeeded()}), so a probe-side filter that throws
+     * {@link ImplicitCastException} never runs on the fused plan, whereas the ordinary plan
+     * still scans that input and throws. Requiring {@code !erroring.hasFusedHashJoin} keeps
+     * two fused runs (for example JIT on vs. JIT off) from hiding a build-side divergence.
+     */
+    private static boolean isFusedEmptyInnerBuildAsymmetry(Outcome erroring, Outcome succeeding) {
+        if (succeeding.failure != null || !succeeding.hasFusedEmptyInnerBuild || erroring.hasFusedHashJoin) {
+            return false;
+        }
+        return erroring.failure instanceof ImplicitCastException;
+    }
+
+    /**
      * Erroring side threw a per-row runtime cast error, succeeding side
      * reached the index-driven access path. An index probe filters rows out
      * before they reach the residual filter, so a row that would have
@@ -1282,24 +1299,11 @@ public class QueryRunner {
         return false;
     }
 
-    /**
-     * Detects whether the consumption spine of {@code factory} streams a LIMIT
-     * down to an operator that {@code isTarget} matches: walking the
-     * base-factory chain from the root meets a {@link LimitRecordCursorFactory} and
-     * then the target, with only row-by-row wrappers in between. Any other factory
-     * on the way, such as a sort, may drain the target before the LIMIT applies.
-     */
-    private static boolean factoryHasLimitOver(RecordCursorFactory factory, Predicate<RecordCursorFactory> isTarget) {
-        boolean hasLimit = false;
+    static boolean factoryHasFusedHashJoin(RecordCursorFactory factory) {
         for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
-            if (isTarget.test(f)) {
-                return hasLimit;
-            }
-            if (f instanceof LimitRecordCursorFactory) {
-                hasLimit = true;
-            } else if (!(f instanceof QueryProgress || f instanceof SelectedRecordCursorFactory
-                    || f instanceof VirtualRecordCursorFactory || f instanceof FilteredRecordCursorFactory)) {
-                return false;
+            if (f instanceof AsyncHashJoinGroupByRecordCursorFactory
+                    || f instanceof HashJoinGroupByBuildChoiceRecordCursorFactory) {
+                return true;
             }
         }
         return false;
@@ -1323,6 +1327,47 @@ public class QueryRunner {
     static boolean factoryHasLimitOverStream(RecordCursorFactory factory) {
         return factoryHasLimitOver(factory, f -> f instanceof StreamGroupByRecordCursorFactory
                 || f instanceof AsyncStreamGroupByRecordCursorFactory);
+    }
+
+    /**
+     * Detects whether the executed fused hash join GROUP BY factory on the spine skipped probing
+     * because its INNER join build was empty. Must run while the cursor is still open, before
+     * {@code cursor.close()} clears the atom's frozen build.
+     */
+    static boolean factorySkippedFusedProbe(RecordCursorFactory factory) {
+        for (RecordCursorFactory f = factory; f != null; ) {
+            if (f instanceof HashJoinGroupByBuildChoiceRecordCursorFactory choice) {
+                f = choice.isAlternateChosen() ? choice.getAlternate() : choice.getPrimary();
+            } else if (f instanceof AsyncHashJoinGroupByRecordCursorFactory fused) {
+                return fused.getAtom().isProbeSkipped();
+            } else {
+                f = f.getBaseFactory();
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Detects whether the consumption spine of {@code factory} streams a LIMIT
+     * down to an operator that {@code isTarget} matches: walking the
+     * base-factory chain from the root meets a {@link LimitRecordCursorFactory} and
+     * then the target, with only row-by-row wrappers in between. Any other factory
+     * on the way, such as a sort, may drain the target before the LIMIT applies.
+     */
+    private static boolean factoryHasLimitOver(RecordCursorFactory factory, Predicate<RecordCursorFactory> isTarget) {
+        boolean hasLimit = false;
+        for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
+            if (isTarget.test(f)) {
+                return hasLimit;
+            }
+            if (f instanceof LimitRecordCursorFactory) {
+                hasLimit = true;
+            } else if (!(f instanceof QueryProgress || f instanceof SelectedRecordCursorFactory
+                    || f instanceof VirtualRecordCursorFactory || f instanceof FilteredRecordCursorFactory)) {
+                return false;
+            }
+        }
+        return false;
     }
 
     private static String renderOutcome(Outcome outcome, CharSequence rows) {
@@ -1747,8 +1792,8 @@ public class QueryRunner {
      * (modulo per-row message variance on non-deterministic queries) when
      * both throw.
      */
-    private Result reconcilePair(String sql, Outcome a, Outcome b, StringSink rowsA, StringSink rowsB,
-                                 boolean deterministic, String diffName, String labelA, String labelB) {
+    Result reconcilePair(String sql, Outcome a, Outcome b, StringSink rowsA, StringSink rowsB,
+                         boolean deterministic, String diffName, String labelA, String labelB) {
         // Both succeeded.
         if (a.failure == null && b.failure == null) {
             if (rowsetEquals(rowsA, rowsB)) {
@@ -1834,6 +1879,15 @@ public class QueryRunner {
         // never reaches the residual filter.
         if (isParquetFilteredAsymmetry(a, b) || isParquetFilteredAsymmetry(b, a)) {
             return Result.skipped("parquet-filtered " + exceptionClass);
+        }
+        // One side ran a fused INNER hash join GROUP BY whose chosen build was
+        // empty, so AsyncHashJoinGroupByRecordCursor skipped probing the other
+        // input (returning 0 rows for keyed GROUP BY or 1 empty-aggregate row
+        // for non-keyed GROUP BY) without evaluating a probe-side filter that
+        // throws ImplicitCastException. The non-fused side still scanned that
+        // input and threw.
+        if (isFusedEmptyInnerBuildAsymmetry(a, b) || isFusedEmptyInnerBuildAsymmetry(b, a)) {
+            return Result.skipped("fused-empty-inner-build " + exceptionClass);
         }
         // One side overflowed a per-row decimal aggregate of an async WINDOW JOIN
         // in a row past its LIMIT, the other returned its rows. Only that side's
@@ -2111,14 +2165,17 @@ public class QueryRunner {
 
     private Outcome runOnce(String sql, StringSink rows, boolean usesParquet, boolean deterministic) {
         rows.clear();
+        boolean hasFusedHashJoin = false;
         // Set before the cursor opens, so that the catch below can place an overflow the run throws.
         boolean isLimitOverAsyncWindowJoin = false;
         try (
                 SqlCompiler compiler = engine.getSqlCompiler();
                 RecordCursorFactory factory = engine.select(compiler, sql, executionContext)
         ) {
+            hasFusedHashJoin = factoryHasFusedHashJoin(factory);
             int rowsRead;
             boolean[] fpColumnMask;
+            boolean hasFusedEmptyInnerBuild;
             // A Parquet export asks a plan for its direction before it opens the cursor, and only once the plan answered
             // that a table scan orders its timestamp, so a hash join keeps the sides its open picks here as well.
             final int streamedTimestampDirection = verifyCursor
@@ -2142,6 +2199,7 @@ public class QueryRunner {
                 // a genuine one-unit integer divergence.
                 fpColumnMask = buildFpColumnMask(metadata, columnCount);
                 rowsRead = materialize(cursor, metadata, columnCount, rows);
+                hasFusedEmptyInnerBuild = factorySkippedFusedProbe(factory);
                 // toTop() must rewind without re-executing, and size() /
                 // calculateSize() must agree with the materialized row count.
                 // These hold for every cursor, so a violation is a real bug;
@@ -2163,18 +2221,19 @@ public class QueryRunner {
                 buildChoiceRuns++;
             }
             return Outcome.ok(rowsRead, planUsesIndex(plan), usesParquet, isFusedHashJoinPlan(plan),
+                    hasFusedEmptyInnerBuild,
                     Chars.indexOf(plan, 0, plan.length(), "Stream Group By") >= 0, fpColumnMask);
         } catch (CursorCheckException e) {
             throw e;
         } catch (SqlException e) {
-            return Outcome.error(e, e.getFlyweightMessage().toString(), usesParquet);
+            return Outcome.error(e, e.getFlyweightMessage().toString(), usesParquet, hasFusedHashJoin, false);
         } catch (ImplicitCastException e) {
-            return Outcome.error(e, e.getFlyweightMessage().toString(), usesParquet);
+            return Outcome.error(e, e.getFlyweightMessage().toString(), usesParquet, hasFusedHashJoin, false);
         } catch (NumericException e) {
             // Snapshot the flyweight message now: the thread-local instance is
             // reused and cleared, so it is unreadable by the time the oracle
             // renders the failure.
-            return Outcome.error(e, e.getFlyweightMessage().toString(), usesParquet);
+            return Outcome.error(e, e.getFlyweightMessage().toString(), usesParquet, hasFusedHashJoin, false);
         } catch (Exception t) {
             // Errors (OOME, StackOverflow, AssertionError, VirtualMachineError) deliberately
             // propagate: catching them would let the fuzzer keep iterating in a degraded JVM.
@@ -2182,7 +2241,7 @@ public class QueryRunner {
             // The factory has closed, so the serial run can compile its own; its plan has no async WINDOW JOIN.
             final boolean isOverflowPastLimit = isLimitOverAsyncWindowJoin && isReduceTimeDecimalOverflow(t)
                     && isCleanWithSerialWindowJoin(sql, usesParquet, deterministic);
-            return Outcome.error(t, msg == null ? "" : msg, usesParquet, isOverflowPastLimit);
+            return Outcome.error(t, msg == null ? "" : msg, usesParquet, hasFusedHashJoin, isOverflowPastLimit);
         }
     }
 
@@ -2516,15 +2575,6 @@ public class QueryRunner {
         }
     }
 
-    /**
-     * One execution attempt. {@code fpColumnMask} is the per-output-column
-     * FLOAT/DOUBLE mask of the projection THIS run produced (empty when the run
-     * threw, and for the fault-oracle runs, which never reconcile). It rides on
-     * the outcome rather than on the runner so a reconcile always intersects the
-     * masks of the two runs it is actually comparing. {@code isOverflowPastLimit}
-     * is true when the run threw a decimal overflow from a WINDOW JOIN row past its
-     * LIMIT, see {@link #isCleanWithSerialWindowJoin}.
-     */
     // A line and the values of its FP cells, NaN for a cell that is not a number, such as null.
     private record FpLine(String line, double[] fpCells) {
         static final Comparator<FpLine> BY_FP_CELLS = (l, r) -> Arrays.compare(l.fpCells, r.fpCells);
@@ -2549,7 +2599,16 @@ public class QueryRunner {
         }
     }
 
-    private record Outcome(
+    /**
+     * One execution attempt. {@code fpColumnMask} is the per-output-column
+     * FLOAT/DOUBLE mask of the projection THIS run produced (empty when the run
+     * threw, and for the fault-oracle runs, which never reconcile). It rides on
+     * the outcome rather than on the runner so a reconcile always intersects the
+     * masks of the two runs it is actually comparing. {@code isOverflowPastLimit}
+     * is true when the run threw a decimal overflow from a WINDOW JOIN row past its
+     * LIMIT, see {@link #isCleanWithSerialWindowJoin}.
+     */
+    record Outcome(
             int rowsRead,
             boolean hasIndex,
             boolean hasPushedLimit,
@@ -2557,6 +2616,7 @@ public class QueryRunner {
             boolean hasBlockingAggregation,
             boolean usesParquet,
             boolean hasFusedHashJoin,
+            boolean hasFusedEmptyInnerBuild,
             boolean hasStreamGroupBy,
             boolean isOverflowPastLimit,
             boolean[] fpColumnMask,
@@ -2566,19 +2626,19 @@ public class QueryRunner {
     ) {
 
         static Outcome error(Throwable t, String message, boolean usesParquet) {
-            return error(t, message, usesParquet, false);
+            return error(t, message, usesParquet, false, false);
         }
 
-        static Outcome error(Throwable t, String message, boolean usesParquet, boolean isOverflowPastLimit) {
-            return new Outcome(0, false, false, false, false, usesParquet, false, false, isOverflowPastLimit, EMPTY_FP_MASK, t, t.getClass().getSimpleName(), message);
+        static Outcome error(Throwable t, String message, boolean usesParquet, boolean hasFusedHashJoin, boolean isOverflowPastLimit) {
+            return new Outcome(0, false, false, false, false, usesParquet, hasFusedHashJoin, false, false, isOverflowPastLimit, EMPTY_FP_MASK, t, t.getClass().getSimpleName(), message);
         }
 
         static Outcome ok(int rowsRead, boolean hasIndex, boolean hasPushedLimit, boolean hasEarlyExitGroupBy, boolean hasBlockingAggregation, boolean usesParquet) {
-            return new Outcome(rowsRead, hasIndex, hasPushedLimit, hasEarlyExitGroupBy, hasBlockingAggregation, usesParquet, false, false, false, EMPTY_FP_MASK, null, null, null);
+            return new Outcome(rowsRead, hasIndex, hasPushedLimit, hasEarlyExitGroupBy, hasBlockingAggregation, usesParquet, false, false, false, false, EMPTY_FP_MASK, null, null, null);
         }
 
-        static Outcome ok(int rowsRead, boolean hasIndex, boolean usesParquet, boolean hasFusedHashJoin, boolean hasStreamGroupBy, boolean[] fpColumnMask) {
-            return new Outcome(rowsRead, hasIndex, false, false, false, usesParquet, hasFusedHashJoin, hasStreamGroupBy, false, fpColumnMask, null, null, null);
+        static Outcome ok(int rowsRead, boolean hasIndex, boolean usesParquet, boolean hasFusedHashJoin, boolean hasFusedEmptyInnerBuild, boolean hasStreamGroupBy, boolean[] fpColumnMask) {
+            return new Outcome(rowsRead, hasIndex, false, false, false, usesParquet, hasFusedHashJoin, hasFusedEmptyInnerBuild, hasStreamGroupBy, false, fpColumnMask, null, null, null);
         }
     }
 
