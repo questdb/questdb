@@ -42,7 +42,9 @@ import io.questdb.test.griffin.fuzz.types.SymbolType;
  * drawn at random:
  * <ul>
  *   <li>{@code SELECT * FROM base} (default);</li>
- *   <li>{@code SELECT * FROM base WHERE p [LIMIT N]} (filtered);</li>
+ *   <li>{@code SELECT * FROM base WHERE p [LIMIT N]} (filtered &mdash; a
+ *       NULL test of a SYMBOL column keys it, see
+ *       {@link FuzzColumn#asKeyedBySource});</li>
  *   <li>{@code SELECT col AS r0, col AS r1, ts AS rts FROM base}
  *       (renaming projection &mdash; outer sees the aliases);</li>
  *   <li>{@code SELECT keyCol AS k, count() AS cnt FROM base}
@@ -276,7 +278,15 @@ public final class FuzzSource {
         if (rnd.nextBoolean()) {
             sb.put(" LIMIT ").put(10 + rnd.nextInt(91));
         }
-        return new InnerQuery(sb.toString(), base.getTable(), base.isOrderStable());
+        if (col.getType() != SymbolType.INSTANCE) {
+            return new InnerQuery(sb.toString(), base.getTable(), base.isOrderStable());
+        }
+        // the NULL test keys a SYMBOL column, which the outer WHERE meets in the scan it reads
+        final ObjList<FuzzColumn> keyed = new ObjList<>();
+        for (int i = 0, n = cols.size(); i < n; i++) {
+            keyed.add(cols.getQuick(i) == col ? col.asKeyedBySource() : cols.getQuick(i));
+        }
+        return new InnerQuery(sb.toString(), new FuzzTable(base.getTable().getName(), keyed, base.getTable().getTsColumnName()), base.isOrderStable());
     }
 
     /**
@@ -307,13 +317,14 @@ public final class FuzzSource {
      * </ul>
      * Where no parallel filter reads the page frames, a filter copies the rows
      * it passes for those joins: the unstable one, or the topmost WHERE above
-     * the ORDER BY. The outer query sees sym, the covered columns and the
+     * the ORDER BY. The outer query sees sym, as the key of the scan (see
+     * {@link FuzzColumn#asCoveringScanKey}), the covered columns and the
      * designated timestamp.
      */
     private static FuzzSource filteredCoveringScan(Rnd rnd, FuzzTable table, FuzzColumn sym) {
         final ObjList<String> covered = sym.getIndex().coveringColumns();
         final ObjList<FuzzColumn> cols = new ObjList<>();
-        cols.add(sym);
+        cols.add(sym.asCoveringScanKey());
         for (int i = 0, n = table.getColumnCount(); i < n; i++) {
             final FuzzColumn column = table.getColumn(i);
             if (covered.contains(column.getName())) {

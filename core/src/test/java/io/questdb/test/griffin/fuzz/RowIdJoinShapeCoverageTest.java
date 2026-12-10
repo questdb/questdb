@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin.fuzz;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompiler;
@@ -35,6 +36,11 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.griffin.fuzz.types.IntType;
+import io.questdb.test.griffin.fuzz.types.ShortType;
+import io.questdb.test.griffin.fuzz.types.SymbolType;
+import io.questdb.test.griffin.fuzz.types.TimestampType;
+import io.questdb.test.griffin.fuzz.types.VarcharType;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -55,6 +61,9 @@ import java.util.regex.Pattern;
  * chains of unstable, runtime-constant and stable WHEREs (see {@link FuzzSource#rowIdJoinSide}), whose rows reach those
  * WHEREs without page frames or random access, so the join copies them above every WHERE;
  * {@link #testFilteredStreamSideCopiedAboveWhereClauses} compiles those sides of the corpus.
+ * HORIZON JOIN pushes the WHERE over a covering-index side into the scan of the side, where a key on a SYMBOL column
+ * would meet the side's key on sym; {@link #testCoveringSideOuterWhereTakesNoKeyOnSym} pins that the WHERE takes none,
+ * and {@link #testCoveringSideOuterWhereFoldsAlikeOnEveryIndex} runs such WHEREs over tables with and without indexes.
  * The generator is random, so each assertion runs over a corpus drawn from a fixed seed.
  */
 public class RowIdJoinShapeCoverageTest extends AbstractCairoTest {
@@ -93,11 +102,19 @@ public class RowIdJoinShapeCoverageTest extends AbstractCairoTest {
     private static final Pattern COVERING_RESIDUAL_SIDE = Pattern.compile(
             "\\(SELECT [^()]+ FROM fuzz_t\\d+ WHERE sym = '[^']*' AND [^()]+ AND rnd_double\\(\\) < 2\\.0\\)"
     );
+    // WHEREs testCoveringSideOuterWhereFoldsAlikeOnEveryIndex draws over covering-index sides.
+    private static final int COVERING_SIDE_WHERES = 300;
     // The unstable residual above a runtime-constant WHERE over the covering-index scan; group 1 is the table.
     private static final Pattern COVERING_STACKED_SIDE = Pattern.compile(
             "\\(SELECT \\* FROM \\(SELECT \\* FROM \\(SELECT [^()]+ FROM (fuzz_t\\d+) WHERE sym = '[^']*'\\) "
                     + "WHERE now\\(\\) > '1970-01-01'\\) WHERE rnd_double\\(\\) < 2\\.0\\)"
     );
+    // How foldOutcomeOf() starts the outcome of a query that fails.
+    private static final String ERROR_OUTCOME = "error: ";
+    // Floor of each count testCoveringSideOuterWhereTakesNoKeyOnSym takes: its corpus holds 19 to 33 leaves over ts of
+    // each form, 208 ordering comparisons on sym and 669 WHEREs over covering-index sides, and 51 keys on sym with
+    // constants over tables.
+    private static final int MIN_COVERING_SIDE_LEAVES = 10;
     // Each side of a SPLICE JOIN and the left-hand side of a HORIZON JOIN read the WINDOW JOIN sub-query one time in
     // five, so the 20_000-query corpus holds over a hundred SPLICE JOINs and HORIZON JOINs over it. The floor leaves
     // a wide margin below that.
@@ -171,6 +188,201 @@ public class RowIdJoinShapeCoverageTest extends AbstractCairoTest {
             }) {
                 assertCorpusCount(corpus, " SPLICE JOIN ", side);
             }
+        });
+    }
+
+    @Test
+    public void testCoveringSideOuterWhereFoldsAlikeOnEveryIndex() throws Exception {
+        // A key that contradicts the key of a covering-index side folds the scan of the side to an empty table on an
+        // indexed table, before it compiles the rest of the WHERE, while a table without the index compiles it, so a
+        // part of the WHERE that fails to compile fails on one storage only (a bug). The WHERE over the side takes no
+        // key on sym or on a covered SYMBOL column (see testCoveringSideOuterWhereTakesNoKeyOnSym), so no index folds
+        // what the table without it reads: each HORIZON JOIN and SPLICE JOIN of such a side with an outer WHERE plans
+        // an empty table on all of three tables or on none, and returns the same rows, or fails on all of them. One
+        // table covers the indexed SYMBOL s2 with the posting index of sym, one indexes both columns with bitmap
+        // indexes, one indexes neither.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE c_plain (sym SYMBOL, s2 SYMBOL, vk VARCHAR, c9 SHORT, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE c_bitmap (sym SYMBOL INDEX, s2 SYMBOL INDEX, vk VARCHAR, c9 SHORT, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute(
+                    "CREATE TABLE c_cover (sym SYMBOL INDEX TYPE POSTING INCLUDE (s2, vk, c9, k), s2 SYMBOL INDEX, vk VARCHAR, c9 SHORT, k INT, ts TIMESTAMP) "
+                            + "TIMESTAMP(ts) PARTITION BY DAY"
+            );
+            execute("CREATE TABLE c_slave (sym SYMBOL, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO c_plain SELECT
+                        CASE x % 9 WHEN 0 THEN 's0' WHEN 1 THEN 's1' WHEN 2 THEN 's2' WHEN 3 THEN 's3'
+                            WHEN 4 THEN 's4' WHEN 5 THEN 's5' WHEN 6 THEN '5' WHEN 7 THEN '-5' END,
+                        CASE x % 4 WHEN 0 THEN 's1' WHEN 1 THEN 's2' WHEN 2 THEN 's3' END,
+                        CASE x % 5 WHEN 0 THEN 's1' WHEN 1 THEN 'abc' WHEN 2 THEN 'zz' WHEN 3 THEN 'v' || x END,
+                        (x - 20)::SHORT,
+                        CASE WHEN x % 11 = 0 THEN NULL ELSE x::INT END,
+                        dateadd('h', x::INT, '2024-01-01'::TIMESTAMP)
+                    FROM long_sequence(54)"""
+            );
+            execute("INSERT INTO c_bitmap SELECT * FROM c_plain");
+            execute("INSERT INTO c_cover SELECT * FROM c_plain");
+            execute(
+                    "INSERT INTO c_slave SELECT CASE WHEN x % 2 = 0 THEN 's1' ELSE 's2' END, x::INT, "
+                            + "dateadd('m', (x * 45)::INT, '2024-01-01'::TIMESTAMP) FROM long_sequence(80)"
+            );
+            final ObjList<String> covered = new ObjList<>();
+            covered.add("s2");
+            covered.add("vk");
+            covered.add("c9");
+            covered.add("k");
+            final ObjList<FuzzColumn> columns = new ObjList<>();
+            columns.add(new FuzzColumn("sym", SymbolType.INSTANCE, new FuzzIndex(FuzzIndex.Kind.POSTING, covered)));
+            columns.add(new FuzzColumn("s2", SymbolType.INSTANCE, new FuzzIndex(FuzzIndex.Kind.BITMAP, new ObjList<>())));
+            columns.add(new FuzzColumn("vk", VarcharType.INSTANCE));
+            columns.add(new FuzzColumn("c9", ShortType.INSTANCE));
+            columns.add(new FuzzColumn("k", IntType.INSTANCE));
+            columns.add(new FuzzColumn("ts", TimestampType.INSTANCE));
+            final ObjList<FuzzColumn> slaveColumns = new ObjList<>();
+            slaveColumns.add(new FuzzColumn("sym", SymbolType.INSTANCE));
+            slaveColumns.add(new FuzzColumn("k", IntType.INSTANCE));
+            slaveColumns.add(new FuzzColumn("ts", TimestampType.INSTANCE));
+            final FuzzTable cover = new FuzzTable("c_cover", columns, "ts");
+            final FuzzTable slave = new FuzzTable("c_slave", slaveColumns, "ts");
+            final Pattern symbolKey = FilterShapeCoverageTest.symbolKeyLeaf("sym|s2");
+            final Rnd rnd = new Rnd(0x5eed, 0xc07e);
+            final StringSink where = new StringSink();
+            final ObjList<String> leaves = new ObjList<>();
+            int wheres = 0;
+            int keyLeaves = 0;
+            String keyExample = null;
+            int compared = 0;
+            int comparedOverSym = 0;
+            int comparedOverS2 = 0;
+            while (wheres < COVERING_SIDE_WHERES) {
+                final FuzzSource side = FuzzSource.rowIdJoinSide(rnd, cover, slave, false);
+                if (!side.getFromSql().contains(" FROM c_cover WHERE sym = '")) {
+                    continue;
+                }
+                where.clear();
+                PredicateGenerator.appendWhere(where, rnd, side.getTable().getColumns(), "t", 1, null, false);
+                if (where.length() == 0) {
+                    continue;
+                }
+                wheres++;
+                for (int join = 0; join < 2; join++) {
+                    final String sql = join == 0
+                            ? "SELECT count(*), count(p.ts) FROM " + side.getFromSql() + " t HORIZON JOIN c_slave p LIST (0m, 90m) AS h" + where
+                            : "SELECT count(*) FROM " + side.getFromSql() + " t SPLICE JOIN c_slave p" + where;
+                    final String plain = foldOutcomeOf(sql.replace("c_cover", "c_plain"));
+                    final String bitmap = foldOutcomeOf(sql.replace("c_cover", "c_bitmap"));
+                    final String covering = foldOutcomeOf(sql);
+                    // as QueryFuzzTest skips a query that every storage rejects, whatever the messages
+                    if (plain.startsWith(ERROR_OUTCOME) && bitmap.startsWith(ERROR_OUTCOME) && covering.startsWith(ERROR_OUTCOME)) {
+                        continue;
+                    }
+                    Assert.assertEquals(sql, plain, bitmap);
+                    Assert.assertEquals(sql, plain, covering);
+                    compared++;
+                    comparedOverSym += Chars.contains(where, "t.sym") ? 1 : 0;
+                    comparedOverS2 += Chars.contains(where, "t.s2") ? 1 : 0;
+                }
+                leaves.clear();
+                FilterShapeCoverageTest.appendLeaves(where.toString().substring(" WHERE ".length()), leaves);
+                for (int i = 0, n = leaves.size(); i < n; i++) {
+                    if (symbolKey.matcher(leaves.getQuick(i)).matches()) {
+                        keyLeaves++;
+                        keyExample = keyExample == null ? where.toString() : keyExample;
+                    }
+                }
+            }
+            Assert.assertEquals("keys on sym or s2 in the WHEREs over covering-index sides, such as" + keyExample, 0, keyLeaves);
+            // the pinned seed compiles 556 joins, 170 of them over t.sym and 210 over t.s2
+            Assert.assertTrue(
+                    "only " + compared + " HORIZON and SPLICE JOINs compiled, want at least " + MIN_QUERIES_PER_SHAPE,
+                    compared >= MIN_QUERIES_PER_SHAPE
+            );
+            Assert.assertTrue(
+                    "only " + comparedOverSym + " of them read t.sym in the WHERE, want at least " + MIN_QUERIES_PER_SHAPE,
+                    comparedOverSym >= MIN_QUERIES_PER_SHAPE
+            );
+            Assert.assertTrue(
+                    "only " + comparedOverS2 + " of them read t.s2 in the WHERE, want at least " + MIN_QUERIES_PER_SHAPE,
+                    comparedOverS2 >= MIN_QUERIES_PER_SHAPE
+            );
+        });
+    }
+
+    @Test
+    public void testCoveringSideOuterWhereTakesNoKeyOnSym() throws Exception {
+        // HORIZON JOIN pushes the WHERE over its left-hand side into the scan of the side, so over a covering-index
+        // side an outer key on sym, or on a covered SYMBOL column, meets the side's own key on sym in one scan, and the
+        // pair can fold the scan on one storage only (see testCoveringSideOuterWhereFoldsAlikeOnEveryIndex). So the
+        // WHERE over a covering-index side takes no key on a SYMBOL column of the side and no sub-query on one, as the
+        // master of HORIZON JOIN and as the left side of SPLICE JOIN, which keeps the WHERE above the join today. The
+        // pin reads the WHERE at the join's parenthesis depth; the sides' own WHEREs sit deeper. The rule holds only for
+        // the STRING_LIKE leaves over covering-index sides: those compare sym by order instead, the designated timestamp
+        // still takes every leaf form there, and the WHERE over a table still takes keys on sym with constants.
+        assertMemoryLeak(() -> {
+            final ObjList<String> corpus = generateCorpus(new Rnd(COVERING_CORPUS_SEED, 0x7041), COVERING_CORPUS_SIZE);
+            final Pattern orderingOnSym = Pattern.compile("[ta]\\.sym (?:<|<=|>|>=) .*|.* (?:<|<=|>|>=) [ta]\\.sym");
+            final Pattern symKey = FilterShapeCoverageTest.symbolKeyLeaf("sym");
+            final String[] tsForms = {"IS [NOT] NULL", "an IN list", "an equality", "a comparison with a sub-query"};
+            final Pattern[] tsFormPatterns = {
+                    Pattern.compile("[ta]\\.ts IS (?:NOT )?NULL"),
+                    Pattern.compile("[ta]\\.ts (?:NOT )?IN \\((?!SELECT ).*\\)"),
+                    Pattern.compile("[ta]\\.ts (?:=|!=) (?!\\(SELECT ).*"),
+                    Pattern.compile("[ta]\\.ts (?:(?:=|<|>) \\(SELECT |BETWEEN \\(SELECT ).*")
+            };
+            final ObjList<String> leaves = new ObjList<>();
+            int coveringWheres = 0;
+            int orderingLeaves = 0;
+            final int[] tsLeaves = new int[tsForms.length];
+            int tableKeyLeaves = 0;
+            for (int i = 0, n = corpus.size(); i < n; i++) {
+                final String sql = corpus.getQuick(i);
+                for (String join : new String[]{" t HORIZON JOIN ", " a SPLICE JOIN "}) {
+                    final int joinIndex = sql.indexOf(join);
+                    final String where = joinIndex < 0 ? null : outerWhere(sql, joinIndex + join.length());
+                    if (where == null) {
+                        continue;
+                    }
+                    leaves.clear();
+                    FilterShapeCoverageTest.appendLeaves(where, leaves);
+                    final String side = leftSide(sql, joinIndex);
+                    if (isCoveringSide(side)) {
+                        coveringWheres++;
+                        for (int j = 0, m = leaves.size(); j < m; j++) {
+                            final String leaf = leaves.getQuick(j);
+                            Assert.assertFalse("a key on sym over a covering-index side: " + sql, symKey.matcher(leaf).matches());
+                            orderingLeaves += orderingOnSym.matcher(leaf).matches() ? 1 : 0;
+                            for (int k = 0; k < tsForms.length; k++) {
+                                tsLeaves[k] += tsFormPatterns[k].matcher(leaf).matches() ? 1 : 0;
+                            }
+                        }
+                    } else if (join.equals(" t HORIZON JOIN ") && side.startsWith("fuzz_t")) {
+                        for (int j = 0, m = leaves.size(); j < m; j++) {
+                            final String leaf = leaves.getQuick(j);
+                            tableKeyLeaves += symKey.matcher(leaf).matches() && !leaf.contains(" IN (SELECT ") ? 1 : 0;
+                        }
+                    }
+                }
+            }
+            Assert.assertTrue(
+                    "the corpus holds " + coveringWheres + " WHEREs over covering-index sides, want at least " + MIN_COVERING_SIDE_LEAVES,
+                    coveringWheres >= MIN_COVERING_SIDE_LEAVES
+            );
+            Assert.assertTrue(
+                    "the corpus holds " + orderingLeaves + " ordering comparisons on sym over covering-index sides, want at least "
+                            + MIN_COVERING_SIDE_LEAVES,
+                    orderingLeaves >= MIN_COVERING_SIDE_LEAVES
+            );
+            for (int k = 0; k < tsForms.length; k++) {
+                Assert.assertTrue(
+                        "the corpus holds " + tsLeaves[k] + " leaves over ts of the form " + tsForms[k]
+                                + " over covering-index sides, want at least " + MIN_COVERING_SIDE_LEAVES,
+                        tsLeaves[k] >= MIN_COVERING_SIDE_LEAVES
+                );
+            }
+            Assert.assertTrue(
+                    "the corpus holds " + tableKeyLeaves + " keys on t.sym with constants over HORIZON JOIN tables, want at least " + MIN_COVERING_SIDE_LEAVES,
+                    tableKeyLeaves >= MIN_COVERING_SIDE_LEAVES
+            );
         });
     }
 
@@ -422,6 +634,24 @@ public class RowIdJoinShapeCoverageTest extends AbstractCairoTest {
         }
     }
 
+    // Whether the plan of the query reads an empty table in place of a scan, and the rows the query returns, or the
+    // message of the error it fails with, without its position.
+    private static String foldOutcomeOf(String sql) {
+        final StringSink plan = new StringSink();
+        final StringSink rows = new StringSink();
+        try {
+            printSql("EXPLAIN " + sql, plan);
+            printSql(sql, rows);
+        } catch (SqlException e) {
+            return ERROR_OUTCOME + e.getFlyweightMessage();
+        } catch (CairoException e) {
+            return ERROR_OUTCOME + e.getFlyweightMessage();
+        } catch (ImplicitCastException e) {
+            return ERROR_OUTCOME + e.getFlyweightMessage();
+        }
+        return (Chars.contains(plan, "Empty table") ? "empty table\n" : "scan\n") + rows;
+    }
+
     // Whether a line of the plan directly above one that starts with `child`, one level deeper, is a filter that
     // contains `filter`.
     private static boolean hasFilterDirectlyAbove(CharSequence plan, String filter, String child) {
@@ -448,6 +678,23 @@ public class RowIdJoinShapeCoverageTest extends AbstractCairoTest {
         }
         return (model.getNestedModel() != null && hasWindowJoinWithoutOrderBy(model.getNestedModel()))
                 || (model.getUnionModel() != null && hasWindowJoinWithoutOrderBy(model.getUnionModel()));
+    }
+
+    // Whether the join side is one of the six covering-index sides.
+    private static boolean isCoveringSide(String side) {
+        for (Pattern coveringSide : new Pattern[]{
+                COVERING_RESIDUAL_SIDE,
+                COVERING_STACKED_SIDE,
+                COVERING_ORDERED_SIDE,
+                COVERING_ORDERED_STACKED_SIDE,
+                COVERING_ORDERED_CONSTANT_SIDE,
+                COVERING_ORDERED_STABLE_SIDE
+        }) {
+            if (coveringSide.matcher(side).matches()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // Whether every copy in the plan reads a filter that contains `filter` directly below it.
@@ -497,6 +744,52 @@ public class RowIdJoinShapeCoverageTest extends AbstractCairoTest {
             return false;
         }
         return executionModel instanceof IQueryModel model && !hasWindowJoinWithoutOrderBy(model);
+    }
+
+    // The left side of the join whose alias and keyword start at `join`: the sub-query in parentheses before it, or
+    // the table name.
+    private static String leftSide(String sql, int join) {
+        if (sql.charAt(join - 1) != ')') {
+            return sql.substring(sql.lastIndexOf(' ', join - 1) + 1, join);
+        }
+        for (int i = join - 1, depth = 0; i > -1; i--) {
+            if (sql.charAt(i) == ')') {
+                depth++;
+            } else if (sql.charAt(i) == '(' && --depth == 0) {
+                return sql.substring(i, join);
+            }
+        }
+        throw new AssertionError("no side before the join: " + sql);
+    }
+
+    // The predicate of the WHERE that applies to the join whose right side starts at `from`, at the parenthesis depth
+    // of the join, or null when the join has none.
+    private static String outerWhere(String sql, int from) {
+        int depth = 0;
+        boolean isQuoted = false;
+        int start = -1;
+        for (int i = from, n = sql.length(); i < n; i++) {
+            final char c = sql.charAt(i);
+            if (c == '\'') {
+                isQuoted = !isQuoted;
+            } else if (isQuoted) {
+                continue;
+            }
+            if (c == '(') {
+                depth++;
+            } else if (c == ')') {
+                if (depth == 0) {
+                    // the end of the sub-query that holds the join
+                    return start < 0 ? null : sql.substring(start, i);
+                }
+                depth--;
+            } else if (depth == 0 && start < 0 && sql.startsWith(" WHERE ", i)) {
+                start = i + " WHERE ".length();
+            } else if (depth == 0 && start > -1 && (sql.startsWith(" GROUP BY ", i) || sql.startsWith(" ORDER BY ", i) || sql.startsWith(" LIMIT ", i))) {
+                return sql.substring(start, i);
+            }
+        }
+        return start < 0 ? null : sql.substring(start);
     }
 
     // The corpus over the tables of a fixed-seed fuzz run.

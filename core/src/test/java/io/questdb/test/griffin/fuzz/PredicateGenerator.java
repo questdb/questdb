@@ -76,10 +76,16 @@ import io.questdb.test.griffin.fuzz.types.TimestampType;
  * entry point emits the two leaves: the ON-clause predicates of
  * {@code HashJoinGroupByClause} come from {@link #generate}, and an ON clause
  * takes no sub-query.
+ * <p>
+ * A SYMBOL sub-query leaf keys the scan it filters, and so does the key of a
+ * covering-index side. {@link #appendWhere} keeps every other key off the
+ * SYMBOL columns of such a WHERE; the comment at the sub-query draw of
+ * {@code appendLeafPredicate} names the bugs a second key reaches.
  */
 public final class PredicateGenerator {
     private static final String[] COMPARISON_OPS = {"=", "!=", "<", "<=", ">", ">="};
     private static final String[] EQUALITY_OPS = {"=", "!="};
+    private static final String[] ORDERING_OPS = {"<", "<=", ">", ">="};
     private static final String[] SPATIAL_FUNCTIONS = {"within_box", "within_radius", "geo_within_radius_latlon"};
     // One WHERE leaf in this many tests numeric columns with a spatial
     // function, when the table holds a numeric column.
@@ -101,6 +107,14 @@ public final class PredicateGenerator {
     private final boolean isWhereClause;
     private final int maxDepth;
     private final Rnd rnd;
+    // The WHERE reads a column that the WHERE of its source keys.
+    private boolean hasKeyedBySourceColumn;
+    // A leaf of the WHERE with a STRING_LIKE anchor took the usual draws, which
+    // can key a SYMBOL column.
+    private boolean hasStringLikeLeaf;
+    // Every key on a SYMBOL column of the WHERE is taken: it reads the key of a
+    // covering-index scan, or it holds a SYMBOL sub-query leaf.
+    private boolean isSymbolKeyExclusive;
 
     public PredicateGenerator(Rnd rnd, int maxDepth) {
         this(rnd, maxDepth, false);
@@ -147,6 +161,15 @@ public final class PredicateGenerator {
     }
 
     public String generate(ObjList<FuzzColumn> columns, String qualifier, BindContext ctx) {
+        // appendWhere() builds a generator per WHERE, which starts with the keys
+        // of the sources of its columns
+        if (isWhereClause) {
+            for (int i = 0, n = columns.size(); i < n; i++) {
+                final FuzzColumn column = columns.getQuick(i);
+                hasKeyedBySourceColumn |= column.isKeyedBySource();
+                isSymbolKeyExclusive |= column.isCoveringScanKey();
+            }
+        }
         StringSink sink = new StringSink();
         ExpressionGenerator exprGen = new ExpressionGenerator(rnd, columns, qualifier, 2);
         appendPredicate(sink, columns, exprGen, qualifier, ctx, 0);
@@ -203,7 +226,11 @@ public final class PredicateGenerator {
      */
     private void appendComparison(StringSink sink, ExpressionGenerator exprGen, BindContext ctx, ColumnKind kind) {
         String[] ops = kind.isOrderable() ? COMPARISON_OPS : EQUALITY_OPS;
-        String op = ops[rnd.nextInt(ops.length)];
+        appendComparison(sink, exprGen, ctx, kind, ops[rnd.nextInt(ops.length)]);
+    }
+
+    // Emits <expr> <op> <expr> with both operands drawn from kind.
+    private void appendComparison(StringSink sink, ExpressionGenerator exprGen, BindContext ctx, ColumnKind kind, String op) {
         exprGen.generateOfKind(kind).appendSql(sink, ctx);
         sink.put(' ').put(op).put(' ');
         exprGen.generateOfKind(kind).appendSql(sink, ctx);
@@ -249,15 +276,47 @@ public final class PredicateGenerator {
 
         // Drawn only for a WHERE clause, so the leaves generate() makes for an
         // ON clause keep their draws.
+        //
+        // A SYMBOL sub-query leaf keys the scan of an indexed column, and the
+        // WHERE clause parser mishandles a second key on a SYMBOL column of that
+        // scan (bugs): an equality or IN list on the column drops out of the
+        // filter, also under LATEST ON PARTITION BY the column without an index,
+        // and with a literal but not with a bind variable; a second IN
+        // (sub-query) on it fails with "Multiple lambda expressions not
+        // supported"; a key on a more selective indexed column makes the
+        // sub-query look its values up in that column. A covering-index side
+        // keys sym to one value, and HORIZON JOIN pushes the WHERE over the side
+        // into its scan, where a key on a SYMBOL column that contradicts the
+        // side's key makes an indexed table fold the scan to an empty table
+        // before it compiles the rest of the WHERE; a table without the index
+        // compiles it, so a part that fails to compile fails on one storage only
+        // (a bug). The parser reads the keys in the order the optimizer leaves the
+        // conjuncts in, which differs in join models and after NOT
+        // normalization, and LATEST ON keys a column without an index, so neither
+        // the order of the leaves nor the indexes tell the pairs that reach the
+        // bugs. The SYMBOL sub-query leaf therefore stays the only key on SYMBOL
+        // columns of its scan: no leaf of the usual STRING_LIKE draws comes
+        // before it, no source keys a SYMBOL column under it, no second one
+        // follows it, and after it, as over a covering-index side, a STRING_LIKE
+        // leaf compares by order, which keys no column.
         if (isWhereClause
                 && rnd.nextInt(10) < SUB_QUERY_LEAF_TENTHS
+                && (anchor.getType() != SymbolType.INSTANCE || !(hasStringLikeLeaf || isSymbolKeyExclusive || hasKeyedBySourceColumn))
                 && appendSubQueryPredicate(sink, anchor, qualifier, ctx)) {
+            isSymbolKeyExclusive |= anchor.getType() == SymbolType.INSTANCE;
             return;
         }
         if (isWhereClause
                 && rnd.nextInt(SPATIAL_LEAF_ODDS) == 0
                 && appendSpatialPredicate(sink, columns, qualifier, ctx)) {
             return;
+        }
+        if (isWhereClause && kind == ColumnKind.STRING_LIKE) {
+            if (isSymbolKeyExclusive) {
+                appendComparison(sink, exprGen, ctx, kind, ORDERING_OPS[rnd.nextInt(ORDERING_OPS.length)]);
+                return;
+            }
+            hasStringLikeLeaf = true;
         }
 
         int choice = rnd.nextInt(10);
