@@ -2947,7 +2947,11 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         }
 
         void clearCommittedSeqTxns() {
-            committedSeqTxns.clear();
+            if (committedSeqTxns.capacity() > 64) {
+                committedSeqTxns.restoreInitialCapacity();
+            } else {
+                committedSeqTxns.clear();
+            }
             committedSeqTxnsHead = 0;
         }
 

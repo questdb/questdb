@@ -1165,7 +1165,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     final WalEventCursor walEventCursor = eventReader.of(walPath, segmentTxn);
                     walTelemetryFacade.store(WAL_TXN_APPLY_START, writer.getTableToken(), walId, seqTxn, -1L, -1L, start - commitTimestamp, Numbers.LONG_NULL, Numbers.LONG_NULL);
                     final long txnBeforeApply = writer.getTxn();
-                    int rows = engine.getWalTxnTypeHandler().applyUnknownWalTxn(walTxnType, writer, walEventCursor, seqTxn);
+                    int rows = engine.getWalTxnTypeHandler().applyUnknownWalTxn(walTxnType, writer, walEventCursor, seqTxn, operationExecutor);
                     if (writer.getTxn() == txnBeforeApply) {
                         // The handler did not commit (e.g. an idempotent no-op event): force-mark this
                         // seqTxn as applied. A handler that commits must stamp seqTxn itself, so when it

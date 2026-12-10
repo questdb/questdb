@@ -25,9 +25,20 @@
 package io.questdb.cairo.wal;
 
 import io.questdb.cairo.TableWriter;
+import org.jetbrains.annotations.Nullable;
 
 public interface WalTxnTypeHandler {
     int applyUnknownWalTxn(byte walTxnType, TableWriter writer, WalEventCursor cursor, long seqTxn);
+
+    default int applyUnknownWalTxn(
+            byte walTxnType,
+            TableWriter writer,
+            WalEventCursor cursor,
+            long seqTxn,
+            @Nullable OperationExecutor operationExecutor
+    ) {
+        return applyUnknownWalTxn(walTxnType, writer, cursor, seqTxn);
+    }
 
     /**
      * Returns whether a downstream/custom WAL transaction type (for example in

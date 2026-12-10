@@ -542,21 +542,7 @@ public class CairoEngine implements Closeable, WriterSource {
                 try (Operation op = cq.getOperation()) {
                     assert op != null;
                     op.beforeExecute(sqlExecutionContext);
-                    boolean executeEntered = false;
-                    final OperationFuture fut;
-                    try {
-                        executeEntered = true;
-                        fut = op.execute(sqlExecutionContext, null);
-                    } finally {
-                        if (!executeEntered) {
-                            try {
-                                op.rollbackBeforeExecute();
-                            } catch (Throwable ignored) {
-                                // Do not mask the primary failure.
-                            }
-                        }
-                    }
-                    try (fut) {
+                    try (OperationFuture fut = op.execute(sqlExecutionContext, null)) {
                         fut.await();
                     }
                 }
