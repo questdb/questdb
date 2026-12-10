@@ -38,6 +38,14 @@ import static io.questdb.test.cutlass.websocket.QwpIngressWireHarness.*;
  * like the other ingestion paths, not by a fixed 127 bytes.
  */
 public class QwpIngressNameLengthTest extends AbstractCairoTest {
+    // Above the 127-byte default; tests use it for table or column separately
+    // so WAL and partition paths stay under Windows MAX_PATH (259).
+    private static final int LONG_NAME_LENGTH = 140;
+
+    @Test
+    public void testColumnNameLongerThanDefaultLimitAccepted() throws Exception {
+        assertLongNameAccepted("t", "c".repeat(LONG_NAME_LENGTH));
+    }
 
     @Test
     public void testColumnNameOverConfiguredLimitRejected() throws Exception {
@@ -57,27 +65,8 @@ public class QwpIngressNameLengthTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testNamesLongerThanDefaultLimitAccepted() throws Exception {
-        setProperty(PropertyKey.CAIRO_MAX_FILE_NAME_LENGTH, 255);
-        assertMemoryLeak(() -> {
-            // 200 bytes leaves room for the suffixes of the table directory and column files
-            final String table = "t".repeat(200);
-            final String column = "c".repeat(200);
-            try (QwpIngressTestConnection connection = new QwpIngressTestConnection(
-                    engine,
-                    configuration,
-                    RECV_BUFFER_SIZE,
-                    createMaskedFrame(WebSocketOpcode.BINARY, qwpMessage(tableBlockWithColumn(table, 1, column, 2, 1_000_000)))
-            )) {
-                connection.deliverFrames(1);
-                Assert.assertEquals(0, QwpIngressTestConnection.maxCumulativeOkAck(connection.sentFrames()));
-            }
-            drainWalQueue();
-            assertQuery("SELECT v, \"" + column + "\" FROM \"" + table + "\"")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("v\t" + column + "\n1\t2\n");
-        });
+    public void testTableNameLongerThanDefaultLimitAccepted() throws Exception {
+        assertLongNameAccepted("t".repeat(LONG_NAME_LENGTH), "c");
     }
 
     @Test
@@ -95,6 +84,26 @@ public class QwpIngressNameLengthTest extends AbstractCairoTest {
                 Assert.assertTrue(indexOfBinaryFrame(connection.sentFrames(), QwpConstants.STATUS_PARSE_ERROR, 0) >= 0);
             }
             Assert.assertNull(engine.getTableTokenIfExists(table));
+        });
+    }
+
+    private void assertLongNameAccepted(String table, String column) throws Exception {
+        setProperty(PropertyKey.CAIRO_MAX_FILE_NAME_LENGTH, 255);
+        assertMemoryLeak(() -> {
+            try (QwpIngressTestConnection connection = new QwpIngressTestConnection(
+                    engine,
+                    configuration,
+                    RECV_BUFFER_SIZE,
+                    createMaskedFrame(WebSocketOpcode.BINARY, qwpMessage(tableBlockWithColumn(table, 1, column, 2, 1_000_000)))
+            )) {
+                connection.deliverFrames(1);
+                Assert.assertEquals(0, QwpIngressTestConnection.maxCumulativeOkAck(connection.sentFrames()));
+            }
+            drainWalQueue();
+            assertQuery("SELECT v, \"" + column + "\" FROM \"" + table + "\"")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("v\t" + column + "\n1\t2\n");
         });
     }
 }
