@@ -149,6 +149,59 @@ public class QwpReplicatedDurableAckDetachTest extends AbstractQwpBootstrapTest 
     }
 
     @Test
+    public void testRecoveredUnreplicableTableAfterRefusedPipelinedFrameReconnectsAndReplaysWithoutError() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final ControllableReplicatedDurableAckRegistry registry = new ControllableReplicatedDurableAckRegistry(false);
+            final String sfDir = temp.newFolder("sf-recover-pipelined").getAbsolutePath();
+            try (TestServerMain serverMain = startFragmented()) {
+                serverMain.getEngine().setDurableAckRegistry(registry);
+                createTables(serverMain, "rec_a", "rec_b", "rec_c");
+                final String dirA = serverMain.getEngine().verifyTableName("rec_a").getDirName();
+                final String dirB = serverMain.getEngine().verifyTableName("rec_b").getDirName();
+                final String dirC = serverMain.getEngine().verifyTableName("rec_c").getDirName();
+
+                // rec_a is still uploading; rec_b is temporarily unreplicable (ceiling -1).
+                registry.setReplicatedFrontier(dirA, 0L);
+                registry.setCeiling(dirB, -1L);
+                registry.setReplicatedFrontier(dirC, 1L);
+
+                final CompletableFuture<SenderError> errorFut = new CompletableFuture<>();
+                try (QwpWebSocketSender sender = replicatedSender(serverMain, sfDir, "replicated", errorFut::complete)) {
+                    commitRows(sender, "rec_a", 2, 0);
+                    commitRows(sender, "rec_b", 2, 10);
+
+                    final int pollsBefore = registry.getPollCount(dirB);
+                    Assert.assertTrue("server must poll rec_b while rec_a is uploading",
+                            waitFor(() -> errorFut.isDone() || registry.getPollCount(dirB) >= pollsBefore + 3, 10_000));
+                    Assert.assertFalse("SCHEMA_MISMATCH must not fire while rec_a is uploading", errorFut.isDone());
+
+                    // Frame 2 to rec_c arrives while rec_b is unreplicable: refused on the server,
+                    // setting hasUnresolvedSequence() without emitting an error response.
+                    final long fsn2 = publishRows(sender, "rec_c", 3, 20);
+                    final int pollsAfterFrame2 = registry.getPollCount(dirA);
+                    Assert.assertTrue("server must keep polling after refusing frame 2",
+                            waitFor(() -> errorFut.isDone() || registry.getPollCount(dirA) >= pollsAfterFrame2 + 2, 10_000));
+                    Assert.assertFalse("SCHEMA_MISMATCH must not fire while rec_a is uploading", errorFut.isDone());
+
+                    // rec_b recovers (ceiling lifted and upload completes) and rec_a finishes uploading.
+                    // The server must send STATUS_DURABLE_ACK for rec_a and rec_b, close cleanly so the
+                    // client reconnects and replays only rec_c (fsn2), and never emit terminal SCHEMA_MISMATCH.
+                    registry.setCeiling(dirB, Long.MAX_VALUE);
+                    registry.setReplicatedFrontier(dirB, 1L);
+                    registry.setReplicatedFrontier(dirA, 1L);
+
+                    Assert.assertTrue("all frames including replayed fsn2 must trim cleanly after recovery",
+                            sender.awaitAckedFsn(fsn2, 15_000));
+                    Assert.assertFalse("terminal SCHEMA_MISMATCH must never fire after recovery", errorFut.isDone());
+                }
+                assertCount(serverMain, "rec_a", 2);
+                assertCount(serverMain, "rec_b", 2);
+                assertCount(serverMain, "rec_c", 3);
+            }
+        });
+    }
+
+    @Test
     public void testDualTierLocalAndReplicatedDetachWaitsForOtherTableReplicatedAck() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final ControllableReplicatedDurableAckRegistry registry = new ControllableReplicatedDurableAckRegistry(true);

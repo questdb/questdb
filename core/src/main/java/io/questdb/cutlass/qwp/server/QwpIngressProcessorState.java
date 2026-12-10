@@ -317,6 +317,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     // upgrade processor's ack path must not attempt the advance to begin with.
     private boolean uncommittedDeferredRows;
     private boolean isLastResolvedAllReplicableUploaded;
+    private boolean isPipelineBrokenByUnreplicableWork;
     private boolean isUnreplicableErrorSent;
     private long pendingCommitSequence = -1;
     private long unreplicableSequence = -1;
@@ -556,7 +557,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         // result below answers the same question that predicate does.
         final boolean isReplicatedPrimary = DurabilityTier.hasReplicated(durableAckTiers);
         final boolean hasAdditiveLocalStream = isReplicatedPrimary && DurabilityTier.hasLocal(durableAckTiers);
-        if (isReplicatedPrimary && !isUnreplicableErrorSent && !hasUnresolvedSequence()) {
+        if (isReplicatedPrimary && !isUnreplicableErrorSent) {
             unreplicableTableName.clear();
             unreplicableSequence = -1;
         }
@@ -1311,8 +1312,16 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         return unreplicableSequence >= 0;
     }
 
+    public boolean isPipelineBrokenByUnreplicableWork() {
+        return isPipelineBrokenByUnreplicableWork;
+    }
+
     public boolean isUnreplicableErrorSent() {
         return isUnreplicableErrorSent;
+    }
+
+    public void markPipelineBrokenByUnreplicableWork() {
+        isPipelineBrokenByUnreplicableWork = true;
     }
 
     public void markUnreplicableErrorSent() {
@@ -1685,6 +1694,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         unreplicableTableName.clear();
         unreplicableSequence = -1;
         isUnreplicableErrorSent = false;
+        isPipelineBrokenByUnreplicableWork = false;
         isLastResolvedAllReplicableUploaded = false;
         releaseIncarnations();
         // A pooled context must not keep the staging memory.

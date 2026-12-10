@@ -29,12 +29,17 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.OperationFuture;
+import io.questdb.client.cutlass.qwp.client.QwpColumnBatch;
+import io.questdb.client.cutlass.qwp.client.QwpColumnBatchHandler;
+import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
 import io.questdb.cutlass.http.DefaultHttpServerConfiguration;
 import io.questdb.cutlass.http.HttpRequestHandler;
 import io.questdb.cutlass.http.HttpRequestHandlerFactory;
 import io.questdb.cutlass.http.HttpServer;
 import io.questdb.cutlass.http.processors.JsonQueryProcessor;
 import io.questdb.cutlass.pgwire.PGPipelineEntry;
+import io.questdb.cutlass.qwp.protocol.QwpConstants;
+import io.questdb.cutlass.qwp.server.egress.QwpEgressHttpProcessor;
 import io.questdb.griffin.CharacterStore;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
@@ -83,7 +88,7 @@ import static io.questdb.test.tools.TestUtils.assertMemoryLeak;
 /**
  * Verifies the {@link Operation#beforeExecute(SqlExecutionContext)} and
  * {@link Operation#rollbackBeforeExecute()} pre-fence hooks across
- * {@link JsonQueryProcessor}, {@link PGPipelineEntry}, and {@link CairoEngine#execute}:
+ * {@link JsonQueryProcessor}, {@link PGPipelineEntry}, {@link QwpEgressHttpProcessor}, and {@link CairoEngine#execute}:
  * <ul>
  *     <li>{@code beforeExecute} runs BEFORE {@code roleSwitchReadLock} is acquired and BEFORE {@code execute},
  *     while {@code execute} runs WITH {@code roleSwitchReadLock} held.</li>
@@ -527,6 +532,139 @@ public class OperationBeforeExecuteFenceTest extends AbstractTest {
         });
     }
 
+    @Test
+    public void testQwpEgressBeforeExecuteRunsOutsideRoleSwitchFenceAndCleansUp() throws Exception {
+        assertMemoryLeak(() -> {
+            final AtomicBoolean readOnly = new AtomicBoolean(false);
+            final AtomicBoolean failBeforeExecute = new AtomicBoolean(false);
+            final AtomicBoolean flipReadOnlyDuringBefore = new AtomicBoolean(false);
+            final AtomicBoolean throwInRollback = new AtomicBoolean(false);
+            final List<String> events = new ArrayList<>();
+            final AtomicInteger closeCalls = new AtomicInteger();
+            final AtomicReference<CairoEngine> engineRef = new AtomicReference<>();
+
+            final CairoConfiguration cfg = new DefaultTestCairoConfiguration(root);
+            final DefaultHttpServerConfiguration httpConfig = new HttpServerConfigurationBuilder()
+                    .withPort(0)
+                    .build(cfg);
+            final TestWorkerPool workerPool = new TestWorkerPool(1, httpConfig.getMetrics());
+
+            try (
+                    HookedCairoEngine engine = new HookedCairoEngine(
+                            cfg,
+                            readOnly,
+                            delegate -> new RecordingOperation(
+                                    delegate,
+                                    eng -> {
+                                        assertRoleSwitchWriteLockAvailable(eng, true);
+                                        Assert.assertEquals(0, eng.getRoleSwitchReadLockCount());
+                                        events.add("beforeExecute");
+                                        if (flipReadOnlyDuringBefore.get()) {
+                                            readOnly.set(true);
+                                        }
+                                        if (failBeforeExecute.get()) {
+                                            throw CairoException.nonCritical().put("pre-fence egress failure");
+                                        }
+                                    },
+                                    eng -> {
+                                        assertRoleSwitchWriteLockAvailable(eng, false);
+                                        Assert.assertEquals(1, eng.getRoleSwitchReadLockCount());
+                                        events.add("execute");
+                                    },
+                                    () -> {
+                                        final CairoEngine eng = engineRef.get();
+                                        assertRoleSwitchWriteLockAvailable(eng, true);
+                                        Assert.assertEquals(0, eng.getRoleSwitchReadLockCount());
+                                        events.add("rollbackBeforeExecute");
+                                        if (throwInRollback.get()) {
+                                            throw CairoException.nonCritical().put("secondary rollback failure");
+                                        }
+                                    },
+                                    closeCalls
+                            )
+                    );
+                    HttpServer httpServer = new HttpServer(httpConfig, workerPool, PlainSocketFactory.INSTANCE)
+            ) {
+                engineRef.set(engine);
+                httpServer.bind(new HttpRequestHandlerFactory() {
+                    @Override
+                    public ObjHashSet<String> getUrls() {
+                        return httpConfig.getContextPathQWPRead();
+                    }
+
+                    @Override
+                    public HttpRequestHandler newInstance() {
+                        return new QwpEgressHttpProcessor(engine, httpConfig, 1);
+                    }
+                });
+
+                workerPool.start(LOG);
+                try {
+                    final int port = httpServer.getPort();
+                    try (QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=127.0.0.1:" + port + ";")) {
+                        client.connect();
+
+                        // 1. Normal execution: beforeExecute runs outside fence, execute runs inside fence, no rollback.
+                        QwpExecResult ok = sendQwpEgressExec(client, "DROP TABLE IF EXISTS nonexistent_qwp_t");
+                        Assert.assertEquals(ok.errorMessage, QwpConstants.STATUS_OK, ok.status);
+                        Assert.assertEquals(CompiledQuery.DROP, ok.opType);
+                        Assert.assertEquals(List.of("beforeExecute", "execute"), events);
+                        Assert.assertEquals(0, engine.getRoleSwitchReadLockCount());
+                        Assert.assertEquals(1, closeCalls.get());
+
+                        // 2. Throw in beforeExecute: execute and rollback skipped, op freed, lock not held.
+                        events.clear();
+                        failBeforeExecute.set(true);
+                        QwpExecResult err = sendQwpEgressExec(client, "DROP TABLE IF EXISTS nonexistent_qwp_t");
+                        Assert.assertEquals(QwpConstants.STATUS_INTERNAL_ERROR, err.status);
+                        Assert.assertTrue(err.errorMessage, err.errorMessage.contains("pre-fence egress failure"));
+                        Assert.assertEquals(List.of("beforeExecute"), events);
+                        Assert.assertEquals(0, engine.getRoleSwitchReadLockCount());
+                        Assert.assertEquals("Operation must be freed when beforeExecute throws", 2, closeCalls.get());
+                        failBeforeExecute.set(false);
+
+                        // 3. Role flips to read-only during beforeExecute: in-lock re-check refuses without execute(),
+                        //    rollbackBeforeExecute runs outside the role-switch lock, and a throw in rollback does
+                        //    not mask the primary read-only refusal.
+                        events.clear();
+                        flipReadOnlyDuringBefore.set(true);
+                        throwInRollback.set(true);
+                        QwpExecResult flipped = sendQwpEgressExec(client, "DROP TABLE IF EXISTS nonexistent_qwp_t");
+                        Assert.assertEquals(QwpConstants.STATUS_SECURITY_ERROR, flipped.status);
+                        Assert.assertTrue(flipped.errorMessage, flipped.errorMessage.contains("replica access is read-only"));
+                        Assert.assertEquals(List.of("beforeExecute", "rollbackBeforeExecute"), events);
+                        Assert.assertEquals(0, engine.getRoleSwitchReadLockCount());
+                        Assert.assertEquals(3, closeCalls.get());
+                        flipReadOnlyDuringBefore.set(false);
+                        throwInRollback.set(false);
+
+                        // 4. Already read-only: refused before beforeExecute runs; neither execute nor rollback runs,
+                        //    and operation is still freed cleanly.
+                        events.clear();
+                        QwpExecResult refusedDrop = sendQwpEgressExec(client, "DROP TABLE IF EXISTS nonexistent_qwp_t");
+                        Assert.assertEquals(QwpConstants.STATUS_SECURITY_ERROR, refusedDrop.status);
+                        Assert.assertTrue(refusedDrop.errorMessage, refusedDrop.errorMessage.contains("replica access is read-only"));
+                        Assert.assertTrue(events.isEmpty());
+                        Assert.assertEquals(0, engine.getRoleSwitchReadLockCount());
+                        Assert.assertEquals(4, closeCalls.get());
+
+                        // 5. CREATE TABLE on read-only node: refused by ReadOnlyStatementGate without creating the table.
+                        QwpExecResult refusedCreate = sendQwpEgressExec(
+                                client,
+                                "CREATE TABLE qwp_ro_blocked (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL"
+                        );
+                        Assert.assertEquals(QwpConstants.STATUS_SECURITY_ERROR, refusedCreate.status);
+                        Assert.assertTrue(refusedCreate.errorMessage, refusedCreate.errorMessage.contains("replica access is read-only"));
+                        Assert.assertNull(engine.getTableTokenIfExists("qwp_ro_blocked"));
+                        Assert.assertEquals(0, engine.getRoleSwitchReadLockCount());
+                    }
+                } finally {
+                    workerPool.halt();
+                }
+            }
+        });
+    }
+
     private static void assertRoleSwitchWriteLockAvailable(CairoEngine engine, boolean expectedAvailable) {
         final Lock writeLock = engine.getRoleSwitchWriteLock();
         final boolean acquired = writeLock.tryLock();
@@ -561,6 +699,35 @@ public class OperationBeforeExecuteFenceTest extends AbstractTest {
                 new SCSequence(),
                 null
         );
+    }
+
+    private static QwpExecResult sendQwpEgressExec(QwpQueryClient client, String sql) {
+        final byte[] status = {QwpConstants.STATUS_OK};
+        final short[] opType = {-1};
+        final String[] errorMessage = {null};
+        client.execute(sql, new QwpColumnBatchHandler() {
+            @Override
+            public void onBatch(QwpColumnBatch batch) {
+                Assert.fail("unexpected result batch for non-SELECT: " + sql);
+            }
+
+            @Override
+            public void onEnd(long totalRows) {
+                Assert.fail("unexpected onEnd for non-SELECT: " + sql);
+            }
+
+            @Override
+            public void onError(byte errStatus, String message) {
+                status[0] = errStatus;
+                errorMessage[0] = message;
+            }
+
+            @Override
+            public void onExecDone(short type, long rowsAffected) {
+                opType[0] = type;
+            }
+        });
+        return new QwpExecResult(status[0], opType[0], errorMessage[0]);
     }
 
     private static HttpResponse sendHttpExec(int port, String sql) throws Exception {
@@ -625,6 +792,9 @@ public class OperationBeforeExecuteFenceTest extends AbstractTest {
     }
 
     private record HttpResponse(int status, String body) {
+    }
+
+    private record QwpExecResult(byte status, short opType, String errorMessage) {
     }
 
     private static final class RecordingOperation implements Operation {

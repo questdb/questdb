@@ -65,6 +65,7 @@ import io.questdb.cutlass.qwp.websocket.WebSocketFrameParser;
 import io.questdb.cutlass.qwp.websocket.WebSocketFrameWriter;
 import io.questdb.cutlass.qwp.websocket.WebSocketOpcode;
 import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.ReadOnlyStatementGate;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -72,6 +73,7 @@ import io.questdb.griffin.SqlTimeoutException;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.mp.SCSequence;
 import io.questdb.network.Net;
 import io.questdb.network.PeerDisconnectedException;
 import io.questdb.network.PeerIsSlowToReadException;
@@ -94,6 +96,8 @@ import io.questdb.std.datetime.NanosecondClock;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.TestOnly;
+
+import java.util.concurrent.locks.Lock;
 
 /**
  * HTTP request processor for the QWP egress endpoint at {@code /read/v1}.
@@ -1224,6 +1228,46 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         state.endStreaming(selectCache);
     }
 
+    private void executeDdlFenced(
+            SqlExecutionContextImpl sqlCtx,
+            int sqlType,
+            Operation op,
+            SCSequence eventSubSequence
+    ) throws SqlException {
+        if (engine.isReadOnlyMode()
+                && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine)) {
+            throw CairoException.readOnlyAccess();
+        }
+        op.beforeExecute(sqlCtx);
+        boolean executeEntered = false;
+        final OperationFuture fut;
+        try {
+            final Lock lock = engine.getRoleSwitchReadLock();
+            lock.lock();
+            try {
+                if (engine.isReadOnlyMode()
+                        && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine)) {
+                    throw CairoException.readOnlyAccess();
+                }
+                executeEntered = true;
+                fut = op.execute(sqlCtx, eventSubSequence);
+            } finally {
+                lock.unlock();
+            }
+        } finally {
+            if (!executeEntered) {
+                try {
+                    op.rollbackBeforeExecute();
+                } catch (Throwable ignored) {
+                    // Do not mask the primary failure.
+                }
+            }
+        }
+        try (fut) {
+            awaitOperation(fut);
+        }
+    }
+
     private void executeNonSelect(
             HttpConnectionContext context,
             QwpEgressProcessorState state,
@@ -1232,6 +1276,12 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             long requestId
     ) throws Exception {
         final short type = cq.getType();
+        if (engine.isReadOnlyMode()
+                && ReadOnlyStatementGate.isRefusedOnReadOnly(type, cq.getOperation(), engine)) {
+            cq.closeAllButSelect();
+            Misc.free(cq.getOperation());
+            throw CairoException.readOnlyAccess();
+        }
         // rows_affected is an unsigned varint on the wire: a statement without a
         // row count (DDL, parse-time-executed) reports 0, never a negative sentinel.
         long rowsAffected = 0;
@@ -1266,10 +1316,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             case CompiledQuery.CREATE_LIVE_VIEW:
             case CompiledQuery.CREATE_VIEW: {
                 try (Operation op = cq.getOperation()) {
-                    op.beforeExecute(sqlCtx);
-                    try (OperationFuture fut = op.execute(sqlCtx, state.getEventSubSequence())) {
-                        awaitOperation(fut);
-                    }
+                    executeDdlFenced(sqlCtx, type, op, state.getEventSubSequence());
                 }
                 break;
             }

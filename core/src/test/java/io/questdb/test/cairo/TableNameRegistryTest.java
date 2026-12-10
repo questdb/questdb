@@ -26,7 +26,9 @@ package io.questdb.test.cairo;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.CairoTable;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.MetadataCacheReader;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableFlagResolverImpl;
 import io.questdb.cairo.TableNameRegistry;
@@ -1901,6 +1903,107 @@ public class TableNameRegistryTest extends AbstractCairoTest {
                         registry.getTableTokenByTableId(tableId)
                 );
             }
+        });
+    }
+
+    @Test
+    public void testWalRenameRacingWithDropEvictsOldNameFromMetadataCache() throws Exception {
+        assertMemoryLeak(() -> {
+            final TableNameRegistryRW registry = (TableNameRegistryRW) engine.getTableNameRegistry();
+
+            // Case 1: DROP TABLE t2 races during WAL rename I/O before renameToNew(t1, t2).
+            // Bump metadataVersion > 0 on t1 so a stale MetadataCache entry would block
+            // hydration of a recreated t1 (which starts at metadataVersion 0).
+            execute("create table t1 (a int, b int, ts timestamp) timestamp(ts) partition by day wal");
+            execute("alter table t1 add column c int");
+            drainWalQueue();
+
+            final TableToken oldToken1 = engine.verifyTableName("t1");
+            try (MetadataCacheReader metadataRO = engine.getMetadataCache().readLock()) {
+                final CairoTable cached = metadataRO.getTable(oldToken1);
+                Assert.assertNotNull(cached);
+                Assert.assertEquals(oldToken1, cached.getTableToken());
+                Assert.assertTrue(cached.getMetadataVersion() > 0);
+            }
+
+            final TableToken alias1 = registry.addTableAlias("t2", oldToken1);
+            Assert.assertNotNull(alias1);
+            Assert.assertTrue(registry.dropTable(alias1));
+            // Late rename hits the !isLive branch in renameToNew and must evict oldToken1 from MetadataCache.
+            registry.rename(oldToken1, alias1);
+
+            try (MetadataCacheReader metadataRO = engine.getMetadataCache().readLock()) {
+                Assert.assertNull("old token must be evicted from MetadataCache on !isLive rename", metadataRO.getTable(oldToken1));
+                Assert.assertNull("dropped alias must not be present in MetadataCache", metadataRO.getTable(alias1));
+            }
+
+            // Recreate t1 with a different schema at metadataVersion 0; SHOW COLUMNS and SHOW CREATE TABLE
+            // must reflect the recreated table rather than throwing TableReferenceOutOfDateException or
+            // returning stale columns from dropped oldToken1.
+            execute("create table t1 (x string, ts timestamp) timestamp(ts) partition by day wal");
+            final TableToken recreated1 = engine.verifyTableName("t1");
+            Assert.assertNotEquals(oldToken1.getTableId(), recreated1.getTableId());
+            try (MetadataCacheReader metadataRO = engine.getMetadataCache().readLock()) {
+                final CairoTable cached = metadataRO.getTable(recreated1);
+                Assert.assertNotNull(cached);
+                Assert.assertEquals(recreated1, cached.getTableToken());
+            }
+            assertQuery("SHOW COLUMNS FROM t1")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns(
+                            "column\ttype\tindexed\tindexBlockCapacity\tsymbolCached\tsymbolCapacity\tsymbolTableSize\tdesignated\tupsertKey\tindexType\tindexInclude\n" +
+                                    "x\tSTRING\tfalse\t0\tfalse\t0\t0\tfalse\tfalse\t\t\n" +
+                                    "ts\tTIMESTAMP\tfalse\t0\tfalse\t0\t0\ttrue\tfalse\t\t\n"
+                    );
+            assertQuery("SHOW CREATE TABLE t1")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns(
+                            "ddl\n" +
+                                    "CREATE TABLE 't1' ( \n" +
+                                    "\tx STRING,\n" +
+                                    "\tts TIMESTAMP\n" +
+                                    ") timestamp(ts) PARTITION BY DAY;\n"
+                    );
+
+            // Case 2: DROP TABLE + purgeToken both complete before late rename(p1, p2).
+            execute("create table p1 (a int, ts timestamp) timestamp(ts) partition by day wal");
+            execute("alter table p1 add column b long");
+            drainWalQueue();
+
+            final TableToken oldToken2 = engine.verifyTableName("p1");
+            final TableToken alias2 = registry.addTableAlias("p2", oldToken2);
+            Assert.assertNotNull(alias2);
+            Assert.assertTrue(registry.dropTable(alias2));
+            registry.purgeToken(alias2);
+            registry.rename(oldToken2, alias2);
+
+            try (MetadataCacheReader metadataRO = engine.getMetadataCache().readLock()) {
+                Assert.assertNull("purged old token must be evicted from MetadataCache on !isLive rename", metadataRO.getTable(oldToken2));
+            }
+
+            execute("create table p1 (y double, ts timestamp) timestamp(ts) partition by day wal");
+            final TableToken recreated2 = engine.verifyTableName("p1");
+            Assert.assertNotEquals(oldToken2.getTableId(), recreated2.getTableId());
+            assertQuery("SHOW COLUMNS FROM p1")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns(
+                            "column\ttype\tindexed\tindexBlockCapacity\tsymbolCached\tsymbolCapacity\tsymbolTableSize\tdesignated\tupsertKey\tindexType\tindexInclude\n" +
+                                    "y\tDOUBLE\tfalse\t0\tfalse\t0\t0\tfalse\tfalse\t\t\n" +
+                                    "ts\tTIMESTAMP\tfalse\t0\tfalse\t0\t0\ttrue\tfalse\t\t\n"
+                    );
+            assertQuery("SHOW CREATE TABLE p1")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns(
+                            "ddl\n" +
+                                    "CREATE TABLE 'p1' ( \n" +
+                                    "\ty DOUBLE,\n" +
+                                    "\tts TIMESTAMP\n" +
+                                    ") timestamp(ts) PARTITION BY DAY;\n"
+                    );
         });
     }
 

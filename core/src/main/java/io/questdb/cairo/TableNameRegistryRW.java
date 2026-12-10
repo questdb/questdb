@@ -399,43 +399,57 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
         // the map before it is logged in name store file.
         if (tableNameToTableTokenMap.replace(oldToken.getTableName(), oldToken, LOCKED_DROP_TOKEN)) {
             final boolean isLive;
-            synchronized (nameStore) {
-                final ReverseTableMapItem current = dirNameToTableTokenMap.get(newToken.getDirName());
-                if (current != null && !current.isDropped()) {
-                    // Log the change in the name store file.
-                    nameStore.logDropTable(oldToken);
-                    nameStore.logAddTable(newToken);
-                    // Update the reverse map.
-                    dirNameToTableTokenMap.put(newToken.getDirName(), ReverseTableMapItem.of(newToken));
-                    isLive = true;
+            boolean loggedDrop = false;
+            try {
+                synchronized (nameStore) {
+                    final ReverseTableMapItem current = dirNameToTableTokenMap.get(newToken.getDirName());
+                    if (current != null && !current.isDropped()) {
+                        // Log the change in the name store file.
+                        nameStore.logDropTable(oldToken);
+                        loggedDrop = true;
+                        nameStore.logAddTable(newToken);
+                        // Update the reverse map.
+                        dirNameToTableTokenMap.put(newToken.getDirName(), ReverseTableMapItem.of(newToken));
+                        isLive = true;
+                    } else {
+                        // Concurrently dropped or purged via the new alias during WAL rename I/O:
+                        // log DROP for oldToken so tables.d also releases oldToken's logical name on reload
+                        // (dropTable(newToken) only logged DROP for newToken's name), without logging ADD
+                        // or resurrecting dirNameToTableTokenMap / tableIdToTableTokenMap.
+                        nameStore.logDropTable(oldToken);
+                        loggedDrop = true;
+                        isLive = false;
+                    }
+                }
+                if (isLive) {
+                    replaceTableId(oldToken, newToken);
                 } else {
-                    // Concurrently dropped or purged via the new alias during WAL rename I/O:
-                    // log DROP for oldToken so tables.d also releases oldToken's logical name on reload
-                    // (dropTable(newToken) only logged DROP for newToken's name), without logging ADD
-                    // or resurrecting dirNameToTableTokenMap / tableIdToTableTokenMap.
-                    nameStore.logDropTable(oldToken);
-                    isLive = false;
+                    // Ensure no stale entry for this directory survives in tableIdToTableTokenMap.
+                    unindexTableId(newToken);
                 }
-            }
-            if (isLive) {
-                replaceTableId(oldToken, newToken);
-            } else {
-                // Ensure no stale entry for this directory survives in tableIdToTableTokenMap.
-                unindexTableId(newToken);
-            }
 
-            // Release the old name in the map.
-            boolean removed = tableNameToTableTokenMap.remove(oldToken.getTableName(), LOCKED_DROP_TOKEN);
-            assert removed;
-
-            if (isLive) {
+                // Update MetadataCache before releasing LOCKED_DROP_TOKEN on oldToken's name so a
+                // concurrent CREATE TABLE reusing the old name cannot hydrate before oldToken is
+                // renamed or evicted.
                 try (MetadataCacheWriter metadataRW = engine.getMetadataCache().writeLock()) {
-                    // Save the new name in the table dir.
-                    metadataRW.renameTable(oldToken, newToken);
+                    final ReverseTableMapItem current = isLive ? dirNameToTableTokenMap.get(newToken.getDirName()) : null;
+                    if (current != null && !current.isDropped()) {
+                        // Save the new name in the table dir.
+                        metadataRW.renameTable(oldToken, current.getToken());
+                    } else {
+                        metadataRW.dropTable(oldToken);
+                    }
                 }
-                return true;
+                return isLive;
+            } finally {
+                if (loggedDrop) {
+                    // Release the old name in the map.
+                    boolean removed = tableNameToTableTokenMap.remove(oldToken.getTableName(), LOCKED_DROP_TOKEN);
+                    assert removed;
+                } else {
+                    tableNameToTableTokenMap.replace(oldToken.getTableName(), LOCKED_DROP_TOKEN, oldToken);
+                }
             }
-            return false;
         }
         return false;
     }

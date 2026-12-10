@@ -195,6 +195,165 @@ public class QwpIngressDeferredCloseDurableAckTest extends AbstractCairoTest {
     }
 
     /**
+     * Regression test for D7: when a table is temporarily unreplicable while
+     * another table is still uploading, a pipelined frame is refused and sets
+     * {@code hasUnresolvedSequence()}. If the unreplicable table subsequently
+     * recovers and all committed frames upload, the server must send
+     * {@code STATUS_DURABLE_ACK} for all committed frames and close cleanly
+     * with {@code NORMAL_CLOSURE} (retryable disconnect) rather than emitting
+     * terminal {@code STATUS_SCHEMA_MISMATCH} for an already-acknowledged
+     * sequence or leaving the pipeline wedged.
+     */
+    @Test
+    public void testRecoveredUnreplicableTableWithRefusedPipelinedFrameClosesCleanlyWithoutSchemaMismatch() throws Exception {
+        assertMemoryLeak(() -> {
+            final AtomicBoolean readOnly = new AtomicBoolean(false);
+            final AtomicLong frontierA = new AtomicLong(0L);
+            final AtomicLong frontierB = new AtomicLong(-1L);
+            final AtomicLong ceilingB = new AtomicLong(-1L);
+            final HttpFullFatServerConfiguration httpConfig = new DefaultHttpServerConfiguration(configuration);
+
+            execute("create table tab_rec_a (v long, ts timestamp) timestamp(ts) partition by day wal");
+            execute("create table tab_rec_b (v long, ts timestamp) timestamp(ts) partition by day wal");
+            execute("create table tab_rec_c (v long, ts timestamp) timestamp(ts) partition by day wal");
+            final String dirA = engine.verifyTableName("tab_rec_a").getDirName();
+            final String dirB = engine.verifyTableName("tab_rec_b").getDirName();
+
+            try (CairoEngine testEngine = new CairoEngine(new DefaultTestCairoConfiguration(root)) {
+                private final DurableAckRegistry testRegistry = new DurableAckRegistry() {
+                    @Override
+                    public long getLocalDurableSeqTxn(CharSequence tableDirName) {
+                        return -1L;
+                    }
+
+                    @Override
+                    public long getReplicatedDurableCeiling(CharSequence tableDirName) {
+                        return dirB.contentEquals(tableDirName) ? ceilingB.get() : Long.MAX_VALUE;
+                    }
+
+                    @Override
+                    public long getReplicatedDurableSeqTxn(CharSequence tableDirName) {
+                        if (dirA.contentEquals(tableDirName)) {
+                            return frontierA.get();
+                        }
+                        if (dirB.contentEquals(tableDirName)) {
+                            return frontierB.get();
+                        }
+                        return -1L;
+                    }
+
+                    @Override
+                    public boolean isEnabled() {
+                        return true;
+                    }
+
+                    @Override
+                    public boolean isTierSetAvailable(int tiers) {
+                        return !DurabilityTier.hasLocal(tiers);
+                    }
+
+                    @Override
+                    public void onTableDropped(TableToken tableToken) {
+                    }
+                };
+
+                @Override
+                public DurableAckRegistry getDurableAckRegistry() {
+                    return testRegistry;
+                }
+
+                @Override
+                public boolean isReadOnlyMode() {
+                    return readOnly.get();
+                }
+            }) {
+                QwpIngressUpgradeProcessor processor = new QwpIngressUpgradeProcessor(testEngine, httpConfig);
+
+                byte[] frame0 = createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage("tab_rec_a", 10L, 1_000_000L));
+                byte[] frame1 = createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage("tab_rec_b", 20L, 2_000_000L));
+                byte[] frame2 = createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage("tab_rec_c", 30L, 3_000_000L));
+                byte[] ping1 = createMaskedFrame(WebSocketOpcode.PING, new byte[0]);
+                byte[] ping2 = createMaskedFrame(WebSocketOpcode.PING, new byte[0]);
+                byte[] wire = concat(frame0, frame1, ping1, frame2, ping2);
+
+                ShutdownableNetworkFacade nf = new ShutdownableNetworkFacade(wire);
+                NativeSocketBuffers buffers = new NativeSocketBuffers();
+                BlockingRecordingRawSocket rawSocket = buffers.socket;
+                nf.observeSends(rawSocket);
+                try (TestableContext context = new TestableContext(httpConfig, nf, rawSocket, buffers.recvBuffer, RECV_BUFFER_SIZE)) {
+                    QwpIngressProcessorState state = setupState(httpConfig, context, testEngine);
+
+                    // Commit frame0 (tab_rec_a, uploading) and frame1 (tab_rec_b, unreplicable past ceiling -1).
+                    drive(processor, context, nf, frame0.length);
+                    drive(processor, context, nf, frame1.length);
+
+                    // PING observes tab_rec_b unreplicable while tab_rec_a is still uploading.
+                    drive(processor, context, nf, ping1.length);
+                    Assert.assertTrue(state.hasUnreplicablePendingWork());
+                    Assert.assertEquals(1L, state.getUnreplicableSequence());
+                    Assert.assertFalse(state.isUnreplicableErrorSent());
+                    Assert.assertFalse(state.hasUnresolvedSequence());
+
+                    // Frame2 arrives while tab_rec_b is unreplicable: refused, breaking the pipeline.
+                    drive(processor, context, nf, frame2.length);
+                    Assert.assertTrue(state.hasUnresolvedSequence());
+                    Assert.assertTrue(state.isPipelineBrokenByUnreplicableWork());
+                    Assert.assertFalse(state.isUnreplicableErrorSent());
+                    Assert.assertFalse(state.hasSentClose());
+
+                    // tab_rec_b recovers (ceiling lifted) and both tab_rec_a and tab_rec_b finish uploading.
+                    // Inject backpressure on STATUS_DURABLE_ACK to also exercise the resumeSend path.
+                    ceilingB.set(Long.MAX_VALUE);
+                    frontierA.set(1L);
+                    frontierB.set(1L);
+                    rawSocket.throwSlowToReadOnCall = rawSocket.sendCallCount + 1;
+
+                    nf.release(ping2.length);
+                    try {
+                        processor.resumeRecv(context);
+                        Assert.fail("Expected PeerIsSlowToReadException on STATUS_DURABLE_ACK");
+                    } catch (PeerIsSlowToReadException expected) {
+                    }
+                    Assert.assertFalse("unreplicableSequence must be cleared on recovery", state.hasUnreplicablePendingWork());
+                    Assert.assertFalse(state.isUnreplicableErrorSent());
+                    Assert.assertFalse(state.hasSentClose());
+
+                    // Resume drains STATUS_DURABLE_ACK and then emits clean NORMAL_CLOSURE instead of SCHEMA_MISMATCH.
+                    processor.resumeSend(context);
+                    Assert.assertFalse("terminal STATUS_SCHEMA_MISMATCH must never fire after recovery",
+                            state.isUnreplicableErrorSent());
+                    Assert.assertFalse(state.hasUnreplicablePendingWork());
+                    Assert.assertFalse(state.hasPendingDurableWork());
+                    Assert.assertTrue("clean CLOSE must be sent so client reconnects and replays refused frame2",
+                            state.hasSentClose());
+
+                    int durableIdx = indexOfDurableAckFrame(rawSocket.sentFrames);
+                    int closeIdx = indexOfCloseFrame(rawSocket.sentFrames);
+                    Assert.assertTrue("STATUS_DURABLE_ACK must precede CLOSE", durableIdx >= 0 && closeIdx > durableIdx);
+
+                    byte[] closeFrame = rawSocket.sentFrames.getQuick(closeIdx);
+                    int closeCode = ((closeFrame[2] & 0xFF) << 8) | (closeFrame[3] & 0xFF);
+                    Assert.assertEquals(WebSocketCloseCode.NORMAL_CLOSURE, closeCode);
+                    Assert.assertEquals("no frame (such as PONG or SCHEMA_MISMATCH) may follow CLOSE",
+                            closeIdx, rawSocket.sentFrames.size() - 1);
+                    for (int i = 0, n = rawSocket.sentFrames.size(); i < n; i++) {
+                        byte[] f = rawSocket.sentFrames.getQuick(i);
+                        if (f.length >= 3 && (f[0] & 0x0F) == WebSocketOpcode.BINARY) {
+                            Assert.assertNotEquals(
+                                    "STATUS_SCHEMA_MISMATCH must never be emitted on recovery",
+                                    QwpConstants.STATUS_SCHEMA_MISMATCH,
+                                    f[2]
+                            );
+                        }
+                    }
+                } finally {
+                    buffers.close();
+                }
+            }
+        });
+    }
+
+    /**
      * Role-change demote test: when a table has pre-detach work {@code <= E}
      * and post-detach unreplicable work {@code > E}, a deferred role-change
      * close must wait only until {@code frontier >= E} (not stall for the full
