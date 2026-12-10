@@ -52,8 +52,11 @@ import org.junit.Before;
 import org.junit.Test;
 
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -179,42 +182,51 @@ public class QwpBrowserSessionAuthTest extends AbstractBootstrapTest {
     }
 
     @Test
+    public void testSameOriginCredentialUpgradeSkipsServiceAccountCookieHook() throws Exception {
+        // Once armed, the hook refuses every request, as Enterprise's refuses the
+        // qdbServiceAccount cookie of another principal. A credential upgrade from the
+        // server's own origin carries the session cookie like any same-origin browser
+        // request, but authenticates with the credential alone, so the hook never sees it.
+        AtomicBoolean isRefusing = new AtomicBoolean();
+        Bootstrap bootstrap = bootstrapWithCookieHandler(new HttpCookieHandlerImpl() {
+            @Override
+            public boolean processServiceAccountCookie(HttpConnectionContext context, SecurityContext securityContext) {
+                if (isRefusing.get()) {
+                    context.getRejectProcessor().reject(HttpURLConnection.HTTP_FORBIDDEN, "service account cookie refused");
+                    return false;
+                }
+                return true;
+            }
+        });
+
+        assertMemoryLeak(() -> {
+            try (ServerMain questdb = new ServerMain(bootstrap)) {
+                questdb.start();
+                String sessionId = createSession();
+                isRefusing.set(true);
+                String credentialOffer = "Sec-WebSocket-Protocol: " + QwpWireTestFixtures.browserCredentialOffer(
+                        "Basic " + Base64.getEncoder().encodeToString((USER + ':' + PASSWORD).getBytes(StandardCharsets.US_ASCII))
+                ) + "\r\n";
+                for (String path : new String[]{"/write/v4", "/read/v1"}) {
+                    // control: the armed hook refuses the upgrade the session cookie authenticates
+                    String cookieOnly = webSocketUpgrade(path, sessionId);
+                    Assert.assertTrue(cookieOnly, cookieOnly.startsWith("HTTP/1.1 403"));
+                    QwpWireTestFixtures.assertCredentialUpgradeSwitched(webSocketUpgrade(path, sessionId, credentialOffer));
+                }
+            }
+        });
+    }
+
+    @Test
     public void testServiceAccountCookieHookRunsForIngressAndEgress() throws Exception {
         AtomicInteger serviceAccountCookieCalls = new AtomicInteger();
-        Bootstrap bootstrap = new Bootstrap(
-                new PropBootstrapConfiguration() {
-                    @Override
-                    public ServerConfiguration getServerConfiguration(Bootstrap bootstrap) throws Exception {
-                        return new PropServerConfiguration(
-                                bootstrap.getRootDirectory(),
-                                bootstrap.loadProperties(),
-                                getEnv(),
-                                bootstrap.getLog(),
-                                bootstrap.getBuildInformation(),
-                                FilesFacadeImpl.INSTANCE,
-                                bootstrap.getMicrosecondClock(),
-                                (configuration, engine, freeOnExit) -> new FactoryProviderImpl(configuration) {
-                                    private final HttpCookieHandler cookieHandler = new HttpCookieHandlerImpl() {
-                                        @Override
-                                        public boolean processServiceAccountCookie(
-                                                HttpConnectionContext context,
-                                                SecurityContext securityContext
-                                        ) {
-                                            serviceAccountCookieCalls.incrementAndGet();
-                                            return true;
-                                        }
-                                    };
-
-                                    @Override
-                                    public @NotNull HttpCookieHandler getHttpCookieHandler() {
-                                        return cookieHandler;
-                                    }
-                                }
-                        );
-                    }
-                },
-                getServerMainArgs()
-        );
+        Bootstrap bootstrap = bootstrapWithCookieHandler(new HttpCookieHandlerImpl() {
+            @Override
+            public boolean processServiceAccountCookie(HttpConnectionContext context, SecurityContext securityContext) {
+                serviceAccountCookieCalls.incrementAndGet();
+                return true;
+            }
+        });
 
         assertMemoryLeak(() -> {
             try (ServerMain questdb = new ServerMain(bootstrap)) {
@@ -309,6 +321,32 @@ public class QwpBrowserSessionAuthTest extends AbstractBootstrapTest {
         });
     }
 
+    private static Bootstrap bootstrapWithCookieHandler(HttpCookieHandler cookieHandler) {
+        return new Bootstrap(
+                new PropBootstrapConfiguration() {
+                    @Override
+                    public ServerConfiguration getServerConfiguration(Bootstrap bootstrap) throws Exception {
+                        return new PropServerConfiguration(
+                                bootstrap.getRootDirectory(),
+                                bootstrap.loadProperties(),
+                                getEnv(),
+                                bootstrap.getLog(),
+                                bootstrap.getBuildInformation(),
+                                FilesFacadeImpl.INSTANCE,
+                                bootstrap.getMicrosecondClock(),
+                                (configuration, engine, freeOnExit) -> new FactoryProviderImpl(configuration) {
+                                    @Override
+                                    public @NotNull HttpCookieHandler getHttpCookieHandler() {
+                                        return cookieHandler;
+                                    }
+                                }
+                        );
+                    }
+                },
+                getServerMainArgs()
+        );
+    }
+
     private static String createSession() {
         try (HttpClient httpClient = HttpClientFactory.newPlainTextInstance()) {
             HttpClient.ResponseHeaders response = newHttpRequest(
@@ -333,13 +371,17 @@ public class QwpBrowserSessionAuthTest extends AbstractBootstrapTest {
     }
 
     private static String webSocketUpgrade(String path, String sessionId) throws Exception {
+        return webSocketUpgrade(path, sessionId, "");
+    }
+
+    private static String webSocketUpgrade(String path, String sessionId, String extraHeaders) throws Exception {
         try (Socket socket = new Socket("127.0.0.1", HTTP_PORT)) {
             socket.setSoTimeout(5_000);
             String request = QwpWireTestFixtures.browserUpgradeRequest(
                     path,
                     "127.0.0.1:" + HTTP_PORT,
                     "http",
-                    sessionId == null ? "" : "Cookie: " + SESSION_COOKIE_NAME + '=' + sessionId + "\r\n"
+                    extraHeaders + (sessionId == null ? "" : "Cookie: " + SESSION_COOKIE_NAME + '=' + sessionId + "\r\n")
             );
 
             OutputStream out = socket.getOutputStream();

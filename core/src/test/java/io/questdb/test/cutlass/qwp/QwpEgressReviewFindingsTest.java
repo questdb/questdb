@@ -69,7 +69,7 @@ public class QwpEgressReviewFindingsTest {
 
                 try (QwpResultBatchBuffer batch = new QwpResultBatchBuffer();
                      QwpEgressConnSymbolDict dict = new QwpEgressConnSymbolDict()) {
-                    batch.beginBatch(cols, null, dict);
+                    batch.beginBatch(cols, null, dict, false);
                     // Entry length varint boundaries: 1 byte (< 128), 2 bytes (128..16383),
                     // 3 bytes (16384..). Cover all three.
                     String[] entries = {"a", "abc", repeat('x', 127), repeat('y', 128),
@@ -122,7 +122,7 @@ public class QwpEgressReviewFindingsTest {
 
             try (QwpResultBatchBuffer batch = new QwpResultBatchBuffer();
                  QwpEgressConnSymbolDict dict = new QwpEgressConnSymbolDict()) {
-                batch.beginBatch(cols, null, dict);
+                batch.beginBatch(cols, null, dict, false);
                 int rows = batch.getRowCount();
                 int prefix = 1 + QwpVarint.encodedLength(rows); // table_name (0x00) + row_count varint
 
@@ -179,7 +179,7 @@ public class QwpEgressReviewFindingsTest {
             cols.add(def);
             try (QwpResultBatchBuffer batch = new QwpResultBatchBuffer();
                  QwpEgressConnSymbolDict dict = new QwpEgressConnSymbolDict()) {
-                batch.beginBatch(cols, null, dict);
+                batch.beginBatch(cols, null, dict, false);
                 Assert.assertEquals(batch.computeDeltaSize(), batch.currentBatchDeltaWireBytes());
 
                 String[] entries = {"a", "abc", repeat('x', 127), repeat('y', 128),
@@ -263,7 +263,7 @@ public class QwpEgressReviewFindingsTest {
 
                 try (QwpResultBatchBuffer batch = new QwpResultBatchBuffer();
                      QwpEgressConnSymbolDict dict = new QwpEgressConnSymbolDict()) {
-                    batch.beginBatch(cols, null, dict);
+                    batch.beginBatch(cols, null, dict, false);
 
                     Unsafe.setMemory(buf, bufCapacity, (byte) 0);
                     final byte guard = (byte) 0xAB;
@@ -375,7 +375,7 @@ public class QwpEgressReviewFindingsTest {
             }
             try (QwpResultBatchBuffer batch = new QwpResultBatchBuffer();
                  QwpEgressConnSymbolDict dict = new QwpEgressConnSymbolDict()) {
-                batch.beginBatch(cols, null, dict);
+                batch.beginBatch(cols, null, dict, false);
                 int k = batch.findLargestEmittablePrefix(2L, true);
                 Assert.assertEquals("budget too small for empty table block: expect -1", -1, k);
             }
@@ -397,7 +397,7 @@ public class QwpEgressReviewFindingsTest {
             cols.add(def);
             try (QwpResultBatchBuffer batch = new QwpResultBatchBuffer();
                  QwpEgressConnSymbolDict dict = new QwpEgressConnSymbolDict()) {
-                batch.beginBatch(cols, null, dict);
+                batch.beginBatch(cols, null, dict, false);
                 int headerSize = batch.computeTableBlockSize(0, true);
                 Assert.assertTrue("header size positive", headerSize > 0);
                 int k = batch.findLargestEmittablePrefix(headerSize, true);

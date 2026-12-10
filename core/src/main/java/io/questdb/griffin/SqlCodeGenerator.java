@@ -106,6 +106,7 @@ import io.questdb.griffin.engine.functions.cast.CastIPv4ToVarcharFunctionFactory
 import io.questdb.griffin.engine.functions.cast.CastIntToDecimalFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastIntToStrFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastIntToVarcharFunctionFactory;
+import io.questdb.griffin.engine.functions.cast.CastIntervalToIntervalFunction;
 import io.questdb.griffin.engine.functions.cast.CastIntervalToStrFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastLong256ToStrFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastLong256ToVarcharFunctionFactory;
@@ -747,7 +748,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
         if (tagA == INTERVAL || tagB == INTERVAL) {
             if (tagA == INTERVAL && tagB == INTERVAL) {
-                return Math.max(typeA, typeB);
+                return getUnionIntervalType(typeA, typeB);
             }
             if (tagA == INTERVAL && tagB == NULL) {
                 return typeA;
@@ -2013,6 +2014,25 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             return TIMESTAMP_NANO;
         }
         return keyTypeA;
+    }
+
+    /**
+     * Returns the type of a set operation's column whose branches are the INTERVAL types
+     * {@code typeA} and {@code typeB}. Timestamp intervals of different precision widen to
+     * the nanosecond one, as TIMESTAMP does, and generateCastFunctions() converts the bounds
+     * of the microsecond branch. A raw {@code lo:hi} range has no time unit, so it and a
+     * timestamp interval meet as text, which each branch renders in its own type.
+     */
+    private static int getUnionIntervalType(int typeA, int typeB) {
+        if (typeA == typeB) {
+            return typeA;
+        }
+        if (typeA == INTERVAL_RAW || typeB == INTERVAL_RAW) {
+            return STRING;
+        }
+        assert (typeA == INTERVAL_TIMESTAMP_MICRO || typeA == INTERVAL_TIMESTAMP_NANO)
+                && (typeB == INTERVAL_TIMESTAMP_MICRO || typeB == INTERVAL_TIMESTAMP_NANO);
+        return INTERVAL_TIMESTAMP_NANO;
     }
 
     private static @Nullable String getViewName(ExpressionNode viewExpr) {
@@ -5008,7 +5028,13 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         }
                         break;
                     case INTERVAL:
-                        castFunctions.add(IntervalColumn.newInstance(i, toType));
+                        if (fromType == INTERVAL_TIMESTAMP_MICRO && toType == INTERVAL_TIMESTAMP_NANO) {
+                            // getUnionIntervalType() widens a microsecond interval to a nanosecond one
+                            castFunctions.add(new CastIntervalToIntervalFunction(IntervalColumn.newInstance(i, fromType)));
+                        } else {
+                            assert fromType == toType;
+                            castFunctions.add(IntervalColumn.newInstance(i, toType));
+                        }
                         break;
                     case ARRAY:
                         switch (fromTag) {

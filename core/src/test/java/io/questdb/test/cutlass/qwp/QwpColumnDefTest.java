@@ -74,6 +74,16 @@ public class QwpColumnDefTest {
         Assert.assertEquals(QwpConstants.TYPE_CHAR, col.getTypeCode());
     }
 
+    @Test
+    public void testValidateRejectsEgressOnlyTypes() {
+        // Query results carry INTERVAL and NULL columns, but no table can
+        // store either, so ingress refuses them. Ingress sends string values
+        // as VARCHAR, so it refuses the STRING type code too.
+        assertRejected(QwpConstants.TYPE_INTERVAL, "invalid column type code: 0x19");
+        assertRejected(QwpConstants.TYPE_NULL, "invalid column type code: 0x1a");
+        assertRejected(QwpConstants.TYPE_STRING, "invalid column type code: 0x1b");
+    }
+
     @Test(expected = QwpParseException.class)
     public void testValidateRejectsHighBit() throws QwpParseException {
         // The high bit is not a valid part of the type code
@@ -84,10 +94,10 @@ public class QwpColumnDefTest {
 
     @Test(expected = QwpParseException.class)
     public void testValidateRejectsInvalidType() throws QwpParseException {
-        // 0x19 sits just past TYPE_IPv4 (0x18) and is not currently assigned
-        // to any QWP wire type. If a new type lands at 0x19, pick another
+        // 0x1C sits just past TYPE_STRING (0x1B) and is not currently assigned
+        // to any QWP wire type. If a new type lands at 0x1C, pick another
         // unassigned byte to keep this rejection coverage meaningful.
-        QwpColumnDef col = new QwpColumnDef("bad", (byte) 0x19);
+        QwpColumnDef col = new QwpColumnDef("bad", (byte) 0x1C);
         col.validate();
     }
 
@@ -95,5 +105,15 @@ public class QwpColumnDefTest {
     public void testValidateRejectsZeroType() throws QwpParseException {
         QwpColumnDef col = new QwpColumnDef("bad", (byte) 0x00);
         col.validate();
+    }
+
+    private static void assertRejected(byte typeCode, String message) {
+        try {
+            new QwpColumnDef("col", typeCode).validate();
+            Assert.fail("ingress must reject type code " + typeCode);
+        } catch (QwpParseException e) {
+            Assert.assertEquals(QwpParseException.ErrorCode.INVALID_COLUMN_TYPE, e.getErrorCode());
+            Assert.assertEquals(message, e.getFlyweightMessage().toString());
+        }
     }
 }

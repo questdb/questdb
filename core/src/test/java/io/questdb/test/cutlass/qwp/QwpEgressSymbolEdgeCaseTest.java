@@ -168,7 +168,7 @@ public class QwpEgressSymbolEdgeCaseTest extends AbstractQwpBootstrapTest {
 
             try (QwpResultBatchBuffer batch = new QwpResultBatchBuffer();
                  QwpEgressConnSymbolDict dict = new QwpEgressConnSymbolDict()) {
-                batch.beginBatch(cols, symbolTableSource, dict);
+                batch.beginBatch(cols, symbolTableSource, dict, false);
                 batch.appendRow(record);
                 batch.appendRow(record);
                 Assert.assertEquals(2, batch.getRowCount());
@@ -674,7 +674,7 @@ public class QwpEgressSymbolEdgeCaseTest extends AbstractQwpBootstrapTest {
 
             try (QwpResultBatchBuffer batch = new QwpResultBatchBuffer();
                  QwpEgressConnSymbolDict dict = new QwpEgressConnSymbolDict()) {
-                batch.beginBatch(cols, symbolTableSource, dict);
+                batch.beginBatch(cols, symbolTableSource, dict, false);
                 batch.appendRow(record);
                 batch.appendRow(record);
                 Assert.assertEquals(2, batch.getRowCount());
