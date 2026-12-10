@@ -142,10 +142,14 @@ import java.util.regex.Pattern;
  *   <li>the reference axis runs a query's {@link GeneratedQuery#referenceSql()}, an
  *       independent rewrite that must return the same rows, on the primary at JIT-off and
  *       compares it with the pivot. {@code GroupingSetsClause} writes one for every grouping
- *       sets query: the UNION ALL of one plain GROUP BY per grouping set. The axis compares only
- *       when both queries run: the rewrite exists to check the rows grouping sets return, not
- *       which queries they accept. Catches wrong subtotals, a lost or duplicated grouping set and
- *       a wrong GROUPING_ID, which every other axis would reproduce on both of its sides.</li>
+ *       sets query: the UNION ALL of one plain GROUP BY per grouping set. {@code SimpleClause}
+ *       writes one for a query whose WHERE carries an always-true conjunct on
+ *       {@code rnd_double()}: the same query without it, which reads through the parallel filter
+ *       or the scan instead of the serial filter. The axis compares only when both queries run:
+ *       the rewrite exists to check the rows the query returns, not which queries it accepts.
+ *       Catches wrong subtotals, a lost or duplicated grouping set, a wrong GROUPING_ID and the
+ *       wrong tail of a negative LIMIT over the serial filter, which every other axis would
+ *       reproduce on both of its sides.</li>
  *   <li>the spelling axis runs a query's {@link GeneratedQuery#spellingSql()}, the same query
  *       with {@code CASE WHEN x = 1}, {@code extract('day', ts)} and {@code ::TYPE} in place of
  *       {@code CASE x WHEN 1}, {@code extract(day FROM ts)} and {@code cast(x AS TYPE)}, on the
@@ -273,8 +277,8 @@ public class QueryRunner {
     private final TextPlanSink planSink = new TextPlanSink();
     private final boolean primaryHasAnyParquet;
     private final Pattern[] primaryPatterns;
-    // Comparisons the reference axis ran, i.e. queries whose rewrite and pivot both ran.
-    private int referenceAxisRuns;
+    // Comparisons the reference axis ran, i.e. queries whose rewrite and pivot both ran, by the shape of the query.
+    private final int[] referenceAxisRunsByShape = new int[QueryShape.values().length];
     // Comparisons the spelling axis ran in which both spellings ran.
     private int spellingAxisRuns;
     // Worker-thread name prefix of the query pool, used to scope a parallel FILE
@@ -414,11 +418,11 @@ public class QueryRunner {
     }
 
     /**
-     * Comparisons the reference axis ran: queries with a reference rewrite whose pivot and
-     * rewrite both ran to completion.
+     * Comparisons the reference axis ran on queries of the shape: queries with a reference rewrite
+     * whose pivot and rewrite both ran to completion.
      */
-    public int getReferenceAxisRuns() {
-        return referenceAxisRuns;
+    public int getReferenceAxisRuns(QueryShape shape) {
+        return referenceAxisRunsByShape[shape.ordinal()];
     }
 
     /**
@@ -2361,8 +2365,8 @@ public class QueryRunner {
     /**
      * Runs the query's reference rewrite on the primary at JIT-off into {@code rowsG} and
      * reconciles it against the pivot {@code bJ}. Returns null when either side failed: the
-     * rewrite can reject a query that grouping sets accept, or the other way round, and neither
-     * says anything about the rows.
+     * rewrite can reject a query that the original accepts, such as one with grouping sets, or
+     * the other way round, and neither says anything about the rows.
      */
     private Result runReferenceVariant(GeneratedQuery query, Outcome bJ) {
         executionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
@@ -2370,7 +2374,7 @@ public class QueryRunner {
         if (bJ.failure != null || reference.failure != null) {
             return null;
         }
-        referenceAxisRuns++;
+        referenceAxisRunsByShape[query.shape().ordinal()]++;
         return reconcilePair(
                 query.sql(),
                 bJ,
@@ -2378,9 +2382,9 @@ public class QueryRunner {
                 rowsB,
                 rowsG,
                 query.deterministic(),
-                "grouping sets reference divergence",
-                "grouping sets",
-                "union all    "
+                "reference divergence",
+                "query    ",
+                "reference"
         );
     }
 

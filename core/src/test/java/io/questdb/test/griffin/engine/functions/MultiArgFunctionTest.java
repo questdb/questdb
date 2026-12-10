@@ -40,6 +40,18 @@ public class MultiArgFunctionTest {
     private static final Function COLUMN = LongColumn.newInstance(0);
     private static final Function CONST = LongConstant.newInstance(42);
     private static final Function RUNTIME_CONST = new IndexedParameterLinkFunction(0, ColumnType.LONG, 0);
+    // returns another value when evaluated out of sequence, as timestamp_sequence() does
+    private static final Function SEQUENTIAL = new LongFunction() {
+        @Override
+        public long getLong(Record rec) {
+            return 0;
+        }
+
+        @Override
+        public boolean supportsRandomAccess() {
+            return false;
+        }
+    };
 
     @Test
     public void testConstantAndRuntimeConstantFlags() {
@@ -54,10 +66,25 @@ public class MultiArgFunctionTest {
         assertFlags("column, runtime constant", false, false, COLUMN, RUNTIME_CONST);
     }
 
+    @Test
+    public void testSupportsRandomAccessCombinesArgs() {
+        // A function evaluates an argument whenever it is evaluated, so it can be evaluated out of sequence only when
+        // each of its arguments can.
+        assertSupportsRandomAccess("no args", true);
+        assertSupportsRandomAccess("constant, column, runtime constant", true, CONST, COLUMN, RUNTIME_CONST);
+        assertSupportsRandomAccess("sequential", false, SEQUENTIAL);
+        assertSupportsRandomAccess("sequential, constant", false, SEQUENTIAL, CONST);
+        assertSupportsRandomAccess("constant, column, sequential", false, CONST, COLUMN, SEQUENTIAL);
+    }
+
     private static void assertFlags(String description, boolean isConstant, boolean isRuntimeConstant, Function... args) {
         final Function function = new TestMultiArgFunction(new ObjList<>(args));
         Assert.assertEquals(description + ": isConstant", isConstant, function.isConstant());
         Assert.assertEquals(description + ": isRuntimeConstant", isRuntimeConstant, function.isRuntimeConstant());
+    }
+
+    private static void assertSupportsRandomAccess(String description, boolean supportsRandomAccess, Function... args) {
+        Assert.assertEquals(description, supportsRandomAccess, new TestMultiArgFunction(new ObjList<>(args)).supportsRandomAccess());
     }
 
     private static class TestMultiArgFunction extends LongFunction implements MultiArgFunction {

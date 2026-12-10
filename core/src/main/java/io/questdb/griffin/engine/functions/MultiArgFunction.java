@@ -202,6 +202,19 @@ public interface MultiArgFunction extends Function {
         return true;
     }
 
+    // An argument that returns another value when evaluated out of sequence, such as timestamp_sequence(), makes the
+    // function do the same; toTop() resets such an argument along with the others.
+    @Override
+    default boolean supportsRandomAccess() {
+        final ObjList<Function> args = args();
+        for (int i = 0, n = args.size(); i < n; i++) {
+            if (!args.getQuick(i).supportsRandomAccess()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     @Override
     default void toPlan(PlanSink sink) {
         sink.val(getName()).val('(').val(args()).val(')');

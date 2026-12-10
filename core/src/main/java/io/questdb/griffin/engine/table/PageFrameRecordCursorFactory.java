@@ -578,6 +578,12 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
         return supportsRandomAccess;
     }
 
+    // getPageFrameCursor() opens a backward page frame cursor over a backward partition frame cursor for ORDER_DESC
+    @Override
+    public boolean supportsNegativeLimitPageFrame() {
+        return framingSupported;
+    }
+
     @Override
     public boolean supportsPageFrameCursor() {
         return framingSupported;

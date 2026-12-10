@@ -2596,6 +2596,81 @@ public class ExplainPlanTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFilterUnstableLimitPlans() throws Exception {
+        // A WHERE on rnd_double() under a single LIMIT that may be negative takes the LIMIT itself, as the parallel
+        // filter does: the plan shows the limit on the Filter, none for NULL, and the scan in the direction the filter
+        // reads in, backward for the last rows. A WHERE on timestamp_sequence() keeps the Limit over the Filter.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab (l LONG, sym SYMBOL INDEX TYPE POSTING EF INCLUDE (l), ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            final String backward = """
+                    Filter
+                      limit: 3
+                      filter: rnd_double()<0.5
+                        PageFrame
+                            Row backward scan
+                            Frame backward scan on: tab
+                    """;
+            assertQuery("SELECT * FROM tab WHERE rnd_double() < 0.5 LIMIT -3")
+                    .noLeakCheck()
+                    .assertsPlan(backward);
+            bindVariableService.clear();
+            bindVariableService.setLong("lim", -3);
+            assertQuery("SELECT * FROM tab WHERE rnd_double() < 0.5 LIMIT :lim")
+                    .noLeakCheck()
+                    .assertsPlan(backward);
+            bindVariableService.setLong("lim", Numbers.LONG_NULL);
+            assertQuery("SELECT * FROM tab WHERE rnd_double() < 0.5 LIMIT :lim")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Filter
+                              filter: rnd_double()<0.5
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: tab
+                            """);
+            bindVariableService.setLong("lim", 3);
+            assertQuery("SELECT * FROM tab WHERE rnd_double() < 0.5 LIMIT :lim")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Filter
+                              limit: 3
+                              filter: rnd_double()<0.5
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: tab
+                            """);
+            assertQuery("SELECT * FROM tab WHERE sym = 'A' AND rnd_double() < 0.5 LIMIT -3")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Filter
+                              limit: 3
+                              filter: rnd_double()<0.5
+                                CoveringIndex on: sym with: l, ts
+                                  filter: sym='A'
+                            """);
+            assertQuery("SELECT * FROM tab WHERE rnd_double() < 0.5 ORDER BY ts DESC LIMIT -3")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Filter
+                              limit: 3
+                              filter: rnd_double()<0.5
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: tab
+                            """);
+            assertQuery("SELECT * FROM tab WHERE ts = timestamp_sequence(0, 1_000_000) LIMIT -3")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3
+                                Filter filter: ts=timestamp_sequence(0,1000000)
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: tab
+                            """);
+        });
+    }
+
+    @Test
     public void testFiltersOnIndexedSymbolColumns() throws Exception {
         assertMemoryLeak(() -> {
             execute("""

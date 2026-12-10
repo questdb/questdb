@@ -428,7 +428,12 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             }
             long leftArg = leftFunction.getLong(null);
             if (rightFunction == null) {
-                if (leftArg >= 0) {
+                if (leftArg == Numbers.LONG_NULL) {
+                    // A NULL limit is no limit, as LIMIT ALL in PostgreSQL: the bounds of the largest positive limit
+                    // take every row of one read, without counting the rows of the base first.
+                    lo = 0;
+                    hi = RecordCursor.UNBOUNDED_ROW_COUNT;
+                } else if (leftArg >= 0) {
                     lo = 0;
                     hi = leftArg;
                 } else {

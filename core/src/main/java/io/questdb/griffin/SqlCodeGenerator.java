@@ -324,6 +324,7 @@ import io.questdb.griffin.engine.table.ExtraNullColumnCursorFactory;
 import io.questdb.griffin.engine.table.FilterOnExcludedValuesRecordCursorFactory;
 import io.questdb.griffin.engine.table.FilterOnSubQueryRecordCursorFactory;
 import io.questdb.griffin.engine.table.FilterOnValuesRecordCursorFactory;
+import io.questdb.griffin.engine.table.FilteredLimitRecordCursorFactory;
 import io.questdb.griffin.engine.table.FilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.HashJoinGroupByBuildChoiceRecordCursorFactory;
 import io.questdb.griffin.engine.table.HorizonJoinNotKeyedRecordCursorFactory;
@@ -2207,6 +2208,20 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             }
         }
         return false;
+    }
+
+    // A Limit over a serial Filter answers a negative LIMIT by counting the rows the filter passes, rewinding and skipping,
+    // so a filter that evaluates differently on a rewind, such as one on rnd_*() or a clock, would count the rows of one
+    // evaluation of the WHERE and return those of another. FilteredLimitRecordCursorFactory takes the LIMIT of such a
+    // filter itself and reads the tail of the page frames once, from the newest row. That walk needs a base that serves
+    // its page frames backward, which read_parquet() and a multi-key covering scan do not, and a filter whose functions
+    // return the same value for a row whichever rows they evaluated before it. timestamp_sequence() counts its calls, so
+    // it reports supportsRandomAccess() false, and a filter on it keeps the Limit, whose rewind resets the count.
+    private static boolean isNegativeLimitTailReadable(RecordCursorFactory base, Function filter) {
+        return !filter.isStableWithinCursor()
+                && filter.supportsRandomAccess()
+                && base.supportsPageFrameCursor()
+                && base.supportsNegativeLimitPageFrame();
     }
 
     // Whether a lax copy sits between the factory and the stream GROUP BY that a rewind of its cursor reruns; a stream
@@ -6133,6 +6148,21 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 return asyncFilterFactory;
             }
             isRowIdScanCopyRequired = isRowIdScanCopyRequired(factory, filter, model);
+            if (!isRowIdScanCopyRequired && isNegativeLimitTailReadable(factory, filter)) {
+                limitLoFunction = getLimitLoFunctionOnly(model, executionContext);
+                if (limitLoFunction != null && mayBeNegativeLimit(limitLoFunction, executionContext)) {
+                    final FilteredLimitRecordCursorFactory limitedFilter = new FilteredLimitRecordCursorFactory(
+                            configuration,
+                            factory,
+                            filter,
+                            limitLoFunction
+                    );
+                    limitLoFunction = null;
+                    return limitedFilter;
+                }
+                // generateLimit() applies the LIMIT above the Filter
+                limitLoFunction = Misc.free(limitLoFunction);
+            }
             serialFilter = new FilteredRecordCursorFactory(factory, filter);
         } catch (Throwable e) {
             // Non-null when a construction step or an async factory constructor threw. Both async
@@ -17032,6 +17062,24 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 return new FilteredRecordCursorFactory(coveringFactory, filter);
             }
             isRowIdScanCopyRequired = isRowIdScanCopyRequired(coveringFactory, filter, model);
+            // as in generateFilter0(); the covering scan reads in the order of the query only without a sort above it
+            if (!isRowIdScanCopyRequired
+                    && coveringScanOrderMatchesQuery(model)
+                    && isNegativeLimitTailReadable(coveringFactory, filter)) {
+                limitLoFunction = getLimitLoFunctionOnly(model, executionContext);
+                if (limitLoFunction != null && mayBeNegativeLimit(limitLoFunction, executionContext)) {
+                    final FilteredLimitRecordCursorFactory limitedFilter = new FilteredLimitRecordCursorFactory(
+                            configuration,
+                            coveringFactory,
+                            filter,
+                            limitLoFunction
+                    );
+                    limitLoFunction = null;
+                    return limitedFilter;
+                }
+                // generateLimit() applies the LIMIT above the Filter
+                limitLoFunction = Misc.free(limitLoFunction);
+            }
             serialFilter = new FilteredRecordCursorFactory(coveringFactory, filter);
         } catch (Throwable th) {
             // The factory constructors do not free their inputs on failure, and the

@@ -32,14 +32,20 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.TextPlanSink;
 import io.questdb.std.Chars;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class LimitTest extends AbstractCairoTest {
     private static final String createTableDdl = "create table y as (" +
@@ -1155,6 +1161,54 @@ public class LimitTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNullLimitOverStreamGroupByRunsOnce() throws Exception {
+        // A NULL LIMIT is no limit, so it reads the SAMPLE BY under it once, as the same query without the LIMIT does;
+        // counting the rows first ran the SAMPLE BY, and the WHERE under it, twice. While the cursor reads, the clock
+        // starts past the newest row and moves 1 ms per read, so every row passes the WHERE.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(10_000)) TIMESTAMP(ts) PARTITION BY HOUR");
+            final AtomicLong clockReads = new AtomicLong();
+            final AtomicBoolean isTicking = new AtomicBoolean();
+            testMicrosClock = () -> isTicking.get() ? 10_000_000_000L + clockReads.getAndIncrement() * 1_000L : defaultMicrosecondClock.getTicks();
+            try (SqlExecutionContextImpl context = TestUtils.createSqlExecutionCtx(engine, 1)) {
+                final String sampleBy = "SELECT ts, count() c FROM t WHERE ts <= systimestamp() SAMPLE BY 1h ALIGN TO FIRST OBSERVATION";
+                final String expected = """
+                        ts\tc
+                        1970-01-01T00:00:00.000000Z\t3600
+                        1970-01-01T01:00:00.000000Z\t3600
+                        1970-01-01T02:00:00.000000Z\t2800
+                        """;
+                final long[] reads = new long[2];
+                final String[] queries = {sampleBy, sampleBy + " LIMIT null::long"};
+                for (int i = 0; i < queries.length; i++) {
+                    try (RecordCursorFactory factory = select(queries[i], context)) {
+                        if (i == 1) {
+                            final TextPlanSink planSink = new TextPlanSink();
+                            planSink.of(factory, context);
+                            TestUtils.assertEquals("Limit value: nullL", planSink.getLine(1));
+                            TestUtils.assertEquals("    Sample By", planSink.getLine(2));
+                        }
+                        try (RecordCursor cursor = factory.getCursor(context)) {
+                            clockReads.set(0);
+                            isTicking.set(true);
+                            try {
+                                TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, sink);
+                            } finally {
+                                isTicking.set(false);
+                            }
+                            reads[i] = clockReads.get();
+                        }
+                    }
+                }
+                Assert.assertTrue("every row reads the clock", reads[0] >= 10_000);
+                Assert.assertEquals(reads[0], reads[1]);
+            } finally {
+                testMicrosClock = defaultMicrosecondClock;
+            }
+        });
+    }
+
+    @Test
     public void testOrderByTimestampDescWithWhereAndLimit() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE trades (id LONG, price DOUBLE, timestamp TIMESTAMP) timestamp(timestamp);");
@@ -1370,6 +1424,75 @@ public class LimitTest extends AbstractCairoTest {
                             599992\t2023-04-06T00:09:59.992000Z
                             599991\t2023-04-06T00:09:59.991000Z
                             """);
+        });
+    }
+
+    @Test
+    public void testSingleNullLimitReadsEveryRowOnce() throws Exception {
+        // A single NULL LIMIT is no limit, as LIMIT ALL in PostgreSQL: it returns every row of one read of its base, and
+        // its size is the size of its base, unknown over a filter, a GROUP BY, a SAMPLE BY, a join and a UNION.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(10_000)) TIMESTAMP(ts) PARTITION BY HOUR");
+            final StringSink everyX = new StringSink();
+            final StringSink everyJoinedX = new StringSink();
+            everyX.put("x\n");
+            everyJoinedX.put("x\tx1\n");
+            for (int x = 1; x <= 10_000; x++) {
+                everyX.put(x).put('\n');
+                everyJoinedX.put(x).put('\t').put(x).put('\n');
+            }
+            assertQuery("SELECT x FROM t WHERE rnd_double() < 2 LIMIT null::LONG")
+                    .noLeakCheck()
+                    .withPlanContaining("Limit value: nullL", "Filter filter: rnd_double()<2")
+                    .returns(everyX);
+            assertQuery("SELECT ts, count() c FROM t SAMPLE BY 1h LIMIT null::LONG")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .withPlanContaining("Limit value: nullL", "Async Stream Group By")
+                    .returns("""
+                            ts\tc
+                            1970-01-01T00:00:00.000000Z\t3600
+                            1970-01-01T01:00:00.000000Z\t3600
+                            1970-01-01T02:00:00.000000Z\t2800
+                            """);
+            assertQuery("SELECT a.x, b.x FROM t a JOIN t b ON a.x = b.x LIMIT null::LONG")
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .withPlanContaining("Limit value: nullL")
+                    .returns(everyJoinedX);
+            assertQuery("SELECT * FROM (SELECT x FROM t WHERE x <= 3 UNION SELECT x FROM t WHERE x >= 9_998) LIMIT null::LONG")
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .withPlanContaining("Limit value: nullL", "Union")
+                    .returns("x\n1\n2\n3\n9998\n9999\n10000\n");
+            // a GROUP BY returns its keys in no defined order, so the rows go through an ORDER BY and the size is read
+            // off the LIMIT itself
+            assertQuery("SELECT * FROM (SELECT x % 10 k, count() c FROM t GROUP BY k LIMIT null::LONG) ORDER BY k")
+                    .noLeakCheck()
+                    .returns("k\tc\n0\t1000\n1\t1000\n2\t1000\n3\t1000\n4\t1000\n5\t1000\n6\t1000\n7\t1000\n8\t1000\n9\t1000\n");
+            assertUnknownSizeRowCount("SELECT x % 10 k, count() c FROM t GROUP BY k LIMIT null::LONG", 10);
+            // a base of known size gives its size
+            assertQuery("SELECT x FROM t LIMIT null::LONG")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Limit value: nullL")
+                    .returns(everyX);
+
+            // every spelling of NULL, over a filter whose size is unknown
+            final String filter = "SELECT x FROM long_sequence(100) WHERE x > 0 LIMIT ";
+            for (String limit : new String[]{"null::LONG", "null::INT", "cast(null AS LONG)", "1 + null::LONG"}) {
+                assertUnknownSizeRowCount(filter + limit, 100);
+            }
+            bindVariableService.clear();
+            // the compiler defines $1 as a LONG without a value
+            assertUnknownSizeRowCount(filter + "$1", 100);
+            bindVariableService.clear();
+            bindVariableService.setLong("lim", Numbers.LONG_NULL);
+            assertUnknownSizeRowCount(filter + ":lim", 100);
+            bindVariableService.clear();
+            bindVariableService.setInt("lim", Numbers.INT_NULL);
+            assertUnknownSizeRowCount(filter + ":lim", 100);
         });
     }
 
@@ -2031,6 +2154,23 @@ public class LimitTest extends AbstractCairoTest {
         );
         setProperty(PropertyKey.CAIRO_SQL_ORDER_BY_SORT_ENABLED, "false");
         assertion.run("SELECT id FROM tango ORDER BY id DESC LIMIT ", "Sort light lo: ", "id\n10\n9\n8\n");
+    }
+
+    // Reads every row of the query, which must report an unknown size before and after the read.
+    private void assertUnknownSizeRowCount(String query, long expected) throws SqlException {
+        try (final RecordCursorFactory factory = select(query)) {
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                Assert.assertEquals(query, -1, cursor.size());
+                long count = 0;
+                while (cursor.hasNext()) {
+                    count++;
+                }
+                Assert.assertEquals(query, expected, count);
+                Assert.assertEquals(query, -1, cursor.size());
+                cursor.toTop();
+                Assert.assertEquals(query, -1, cursor.size());
+            }
+        }
     }
 
     private void assertRowCount(String query, long expected) throws SqlException {
