@@ -10198,6 +10198,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         if (recordCursorFactory.followedOrderByAdvice() && !isRowIdSortRequired) {
             return recordCursorFactory;
         }
+        // A limited sort factory takes over the LIMIT functions, and the code that builds it nulls
+        // these locals; every other plan leaves them unused, and the finally block frees them.
+        Function loFunc = null;
+        Function hiFunc = null;
         try {
             final LowerCaseCharSequenceIntHashMap orderByColumnNameToIndexMap = model.getOrderHash();
             final ObjList<CharSequence> orderByColumnNames = orderByColumnNameToIndexMap.keys();
@@ -10274,8 +10278,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     orderedMetadata = GenericRecordMetadata.copyOfSansTimestamp(metadata);
                     orderedMetadata.setTimestampIndex(orderedByTimestampIndex);
                 }
-                final Function loFunc = getLoFunction(model, executionContext);
-                final Function hiFunc = getHiFunction(model, executionContext);
+                loFunc = getLoFunction(model, executionContext);
+                hiFunc = getHiFunction(model, executionContext);
                 final boolean isEncodedSortSupported = configuration.isSqlOrderBySortEnabled()
                         && SortKeyEncoder.isSupported(metadata, listColumnFilterA);
 
@@ -10365,8 +10369,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         }
 
                         final int baseCursorTimestampIndex = preSortedByTs ? timestampIndex : -1;
+                        final RecordCursorFactory limitedSort;
                         if (isEncodedSortSupported) {
-                            return new EncodedSortLimitedLightRecordCursorFactory(
+                            limitedSort = new EncodedSortLimitedLightRecordCursorFactory(
                                     configuration,
                                     orderedMetadata,
                                     recordCursorFactory,
@@ -10378,18 +10383,22 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     null,
                                     configuration.getSqlSortValueMaxBytes()
                             );
+                        } else {
+                            limitedSort = new LimitedSizeSortedLightRecordCursorFactory(
+                                    configuration,
+                                    orderedMetadata,
+                                    recordCursorFactory,
+                                    recordComparatorCompiler.newInstance(metadata, listColumnFilterA),
+                                    loFunc,
+                                    hiFunc,
+                                    getLimitPosition(model),
+                                    listColumnFilterA.copy(),
+                                    baseCursorTimestampIndex
+                            );
                         }
-                        return new LimitedSizeSortedLightRecordCursorFactory(
-                                configuration,
-                                orderedMetadata,
-                                recordCursorFactory,
-                                recordComparatorCompiler.newInstance(metadata, listColumnFilterA),
-                                loFunc,
-                                hiFunc,
-                                getLimitPosition(model),
-                                listColumnFilterA.copy(),
-                                baseCursorTimestampIndex
-                        );
+                        loFunc = null;
+                        hiFunc = null;
+                        return limitedSort;
                     } else {
                         if (isEncodedSortSupported) {
                             return new EncodedSortLightRecordCursorFactory(
@@ -10465,7 +10474,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 if (isEncodedSortSupported) {
                     if (canSortAndLimitBeOptimized(model, executionContext, loFunc, hiFunc)) {
                         // copies only the rows that can enter the LIMIT window
-                        return new EncodedSortLimitedLightRecordCursorFactory(
+                        final RecordCursorFactory limitedSort = new EncodedSortLimitedLightRecordCursorFactory(
                                 configuration,
                                 orderedMetadata,
                                 recordCursorFactory,
@@ -10479,6 +10488,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 RecordSinkFactory.getInstance(configuration, asm, orderedMetadata, entityColumnFilter),
                                 sortValueMaxBytes(recordCursorFactory)
                         );
+                        loFunc = null;
+                        hiFunc = null;
+                        return limitedSort;
                     }
                     return new EncodedSortRecordCursorFactory(
                             configuration,
@@ -10519,6 +10531,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             // ownership before throwing; Misc.free is null-safe.
             Misc.free(recordCursorFactory);
             throw e;
+        } finally {
+            Misc.free(loFunc);
+            Misc.free(hiFunc);
         }
     }
 
@@ -16042,9 +16057,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 }
             }
 
-            // A non-thread-safe residual needs per-worker filter clones. Without a covering delegate
-            // the adaptive factory cannot expose page frames, so an outer filter would run serially.
-            // Return to the ordinary scan path, which already compiles and owns those worker clones.
+            // A residual that workers cannot share, such as a comparison, LIKE or regex over a STRING,
+            // VARCHAR, SYMBOL or CHAR value, takes the ordinary scan path, which compiles a filter per
+            // worker. Without a covering delegate the adaptive factory loses to that path on common
+            // shapes: its index route runs these costly residuals on one thread, and under
+            // ORDER BY ts DESC LIMIT a parallel top-K steals the filter and reads the whole table, where
+            // the ordinary path reads backward and stops. On 20M rows with 4 and 16 workers, the adaptive
+            // factory ran 2-3x slower for a regex residual on a pattern matching 2% of the rows, and 2-6x
+            // slower for ORDER BY ts DESC LIMIT 10, a gap that grows with the table. The price is the
+            // index route for very selective patterns: on 0.01% of the rows it ran 14-78x faster.
             if (coveringDelegate == null && executionContext.isParallelFilterEnabled() && !preparedFilter.isThreadSafe()) {
                 Misc.free(indexDelegate);
                 Misc.free(patternFilter);
@@ -16073,9 +16094,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             // Instead, filter the scan delegate here and let the adaptive factory filter the index route
             // itself, so the per-open estimate picks between a serial index plan and a parallel scan plan.
             // Both routes evaluate the very same filter instance, so they cannot diverge on a re-bound
-            // bind variable, and exactly one owner (the async factory) closes it.
+            // bind variable, and exactly one owner (the async factory) closes it. The workers share that
+            // instance too, which the return above for an unshareable residual makes safe.
             boolean isSelfFiltering = false;
-            if (coveringDelegate == null && executionContext.isParallelFilterEnabled() && preparedFilter.isThreadSafe()) {
+            if (coveringDelegate == null && executionContext.isParallelFilterEnabled()) {
+                assert preparedFilter.isThreadSafe();
                 final IntHashSet filterUsedColumnIndexes = new IntHashSet();
                 collectColumnIndexes(sqlNodeStack, queryMeta, intrinsicModel.filter, filterUsedColumnIndexes);
                 // Until this constructor returns, patternFilter and the unwrapped scanDelegate are both

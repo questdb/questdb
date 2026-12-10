@@ -25,10 +25,10 @@
 package io.questdb.test.cairo.lv;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewState;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
@@ -75,19 +75,19 @@ public class LiveViewSeedRederiveRefusalTest extends AbstractLiveViewTxTest {
             2026-01-01T09:00:00.000000Z\tacct-1\t1.0\t1
             2026-01-01T09:10:00.000000Z\tacct-2\t2.0\t1
             """;
-    private static final LogCapture capture = new LogCapture();
+    private static final LiveViewEventRecorder events = new LiveViewEventRecorder();
     private final LiveViewBaseAmountOpenFault fault = new LiveViewBaseAmountOpenFault();
 
     @Before
     public void setUpSeedRederiveRefusal() {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
         setCurrentMicros(0);
-        capture.start();
+        events.start();
     }
 
     @After
     public void tearDownSeedRederiveRefusal() {
-        capture.stop();
+        events.stop();
         setCurrentMicros(-1);
     }
 
@@ -174,7 +174,7 @@ public class LiveViewSeedRederiveRefusalTest extends AbstractLiveViewTxTest {
                 assertInvalidatedNotRederived(instance, isRederiveStarted, 3);
                 final long elapsedUs = 2 * (extraMicrosPerPass + CLOCK_ADVANCE_MICROS);
                 Assert.assertTrue(elapsedUs >= 1_000_000);
-                Assert.assertEquals(1, capture.countOccurrences(BUDGET_EXHAUSTED_LINE + ", retryCount=3, elapsedUs=" + elapsedUs + ','));
+                Assert.assertEquals(1, events.count(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED, BUDGET_EXHAUSTED_LINE + ", retryCount=3, elapsedUs=" + elapsedUs + ','));
                 assertViewRowCount(0);
                 assertStaysInvalidOnceTheFileOpens(job, instance);
                 assertViewRowCount(0);
@@ -206,10 +206,9 @@ public class LiveViewSeedRederiveRefusalTest extends AbstractLiveViewTxTest {
             assertNoRefreshFaults("lv");
             assertViewMatchesRecompute();
             assertViewRowCount(5);
-            capture.drain();
-            Assert.assertEquals(1, capture.countOccurrences("live view seed sweep completed [view=lv"));
-            capture.assertNotLogged("live view refresh budget exhausted");
-            capture.assertNotLogged("live view re-derived from the applied base after base WAL loss");
+            Assert.assertEquals(1, events.count(LiveViewEvent.SEED_SWEEP_COMPLETED, "[view=lv"));
+            events.assertNotLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_SEED_RESUME, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_REFUSED_RESTORE, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_FAILED_RESTORE);
+            events.assertNotLogged(LiveViewEvent.REDERIVED_AFTER_WAL_LOSS, LiveViewEvent.REDERIVED_AFTER_WAL_LOSS_AND_METADATA_CHANGE);
             shutdown();
             engine.buildViewGraphs();
             assertLiveViewsRow("lv\tactive\t\n");
@@ -230,7 +229,7 @@ public class LiveViewSeedRederiveRefusalTest extends AbstractLiveViewTxTest {
                 final AtomicBoolean isRederiveStarted = recordTheRederive(job);
                 spendTheFlushRetryBudget(job, instance, isRederiveStarted, 0);
                 assertInvalidatedNotRederived(instance, isRederiveStarted, 5);
-                Assert.assertEquals(5, capture.countOccurrences("live view mid-seed refresh failure, sweep will resume [view=lv"));
+                Assert.assertEquals(5, events.count(LiveViewEvent.MID_SEED_REFRESH_FAILURE, "[view=lv"));
                 Assert.assertFalse("the last failed turn re-armed the sweep's resume", instance.isSeedResumeAttempted());
                 assertViewRowCount(0);
                 assertStaysInvalidOnceTheFileOpens(job, instance);
@@ -307,13 +306,12 @@ public class LiveViewSeedRederiveRefusalTest extends AbstractLiveViewTxTest {
         Assert.assertEquals(LiveViewState.SEED_STATE_SEEDING, instance.getStateReader().getSeedState());
         Assert.assertEquals(retryCount, instance.getFlushRetryCount());
         Assert.assertNull("the invalidation releases the sweep's base snapshot", instance.getSeedBaseReader());
-        capture.drain();
-        Assert.assertEquals(retryCount - 1, capture.countOccurrences("live view refresh failed [view=lv"));
-        Assert.assertEquals(1, capture.countOccurrences(BUDGET_EXHAUSTED_LINE));
-        capture.assertNotLogged("live view re-derived from the applied base after base WAL loss");
-        capture.assertNotLogged("live view could not re-derive from the applied base");
-        capture.assertNotLogged("live view rebuild from the applied base refused");
-        capture.assertNotLogged("live view seed sweep completed");
+        Assert.assertEquals(retryCount - 1, events.count(LiveViewEvent.REFRESH_FAILED, "[view=lv"));
+        Assert.assertEquals(1, events.count(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED, BUDGET_EXHAUSTED_LINE));
+        events.assertNotLogged(LiveViewEvent.REDERIVED_AFTER_WAL_LOSS, LiveViewEvent.REDERIVED_AFTER_WAL_LOSS_AND_METADATA_CHANGE);
+        events.assertNotLogged(LiveViewEvent.REDERIVE_FAILED);
+        events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
+        events.assertNotLogged(LiveViewEvent.SEED_SWEEP_COMPLETED);
     }
 
     // Drives one pass at a time, each moving the clock extraMicrosPerPass further than a pass does, until
@@ -369,9 +367,8 @@ public class LiveViewSeedRederiveRefusalTest extends AbstractLiveViewTxTest {
         Assert.assertTrue(instance.isInvalid());
         TestUtils.assertEquals(BUDGET_EXHAUSTED_REASON, instance.getInvalidationReason());
         Assert.assertEquals(LiveViewState.SEED_STATE_SEEDING, instance.getStateReader().getSeedState());
-        capture.drain();
-        capture.assertNotLogged("live view seed sweep completed");
-        capture.assertNotLogged("could not write live view seed checkpoint");
+        events.assertNotLogged(LiveViewEvent.SEED_SWEEP_COMPLETED);
+        events.assertNotLogged(LiveViewEvent.SEED_CHECKPOINT_WRITE_FAILED);
     }
 
     private void assertViewRowCount(long count) throws Exception {

@@ -541,7 +541,8 @@ public class ReplaceCommitIdenticalDataTest extends AbstractCairoTest {
         );
         TestUtils.assertEquals(context, expectedRows, printRows(table));
 
-        capture.drain();
+        // A logging worker blocked on stdout can hold records back for seconds, past the default drain deadline.
+        capture.drain(LogCapture.STOP_DRAIN_TIMEOUT_MS);
         final StringSink tableSink = new StringSink();
         engine.verifyTableName(table).toSink(tableSink);
         for (int i = 0; i < scenario.dayCount; i++) {
