@@ -51,17 +51,6 @@ public interface PartitionDeltaWriter extends QuietCloseable {
     }
 
     /**
-     * Returns the committed sequence transaction up to which the partition's catalog acknowledges a replay, or -1
-     * when it acknowledges none. A catalog runs ahead of the table after a crash between its publication and the
-     * table commit, or after an adaptive restart rewound the table to a save point. It rolls back to the table at
-     * its next publication and takes the replay again, but no lower than its base, or than the end of a compaction
-     * output an earlier version wrote across a save point: it acknowledges those transactions.
-     */
-    default long getWalAcknowledgedSeqTxn(TableWriter writer, int partitionIndex) {
-        return -1;
-    }
-
-    /**
      * Builds the complete catalog before the table commits has_delta, discarding whatever an earlier setup left in
      * the partition.
      */
@@ -125,8 +114,11 @@ public interface PartitionDeltaWriter extends QuietCloseable {
      * @param rowTxnOffsetsAddr 0 for one transaction, else each slice row's transaction as a 4-byte offset
      *                          from {@code firstSeqTxn}, starting with row {@code srcOooLo}'s; only accessed
      *                          during this call
+     * @return {@code -1} when published or already committed, or the catalog's committed sequence transaction
+     * ({@code >= 0}) when a replayed multi-transaction block straddles an un-rollbackable committed boundary
+     * and must be retried one transaction at a time through that sequence transaction
      */
-    void writeCommit(
+    long writeCommit(
             TableWriter writer,
             long partitionTimestamp,
             long partitionNameTxn,

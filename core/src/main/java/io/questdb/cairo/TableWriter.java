@@ -497,8 +497,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     private final Uuid uuid = new Uuid();
     private final LowerCaseCharSequenceIntHashMap validationMap = new LowerCaseCharSequenceIntHashMap();
     private final WalBlockBudgetImpl walBlockBudget = new WalBlockBudgetImpl();
-    // The delta-active partitions whose catalogs a block's formation has asked for their committed seqTxn.
-    private final IntHashSet walBlockQueriedDeltaPartitions = new IntHashSet();
     // Each row's transaction as its offset from the block's first, indexed relative to the block's O3 rowLo;
     // recorded only while a block that may write a delta-active partition applies.
     private final DirectIntList walBlockRowTxnOffsets = new DirectIntList(0, MemoryTag.NATIVE_O3);
@@ -506,6 +504,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     private ObjList<? extends MemoryA> activeColumns;
     private ObjList<Runnable> activeNullSetters;
     private ColumnVersionReader attachColumnVersionReader;
+    // Set when a replayed Delta block straddles an un-rollbackable catalog boundary; apply 1-by-1 until passed.
+    private long deltaReplaySingleTxnUntilSeqTxn = -1;
     // The commit mode this writer applies under: the instance's cairo.commit.mode, except that a table of an
     // ADAPTIVE instance applies under SYNC until its enrolment baseline is published. Every adaptive decision on
     // the lifecycle path reads this field. Structural flushes use getFlushCommitMode(), which resolves the live role.
@@ -2314,7 +2314,38 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     committed = blockSize > 0;
                     seqTxn += blockSize - 1;
                 } catch (CairoException e) {
-                    if (e.isBlockApplyError()) {
+                    if (e.isDeltaBlockReplayError()) {
+                        // Clear walApplySeqTxn before rollback(), which drains the command queue.
+                        walApplySeqTxn = -1;
+                        if (o3InError || inTransaction()) {
+                            rollback();
+                            txWriter.beginPartitionSizeUpdate();
+                            // rollback() uses thread-local Path, which may alias walPath; restore it for seqTxn.
+                            walPath.of(configuration.getDbRoot())
+                                    .concat(tableToken)
+                                    .slash().putAscii(WalUtils.WAL_NAME_BASE).put(walTxnDetails.getWalId(seqTxn))
+                                    .slash().put(walTxnDetails.getSegmentId(seqTxn));
+                        }
+                        physicallyWrittenRowsSinceLastCommit.reset();
+                        o3MergeCopiedRows.reset();
+                        o3MergeTouchedRows.reset();
+                        o3RewriteCopiedRows.reset();
+                        o3RewriteTouchedRows.reset();
+                        dedupRowsRemovedSinceLastCommit.reset();
+                        hasTtlEvictedPartitionsSinceLastCommit = false;
+                        walRowsProcessed = 0;
+                        isBlockCutByRowLimit = false;
+                        bufferClusterTxnRanges(seqTxn, 1);
+                        pressureControl.updateInflightTxnBlockLength(
+                                1,
+                                Math.max(1, walTxnDetails.getSegmentRowHi(seqTxn) - walTxnDetails.getSegmentRowLo(seqTxn))
+                        );
+                        LOG.info().$("delta replay straddled committed catalog, applying 1 by 1 [table=").$(tableToken)
+                                .$(", startTxn=").$(seqTxn)
+                                .$(", untilTxn=").$(deltaReplaySingleTxnUntilSeqTxn)
+                                .I$();
+                        committed = processWalCommit(walPath, seqTxn, pressureControl, commitToTimestamp, wallClockMicros);
+                    } else if (e.isBlockApplyError()) {
                         if (configuration.getDebugWalApplyBlockFailureNoRetry()) {
                             // Do not re-try the application as 1 by 1 in tests.
                             throw e;
@@ -7161,6 +7192,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             // Outside a block apply the copy info names no transaction, see o3CommitDeltaPartition.
             segmentCopyInfo.clear();
             walBlockRowTxnOffsets.resetCapacity();
+            walApplySeqTxn = -1;
         }
     }
 
@@ -8051,8 +8083,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         if (isDeltaBlock) {
             // Delta publication keeps each row's transaction, so a block of small transactions writes delta-active
             // partitions as it writes native ones. The range test is conservative: a false positive only costs a
-            // block's row transactions and catalog lookups.
-            blockSize = endBlockAtDeltaAcknowledgedSeqTxn(seqTxn, endBlockAtLargeTxn(seqTxn, blockSize));
+            // block's row transactions.
+            blockSize = seqTxn <= deltaReplaySingleTxnUntilSeqTxn ? 1 : endBlockAtLargeTxn(seqTxn, blockSize);
         } else {
             // The Delta gate admits each apply by its first transaction, see ApplyWal2TableJob. A block that
             // starts without Delta ends before the first transaction that may touch a delta-active partition,
@@ -11139,44 +11171,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
         partitionRemoveCandidates.add(timestamp, partitionNameTxn);
         return true;
-    }
-
-    /**
-     * Ends a block whose first transaction may write a delta-active partition at the smallest seqTxn, at or after
-     * the block's first, up to which a catalog its transactions may write acknowledges a replay. A catalog ahead
-     * of the table rolls back at its next publication and takes the replay again, but no lower than its base, or
-     * than the end of a compaction output an earlier version wrote across a save point: it acknowledges those
-     * transactions. A replayed block then holds that partition's rows of those transactions, which publication
-     * acknowledges, and when it is longer, rows of later ones too, which publication refuses.
-     */
-    private int endBlockAtDeltaAcknowledgedSeqTxn(long seqTxn, int blockSize) {
-        final PartitionDeltaWriter deltaWriter = getPartitionDeltaWriter();
-        if (blockSize == 1 || deltaWriter == null) {
-            return blockSize;
-        }
-        final IntHashSet queried = walBlockQueriedDeltaPartitions;
-        queried.clear();
-        for (int k = 0; k < blockSize; k++) {
-            final long txn = seqTxn + k;
-            if (walTxnDetails.getSegmentRowHi(txn) == walTxnDetails.getSegmentRowLo(txn)) {
-                // No rows, no timestamps
-                continue;
-            }
-            final long maxTs = walTxnDetails.getMaxTimestamp(txn);
-            for (
-                    int i = findPartitionIndexFrom(walTxnDetails.getMinTimestamp(txn)), n = txWriter.getPartitionCount();
-                    i < n && txWriter.getPartitionTimestampByIndex(i) <= maxTs;
-                    i++
-            ) {
-                if (txWriter.isPartitionDeltaActive(i) && queried.add(i)) {
-                    final long acknowledgedSeqTxn = deltaWriter.getWalAcknowledgedSeqTxn(this, i);
-                    if (acknowledgedSeqTxn >= seqTxn) {
-                        blockSize = (int) Math.min(blockSize, acknowledgedSeqTxn - seqTxn + 1);
-                    }
-                }
-            }
-        }
-        return blockSize;
     }
 
     /**
@@ -15417,7 +15411,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     .put(']');
         }
         assert !isBlock || (srcOooLo >= blockRowLo && srcOooHi - blockRowLo < walBlockRowTxnOffsets.size());
-        deltaWriter.writeCommit(
+        final long straddledCommittedSeqTxn = deltaWriter.writeCommit(
                 this,
                 partitionTimestamp,
                 partitionNameTxn,
@@ -15430,6 +15424,17 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 isBlock ? walBlockRowTxnOffsets.getAddress() + (srcOooLo - blockRowLo) * Integer.BYTES : 0,
                 walApplyCommitTimestamp
         );
+        if (straddledCommittedSeqTxn >= 0) {
+            if (!isBlock) {
+                throw CairoException.critical(0)
+                        .put("single WAL transaction straddled committed Delta catalog [table=").put(tableToken.getTableName())
+                        .put(", seqTxn=").put(walApplySeqTxn)
+                        .put(", committedSeqTxn=").put(straddledCommittedSeqTxn)
+                        .put(']');
+            }
+            deltaReplaySingleTxnUntilSeqTxn = Math.max(deltaReplaySingleTxnUntilSeqTxn, straddledCommittedSeqTxn);
+            throw CairoException.deltaBlockReplayRequired(tableToken);
+        }
         final long minTimestamp = getTimestampIndexValue(sortedTimestampsAddr, srcOooLo);
         if (minTimestamp < txWriter.getMinTimestamp()) {
             // The setter makes _txn persist the minimum even on subsequent Delta-only commits.

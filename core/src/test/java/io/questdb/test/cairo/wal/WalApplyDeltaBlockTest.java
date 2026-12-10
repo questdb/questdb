@@ -72,11 +72,6 @@ public class WalApplyDeltaBlockTest extends AbstractCairoTest {
             public PartitionDeltaWriter newPartitionDeltaWriter() {
                 return new PartitionDeltaWriter() {
                     @Override
-                    public long getWalAcknowledgedSeqTxn(TableWriter writer, int partitionIndex) {
-                        return catalogAcknowledgedSeqTxn.get();
-                    }
-
-                    @Override
                     public void initialize(TableWriter writer, int partitionIndex) {
                         initializedPartitions.add(writer.getPartitionTimestamp(partitionIndex));
                     }
@@ -98,7 +93,7 @@ public class WalApplyDeltaBlockTest extends AbstractCairoTest {
                     }
 
                     @Override
-                    public void writeCommit(
+                    public long writeCommit(
                             TableWriter writer,
                             long partitionTimestamp,
                             long partitionNameTxn,
@@ -112,6 +107,10 @@ public class WalApplyDeltaBlockTest extends AbstractCairoTest {
                             long commitTimestamp
                     ) {
                         assertEquals(firstSeqTxn == seqTxn, rowTxnOffsetsAddr == 0);
+                        final long ack = catalogAcknowledgedSeqTxn.get();
+                        if (firstSeqTxn < seqTxn && ack >= firstSeqTxn && ack < seqTxn) {
+                            return ack;
+                        }
                         final int rows = (int) (srcOooHi - srcOooLo + 1);
                         final long valuesAddr = o3Columns.getQuick(TableWriter.getPrimaryColumnIndex(0)).addressOf(0);
                         final Publication publication = new Publication(partitionTimestamp, srcOooLo, firstSeqTxn, seqTxn, rows);
@@ -125,6 +124,7 @@ public class WalApplyDeltaBlockTest extends AbstractCairoTest {
                                     : firstSeqTxn + Unsafe.getUnsafe().getInt(rowTxnOffsetsAddr + (long) r * Integer.BYTES);
                         }
                         publications.add(publication);
+                        return -1;
                     }
                 };
             }
@@ -356,19 +356,48 @@ public class WalApplyDeltaBlockTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testReplayEndsBlockAtCatalogAcknowledgedSeqTxn() throws Exception {
+    public void testReplayFallsBackToSingleTxnOnStraddledCatalog() throws Exception {
         assertMemoryLeak(() -> {
             final long applied = createTable("replay");
             for (int k = 0; k < 5; k++) {
                 insert("replay", k, 10 - k, 20 + k);
             }
             // A catalog that cannot roll back acknowledges the first two transactions, e.g. one an earlier version
-            // compacted above a save point: the replayed block ends there.
+            // compacted above a save point: the straddling block falls back to 1-by-1 through applied + 2, then
+            // resumes batching for the remaining transactions.
             catalogAcknowledgedSeqTxn.set(applied + 2);
             drainWalQueue();
-            assertEquals(2, publications.size());
-            assertPublication(publications.getQuick(0), applied + 1, applied + 2, 4, applied);
-            assertPublication(publications.getQuick(1), applied + 3, applied + 5, 6, applied);
+            assertEquals(3, publications.size());
+            assertPublication(publications.getQuick(0), applied + 1, applied + 1, 2, applied);
+            assertPublication(publications.getQuick(1), applied + 2, applied + 2, 2, applied);
+            assertPublication(publications.getQuick(2), applied + 3, applied + 5, 6, applied);
+        });
+    }
+
+    @Test
+    public void testReplayRollbackUndoesEarlierNativePartitionBeforeSingleTxnFallback() throws Exception {
+        assertMemoryLeak(() -> {
+            // 2020-01-01 is native; 2020-01-05 is delta-active. When the block writes native 2020-01-01 first and
+            // then straddles 2020-01-05's committed catalog, TableWriter must roll back the native write before
+            // replaying 1-by-1 so 2020-01-01 has no duplicate rows.
+            final long applied = createTableOfThreePartitions("replay_native_then_delta", 4);
+            final long day5 = DAY_2020_01_01 + 4 * DAY_MICROS;
+            insertOverlappingIntoDays1And5("replay_native_then_delta");
+            catalogAcknowledgedSeqTxn.set(applied + 2);
+            drainWalQueue();
+            assertEquals(3, publications.size());
+            assertEquals(day5, publications.getQuick(0).partitionTimestamp);
+            assertPublication(publications.getQuick(0), applied + 1, applied + 1, 2, applied);
+            assertEquals(day5, publications.getQuick(1).partitionTimestamp);
+            assertPublication(publications.getQuick(1), applied + 2, applied + 2, 2, applied);
+            assertEquals(day5, publications.getQuick(2).partitionTimestamp);
+            assertPublication(publications.getQuick(2), applied + 3, applied + 5, 6, applied);
+            // Day 1 originally had 1 seed row, plus 5 rows from the 5 replayed transactions (zero duplicates).
+            assertQuery("SELECT count() FROM replay_native_then_delta WHERE ts < '2020-01-02'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n6\n");
         });
     }
 

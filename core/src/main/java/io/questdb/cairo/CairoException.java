@@ -103,6 +103,7 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
     // Unlike LV_CHECKPOINT_TIMELINE_INVALID, a rebuild cannot clear it, so the view blocks with
     // everything intact rather than resetting.
     public static final int LV_CHECKPOINT_FORMAT_BLOCKED = CV_TORN - 1;
+    public static final int DELTA_BLOCK_REPLAY_REQUIRED = LV_CHECKPOINT_FORMAT_BLOCKED - 1;
     public static final int NON_CRITICAL = -1;
     // Single source of truth for the write-refusal message a read-only node emits. Both a static
     // read-only OSS instance and an enterprise node acting as a read-only replica reach this
@@ -421,6 +422,12 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
                 .put(']');
     }
 
+    public static CairoException deltaBlockReplayRequired(TableToken tableToken) {
+        return critical(DELTA_BLOCK_REPLAY_REQUIRED)
+                .put("delta replay straddled committed catalog, retrying 1 by 1 [dirName=").put(tableToken.getDirName())
+                .put(", tableName=").put(tableToken.getTableName()).put(']');
+    }
+
     public static CairoException txnApplyBlockError(TableToken tableToken) {
         return critical(TXN_BLOCK_APPLY_FAILED)
                 .put("sorting transaction block failed, need to be re-run in 1 by 1 apply mode [dirName=").put(tableToken.getDirName())
@@ -503,6 +510,10 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
 
     public boolean isDataSyncFailure() {
         return (flags & FLAG_DATA_SYNC_FAILURE) != 0;
+    }
+
+    public boolean isDeltaBlockReplayError() {
+        return errno == DELTA_BLOCK_REPLAY_REQUIRED;
     }
 
     public boolean isFileCannotRead() {

@@ -71,7 +71,7 @@ public class CairoConfigurationWrapperTest extends AbstractCairoTest {
         }
 
         @Override
-        public void writeCommit(
+        public long writeCommit(
                 TableWriter writer,
                 long partitionTimestamp,
                 long partitionNameTxn,
@@ -84,6 +84,7 @@ public class CairoConfigurationWrapperTest extends AbstractCairoTest {
                 long rowTxnOffsetsAddr,
                 long commitTimestamp
         ) {
+            return -1;
         }
     }
 }

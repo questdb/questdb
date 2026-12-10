@@ -1445,7 +1445,7 @@ public class O3PartitionPurgeTest extends AbstractCairoTest {
                 }
 
                 @Override
-                public void writeCommit(
+                public long writeCommit(
                         TableWriter writer,
                         long partitionTimestamp,
                         long partitionNameTxn,
@@ -1458,6 +1458,7 @@ public class O3PartitionPurgeTest extends AbstractCairoTest {
                         long rowTxnOffsetsAddr,
                         long commitTimestamp
                 ) {
+                    return -1;
                 }
             };
             final O3PartitionPurgeJob purge;
