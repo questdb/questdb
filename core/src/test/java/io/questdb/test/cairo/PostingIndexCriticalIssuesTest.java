@@ -6029,22 +6029,31 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             final String tableName = "posting_parquet_transition";
             final long partitionTimestamp = MicrosFormatUtils.parseTimestamp("2022-02-25T00:00:00.000000Z");
-            execute("CREATE TABLE " + tableName + " (ts TIMESTAMP, sym SYMBOL, sym2 SYMBOL) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE " + tableName + " (ts TIMESTAMP, sym SYMBOL INDEX TYPE POSTING, sym2 SYMBOL INDEX TYPE POSTING) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("INSERT INTO " + tableName + " SELECT timestamp_sequence('2022-02-25', 1_000_000L), 'a', 'a' FROM long_sequence(500)");
             drainWalQueue();
             TableToken tableToken = engine.verifyTableName(tableName);
+            ObjList<PostingSealFileNames> oldFiles = new ObjList<>();
+            for (int i = 0; i < 2; i++) {
+                oldFiles.add(resolvePostingSealFileNames(tableName, i == 0 ? "sym" : "sym2", null, partitionTimestamp, -1L));
+                assertPostingSealFilesExist(oldFiles.getQuick(i), true);
+            }
+            drainPostingSealPurgeQueue();
             fillPostingSealPurgeQueue(tableToken);
             try {
-                execute("ALTER TABLE " + tableName + " ALTER COLUMN sym ADD INDEX TYPE POSTING");
-                execute("ALTER TABLE " + tableName + " ALTER COLUMN sym2 ADD INDEX TYPE POSTING");
-                drainWalQueue();
-                ObjList<PostingSealFileNames> oldFiles = new ObjList<>();
+                // Each in-order commit adds one generation to the writer's live indexes, and the commit that brings
+                // them to PostingIndexUtils.MAX_GEN_COUNT generations seals them on the writer thread. That seal
+                // supersedes the files of the first commit.
+                final long secondBatchStart = MicrosFormatUtils.parseTimestamp("2022-02-25T01:00:00.000000Z");
+                for (int i = 0; i < 250; i++) {
+                    execute("INSERT INTO " + tableName + " SELECT timestamp_sequence(" + (secondBatchStart + i * 2_000_000L) + ", 1_000_000L), 'a', 'a' FROM long_sequence(2)");
+                    drainWalQueue();
+                }
                 ObjList<PostingSealFileNames> liveFiles = new ObjList<>();
                 for (int i = 0; i < 2; i++) {
-                    String columnName = i == 0 ? "sym" : "sym2";
-                    oldFiles.add(resolvePostingSealFileNames(tableName, columnName, null, partitionTimestamp, 0));
-                    liveFiles.add(resolvePostingSealFileNames(tableName, columnName, null, partitionTimestamp, -1));
-                    Assert.assertTrue("ADD INDEX must supersede generation zero", liveFiles.getQuick(i).sealTxn > 0);
+                    liveFiles.add(resolvePostingSealFileNames(tableName, i == 0 ? "sym" : "sym2", null, partitionTimestamp, -1L));
+                    Assert.assertNotEquals("test setup: the in-order commits must publish a new seal", oldFiles.getQuick(i).sealTxn, liveFiles.getQuick(i).sealTxn);
+                    // the full queue refused the purge, so it waits in the indexer's outbox
                     assertPostingSealFilesExist(oldFiles.getQuick(i), true);
                 }
 
@@ -6065,13 +6074,16 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                     }
                     execute("INSERT INTO " + tableName + " VALUES ('2022-02-26T00:00:01', 'c', 'c')");
                     drainWalQueue();
+                    // The commits above span more than one adaptive save point interval, so a save point can still
+                    // pin a txn the superseded files cover. Both save points must move past them before the purge.
+                    completeDurableEpoch(tableName);
                     runPostingSealPurgeJob(purgeJob);
                 }
-                assertQuery("SELECT count() FROM " + tableName).noLeakCheck().noRandomAccess().expectSize().returns("count\n502\n");
+                assertQuery("SELECT count() FROM " + tableName).noLeakCheck().noRandomAccess().expectSize().returns("count\n1002\n");
                 for (int i = 0; i < 2; i++) {
                     String columnName = i == 0 ? "sym" : "sym2";
                     assertQuery("SELECT count() FROM " + tableName + " WHERE " + columnName + " = 'a'")
-                            .noLeakCheck().noRandomAccess().expectSize().returns("count\n500\n");
+                            .noLeakCheck().noRandomAccess().expectSize().returns("count\n1000\n");
                     assertPostingSealFilesExist(liveFiles.getQuick(i), true);
                     assertPostingSealFilesExist(oldFiles.getQuick(i), false);
                 }
