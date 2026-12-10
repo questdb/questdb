@@ -10445,7 +10445,8 @@ public class JoinTest extends AbstractCairoTest {
                                 2024-01-01T08:00:00.000000Z\tB\t2.0
                                 """);
 
-                // Stream GROUP BY (SAMPLE BY) wrapped in ORDER BY ts under WHERE (no random access and no page frames).
+                // Stream GROUP BY (SAMPLE BY), which offers no random access and no page frames, wrapped in ORDER BY ts.
+                // SqlOptimiser moves the WHERE on the count into the SAMPLE BY, below the ORDER BY.
                 final String streamGroupBySplice = "SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT ts, count() c FROM trades SAMPLE BY 1s) ORDER BY ts) WHERE c > 0) w SPLICE JOIN quotes q";
                 assertQuery(streamGroupBySplice)
                         .noLeakCheck()
@@ -11786,6 +11787,77 @@ public class JoinTest extends AbstractCairoTest {
                     .fullFatJoins()
                     .noLeakCheck()
                     .fails(22, "splice join doesn't support full fat mode");
+        });
+    }
+
+    @Test
+    public void testSpliceJoinFilteredStreamGroupBySideCopiesPassingRowsOnce() throws Exception {
+        // SPLICE JOIN copies a stream GROUP BY side above every WHERE over its ORDER BY: above an unstable WHERE over a
+        // projection of a runtime-constant or constant-true WHERE, and above two stacked unstable WHEREs. So the copy
+        // holds only the buckets that the unstable WHERE on top passes, and a rewind of the join replays them instead of
+        // drawing again. Draining a side whose top filter passes no bucket copies nothing, and one whose filters pass
+        // all 10_000 buckets copies at least 16 bytes per bucket. A Java model of the draws gives the buckets that
+        // filters at 0.5 keep: one draw per bucket in timestamp order over the projection, and over the stacked WHEREs
+        // a draw per bucket for the lower WHERE and another for each bucket that it passes. The right-hand side is
+        // empty, so the join returns the left-hand rows.
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        final long s0 = rnd.nextLong();
+        final long s1 = rnd.nextLong();
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE quotes_none (ts TIMESTAMP, bid DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            // a row each second, so SAMPLE BY 1s returns 10_000 buckets that count one row each
+            execute("INSERT INTO t SELECT (x * 1_000_000L)::TIMESTAMP, x FROM long_sequence(10_000)");
+            final String stream = "(SELECT * FROM (SELECT ts, count() c FROM t SAMPLE BY 1s) ORDER BY ts)";
+            // %1$s bounds the unstable WHERE on top of the side, %2$s the unstable WHERE under it
+            final String projectedOverNow = "(SELECT * FROM (SELECT ts, c * 2 c FROM (SELECT * FROM " + stream
+                    + " WHERE now() > '1970-01-01')) WHERE rnd_double() < %1$s)";
+            final String projectedOverTrue = "(SELECT * FROM (SELECT ts, c * 2 c FROM (SELECT * FROM " + stream
+                    + " WHERE 1 = 1)) WHERE rnd_double() < %1$s)";
+            final String stacked = "(SELECT * FROM (SELECT * FROM " + stream + " WHERE rnd_double() < %2$s) WHERE rnd_double() < %1$s)";
+            final String splice = "SELECT w.ts, w.c FROM %s w SPLICE JOIN quotes_none q";
+
+            final Rnd projectedModel = new Rnd(s0, s1);
+            final Rnd stackedModel = new Rnd(s0, s1);
+            final StringSink projectedRows = new StringSink();
+            final StringSink stackedRows = new StringSink();
+            projectedRows.put("ts\tc\n");
+            stackedRows.put("ts\tc\n");
+            for (long x = 1; x <= 10_000; x++) {
+                if (projectedModel.nextDouble() < 0.5) {
+                    MicrosFormatUtils.appendDateTimeUSec(projectedRows, x * 1_000_000L);
+                    projectedRows.put("\t2\n");
+                }
+                if (stackedModel.nextDouble() < 0.5 && stackedModel.nextDouble() < 0.5) {
+                    MicrosFormatUtils.appendDateTimeUSec(stackedRows, x * 1_000_000L);
+                    stackedRows.put("\t1\n");
+                }
+            }
+
+            final StringSink actual = new StringSink();
+            try {
+                for (String side : new String[]{projectedOverNow, projectedOverTrue, stacked}) {
+                    final long noneCopied = recordChainBytesWhileDrained(splice.formatted(side.formatted("0", "2")));
+                    Assert.assertTrue(side + ": copied " + noneCopied + " bytes of rejected buckets", noneCopied <= 64 * 1024);
+                    final long allCopied = recordChainBytesWhileDrained(splice.formatted(side.formatted("2", "2")));
+                    Assert.assertTrue(side + ": copied only " + allCopied + " bytes of 10_000 buckets", allCopied >= 10_000 * 16L);
+
+                    final CharSequence expected = side.equals(stacked) ? stackedRows : projectedRows;
+                    try (RecordCursorFactory factory = select(splice.formatted(side.formatted("0.5", "0.5")))) {
+                        sqlExecutionContext.setRandom(new Rnd(s0, s1));
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            CursorPrinter.println(cursor, factory.getMetadata(), actual);
+                            TestUtils.assertEquals(side, expected, actual);
+                            cursor.toTop();
+                            CursorPrinter.println(cursor, factory.getMetadata(), actual);
+                            TestUtils.assertEquals(side, expected, actual);
+                        }
+                    }
+                }
+            } finally {
+                // the context outlives the test, and the tests after it draw their rows from its shared random
+                sqlExecutionContext.setRandom(null);
+            }
         });
     }
 
