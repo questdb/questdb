@@ -37,6 +37,8 @@ import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TxReader;
+import io.questdb.cairo.TxWriter;
+import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMR;
 import io.questdb.std.FilesFacade;
@@ -58,7 +60,6 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Paths;
-import java.nio.file.StandardOpenOption;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -74,9 +75,9 @@ public class DowngradeLockTest extends AbstractCairoTest {
     // The geometry ref packs 4 bits of generation (TxReader.PARTITION_GEOMETRY_MAX_GENERATION, which is protected).
     private static final int GEOMETRY_GENERATION_COUNT = 16;
     private static final String NON_WAL_TABLE = "create table t (ts timestamp, v long) timestamp(ts) partition by day bypass wal";
-    // The _pm footer flags of the dedup sort section and of the index row map section.
-    private static final long PM_DEDUP_SORT_BIT = 1L << 3;
+    // The _pm footer flags of the scratchpad section (carries dedup sort entry) and the index row map section.
     private static final long PM_INDEX_ROW_MAP_BIT = 1L << 32;
+    private static final long PM_SCRATCHPAD_BIT = 1L << 1;
     private static final String WAL_TABLE = "create table t (ts timestamp, v long) timestamp(ts) partition by day wal";
 
     @Test
@@ -142,10 +143,74 @@ public class DowngradeLockTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testDowngradeStartClearsDedupSortedBits() throws Exception {
-        // An older release does not know the dedup sorted bit of a native partition in _txn: it keeps the bit when
-        // it writes the partition, so after a downgrade and an upgrade the bit could claim an order the rows no
-        // longer have. A downgrade start leaves no partition with the bit, and its own writes set none.
+    public void testCompositeGeometryWithDedupSortTrailerIsReadableByOlderReleases() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (" +
+                    "SELECT cast(x AS int) i, rnd_str(5, 16, 2) s," +
+                    " timestamp_sequence('2024-01-01', 1_000_000L) ts" +
+                    " FROM long_sequence(20_000)) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, i)");
+            drainWalQueue();
+            execute("INSERT INTO t SELECT cast(x AS int) + 100_000 i, rnd_str(5, 16, 2) s," +
+                    " timestamp_sequence('2024-01-03', 1_000_000L) ts FROM long_sequence(1_000)");
+            drainWalQueue();
+            for (int i = 0; i < 2; i++) {
+                execute("INSERT INTO t SELECT cast(x AS int) + 300_000 i, rnd_str(5, 16, 2) s," +
+                        " timestamp_sequence('2024-01-01T01:00:00', 1_000_000L) ts FROM long_sequence(200)");
+                drainWalQueue();
+            }
+            final TableToken token = engine.verifyTableName("t");
+            engine.releaseAllWriters();
+            engine.releaseAllReaders();
+
+            // Even without adaptive downgrade, every record starts with the 4.1.x-4.2.2 GEOM format
+            // (and carries a DSV1 trailer on disk when pieces claim a dedup sort version).
+            assertOlderReleaseReadsGeometry(token);
+            try (TableReader reader = engine.getReader(token);
+                 PartitionGeometryFile gf = new PartitionGeometryFile(MemoryTag.NATIVE_DEFAULT);
+                 Path path = new Path()) {
+                final TxReader txFile = reader.getTxFile();
+                Assert.assertTrue(txFile.isPartitionComposite(0));
+                final long ref = txFile.getGeometryRef(0);
+                TableUtils.setPathForNativePartition(
+                        tablePath(path, token),
+                        reader.getMetadata().getTimestampType(),
+                        reader.getPartitionedBy(),
+                        txFile.getPartitionTimestampByIndex(0),
+                        txFile.getPartitionNameTxn(0)
+                );
+                gf.read(configuration.getFilesFacade(), path, TxReader.geometryGeneration(ref), TxReader.geometryOffset(ref));
+                Assert.assertEquals(
+                        "dedup composite record must include the DSV1 trailer",
+                        PartitionGeometryFile.maxRecordSize(gf.getPieceCount()),
+                        gf.getReadRecordSize()
+                );
+                boolean hasClaim = false;
+                for (int p = 0; p < gf.getPieceCount(); p++) {
+                    if (gf.getPieceDedupSortVersion(p) != PartitionGeometryFile.DEDUP_SORT_VERSION_UNSET) {
+                        hasClaim = true;
+                        break;
+                    }
+                }
+                Assert.assertTrue("expected at least one piece with a dedup sort version", hasClaim);
+            }
+        });
+    }
+
+    @Test
+    public void testParquetDedupSortSectionIsReadableByOlderReleases() throws Exception {
+        // Dedup sort metadata is encoded as a TLV entry inside SCRATCHPAD (bit 1), keeping
+        // INDEX_ROW_MAP (bit 32) immediately before the CRC so BOTH 4.2.0-4.2.2's Rust forward
+        // section walker AND Java backward offset calculation locate INDEX_ROW_MAP accurately.
+        assertMemoryLeak(() -> {
+            final TableToken token = createParquetPartitionWithBothSections();
+            final String expectedIndexRowMap = pmIndexRowMap(token);
+            Assert.assertEquals(PM_SCRATCHPAD_BIT | PM_INDEX_ROW_MAP_BIT, pmSectionFlags(token));
+            Assert.assertEquals(expectedIndexRowMap, readPmIndexRowMapAsOlderRelease(token));
+        });
+    }
+
+    @Test
+    public void testTxnWriterStampInvalidatesDedupSortedBitAfterOlderBinaryWrite() throws Exception {
         setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
         assertMemoryLeak(() -> {
             execute("create table t (ts timestamp, k long, v long) timestamp(ts) partition by day wal dedup upsert keys(ts, k)");
@@ -156,123 +221,62 @@ public class DowngradeLockTest extends AbstractCairoTest {
             final TableToken token = engine.verifyTableName("t");
             assertDedupSortedBits(token, "11");
 
-            try (Path path = new Path()) {
-                tablePath(path, token);
-                downgradeStart(token);
-                Assert.assertEquals(ColumnType.VERSION, metaStorageVersion(path));
-                assertOlderReleaseOpens(path);
-                assertDedupSortedBits(token, "00");
+            // 1. Simulate a 4.0-4.2.2 commit: active slot's writer stamp is stale (e.g. 0 from pre-4.2.3
+            //    or from an earlier txn) while bit 57 stays set in the partition table.
+            corruptActiveTxnWriterStamp(token, 0);
+            engine.releaseAllReaders();
+            assertDedupSortedBits(token, "00");
 
-                // A new partition and an append of a dedup commit set the bit in a normal start.
-                execute("insert into t values ('2024-09-02T00:00:01.000000Z', 1, 4), ('2024-09-03T00:00:00.000000Z', 1, 5)");
-                drainWalQueue();
-                engine.releaseAllWriters();
-                engine.releaseAllReaders();
-                Assert.assertEquals(ColumnType.VERSION, metaStorageVersion(path));
-                assertDedupSortedBits(token, "000");
+            // 2. Simulate an unknown future writer version (e.g. V2 XOR): 4.2.3 conservatively ignores bit 57.
+            corruptActiveTxnWriterStamp(token, 0x5458_5732);
+            engine.releaseAllReaders();
+            assertDedupSortedBits(token, "00");
 
-                // The way back up: the writes set the bit again.
-                setProperty(PropertyKey.CAIRO_COMMIT_MODE_ADAPTIVE_DOWNGRADE, "false");
-                engine.getTableSequencerAPI().resetForReboot(token);
-                new RecoveryCoordinator(engine).recover();
-                execute("insert into t values ('2024-09-04T00:00:00.000000Z', 1, 6)");
-                drainWalQueue();
-                engine.releaseAllWriters();
-                engine.releaseAllReaders();
-                Assert.assertEquals(ColumnType.DOWNGRADE_LOCKED_STORAGE_VERSION, metaStorageVersion(path));
-                assertDedupSortedBits(token, "0001");
-                assertQuery("t").timestamp("ts").expectSize().returns("""
-                        ts\tk\tv
-                        2024-09-01T00:00:00.000000Z\t1\t2
-                        2024-09-01T00:00:00.000000Z\t2\t1
-                        2024-09-02T00:00:00.000000Z\t1\t3
-                        2024-09-02T00:00:01.000000Z\t1\t4
-                        2024-09-03T00:00:00.000000Z\t1\t5
-                        2024-09-04T00:00:00.000000Z\t1\t6
-                        """);
+            // 3. A commitPartitionRange on partition 1 must strip stale bit 57 from untouched partition 0
+            //    instead of laundering it under a fresh V1 stamp.
+            try (Path path = new Path(); TxWriter txWriter = new TxWriter(configuration.getFilesFacade(), configuration)) {
+                tablePath(path, token).concat(TableUtils.TXN_FILE_NAME);
+                txWriter.ofRW(path.$());
+                Assert.assertFalse(txWriter.isPartitionDedupSorted(0));
+                Assert.assertFalse(txWriter.isPartitionDedupSorted(1));
+                txWriter.commitPartitionRange(CommitMode.NOSYNC, 1, 2, 1);
             }
-        });
-    }
+            engine.releaseAllReaders();
+            assertDedupSortedBits(token, "00");
 
-    @Test
-    public void testDowngradeStartDropsParquetDedupSortSection() throws Exception {
-        // The dedup sort section of a _pm footer (bit 2) sits before the index row map (bit 32). An older release
-        // that knows the map, not the section, would read the map from the start of the section and write that wrong
-        // map with its next O3 commit. A downgrade start leaves each footer with the map only, and its own writes
-        // add no section.
-        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
-        assertMemoryLeak(() -> {
-            final TableToken token = createParquetPartitionWithBothSections();
-            final long nameTxn = parquetPartitionNameTxn(token);
-            final String indexRowMap = pmIndexRowMap(token);
+            // 4. Repeat with stale stamp followed by ordinary WAL commits (including fast-path appends):
+            //    insert two fresh dedup-sorted partitions (both get bit 57 = 1), corrupt the active stamp,
+            //    then append twice into a new partition (full + fast path): old partitions stay 0, only the
+            //    newly written partition becomes 1.
+            execute("insert into t values ('2024-09-03T00:00:00.000000Z', 1, 4), ('2024-09-04T00:00:00.000000Z', 1, 5)");
+            drainWalQueue();
+            engine.releaseAllWriters();
+            engine.releaseAllReaders();
+            assertDedupSortedBits(token, "0011");
 
-            try (Path path = new Path()) {
-                tablePath(path, token);
-                downgradeStart(token);
-                Assert.assertEquals(ColumnType.VERSION, metaStorageVersion(path));
-                assertOlderReleaseOpens(path);
-                Assert.assertEquals(PM_INDEX_ROW_MAP_BIT, pmSectionFlags(token));
-                Assert.assertEquals(indexRowMap, pmIndexRowMap(token));
+            corruptActiveTxnWriterStamp(token, 0);
+            engine.releaseAllReaders();
+            assertDedupSortedBits(token, "0000");
 
-                // Running again changes nothing.
-                engine.getTableSequencerAPI().resetForReboot(token);
-                new RecoveryCoordinator(engine).recover();
-                Assert.assertEquals(PM_INDEX_ROW_MAP_BIT, pmSectionFlags(token));
-                Assert.assertEquals(indexRowMap, pmIndexRowMap(token));
-
-                // The O3 commits of the downgrade start add no section.
-                execute("insert into t values ('a', 600, '2024-01-01T09:00:00.000000Z'), ('d', 601, '2024-01-01T10:30:00.000000Z')");
-                drainWalQueue();
-                engine.releaseAllWriters();
-                engine.releaseAllReaders();
-                Assert.assertEquals(nameTxn, parquetPartitionNameTxn(token));
-                Assert.assertEquals(ColumnType.VERSION, metaStorageVersion(path));
-                Assert.assertEquals(PM_INDEX_ROW_MAP_BIT, pmSectionFlags(token));
-
-                // The way back up: the O3 commits add the section again.
-                setProperty(PropertyKey.CAIRO_COMMIT_MODE_ADAPTIVE_DOWNGRADE, "false");
-                engine.getTableSequencerAPI().resetForReboot(token);
-                new RecoveryCoordinator(engine).recover();
-                execute("insert into t values ('b', 700, '2024-01-01T11:00:00.000000Z'), ('a', 701, '2024-01-01T11:00:00.000000Z')");
-                drainWalQueue();
-                engine.releaseAllWriters();
-                engine.releaseAllReaders();
-                Assert.assertEquals(nameTxn, parquetPartitionNameTxn(token));
-                Assert.assertEquals(ColumnType.DOWNGRADE_LOCKED_STORAGE_VERSION, metaStorageVersion(path));
-                Assert.assertEquals(PM_DEDUP_SORT_BIT | PM_INDEX_ROW_MAP_BIT, pmSectionFlags(token));
-                assertQuery("select * from t where s = 'a'").timestamp("ts").returns("""
-                        s\tv\tts
-                        a\t1\t2024-01-01T01:00:00.000000Z
-                        a\t4\t2024-01-01T04:00:00.000000Z
-                        a\t501\t2024-01-01T05:00:00.000000Z
-                        a\t7\t2024-01-01T07:00:00.000000Z
-                        a\t600\t2024-01-01T09:00:00.000000Z
-                        a\t10\t2024-01-01T10:00:00.000000Z
-                        a\t701\t2024-01-01T11:00:00.000000Z
-                        a\t99\t2024-01-02T00:00:00.000000Z
-                        """);
-                assertQuery("select * from t order by ts, s").timestamp("ts").expectSize().returns("""
-                        s\tv\tts
-                        a\t1\t2024-01-01T01:00:00.000000Z
-                        b\t2\t2024-01-01T02:00:00.000000Z
-                        c\t3\t2024-01-01T03:00:00.000000Z
-                        a\t4\t2024-01-01T04:00:00.000000Z
-                        a\t501\t2024-01-01T05:00:00.000000Z
-                        b\t500\t2024-01-01T05:00:00.000000Z
-                        \t6\t2024-01-01T06:00:00.000000Z
-                        a\t7\t2024-01-01T07:00:00.000000Z
-                        c\t502\t2024-01-01T07:30:00.000000Z
-                        b\t8\t2024-01-01T08:00:00.000000Z
-                        a\t600\t2024-01-01T09:00:00.000000Z
-                        c\t9\t2024-01-01T09:00:00.000000Z
-                        a\t10\t2024-01-01T10:00:00.000000Z
-                        d\t601\t2024-01-01T10:30:00.000000Z
-                        a\t701\t2024-01-01T11:00:00.000000Z
-                        b\t700\t2024-01-01T11:00:00.000000Z
-                        c\t12\t2024-01-01T12:00:00.000000Z
-                        a\t99\t2024-01-02T00:00:00.000000Z
-                        """);
-            }
+            // Append into a new partition (2024-09-05) and then another append into it (fast path).
+            // Old partitions 0..3 must stay 0; only the newly written partition 4 becomes 1.
+            execute("insert into t values ('2024-09-05T00:00:00.000000Z', 1, 6)");
+            drainWalQueue();
+            execute("insert into t values ('2024-09-05T00:00:01.000000Z', 1, 7)");
+            drainWalQueue();
+            engine.releaseAllWriters();
+            engine.releaseAllReaders();
+            assertDedupSortedBits(token, "00001");
+            assertQuery("t").timestamp("ts").expectSize().returns("""
+                    ts\tk\tv
+                    2024-09-01T00:00:00.000000Z\t1\t2
+                    2024-09-01T00:00:00.000000Z\t2\t1
+                    2024-09-02T00:00:00.000000Z\t1\t3
+                    2024-09-03T00:00:00.000000Z\t1\t4
+                    2024-09-04T00:00:00.000000Z\t1\t5
+                    2024-09-05T00:00:00.000000Z\t1\t6
+                    2024-09-05T00:00:01.000000Z\t1\t7
+                    """);
         });
     }
 
@@ -377,123 +381,6 @@ public class DowngradeLockTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testDowngradeStartFailureOnFirstGeometryRecordLeavesTableLocked() throws Exception {
-        final AtomicBoolean isGeometryWriteFailing = new AtomicBoolean();
-        assertMemoryLeak(geometryWriteFailingFacade(isGeometryWriteFailing, true), () -> {
-            final TableToken token = createCompositeTable();
-            try (Path path = new Path()) {
-                tablePath(path, token);
-                final String records = compositeGeometryRecords(token);
-                Assert.assertFalse("the fixture must append the current record past offset 0", records.contains(":0 "));
-                engine.releaseAllReaders();
-
-                // _txn names the rewritten records, but the record at offset 0 of their generation cannot be
-                // rewritten: the start fails and the lock stays.
-                isGeometryWriteFailing.set(true);
-                try {
-                    downgradeStart(token);
-                    Assert.fail("the downgrade start must fail when it cannot rewrite the record at offset 0");
-                } catch (CairoException e) {
-                    TestUtils.assertContains(e.getFlyweightMessage(), "could not append partition geometry");
-                }
-                isGeometryWriteFailing.set(false);
-                Assert.assertEquals(ColumnType.DOWNGRADE_LOCKED_COMPOSITE_STORAGE_VERSION, metaStorageVersion(path));
-                Assert.assertNotEquals(records, compositeGeometryRecords(token));
-                Assert.assertFalse(compositeGeometryRecords(token).contains("GEO2@"));
-                assertOlderReleaseRefuses(path);
-                assertQuery("select count() from t").noRandomAccess().expectSize().returns("count\n21400\n");
-                engine.releaseAllReaders();
-
-                // The next downgrade start finds the named records in the older format and still rewrites the
-                // record at offset 0.
-                downgradeStart(token);
-                Assert.assertEquals(ColumnType.COMPOSITE_STORAGE_VERSION, metaStorageVersion(path));
-                assertOlderReleaseReadsGeometry(token);
-                assertQuery("select count() from t").noRandomAccess().expectSize().returns("count\n21400\n");
-            }
-        });
-    }
-
-    @Test
-    public void testDowngradeStartFailureOnGeometryLeavesTableLocked() throws Exception {
-        final AtomicBoolean isGeometryWriteFailing = new AtomicBoolean();
-        assertMemoryLeak(geometryWriteFailingFacade(isGeometryWriteFailing, false), () -> {
-            final TableToken token = createCompositeTable();
-            try (Path path = new Path()) {
-                tablePath(path, token);
-                Assert.assertEquals(ColumnType.DOWNGRADE_LOCKED_COMPOSITE_STORAGE_VERSION, metaStorageVersion(path));
-                final String records = compositeGeometryRecords(token);
-                TestUtils.assertContains(records, "GEO2@");
-                engine.releaseAllReaders();
-
-                // The geometry record cannot be rewritten: the start fails, _txn still names the old records and
-                // the lock stays, so no older release opens a table whose records it cannot read.
-                isGeometryWriteFailing.set(true);
-                try {
-                    downgradeStart(token);
-                    Assert.fail("the downgrade start must fail when it cannot write the geometry record");
-                } catch (CairoException e) {
-                    TestUtils.assertContains(e.getFlyweightMessage(), "could not append partition geometry");
-                }
-                isGeometryWriteFailing.set(false);
-                Assert.assertEquals(ColumnType.DOWNGRADE_LOCKED_COMPOSITE_STORAGE_VERSION, metaStorageVersion(path));
-                Assert.assertEquals(records, compositeGeometryRecords(token));
-                assertOlderReleaseRefuses(path);
-                assertQuery("select count() from t").noRandomAccess().expectSize().returns("count\n21400\n");
-                engine.releaseAllReaders();
-
-                // The next downgrade start finishes the job.
-                downgradeStart(token);
-                Assert.assertEquals(ColumnType.COMPOSITE_STORAGE_VERSION, metaStorageVersion(path));
-                assertOlderReleaseReadsGeometry(token);
-                assertQuery("select count() from t").noRandomAccess().expectSize().returns("count\n21400\n");
-            }
-        });
-    }
-
-    @Test
-    public void testDowngradeStartFailureOnParquetMetadataLeavesTableLocked() throws Exception {
-        final AtomicBoolean isParquetMetaOpenFailing = new AtomicBoolean();
-        final FilesFacade ff = new TestFilesFacadeImpl() {
-            @Override
-            public long openRWExisting(LPSZ name) {
-                if (isParquetMetaOpenFailing.get() && Utf8s.endsWithAscii(name, TableUtils.PARQUET_METADATA_FILE_NAME)) {
-                    return -1;
-                }
-                return super.openRWExisting(name);
-            }
-        };
-        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
-        assertMemoryLeak(ff, () -> {
-            final TableToken token = createParquetPartitionWithBothSections();
-            final String indexRowMap = pmIndexRowMap(token);
-            try (Path path = new Path()) {
-                tablePath(path, token);
-
-                // _pm cannot be opened: the start fails, and the table keeps the lock and its section.
-                isParquetMetaOpenFailing.set(true);
-                try {
-                    downgradeStart(token);
-                    Assert.fail("the downgrade start must fail when it cannot open _pm");
-                } catch (CairoException e) {
-                    TestUtils.assertContains(e.getFlyweightMessage(), "could not open _pm");
-                }
-                isParquetMetaOpenFailing.set(false);
-                Assert.assertEquals(ColumnType.DOWNGRADE_LOCKED_STORAGE_VERSION, metaStorageVersion(path));
-                assertOlderReleaseRefuses(path);
-                Assert.assertEquals(PM_DEDUP_SORT_BIT | PM_INDEX_ROW_MAP_BIT, pmSectionFlags(token));
-
-                // The next downgrade start finishes the job.
-                downgradeStart(token);
-                Assert.assertEquals(ColumnType.VERSION, metaStorageVersion(path));
-                assertOlderReleaseOpens(path);
-                Assert.assertEquals(PM_INDEX_ROW_MAP_BIT, pmSectionFlags(token));
-                Assert.assertEquals(indexRowMap, pmIndexRowMap(token));
-            }
-        });
-    }
-
-    @Test
     public void testDowngradeStartKeepsColumnVersionDataThatReadsAsTrailer() throws Exception {
         setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
         assertMemoryLeak(() -> {
@@ -569,7 +456,7 @@ public class DowngradeLockTest extends AbstractCairoTest {
                 assertOlderReleaseReadsGeometry(token);
                 assertQuery("select count() from t").noRandomAccess().expectSize().returns("count\n21510\n");
 
-                // The way back up reads those records and writes the current format again.
+                // The way back up reads those records and writes GEOM records again.
                 setProperty(PropertyKey.CAIRO_COMMIT_MODE_ADAPTIVE_DOWNGRADE, "false");
                 engine.getTableSequencerAPI().resetForReboot(token);
                 new RecoveryCoordinator(engine).recover();
@@ -578,64 +465,9 @@ public class DowngradeLockTest extends AbstractCairoTest {
                 drainWalQueue();
                 engine.releaseAllWriters();
                 engine.releaseAllReaders();
-                TestUtils.assertContains(compositeGeometryRecords(token), "GEO2@");
+                assertOlderReleaseReadsGeometry(token);
                 assertQuery("select count() from t").noRandomAccess().expectSize().returns("count\n21610\n");
                 assertQuery("select count() from t where i > 600_000").noRandomAccess().expectSize().returns("count\n200\n");
-            }
-        });
-    }
-
-    @Test
-    public void testDowngradeStartKeepsLockOverTornTxn() throws Exception {
-        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
-        assertMemoryLeak(() -> {
-            execute("create table t (ts timestamp, k long, v long) timestamp(ts) partition by day wal dedup upsert keys(ts, k)");
-            execute("insert into t values ('2024-09-01T00:00:00.000000Z', 1, 1)");
-            drainWalQueue();
-            execute("insert into t values ('2024-09-02T00:00:00.000000Z', 1, 2)");
-            drainWalQueue();
-            engine.releaseAllWriters();
-            engine.releaseAllReaders();
-            final TableToken token = engine.verifyTableName("t");
-            assertDedupSortedBits(token, "11");
-
-            try (Path path = new Path()) {
-                // Tear the live _txn area: its body checksum no longer matches, the previous area still does.
-                tablePath(path, token).concat(TableUtils.TXN_FILE_NAME);
-                final FilesFacade ff = configuration.getFilesFacade();
-                final long tempMem8b = Unsafe.malloc(Long.BYTES, MemoryTag.NATIVE_DEFAULT);
-                final long fd = TableUtils.openRW(ff, path.$(), LOG, configuration.getWriterFileOpenOpts());
-                try {
-                    final long version = TableUtils.readLongOrFail(ff, fd, TableUtils.TX_BASE_OFFSET_VERSION_64, tempMem8b, path.$());
-                    final long areaOffset = TableUtils.readIntOrFail(ff, fd, (version & 1) == 0 ? TableUtils.TX_BASE_OFFSET_A_32 : TableUtils.TX_BASE_OFFSET_B_32, tempMem8b, path);
-                    final long maxTimestampOffset = areaOffset + TableUtils.TX_OFFSET_MAX_TIMESTAMP_64;
-                    final long maxTimestamp = TableUtils.readLongOrFail(ff, fd, maxTimestampOffset, tempMem8b, path.$());
-                    TableUtils.writeLongOrFail(ff, fd, maxTimestampOffset, maxTimestamp + 1, tempMem8b, path);
-                } finally {
-                    ff.close(fd);
-                    Unsafe.free(tempMem8b, Long.BYTES, MemoryTag.NATIVE_DEFAULT);
-                }
-
-                // The start cannot clear the bits of a torn _txn, so it leaves the table locked.
-                tablePath(path, token);
-                downgradeStart(token);
-                Assert.assertEquals(ColumnType.DOWNGRADE_LOCKED_STORAGE_VERSION, metaStorageVersion(path));
-                assertOlderReleaseRefuses(path);
-
-                // The writer repairs _txn on open, and the next downgrade start unlocks the table.
-                engine.getWriter(token, "test").close();
-                drainWalQueue();
-                engine.releaseAllWriters();
-                engine.releaseAllReaders();
-                downgradeStart(token);
-                Assert.assertEquals(ColumnType.VERSION, metaStorageVersion(path));
-                assertOlderReleaseOpens(path);
-                assertDedupSortedBits(token, "00");
-                assertQuery("t").timestamp("ts").expectSize().returns("""
-                        ts\tk\tv
-                        2024-09-01T00:00:00.000000Z\t1\t1
-                        2024-09-02T00:00:00.000000Z\t1\t2
-                        """);
             }
         });
     }
@@ -666,52 +498,6 @@ public class DowngradeLockTest extends AbstractCairoTest {
                 Assert.assertEquals("the downgrade start must remove every _cv trailer, named or not", 0, cvMagicCount(path));
                 assertOlderReleaseOpens(path);
                 assertQuery("t").timestamp("ts").expectSize().returns("ts\tv\n2024-09-01T00:00:00.000000Z\t12\n");
-            }
-        });
-    }
-
-    @Test
-    public void testDowngradeStartRewritesRetiredGeometryGenerations() throws Exception {
-        assertMemoryLeak(() -> {
-            final TableToken token = createCompositeTable();
-            // Generations _txn does not name, which 10.2.0's purge may still be asked to delete: a size-cap rotation
-            // retires one next to a composite partition's current generation, a MAKE-PLAIN one in a plain
-            // partition's directory.
-            final int nextGeneration;
-            try (TableReader reader = engine.getReader(token)) {
-                Assert.assertTrue(reader.getTxFile().isPartitionComposite(0));
-                Assert.assertFalse(reader.getTxFile().isPartitionComposite(1));
-                nextGeneration = TxReader.geometryGeneration(reader.getTxFile().getGeometryRef(0)) + 1;
-            }
-            plantRetiredGeometryGeneration(token, 0, nextGeneration);
-            plantRetiredGeometryGeneration(token, 1, 0);
-            engine.releaseAllReaders();
-
-            downgradeStart(token);
-            try (Path path = new Path()) {
-                Assert.assertEquals(ColumnType.COMPOSITE_STORAGE_VERSION, metaStorageVersion(tablePath(path, token)));
-            }
-            assertOlderReleaseReadsGeometry(token);
-            assertQuery("select count() from t").noRandomAccess().expectSize().returns("count\n21400\n");
-        });
-    }
-
-    @Test
-    public void testDowngradeStartSkipsMissingParquetMetadata() throws Exception {
-        // A parquet partition without a local _pm has no footer to change: the start unlocks the table and creates
-        // no _pm.
-        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
-        assertMemoryLeak(() -> {
-            final TableToken token = createParquetPartitionWithBothSections();
-            try (Path path = new Path(); Path pmPath = new Path()) {
-                tablePath(path, token);
-                parquetMetadataPath(pmPath, token);
-                Assert.assertTrue(configuration.getFilesFacade().removeQuiet(pmPath.$()));
-
-                downgradeStart(token);
-                Assert.assertEquals(ColumnType.VERSION, metaStorageVersion(path));
-                assertOlderReleaseOpens(path);
-                Assert.assertFalse("the downgrade start must not create a missing _pm", configuration.getFilesFacade().exists(pmPath.$()));
             }
         });
     }
@@ -933,18 +719,18 @@ public class DowngradeLockTest extends AbstractCairoTest {
     }
 
     /**
-     * Reads the record at {@code offset} of {@code file} by the rule of 10.2.0, which knows only the record format
-     * before the dedup sort version: magic {@link PartitionGeometryFile#LEGACY_MAGIC}, pieces of
-     * {@link PartitionGeometryFile#LEGACY_PIECE_SIZE} bytes and a checksum over that layout. Returns the sum of the
+     * Reads the record at {@code offset} of {@code file} by the rule of 4.1.x-4.2.2, which knows only the base
+     * {@code GEOM} record format: magic {@link PartitionGeometryFile#MAGIC}, pieces of
+     * {@link PartitionGeometryFile#PIECE_SIZE} bytes and a checksum over that layout. Returns the sum of the
      * pieces' row counts.
      */
     private static long assertOlderReleaseReadsGeometryRecord(ByteBuffer file, int offset, String recordName) {
         final int magic = file.getInt(offset + PartitionGeometryFile.HEADER_OFFSET_MAGIC_32);
-        Assert.assertEquals("magic of " + recordName, PartitionGeometryFile.LEGACY_MAGIC, magic);
+        Assert.assertEquals("magic of " + recordName, PartitionGeometryFile.MAGIC, magic);
         final int pieceCount = file.getInt(offset + PartitionGeometryFile.HEADER_OFFSET_PIECE_COUNT_32);
         Assert.assertTrue(pieceCount > 0 && pieceCount <= 1 << 20);
         final int piecesLo = offset + PartitionGeometryFile.HEADER_SIZE;
-        final int recordHi = piecesLo + pieceCount * PartitionGeometryFile.LEGACY_PIECE_SIZE;
+        final int recordHi = piecesLo + pieceCount * PartitionGeometryFile.PIECE_SIZE;
         Assert.assertTrue(recordHi <= file.limit());
         long h = 0xcbf29ce484222325L;
         h = mix(h, magic);
@@ -957,7 +743,7 @@ public class DowngradeLockTest extends AbstractCairoTest {
         long rowCount = 0;
         for (int p = piecesLo; p < recordHi; p += Long.BYTES) {
             h = mix(h, file.getLong(p));
-            if ((p - piecesLo) % PartitionGeometryFile.LEGACY_PIECE_SIZE == PartitionGeometryFile.PIECE_OFFSET_ROW_COUNT_64) {
+            if ((p - piecesLo) % PartitionGeometryFile.PIECE_SIZE == PartitionGeometryFile.PIECE_OFFSET_ROW_COUNT_64) {
                 rowCount += file.getLong(p);
             }
         }
@@ -1012,15 +798,36 @@ public class DowngradeLockTest extends AbstractCairoTest {
                 if (txFile.isPartitionComposite(i)) {
                     final long ref = txFile.getGeometryRef(i);
                     final int magic = geometryFile(reader, token, path, i, TxReader.geometryGeneration(ref)).getInt((int) TxReader.geometryOffset(ref));
-                    sink.append(switch (magic) {
-                        case PartitionGeometryFile.MAGIC -> "GEO2";
-                        case PartitionGeometryFile.LEGACY_MAGIC -> "GEOM";
-                        default -> Integer.toHexString(magic);
-                    }).append('@').append(TxReader.geometryGeneration(ref)).append(':').append(TxReader.geometryOffset(ref)).append(' ');
+                    sink.append(magic == PartitionGeometryFile.MAGIC ? "GEOM" : Integer.toHexString(magic))
+                            .append('@').append(TxReader.geometryGeneration(ref)).append(':').append(TxReader.geometryOffset(ref)).append(' ');
                 }
             }
         }
         return sink.toString();
+    }
+
+    /**
+     * Overwrites the active A/B slot's base-header writer stamp in {@code _txn} with {@code stampValue}
+     * (simulating a commit by an older binary that did not update the stamp, or by a newer unknown version).
+     */
+    private static void corruptActiveTxnWriterStamp(TableToken token, int stampValue) {
+        final FilesFacade ff = configuration.getFilesFacade();
+        final long tempMem8b = Unsafe.malloc(Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+        try (Path path = new Path()) {
+            tablePath(path, token).concat(TableUtils.TXN_FILE_NAME);
+            final long fd = TableUtils.openRW(ff, path.$(), LOG, configuration.getWriterFileOpenOpts());
+            try {
+                final long version = TableUtils.readLongOrFail(ff, fd, TableUtils.TX_BASE_OFFSET_VERSION_64, tempMem8b, path.$());
+                final long stampOffset = (version & 1L) == 0L
+                        ? TableUtils.TX_BASE_OFFSET_WRITER_STAMP_A_32
+                        : TableUtils.TX_BASE_OFFSET_WRITER_STAMP_B_32;
+                TableUtils.writeIntOrFail(ff, fd, stampOffset, stampValue, tempMem8b, path);
+            } finally {
+                ff.close(fd);
+            }
+        } finally {
+            Unsafe.free(tempMem8b, Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+        }
     }
 
     private static boolean cvAreaHasTrailer(FilesFacade ff, long fd, Path path, long tempMem8b, int offsetField, int sizeField) {
@@ -1151,41 +958,6 @@ public class DowngradeLockTest extends AbstractCairoTest {
         path.concat(TableUtils.PARTITION_GEOMETRY_FILE_NAME).put('.').put(generation);
     }
 
-    /**
-     * Fails every write to a {@code _geometry} file opened while {@code isGeometryWriteFailing} is set, or, with
-     * {@code isFirstRecordOnly}, only the writes at offset 0.
-     */
-    private static FilesFacade geometryWriteFailingFacade(AtomicBoolean isGeometryWriteFailing, boolean isFirstRecordOnly) {
-        return new TestFilesFacadeImpl() {
-            private long geometryFd = -1;
-
-            @Override
-            public boolean close(long fd) {
-                if (fd == geometryFd) {
-                    geometryFd = -1;
-                }
-                return super.close(fd);
-            }
-
-            @Override
-            public long openRW(LPSZ name, int opts) {
-                final long fd = super.openRW(name, opts);
-                if (isGeometryWriteFailing.get() && Utf8s.containsAscii(name, TableUtils.PARTITION_GEOMETRY_FILE_NAME)) {
-                    geometryFd = fd;
-                }
-                return fd;
-            }
-
-            @Override
-            public long write(long fd, long address, long len, long offset) {
-                if (fd == geometryFd && (!isFirstRecordOnly || offset == 0)) {
-                    return -1;
-                }
-                return super.write(fd, address, len, offset);
-            }
-        };
-    }
-
     private static int metaStorageVersion(Path tablePath) {
         final int len = tablePath.size();
         try (MemoryMR mem = Vm.getCMRInstance()) {
@@ -1228,16 +1000,53 @@ public class DowngradeLockTest extends AbstractCairoTest {
     }
 
     /**
-     * Copies the file that holds the current record of composite partition 0, as it is, to
-     * {@code _geometry.<generation>} of partition {@code partitionIndex}, leaving {@code _txn} alone: a generation
-     * nothing names, of the kind a rotation or a MAKE-PLAIN leaves for the purge.
+     * Parses the first partition's {@code _pm} footer using 4.2.0-4.2.2 section-walking rules:
+     * only {@code SEQ_TXN} (bit 0), {@code SCRATCHPAD} (bit 1), and {@code INDEX_ROW_MAP} (bit 32)
+     * are known, and unknown optional bit 3 ({@code DEDUP_SORT_VERSION}) is ignored.
      */
-    private static void plantRetiredGeometryGeneration(TableToken token, int partitionIndex, int generation) throws IOException {
+    private static String readPmIndexRowMapAsOlderRelease(TableToken token) throws IOException {
+        final long parquetFileSize;
         try (TableReader reader = engine.getReader(token); Path path = new Path()) {
-            final ByteBuffer source = geometryFile(reader, token, path, 0, TxReader.geometryGeneration(reader.getTxFile().getGeometryRef(0)));
-            Assert.assertNotNull(source);
-            geometryFilePath(reader, token, path, partitionIndex, generation);
-            Files.write(Paths.get(path.toString()), source.array(), StandardOpenOption.CREATE_NEW);
+            parquetFileSize = reader.getTxFile().getPartitionParquetFileSize(0);
+            parquetMetadataPath(path, token);
+            final ByteBuffer pm = ByteBuffer.wrap(Files.readAllBytes(Paths.get(path.toString()))).order(ByteOrder.LITTLE_ENDIAN);
+            int size = (int) pm.getLong(0);
+            while (true) {
+                final int footerLen = pm.getInt(size - Integer.BYTES);
+                final int footer = size - Integer.BYTES - footerLen;
+                if (pm.getLong(footer) + pm.getInt(footer + 8) + 8 == parquetFileSize) {
+                    final int rgCount = pm.getInt(footer + 12);
+                    final long flags = pm.getLong(footer + 32);
+                    Assert.assertTrue((flags & PM_INDEX_ROW_MAP_BIT) != 0);
+                    int cursor = footer + 40 + rgCount * 4;
+                    if ((flags & 1L) != 0) {
+                        cursor += 8; // SEQ_TXN
+                    }
+                    if ((flags & 2L) != 0) {
+                        final int entryCount = pm.getInt(cursor);
+                        cursor += 4;
+                        for (int e = 0; e < entryCount; e++) {
+                            final int len = pm.getInt(cursor + 4);
+                            cursor += 8 + len;
+                        }
+                    }
+                    final long indexRowCount = pm.getLong(cursor);
+                    cursor += 8;
+                    final StringBuilder sink = new StringBuilder().append(indexRowCount).append(':');
+                    for (int i = 0; i < rgCount; i++) {
+                        sink.append(' ').append(pm.getLong(cursor));
+                        cursor += 8;
+                    }
+                    final int crcOffset = footer + footerLen - Integer.BYTES;
+                    // Both Rust forward walking (cursor == crcOffset) AND Java backward offset
+                    // (crcOffset - indexRowMapSize) must land on the exact same INDEX_ROW_MAP bytes!
+                    Assert.assertEquals("INDEX_ROW_MAP must sit immediately before CRC", crcOffset, cursor);
+                    return sink.toString();
+                }
+                final int prevSize = (int) pm.getLong(footer + 24);
+                Assert.assertTrue("no _pm footer names the parquet file size", prevSize > 0 && prevSize < size);
+                size = prevSize;
+            }
         }
     }
 
@@ -1274,7 +1083,7 @@ public class DowngradeLockTest extends AbstractCairoTest {
             while (true) {
                 final int footer = size - Integer.BYTES - pm.getInt(size - Integer.BYTES);
                 if (pm.getLong(footer) + pm.getInt(footer + 8) + 8 == parquetFileSize) {
-                    return pm.getLong(footer + 32) & (PM_DEDUP_SORT_BIT | PM_INDEX_ROW_MAP_BIT);
+                    return pm.getLong(footer + 32) & (PM_SCRATCHPAD_BIT | PM_INDEX_ROW_MAP_BIT);
                 }
                 final int prevSize = (int) pm.getLong(footer + 24);
                 Assert.assertTrue("no _pm footer names the parquet file size", prevSize > 0 && prevSize < size);
@@ -1444,7 +1253,7 @@ public class DowngradeLockTest extends AbstractCairoTest {
         engine.releaseAllWriters();
         engine.releaseAllReaders();
         Assert.assertEquals("the O3 merge must update the parquet partition in place", nameTxn, parquetPartitionNameTxn(token));
-        Assert.assertEquals(PM_DEDUP_SORT_BIT | PM_INDEX_ROW_MAP_BIT, pmSectionFlags(token));
+        Assert.assertEquals(PM_SCRATCHPAD_BIT | PM_INDEX_ROW_MAP_BIT, pmSectionFlags(token));
         return token;
     }
 

@@ -720,8 +720,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 tableWriter.getTxn() + 1,
                 tableWriter.getCompositePartitionSeqTxn(),
                 tableWriter.getConfiguration().getMicrosecondClock().getTicks(),
-                tableWriter.getFlushCommitMode(),
-                tableWriter.getConfiguration().isCommitModeAdaptiveDowngrade()
+                tableWriter.getFlushCommitMode()
         );
 
         // The floor is the partition's OWN first piece, not the incoming o3TimestampMin, which under a rows-less
@@ -1641,8 +1640,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     tableWriter.getTxn() + 1,
                     tableWriter.getCompositePartitionSeqTxn(),
                     tableWriter.getConfiguration().getMicrosecondClock().getTicks(),
-                    tableWriter.getFlushCommitMode(),
-                    tableWriter.getConfiguration().isCommitModeAdaptiveDowngrade()
+                    tableWriter.getFlushCommitMode()
             );
             published = true;
         } finally {
@@ -4994,7 +4992,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
      * commit has none or when parquet does not keep that order, see {@link TableUtils#getParquetDedupSortVersion}.
      */
     private static long getParquetDedupSortVersion(TableWriter tableWriter) {
-        return TableUtils.getParquetDedupSortVersion(tableWriter.getConfiguration(), tableWriter.getMetadata(), tableWriter.getCommitDedupSortVersion());
+        return TableUtils.getParquetDedupSortVersion(tableWriter.getMetadata(), tableWriter.getCommitDedupSortVersion());
     }
 
     /**

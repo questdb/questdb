@@ -162,6 +162,9 @@ public class TxReader implements Closeable, Mutable {
     protected long transientRowCount;
     protected long truncateVersion;
     protected long txn;
+    // Writer version decoded from TX_BASE_OFFSET_WRITER_STAMP_A_32/_B_32 for the active slot (0 when the
+    // stamp is absent or stale, meaning an older binary wrote the record).
+    protected int writerVersion;
     private int baseOffset;
     // Verify once per open mapping. Ordinary reloads rely on the transaction publication protocol.
     // A failed initial load (including A/B fallback) must not consume this check.
@@ -214,6 +217,14 @@ public class TxReader implements Closeable, Mutable {
         mem.putInt(isA ? TX_BASE_OFFSET_A_32 : TX_BASE_OFFSET_B_32, baseOffset);
         mem.putInt(isA ? TX_BASE_OFFSET_SYMBOLS_SIZE_A_32 : TX_BASE_OFFSET_SYMBOLS_SIZE_B_32, symbolsSize);
         mem.putInt(isA ? TX_BASE_OFFSET_PARTITIONS_SIZE_A_32 : TX_BASE_OFFSET_PARTITIONS_SIZE_B_32, partitionSegmentSize);
+        mem.putInt(TX_BASE_OFFSET_WRITER_STAMP_A_32, 0);
+        mem.putInt(TX_BASE_OFFSET_WRITER_STAMP_B_32, 0);
+        if (writerVersion >= TX_WRITER_VERSION_DEDUP_SORT) {
+            mem.putInt(
+                    isA ? TX_BASE_OFFSET_WRITER_STAMP_A_32 : TX_BASE_OFFSET_WRITER_STAMP_B_32,
+                    txnWriterStamp(txn, TX_WRITER_STAMP_V1_XOR)
+            );
+        }
 
         mem.putLong(baseOffset + TX_OFFSET_TXN_64, txn);
         mem.putLong(baseOffset + TX_OFFSET_TRANSIENT_ROW_COUNT_64, transientRowCount);
@@ -274,6 +285,8 @@ public class TxReader implements Closeable, Mutable {
                         && !isPartitionCompositeByRawIndex(i - PARTITION_VERSION_OFFSET)
                         && (isPartitionOffset3Cleared(value) || (value & PARTITION_SEQ_TXN_VALID_BIT) == 0)) {
                     value = 0L;
+                } else if (writerVersion < TX_WRITER_VERSION_DEDUP_SORT) {
+                    value &= ~PARTITION_DEDUP_SORTED_BIT;
                 }
             }
             long offset = TableUtils.getPartitionTableIndexOffset(partitionTableOffset, i);
@@ -747,7 +760,7 @@ public class TxReader implements Closeable, Mutable {
     }
 
     public boolean isPartitionDedupSortedByRawIndex(int indexRaw) {
-        if (isPartitionParquetByRawIndex(indexRaw)) {
+        if (writerVersion < TX_WRITER_VERSION_DEDUP_SORT || isPartitionParquetByRawIndex(indexRaw)) {
             return false;
         }
         // getPartitionOffset3 folds the legacy all-ones word, which has bit 57 set, to 0.
@@ -1130,6 +1143,7 @@ public class TxReader implements Closeable, Mutable {
         if (geometryVersion < 0) {
             return false;
         }
+        writerVersion = unsafeReadWriterVersion(txn);
         symbolColumnCount = symbolsSize / Long.BYTES;
         lagRowCount = getInt(TX_OFFSET_LAG_ROW_COUNT_32);
         lagMinTimestamp = getLong(TX_OFFSET_LAG_MIN_TIMESTAMP_64);
@@ -1343,6 +1357,20 @@ public class TxReader implements Closeable, Mutable {
         // later record. The value only keys the composite geometry cache, and the first commit moves it into the
         // stamped base-header slot, so fold a negative value to 0 instead of reading it as tearing.
         return Math.max(0, roTxMemBase.getInt(areaBaseOffset + TX_OFFSET_GEOMETRY_VERSION_32));
+    }
+
+    /**
+     * Decodes the writer version that published the active A/B slot for {@code areaTxn}.
+     * Returns {@code 0} when the slot's stamp does not match any known writer version (meaning an older
+     * binary that does not write the stamp published this record).
+     */
+    private int unsafeReadWriterVersion(long areaTxn) {
+        final boolean isA = (areaTxn & 1) == 0;
+        final int stamp = roTxMemBase.getInt(isA ? TX_BASE_OFFSET_WRITER_STAMP_A_32 : TX_BASE_OFFSET_WRITER_STAMP_B_32);
+        if (stamp == txnWriterStamp(areaTxn, TX_WRITER_STAMP_V1_XOR)) {
+            return TX_WRITER_VERSION_DEDUP_SORT;
+        }
+        return 0;
     }
 
     public int unsafeReadSymbolColumnCount() {
@@ -1584,6 +1612,7 @@ public class TxReader implements Closeable, Mutable {
         version = -1;
         txn = -1;
         seqTxn = -1;
+        writerVersion = 0;
     }
 
     protected int findAttachedPartitionRawIndex(long timestamp) {

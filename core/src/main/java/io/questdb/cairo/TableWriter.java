@@ -11629,8 +11629,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     txWriter.getTxn() + 1,
                     getCompositePartitionSeqTxn(),
                     configuration.getMicrosecondClock().getTicks(),
-                    getFlushCommitMode(),
-                    configuration.isCommitModeAdaptiveDowngrade()
+                    getFlushCommitMode()
             );
             setGeometryRefRetiringGenerations(partitionTs, geometryRef);
         } else {
@@ -13140,8 +13139,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
      */
     private boolean isConvertedPartitionDedupSorted(long partitionTimestamp, long partitionRowCount) {
         if (partitionRowCount == 0
-                || getDedupSortVersion() == PartitionGeometryFile.DEDUP_SORT_VERSION_UNSET
-                || configuration.isCommitModeAdaptiveDowngrade()) {
+                || getDedupSortVersion() == PartitionGeometryFile.DEDUP_SORT_VERSION_UNSET) {
             return false;
         }
         setPathForNativePartition(other.trimTo(pathSize), timestampType, partitionBy, partitionTimestamp, getTxn());
@@ -13776,8 +13774,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     txWriter.getTxn() + 1,
                     getCompositePartitionSeqTxn(),
                     configuration.getMicrosecondClock().getTicks(),
-                    getFlushCommitMode(),
-                    configuration.isCommitModeAdaptiveDowngrade()
+                    getFlushCommitMode()
             );
             setGeometryRefRetiringGenerations(partitionTs, geometryRef);
             // The partition ends up plain with fewer rows under the same name txn, and later in-place appends
@@ -14312,8 +14309,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 txWriter.getTxn() + 1,
                 getCompositePartitionSeqTxn(),
                 configuration.getMicrosecondClock().getTicks(),
-                getFlushCommitMode(),
-                configuration.isCommitModeAdaptiveDowngrade()
+                getFlushCommitMode()
         );
         setGeometryRefRetiringGenerations(partitionTs, geometryRef);
 
@@ -18589,7 +18585,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 parquetBloomFilterIndexes,
                 -1L,
                 partitionSeqTxn,
-                TableUtils.getParquetDedupSortVersion(configuration, metadata, metadata.getDedupVersion()),
+                TableUtils.getParquetDedupSortVersion(metadata, metadata.getDedupVersion()),
                 // the copy keeps the rows and their order, so the dedup key order the partition claims holds for it;
                 // without the claim, each row group checks its rows
                 !txWriter.isPartitionDedupSorted(partitionIndex)
@@ -18812,8 +18808,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 txWriter.getTxn() + 1,
                 getCompositePartitionSeqTxn(),
                 configuration.getMicrosecondClock().getTicks(),
-                getFlushCommitMode(),
-                configuration.isCommitModeAdaptiveDowngrade()
+                getFlushCommitMode()
         );
         setGeometryRefRetiringGenerations(partitionTs, geometryRef);
     }
@@ -22913,8 +22908,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                             txWriter.getTxn() + 1,
                             getCompositePartitionSeqTxn(),
                             configuration.getMicrosecondClock().getTicks(),
-                            getFlushCommitMode(),
-                            configuration.isCommitModeAdaptiveDowngrade()
+                            getFlushCommitMode()
                     );
                     txWriter.updatePartitionSizeByTimestamp(targetPartition, newLiveRows);
                     setGeometryRefRetiringGenerations(targetPartition, targetGeometryRef);
@@ -24021,8 +24015,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 txWriter.getTxn() + 1,
                 getCompositePartitionSeqTxn(),
                 configuration.getMicrosecondClock().getTicks(),
-                getFlushCommitMode(),
-                configuration.isCommitModeAdaptiveDowngrade()
+                getFlushCommitMode()
         );
         setGeometryRefRetiringGenerations(partitionTs, geometryRef);
     }

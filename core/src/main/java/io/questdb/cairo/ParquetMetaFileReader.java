@@ -122,10 +122,15 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
     private static final int COLUMN_CHUNK_STAT_FLAGS_OFF = 2;
     private static final int COLUMN_CHUNK_TOTAL_COMPRESSED_OFF = 24;
     private static final int COLUMN_DESCRIPTOR_SIZE = 32;
-    // Optional footer flag, section [u32 keyOffsetShifted; rowGroupCount][i64 dedupSortVersion; rowGroupCount]:
-    // shifted out-of-line offset (0 if none) of each row group's first/last dedup keys, then the dedup version whose
-    // keys sort each row group within equal designated timestamps, DEDUP_SORT_VERSION_UNSET for no claim.
-    private static final long DEDUP_SORT_VERSION_FOOTER_FLAG = 1L << 3;
+    // Reserved scratchpad entry ("DEDP") carrying per-row-group dedup sort metadata inside the
+    // SCRATCHPAD footer section (bit 1), bound to (parquet_footer_offset, parquet_footer_length):
+    // [u32 code="DEDP"][u32 len][u64 boundFooterOff][u32 boundFooterLen][u32 keyOffShifted; N][i64 version; N].
+    // Storing it as the last scratchpad entry keeps INDEX_ROW_MAP (bit 32) immediately before CRC so
+    // both 4.2.0-4.2.2 Rust forward walking and Java backward offset parsing locate INDEX_ROW_MAP cleanly.
+    private static final int DEDUP_SORT_SCRATCHPAD_CODE = 0x4445_4450;
+    private static final int DEDUP_SORT_SCRATCHPAD_HEADER_SIZE = Long.BYTES + Integer.BYTES;
+    private static final int SCRATCHPAD_ENTRY_HEADER_SIZE = 2 * Integer.BYTES;
+    private static final long SCRATCHPAD_FOOTER_FLAG = 1L << 1;
     // Column descriptor layout (32B each, starting at header offset 24)
     private static final int COL_DESC_COL_TYPE_OFF = 12;
     private static final int COL_DESC_ID_OFF = 8;
@@ -1165,13 +1170,9 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
         // signal corruption. baseFooterLength already includes the trailing CRC.
         final boolean hasIndexRowMap = (footerFeatureFlags & INDEX_ROW_MAP_FOOTER_FLAG) != 0;
         final long indexRowMapSize = hasIndexRowMap ? Long.BYTES + rowGroupCountLong * Long.BYTES : 0;
-        final boolean hasDedupSortVersions = (footerFeatureFlags & DEDUP_SORT_VERSION_FOOTER_FLAG) != 0;
-        final long dedupSortKeyOffsetsSize = hasDedupSortVersions ? rowGroupCountLong * Integer.BYTES : 0;
-        final long dedupSortVersionsSize = hasDedupSortVersions ? rowGroupCountLong * Long.BYTES : 0;
-        final long dedupSortSectionSize = dedupSortKeyOffsetsSize + dedupSortVersionsSize;
         long knownOptionalFeatureFlags = featureFlags & OPTIONAL_FEATURE_MASK;
-        long knownOptionalFooterFeatureFlags = footerFeatureFlags & OPTIONAL_FEATURE_MASK & ~DEDUP_SORT_VERSION_FOOTER_FLAG;
-        final long expectedFooterLength = baseFooterLength + dedupSortSectionSize + indexRowMapSize;
+        long knownOptionalFooterFeatureFlags = footerFeatureFlags & OPTIONAL_FEATURE_MASK;
+        final long expectedFooterLength = baseFooterLength + indexRowMapSize;
         if (knownOptionalFeatureFlags == 0
                 && knownOptionalFooterFeatureFlags == 0
                 && currentFooterLength != expectedFooterLength) {
@@ -1180,8 +1181,8 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
                     .put(", actual=").put(currentFooterLength)
                     .put(']');
         }
-        // Footer-flag sections sit in ascending bit order and end at the CRC, which sits at the end of the
-        // footer length: the index row map (bit 32) is last, the dedup sort section (bit 3) precedes it.
+        // INDEX_ROW_MAP (bit 32) sits last immediately before the CRC; when present, the reserved
+        // DEDUP_SORT_SCRATCHPAD_CODE entry sits at the end of the SCRATCHPAD section right before it.
         final long entriesEndOffset = currentOffset + FOOTER_FIXED_SIZE + rowGroupCountLong * ROW_GROUP_ENTRY_SIZE;
         long indexRowMapAddr = 0;
         if (hasIndexRowMap) {
@@ -1196,16 +1197,21 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
             indexRowMapAddr = addr + indexRowMapOffset;
         }
         long dedupSortVersionsAddr = 0;
-        if (hasDedupSortVersions) {
-            final long dedupSortSectionOffset = currentOffset + currentFooterLength - Integer.BYTES - indexRowMapSize - dedupSortSectionSize;
-            if (dedupSortSectionOffset < entriesEndOffset) {
-                throw CairoException.critical(0)
-                        .put("invalid _pm dedup sort versions [rowGroupCount=").put(rowGroupCount)
-                        .put(", footerOffset=").put(currentOffset)
-                        .put(", footerLength=").put(currentFooterLength)
-                        .put(']');
+        if ((footerFeatureFlags & SCRATCHPAD_FOOTER_FLAG) != 0) {
+            final long dedupSortKeyOffsetsSize = rowGroupCountLong * Integer.BYTES;
+            final long dedupSortVersionsSize = rowGroupCountLong * Long.BYTES;
+            final long entryContentLen = DEDUP_SORT_SCRATCHPAD_HEADER_SIZE + dedupSortKeyOffsetsSize + dedupSortVersionsSize;
+            final long entryOffset = currentOffset + currentFooterLength - Integer.BYTES - indexRowMapSize
+                    - SCRATCHPAD_ENTRY_HEADER_SIZE - entryContentLen;
+            if (entryOffset >= entriesEndOffset + Integer.BYTES) {
+                final long entryAddr = addr + entryOffset;
+                if (Unsafe.getInt(entryAddr) == DEDUP_SORT_SCRATCHPAD_CODE
+                        && Integer.toUnsignedLong(Unsafe.getInt(entryAddr + Integer.BYTES)) == entryContentLen
+                        && Unsafe.getLong(entryAddr + SCRATCHPAD_ENTRY_HEADER_SIZE) == Unsafe.getLong(footerAddr + FOOTER_PARQUET_FOOTER_OFFSET_OFF)
+                        && Unsafe.getInt(entryAddr + SCRATCHPAD_ENTRY_HEADER_SIZE + Long.BYTES) == Unsafe.getInt(footerAddr + FOOTER_PARQUET_FOOTER_LENGTH_OFF)) {
+                    dedupSortVersionsAddr = entryAddr + SCRATCHPAD_ENTRY_HEADER_SIZE + DEDUP_SORT_SCRATCHPAD_HEADER_SIZE + dedupSortKeyOffsetsSize;
+                }
             }
-            dedupSortVersionsAddr = addr + dedupSortSectionOffset + dedupSortKeyOffsetsSize;
         }
 
         long minBlockSize = ROW_GROUP_BLOCK_HEADER_SIZE + (long) columnCount * COLUMN_CHUNK_SIZE;

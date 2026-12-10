@@ -151,7 +151,7 @@ pub struct RowGroupBlockBuilder {
     /// (col_index, parquet_offset, parquet_length) for external bloom filters.
     external_bloom_filters: Vec<(usize, u64, u64)>,
     /// Footer-side per-row-group entry, not part of the block bytes; see
-    /// `FooterFeatureFlags::DEDUP_SORT_VERSION_BIT`.
+    /// `DEDUP_SORT_SCRATCHPAD_CODE` entry in the scratchpad section.
     dedup_sort_version: i64,
     /// Dedup keys of the first and the last row, written once into the block's
     /// out-of-line tail and referenced from the footer by a shifted offset;
@@ -412,12 +412,10 @@ impl RowGroupBlockBuilder {
         &self,
         buf: &mut Vec<u8>,
         base_offset: usize,
-        include_dedup_sort_keys: bool,
     ) -> ParquetMetaResult<(u64, u32)> {
         let block_offset = self.write_body_at(buf, base_offset);
         let (first, last) = &self.dedup_sort_keys;
-        if !include_dedup_sort_keys
-            || self.dedup_sort_version == DEDUP_SORT_VERSION_UNSET
+        if self.dedup_sort_version == DEDUP_SORT_VERSION_UNSET
             || first.is_empty()
             || last.is_empty()
         {

@@ -44,10 +44,10 @@ import static io.questdb.cairo.TableUtils.*;
 
 public final class TxWriter extends TxReader implements Closeable, Mutable, SymbolValueCountCollector {
     private final CairoConfiguration configuration;
-    // False on a downgrade start (cairo.commit.mode.adaptive.downgrade=true): the instance sets no dedup sorted
-    // bit, since an older release keeps the bit when it writes the partition's rows. See
-    // clearPartitionsDedupSortedAndCommit().
-    private final boolean isDedupSortedBitAllowed;
+    // The writer version that published the committed record currently at readBaseOffset (0 when written by an older
+    // binary that does not maintain PARTITION_DEDUP_SORTED_BIT). Used by commitPartitionRange so copied untouched
+    // partition entries never launder stale dedup-sorted bits under a fresh writer stamp.
+    private int committedWriterVersion;
     // The partition-table part of the body checksum (TableUtils.combineTxnBodyChecksum), one entry per A/B
     // slot, hashed from the bytes that slot's area holds. The fast path rewrites only header words of the
     // area it republishes, so its checksum needs the header hash plus this entry -- O(1) instead of a pass
@@ -94,7 +94,6 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
         super(ff);
         this.configuration = configuration;
         this.commitMode = configuration.getCommitMode();
-        this.isDedupSortedBitAllowed = !configuration.isCommitModeAdaptiveDowngrade();
     }
 
     /**
@@ -279,24 +278,6 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
         return isChanged;
     }
 
-    /**
-     * Clears {@link TxReader#PARTITION_DEDUP_SORTED_BIT} on every partition, commits only that as a new record and
-     * makes {@code _txn} durable. A downgrade start only, before any writer opens: an older release keeps the bit
-     * when it writes a partition's rows, so after the next upgrade the bit could claim an order the rows no longer
-     * have. Writes nothing when no partition has the bit.
-     *
-     * @return true when a partition had the bit
-     */
-    public boolean clearPartitionsDedupSortedAndCommit() {
-        if (!clearPartitionsDedupSorted()) {
-            return false;
-        }
-        final int partitionCount = getPartitionCount();
-        commitPartitionRange(CommitMode.NOSYNC, 0, partitionCount, partitionCount);
-        fsync();
-        return true;
-    }
-
     @Override
     public void close() {
         try {
@@ -339,6 +320,7 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
             // treats a record whose checksum stamp names it but whose geometry stamp does not as torn, falls
             // back to the previous area and can never acquire this txn, so restamp it for the new txn.
             storeGeometryVersion(writeBaseOffset);
+            storeWriterStamp(writeBaseOffset);
 
             // The fast path keeps the previous record's structure, so the committed size is readRecordSize
             // and the partition table starts at getPartitionTableSizeOffset(symbolColumnCount), the range the
@@ -352,6 +334,7 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
 
             Unsafe.storeFence();
             txMemBase.putLong(TX_BASE_OFFSET_VERSION_64, ++baseVersion);
+            committedWriterVersion = TX_WRITER_VERSION_CURRENT;
 
             super.switchRecord(writeBaseOffset, writeAreaSize); // writeAreaSize should be between records
             readBaseOffset = writeBaseOffset;
@@ -406,15 +389,24 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
         for (long offset = 0; offset < partitionsOffset; offset += Long.BYTES) {
             putLong(offset, txMemBase.getLong(readBaseOffset + offset));
         }
+        final boolean stripStaleDedupSorted = committedWriterVersion < TX_WRITER_VERSION_DEDUP_SORT;
         int dst = 0;
         for (int i = 0; i < rawLo; i++) {
-            putLong(getPartitionTableIndexOffset(partitionTableOffset, dst++), committedPartitionLong(partitionTableOffset, i));
+            long value = committedPartitionLong(partitionTableOffset, i);
+            if (stripStaleDedupSorted && (i % LONGS_PER_TX_ATTACHED_PARTITION) == PARTITION_VERSION_OFFSET) {
+                value &= ~PARTITION_DEDUP_SORTED_BIT;
+            }
+            putLong(getPartitionTableIndexOffset(partitionTableOffset, dst++), value);
         }
         for (int i = 0; i < rawCount; i++) {
             putLong(getPartitionTableIndexOffset(partitionTableOffset, dst++), attachedPartitions.getQuick(rawLo + i));
         }
         for (int i = rawCommittedHi; i < committedPartitionLongs; i++) {
-            putLong(getPartitionTableIndexOffset(partitionTableOffset, dst++), committedPartitionLong(partitionTableOffset, i));
+            long value = committedPartitionLong(partitionTableOffset, i);
+            if (stripStaleDedupSorted && (i % LONGS_PER_TX_ATTACHED_PARTITION) == PARTITION_VERSION_OFFSET) {
+                value &= ~PARTITION_DEDUP_SORTED_BIT;
+            }
+            putLong(getPartitionTableIndexOffset(partitionTableOffset, dst++), value);
         }
         assert dst == partitionLongs;
         putInt(partitionTableOffset, partitionTableBytes);
@@ -872,7 +864,6 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
         final long word = getPartitionOffset3(indexRaw);
         // Parquet and composite partitions carry the claim elsewhere, the bit stays clear on them.
         final boolean isSet = isDedupSorted
-                && isDedupSortedBitAllowed
                 && !isPartitionParquetByRawIndex(indexRaw)
                 && (word & PARTITION_COMPOSITE_FLAG) == 0;
         final long updated = isSet ? word | PARTITION_DEDUP_SORTED_BIT : word & ~PARTITION_DEDUP_SORTED_BIT;
@@ -1381,6 +1372,7 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
         txMemBase.putInt(symbolSizeOffset, bytesSymbols);
         txMemBase.putInt(partitionsSizeOffset, bytesPartitions);
         storeGeometryVersion(areaOffset);
+        storeWriterStamp(areaOffset);
 
         // The size comes from calculateTxRecordSize and the partition-table start from TX_RECORD_HEADER_SIZE +
         // bytesSymbols (== getPartitionTableSizeOffset(symbolCount)), as the reader derives them. The checksum
@@ -1395,6 +1387,7 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
 
         Unsafe.storeFence();
         txMemBase.putLong(TX_BASE_OFFSET_VERSION_64, ++baseVersion);
+        committedWriterVersion = TX_WRITER_VERSION_CURRENT;
 
         readRecordSize = recordSize;
         readBaseOffset = areaOffset;
@@ -1488,8 +1481,18 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
             this.prevTransientRowCount = this.transientRowCount;
             this.prevMaxTimestamp = maxTimestamp;
             this.prevMinTimestamp = minTimestamp;
+            this.committedWriterVersion = writerVersion;
+            if (writerVersion < TX_WRITER_VERSION_DEDUP_SORT) {
+                // An older binary wrote this record and may have kept stale PARTITION_DEDUP_SORTED_BIT flags
+                // across writes. Clear them in memory (which also bumps recordStructureVersion and
+                // partitionTableVersion so both A and B areas are rewritten cleanly) before this writer
+                // can publish a fresh writer stamp.
+                clearPartitionsDedupSorted();
+                writerVersion = TX_WRITER_VERSION_CURRENT;
+            }
             return true;
         }
+        this.committedWriterVersion = 0;
         return false;
     }
 
@@ -1632,6 +1635,18 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
         txMemBase.putInt(
                 geometryVersionStampOffset,
                 (int) txMemBase.getLong(areaOffset + TX_OFFSET_TXN_64) ^ TX_GEOMETRY_VERSION_STAMP_XOR
+        );
+    }
+
+    // Stores the current writer-version stamp in the base-header slot of the area about to go live, before the
+    // storeFence() and version bump. Older binaries never write this offset, so any commit by an older binary
+    // leaves the stamp behind areaTxn and invalidates bits it does not maintain.
+    private void storeWriterStamp(int areaOffset) {
+        boolean currentIsA = (baseVersion & 1) == 0;
+        long stampOffset = currentIsA ? TX_BASE_OFFSET_WRITER_STAMP_B_32 : TX_BASE_OFFSET_WRITER_STAMP_A_32;
+        txMemBase.putInt(
+                stampOffset,
+                txnWriterStamp(txMemBase.getLong(areaOffset + TX_OFFSET_TXN_64), TX_WRITER_STAMP_V1_XOR)
         );
     }
 

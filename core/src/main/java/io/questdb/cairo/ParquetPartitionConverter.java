@@ -125,7 +125,7 @@ final class ParquetPartitionConverter implements QuietCloseable {
 
         // One plain folder copies its rows in order, so the dedup key order it claims holds for every row group.
         // Otherwise each row group checks its own rows: pieces and folders hold rows of one timestamp apart.
-        final long dedupSortVersion = TableUtils.getParquetDedupSortVersion(configuration, metadata, reader.getMetadata().getDedupVersion());
+        final long dedupSortVersion = TableUtils.getParquetDedupSortVersion(metadata, reader.getMetadata().getDedupVersion());
         final boolean isDedupSortChecked = hi - lo != 1 || txFile.isPartitionComposite(lo) || !txFile.isPartitionDedupSorted(lo);
         dedupKeyIds.clear();
         if (dedupSortVersion != ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET) {

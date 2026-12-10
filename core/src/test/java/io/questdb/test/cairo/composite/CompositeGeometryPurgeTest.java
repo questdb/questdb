@@ -1280,7 +1280,7 @@ public class CompositeGeometryPurgeTest extends AbstractCairoTest {
             target.of(configuration.getDbRoot()).concat(tt);
             TableUtils.setPathForNativePartition(target, ColumnType.TIMESTAMP, PartitionBy.DAY, partitionTs, nameTxnOf(partitionTs));
             geometryFile.read(ff, source, liveGeneration, liveOffset);
-            geometryFile.append(ff, target, generation, 0, configuration.getCommitMode(), false);
+            geometryFile.append(ff, target, generation, 0, configuration.getCommitMode());
         }
         Assert.assertTrue(
                 "planted generation " + generation + " holds no record",
@@ -1352,8 +1352,7 @@ public class CompositeGeometryPurgeTest extends AbstractCairoTest {
                             reader.getTxFile().getTxn() + 1,
                             reader.getTxFile().getSeqTxn(),
                             0,
-                            configuration.getCommitMode(),
-                            false
+                            configuration.getCommitMode()
                     );
                 }
             }

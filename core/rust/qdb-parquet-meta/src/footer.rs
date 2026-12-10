@@ -29,8 +29,9 @@ use crate::error::ParquetMetaResult;
 use crate::parquet_meta_err;
 use crate::types::{
     BlockAlignedOffset, FooterFeatureFlags, SeqTxn, BLOCK_ALIGNMENT_SHIFT,
-    DEDUP_SORT_VERSION_UNSET, FOOTER_CHECKSUM_SIZE, FOOTER_FIXED_SIZE, FOOTER_TRAILER_SIZE,
-    MAX_SCRATCHPAD_SIZE, ROW_GROUP_ENTRY_SIZE, SUPPORTED_FOOTER_SECTIONS,
+    DEDUP_SORT_SCRATCHPAD_CODE, DEDUP_SORT_SCRATCHPAD_HEADER_SIZE, DEDUP_SORT_VERSION_UNSET,
+    FOOTER_CHECKSUM_SIZE, FOOTER_FIXED_SIZE, FOOTER_TRAILER_SIZE, MAX_SCRATCHPAD_SIZE,
+    ROW_GROUP_ENTRY_SIZE, SUPPORTED_FOOTER_SECTIONS,
 };
 
 /// Index of the `SEQ_TXN_BIT` section in the footer-flag offsets array.
@@ -41,12 +42,8 @@ const _: () = assert!(SEQ_TXN_SECTION_IDX < SUPPORTED_FOOTER_SECTIONS);
 pub const SCRATCHPAD_SECTION_IDX: usize = 1;
 const _: () = assert!(SCRATCHPAD_SECTION_IDX < SUPPORTED_FOOTER_SECTIONS);
 
-/// Index of the `DEDUP_SORT_VERSION_BIT` section in the footer-flag offsets array.
-pub const DEDUP_SORT_VERSION_SECTION_IDX: usize = 2;
-const _: () = assert!(DEDUP_SORT_VERSION_SECTION_IDX < SUPPORTED_FOOTER_SECTIONS);
-
 /// Index of the `INDEX_ROW_MAP_BIT` section in the footer-flag offsets array.
-pub const INDEX_ROW_MAP_SECTION_IDX: usize = 3;
+pub const INDEX_ROW_MAP_SECTION_IDX: usize = 2;
 const _: () = assert!(INDEX_ROW_MAP_SECTION_IDX < SUPPORTED_FOOTER_SECTIONS);
 
 /// On-disk size of the dedup sort version array that ends the dedup sort section:
@@ -102,17 +99,6 @@ pub fn compute_section_offsets(
     if feature_flags.has_scratchpad() {
         offsets[SCRATCHPAD_SECTION_IDX] = cursor as u32;
         cursor += parse_scratchpad_size(data, cursor, end)?;
-    }
-    if feature_flags.has_dedup_sort_version() {
-        offsets[DEDUP_SORT_VERSION_SECTION_IDX] = cursor as u32;
-        cursor += dedup_sort_section_size(row_group_count);
-        if cursor > end {
-            return Err(parquet_meta_err!(
-                ParquetMetaErrorKind::Truncated,
-                "dedup sort section exceeds CRC offset {}",
-                end
-            ));
-        }
     }
     if feature_flags.has_index_row_map() {
         offsets[INDEX_ROW_MAP_SECTION_IDX] = cursor as u32;
@@ -179,9 +165,47 @@ fn parse_scratchpad_size(data: &[u8], cursor: usize, end: usize) -> ParquetMetaR
     Ok(total)
 }
 
-/// Iterator over scratchpad entries: `(code, content)` pairs in
-/// insertion order. The slice ranges have been validated by
-/// [`compute_section_offsets`], so direct indexing is safe.
+/// Scans a validated scratchpad payload starting at `scratchpad_off` for the
+/// reserved `DEDUP_SORT_SCRATCHPAD_CODE` entry bound to `(parquet_footer_offset,
+/// parquet_footer_length)` and `row_group_count`. Returns the footer-relative byte
+/// offset of the `[u32 key_offset_shifted; N][i64 version; N]` payload, or `0`
+/// when absent or stale (e.g. copied by an older release across an O3 update).
+fn find_dedup_sort_payload_offset(
+    data: &[u8],
+    scratchpad_off: usize,
+    parquet_footer_offset: u64,
+    parquet_footer_length: u32,
+    row_group_count: u32,
+) -> u32 {
+    let expected_len = DEDUP_SORT_SCRATCHPAD_HEADER_SIZE + dedup_sort_section_size(row_group_count);
+    let entry_count =
+        u32::from_le_bytes(data[scratchpad_off..scratchpad_off + 4].try_into().unwrap());
+    let mut cursor = scratchpad_off + 4;
+    for _ in 0..entry_count {
+        let code = u32::from_le_bytes(data[cursor..cursor + 4].try_into().unwrap());
+        let len = u32::from_le_bytes(data[cursor + 4..cursor + 8].try_into().unwrap()) as usize;
+        let content_start = cursor + 8;
+        cursor = content_start + len;
+        if code == DEDUP_SORT_SCRATCHPAD_CODE && len == expected_len {
+            let bound_off =
+                u64::from_le_bytes(data[content_start..content_start + 8].try_into().unwrap());
+            let bound_len = u32::from_le_bytes(
+                data[content_start + 8..content_start + 12]
+                    .try_into()
+                    .unwrap(),
+            );
+            if bound_off == parquet_footer_offset && bound_len == parquet_footer_length {
+                return (content_start + DEDUP_SORT_SCRATCHPAD_HEADER_SIZE) as u32;
+            }
+        }
+    }
+    0
+}
+
+/// Iterator over user scratchpad entries: `(code, content)` pairs in
+/// insertion order, skipping the internal `DEDUP_SORT_SCRATCHPAD_CODE` entry.
+/// The slice ranges have been validated by [`compute_section_offsets`], so
+/// direct indexing is safe.
 pub struct ScratchpadIter<'a> {
     data: &'a [u8],
     cursor: usize,
@@ -192,24 +216,26 @@ impl<'a> Iterator for ScratchpadIter<'a> {
     type Item = (u32, &'a [u8]);
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.remaining == 0 {
-            return None;
+        while self.remaining > 0 {
+            let code = u32::from_le_bytes(
+                self.data[self.cursor..self.cursor + 4]
+                    .try_into()
+                    .expect("slice is 4 bytes"),
+            );
+            let length = u32::from_le_bytes(
+                self.data[self.cursor + 4..self.cursor + 8]
+                    .try_into()
+                    .expect("slice is 4 bytes"),
+            ) as usize;
+            let content_start = self.cursor + 8;
+            let content = &self.data[content_start..content_start + length];
+            self.cursor = content_start + length;
+            self.remaining -= 1;
+            if code != DEDUP_SORT_SCRATCHPAD_CODE {
+                return Some((code, content));
+            }
         }
-        let code = u32::from_le_bytes(
-            self.data[self.cursor..self.cursor + 4]
-                .try_into()
-                .expect("slice is 4 bytes"),
-        );
-        let length = u32::from_le_bytes(
-            self.data[self.cursor + 4..self.cursor + 8]
-                .try_into()
-                .expect("slice is 4 bytes"),
-        ) as usize;
-        let content_start = self.cursor + 8;
-        let content = &self.data[content_start..content_start + length];
-        self.cursor = content_start + length;
-        self.remaining -= 1;
-        Some((code, content))
+        None
     }
 }
 
@@ -270,6 +296,10 @@ pub struct Footer<'a> {
     /// Byte offset where the bloom filter section ends (= where the
     /// footer-flag-gated sections begin).
     bloom_section_end: u32,
+    /// Footer-relative byte offset of the validated dedup sort payload
+    /// (`[u32 key_offset_shifted; N][i64 version; N]`) inside the scratchpad,
+    /// or `0` when absent or stale.
+    dedup_sort_payload_offset: u32,
 }
 
 impl<'a> Footer<'a> {
@@ -371,12 +401,25 @@ impl<'a> Footer<'a> {
             ));
         }
 
+        let dedup_sort_payload_offset = if raw.feature_flags.has_scratchpad() {
+            find_dedup_sort_payload_offset(
+                data,
+                section_offsets[SCRATCHPAD_SECTION_IDX] as usize,
+                raw.parquet_footer_offset,
+                raw.parquet_footer_length,
+                raw.row_group_count,
+            )
+        } else {
+            0
+        };
+
         Ok(Self {
             raw,
             data,
             footer_length_through_crc,
             section_offsets,
             bloom_section_end: bloom_section_end as u32,
+            dedup_sort_payload_offset,
         })
     }
 
@@ -485,6 +528,12 @@ impl<'a> Footer<'a> {
             .map(|(_, content)| content)
     }
 
+    /// Whether this footer carries a valid dedup sort claim payload bound to its
+    /// parquet snapshot.
+    pub fn has_dedup_sort_version(&self) -> bool {
+        self.dedup_sort_payload_offset != 0
+    }
+
     /// The dedup version whose keys sort row group `index` within each designated timestamp;
     /// `DEDUP_SORT_VERSION_UNSET` when the footer makes no claim for it.
     pub fn row_group_dedup_sort_version(&self, index: usize) -> ParquetMetaResult<i64> {
@@ -496,11 +545,11 @@ impl<'a> Footer<'a> {
                 self.raw.row_group_count
             ));
         }
-        if !self.raw.feature_flags.has_dedup_sort_version() {
+        if self.dedup_sort_payload_offset == 0 {
             return Ok(DEDUP_SORT_VERSION_UNSET);
         }
         let off = self.dedup_sort_versions_offset() + index * 8;
-        // Unwrap: Footer::new validated the section against the CRC offset.
+        // Unwrap: Footer::new validated the entry length against the scratchpad bounds.
         Ok(i64::from_le_bytes(
             self.data[off..off + 8].try_into().unwrap(),
         ))
@@ -517,17 +566,17 @@ impl<'a> Footer<'a> {
                 self.raw.row_group_count
             ));
         }
-        if !self.raw.feature_flags.has_dedup_sort_version() {
+        if self.dedup_sort_payload_offset == 0 {
             return Ok(0);
         }
-        let at = self.section_offsets[DEDUP_SORT_VERSION_SECTION_IDX] as usize + index * 4;
-        // Unwrap: Footer::new validated the section against the CRC offset.
+        let at = self.dedup_sort_payload_offset as usize + index * 4;
+        // Unwrap: Footer::new validated the entry length against the scratchpad bounds.
         let stored = u32::from_le_bytes(self.data[at..at + 4].try_into().unwrap());
         Ok((stored as u64) << BLOCK_ALIGNMENT_SHIFT)
     }
 
     fn dedup_sort_versions_offset(&self) -> usize {
-        self.section_offsets[DEDUP_SORT_VERSION_SECTION_IDX] as usize
+        self.dedup_sort_payload_offset as usize
             + dedup_sort_key_offsets_size(self.raw.row_group_count)
     }
 
@@ -801,22 +850,34 @@ impl FooterBuilder {
         // feature_flags() can't desync from the actual payload.
         let known_section_bits = FooterFeatureFlags::SEQ_TXN_BIT
             | FooterFeatureFlags::SCRATCHPAD_BIT
-            | FooterFeatureFlags::DEDUP_SORT_VERSION_BIT
             | FooterFeatureFlags::INDEX_ROW_MAP_BIT;
         let mut effective_flags = FooterFeatureFlags(self.feature_flags.0 & !known_section_bits);
         if self.seq_txn.is_some() {
             effective_flags = effective_flags.with_seq_txn();
         }
-        if !self.scratchpad.is_empty() {
-            effective_flags = effective_flags.with_scratchpad();
-        }
         debug_assert!(
             self.validate_dedup_sort_versions().is_ok(),
             "dedup sort version count differs from the row group count"
         );
-        let writes_dedup_sort_versions = self.writes_dedup_sort_versions();
-        if writes_dedup_sort_versions {
-            effective_flags = effective_flags.with_dedup_sort_version();
+        let user_scratchpad_bytes: usize = self
+            .scratchpad
+            .iter()
+            .filter(|(code, _)| *code != DEDUP_SORT_SCRATCHPAD_CODE)
+            .map(|(_, c)| 8 + c.len())
+            .sum();
+        let user_scratchpad_count = self
+            .scratchpad
+            .iter()
+            .filter(|(code, _)| *code != DEDUP_SORT_SCRATCHPAD_CODE)
+            .count();
+        let dedup_entry_content_len = DEDUP_SORT_SCRATCHPAD_HEADER_SIZE
+            + dedup_sort_section_size(self.row_group_offsets.len() as u32);
+        let writes_dedup_sort_versions = self.writes_dedup_sort_versions()
+            && 4 + user_scratchpad_bytes + 8 + dedup_entry_content_len <= MAX_SCRATCHPAD_SIZE;
+        let scratchpad_entry_count =
+            user_scratchpad_count + usize::from(writes_dedup_sort_versions);
+        if scratchpad_entry_count > 0 {
+            effective_flags = effective_flags.with_scratchpad();
         }
         debug_assert!(
             self.validate_index_row_map().is_ok(),
@@ -839,40 +900,51 @@ impl FooterBuilder {
         }
 
         // Header-flag sections first (bloom), then footer-flag sections in ascending bit
-        // order: seq_txn (bit 0), scratchpad (bit 1), dedup sort versions (bit 3),
-        // index row map (bit 32).
+        // order: seq_txn (bit 0), scratchpad (bit 1, with the optional dedup sort entry
+        // appended last inside it), index row map (bit 32). Keeping index row map last
+        // right before the CRC preserves both Rust forward-walk and Java backward-offset
+        // compatibility with 4.2.0-4.2.2.
         if !self.bloom_filter_section.is_empty() {
             buf.extend_from_slice(&self.bloom_filter_section);
         }
         if let Some(value) = self.seq_txn {
             buf.extend_from_slice(&value.get().to_le_bytes());
         }
-        if !self.scratchpad.is_empty() {
-            let payload_size = 4 + self
-                .scratchpad
-                .iter()
-                .map(|(_, c)| 8 + c.len())
-                .sum::<usize>();
+        if scratchpad_entry_count > 0 {
+            let payload_size = 4
+                + user_scratchpad_bytes
+                + if writes_dedup_sort_versions {
+                    8 + dedup_entry_content_len
+                } else {
+                    0
+                };
             debug_assert!(
-                payload_size <= crate::types::MAX_SCRATCHPAD_SIZE,
+                payload_size <= MAX_SCRATCHPAD_SIZE,
                 "scratchpad payload {} exceeds MAX_SCRATCHPAD_SIZE {}",
                 payload_size,
-                crate::types::MAX_SCRATCHPAD_SIZE
+                MAX_SCRATCHPAD_SIZE
             );
-            buf.extend_from_slice(&(self.scratchpad.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&(scratchpad_entry_count as u32).to_le_bytes());
             for (code, content) in &self.scratchpad {
+                if *code == DEDUP_SORT_SCRATCHPAD_CODE {
+                    continue;
+                }
                 buf.extend_from_slice(&code.to_le_bytes());
                 buf.extend_from_slice(&(content.len() as u32).to_le_bytes());
                 buf.extend_from_slice(content);
             }
-        }
-        if writes_dedup_sort_versions {
-            for index in 0..self.row_group_offsets.len() {
-                let offset = self.dedup_sort_key_offsets.get(index).copied().unwrap_or(0);
-                buf.extend_from_slice(&offset.to_le_bytes());
-            }
-            for version in &self.dedup_sort_versions {
-                buf.extend_from_slice(&version.to_le_bytes());
+            if writes_dedup_sort_versions {
+                buf.extend_from_slice(&DEDUP_SORT_SCRATCHPAD_CODE.to_le_bytes());
+                buf.extend_from_slice(&(dedup_entry_content_len as u32).to_le_bytes());
+                buf.extend_from_slice(&self.parquet_footer_offset.to_le_bytes());
+                buf.extend_from_slice(&self.parquet_footer_length.to_le_bytes());
+                for index in 0..self.row_group_offsets.len() {
+                    let offset = self.dedup_sort_key_offsets.get(index).copied().unwrap_or(0);
+                    buf.extend_from_slice(&offset.to_le_bytes());
+                }
+                for version in &self.dedup_sort_versions {
+                    buf.extend_from_slice(&version.to_le_bytes());
+                }
             }
         }
         if let Some((index_row_count, lows)) = &self.index_row_map {
@@ -1521,5 +1593,70 @@ mod tests {
             known_sections_end + trailing_payload.len()
         );
         assert!(footer.crc_offset() > known_sections_end);
+    }
+
+    #[test]
+    fn dedup_sort_scratchpad_coexists_with_index_row_map_and_invalidates_on_footer_move() {
+        let mut fb = FooterBuilder::new(4096, 128);
+        fb.add_row_group_offset(32).unwrap();
+        fb.add_row_group_offset(128).unwrap();
+        fb.set_seq_txn(SeqTxn::new(11));
+        fb.set_scratchpad_entries(vec![(7, vec![0xAA, 0xBB])]);
+        fb.set_index_row_map(Some((500, vec![300, 0])));
+        fb.set_dedup_sort_versions(vec![42, DEDUP_SORT_VERSION_UNSET]);
+        fb.set_dedup_sort_key_offsets(vec![16, 0]);
+        let mut buf = Vec::new();
+        let start = fb.write_to(&mut buf);
+
+        let footer = parse_footer(&buf, start);
+        assert!(footer.feature_flags().has_scratchpad());
+        assert!(footer.feature_flags().has_index_row_map());
+        assert!(footer.has_dedup_sort_version());
+        // Only the user scratchpad entry is exposed through scratchpad_entries().
+        assert_eq!(footer.scratchpad_entries().count(), 1);
+        assert_eq!(footer.scratchpad_entry(7), Some(&[0xAA, 0xBB][..]));
+        assert_eq!(footer.scratchpad_entry(DEDUP_SORT_SCRATCHPAD_CODE), None);
+        assert_eq!(footer.seq_txn(), Some(SeqTxn::new(11)));
+        assert_eq!(footer.index_row_count(), Some(500));
+        assert_eq!(footer.row_group_index_row_lo(0).unwrap(), Some(300));
+        assert_eq!(footer.row_group_index_row_lo(1).unwrap(), Some(0));
+        assert_eq!(footer.row_group_dedup_sort_version(0).unwrap(), 42);
+        assert_eq!(
+            footer.row_group_dedup_sort_version(1).unwrap(),
+            DEDUP_SORT_VERSION_UNSET
+        );
+        assert_eq!(
+            footer.row_group_dedup_sort_key_offset_in_pm(0).unwrap(),
+            128
+        );
+        assert_eq!(footer.row_group_dedup_sort_key_offset_in_pm(1).unwrap(), 0);
+        // INDEX_ROW_MAP sits immediately before CRC (backward-offset contract for 4.2.0-4.2.2 Java).
+        let index_row_map_size = index_row_map_section_size(2);
+        let expected_index_map_off = start + footer.crc_offset() - index_row_map_size;
+        assert_eq!(
+            u64::from_le_bytes(
+                buf[expected_index_map_off..expected_index_map_off + 8]
+                    .try_into()
+                    .unwrap()
+            ),
+            500
+        );
+
+        // Simulate a 4.2.0-4.2.2 O3 update copying the scratchpad verbatim into a footer with a
+        // new parquet_footer_offset: the bound offset mismatches so dedup sort claims are ignored.
+        buf[start..start + 8].copy_from_slice(&8192u64.to_le_bytes());
+        let stale_footer = parse_footer(&buf, start);
+        assert!(!stale_footer.has_dedup_sort_version());
+        assert_eq!(
+            stale_footer.row_group_dedup_sort_version(0).unwrap(),
+            DEDUP_SORT_VERSION_UNSET
+        );
+        assert_eq!(
+            stale_footer
+                .row_group_dedup_sort_key_offset_in_pm(0)
+                .unwrap(),
+            0
+        );
+        assert_eq!(stale_footer.index_row_count(), Some(500));
     }
 }
