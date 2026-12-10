@@ -407,7 +407,7 @@ public class QwpUdpReceiver extends SynchronizedJob implements Closeable {
                 case UNSUPPORTED_VERSION -> droppedBadVersionCount++;
                 default -> droppedParseErrorCount++;
             }
-            LOG.error().$("header parse error: ").$(e.getFlyweightMessage()).$();
+            LOG.error().$("header parse error: ").$safe(e.getFlyweightMessage()).$();
             return DATAGRAM_DROPPED;
         }
         long totalLength = HEADER_SIZE + messageHeader.getPayloadLength();
