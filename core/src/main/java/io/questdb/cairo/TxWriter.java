@@ -1471,7 +1471,6 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
     // Resets the commit bookkeeping to the record just loaded. False when the file has never committed.
     private boolean onRecordLoaded() {
         this.baseVersion = getVersion();
-        this.prevPartitionTableVersion = partitionTableVersion;
         this.txPartitionCount = 1;
         this.lastSealedPartitionMaxTimestamp = Long.MIN_VALUE;
         this.prevLastSealedPartitionMaxTimestamp = Long.MIN_VALUE;
@@ -1485,13 +1484,16 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
             if (writerVersion < TX_WRITER_VERSION_DEDUP_SORT) {
                 // An older binary wrote this record and may have kept stale PARTITION_DEDUP_SORTED_BIT flags
                 // across writes. Clear them in memory (which also bumps recordStructureVersion and
-                // partitionTableVersion so both A and B areas are rewritten cleanly) before this writer
-                // can publish a fresh writer stamp.
+                // partitionTableVersion so both A and B areas are rewritten cleanly and readers reload)
+                // before this writer can publish a fresh writer stamp.
                 clearPartitionsDedupSorted();
                 writerVersion = TX_WRITER_VERSION_CURRENT;
             }
+            // Sync after clearPartitionsDedupSorted() so the in-memory cleanup does not leave inTransaction() == true.
+            this.prevPartitionTableVersion = partitionTableVersion;
             return true;
         }
+        this.prevPartitionTableVersion = partitionTableVersion;
         this.committedWriterVersion = 0;
         return false;
     }

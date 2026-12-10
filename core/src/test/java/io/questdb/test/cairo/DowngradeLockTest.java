@@ -36,6 +36,7 @@ import io.questdb.cairo.RecoveryCoordinator;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TxReader;
 import io.questdb.cairo.TxWriter;
 import io.questdb.cairo.CommitMode;
@@ -631,6 +632,128 @@ public class DowngradeLockTest extends AbstractCairoTest {
     @Test
     public void testNosyncLocks() throws Exception {
         assertCommitModeLocks("nosync");
+    }
+
+    @Test
+    public void testStaleTxnWriterStampDoesNotLeaveWriterInTransactionOnConvertToParquet() throws Exception {
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        assertMemoryLeak(() -> {
+            execute("create table t (ts timestamp, s symbol index, k long, v long) timestamp(ts) partition by day wal dedup upsert keys(ts, k)");
+            execute("""
+                    insert into t values
+                    ('2024-09-01T00:00:00.000000Z', 'a', 2, 1),
+                    ('2024-09-01T00:00:00.000000Z', 'b', 1, 2),
+                    ('2024-09-02T00:00:00.000000Z', 'c', 1, 3)
+                    """);
+            drainWalQueue();
+            engine.releaseAllWriters();
+            engine.releaseAllReaders();
+            final TableToken token = engine.verifyTableName("t");
+            assertDedupSortedBits(token, "11");
+
+            // Downgrade, simulate a commit on 4.0-4.2.2 (stale writer stamp while bit 57 stays set), then upgrade back.
+            downgradeStart(token);
+            corruptActiveTxnWriterStamp(token, 0);
+            setProperty(PropertyKey.CAIRO_COMMIT_MODE_ADAPTIVE_DOWNGRADE, "false");
+            engine.releaseAllWriters();
+            engine.releaseAllReaders();
+
+            // Hold a reader open across the healing commit to verify it reloads the cleared bit 57.
+            try (TableReader reader = engine.getReader(token)) {
+                Assert.assertFalse(reader.getTxFile().isPartitionDedupSorted(0));
+                Assert.assertFalse(reader.getTxFile().isPartitionDedupSorted(1));
+
+                execute("alter table t convert partition to parquet list '2024-09-01'");
+                drainWalQueue();
+                Assert.assertFalse("table must not suspend on CONVERT PARTITION TO PARQUET", engine.getTableSequencerAPI().isSuspended(token));
+
+                reader.reload();
+                Assert.assertTrue(reader.getTxFile().isPartitionParquet(0));
+                Assert.assertFalse(reader.getTxFile().isPartitionDedupSorted(1));
+            }
+            assertQuery("t").timestamp("ts").expectSize().returns("""
+                    ts\ts\tk\tv
+                    2024-09-01T00:00:00.000000Z\tb\t1\t2
+                    2024-09-01T00:00:00.000000Z\ta\t2\t1
+                    2024-09-02T00:00:00.000000Z\tc\t1\t3
+                    """);
+        });
+    }
+
+    @Test
+    public void testStaleTxnWriterStampDoesNotLeaveWriterInTransactionOnDropIndex() throws Exception {
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        assertMemoryLeak(() -> {
+            execute("create table t (ts timestamp, s symbol index, k long, v long) timestamp(ts) partition by day wal dedup upsert keys(ts, k)");
+            execute("""
+                    insert into t values
+                    ('2024-09-01T00:00:00.000000Z', 'a', 2, 1),
+                    ('2024-09-01T00:00:00.000000Z', 'b', 1, 2),
+                    ('2024-09-02T00:00:00.000000Z', 'c', 1, 3)
+                    """);
+            drainWalQueue();
+            engine.releaseAllWriters();
+            engine.releaseAllReaders();
+            final TableToken token = engine.verifyTableName("t");
+            assertDedupSortedBits(token, "11");
+
+            // Downgrade, simulate a commit on 4.0-4.2.2 (stale writer stamp while bit 57 stays set), then upgrade back.
+            downgradeStart(token);
+            corruptActiveTxnWriterStamp(token, 0);
+            setProperty(PropertyKey.CAIRO_COMMIT_MODE_ADAPTIVE_DOWNGRADE, "false");
+            engine.releaseAllWriters();
+            engine.releaseAllReaders();
+
+            try (TableReader reader = engine.getReader(token)) {
+                Assert.assertFalse(reader.getTxFile().isPartitionDedupSorted(0));
+                Assert.assertFalse(reader.getTxFile().isPartitionDedupSorted(1));
+
+                execute("alter table t alter column s drop index");
+                drainWalQueue();
+                Assert.assertFalse("table must not suspend on DROP INDEX", engine.getTableSequencerAPI().isSuspended(token));
+
+                reader.reload();
+                Assert.assertFalse(reader.getMetadata().isColumnIndexed(reader.getMetadata().getColumnIndex("s")));
+                Assert.assertFalse(reader.getTxFile().isPartitionDedupSorted(0));
+                Assert.assertFalse(reader.getTxFile().isPartitionDedupSorted(1));
+            }
+            assertQuery("t").timestamp("ts").expectSize().returns("""
+                    ts\ts\tk\tv
+                    2024-09-01T00:00:00.000000Z\tb\t1\t2
+                    2024-09-01T00:00:00.000000Z\ta\t2\t1
+                    2024-09-02T00:00:00.000000Z\tc\t1\t3
+                    """);
+        });
+    }
+
+    @Test
+    public void testStaleTxnWriterStampDoesNotLeaveWriterInTransactionOnOpen() throws Exception {
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        assertMemoryLeak(() -> {
+            execute("create table t (ts timestamp, k long, v long) timestamp(ts) partition by day wal dedup upsert keys(ts, k)");
+            execute("insert into t values ('2024-09-01T00:00:00.000000Z', 1, 1), ('2024-09-02T00:00:00.000000Z', 1, 2)");
+            drainWalQueue();
+            engine.releaseAllWriters();
+            engine.releaseAllReaders();
+            final TableToken token = engine.verifyTableName("t");
+            assertDedupSortedBits(token, "11");
+
+            downgradeStart(token);
+            corruptActiveTxnWriterStamp(token, 0);
+            setProperty(PropertyKey.CAIRO_COMMIT_MODE_ADAPTIVE_DOWNGRADE, "false");
+            engine.releaseAllWriters();
+            engine.releaseAllReaders();
+
+            final long rollbacksBefore = engine.getMetrics().tableWriterMetrics().getRollbackCount();
+            try (TableWriter writer = getWriter(token)) {
+                Assert.assertFalse("reopened writer must not appear inTransaction", writer.inTransaction());
+            }
+            Assert.assertEquals(
+                    "returning an unused writer to the pool must not trigger a rollback",
+                    rollbacksBefore,
+                    engine.getMetrics().tableWriterMetrics().getRollbackCount()
+            );
+        });
     }
 
     @Test
