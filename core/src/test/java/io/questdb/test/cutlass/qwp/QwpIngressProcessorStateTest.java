@@ -83,6 +83,7 @@ import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
@@ -2847,27 +2848,15 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
 
     @Test
     public void testMalformedUtf8DeltaSymbolReturnsParseError() throws Exception {
-        assertMemoryLeak(() -> {
-            LineHttpProcessorConfiguration lineConfig =
-                    new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);
-            QwpIngressProcessorState state = new QwpIngressProcessorState(1024, 4096, engine, lineConfig);
-            try {
-                state.of(1, AllowAllSecurityContext.INSTANCE);
-                byte[] message = wrapQwpPayload(
-                        new byte[]{0, 1, 2, 'a', (byte) 0xC3},
-                        QwpConstants.FLAG_DELTA_SYMBOL_DICT
-                );
-                message[6] = 0; // tableCount=0; the payload contains only the delta dictionary
-                addNativeData(state, message);
-                state.processMessage();
-
-                Assert.assertEquals(QwpIngressProcessorState.Status.PARSE_ERROR, state.getStatus());
-                Assert.assertTrue(state.getErrorText().contains("invalid UTF-8"));
-            } finally {
-                state.onDisconnected();
-                state.close();
-            }
-        });
+        // A valid character of each UTF-8 length ahead of the bad byte reaches the reply and the
+        // log line intact, and the bad byte comes out as hex.
+        assertMalformedUtf8DeltaSymbolReturnsParseError(new byte[]{'a', (byte) 0xC3}, "a\\xC3");
+        assertMalformedUtf8DeltaSymbolReturnsParseError(new byte[]{'a', (byte) 0xC3, (byte) 0xA9, (byte) 0xC3}, "a\u00e9\\xC3");
+        assertMalformedUtf8DeltaSymbolReturnsParseError(new byte[]{'a', (byte) 0xE2, (byte) 0x82, (byte) 0xAC, (byte) 0xC3}, "a\u20ac\\xC3");
+        assertMalformedUtf8DeltaSymbolReturnsParseError(
+                new byte[]{'a', (byte) 0xF0, (byte) 0x9F, (byte) 0x9A, (byte) 0x80, (byte) 0xC3},
+                "a\ud83d\ude80\\xC3"
+        );
     }
 
     @Test
@@ -2895,6 +2884,46 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                 "SYMBOL",
                 QwpConstants.TYPE_VARCHAR
         );
+    }
+
+    @Test
+    public void testNonWalTableWithMultibyteNameReturnsSchemaMismatch() throws Exception {
+        // The table name holds a character of each multibyte UTF-8 length; the reply and the log
+        // line carry it intact.
+        assertMemoryLeak(() -> {
+            final String tableName = "qwp_\u00e9\u20ac\ud83d\ude80";
+            execute("CREATE TABLE \"" + tableName + "\" (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            LineHttpProcessorConfiguration lineConfig =
+                    new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);
+            QwpIngressProcessorState state = new QwpIngressProcessorState(1024, 4096, engine, lineConfig);
+            try {
+                state.of(1, AllowAllSecurityContext.INSTANCE);
+                try (
+                        QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
+                        QwpTableBuffer tableBuffer = new QwpTableBuffer(tableName)
+                ) {
+                    tableBuffer.getOrCreateColumn("v", QwpConstants.TYPE_INT, false).addInt(1);
+                    tableBuffer.getOrCreateDesignatedTimestampColumn(QwpConstants.TYPE_TIMESTAMP).addLong(1_000_000_000_000L);
+                    tableBuffer.nextRow();
+                    int messageSize = encoder.encode(tableBuffer);
+                    long messageAddress = encoder.getBuffer().getBufferPtr();
+                    state.addData(messageAddress, messageAddress + messageSize);
+                    state.processMessage();
+                }
+
+                final String error = "cannot insert into non-WAL table: " + tableName;
+                Assert.assertEquals(QwpIngressProcessorState.Status.SCHEMA_MISMATCH, state.getStatus());
+                TestUtils.assertEquals(error, state.getErrorText());
+                capture.drain();
+                capture.assertLogged("] cairo error: " + error);
+            } finally {
+                state.onDisconnected();
+                state.close();
+                capture.stop();
+            }
+        });
     }
 
     @Test
@@ -7963,6 +7992,38 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
         } else {
             Assert.assertEquals(msg, expected, actual.toString());
         }
+    }
+
+    private void assertMalformedUtf8DeltaSymbolReturnsParseError(byte[] symbol, String expectedSeq) throws Exception {
+        assertMemoryLeak(() -> {
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            LineHttpProcessorConfiguration lineConfig =
+                    new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);
+            QwpIngressProcessorState state = new QwpIngressProcessorState(1024, 4096, engine, lineConfig);
+            try {
+                state.of(1, AllowAllSecurityContext.INSTANCE);
+                // delta start 0, one symbol, its length, its bytes
+                final byte[] payload = new byte[3 + symbol.length];
+                payload[1] = 1;
+                payload[2] = (byte) symbol.length;
+                System.arraycopy(symbol, 0, payload, 3, symbol.length);
+                byte[] message = wrapQwpPayload(payload, QwpConstants.FLAG_DELTA_SYMBOL_DICT);
+                message[6] = 0; // tableCount=0; the payload contains only the delta dictionary
+                addNativeData(state, message);
+                state.processMessage();
+
+                final String error = "cannot convert invalid UTF-8 sequence to UTF-16 [seq=" + expectedSeq + ']';
+                Assert.assertEquals(QwpIngressProcessorState.Status.PARSE_ERROR, state.getStatus());
+                TestUtils.assertEquals(error, state.getErrorText());
+                capture.drain();
+                capture.assertLogged("] QWP v1 parse error: " + error);
+            } finally {
+                state.onDisconnected();
+                state.close();
+                capture.stop();
+            }
+        });
     }
 
     private void assertMalformedUtf8ColumnReturnsParseError(

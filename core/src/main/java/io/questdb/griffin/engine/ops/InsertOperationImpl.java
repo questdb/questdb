@@ -135,9 +135,17 @@ public class InsertOperationImpl implements InsertOperation {
 
         @Override
         public long execute(SqlExecutionContext executionContext) {
-            for (int i = 0, n = insertRows.size(); i < n; i++) {
-                InsertRowImpl row = insertRows.get(i);
-                row.append(executionContext, writer);
+            try {
+                for (int i = 0, n = insertRows.size(); i < n; i++) {
+                    InsertRowImpl row = insertRows.get(i);
+                    row.append(executionContext, writer);
+                }
+            } finally {
+                // createMethod() initializes the row functions for this one execution, and the
+                // writer holds their values once the rows are appended
+                for (int i = 0, n = insertRows.size(); i < n; i++) {
+                    insertRows.getQuick(i).cursorClosed();
+                }
             }
             return insertRows.size();
         }

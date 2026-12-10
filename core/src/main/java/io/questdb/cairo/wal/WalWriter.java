@@ -2212,7 +2212,11 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             }
 
             if (minSegmentLocked > -1) {
-                notifySegmentClosure(lastSegmentTxn, minSegmentLocked);
+                try {
+                    notifySegmentClosure(lastSegmentTxn, minSegmentLocked);
+                } catch (Throwable th) {
+                    closeError = closeError != null ? closeError : th;
+                }
                 minSegmentLocked = -1;
             }
 
@@ -2223,7 +2227,11 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                 LOG.info().$("closed [table=").$(tableToken).I$();
             }
             // must happen after the WAL lock is released
-            notifyWalClosure();
+            try {
+                notifyWalClosure();
+            } catch (Throwable th) {
+                closeError = closeError != null ? closeError : th;
+            }
             columnVersionReader = Misc.free(columnVersionReader);
             txReader = Misc.free(txReader);
 

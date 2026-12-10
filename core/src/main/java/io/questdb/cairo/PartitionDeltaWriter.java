@@ -67,7 +67,8 @@ public interface PartitionDeltaWriter extends QuietCloseable {
     }
 
     /**
-     * Creates or opens the complete catalog before the table commits has_delta.
+     * Builds the complete catalog before the table commits has_delta, discarding whatever an earlier setup left in
+     * the partition.
      */
     void initialize(TableWriter writer, int partitionIndex);
 

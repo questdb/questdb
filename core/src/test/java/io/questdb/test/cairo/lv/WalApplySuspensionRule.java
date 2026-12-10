@@ -24,56 +24,41 @@
 
 package io.questdb.test.cairo.lv;
 
-import io.questdb.log.Log;
-import io.questdb.log.LogFactory;
-import io.questdb.test.tools.LogCapture;
+import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.ErrorTag;
+import io.questdb.cairo.TableToken;
+import io.questdb.cairo.wal.WalListener;
 import org.jetbrains.annotations.Nullable;
 import org.junit.rules.TestRule;
 import org.junit.runner.Description;
 import org.junit.runners.model.Statement;
 
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 
 /**
  * Fails a test during which a WAL apply suspended a table. A suspension does not stay set: an
  * operator's RESUME, a DROP, or the next inline apply of a live view's table clears it, often before
- * the test ends. So the rule reads the CRITICAL line ApplyWal2TableJob logs before it suspends a
- * table, through one {@link LogCapture} that spans the test's {@code @Before} and {@code @After}
- * methods.
+ * the test ends. So the rule does not poll the suspended flag: it wraps the engine's
+ * {@link WalListener} for the test's {@code @Before} and {@code @After} methods and the test itself,
+ * and records every table {@link WalListener#tableSuspendedOnApplyFailure} reports. The apply job
+ * calls it on the thread that suspends the table, before the apply returns. An operator's
+ * {@code SUSPEND WAL} does not call it, so a test can suspend a table or a view on purpose.
  * <p>
- * The console writer delivers records in the order they were logged, after a delay nothing bounds:
- * a stalled stdout holds them back for seconds. So the rule bounds its window with markers it logs
- * itself. A line an earlier test logged arrives ahead of the start marker, and the rule skips it.
- * Every line the test logs arrives ahead of the end marker, which the rule waits for as
- * {@link LogCapture#stop()} does. A wait that runs out only leaves the rule less to read: a slow
- * logging worker never fails a test.
- * <p>
- * The console writer holds one interceptor, so a test under the rule creates, starts and stops no
- * LogCapture of its own: it reads its log lines through {@link #getCapture()}. The rule fails a test
- * that displaced its capture, or restarted it, which empties it.
+ * The wrapper hands every other call on to the listener it replaced, and the rule puts that listener
+ * back when the test ends. A test that installs a listener of its own replaces the wrapper, and the
+ * rule fails it: it could no longer see a suspension.
  */
 class WalApplySuspensionRule implements TestRule {
-    private static final Log LOG = LogFactory.getLog(WalApplySuspensionRule.class);
-    private static final String LOST_INTERCEPTOR_MESSAGE = "WalApplySuspensionRule lost the console log interceptor: "
-            + "the test created, started or stopped a LogCapture; check log lines through WalApplySuspensionRule.getCapture()";
-    private static final String LOST_WINDOW_START_MESSAGE = "WalApplySuspensionRule lost the start of its window: "
-            + "the test restarted getCapture(), which clears it";
-    // ApplyWal2TableJob.handleWalApplyFailure logs it before it suspends the table.
-    private static final String SUSPENSION_LINE = "job failed, table suspended";
-    private static final AtomicLong WINDOW_SEQ = new AtomicLong();
-    private final long endWaitMs;
-    private final long startWaitMs;
-    private volatile LogCapture capture;
+    static final String LOST_LISTENER_MESSAGE = "WalApplySuspensionRule lost the engine's WAL listener: "
+            + "the test replaced it, so the rule could not see a suspension";
+    static final String SUSPENSION_MESSAGE = "a WAL apply suspended a table during the test: ";
+    private final Supplier<CairoEngine> engine;
 
-    public WalApplySuspensionRule() {
-        this(LogCapture.STOP_DRAIN_TIMEOUT_MS, LogCapture.STOP_DRAIN_TIMEOUT_MS);
-    }
-
-    // WalApplySuspensionRuleTest's: a short start wait lets a case hold the logging worker across the
-    // rule's start, and a short end wait lets one hold it past the rule's end.
-    WalApplySuspensionRule(long startWaitMs, long endWaitMs) {
-        this.startWaitMs = startWaitMs;
-        this.endWaitMs = endWaitMs;
+    /**
+     * @param engine the engine the test runs on, read when the test starts
+     */
+    WalApplySuspensionRule(Supplier<CairoEngine> engine) {
+        this.engine = engine;
     }
 
     @Override
@@ -81,42 +66,24 @@ class WalApplySuspensionRule implements TestRule {
         return new Statement() {
             @Override
             public void evaluate() throws Throwable {
-                final LogCapture capture = new LogCapture();
-                onCaptureCreated(capture);
-                capture.start();
-                final long window = WINDOW_SEQ.incrementAndGet();
-                final String startMarker = "WalApplySuspensionRule window " + window + " opens";
-                final String endMarker = "WalApplySuspensionRule window " + window + " closes";
-                LOG.advisory().$(startMarker).$();
-                // The window starts at the marker's position, whenever it arrives; the wait keeps an
-                // earlier test's backlog out of the end wait's budget.
-                capture.drain(startWaitMs);
-                WalApplySuspensionRule.this.capture = capture;
+                final CairoEngine engine = WalApplySuspensionRule.this.engine.get();
+                final WalListener previous = engine.getWalListener();
+                final SuspensionListener listener = new SuspensionListener(previous);
+                engine.setWalListener(listener);
                 Throwable failure = null;
                 try {
                     base.evaluate();
                 } catch (Throwable th) {
                     failure = th;
-                } finally {
-                    WalApplySuspensionRule.this.capture = null;
                 }
-                if (!capture.isInstalled()) {
-                    // No record can reach this capture any more, and its stop() would take the
-                    // interceptor from the capture that displaced it.
-                    throw withSuppressed(new AssertionError(LOST_INTERCEPTOR_MESSAGE), failure);
+                final boolean isListenerLost = engine.getWalListener() != listener;
+                engine.setWalListener(previous);
+                if (isListenerLost) {
+                    throw withSuppressed(new AssertionError(LOST_LISTENER_MESSAGE), failure);
                 }
-                LOG.advisory().$(endMarker).$();
-                onEndMarkerLogged();
-                capture.stop(endWaitMs);
-                if (capture.countOccurrences(startMarker) == 0 && capture.countOccurrences(endMarker) > 0) {
-                    // The start marker was logged before the test ran, and the capture held the
-                    // interceptor throughout: only start() on it can have cleared the marker.
-                    throw withSuppressed(new AssertionError(LOST_WINDOW_START_MESSAGE), failure);
-                }
-                try {
-                    capture.assertNotLoggedAfter(startMarker, SUSPENSION_LINE);
-                } catch (AssertionError e) {
-                    throw withSuppressed(e, failure);
+                final String suspensions = listener.getSuspensions();
+                if (!suspensions.isEmpty()) {
+                    throw withSuppressed(new AssertionError(SUSPENSION_MESSAGE + suspensions), failure);
                 }
                 if (failure != null) {
                     throw failure;
@@ -126,23 +93,11 @@ class WalApplySuspensionRule implements TestRule {
     }
 
     /**
-     * The capture of the test the rule runs, null outside it. The test reads its log lines through
-     * it and must not start or stop it.
+     * Whether a rule's listener holds the engine's WAL listener slot, as it does while the rule
+     * runs a test on that engine.
      */
-    LogCapture getCapture() {
-        return capture;
-    }
-
-    // A test hook: the rule calls it with its capture before it starts it. WalApplySuspensionRuleTest
-    // gives the capture a fake clock and sleeper here, so it holds a parked logging worker through the
-    // public constructor's 30 s waits with no real time passing.
-    void onCaptureCreated(LogCapture capture) {
-    }
-
-    // A test hook: the rule calls it right after it logs its end marker, ahead of the end wait.
-    // WalApplySuspensionRuleTest releases a logging worker it parked here, so the worker delivers the
-    // test's lines inside the end wait, with no timer deciding when.
-    void onEndMarkerLogged() {
+    static boolean isInstalledOn(CairoEngine engine) {
+        return engine.getWalListener() instanceof SuspensionListener;
     }
 
     private static AssertionError withSuppressed(AssertionError error, @Nullable Throwable failure) {
@@ -150,5 +105,68 @@ class WalApplySuspensionRule implements TestRule {
             error.addSuppressed(failure);
         }
         return error;
+    }
+
+    private static class SuspensionListener implements WalListener {
+        private final WalListener delegate;
+        private final StringBuilder suspensions = new StringBuilder();
+
+        private SuspensionListener(WalListener delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public void dataTxnCommitted(TableToken tableToken, long txn, long timestamp, int walId, int segmentId, int segmentTxn) {
+            delegate.dataTxnCommitted(tableToken, txn, timestamp, walId, segmentId, segmentTxn);
+        }
+
+        @Override
+        public void nonDataTxnCommitted(TableToken tableToken, long txn, long timestamp) {
+            delegate.nonDataTxnCommitted(tableToken, txn, timestamp);
+        }
+
+        @Override
+        public void segmentClosed(TableToken tableToken, long txn, int walId, int segmentId) {
+            delegate.segmentClosed(tableToken, txn, walId, segmentId);
+        }
+
+        @Override
+        public void tableCreated(TableToken tableToken, long timestamp, int partitionBy, int timestampType) {
+            delegate.tableCreated(tableToken, timestamp, partitionBy, timestampType);
+        }
+
+        @Override
+        public void tableDropped(TableToken tableToken, long txn, long timestamp) {
+            delegate.tableDropped(tableToken, txn, timestamp);
+        }
+
+        @Override
+        public void tableRenamed(TableToken tableToken, long txn, long timestamp, TableToken oldTableToken) {
+            delegate.tableRenamed(tableToken, txn, timestamp, oldTableToken);
+        }
+
+        @Override
+        public void tableSuspendedOnApplyFailure(TableToken tableToken, ErrorTag errorTag, CharSequence errorMessage) {
+            synchronized (suspensions) {
+                if (!suspensions.isEmpty()) {
+                    suspensions.append(", ");
+                }
+                suspensions.append("[table=").append(tableToken.getDirName())
+                        .append(", errorTag=").append(errorTag.name())
+                        .append(", error=").append(errorMessage).append(']');
+            }
+            delegate.tableSuspendedOnApplyFailure(tableToken, errorTag, errorMessage);
+        }
+
+        @Override
+        public void walClosed(TableToken tableToken, long txn, int walId) {
+            delegate.walClosed(tableToken, txn, walId);
+        }
+
+        String getSuspensions() {
+            synchronized (suspensions) {
+                return suspensions.toString();
+            }
+        }
     }
 }
