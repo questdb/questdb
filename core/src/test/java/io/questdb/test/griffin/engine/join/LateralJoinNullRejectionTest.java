@@ -894,9 +894,8 @@ public class LateralJoinNullRejectionTest extends AbstractCairoTest {
                                 rowsStep(() -> bindVariableService.setInt(0, 10), shape[2])
                         );
                     }
-                    // a correlated sub-query as the slave of the FULL join: the FULL join takes the outer
-                    // value from either of its sides, which the plan matches to the outer row in a filter
-                    // after the lateral join, so the cursor does not know its size
+                    // a correlated sub-query as the slave of the FULL join: the FULL join emits a
+                    // coalesced tag column so the lateral join stays a hash join with known size
                     final String fullJoin = table[1] + " t FULL JOIN (SELECT id, k FROM refunds WHERE k = {K}) r ON t.x = r.k"
                             + " WHERE t.x = {K} AND t.i <= $1 AND t.sid != 0";
                     assertSteps(
@@ -904,7 +903,6 @@ public class LateralJoinNullRejectionTest extends AbstractCairoTest {
                             lateralJoin,
                             fullJoin,
                             fullJoin,
-                            false,
                             rowsStep(() -> bindVariableService.setInt(0, Numbers.INT_NULL), "2\t11\t101"),
                             rowsStep(() -> bindVariableService.setInt(0, 10), "1\t10\t100")
                     );

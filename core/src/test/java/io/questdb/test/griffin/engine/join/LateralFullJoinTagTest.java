@@ -643,6 +643,7 @@ public class LateralFullJoinTagTest extends AbstractCairoTest {
                     ) sub ON true
                     ORDER BY o.b, sub.lk, sub.lv, sub.rk, sub.rv
                     """)
+                    .expectSize()
                     .returns("""
                             b\tlk\tlv\trk\trv
                             0\t0\t10\t0\t100

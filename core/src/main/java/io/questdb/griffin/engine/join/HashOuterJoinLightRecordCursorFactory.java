@@ -60,6 +60,7 @@ public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCur
     private final boolean preservesScanOrder;
     private final RecordSink slaveKeySink;
     private final int @Nullable [] slaveSymbolKeyColumnIndices;
+    private final @Nullable CoalescedTagSpec coalescedTagSpec;
     private AbstractHashOuterJoinLightRecordCursor cursor;
     private Map joinKeyMap;
     private LongChain slaveChain;
@@ -114,10 +115,47 @@ public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCur
             int @Nullable [] slaveSymbolKeyColumnIndices,
             boolean preservesScanOrder
     ) {
+        this(
+                configuration,
+                metadata,
+                masterFactory,
+                slaveFactory,
+                joinColumnTypes,
+                valueTypes,
+                masterKeySink,
+                slaveKeySink,
+                columnSplit,
+                context,
+                joinType,
+                masterSymbolKeyColumnIndices,
+                slaveSymbolKeyColumnIndices,
+                preservesScanOrder,
+                null
+        );
+    }
+
+    public HashOuterJoinLightRecordCursorFactory(
+            CairoConfiguration configuration,
+            RecordMetadata metadata,
+            RecordCursorFactory masterFactory,
+            RecordCursorFactory slaveFactory,
+            @Transient ColumnTypes joinColumnTypes,
+            @Transient ColumnTypes valueTypes, // this expected to be just INT + optional BOOLEAN, we store chain references in map
+            RecordSink masterKeySink,
+            RecordSink slaveKeySink,
+            int columnSplit,
+            JoinContext context,
+            int joinType,
+            int @Nullable [] masterSymbolKeyColumnIndices,
+            int @Nullable [] slaveSymbolKeyColumnIndices,
+            boolean preservesScanOrder,
+            @Nullable CoalescedTagSpec tagSpec
+    ) {
         super(metadata, context, masterFactory, slaveFactory);
         this.masterSymbolKeyColumnIndices = masterSymbolKeyColumnIndices;
         this.preservesScanOrder = preservesScanOrder;
         this.slaveSymbolKeyColumnIndices = slaveSymbolKeyColumnIndices;
+        this.coalescedTagSpec = tagSpec;
         this.symbolTranslatingRecord = masterSymbolKeyColumnIndices != null
                 ? new SymbolTranslatingRecord(
                 configuration,
@@ -284,8 +322,10 @@ public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCur
                 Map joinKeyMap,
                 LongChain slaveChain
         ) {
-            super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord);
-            record = new FullOuterJoinRecord(columnSplit, masterNullRecord, slaveNullRecord);
+            super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord, coalescedTagSpec, true);
+            record = tagSpec != null
+                    ? new CoalescedTagFullOuterJoinRecord(columnSplit, masterNullRecord, slaveNullRecord, tagSpec, getDynamicSymbolDicts())
+                    : new FullOuterJoinRecord(columnSplit, masterNullRecord, slaveNullRecord);
         }
 
         @Override
@@ -301,6 +341,9 @@ public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCur
 
         @Override
         public SymbolTable getSymbolTable(int columnIndex) {
+            if (tagSpec != null && columnIndex >= tagSpec.getTagBase()) {
+                return getCoalescedTagSymbolTable(columnIndex - tagSpec.getTagBase());
+            }
             if (columnIndex < columnSplit) {
                 RecordCursor cursor = swapped ? slaveCursor : masterCursor;
                 return cursor.getSymbolTable(columnIndex);
@@ -364,6 +407,9 @@ public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCur
 
         @Override
         public SymbolTable newSymbolTable(int columnIndex) {
+            if (tagSpec != null && columnIndex >= tagSpec.getTagBase()) {
+                return newCoalescedTagSymbolTable(columnIndex - tagSpec.getTagBase());
+            }
             if (columnIndex < columnSplit) {
                 RecordCursor cursor = swapped ? slaveCursor : masterCursor;
                 return cursor.newSymbolTable(columnIndex);
@@ -441,8 +487,10 @@ public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCur
                 Map joinKeyMap,
                 LongChain slaveChain
         ) {
-            super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord);
-            record = new OuterJoinRecord(columnSplit, nullRecord);
+            super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord, coalescedTagSpec);
+            record = tagSpec != null
+                    ? new CoalescedTagOuterJoinRecord(columnSplit, nullRecord, tagSpec, getDynamicSymbolDicts())
+                    : new OuterJoinRecord(columnSplit, nullRecord);
         }
 
         @Override

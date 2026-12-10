@@ -2272,15 +2272,15 @@ public class LateralJoinTest extends AbstractCairoTest {
     }
 
     // WHERE a.id > 0 drops the rows in which the FULL join NULL-extends a, per outer row too, so
-    // the decorrelated query is exact. The FULL join takes the outer value from either of its sides,
-    // and the plan matches it to the outer row in a filter after the lateral join, which does not
-    // know its size.
+    // the decorrelated query is exact. The FULL join emits a coalesced outer-ref tag column so the
+    // lateral join stays a hash join with known size.
     @Test
     public void testLateralCorrelatedFullJoinSubQueryWhereKeyWithMasterFilter() throws Exception {
         assertMemoryLeak(() -> {
             createNullOuterKeyTables();
             assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, s.id sid FROM a FULL JOIN (SELECT id, k, x FROM b WHERE x = o.x) s ON a.x = s.k WHERE a.x = o.x AND a.id > 0) l ORDER BY 1, 2, 3")
                     .noLeakCheck()
+                    .expectSize()
                     .returns("""
                             id\taid\tsid
                             1\t10\t21
@@ -4625,7 +4625,9 @@ public class LateralJoinTest extends AbstractCairoTest {
                             1\t10
                             """);
 
-            // Correlated FULL OUTER JOIN without lower-layer correlated SELECT keeps Pass 3 elimination of __qdb_outer_ref__0
+            // Correlated FULL OUTER JOIN without lower-layer correlated SELECT keeps Pass 3 elimination
+            // of __qdb_outer_ref__0 and hashes on both outer keys (lat.k=o.k and the coalesced tag
+            // projected as lat.__qdb_outer_ref__0_v=o.v) with no post-join filter.
             assertQuery("""
                     SELECT o.id, lat.av, lat.y
                     FROM outer_t o
@@ -4642,7 +4644,8 @@ public class LateralJoinTest extends AbstractCairoTest {
                     ORDER BY o.id, lat.av, lat.y
                     """)
                     .noLeakCheck()
-                    .withPlanNotContaining("lat.__qdb_outer_ref__0")
+                    .withPlanContaining("condition: lat.k=o.k and lat.__qdb_outer_ref__0_v=o.v", "filter: true")
+                    .withPlanNotContaining("lat.__qdb_outer_ref__0_k", "__qdb_outer_ref__0.")
                     .returns("""
                             id\tav\ty
                             1\t50\t60
@@ -8216,12 +8219,12 @@ public class LateralJoinTest extends AbstractCairoTest {
                             .returns(c[1]);
                 }
             }
-            // the FULL join takes the outer value from either of its sides, and the plan matches it to
-            // the outer row in a filter after the lateral join, which does not know its size
+            // the FULL join emits a coalesced outer-ref tag column so the lateral join stays a hash join with known size
             final String fullJoinSql = "SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND o.x > 1 FULL JOIN b ON a.x = b.k WHERE b.k = o.x) l ORDER BY 1, 2, 3";
             for (int i = 0; i < 2; i++) {
                 assertQuery(fullJoinSql)
                         .noLeakCheck()
+                        .expectSize()
                         .returns(itemRows);
             }
             assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid - 20 = o.x RIGHT JOIN b ON a.x = b.k WHERE a.x = o.x AND a.id IS NOT NULL) l ORDER BY 1, 2, 3")
@@ -8574,10 +8577,14 @@ public class LateralJoinTest extends AbstractCairoTest {
                             1\t10\t21
                             1\t10\t23
                             """},
+                    {"a JOIN c ON c.sid = a.id + 11 AND o.id > 1 FULL JOIN b ON a.x = b.k WHERE b.k = o.x AND a.id IS NOT NULL", """
+                            id\taid\tsid
+                            2\t12\tnull
+                            3\t11\t24
+                            """},
             };
-            // the plan runs a conjunct that reads the outer row next to a column of the body, and the
-            // match of the outer value of a FULL join, which either of its sides holds, in a filter after
-            // the lateral join, which does not know its size
+            // the plan runs a conjunct that reads the outer row next to a column of the body in a
+            // filter after the lateral join, which does not know its size
             final String[][] unsizedCases = {
                     // two conjuncts that read no b column, where a.id > o.id + 8 drops a row 11 of o row 3,
                     // and a.id > o.id + 7 keeps it
@@ -8585,11 +8592,6 @@ public class LateralJoinTest extends AbstractCairoTest {
                     {"a JOIN c ON c.sid = a.id + 11 AND o.id > 1 RIGHT JOIN b ON a.x = b.k WHERE b.k = o.x AND a.x >= o.x - 2 AND a.id > o.id + 7 AND a.id IS NOT NULL", itemRows},
                     // a conjunct that drops the NULL-extended rows and reads b and the outer row
                     {"a JOIN c ON c.sid = a.id + 11 AND o.id > 1 RIGHT JOIN b ON a.x = b.k WHERE b.k = o.x AND a.x < b.k + o.x", itemRows},
-                    {"a JOIN c ON c.sid = a.id + 11 AND o.id > 1 FULL JOIN b ON a.x = b.k WHERE b.k = o.x AND a.id IS NOT NULL", """
-                            id\taid\tsid
-                            2\t12\tnull
-                            3\t11\t24
-                            """},
             };
             for (String[] c : cases) {
                 final String sql = "SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, b.id sid FROM " + c[0] + ") l ORDER BY 1, 2, 3";
@@ -10288,6 +10290,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     ORDER BY o.id
                     """)
                     .noLeakCheck()
+                    .expectSize()
                     .returns("""
                             id\tv\tck
                             1\tnull\t5

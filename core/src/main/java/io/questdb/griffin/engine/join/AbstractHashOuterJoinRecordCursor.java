@@ -58,7 +58,28 @@ public abstract class AbstractHashOuterJoinRecordCursor extends AbstractJoinCurs
             RecordChain slaveChain,
             @Nullable SymbolTranslatingRecord translatingRecord
     ) {
-        super(columnSplit);
+        this(columnSplit, joinKeyMap, slaveChain, translatingRecord, null);
+    }
+
+    public AbstractHashOuterJoinRecordCursor(
+            int columnSplit,
+            Map joinKeyMap,
+            RecordChain slaveChain,
+            @Nullable SymbolTranslatingRecord translatingRecord,
+            @Nullable CoalescedTagSpec tagSpec
+    ) {
+        this(columnSplit, joinKeyMap, slaveChain, translatingRecord, tagSpec, false);
+    }
+
+    public AbstractHashOuterJoinRecordCursor(
+            int columnSplit,
+            Map joinKeyMap,
+            RecordChain slaveChain,
+            @Nullable SymbolTranslatingRecord translatingRecord,
+            @Nullable CoalescedTagSpec tagSpec,
+            boolean isFullOuterJoin
+    ) {
+        super(columnSplit, tagSpec, isFullOuterJoin);
         isOpen = false;
         this.joinKeyMap = joinKeyMap;
         this.slaveChain = slaveChain;
@@ -173,6 +194,7 @@ public abstract class AbstractHashOuterJoinRecordCursor extends AbstractJoinCurs
             joinKeyMap.setMemoryTracker(sqlExecutionContext.getMemoryTracker());
             joinKeyMap.reopen();
         }
+        initDynamicSymbolDicts(sqlExecutionContext);
         // Bind the per-query tracker before any slaveChain write. The chain's
         // inner MemoryCARW is lazy by construction, so the next chain.put()
         // triggers a malloc that lands under this tracker. After the cursor's

@@ -98,6 +98,61 @@ public class QueryModelWrapper implements IQueryModel {
     }
 
     @Override
+    public void addFullJoinCoalescedTag(CharSequence name, ExpressionNode masterExpr, ExpressionNode slaveExpr) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void clearFullJoinCoalescedTags() {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public int getFullJoinCoalescedTagCount() {
+        return delegate.getFullJoinCoalescedTagCount();
+    }
+
+    @Override
+    public int getFullJoinCoalescedTagIndex(CharSequence name) {
+        return delegate.getFullJoinCoalescedTagIndex(name);
+    }
+
+    @Override
+    public ExpressionNode getFullJoinTagMasterExpr(int index) {
+        return delegate.getFullJoinTagMasterExpr(index);
+    }
+
+    @Override
+    public CharSequence getFullJoinTagName(int index) {
+        return delegate.getFullJoinTagName(index);
+    }
+
+    @Override
+    public ExpressionNode getFullJoinTagSlaveExpr(int index) {
+        return delegate.getFullJoinTagSlaveExpr(index);
+    }
+
+    @Override
+    public boolean hasFullJoinCoalescedTags() {
+        return delegate.hasFullJoinCoalescedTags();
+    }
+
+    @Override
+    public boolean isFullJoinCoalescedTag(CharSequence name) {
+        return delegate.isFullJoinCoalescedTag(name);
+    }
+
+    @Override
+    public void moveFullJoinCoalescedTagsFrom(IQueryModel source) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setFullJoinTagSlaveExpr(int index, ExpressionNode slaveExpr) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
     public void addGroupBy(ExpressionNode node) {
         throw new UnsupportedOperationException();
     }

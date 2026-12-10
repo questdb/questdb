@@ -263,6 +263,7 @@ import io.questdb.griffin.engine.join.AsOfJoinMemoizedRecordCursorFactory;
 import io.questdb.griffin.engine.join.AsOfJoinNoKeyFastRecordCursorFactory;
 import io.questdb.griffin.engine.join.AsOfJoinRecordCursorFactory;
 import io.questdb.griffin.engine.join.AsyncWindowJoinFastRecordCursorFactory;
+import io.questdb.griffin.engine.join.CoalescedTagSpec;
 import io.questdb.griffin.engine.join.AsyncWindowJoinRecordCursorFactory;
 import io.questdb.griffin.engine.join.ChainedSymbolShortCircuit;
 import io.questdb.griffin.engine.join.CrossJoinRecordCursorFactory;
@@ -5605,7 +5606,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             boolean isSlaveOnlyFilter,
             boolean isImpliedKey,
             JoinContext context,
-            boolean preservesScanOrder
+            boolean preservesScanOrder,
+            @Nullable CoalescedTagSpec tagSpec
     ) {
         /*
          * JoinContext provides the following information:
@@ -5687,7 +5689,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         joinType,
                         masterSymbolKeyCols,
                         slaveSymbolKeyCols,
-                        preservesScanOrder
+                        preservesScanOrder,
+                        tagSpec
                 );
             }
 
@@ -5705,7 +5708,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     joinType,
                     masterSymbolKeyCols,
                     slaveSymbolKeyCols,
-                    preservesScanOrder
+                    preservesScanOrder,
+                    tagSpec
             );
         }
 
@@ -5760,7 +5764,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     joinType,
                     masterSymbolKeyCols,
                     slaveSymbolKeyCols,
-                    preservesScanOrder
+                    preservesScanOrder,
+                    tagSpec
             );
         }
 
@@ -5779,7 +5784,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 joinType,
                 masterSymbolKeyCols,
                 slaveSymbolKeyCols,
-                preservesScanOrder
+                preservesScanOrder,
+                tagSpec
         );
     }
 
@@ -5845,10 +5851,22 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             RecordMetadata slaveMetadata,
             int timestampIndex
     ) {
+        return createJoinMetadata(masterAlias, masterMetadata, slaveAlias, slaveMetadata, timestampIndex, 0);
+    }
+
+    @NotNull
+    private JoinRecordMetadata createJoinMetadata(
+            CharSequence masterAlias,
+            RecordMetadata masterMetadata,
+            CharSequence slaveAlias,
+            RecordMetadata slaveMetadata,
+            int timestampIndex,
+            int extraColumnCount
+    ) {
         JoinRecordMetadata metadata;
         metadata = new JoinRecordMetadata(
                 configuration,
-                masterMetadata.getColumnCount() + slaveMetadata.getColumnCount()
+                masterMetadata.getColumnCount() + slaveMetadata.getColumnCount() + extraColumnCount
         );
 
         try {
@@ -5863,6 +5881,78 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             metadata.setTimestampIndex(timestampIndex);
         }
         return metadata;
+    }
+
+    private @Nullable CoalescedTagSpec appendFullJoinCoalescedTags(
+            JoinRecordMetadata joinMetadata,
+            RecordMetadata masterMetadata,
+            RecordMetadata slaveMetadata,
+            IQueryModel slaveModel
+    ) throws SqlException {
+        final int tagCount = slaveModel.getFullJoinCoalescedTagCount();
+        if (tagCount == 0) {
+            return null;
+        }
+        final int tagBase = masterMetadata.getColumnCount() + slaveMetadata.getColumnCount();
+        final int[] masterCols = new int[tagCount];
+        final int[] slaveCols = new int[tagCount];
+        boolean[] dynamicSymbolTags = null;
+        byte[] sideIsStringFlags = null;
+        final CharSequence slaveAlias = slaveModel.getName();
+        for (int t = 0; t < tagCount; t++) {
+            final ExpressionNode masterExpr = slaveModel.getFullJoinTagMasterExpr(t);
+            final ExpressionNode slaveExpr = slaveModel.getFullJoinTagSlaveExpr(t);
+            final int masterCol = lookupColumnIndex(masterExpr, masterMetadata);
+            final int slaveCol = lookupColumnIndex(slaveExpr, slaveMetadata);
+            final int masterType = masterMetadata.getColumnType(masterCol);
+            final int slaveType = slaveMetadata.getColumnType(slaveCol);
+            final boolean isVarcharPair = ColumnType.isVarchar(masterType) && ColumnType.isVarchar(slaveType);
+            final boolean isSymStrPair = (ColumnType.isSymbol(masterType) && ColumnType.isString(slaveType))
+                    || (ColumnType.isString(masterType) && ColumnType.isSymbol(slaveType));
+            assert masterType == slaveType || isVarcharPair || isSymStrPair
+                    : "FULL JOIN coalesced tag type mismatch: " + ColumnType.nameOf(masterType) + " vs " + ColumnType.nameOf(slaveType);
+            if (masterType != slaveType && !isVarcharPair && !isSymStrPair) {
+                throw SqlException.$(slaveModel.getJoinKeywordPosition(), "join column type mismatch");
+            }
+            final int tagType;
+            if (isVarcharPair) {
+                tagType = ColumnType.VARCHAR;
+            } else if (isSymStrPair) {
+                tagType = ColumnType.SYMBOL;
+                if (sideIsStringFlags == null) {
+                    sideIsStringFlags = new byte[tagCount];
+                }
+                sideIsStringFlags[t] = ColumnType.isString(masterType)
+                        ? CoalescedTagSpec.SIDE_MASTER_STRING
+                        : CoalescedTagSpec.SIDE_SLAVE_STRING;
+            } else {
+                tagType = masterType;
+            }
+            masterCols[t] = masterCol;
+            slaveCols[t] = slaveCol;
+            final boolean isStaticSym = ColumnType.isSymbol(tagType)
+                    && !isSymStrPair
+                    && masterMetadata.isSymbolTableStatic(masterCol)
+                    && slaveMetadata.isSymbolTableStatic(slaveCol);
+            if (ColumnType.isSymbol(tagType) && !isStaticSym) {
+                if (dynamicSymbolTags == null) {
+                    dynamicSymbolTags = new boolean[tagCount];
+                }
+                dynamicSymbolTags[t] = true;
+            }
+            joinMetadata.add(
+                    slaveAlias,
+                    new TableColumnMetadata(
+                            Chars.toString(slaveModel.getFullJoinTagName(t)),
+                            tagType,
+                            IndexType.NONE,
+                            0,
+                            isStaticSym,
+                            null
+                    )
+            );
+        }
+        return new CoalescedTagSpec(tagBase, masterCols, slaveCols, dynamicSymbolTags, sideIsStringFlags);
     }
 
     private @NotNull RecordSink createRecordCopierMaster(RecordMetadata masterMetadata) {
@@ -10385,9 +10475,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                         masterMetadata,
                                         slaveModel.getName(),
                                         slaveMetadata,
-                                        joinType == IQueryModel.JOIN_CROSS_LEFT ? masterMetadata.getTimestampIndex() : -1
+                                        joinType == IQueryModel.JOIN_CROSS_LEFT ? masterMetadata.getTimestampIndex() : -1,
+                                        slaveModel.getFullJoinCoalescedTagCount()
                                 );
                                 joinFilter = compileJoinFilter(slaveModel.getOuterJoinExpressionClause(), joinMetadata, executionContext);
+                                final CoalescedTagSpec crossTagSpec = appendFullJoinCoalescedTags(joinMetadata, masterMetadata, slaveMetadata, slaveModel);
                                 // The nested loop rewinds its inner side, the master of a right join, per outer row.
                                 if (physicalCrossJoinType == IQueryModel.JOIN_CROSS_RIGHT) {
                                     if (master.isRewindRecomputing()) {
@@ -10424,7 +10516,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                             masterMetadata.getColumnCount(),
                                             joinFilter,
                                             NullRecordFactory.getInstance(slaveMetadata),
-                                            !downgradedThisJoin
+                                            !downgradedThisJoin,
+                                            crossTagSpec
                                     );
                                     case IQueryModel.JOIN_CROSS_RIGHT -> new NestedLoopRightJoinRecordCursorFactory(
                                             joinMetadata,
@@ -10442,10 +10535,14 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                             masterMetadata.getColumnCount(),
                                             joinFilter,
                                             NullRecordFactory.getInstance(masterMetadata),
-                                            NullRecordFactory.getInstance(slaveMetadata)
+                                            NullRecordFactory.getInstance(slaveMetadata),
+                                            crossTagSpec
                                     );
                                     default -> throw new AssertionError("unreachable");
                                 };
+                                closeSlaveOnFailure = false;
+                                joinMetadata = null;
+                                joinFilter = null;
                                 if (joinType == IQueryModel.JOIN_CROSS_LEFT) {
                                     keylessJoin = master;
                                     keylessJoinColumnSplit = masterMetadata.getColumnCount();
@@ -11416,7 +11513,14 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 break;
                             default:
                                 processJoinContext(masterAlias != null, isSameTable(master, slaveToFree), slaveModel.getJoinContext(), masterMetadata, slaveMetadata);
-                                joinMetadata = createJoinMetadata(masterAlias, masterMetadata, slaveModel.getName(), slaveMetadata, joinType == IQueryModel.JOIN_RIGHT_OUTER || joinType == IQueryModel.JOIN_FULL_OUTER ? -1 : masterMetadata.getTimestampIndex());
+                                joinMetadata = createJoinMetadata(
+                                        masterAlias,
+                                        masterMetadata,
+                                        slaveModel.getName(),
+                                        slaveMetadata,
+                                        joinType == IQueryModel.JOIN_RIGHT_OUTER || joinType == IQueryModel.JOIN_FULL_OUTER ? -1 : masterMetadata.getTimestampIndex(),
+                                        slaveModel.getFullJoinCoalescedTagCount()
+                                );
                                 final boolean isImpliedKeyOuterJoin = slaveModel.isImpliedKeyOuterJoin();
                                 final boolean isMasterNullRejected = slaveModel.isMasterNullRejected();
                                 final int physicalJoinType = joinType == IQueryModel.JOIN_RIGHT_OUTER && isMasterNullRejected
@@ -11449,8 +11553,19 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
                                 if (joinFilter != null && joinFilter.isConstant() && !joinFilter.getBool(null)) {
                                     if (physicalJoinType == IQueryModel.JOIN_LEFT_OUTER) {
-                                        Misc.free(slaveToFree);
-                                        slaveToFree = new EmptyTableRecordCursorFactory(slaveMetadata);
+                                        final RecordCursorFactory oldSlave = slaveToFree;
+                                        if (slaveMetadata instanceof JoinRecordMetadata that) {
+                                            that.incrementRefCount();
+                                        }
+                                        try {
+                                            slaveToFree = new EmptyTableRecordCursorFactory(slaveMetadata);
+                                        } catch (Throwable th) {
+                                            if (slaveMetadata instanceof JoinRecordMetadata that) {
+                                                Misc.free(that, th);
+                                            }
+                                            throw th;
+                                        }
+                                        Misc.free(oldSlave);
                                     } else if (joinType == IQueryModel.JOIN_INNER) {
                                         Misc.free(joinFilter);
                                         joinFilter = null;
@@ -11462,8 +11577,19 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                             Misc.free(joinFilter);
                                             joinFilter = null;
                                         }
-                                        Misc.free(master);
-                                        master = new EmptyTableRecordCursorFactory(masterMetadata);
+                                        final RecordCursorFactory oldMaster = master;
+                                        if (masterMetadata instanceof JoinRecordMetadata that) {
+                                            that.incrementRefCount();
+                                        }
+                                        try {
+                                            master = new EmptyTableRecordCursorFactory(masterMetadata);
+                                        } catch (Throwable th) {
+                                            if (masterMetadata instanceof JoinRecordMetadata that) {
+                                                Misc.free(that, th);
+                                            }
+                                            throw th;
+                                        }
+                                        Misc.free(oldMaster);
                                         // master took the joins built so far with it, so drop what points into it:
                                         // a freed outer join never opens a cursor, see OuterJoinNullCheck. This
                                         // join NULL-extends every table they joined, so a LEFT join written before
@@ -11548,7 +11674,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                         }
                                     }
                                 }
-                                final int joinColumnCount = joinMetadata.getColumnCount();
+                                final int joinColumnCount = masterMetadata.getColumnCount() + slaveMetadata.getColumnCount();
+                                final CoalescedTagSpec hashTagSpec = appendFullJoinCoalescedTags(joinMetadata, masterMetadata, slaveMetadata, slaveModel);
                                 final Function hashJoinFilter = physicalJoinType == IQueryModel.JOIN_INNER ? null : joinFilter;
                                 master = createHashJoin(
                                         joinMetadata,
@@ -11560,7 +11687,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                         isSlaveOnlyJoinFilter,
                                         physicalImpliedKey,
                                         slaveModel.getJoinContext(),
-                                        !downgradedThisJoin
+                                        !downgradedThisJoin,
+                                        hashTagSpec
                                 );
                                 closeSlaveOnFailure = false;
                                 joinMetadata = null;
@@ -19453,6 +19581,30 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 && writeSymbolAsStringA.get(slaveColIndex);
     }
 
+    private int lookupColumnIndex(ExpressionNode colNode, RecordMetadata metadata) throws SqlException {
+        final CharSequence columnName = colNode.token;
+        int columnIndex = SqlUtil.getColumnIndexQuiet(metadata, columnName);
+        if (columnIndex > -1) {
+            return columnIndex;
+        }
+        final int dot = Chars.indexOfLastUnquoted(columnName, '.');
+        if (dot > -1) {
+            final int len = columnName.length();
+            columnIndex = metadata.getColumnIndexQuiet(columnName, dot + 1, len);
+            // composed "alias.column" reference whose column part carries protective quotes;
+            // verbatim projection metadata stores the name unquoted. Skip a split-on-dot join
+            // (it re-splits a stripped dotted interior and mis-binds; it already resolved the
+            // composed reference above).
+            if (columnIndex < 0 && !metadata.splitsOnDot() && SqlUtil.isQuoteProtectedAlias(columnName, dot + 1, len)) {
+                columnIndex = metadata.getColumnIndexQuiet(columnName, dot + 2, len - 1);
+            }
+            if (columnIndex > -1) {
+                return columnIndex;
+            }
+        }
+        throw SqlException.invalidColumn(colNode.position, columnName);
+    }
+
     private void lookupColumnIndexes(
             ListColumnFilter filter,
             ObjList<ExpressionNode> columnNames,
@@ -19460,29 +19612,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     ) throws SqlException {
         filter.clear();
         for (int i = 0, n = columnNames.size(); i < n; i++) {
-            final CharSequence columnName = columnNames.getQuick(i).token;
-            int columnIndex = SqlUtil.getColumnIndexQuiet(metadata, columnName);
-            if (columnIndex > -1) {
-                filter.add(columnIndex + 1);
-            } else {
-                int dot = Chars.indexOfLastUnquoted(columnName, '.');
-                if (dot > -1) {
-                    final int len = columnName.length();
-                    columnIndex = metadata.getColumnIndexQuiet(columnName, dot + 1, len);
-                    // composed "alias.column" reference whose column part carries protective quotes;
-                    // verbatim projection metadata stores the name unquoted. Skip a split-on-dot join
-                    // (it re-splits a stripped dotted interior and mis-binds; it already resolved the
-                    // composed reference above).
-                    if (columnIndex < 0 && !metadata.splitsOnDot() && SqlUtil.isQuoteProtectedAlias(columnName, dot + 1, len)) {
-                        columnIndex = metadata.getColumnIndexQuiet(columnName, dot + 2, len - 1);
-                    }
-                    if (columnIndex > -1) {
-                        filter.add(columnIndex + 1);
-                        continue;
-                    }
-                }
-                throw SqlException.invalidColumn(columnNames.getQuick(i).position, columnName);
-            }
+            filter.add(lookupColumnIndex(columnNames.getQuick(i), metadata) + 1);
         }
     }
 

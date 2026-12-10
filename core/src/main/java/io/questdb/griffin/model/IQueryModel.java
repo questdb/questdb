@@ -260,6 +260,8 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
 
     boolean addField(QueryColumn column);
 
+    void addFullJoinCoalescedTag(CharSequence name, ExpressionNode masterExpr, ExpressionNode slaveExpr);
+
     void addGroupBy(ExpressionNode node);
 
     void addHint(CharSequence key, CharSequence value);
@@ -293,6 +295,8 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
     boolean allowsNestedColumnsChange();
 
     void clearColumnMapStructs();
+
+    void clearFullJoinCoalescedTags();
 
     void clearOrderBy();
 
@@ -878,6 +882,24 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
     void setViewNameExpr(ExpressionNode viewNameExpr);
 
     void setWhereClause(ExpressionNode whereClause);
+
+    int getFullJoinCoalescedTagCount();
+
+    int getFullJoinCoalescedTagIndex(CharSequence name);
+
+    ExpressionNode getFullJoinTagMasterExpr(int index);
+
+    CharSequence getFullJoinTagName(int index);
+
+    ExpressionNode getFullJoinTagSlaveExpr(int index);
+
+    boolean hasFullJoinCoalescedTags();
+
+    boolean isFullJoinCoalescedTag(CharSequence name);
+
+    void moveFullJoinCoalescedTagsFrom(IQueryModel source);
+
+    void setFullJoinTagSlaveExpr(int index, ExpressionNode slaveExpr);
 
     /**
      * Detaches the table-name function this model owns and hands it to the caller. A non-null

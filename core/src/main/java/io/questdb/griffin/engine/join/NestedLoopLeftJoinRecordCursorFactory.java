@@ -70,10 +70,23 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
             @NotNull Record nullRecord,
             boolean preservesScanOrder
     ) {
+        this(metadata, masterFactory, slaveFactory, columnSplit, filter, nullRecord, preservesScanOrder, null);
+    }
+
+    public NestedLoopLeftJoinRecordCursorFactory(
+            RecordMetadata metadata,
+            RecordCursorFactory masterFactory,
+            RecordCursorFactory slaveFactory,
+            int columnSplit,
+            @NotNull Function filter,
+            @NotNull Record nullRecord,
+            boolean preservesScanOrder,
+            @Nullable CoalescedTagSpec tagSpec
+    ) {
         super(metadata, null, masterFactory, slaveFactory);
         this.preservesScanOrder = preservesScanOrder;
         this.filter = filter;
-        this.cursor = new NestedLoopLeftRecordCursor(columnSplit, filter, nullRecord);
+        this.cursor = new NestedLoopLeftRecordCursor(columnSplit, filter, nullRecord, tagSpec);
     }
 
     @Override
@@ -91,6 +104,7 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
             cursor.of(masterCursor, slaveCursor, executionContext);
             return cursor;
         } catch (Throwable ex) {
+            cursor.clearDynamicSymbolDicts();
             Misc.free(masterCursor);
             Misc.free(slaveCursor);
             throw ex;
@@ -182,9 +196,11 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
         // the slave's row count once a scan finishes
         private long slaveRowsInPass;
 
-        public NestedLoopLeftRecordCursor(int columnSplit, Function filter, Record nullRecord) {
-            super(columnSplit);
-            this.record = new OuterJoinRecord(columnSplit, nullRecord);
+        public NestedLoopLeftRecordCursor(int columnSplit, Function filter, Record nullRecord, @Nullable CoalescedTagSpec tagSpec) {
+            super(columnSplit, tagSpec);
+            this.record = tagSpec != null
+                    ? new CoalescedTagOuterJoinRecord(columnSplit, nullRecord, tagSpec, getDynamicSymbolDicts())
+                    : new OuterJoinRecord(columnSplit, nullRecord);
             this.filter = filter;
             this.isMatch = false;
         }
@@ -277,6 +293,7 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
         void of(RecordCursor masterCursor, RecordCursor slaveCursor, SqlExecutionContext executionContext) throws SqlException {
             this.masterCursor = masterCursor;
             this.slaveCursor = slaveCursor;
+            initDynamicSymbolDicts(executionContext);
             filter.init(this, executionContext);
             if (outerJoinCheck != null) {
                 outerJoinCheck.of();

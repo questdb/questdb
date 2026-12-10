@@ -54,7 +54,7 @@ public final class CastToSymbolTable implements SymbolTable {
     private final DirectString viewA = new DirectString();
     private final DirectString viewB = new DirectString();
 
-    CastToSymbolTable(CastToSymbolDictionary dictionary) {
+    public CastToSymbolTable(CastToSymbolDictionary dictionary) {
         this.dictionary = dictionary;
     }
 

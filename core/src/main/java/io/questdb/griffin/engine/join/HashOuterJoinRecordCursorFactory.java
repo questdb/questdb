@@ -56,6 +56,7 @@ public class HashOuterJoinRecordCursorFactory extends AbstractJoinRecordCursorFa
     private final RecordSink masterSink;
     private final boolean preservesScanOrder;
     private final RecordSink slaveKeySink;
+    private final @Nullable CoalescedTagSpec coalescedTagSpec;
     private AbstractHashOuterJoinRecordCursor cursor;
     private Map joinKeyMap;
     private RecordChain slaveChain;
@@ -113,8 +114,47 @@ public class HashOuterJoinRecordCursorFactory extends AbstractJoinRecordCursorFa
             int @Nullable [] slaveSymbolKeyColumnIndices,
             boolean preservesScanOrder
     ) {
+        this(
+                configuration,
+                metadata,
+                masterFactory,
+                slaveFactory,
+                joinColumnTypes,
+                valueTypes,
+                masterSink,
+                slaveKeySink,
+                slaveChainSink,
+                columnSplit,
+                joinContext,
+                joinType,
+                masterSymbolKeyColumnIndices,
+                slaveSymbolKeyColumnIndices,
+                preservesScanOrder,
+                null
+        );
+    }
+
+    public HashOuterJoinRecordCursorFactory(
+            CairoConfiguration configuration,
+            RecordMetadata metadata,
+            RecordCursorFactory masterFactory,
+            RecordCursorFactory slaveFactory,
+            @Transient ColumnTypes joinColumnTypes,
+            @Transient ColumnTypes valueTypes, // this expected to be just 3 LONGs, we store chain references in map
+            RecordSink masterSink,
+            RecordSink slaveKeySink,
+            RecordSink slaveChainSink,
+            int columnSplit,
+            JoinContext joinContext,
+            int joinType,
+            int @Nullable [] masterSymbolKeyColumnIndices,
+            int @Nullable [] slaveSymbolKeyColumnIndices,
+            boolean preservesScanOrder,
+            @Nullable CoalescedTagSpec tagSpec
+    ) {
         super(metadata, joinContext, masterFactory, slaveFactory);
         this.preservesScanOrder = preservesScanOrder;
+        this.coalescedTagSpec = tagSpec;
         try {
             this.masterSink = masterSink;
             this.slaveKeySink = slaveKeySink;
@@ -267,8 +307,10 @@ public class HashOuterJoinRecordCursorFactory extends AbstractJoinRecordCursorFa
                 Map joinKeyMap,
                 RecordChain slaveChain
         ) {
-            super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord);
-            record = new FullOuterJoinRecord(columnSplit, masterNullRecord, slaveNullRecord);
+            super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord, coalescedTagSpec, true);
+            record = tagSpec != null
+                    ? new CoalescedTagFullOuterJoinRecord(columnSplit, masterNullRecord, slaveNullRecord, tagSpec, getDynamicSymbolDicts())
+                    : new FullOuterJoinRecord(columnSplit, masterNullRecord, slaveNullRecord);
         }
 
         @Override
@@ -368,8 +410,10 @@ public class HashOuterJoinRecordCursorFactory extends AbstractJoinRecordCursorFa
                 Map joinKeyMap,
                 RecordChain slaveChain
         ) {
-            super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord);
-            record = new OuterJoinRecord(columnSplit, nullRecord);
+            super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord, coalescedTagSpec);
+            record = tagSpec != null
+                    ? new CoalescedTagOuterJoinRecord(columnSplit, nullRecord, tagSpec, getDynamicSymbolDicts())
+                    : new OuterJoinRecord(columnSplit, nullRecord);
         }
 
         @Override

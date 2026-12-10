@@ -2928,7 +2928,9 @@ public class SqlOptimiser implements Mutable {
                     || hasMasterNullingJoinBetween(parent, emittedSlaveIndex, contextSlaveIndex))) {
                 final IQueryModel aModel = parent.getJoinModels().getQuick(ai);
                 final IQueryModel bModel = parent.getJoinModels().getQuick(bi);
-                final boolean isDerivedKeyEligible = isDerivedOuterJoinKeyEligible(aModel, an, bModel, bn);
+                final boolean isDerivedKeyEligible = !(emittedSlaveIndex == ai && aModel.isFullJoinCoalescedTag(an))
+                        && !(emittedSlaveIndex == bi && bModel.isFullJoinCoalescedTag(bn))
+                        && isDerivedOuterJoinKeyEligible(aModel, an, bModel, bn);
                 if (isDerivedKeyEligible
                         && isNullExtensionRejected(parent, emittedSlaveIndex, contextSlaveIndex)) {
                     // Later conjuncts drop every row that the key changes, and both source keys of the
@@ -3761,6 +3763,10 @@ public class SqlOptimiser implements Mutable {
         if (hasSpliceJoin(parent.getJoinModels())) {
             return;
         }
+        final IQueryModel candidateTableModel = parent.getJoinModels().getQuick(tableIndex);
+        if (candidateTableModel.hasFullJoinCoalescedTags() && nodeReferencesFullJoinCoalescedTag(candidateTableModel, node)) {
+            return;
+        }
         if (!scanFilterCheapNullRejectors.excludes(tableIndex)) {
             if (isStableColumnPredicate(node, null, sqlExecutionContext)) {
                 scanFilterCopyCandidates.add(index);
@@ -3891,6 +3897,9 @@ public class SqlOptimiser implements Mutable {
             final IQueryModel m = joinModels.getQuick(i);
             final QueryColumn column = m.getAliasToColumnMap().get(columnName);
             if (column != null) {
+                if (m.isFullJoinCoalescedTag(columnName)) {
+                    break;
+                }
                 if (model == projectionJoinHolder && isWithheldFromProjection(i)) {
                     if (!isKeptWholeDryRun) {
                         recordWithheldColumn(m, columnName);
@@ -3925,6 +3934,9 @@ public class SqlOptimiser implements Mutable {
     }
 
     private void addTopDownColumn0(@Transient ExpressionNode node, IQueryModel model, CharSequence name) {
+        if (model.isFullJoinCoalescedTag(name)) {
+            return;
+        }
         if (model.isTopDownNameMissing(name)) {
             model.addTopDownColumn(
                     queryColumnPool.next().of(
@@ -3981,6 +3993,9 @@ public class SqlOptimiser implements Mutable {
                         final CharSequence token = constNameToToken.get(tmpStringSink);
                         final IQueryModel sourceModel = joinModels.getQuick(sourceIndex);
                         final IQueryModel targetModel = joinModels.getQuick(jc.slaveIndex);
+                        if (targetModel.isFullJoinCoalescedTag(jc.aNames.getQuick(k))) {
+                            continue;
+                        }
                         if (joinOps.get(token) == JOIN_OP_EQUAL
                                 && mayBeTimestampPrecisionMismatch(sourceModel, name, targetModel, jc.aNames.getQuick(k))) {
                             // Never clone a constant filter across a TIMESTAMP / TIMESTAMP_NS boundary:
@@ -4843,6 +4858,7 @@ public class SqlOptimiser implements Mutable {
                     ? isDerivedOuterJoinKeyEligible(masterModel, masterName, slaveModel, slaveName)
                     : isFilterEqualToKeyMatch(masterModel, masterName, slaveModel, slaveName);
             if (!isKeylessOuterJoinCandidate(slaveModel)
+                    || slaveModel.isFullJoinCoalescedTag(slaveName)
                     || !isKeyEligible
                     || !hasSafeDownstreamJoinsForOuterKey(joinModels, slaveIdx)) {
                 parsedWhere.setQuick(kept++, node);
@@ -5901,6 +5917,9 @@ public class SqlOptimiser implements Mutable {
                 false
         );
         final IQueryModel operandModel = parent.getJoinModels().getQuick(modelIndex);
+        if (operandModel.hasFullJoinCoalescedTags() && nodeReferencesFullJoinCoalescedTag(operandModel, operand)) {
+            return;
+        }
         final int colType = getQueryColumnType(operandModel, getModelColumn(operandModel, operand.token));
         if (colType < 0 || isTypeWithoutNull(colType)) {
             return;
@@ -5940,8 +5959,15 @@ public class SqlOptimiser implements Mutable {
             traversalAlgo.traverse(node, literalCollector.to(tempIntHashSet));
             if (tempIntHashSet.size() == 1) {
                 final int modelIndex = tempIntHashSet.get(0);
+                final IQueryModel candidateModel = parent.getJoinModels().getQuick(modelIndex);
+                // Coalesced FULL JOIN tags return the master's non-NULL value on slave-NULL rows,
+                // so a predicate reading a coalesced tag of candidateModel does not reject candidateModel's
+                // own slave NULL-extension.
+                if (candidateModel.hasFullJoinCoalescedTags() && nodeReferencesFullJoinCoalescedTag(candidateModel, node)) {
+                    return;
+                }
                 nullRejectionCandidateModels.add(modelIndex);
-                nullRejectionCandidateStates.add(hasNullRejectingOperand(parent.getJoinModels().getQuick(modelIndex), node, sqlExecutionContext)
+                nullRejectionCandidateStates.add(hasNullRejectingOperand(candidateModel, node, sqlExecutionContext)
                         ? NULL_REJECTION_REJECTING_CHEAP
                         : NULL_REJECTION_UNCHECKED);
             } else if (tempIntHashSet.size() > 1) {
@@ -7257,7 +7283,7 @@ public class SqlOptimiser implements Mutable {
             if (sameAlias) {
                 distinctModel.addBottomUpColumn(outerColumn);
             } else { // we've to use alias from the outer model
-                QueryColumn distinctColumn = nextColumn(outerColumn.getAlias());
+                QueryColumn distinctColumn = nextColumn(outerColumn.getAlias(), includeIntoWildcard, 0);
                 distinctColumn.setGenerated(isGenerated);
                 distinctColumn = ensureAliasUniqueness(distinctModel, distinctColumn);
                 distinctModel.addBottomUpColumn(distinctColumn);
@@ -11904,6 +11930,9 @@ public class SqlOptimiser implements Mutable {
             ExpressionNode node,
             SqlExecutionContext sqlExecutionContext
     ) {
+        if (tableModel.hasFullJoinCoalescedTags() && nodeReferencesFullJoinCoalescedTag(tableModel, node)) {
+            return false;
+        }
         return hasNullRejectingOperand(tableModel, node, sqlExecutionContext)
                 || isNullRejectingPredicate(node, tableNullRowColumnTypes.of(tableModel), sqlExecutionContext);
     }
@@ -11926,6 +11955,9 @@ public class SqlOptimiser implements Mutable {
             return false;
         }
         final IQueryModel model = joinModels.getQuick(modelIndex);
+        if (model.isFullJoinCoalescedTag(columnName)) {
+            return false;
+        }
         final int columnType = getQueryColumnType(model, getModelColumn(model, columnName));
         if (columnType < 0) {
             return false;
@@ -15052,6 +15084,29 @@ public class SqlOptimiser implements Mutable {
                 }
                 if (wjc.isDynamicHi()) {
                     emitLiteralsTopDown(wjc.getHiExpr(), model);
+                }
+            }
+        }
+
+        // Coalesced FULL JOIN tags are synthesized by the join record from masterExpr and slaveExpr
+        // rather than produced by jm's pre-join scan. Walk backwards so chained FULL JOINs propagate
+        // every masterExpr/slaveExpr source column down to its producer before recursing into jm.
+        for (int i = joinModels.size() - 1; i >= 1; i--) {
+            final IQueryModel jm = joinModels.getQuick(i);
+            if (jm.hasFullJoinCoalescedTags()) {
+                for (int t = 0, tn = jm.getFullJoinCoalescedTagCount(); t < tn; t++) {
+                    final ExpressionNode masterExpr = jm.getFullJoinTagMasterExpr(t);
+                    final ExpressionNode slaveExpr = jm.getFullJoinTagSlaveExpr(t);
+                    emitLiteralsTopDown(masterExpr, model);
+                    emitLiteralsTopDown(slaveExpr, model);
+                    final CharSequence slaveToken = slaveExpr.token;
+                    final int dot = Chars.indexOfLastUnquoted(slaveToken, '.');
+                    final CharSequence slaveVanilla = dot > -1 ? slaveToken.subSequence(dot + 1, slaveToken.length()) : slaveToken;
+                    addTopDownColumn(slaveVanilla, jm);
+                    if (papaModel != null) {
+                        emitLiteralsTopDown(masterExpr, papaModel);
+                        emitLiteralsTopDown(slaveExpr, papaModel);
+                    }
                 }
             }
         }
@@ -20461,6 +20516,7 @@ public class SqlOptimiser implements Mutable {
             }
 
             if (flatModel) {
+                lateralJoinRewriter.bindLiftedModelClauses(m);
                 if (flatParent && m.getSampleBy() != null) {
                     throw SqlException.$(m.getSampleBy().position, "'sample by' must be used with 'select' clause, which contains aggregate expression(s)");
                 }
@@ -20471,10 +20527,99 @@ public class SqlOptimiser implements Mutable {
                 }
                 model.replaceJoinModel(i, rewritten0);
             }
+            final IQueryModel resolvedModel = models.getQuick(i);
+            if (i > 0 && resolvedModel.hasFullJoinCoalescedTags()) {
+                registerFullJoinCoalescedTagFields(model, resolvedModel, i);
+            }
         }
+        lateralJoinRewriter.bindLiftedLevelJoinCriteria(model);
 
         // "model" is always the first in its own list of join models
         return replaceAndTransferDependents(model, models.getQuick(0));
+    }
+
+    private static boolean nodeReferencesFullJoinCoalescedTag(IQueryModel model, ExpressionNode node) {
+        if (node == null) {
+            return false;
+        }
+        if (node.type == LITERAL) {
+            final CharSequence token = node.token;
+            final int dot = Chars.indexOfLastUnquoted(token, '.');
+            final CharSequence colName = dot > -1 ? token.subSequence(dot + 1, token.length()) : token;
+            return model.isFullJoinCoalescedTag(colName);
+        }
+        if (nodeReferencesFullJoinCoalescedTag(model, node.lhs) || nodeReferencesFullJoinCoalescedTag(model, node.rhs)) {
+            return true;
+        }
+        for (int i = 0, n = node.args.size(); i < n; i++) {
+            if (nodeReferencesFullJoinCoalescedTag(model, node.args.getQuick(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void registerFullJoinCoalescedTagFields(IQueryModel parent, IQueryModel jm, int jmIndex) {
+        for (int t = 0, tn = jm.getFullJoinCoalescedTagCount(); t < tn; t++) {
+            final CharSequence tagName = jm.getFullJoinTagName(t);
+            final int masterType = resolveFullJoinTagExprType(parent, jm.getFullJoinTagMasterExpr(t), jmIndex - 1);
+            final int slaveType = resolveFullJoinTagSlaveExprType(jm, jm.getFullJoinTagSlaveExpr(t));
+            final int coalescedType;
+            if (ColumnType.isVarchar(masterType) && ColumnType.isVarchar(slaveType)) {
+                coalescedType = ColumnType.VARCHAR;
+            } else if ((ColumnType.isSymbol(masterType) && ColumnType.isString(slaveType))
+                    || (ColumnType.isString(masterType) && ColumnType.isSymbol(slaveType))) {
+                coalescedType = ColumnType.SYMBOL;
+            } else if (masterType >= 0 && masterType == slaveType) {
+                coalescedType = masterType;
+            } else {
+                coalescedType = -1;
+            }
+            final QueryColumn qc = queryColumnPool.next().of(tagName, nextLiteral(tagName), false, coalescedType);
+            qc.setGenerated(true);
+            jm.addField(qc);
+        }
+    }
+
+    private int resolveFullJoinTagExprType(IQueryModel parent, ExpressionNode expr, int maxIndex) {
+        if (expr == null || expr.type != LITERAL) {
+            return -1;
+        }
+        final CharSequence token = expr.token;
+        final int dot = Chars.indexOfLastUnquoted(token, '.');
+        if (dot > 0) {
+            final int idx = parent.getModelAliasIndex(token, 0, dot);
+            if (idx < 0 || idx > maxIndex) {
+                return -1;
+            }
+            final IQueryModel owner = parent.getJoinModels().getQuick(idx);
+            final QueryColumn col = owner.getAliasToColumnMap().get(token, dot + 1, token.length());
+            return getQueryColumnType(owner, col);
+        }
+        int matchedType = -1;
+        int matchCount = 0;
+        final ObjList<IQueryModel> jms = parent.getJoinModels();
+        for (int i = 0; i <= maxIndex; i++) {
+            final IQueryModel owner = jms.getQuick(i);
+            final QueryColumn col = owner.getAliasToColumnMap().get(token);
+            if (col != null) {
+                matchedType = getQueryColumnType(owner, col);
+                matchCount++;
+            }
+        }
+        return matchCount == 1 ? matchedType : -1;
+    }
+
+    private int resolveFullJoinTagSlaveExprType(IQueryModel jm, ExpressionNode expr) {
+        if (expr == null || expr.type != LITERAL) {
+            return -1;
+        }
+        final CharSequence token = expr.token;
+        final int dot = Chars.indexOfLastUnquoted(token, '.');
+        final QueryColumn col = dot > -1
+                ? jm.getAliasToColumnMap().get(token, dot + 1, token.length())
+                : jm.getAliasToColumnMap().get(token);
+        return getQueryColumnType(jm, col);
     }
 
     @NotNull

@@ -44,6 +44,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Misc;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Nested Loop with filter join.
@@ -64,12 +65,26 @@ public class NestedLoopFullJoinRecordCursorFactory extends AbstractJoinRecordCur
             @NotNull Record masterNullRecord,
             @NotNull Record slaveNullRecord
     ) {
+        this(configuration, metadata, masterFactory, slaveFactory, columnSplit, filter, masterNullRecord, slaveNullRecord, null);
+    }
+
+    public NestedLoopFullJoinRecordCursorFactory(
+            CairoConfiguration configuration,
+            RecordMetadata metadata,
+            RecordCursorFactory masterFactory,
+            RecordCursorFactory slaveFactory,
+            int columnSplit,
+            @NotNull Function filter,
+            @NotNull Record masterNullRecord,
+            @NotNull Record slaveNullRecord,
+            @Nullable CoalescedTagSpec tagSpec
+    ) {
         super(metadata, null, masterFactory, slaveFactory);
         this.filter = filter;
         Map matchIdsMap = null;
         try {
             matchIdsMap = MapFactory.createUnorderedMap(configuration, RecordIdSink.RECORD_ID_COLUMN_TYPE, ArrayColumnTypes.EMPTY, false, false);
-            this.cursor = new NestedLoopFullRecordCursor(columnSplit, filter, matchIdsMap, masterNullRecord, slaveNullRecord);
+            this.cursor = new NestedLoopFullRecordCursor(columnSplit, filter, matchIdsMap, masterNullRecord, slaveNullRecord, tagSpec);
         } catch (Throwable e) {
             Misc.free(matchIdsMap);
             close();
@@ -153,9 +168,18 @@ public class NestedLoopFullJoinRecordCursorFactory extends AbstractJoinRecordCur
         // position of the next slave row in the current pass over the slave cursor
         private long slaveRowIndex;
 
-        public NestedLoopFullRecordCursor(int columnSplit, Function filter, Map matchIdsMap, Record masterNullRecord, Record slaveNullRecord) {
-            super(columnSplit);
-            this.record = new FullOuterJoinRecord(columnSplit, masterNullRecord, slaveNullRecord);
+        public NestedLoopFullRecordCursor(
+                int columnSplit,
+                Function filter,
+                Map matchIdsMap,
+                Record masterNullRecord,
+                Record slaveNullRecord,
+                @Nullable CoalescedTagSpec tagSpec
+        ) {
+            super(columnSplit, tagSpec, true);
+            this.record = tagSpec != null
+                    ? new CoalescedTagFullOuterJoinRecord(columnSplit, masterNullRecord, slaveNullRecord, tagSpec, getDynamicSymbolDicts())
+                    : new FullOuterJoinRecord(columnSplit, masterNullRecord, slaveNullRecord);
             this.filter = filter;
             this.filterSymbolTableSource = new JoinSymbolTableSource(columnSplit);
             this.isMatch = false;
@@ -256,6 +280,7 @@ public class NestedLoopFullJoinRecordCursorFactory extends AbstractJoinRecordCur
                 matchIdsMap.setMemoryTracker(executionContext.getMemoryTracker());
                 matchIdsMap.reopen();
             }
+            initDynamicSymbolDicts(executionContext);
             // filter.init() resolves symbols through a source over the master/slave cursors. Adopt the
             // cursors last so an init() throw above leaves them unset for the getCursor() catch.
             filterSymbolTableSource.of(masterCursor, slaveCursor);

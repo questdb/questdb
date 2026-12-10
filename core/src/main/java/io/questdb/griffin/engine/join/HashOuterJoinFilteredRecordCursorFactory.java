@@ -80,6 +80,7 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
     private final RecordSink masterSink;
     private final boolean preservesScanOrder;
     private final RecordSink slaveKeySink;
+    private final @Nullable CoalescedTagSpec coalescedTagSpec;
     private AbstractHashOuterJoinRecordCursor cursor;
     private Function filter;
     private @Nullable ObjList<JoinKeyFilter> joinKeyFilters;
@@ -156,6 +157,54 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
             int @Nullable [] slaveSymbolKeyColumnIndices,
             boolean preservesScanOrder
     ) {
+        this(
+                configuration,
+                metadata,
+                masterFactory,
+                slaveFactory,
+                joinColumnTypes,
+                valueTypes,
+                masterSink,
+                slaveKeySink,
+                slaveChainSink,
+                columnSplit,
+                filter,
+                isMasterOnlyFilter,
+                isSlaveOnlyFilter,
+                masterNullKeyColIndices,
+                masterNullKeyColTypes,
+                joinContext,
+                joinType,
+                masterSymbolKeyColumnIndices,
+                slaveSymbolKeyColumnIndices,
+                preservesScanOrder,
+                null
+        );
+    }
+
+    public HashOuterJoinFilteredRecordCursorFactory(
+            CairoConfiguration configuration,
+            RecordMetadata metadata,
+            RecordCursorFactory masterFactory,
+            RecordCursorFactory slaveFactory,
+            @Transient ColumnTypes joinColumnTypes,
+            @Transient ColumnTypes valueTypes, // this expected to be just 3 LONGs, we store chain references in map
+            RecordSink masterSink,
+            RecordSink slaveKeySink,
+            RecordSink slaveChainSink,
+            int columnSplit,
+            @NotNull Function filter,
+            boolean isMasterOnlyFilter,
+            boolean isSlaveOnlyFilter,
+            int @Nullable [] masterNullKeyColIndices,
+            int @Nullable [] masterNullKeyColTypes,
+            JoinContext joinContext,
+            int joinType,
+            int @Nullable [] masterSymbolKeyColumnIndices,
+            int @Nullable [] slaveSymbolKeyColumnIndices,
+            boolean preservesScanOrder,
+            @Nullable CoalescedTagSpec tagSpec
+    ) {
         super(metadata, joinContext, masterFactory, slaveFactory);
         this.isMasterOnlyFilter = isMasterOnlyFilter;
         this.isSlaveOnlyFilter = isSlaveOnlyFilter;
@@ -164,6 +213,7 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
         this.masterNullKeyColIndices = masterNullKeyColIndices;
         this.masterNullKeyColTypes = masterNullKeyColTypes;
         this.preservesScanOrder = preservesScanOrder;
+        this.coalescedTagSpec = tagSpec;
         try {
             this.masterSink = masterSink;
             this.slaveKeySink = slaveKeySink;
@@ -363,8 +413,10 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
                 Map matchIdsMap,
                 RecordChain slaveChain
         ) {
-            super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord);
-            record = new FullOuterJoinRecord(columnSplit, masterNullRecord, slaveNullRecord);
+            super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord, coalescedTagSpec, true);
+            record = tagSpec != null
+                    ? new CoalescedTagFullOuterJoinRecord(columnSplit, masterNullRecord, slaveNullRecord, tagSpec, getDynamicSymbolDicts())
+                    : new FullOuterJoinRecord(columnSplit, masterNullRecord, slaveNullRecord);
             this.matchIdsMap = matchIdsMap;
         }
 
@@ -503,8 +555,10 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
                 Map joinKeyMap,
                 RecordChain slaveChain
         ) {
-            super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord);
-            record = new OuterJoinRecord(columnSplit, nullRecord);
+            super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord, coalescedTagSpec);
+            record = tagSpec != null
+                    ? new CoalescedTagOuterJoinRecord(columnSplit, nullRecord, tagSpec, getDynamicSymbolDicts())
+                    : new OuterJoinRecord(columnSplit, nullRecord);
         }
 
         @Override
@@ -758,7 +812,7 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
                 @Nullable Map matchIdsMap,
                 RecordChain slaveChain
         ) {
-            super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord);
+            super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord, coalescedTagSpec, true);
             assert masterNullKeyColTypes != null;
             this.masterNullRecord = masterNullRecord;
             this.matchIdsMap = matchIdsMap;
@@ -766,7 +820,9 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
             this.nullCheckDecimal256 = hasColumnTypeTag(masterNullKeyColTypes, ColumnType.DECIMAL256) ? new Decimal256() : null;
             this.isPreservingMaster = joinType == IQueryModel.JOIN_LEFT_OUTER || joinType == IQueryModel.JOIN_FULL_OUTER;
             this.isPreservingSlave = joinType == IQueryModel.JOIN_RIGHT_OUTER || joinType == IQueryModel.JOIN_FULL_OUTER;
-            this.record = new FullOuterJoinRecord(columnSplit, masterNullRecord, slaveNullRecord);
+            this.record = tagSpec != null
+                    ? new CoalescedTagFullOuterJoinRecord(columnSplit, masterNullRecord, slaveNullRecord, tagSpec, getDynamicSymbolDicts())
+                    : new FullOuterJoinRecord(columnSplit, masterNullRecord, slaveNullRecord);
         }
 
         @Override

@@ -169,6 +169,11 @@ public class QueryModel implements IQueryModel {
     // Each IntList contains indices into groupBy for columns active in that grouping set.
     // Empty IntList = empty set () = grand total. Null means no GROUPING SETS syntax.
     private ObjList<IntList> groupingSets;
+    // Coalesced outer-ref tags produced by a correlated LATERAL FULL JOIN on this join model.
+    // Lazily allocated so non-lateral models incur zero extra list allocation; cleared in clear().
+    private ObjList<ExpressionNode> fullJoinTagMasterExprs;
+    private ObjList<CharSequence> fullJoinTagNames;
+    private ObjList<ExpressionNode> fullJoinTagSlaveExprs;
     private boolean isCteModel;
     private boolean isExpiryKeepFilter;
     private boolean isExpiryStructuralPolicy;
@@ -576,6 +581,7 @@ public class QueryModel implements IQueryModel {
         Misc.clearObjList(correlatedColumns);
         sharedRefs.clear();
         sharedRefByParentCount = 0;
+        clearFullJoinCoalescedTags();
     }
 
     @Override
@@ -1844,7 +1850,102 @@ public class QueryModel implements IQueryModel {
 
     @Override
     public void replaceJoinModel(int pos, IQueryModel model) {
+        if (pos > 0) {
+            final IQueryModel prev = joinModels.getQuick(pos);
+            if (prev != null && prev != model && prev.hasFullJoinCoalescedTags()) {
+                model.moveFullJoinCoalescedTagsFrom(prev);
+            }
+        }
         joinModels.setQuick(pos, model);
+    }
+
+    @Override
+    public void addFullJoinCoalescedTag(CharSequence name, ExpressionNode masterExpr, ExpressionNode slaveExpr) {
+        if (fullJoinTagNames == null) {
+            fullJoinTagNames = new ObjList<>(2);
+            fullJoinTagMasterExprs = new ObjList<>(2);
+            fullJoinTagSlaveExprs = new ObjList<>(2);
+        }
+        fullJoinTagNames.add(name);
+        fullJoinTagMasterExprs.add(masterExpr);
+        fullJoinTagSlaveExprs.add(slaveExpr);
+    }
+
+    @Override
+    public void clearFullJoinCoalescedTags() {
+        if (fullJoinTagNames != null) {
+            fullJoinTagNames.clear();
+            fullJoinTagMasterExprs.clear();
+            fullJoinTagSlaveExprs.clear();
+        }
+    }
+
+    @Override
+    public int getFullJoinCoalescedTagCount() {
+        return fullJoinTagNames != null ? fullJoinTagNames.size() : 0;
+    }
+
+    @Override
+    public int getFullJoinCoalescedTagIndex(CharSequence name) {
+        if (fullJoinTagNames != null
+                && name != null
+                && name.length() >= 16
+                && name.charAt(0) == '_'
+                && name.charAt(1) == '_') {
+            for (int i = 0, n = fullJoinTagNames.size(); i < n; i++) {
+                if (Chars.equalsIgnoreCase(fullJoinTagNames.getQuick(i), name)) {
+                    return i;
+                }
+            }
+        }
+        return -1;
+    }
+
+    @Override
+    public ExpressionNode getFullJoinTagMasterExpr(int index) {
+        return fullJoinTagMasterExprs.getQuick(index);
+    }
+
+    @Override
+    public CharSequence getFullJoinTagName(int index) {
+        return fullJoinTagNames.getQuick(index);
+    }
+
+    @Override
+    public ExpressionNode getFullJoinTagSlaveExpr(int index) {
+        return fullJoinTagSlaveExprs.getQuick(index);
+    }
+
+    @Override
+    public boolean hasFullJoinCoalescedTags() {
+        return fullJoinTagNames != null && fullJoinTagNames.size() > 0;
+    }
+
+    @Override
+    public boolean isFullJoinCoalescedTag(CharSequence name) {
+        return getFullJoinCoalescedTagIndex(name) >= 0;
+    }
+
+    @Override
+    public void moveFullJoinCoalescedTagsFrom(IQueryModel source) {
+        if (source == null || source == this || !source.hasFullJoinCoalescedTags()) {
+            return;
+        }
+        for (int i = 0, n = source.getFullJoinCoalescedTagCount(); i < n; i++) {
+            addFullJoinCoalescedTag(
+                    source.getFullJoinTagName(i),
+                    source.getFullJoinTagMasterExpr(i),
+                    source.getFullJoinTagSlaveExpr(i)
+            );
+        }
+        if (source.isOptimisable()) {
+            source.clearFullJoinCoalescedTags();
+        }
+    }
+
+    @Override
+    public void setFullJoinTagSlaveExpr(int index, ExpressionNode slaveExpr) {
+        fullJoinTagSlaveExprs.setQuick(index, slaveExpr);
     }
 
     @Override

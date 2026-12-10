@@ -2285,6 +2285,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ORDER BY o.id, l.qty
                     """)
                     .noLeakCheck()
+                    .expectSize()
                     .returns("""
                             id\tqty\tpx
                             1\t50\t10.0
