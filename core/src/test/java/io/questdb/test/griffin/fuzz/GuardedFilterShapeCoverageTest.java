@@ -33,6 +33,8 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.util.Arrays;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Pins the shapes {@link GuardedFilterClause} has to keep producing. A filter may run a condition
@@ -48,6 +50,9 @@ public class GuardedFilterShapeCoverageTest extends AbstractCairoTest {
             "WHERE after a LEFT JOIN", "computed column"
     };
     private static final int CORPUS_SIZE = 6_000;
+    // A condition that cannot fail, over k or sym of the filtered input, as GuardedFilterClause.leaf()
+    // writes it.
+    private static final Pattern LEAF = Pattern.compile(" AND (?:b\\.)?(?:k > \\d|k IN \\(1, 3, 5\\)|sym = '|sym IN \\('s0', 's2', '5'\\))");
     private static final String[] THROWER_NAMES = {"DECIMAL cast", "INT read"};
 
     @Test
@@ -74,6 +79,37 @@ public class GuardedFilterShapeCoverageTest extends AbstractCairoTest {
         // The pinned seed draws 233 guarded filters, 4% of the corpus as the band [74, 78) gives, and
         // ten other seeds drew 216 to 263.
         Assert.assertTrue("only " + guarded + " guarded filters in " + CORPUS_SIZE + " queries", guarded >= 150);
+    }
+
+    @Test
+    public void testCannotFailConditionsAfterDecimalCastPairsAboveFloors() throws Exception {
+        // A filter over page frames runs a k or sym condition, which cannot fail, ahead of a pair
+        // written before it whose thrower casts to DECIMAL: the cast costs more than the comparison.
+        // Each context that takes such conditions has to keep producing that shape.
+        final ObjList<FuzzTable> tables = new ObjList<>();
+        final Rnd rnd = new Rnd(0x5eed, 0x6b05);
+        createTables(rnd, tables, sql -> {
+        }, () -> {
+        });
+        final int[] counts = new int[CONTEXT_NAMES.length];
+        for (int i = 0; i < CORPUS_SIZE; i++) {
+            final String sql = GuardedFilterClause.generate(rnd, tables.getQuick(0), tables.getQuick(1)).sql();
+            final int decimalCastAt = sql.indexOf("::DECIMAL(9, 2)");
+            if (decimalCastAt > -1 && lastLeafAt(sql) > decimalCastAt) {
+                counts[contextOf(sql)]++;
+            }
+        }
+        // Each of the five contexts that take such conditions draws a sixth of the queries; at least
+        // one of their one or two pairs casts to DECIMAL in 5 of 8, and one or two conditions follow
+        // the pairs in 2 of 3: about 417 queries per context. The pinned seed gives 395 to 429, and
+        // ten other seeds gave 363 to 469.
+        for (int context = 0; context < 5; context++) {
+            Assert.assertTrue(
+                    "the generator produced " + counts[context] + " " + CONTEXT_NAMES[context]
+                            + " queries with a k or sym condition after a DECIMAL cast pair in " + CORPUS_SIZE + " queries",
+                    counts[context] >= 300
+            );
+        }
     }
 
     @Test
@@ -186,5 +222,14 @@ public class GuardedFilterShapeCoverageTest extends AbstractCairoTest {
     // without a cast.
     private static boolean hasIntRead(String sql) {
         return sql.matches(".*\\b(?:vk|c\\d+) > \\d.*") || sql.contains(" + 1 y ");
+    }
+
+    private static int lastLeafAt(String sql) {
+        final Matcher matcher = LEAF.matcher(sql);
+        int at = -1;
+        while (matcher.find()) {
+            at = matcher.start();
+        }
+        return at;
     }
 }

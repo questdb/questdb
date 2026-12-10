@@ -69,6 +69,43 @@ public class SqlCodeGeneratorFilterReorderGateTest extends AbstractCairoTest {
     private static final int WORKER_COUNT = 4;
 
     @Test
+    public void testGuardedThrowerInWindowJoinFilterOverComputedMaster() throws Exception {
+        assertMemoryLeak(() -> {
+            createGuardedTable();
+            // The WINDOW JOIN's master computes y = s + 1, which fails on row 2's 'abc'. The guard
+            // admits a master row only next to a b row whose tags concatenate to a text that starts
+            // with 'ok': row 1 with any b, and row 4, whose tag is NULL, with b = 1. Written order
+            // never computes y on row 2. Counts by hand: a = 1 (y = 13) sees b = 1 and b = 2 in both
+            // windows, and only b = 2 (x = 1) has x < 13; row 4's y is NULL, which no x is below.
+            // A fixed window and one whose lower bound a master column sets compile the join filter
+            // at two sites.
+            final String[][] ranges = {
+                    {"90 MINUTE PRECEDING AND 90 MINUTE FOLLOWING", "window lo: 5400000000 preceding"},
+                    {"a.id HOURS PRECEDING AND 90 MINUTE FOLLOWING", "window lo: dynamic"}
+            };
+            for (String[] range : ranges) {
+                final String from = "SELECT a.id, count() c FROM (SELECT id, tag, s + 1 y, ts FROM t LIMIT 10) a WINDOW JOIN t b ON ";
+                final String window = " RANGE BETWEEN " + range[0] + " EXCLUDE PREVAILING";
+                final String query = from + "(concat(a.tag, b.tag) ~ '^ok' AND a.y > b.x)" + window;
+                // The join returns a row per row of its master, whose LIMIT knows its size.
+                assertQuery(query)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withPlanContaining(range[1], "join filter: (concat([a.tag,b.tag]) ~ ^ok and b.x<a.y)")
+                        .returns("""
+                                id\tc
+                                1\t1
+                                2\t0
+                                3\t0
+                                4\t0
+                                """);
+                assertSqlCursors(from + "(CASE WHEN concat(a.tag, b.tag) ~ '^ok' THEN a.y > b.x ELSE false END)" + window, query);
+            }
+        });
+    }
+
+    @Test
     public void testGuardedThrowerOverComputedJoinMaster() throws Exception {
         assertMemoryLeak(() -> {
             createGuardedTable();
@@ -93,6 +130,39 @@ public class SqlCodeGeneratorFilterReorderGateTest extends AbstractCairoTest {
             assertSqlCursors(
                     """
                             SELECT a.id, b.id FROM (SELECT id, tag, s + 1 y FROM t LIMIT 10) a
+                            LEFT JOIN t b ON CASE WHEN a.tag = 'ok' THEN a.y > b.x ELSE false END
+                            """,
+                    query
+            );
+        });
+    }
+
+    @Test
+    public void testGuardedThrowerOverFilteredComputedJoinMaster() throws Exception {
+        assertMemoryLeak(() -> {
+            createGuardedTable();
+            // The join's master is a Filter, but over the LIMIT subquery that computes y = s + 1,
+            // not over page frames, so the ON clause keeps written order: the guard a.tag = 'ok'
+            // rejects row 2 before y fails on its 'abc'. id > 0 keeps every row of t; for a = 1
+            // (y = 13) only b = 2 (x = 1) has x < 13.
+            final String query = """
+                    SELECT a.id, b.id FROM (SELECT * FROM (SELECT id, tag, s + 1 y FROM t LIMIT 10) WHERE id > 0) a
+                    LEFT JOIN t b ON a.tag = 'ok' AND a.y > b.x
+                    """;
+            assertQuery(query)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("filter: (a.tag='ok' and b.x<a.y)", "Filter filter: 0<id")
+                    .returns("""
+                            id\tid1
+                            1\t2
+                            2\tnull
+                            3\tnull
+                            4\tnull
+                            """);
+            assertSqlCursors(
+                    """
+                            SELECT a.id, b.id FROM (SELECT * FROM (SELECT id, tag, s + 1 y FROM t LIMIT 10) WHERE id > 0) a
                             LEFT JOIN t b ON CASE WHEN a.tag = 'ok' THEN a.y > b.x ELSE false END
                             """,
                     query
@@ -679,6 +749,18 @@ public class SqlCodeGeneratorFilterReorderGateTest extends AbstractCairoTest {
                     final String ownerPlan = planOf(filtered.getFilter(), filtered);
                     Assert.assertTrue(ownerPlan, ownerPlan.endsWith(" and (txt like xx% and txt ~ Z)"));
                     assertCopies("symbol pattern residual", filtered.getFilter(), filtered.getAtom()::getFilter);
+                    assertRowsAndScans(factory, context, "isym\ttxt\naa\txxaZbyy\n", 0);
+                }
+                // The residual joins the conjuncts other than the pattern last-first: the query above
+                // reaches the reorderer in cost order already, and this one as
+                // (txt ~ Z and txt like xx%), so only cost ordering puts txt LIKE 'xx%' first, in the
+                // owner and in each copy.
+                try (RecordCursorFactory factory = select("SELECT isym, txt FROM wp WHERE isym LIKE 'a%' AND txt LIKE 'xx%' AND txt ~ 'Z'", context)) {
+                    TestUtils.assertContains(plan(factory, context), "AdaptiveSymbolPattern");
+                    final AsyncFilteredRecordCursorFactory filtered = unwrap(factory, AsyncFilteredRecordCursorFactory.class);
+                    final String ownerPlan = planOf(filtered.getFilter(), filtered);
+                    Assert.assertTrue(ownerPlan, ownerPlan.endsWith(" and (txt like xx% and txt ~ Z)"));
+                    assertCopies("symbol pattern residual written cheap first", filtered.getFilter(), filtered.getAtom()::getFilter);
                     assertRowsAndScans(factory, context, "isym\ttxt\naa\txxaZbyy\n", 0);
                 }
             }
