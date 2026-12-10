@@ -6952,6 +6952,182 @@ public class WalColumnarRowAppenderTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPutStringToIPv4Column() throws Exception {
+        assertMemoryLeak(() -> {
+            TableToken tableToken = createTable(new TableModel(configuration, "test_str_ipv4", PartitionBy.HOUR)
+                    .col("value", ColumnType.IPv4)
+                    .timestamp("ts")
+                    .wal()
+            );
+
+            String[][] batches = {
+                    // Mixed valid boundary IPs and wire NULLs (null bitmap present).
+                    {"0.0.0.1", null, "01.02.03.04", "10.0.0.1", "128.0.0.0", "192.168.1.1", "255.255.255.255", null},
+                    // Non-null only (no null bitmap).
+                    {"0.0.0.01", "001.002.003.004", "255.255.255.254"},
+                    // All-NULL rows.
+                    {null, null},
+            };
+
+            long nextTs = makeTimestamps(1)[0];
+            for (String[] batch : batches) {
+                long[] ts = new long[batch.length];
+                for (int i = 0; i < batch.length; i++) {
+                    ts[i] = nextTs;
+                    nextTs += 1_000_000L;
+                }
+                try (WalWriter walWriter = engine.getWalWriter(tableToken);
+                     StringColumnWireFormat wireFormat = new StringColumnWireFormat(batch)) {
+                    ColumnarRowAppender appender = walWriter.getColumnarRowAppender();
+                    appender.beginColumnarWrite(batch.length);
+                    appender.putStringToIPv4Column(0, wireFormat.cursor, batch.length);
+                    putTimestampColumn(appender, walWriter, ts, batch.length);
+                    appender.endColumnarWrite(ts[0], ts[ts.length - 1], false);
+                    walWriter.commit();
+                }
+            }
+
+            drainWalQueue();
+            assertQuery("SELECT value, value IS NULL n FROM test_str_ipv4 ORDER BY ts")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            value\tn
+                            0.0.0.1\tfalse
+                            \ttrue
+                            1.2.3.4\tfalse
+                            10.0.0.1\tfalse
+                            128.0.0.0\tfalse
+                            192.168.1.1\tfalse
+                            255.255.255.255\tfalse
+                            \ttrue
+                            0.0.0.1\tfalse
+                            1.2.3.4\tfalse
+                            255.255.255.254\tfalse
+                            \ttrue
+                            \ttrue
+                            """);
+        });
+    }
+
+    @Test
+    public void testPutStringToIPv4Column_RejectsInvalidValues() throws Exception {
+        assertMemoryLeak(() -> {
+            TableToken tableToken = createTable(new TableModel(configuration, "test_str_ipv4_err", PartitionBy.HOUR)
+                    .col("value", ColumnType.IPv4)
+                    .timestamp("ts")
+                    .wal()
+            );
+
+            String[] invalidValues = {
+                    "",
+                    "   ",
+                    "null",
+                    "NULL",
+                    "Null",
+                    "0.0.0.0",
+                    "00.0.0.0",
+                    "000.000.000.000",
+                    ".0.0.0.0.",
+                    ".1.2.3.4",
+                    "1.2.3.4.",
+                    ".....1.2.3.4......",
+                    "1..2.3.4",
+                    ".",
+                    "....",
+                    "1.-2.3.4",
+                    "-1.2.3.4",
+                    "1.-0.3.4",
+                    "1.+2.3.4",
+                    "+1.2.3.4",
+                    "1.2_3.4.5",
+                    "256.0.0.1",
+                    "1.2.3.256",
+                    "1.2.3.999",
+                    "0001.0.0.1",
+                    "0000000000000000.0.0.1",
+                    "1.2.3",
+                    "100.200.1",
+                    "100.200.1.",
+                    "1.2.3.4.5",
+                    " 1.2.3.4",
+                    "1.2.3.4 ",
+                    "1. 2.3.4",
+                    "1.2.3.4\n",
+                    "1.2.3.x",
+                    "not-an-ip",
+                    "1.2.3.\uff14",
+                    "1.2.3.\u00e9",
+            };
+
+            try (WalWriter walWriter = engine.getWalWriter(tableToken)) {
+                ColumnarRowAppender appender = walWriter.getColumnarRowAppender();
+                for (String invalid : invalidValues) {
+                    String[] batch = {"10.0.0.1", invalid};
+                    try (StringColumnWireFormat wireFormat = new StringColumnWireFormat(batch)) {
+                        appender.beginColumnarWrite(batch.length);
+                        try {
+                            appender.putStringToIPv4Column(0, wireFormat.cursor, batch.length);
+                            fail("expected QwpParseException for invalid IPv4: " + invalid);
+                        } catch (QwpParseException e) {
+                            assertEquals(invalid, QwpParseException.ErrorCode.SCHEMA_MISMATCH, e.getErrorCode());
+                            TestUtils.assertContains(e.getMessage(), "cannot parse IPv4 from string");
+                            TestUtils.assertContains(e.getMessage(), "column=value");
+                        } finally {
+                            appender.cancelColumnarWrite();
+                        }
+                    }
+                }
+
+                // Verify putStringToIPv4Column() rejects invalid raw UTF-8 bytes in the wire buffer.
+                byte[] badUtf8 = {'1', '.', '2', '.', '3', '.', (byte) 0xFF};
+                int dataLen = 1 + 8 + badUtf8.length;
+                long dataAddr = Unsafe.malloc(dataLen, MemoryTag.NATIVE_DEFAULT);
+                try {
+                    Unsafe.putByte(dataAddr, (byte) 0); // no null bitmap
+                    Unsafe.putInt(dataAddr + 1, 0);
+                    Unsafe.putInt(dataAddr + 5, badUtf8.length);
+                    for (int i = 0; i < badUtf8.length; i++) {
+                        Unsafe.putByte(dataAddr + 9 + i, badUtf8[i]);
+                    }
+                    QwpStringColumnCursor rawCursor = new QwpStringColumnCursor();
+                    rawCursor.of(dataAddr, dataLen, 1, QwpConstants.TYPE_VARCHAR);
+                    appender.beginColumnarWrite(1);
+                    try {
+                        appender.putStringToIPv4Column(0, rawCursor, 1);
+                        fail("expected QwpParseException for invalid UTF-8 bytes");
+                    } catch (QwpParseException e) {
+                        assertEquals(QwpParseException.ErrorCode.SCHEMA_MISMATCH, e.getErrorCode());
+                        TestUtils.assertContains(e.getMessage(), "cannot parse IPv4 from string");
+                        TestUtils.assertContains(e.getMessage(), "column=value");
+                    } finally {
+                        appender.cancelColumnarWrite();
+                    }
+                } finally {
+                    Unsafe.free(dataAddr, dataLen, MemoryTag.NATIVE_DEFAULT);
+                }
+
+                // WAL remains usable after cancelled writes.
+                String[] valid = {"192.168.0.1"};
+                long[] ts = makeTimestamps(1);
+                try (StringColumnWireFormat wireFormat = new StringColumnWireFormat(valid)) {
+                    appender.beginColumnarWrite(1);
+                    appender.putStringToIPv4Column(0, wireFormat.cursor, 1);
+                    putTimestampColumn(appender, walWriter, ts, 1);
+                    appender.endColumnarWrite(ts[0], ts[0], false);
+                    walWriter.commit();
+                }
+            }
+
+            drainWalQueue();
+            assertQuery("SELECT value FROM test_str_ipv4_err ORDER BY ts")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("value\n192.168.0.1\n");
+        });
+    }
+
+    @Test
     public void testPutStringToLong256Column() throws Exception {
         assertMemoryLeak(() -> {
             TableToken tableToken = createTable(new TableModel(configuration, "test_str_l256", PartitionBy.HOUR)

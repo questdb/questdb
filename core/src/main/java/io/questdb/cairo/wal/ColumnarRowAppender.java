@@ -580,6 +580,20 @@ public interface ColumnarRowAppender {
     void putStringToGeoHashColumn(int columnIndex, QwpStringColumnCursor cursor, int rowCount, int columnType) throws QwpParseException;
 
     /**
+     * Writes a STRING/VARCHAR column cursor to an IPv4 column.
+     * <p>
+     * Maps wire NULL rows to {@link io.questdb.std.Numbers#IPv4_NULL} and parses non-null
+     * dotted-quad IPv4 strings, rejecting zero addresses, {@code "null"}, empty strings,
+     * and malformed or non-ASCII text.
+     *
+     * @param columnIndex the column index in the table
+     * @param cursor      the string column cursor
+     * @param rowCount    total number of rows
+     * @throws QwpParseException if a non-null string fails strict non-zero IPv4 parsing
+     */
+    void putStringToIPv4Column(int columnIndex, QwpStringColumnCursor cursor, int rowCount) throws QwpParseException;
+
+    /**
      * Writes a STRING column cursor to a LONG256 column.
      * <p>
      * Parses string values as hex-encoded Long256 values.

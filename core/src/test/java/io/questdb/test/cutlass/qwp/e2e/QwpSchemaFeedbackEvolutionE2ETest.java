@@ -50,6 +50,7 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 
@@ -719,6 +720,207 @@ public class QwpSchemaFeedbackEvolutionE2ETest extends AbstractQwpWebSocketTest 
                             3\tnull
                             """);
         });
+    }
+
+    @Test
+    public void testAlterVarcharAndStringToIPv4Conversions() throws Exception {
+        execute("CREATE TABLE alter_vc_to_ipv4 (k INT, c VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("CREATE TABLE alter_str_to_ipv4 (k INT, c STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("CREATE TABLE alter_ipv4_to_vc (k INT, c IPV4, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        runInContext(port -> {
+            try (Sender sender = Sender.fromConfig(autoSenderConfig(port))) {
+                QwpWebSocketSender ws = (QwpWebSocketSender) sender;
+                ws.setNanoClockForTesting(() -> 0L);
+
+                // Buffer rows before ALTER so the in-flight frames carry TYPE_VARCHAR wire columns.
+                sender.table("alter_vc_to_ipv4").longColumn("k", 1).stringColumn("c", "0.0.0.1").atNow();
+                sender.table("alter_vc_to_ipv4").longColumn("k", 2).stringColumn("c", "128.0.0.0").atNow();
+                sender.table("alter_vc_to_ipv4").longColumn("k", 3).stringColumn("c", "255.255.255.255").atNow();
+                sender.table("alter_vc_to_ipv4").longColumn("k", 4).stringColumn("c", null).atNow();
+                sender.table("alter_vc_to_ipv4").longColumn("k", 5).atNow();
+
+                sender.table("alter_str_to_ipv4").longColumn("k", 1).stringColumn("c", "10.0.0.1").atNow();
+                sender.table("alter_str_to_ipv4").longColumn("k", 2).stringColumn("c", "192.168.1.1").atNow();
+                sender.table("alter_str_to_ipv4").longColumn("k", 3).stringColumn("c", null).atNow();
+
+                sender.table("alter_ipv4_to_vc").longColumn("k", 1).stringColumn("c", "10.20.30.40").atNow();
+
+                execute("ALTER TABLE alter_vc_to_ipv4 ALTER COLUMN c TYPE IPV4");
+                execute("ALTER TABLE alter_str_to_ipv4 ALTER COLUMN c TYPE IPV4");
+                execute("ALTER TABLE alter_ipv4_to_vc ALTER COLUMN c TYPE VARCHAR");
+                drainWalQueue();
+
+                // Flushing buffered TYPE_VARCHAR frames succeeds against the altered IPV4 columns
+                // and delivers schema feedback so subsequent stringColumn writes encode as TYPE_IPv4.
+                Assert.assertTrue(sender.drain(10_000));
+
+                // Post-ALTER writes on alter_vc_to_ipv4 and alter_str_to_ipv4 now validate against IPV4 schema.
+                sender.table("alter_vc_to_ipv4").longColumn("k", 6).stringColumn("c", "172.16.0.1").atNow();
+                sender.table("alter_vc_to_ipv4").longColumn("k", 7).stringColumn("c", null).atNow();
+                LineSenderSchemaException zeroErr = Assert.assertThrows(
+                        LineSenderSchemaException.class,
+                        () -> sender.table("alter_vc_to_ipv4").stringColumn("c", "0.0.0.0")
+                );
+                Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, zeroErr.getReason());
+                Assert.assertFalse(zeroErr.isRetryable());
+
+                sender.table("alter_str_to_ipv4").longColumn("k", 4).stringColumn("c", "8.8.8.8").atNow();
+                LineSenderSchemaException badErr = Assert.assertThrows(
+                        LineSenderSchemaException.class,
+                        () -> sender.table("alter_str_to_ipv4").stringColumn("c", "not-an-ip")
+                );
+                Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, badErr.getReason());
+                Assert.assertFalse(badErr.isRetryable());
+
+                // alter_ipv4_to_vc already received schema feedback on drain, so non-IP text succeeds.
+                sender.table("alter_ipv4_to_vc").longColumn("k", 2).stringColumn("c", "not-an-ip").atNow();
+
+                Assert.assertTrue(sender.drain(10_000));
+                Assert.assertEquals(0, ws.getTotalReconnectAttempts());
+            }
+
+            // Verify the client throws SCHEMA_CHANGED when ALTER COLUMN changes IPV4 to VARCHAR mid-batch.
+            execute("CREATE TABLE alter_ipv4_open_vc (k INT, c IPV4, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            try (Sender sender = Sender.fromConfig(autoSenderConfig(port))) {
+                QwpWebSocketSender ws = (QwpWebSocketSender) sender;
+                ws.setNanoClockForTesting(() -> 0L);
+
+                sender.table("alter_ipv4_open_vc").longColumn("k", 1).stringColumn("c", "1.2.3.4").atNow();
+
+                execute("ALTER TABLE alter_ipv4_open_vc ALTER COLUMN c TYPE VARCHAR");
+                drainWalQueue();
+
+                LineSenderSchemaException changed = Assert.assertThrows(
+                        LineSenderSchemaException.class,
+                        () -> sender.table("alter_ipv4_open_vc").stringColumn("c", "hello-text")
+                );
+                Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, changed.getReason());
+                Assert.assertTrue(changed.isRetryable());
+
+                sender.table("alter_ipv4_open_vc").longColumn("k", 2).stringColumn("c", "hello-text").atNow();
+                Assert.assertTrue(sender.drain(10_000));
+                Assert.assertEquals(0, ws.getTotalReconnectAttempts());
+            }
+
+            drainWalQueue();
+            assertQuery("SELECT k, c, c IS NULL n FROM alter_vc_to_ipv4 ORDER BY k")
+                    .noLeakCheck().expectSize()
+                    .returns("""
+                            k\tc\tn
+                            1\t0.0.0.1\tfalse
+                            2\t128.0.0.0\tfalse
+                            3\t255.255.255.255\tfalse
+                            4\t\ttrue
+                            5\t\ttrue
+                            6\t172.16.0.1\tfalse
+                            7\t\ttrue
+                            """);
+            assertQuery("SELECT k, c, c IS NULL n FROM alter_str_to_ipv4 ORDER BY k")
+                    .noLeakCheck().expectSize()
+                    .returns("""
+                            k\tc\tn
+                            1\t10.0.0.1\tfalse
+                            2\t192.168.1.1\tfalse
+                            3\t\ttrue
+                            4\t8.8.8.8\tfalse
+                            """);
+            assertQuery("SELECT k, c FROM alter_ipv4_to_vc ORDER BY k")
+                    .noLeakCheck().expectSize()
+                    .returns("""
+                            k\tc
+                            1\t10.20.30.40
+                            2\tnot-an-ip
+                            """);
+            assertQuery("SELECT k, c FROM alter_ipv4_open_vc ORDER BY k")
+                    .noLeakCheck().expectSize()
+                    .returns("""
+                            k\tc
+                            1\t1.2.3.4
+                            2\thello-text
+                            """);
+        });
+    }
+
+    @Test
+    public void testStringToIPv4WireBoundariesRejectionsAndBinaryGuard() throws Exception {
+        execute("CREATE TABLE str_to_ipv4_bounds (k INT, c IPV4, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        runInContext(port -> {
+            try (WebSocketClient client = connectSchemaClient(port);
+                 QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
+                 QwpTableBuffer buf = new QwpTableBuffer("str_to_ipv4_bounds")) {
+                addVarcharRow(buf, 1, "0.0.0.1");
+                addVarcharRow(buf, 2, "10.0.0.1");
+                addVarcharRow(buf, 3, "128.0.0.0");
+                addVarcharRow(buf, 4, "192.168.1.1");
+                addVarcharRow(buf, 5, "255.255.255.255");
+                addVarcharRow(buf, 6, null);
+                Assert.assertTrue(sendTable(client, encoder, buf).isSuccess());
+            }
+
+            String[] rejectedStrings = {
+                    "",
+                    "0.0.0.0",
+                    "00.0.0.0",
+                    "null",
+                    "256.0.0.1",
+                    "1.2.3",
+                    "1.2.3.\u00e9",
+            };
+            for (String bad : rejectedStrings) {
+                try (WebSocketClient client = connectSchemaClient(port);
+                     QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
+                     QwpTableBuffer buf = new QwpTableBuffer("str_to_ipv4_bounds")) {
+                    addVarcharRow(buf, 99, bad);
+                    WebSocketResponse resp = sendTable(client, encoder, buf);
+                    Assert.assertEquals(bad, WebSocketResponse.STATUS_SCHEMA_MISMATCH, resp.getStatus());
+                    Assert.assertTrue(bad + ": " + resp.getErrorMessage(),
+                            resp.getErrorMessage().contains("column=c"));
+                }
+            }
+
+            // Verify the server rejects TYPE_BINARY for an IPV4 target even with valid IPv4 ASCII bytes or NULL.
+            for (boolean isNull : new boolean[]{false, true}) {
+                try (WebSocketClient client = connectSchemaClient(port);
+                     QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
+                     QwpTableBuffer buf = new QwpTableBuffer("str_to_ipv4_bounds")) {
+                    buf.getOrCreateColumn("k", QwpConstants.TYPE_INT, false).addInt(100);
+                    QwpTableBuffer.ColumnBuffer col = buf.getOrCreateColumn("c", QwpConstants.TYPE_BINARY, true);
+                    if (isNull) {
+                        col.addNull();
+                    } else {
+                        col.addBinary("1.2.3.4".getBytes(StandardCharsets.UTF_8));
+                    }
+                    buf.nextRow();
+                    WebSocketResponse resp = sendTable(client, encoder, buf);
+                    Assert.assertEquals(WebSocketResponse.STATUS_SCHEMA_MISMATCH, resp.getStatus());
+                    Assert.assertTrue(resp.getErrorMessage(), resp.getErrorMessage().contains("column=c"));
+                }
+            }
+
+            drainWalQueue();
+            assertQuery("SELECT k, c, c IS NULL n FROM str_to_ipv4_bounds ORDER BY k")
+                    .noLeakCheck().expectSize()
+                    .returns("""
+                            k\tc\tn
+                            1\t0.0.0.1\tfalse
+                            2\t10.0.0.1\tfalse
+                            3\t128.0.0.0\tfalse
+                            4\t192.168.1.1\tfalse
+                            5\t255.255.255.255\tfalse
+                            6\t\ttrue
+                            """);
+        });
+    }
+
+    private static void addVarcharRow(QwpTableBuffer buf, int key, String value) {
+        buf.getOrCreateColumn("k", QwpConstants.TYPE_INT, false).addInt(key);
+        QwpTableBuffer.ColumnBuffer col = buf.getOrCreateColumn("c", QwpConstants.TYPE_VARCHAR, true);
+        if (value == null) {
+            col.addNull();
+        } else {
+            col.addString(value);
+        }
+        buf.nextRow();
     }
 
     private static WebSocketResponse sendTable(

@@ -1377,6 +1377,28 @@ public class WalColumnarRowAppender implements ColumnarRowAppender, QuietCloseab
     }
 
     @Override
+    public void putStringToIPv4Column(int columnIndex, QwpStringColumnCursor cursor, int rowCount) throws QwpParseException {
+        checkInColumnarWrite();
+        MemoryMA dataMem = walWriter.getDataColumn(columnIndex);
+
+        cursor.resetRowPosition();
+        for (int row = 0; row < rowCount; row++) {
+            cursor.advanceRow();
+            if (cursor.isNull()) {
+                dataMem.putInt(Numbers.IPv4_NULL);
+            } else {
+                DirectUtf8Sequence value = cursor.getUtf8Value();
+                int ipv4 = parseStrictIPv4(value);
+                if (ipv4 == Numbers.IPv4_NULL) {
+                    throw stringParseError("IPv4", value, columnIndex);
+                }
+                dataMem.putInt(ipv4);
+            }
+        }
+        walWriter.setRowValueNotNullColumnar(columnIndex, startRowId + rowCount - 1);
+    }
+
+    @Override
     public void putStringToLong256Column(int columnIndex, QwpStringColumnCursor cursor, int rowCount) throws QwpParseException {
         checkInColumnarWrite();
         MemoryMA dataMem = walWriter.getDataColumn(columnIndex);
@@ -1958,6 +1980,44 @@ public class WalColumnarRowAppender implements ColumnarRowAppender, QuietCloseab
             default -> throw CairoException.nonCritical()
                     .put("unsupported wire type for string conversion: ").put(ilpType);
         }
+    }
+
+    private static int parseStrictIPv4(DirectUtf8Sequence value) {
+        int len = value.size();
+        if (len < 7 || len > 15) {
+            return Numbers.IPv4_NULL;
+        }
+        int ipv4 = 0;
+        int octet = 0;
+        int digits = 0;
+        int dots = 0;
+        for (int i = 0; i < len; i++) {
+            byte b = value.byteAt(i);
+            if (b >= '0' && b <= '9') {
+                if (digits == 3) {
+                    return Numbers.IPv4_NULL;
+                }
+                octet = octet * 10 + (b - '0');
+                if (octet > 255) {
+                    return Numbers.IPv4_NULL;
+                }
+                digits++;
+            } else if (b == '.') {
+                if (digits == 0 || dots == 3) {
+                    return Numbers.IPv4_NULL;
+                }
+                ipv4 = (ipv4 << 8) | octet;
+                octet = 0;
+                digits = 0;
+                dots++;
+            } else {
+                return Numbers.IPv4_NULL;
+            }
+        }
+        if (digits == 0 || dots != 3) {
+            return Numbers.IPv4_NULL;
+        }
+        return (ipv4 << 8) | octet;
     }
 
     /**

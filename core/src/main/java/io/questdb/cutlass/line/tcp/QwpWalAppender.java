@@ -688,9 +688,7 @@ public class QwpWalAppender implements QuietCloseable {
                         // IPv4 wire is 4 LE bytes, identical to INT. QuestDB stores IPv4 as
                         // a 4-byte int column with the bit pattern 0 reserved as NULL, so a
                         // direct copy plus the standard null bitmap is correct for TYPE_IPV4
-                        // sources. Clients that start with a string IP literal should parse it
-                        // on the client side (Numbers.parseIPv4) and send the int via
-                        // ipv4Column().
+                        // sources.
                         //
                         // TYPE_INT is also accepted as a legacy-client migration path, but the
                         // two types disagree on the NULL bit pattern (INT_NULL = MIN_VALUE
@@ -698,6 +696,10 @@ public class QwpWalAppender implements QuietCloseable {
                         // per-row sentinel translation fires; the fast-path memcpy in
                         // putFixedColumn would otherwise land MIN_VALUE verbatim and the value
                         // would read back as 128.0.0.0 instead of NULL.
+                        //
+                        // Route TYPE_VARCHAR through putStringToIPv4Column for strict dotted-quad text conversion
+                        // (live ALTER COLUMN TYPE IPV4 from VARCHAR/STRING and legacy string writes).
+                        // Reject TYPE_BINARY explicitly because it shares QwpStringColumnCursor's wire layout.
                         //
                         // The reverse direction (TYPE_IPV4 wire into a BYTE/SHORT/INT/LONG
                         // column) is intentionally not symmetric -- see the Javadoc on
@@ -712,6 +714,9 @@ public class QwpWalAppender implements QuietCloseable {
                                         fixedCursor.getValueCount(), fixedCursor.getValueSize(),
                                         fixedCursor.getNullBitmapAddress(), rowCount);
                             }
+                        } else if (cursor instanceof QwpStringColumnCursor strCursor
+                                && qwpType == TYPE_VARCHAR) {
+                            appender.putStringToIPv4Column(columnIndex, strCursor, rowCount);
                         } else {
                             throw coercionNotSupportedException(qwpType, columnType, tableBlock, col);
                         }

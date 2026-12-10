@@ -112,7 +112,7 @@ public class QwpWireTypeMatrixE2ETest extends AbstractQwpWebSocketTest {
             new Wire("SYMBOL", QwpConstants.TYPE_SYMBOL, true, TEXT.length, (c, i) -> c.addSymbol(TEXT[i]),
                     "STRING, VARCHAR, SYMBOL"),
             new Wire("VARCHAR", QwpConstants.TYPE_VARCHAR, true, TEXT.length, (c, i) -> c.addString(TEXT[i]),
-                    "BOOLEAN, " + NUMBERS + ", DATE, TIMESTAMP, TIMESTAMP_NS, STRING, VARCHAR, SYMBOL, UUID, CHAR, "
+                    "BOOLEAN, " + NUMBERS + ", DATE, TIMESTAMP, TIMESTAMP_NS, STRING, VARCHAR, SYMBOL, IPV4, UUID, CHAR, "
                             + DECIMALS + ", LONG256, GEOHASH(4c), BINARY"),
             // The server reads a BINARY value as text wherever it parses text. The
             // bytes below are no text any column type takes, so only the NULL row
