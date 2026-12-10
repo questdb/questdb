@@ -87,6 +87,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     private final BoundExpressionRewriter expressionRewriter;
     private final OutputSchema expressionScope = new OutputSchema();
     private final FunctionInstantiator functionInstantiator;
+    private final Mutable functionInstantiatorReset;
     private final FunctionResolver functionResolver;
     private final TableFunctionSources functionSources;
     private final PlannerHost host;
@@ -150,6 +151,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
             this.updateTarget = new UpdateTarget(temporaries.names);
             this.expressionRewriter = newExpressionRewriter(functionParser);
             this.functionInstantiator = newFunctionInstantiator(functionParser);
+            this.functionInstantiatorReset = functionInstantiator::reset;
             this.functionSources = new TableFunctionSources(functionResolver, functionInstantiator, planNodePools);
             this.joinGraphBuilder = new JoinGraphBuilder(configuration, planNodePools, temporaries);
             this.codeGenerator = new SqlCodeGenerator(configuration, characterStore, asm, entityColumnFilter, emptySchema, planTables,
@@ -204,7 +206,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
      */
     @Override
     public void clear() {
-        Throwable failure = clearPlan(null);
+        Throwable failure = clearPlan(null, true);
         failure = Misc.clearBestEffort(failure, scopes);
         failure = clearBinding(failure);
         failure = Misc.clearBestEffort(failure, optimiser);
@@ -219,7 +221,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     @Override
     public void close() {
         Throwable failure = Misc.freeBestEffort(null, codeGenerator);
-        failure = clearPlan(failure);
+        failure = clearPlan(failure, true);
         failure = Misc.freeBestEffort(failure, functionSources);
         failure = clearBinding(failure);
         CairoException.rethrowCleanupFailure(failure);
@@ -298,12 +300,12 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
      */
     void bindQuery(QueryModel model, SqlExecutionContext executionContext) throws SqlException {
         assert model.getColumns().size() > 0 || model.getNestedModel() == null;
-        CairoException.rethrowCleanupFailure(clearPlan(null));
-        scopes.clear();
-        clearExpressionStages();
-        binder.clear();
+        CairoException.rethrowCleanupFailure(clearPlan(null, false));
+        scopes.reset();
+        resetExpressionStages();
+        binder.reset();
         optimiser.clear();
-        planNodePools.clear();
+        planNodePools.reset();
         try {
             root = binder.bind(model, parserCallback, executionContext);
             binder.validateKeys(0);
@@ -315,11 +317,11 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     }
 
     void clearCodeGenerator() {
-        codeGenerator.clear();
+        codeGenerator.reset();
     }
 
     Throwable closePrepared(Throwable primary) {
-        planTables.clear();
+        planTables.reset();
         return functionSources.closePrepared(primary);
     }
 
@@ -393,6 +395,36 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     }
 
     @TestOnly
+    int getGenerationFrameColumnRefCountCapacity() {
+        return codeGenerator.getMaxFrameColumnRefCountCapacity();
+    }
+
+    @TestOnly
+    int getGenerationFrameProjectionPlanCapacity() {
+        return codeGenerator.getMaxFrameProjectionPlanCapacity();
+    }
+
+    @TestOnly
+    int getGenerationFrameProjectionRefCountCapacity() {
+        return codeGenerator.getMaxFrameProjectionRefCountCapacity();
+    }
+
+    @TestOnly
+    int getGenerationFrameSchemaCapacity() {
+        return codeGenerator.getMaxFrameSchemaCapacity();
+    }
+
+    @TestOnly
+    int getGenerationFrameSlotColumnCapacity() {
+        return codeGenerator.getMaxFrameSlotColumnCapacity();
+    }
+
+    @TestOnly
+    int getGenerationFrameSlotColumnCount() {
+        return codeGenerator.getMaxFrameSlotColumnCount();
+    }
+
+    @TestOnly
     int getJoinEqualityCapacity() {
         return planNodePools.joinEqualities.getCapacity();
     }
@@ -445,6 +477,21 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     @TestOnly
     int getPlanFunctionPoolCapacity() {
         return planNodePools.functions.getCapacity();
+    }
+
+    @TestOnly
+    int getPlanTableColumnCapacity() {
+        return planTables.getMaxTableColumnCapacity();
+    }
+
+    @TestOnly
+    int getPlanTableCapacity() {
+        return planTables.getTableCapacity();
+    }
+
+    @TestOnly
+    int getReferencedColumnsCapacity() {
+        return binder.getReferencedColumnsCapacity();
     }
 
     /**
@@ -679,11 +726,11 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
         return Misc.clearBestEffort(failure, binder);
     }
 
-    private void clearExpressionStages() {
+    private void resetExpressionStages() {
         try {
-            functionInstantiator.clear();
+            functionInstantiator.reset();
         } finally {
-            binder.clearExpressions();
+            binder.resetExpressions();
             expressionRewriter.clear();
         }
     }
@@ -693,24 +740,24 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
      * standalone expression keeps only the function it instantiated.
      */
     private void clearExpressions() {
-        planTables.clear();
+        planTables.reset();
         subqueries.clear();
-        clearExpressionStages();
-        planNodePools.clearExpressions();
+        resetExpressionStages();
+        planNodePools.resetExpressions();
     }
 
     private Throwable clearExpressionsBestEffort(Throwable failure) {
-        planTables.clear();
+        planTables.reset();
         subqueries.clear();
-        failure = Misc.clearBestEffort(failure, functionInstantiator);
+        failure = Misc.clearBestEffort(failure, functionInstantiatorReset);
         try {
-            binder.clearExpressions();
+            binder.resetExpressions();
         } catch (Throwable th) {
             failure = Misc.foldCleanupFailure(failure, th);
         }
         failure = Misc.clearBestEffort(failure, expressionRewriter);
         try {
-            planNodePools.clearExpressions();
+            planNodePools.resetExpressions();
         } catch (Throwable th) {
             failure = Misc.foldCleanupFailure(failure, th);
         }
@@ -726,14 +773,18 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
         return failure;
     }
 
-    private Throwable clearPlan(Throwable failure) {
+    private Throwable clearPlan(Throwable failure, boolean isEndOfStatement) {
         bareNoArgCallNames.clear();
         bareNoArgCallPositions.clear();
         root = null;
         subqueries.clear();
         compiledSubqueryModels.clear();
         compiledSubqueries.clear();
-        planTables.clear();
+        if (isEndOfStatement) {
+            planTables.clear();
+        } else {
+            planTables.reset();
+        }
         return Misc.clearBestEffort(failure, functionSources);
     }
 

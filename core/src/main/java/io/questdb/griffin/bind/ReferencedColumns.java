@@ -40,6 +40,7 @@ import io.questdb.std.IntIntHashMap;
 import io.questdb.std.LongList;
 import io.questdb.std.Mutable;
 import io.questdb.std.RetainedCapacity;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * Records on the scans of a bound query level the columns its text references, with the text position of the first
@@ -75,14 +76,29 @@ final class ReferencedColumns implements ExpressionVisitor, PlanExpressionVisito
     private final PlanVisitor scans = this::markScan;
     private final PlanVisitor statedReads = this::collect;
     private int passedPosition;
+    private int peakSize;
 
     @Override
     public void clear() {
-        final int used = positions.size();
-        final int retained = retainedCapacity.endUse(used);
-        if (positions.capacity() > retained * 4) {
+        reset();
+        final int retained = retainedCapacity.endUse(peakSize);
+        peakSize = 0;
+        final int maxCapacity = retained > OutputSchema.MAX_RETAINED_CAPACITY
+                ? retained * 2 : OutputSchema.MAX_RETAINED_CAPACITY;
+        if (positions.capacity() > maxCapacity) {
             positions.restoreInitialCapacity();
-        } else if (used > 0) {
+        }
+    }
+
+    @TestOnly
+    int getCapacity() {
+        return positions.capacity();
+    }
+
+    void reset() {
+        final int used = positions.size();
+        peakSize = Math.max(peakSize, used);
+        if (used > 0) {
             positions.clear();
         }
         passedPosition = 0;
@@ -161,6 +177,7 @@ final class ReferencedColumns implements ExpressionVisitor, PlanExpressionVisito
      * the references that binding folded away, each {@code columnId << 32 | position}.
      */
     void mark(LogicalPlan plan, LongList foldedReferences) {
+        peakSize = Math.max(peakSize, positions.size());
         positions.clear();
         for (int i = 0, n = foldedReferences.size(); i < n; i++) {
             final long reference = foldedReferences.getQuick(i);

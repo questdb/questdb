@@ -181,6 +181,40 @@ public final class PlanNodePools implements Mutable {
 
     @Override
     public void clear() {
+        clear(true);
+    }
+
+    /**
+     * Recycles the bound expressions and the sub-queries they read while the plan nodes stay: a standalone expression
+     * keeps only the function it instantiated.
+     */
+    public void clearExpressions() {
+        clearExpressions(true);
+    }
+
+    /**
+     * Recycles all plan nodes and expressions without ending the statement's retention window.
+     */
+    public void reset() {
+        clear(false);
+    }
+
+    /**
+     * Recycles bound expressions and sub-queries without ending the statement's retention window.
+     */
+    public void resetExpressions() {
+        clearExpressions(false);
+    }
+
+    private static void releasePool(ObjectPool<?> pool, boolean isEndOfStatement) {
+        if (isEndOfStatement) {
+            pool.clear();
+        } else {
+            pool.rewind(0);
+        }
+    }
+
+    private void clear(boolean isEndOfStatement) {
         if (factPools != null) {
             for (int i = 0, n = factPools.size(); i < n; i++) {
                 factPoolPeaks.setQuick(i, Math.max(factPoolPeaks.getQuick(i), factPools.getQuick(i).getPeakPos()));
@@ -191,46 +225,42 @@ public final class PlanNodePools implements Mutable {
             joinEqualityPoolPeak = Math.max(joinEqualityPoolPeak, joinEqualities.getPeakPos());
             joinGraphPoolPeak = Math.max(joinGraphPoolPeak, joinGraphs.getPeakPos());
         }
-        clearExpressions();
-        aggregates.clear();
-        distincts.clear();
-        domainReads.clear();
-        fills.clear();
-        filters.clear();
-        functionSources.clear();
-        groupingSets.clear();
-        hashJoinAggregations.clear();
-        horizonJoinPlans.clear();
-        horizonJoinSlaves.clear();
-        joinDependencies.clear();
-        joinEqualities.clear();
-        joinGraphs.clear();
-        joinInputs.clear();
-        joins.clear();
-        latestByPlans.clear();
-        limits.clear();
-        projects.clear();
-        sampleByPlans.clear();
-        scans.clear();
-        setOperations.clear();
-        sorts.clear();
-        sourceReads.clear();
-        unnestSpecs.clear();
-        windowJoinPlans.clear();
-        windowJoinSteps.clear();
-        windowPlans.clear();
-        windowSpecs.clear();
+        clearExpressions(isEndOfStatement);
+        releasePool(aggregates, isEndOfStatement);
+        releasePool(distincts, isEndOfStatement);
+        releasePool(domainReads, isEndOfStatement);
+        releasePool(fills, isEndOfStatement);
+        releasePool(filters, isEndOfStatement);
+        releasePool(functionSources, isEndOfStatement);
+        releasePool(groupingSets, isEndOfStatement);
+        releasePool(hashJoinAggregations, isEndOfStatement);
+        releasePool(horizonJoinPlans, isEndOfStatement);
+        releasePool(horizonJoinSlaves, isEndOfStatement);
+        releasePool(joinDependencies, isEndOfStatement);
+        releasePool(joinEqualities, isEndOfStatement);
+        releasePool(joinGraphs, isEndOfStatement);
+        releasePool(joinInputs, isEndOfStatement);
+        releasePool(joins, isEndOfStatement);
+        releasePool(latestByPlans, isEndOfStatement);
+        releasePool(limits, isEndOfStatement);
+        releasePool(projects, isEndOfStatement);
+        releasePool(sampleByPlans, isEndOfStatement);
+        releasePool(scans, isEndOfStatement);
+        releasePool(setOperations, isEndOfStatement);
+        releasePool(sorts, isEndOfStatement);
+        releasePool(sourceReads, isEndOfStatement);
+        releasePool(unnestSpecs, isEndOfStatement);
+        releasePool(windowJoinPlans, isEndOfStatement);
+        releasePool(windowJoinSteps, isEndOfStatement);
+        releasePool(windowPlans, isEndOfStatement);
+        releasePool(windowSpecs, isEndOfStatement);
         nextColumnId = 0;
         if (clearedFacts != null) {
             verifyCleared();
         }
     }
 
-    /**
-     * Recycles the bound expressions and the sub-queries they read while the plan nodes stay: a standalone expression
-     * keeps only the function it instantiated.
-     */
-    public void clearExpressions() {
+    private void clearExpressions(boolean isEndOfStatement) {
         if (clearedFacts != null) {
             columnPoolPeak = Math.max(columnPoolPeak, columns.getPeakPos());
             constantPoolPeak = Math.max(constantPoolPeak, constants.getPeakPos());
@@ -241,14 +271,14 @@ public final class PlanNodePools implements Mutable {
             subqueryPoolPeak = Math.max(subqueryPoolPeak, subqueries.getPeakPos());
             typePoolPeak = Math.max(typePoolPeak, types.getPeakPos());
         }
-        columns.clear();
-        constants.clear();
-        cursors.clear();
-        functions.clear();
-        outerColumns.clear();
-        parameters.clear();
-        subqueries.clear();
-        types.clear();
+        releasePool(columns, isEndOfStatement);
+        releasePool(constants, isEndOfStatement);
+        releasePool(cursors, isEndOfStatement);
+        releasePool(functions, isEndOfStatement);
+        releasePool(outerColumns, isEndOfStatement);
+        releasePool(parameters, isEndOfStatement);
+        releasePool(subqueries, isEndOfStatement);
+        releasePool(types, isEndOfStatement);
         if (clearedFacts != null) {
             verifyClearedExpressions();
         }

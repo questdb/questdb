@@ -738,6 +738,36 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         return planner.getGenerationFrameCount();
     }
 
+    @TestOnly
+    public int getGenerationFrameColumnRefCountCapacity() {
+        return planner.getGenerationFrameColumnRefCountCapacity();
+    }
+
+    @TestOnly
+    public int getGenerationFrameProjectionPlanCapacity() {
+        return planner.getGenerationFrameProjectionPlanCapacity();
+    }
+
+    @TestOnly
+    public int getGenerationFrameProjectionRefCountCapacity() {
+        return planner.getGenerationFrameProjectionRefCountCapacity();
+    }
+
+    @TestOnly
+    public int getGenerationFrameSchemaCapacity() {
+        return planner.getGenerationFrameSchemaCapacity();
+    }
+
+    @TestOnly
+    public int getGenerationFrameSlotColumnCapacity() {
+        return planner.getGenerationFrameSlotColumnCapacity();
+    }
+
+    @TestOnly
+    public int getGenerationFrameSlotColumnCount() {
+        return planner.getGenerationFrameSlotColumnCount();
+    }
+
     @Override
     public boolean isExpiryCleanupReclaiming(
             SqlExecutionContext executionContext,
@@ -811,6 +841,21 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     @TestOnly
     public int getPlanFunctionPoolCapacity() {
         return planner.getPlanFunctionPoolCapacity();
+    }
+
+    @TestOnly
+    public int getPlanTableCapacity() {
+        return planner.getPlanTableCapacity();
+    }
+
+    @TestOnly
+    public int getPlanTableColumnCapacity() {
+        return planner.getPlanTableColumnCapacity();
+    }
+
+    @TestOnly
+    public int getReferencedColumnsCapacity() {
+        return planner.getReferencedColumnsCapacity();
     }
 
     @TestOnly

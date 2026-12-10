@@ -25,6 +25,7 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.pool.SqlCompilerPool;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompiler;
@@ -776,40 +777,185 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
     @Test
     public void testWideTableRetainsAndDecaysCompilerBuffers() throws Exception {
         assertMemoryLeak(() -> {
-            final int colCount = OutputSchema.MAX_RETAINED_CAPACITY + 88;
+            final int floor = OutputSchema.MAX_RETAINED_CAPACITY;
+            final int colCount = floor + 88;
             final StringSink create = new StringSink();
             create.put("CREATE TABLE wide (");
             final StringSink insert = new StringSink();
             insert.put("INSERT INTO wide VALUES (");
+            final StringSink aliasSelect = new StringSink();
+            aliasSelect.put("SELECT ");
             for (int i = 0; i < colCount; i++) {
                 if (i > 0) {
                     create.put(", ");
                     insert.put(", ");
+                    aliasSelect.put(", ");
                 }
                 create.put('c').put(i).put(" INT");
                 insert.put(i);
+                aliasSelect.put('c').put(i);
             }
             create.put(')');
             insert.put(')');
+            aliasSelect.put(", c0 + 1 a, a + 1 b FROM wide");
             execute(create);
             execute(insert);
 
+            // Narrow alias projection keeps its slot-metadata cache across statements without clearing on clear().
             try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
-                compileAndClose(compiler, "SELECT * FROM wide");
+                compileAndClose(compiler, "SELECT x + 1 a, a * 2 b FROM long_sequence(1)");
+                final int cachedSlots = compiler.getGenerationFrameSlotColumnCount();
+                Assert.assertEquals(2, cachedSlots);
                 compiler.clear();
-                compileAndClose(compiler, "SELECT c0 FROM wide");
-                compiler.clear();
-                clearPastRetention(compiler);
-                compiler.releaseRetainedCapacity();
+                Assert.assertEquals(cachedSlots, compiler.getGenerationFrameSlotColumnCount());
+                compileAndClose(compiler, "SELECT x + 1 a, a * 2 b FROM long_sequence(1)");
+                Assert.assertEquals(cachedSlots, compiler.getGenerationFrameSlotColumnCount());
+            }
 
-                assertQuery("SELECT c0, c599 FROM wide")
+            // Wide statement survives a full window of narrow statements at worst-case window phase,
+            // including a multi-expression INSERT that resets expression stages repeatedly,
+            // and decays every buffer back to floor after USES_TO_FLOOR narrow statements.
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                // Advance so ending aliasSelect lands on the 32nd use of the window and rolls straight
+                // into previousWindowPeak (worst-case retention phase).
+                for (int i = 0; i < RetainedCapacity.WINDOW_USES - 2; i++) {
+                    compileAndClose(compiler, "SELECT 1");
+                }
+
+                compileAndClose(compiler, aliasSelect);
+                final int retainedPlanTableCols = compiler.getPlanTableColumnCapacity();
+                final int retainedRefCols = compiler.getReferencedColumnsCapacity();
+                final int retainedSchema = compiler.getGenerationFrameSchemaCapacity();
+                final int retainedColRefCounts = compiler.getGenerationFrameColumnRefCountCapacity();
+                final int retainedProjRefCounts = compiler.getGenerationFrameProjectionRefCountCapacity();
+                final int retainedSlotCap = compiler.getGenerationFrameSlotColumnCapacity();
+                final int retainedSlotCount = compiler.getGenerationFrameSlotColumnCount();
+
+                Assert.assertEquals(colCount, retainedPlanTableCols);
+                Assert.assertTrue(retainedRefCols > floor);
+                Assert.assertTrue(retainedSchema > floor);
+                Assert.assertTrue(retainedColRefCounts > floor);
+                Assert.assertTrue(retainedProjRefCounts > floor);
+                Assert.assertTrue(retainedSlotCap > floor);
+                Assert.assertEquals(colCount + 2, retainedSlotCount);
+
+                // Every narrow statement (and a wide-tuple INSERT) must consume exactly one use,
+                // so WINDOW_USES narrow statements in between keep every retained buffer intact.
+                for (int i = 0; i < RetainedCapacity.WINDOW_USES - 1; i++) {
+                    compileAndClose(compiler, "SELECT 1");
+                }
+                // One multi-expression INSERT counts as one statement, not one per value expression.
+                compiler.compile(insert, sqlExecutionContext);
+
+                Assert.assertEquals(retainedPlanTableCols, compiler.getPlanTableColumnCapacity());
+                Assert.assertEquals(retainedRefCols, compiler.getReferencedColumnsCapacity());
+                Assert.assertEquals(retainedSchema, compiler.getGenerationFrameSchemaCapacity());
+                Assert.assertEquals(retainedColRefCounts, compiler.getGenerationFrameColumnRefCountCapacity());
+                Assert.assertEquals(retainedProjRefCounts, compiler.getGenerationFrameProjectionRefCountCapacity());
+                Assert.assertEquals(retainedSlotCap, compiler.getGenerationFrameSlotColumnCapacity());
+                Assert.assertEquals(retainedSlotCount, compiler.getGenerationFrameSlotColumnCount());
+
+                // Returning wide compile reuses every retained buffer without growing or reallocating.
+                compileAndClose(compiler, aliasSelect);
+                Assert.assertEquals(retainedPlanTableCols, compiler.getPlanTableColumnCapacity());
+                Assert.assertEquals(retainedRefCols, compiler.getReferencedColumnsCapacity());
+                Assert.assertEquals(retainedSchema, compiler.getGenerationFrameSchemaCapacity());
+                Assert.assertEquals(retainedColRefCounts, compiler.getGenerationFrameColumnRefCountCapacity());
+                Assert.assertEquals(retainedProjRefCounts, compiler.getGenerationFrameProjectionRefCountCapacity());
+                Assert.assertEquals(retainedSlotCap, compiler.getGenerationFrameSlotColumnCapacity());
+                Assert.assertEquals(retainedSlotCount, compiler.getGenerationFrameSlotColumnCount());
+
+                // A failed acquire on a locked table resets its PlanTable slot without leaking or
+                // prematurely burning retention windows.
+                final TableToken wideToken = engine.verifyTableName("wide");
+                Assert.assertTrue(engine.lockReaders(wideToken));
+                try {
+                    compiler.compile("SELECT c0 FROM wide", sqlExecutionContext);
+                    Assert.fail("compile must fail while readers are locked");
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "table is locked: wide");
+                } finally {
+                    engine.unlockReaders(wideToken);
+                }
+                Assert.assertEquals(retainedPlanTableCols, compiler.getPlanTableColumnCapacity());
+
+                // A wide RIGHT JOIN predicate grows FunctionInstantiator's null-probe caches past floor
+                // and trims them cleanly when the compiler clears.
+                final StringSink wideNullProbe = new StringSink();
+                wideNullProbe.put("SELECT a.c0 FROM wide a RIGHT JOIN wide b ON a.c0 = b.c0 WHERE ");
+                for (int i = 0; i < floor + 8; i++) {
+                    if (i > 0) {
+                        wideNullProbe.put(" + ");
+                    }
+                    wideNullProbe.put("a.c").put(i);
+                }
+                wideNullProbe.put(" > 0");
+                compileAndClose(compiler, wideNullProbe);
+                compiler.clear();
+
+                // After USES_TO_FLOOR narrow statements without the wide query, every buffer decays to floor.
+                for (int i = 0; i < RetainedCapacity.USES_TO_FLOOR; i++) {
+                    compileAndClose(compiler, "SELECT 1");
+                }
+                Assert.assertEquals(0, compiler.getPlanTableColumnCapacity());
+                Assert.assertTrue(compiler.getReferencedColumnsCapacity() <= floor);
+                Assert.assertTrue(compiler.getGenerationFrameSchemaCapacity() <= floor);
+                Assert.assertTrue(compiler.getGenerationFrameColumnRefCountCapacity() <= floor);
+                Assert.assertTrue(compiler.getGenerationFrameProjectionRefCountCapacity() <= floor);
+                Assert.assertTrue(compiler.getGenerationFrameSlotColumnCapacity() <= floor);
+                Assert.assertEquals(0, compiler.getGenerationFrameSlotColumnCount());
+
+                // PlanTables retains >8 table slots across a window of narrow statements and decays to 8.
+                final int tableCount = 10;
+                final StringSink tenTableJoin = new StringSink();
+                tenTableJoin.put("SELECT t0.k FROM t0");
+                for (int i = 0; i < tableCount; i++) {
+                    execute("CREATE TABLE t" + i + " (k INT)");
+                    if (i > 0) {
+                        tenTableJoin.put(" JOIN t").put(i).put(" ON t0.k = t").put(i).put(".k");
+                    }
+                }
+                compileAndClose(compiler, tenTableJoin);
+                Assert.assertEquals(tableCount, compiler.getPlanTableCapacity());
+                for (int i = 0; i < RetainedCapacity.WINDOW_USES - 1; i++) {
+                    compileAndClose(compiler, "SELECT 1");
+                }
+                Assert.assertEquals(tableCount, compiler.getPlanTableCapacity());
+                for (int i = 0; i < RetainedCapacity.USES_TO_FLOOR; i++) {
+                    compileAndClose(compiler, "SELECT 1");
+                }
+                Assert.assertEquals(8, compiler.getPlanTableCapacity());
+
+                // validateExpiryPolicy binds a keep-filter using reset-only expression cleanup.
+                execute("CREATE TABLE exp (ts TIMESTAMP, k INT) TIMESTAMP(ts) PARTITION BY DAY");
+                try (var meta = engine.getTableMetadata(engine.verifyTableName("exp"))) {
+                    Assert.assertTrue(compiler.validateExpiryPolicy(
+                            sqlExecutionContext, "exp", meta, "ts < dateadd('d', -1, now())", 0
+                    ).isMonotonic());
+                }
+
+                // Many computed projections grow projectionReferencePlans past floor and decay back.
+                final StringSink cteProjections = new StringSink();
+                cteProjections.put("WITH c0 AS (SELECT x + 1 l FROM long_sequence(1))");
+                for (int i = 1; i <= 8; i++) {
+                    cteProjections.put(", c").put(i)
+                            .put(" AS (SELECT l + 1 l FROM c").put(i - 1)
+                            .put(" UNION ALL SELECT l + 1 l FROM c").put(i - 1).put(')');
+                }
+                cteProjections.put(" SELECT sum(l) FROM c8");
+                compileAndClose(compiler, cteProjections);
+                Assert.assertTrue(compiler.getGenerationFrameProjectionPlanCapacity() > floor);
+                compiler.clear();
+                Assert.assertTrue(compiler.getGenerationFrameProjectionPlanCapacity() > floor);
+                clearPastRetention(compiler);
+                Assert.assertTrue(compiler.getGenerationFrameProjectionPlanCapacity() <= floor);
+
+                compiler.releaseRetainedCapacity();
+                assertQuery("SELECT c0, c" + (colCount - 1) + " FROM wide")
                         .withCompiler(compiler)
                         .noLeakCheck()
                         .expectSize()
-                        .returns("""
-                                c0\tc599
-                                0\t599
-                                """);
+                        .returns("c0\tc" + (colCount - 1) + "\n0\t" + (colCount - 1) + "\n");
             }
         });
     }

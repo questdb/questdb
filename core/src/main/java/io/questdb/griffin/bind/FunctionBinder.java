@@ -451,6 +451,24 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
 
     @Override
     public void clear() {
+        resetScratch();
+        temporalLiteralBinder.clear();
+        final int retainedFrames = framesRetainedCapacity.endUse(peakFrameCount);
+        if (frames.size() > retainedFrames) {
+            frames.remove(retainedFrames, frames.size() - 1);
+        }
+        peakFrameCount = 0;
+    }
+
+    /**
+     * Resets expression binding scratch state without ending the statement's retention window.
+     */
+    public void reset() {
+        resetScratch();
+        temporalLiteralBinder.reset();
+    }
+
+    private void resetScratch() {
         assert frameCount == 0 : "a root is binding";
         expressionStack.clear();
         positionStack.clear();
@@ -463,12 +481,6 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         conversionPositions.clear();
         foldedReferences.clear();
         resolution.clear();
-        temporalLiteralBinder.clear();
-        final int retainedFrames = framesRetainedCapacity.endUse(peakFrameCount);
-        if (frames.size() > retainedFrames) {
-            frames.remove(retainedFrames, frames.size() - 1);
-        }
-        peakFrameCount = 0;
         isPolicyBinding = false;
     }
 

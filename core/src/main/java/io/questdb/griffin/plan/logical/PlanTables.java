@@ -36,6 +36,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.RetainedCapacity;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * The tables a statement's plan reads: one {@link PlanTable} per bound table and metadata version, copied when the
@@ -46,6 +47,7 @@ public final class PlanTables implements Mutable {
     private static final int MIN_RETAINED_TABLES = 8;
     private final RetainedCapacity retainedCapacity = new RetainedCapacity(MIN_RETAINED_TABLES);
     private final ObjList<PlanTable> tables = new ObjList<>();
+    private int peakTableCount;
     private int tableCount;
 
     /**
@@ -72,7 +74,7 @@ public final class PlanTables implements Mutable {
         try (TableReader reader = getReader(token, metadataVersion, position, executionContext)) {
             table.of(token, position, reader);
         } catch (Throwable th) {
-            table.clear();
+            table.reset();
             throw th;
         }
         tableCount++;
@@ -81,18 +83,33 @@ public final class PlanTables implements Mutable {
 
     @Override
     public void clear() {
-        final int retained = retainedCapacity.endUse(tableCount);
+        reset();
+        final int retained = retainedCapacity.endUse(peakTableCount);
+        peakTableCount = 0;
         if (tables.size() > retained) {
             tables.remove(retained, tables.size() - 1);
         }
         for (int i = 0, n = tables.size(); i < n; i++) {
             tables.getQuick(i).clear();
         }
-        tableCount = 0;
+    }
+
+    @TestOnly
+    public int getMaxTableColumnCapacity() {
+        int max = 0;
+        for (int i = 0, n = tables.size(); i < n; i++) {
+            max = Math.max(max, tables.getQuick(i).getColumnCapacity());
+        }
+        return max;
     }
 
     public PlanTable getQuick(int index) {
         return tables.getQuick(index);
+    }
+
+    @TestOnly
+    public int getTableCapacity() {
+        return tables.size();
     }
 
     /**
@@ -144,6 +161,17 @@ public final class PlanTables implements Mutable {
                 table.readFacts(reader);
             }
         }
+    }
+
+    /**
+     * Resets the tables acquired so far without ending the statement's retention window.
+     */
+    public void reset() {
+        peakTableCount = Math.max(peakTableCount, tableCount);
+        for (int i = 0; i < tableCount; i++) {
+            tables.getQuick(i).reset();
+        }
+        tableCount = 0;
     }
 
     private static TableReader getReader(TableToken token, long metadataVersion, int position, SqlExecutionContext executionContext) throws SqlException {

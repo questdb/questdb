@@ -128,6 +128,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private final SortFactoryGenerator sortGenerator;
     private final WindowFactoryGenerator windowGenerator;
     private int generationDepth;
+    private int peakFrameCount;
     private int usedFrameCount;
 
     public SqlCodeGenerator(
@@ -193,21 +194,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
     @Override
     public void clear() {
-        Throwable failure = null;
-        for (int i = 0, n = usedFrameCount; i < n; i++) {
-            failure = Misc.clearBestEffort(failure, generationFrames.getQuick(i));
-        }
-        final int retainedFrameCount = retainedFrameCapacity.endUse(usedFrameCount);
+        final Throwable failure = resetBestEffort(null);
+        final int retainedFrameCount = retainedFrameCapacity.endUse(peakFrameCount);
+        peakFrameCount = 0;
         if (generationFrames.size() > retainedFrameCount) {
             generationFrames.remove(retainedFrameCount, generationFrames.size() - 1);
         }
         for (int i = 0, n = generationFrames.size(); i < n; i++) {
             generationFrames.getQuick(i).trimRetainedCapacity();
         }
-        generationDepth = 0;
-        usedFrameCount = 0;
-        failure = Misc.clearBestEffort(failure, joinGenerator);
-        failure = Misc.clearBestEffort(failure, filterGenerator);
         CairoException.rethrowCleanupFailure(failure);
     }
 
@@ -216,9 +211,17 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         Throwable failure = Misc.freeObjListBestEffort(null, generationFrames);
         generationFrames.clear();
         generationDepth = 0;
+        peakFrameCount = 0;
         usedFrameCount = 0;
         failure = Misc.freeBestEffort(failure, jitIRMem);
         CairoException.rethrowCleanupFailure(failure);
+    }
+
+    /**
+     * Resets active generation frames without ending the statement's retention window.
+     */
+    public void reset() {
+        CairoException.rethrowCleanupFailure(resetBestEffort(null));
     }
 
     public RecordCursorFactory generate(LogicalPlan root, SqlExecutionContext executionContext) throws SqlException {
@@ -281,6 +284,72 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     @TestOnly
     public int getGenerationFrameCount() {
         return generationFrames.size();
+    }
+
+    @TestOnly
+    public int getMaxFrameColumnRefCountCapacity() {
+        int max = 0;
+        for (int i = 0, n = generationFrames.size(); i < n; i++) {
+            max = Math.max(max, generationFrames.getQuick(i).getColumnRefCountCapacity());
+        }
+        return max;
+    }
+
+    @TestOnly
+    public int getMaxFrameProjectionPlanCapacity() {
+        int max = 0;
+        for (int i = 0, n = generationFrames.size(); i < n; i++) {
+            max = Math.max(max, generationFrames.getQuick(i).getProjectionPlanCapacity());
+        }
+        return max;
+    }
+
+    @TestOnly
+    public int getMaxFrameProjectionRefCountCapacity() {
+        int max = 0;
+        for (int i = 0, n = generationFrames.size(); i < n; i++) {
+            max = Math.max(max, generationFrames.getQuick(i).getProjectionRefCountCapacity());
+        }
+        return max;
+    }
+
+    @TestOnly
+    public int getMaxFrameSchemaCapacity() {
+        int max = 0;
+        for (int i = 0, n = generationFrames.size(); i < n; i++) {
+            max = Math.max(max, generationFrames.getQuick(i).getSchemaCapacity());
+        }
+        return max;
+    }
+
+    @TestOnly
+    public int getMaxFrameSlotColumnCapacity() {
+        int max = 0;
+        for (int i = 0, n = generationFrames.size(); i < n; i++) {
+            max = Math.max(max, generationFrames.getQuick(i).getSlotColumnCapacity());
+        }
+        return max;
+    }
+
+    @TestOnly
+    public int getMaxFrameSlotColumnCount() {
+        int max = 0;
+        for (int i = 0, n = generationFrames.size(); i < n; i++) {
+            max = Math.max(max, generationFrames.getQuick(i).getSlotColumnCount());
+        }
+        return max;
+    }
+
+    private Throwable resetBestEffort(Throwable failure) {
+        for (int i = 0, n = usedFrameCount; i < n; i++) {
+            failure = Misc.clearBestEffort(failure, generationFrames.getQuick(i));
+        }
+        peakFrameCount = Math.max(peakFrameCount, usedFrameCount);
+        generationDepth = 0;
+        usedFrameCount = 0;
+        failure = Misc.clearBestEffort(failure, joinGenerator);
+        failure = Misc.clearBestEffort(failure, filterGenerator);
+        return failure;
     }
 
     public void setEnableJitNullChecks(boolean value) {

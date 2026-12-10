@@ -37,6 +37,7 @@ import io.questdb.std.LowerCaseCharSequenceIntHashMap;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.RetainedCapacity;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * A table as one compilation plans it: the columns of the metadata version the binder bound, and the access facts of
@@ -59,6 +60,7 @@ public final class PlanTable implements Mutable, TableAccessInfo {
     private long metadataVersion;
     private int partitionBy;
     private long partitionTableVersion;
+    private int peakColumnCount;
     private int position;
     private long rowCount;
     private TableToken tableToken;
@@ -67,32 +69,19 @@ public final class PlanTable implements Mutable, TableAccessInfo {
 
     @Override
     public void clear() {
-        final int retained = retainedColumnCapacity.endUse(columnCount);
+        reset();
+        final int retained = retainedColumnCapacity.endUse(peakColumnCount);
+        peakColumnCount = 0;
         if (columns.size() > retained) {
             columns.restoreInitialCapacity();
             columnIndexes = new LowerCaseCharSequenceIntHashMap();
             symbolColumnIndexes.restoreInitialCapacity();
-        } else if (columnCount > 0) {
-            for (int i = 0, n = Math.min(columnCount, columns.size()); i < n; i++) {
-                columns.getQuick(i).clear();
-            }
-            columnIndexes.clear();
-            symbolColumnIndexes.clear();
         }
-        columnCount = 0;
-        descriptor = null;
-        hasConvertedColumns = false;
-        hasParquetConvertedColumns = false;
-        hasParquetPartitions = false;
-        isReadByPlan = false;
-        metadataVersion = 0;
-        partitionBy = 0;
-        partitionTableVersion = 0;
-        position = 0;
-        rowCount = 0;
-        tableToken = null;
-        timestampIndex = -1;
-        timestampType = 0;
+    }
+
+    @TestOnly
+    public int getColumnCapacity() {
+        return columns.size();
     }
 
     public int getColumnCount() {
@@ -220,6 +209,34 @@ public final class PlanTable implements Mutable, TableAccessInfo {
      * Records that a scan of the statement's plan reads the table, so the plan is out of date when the table changes
      * before it is generated, see {@link PlanTables#refresh}.
      */
+    /**
+     * Releases the table's metadata and access facts without ending the statement's retention window.
+     */
+    public void reset() {
+        peakColumnCount = Math.max(peakColumnCount, columnCount);
+        if (columnCount > 0) {
+            for (int i = 0, n = Math.min(columnCount, columns.size()); i < n; i++) {
+                columns.getQuick(i).clear();
+            }
+            columnIndexes.clear();
+            symbolColumnIndexes.clear();
+        }
+        columnCount = 0;
+        descriptor = null;
+        hasConvertedColumns = false;
+        hasParquetConvertedColumns = false;
+        hasParquetPartitions = false;
+        isReadByPlan = false;
+        metadataVersion = 0;
+        partitionBy = 0;
+        partitionTableVersion = 0;
+        position = 0;
+        rowCount = 0;
+        tableToken = null;
+        timestampIndex = -1;
+        timestampType = 0;
+    }
+
     public void markReadByPlan() {
         isReadByPlan = true;
     }

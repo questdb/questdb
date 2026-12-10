@@ -101,11 +101,15 @@ final class TemporalLiteralBinder implements Mutable {
 
     @Override
     public void clear() {
+        reset();
         final int keep = instantsRetainedCapacity.endUse(peakInstants);
         peakInstants = 0;
         if (argumentInstants.size() > keep) {
             argumentInstants.remove(keep, argumentInstants.size() - 1);
         }
+    }
+
+    void reset() {
         droppedMembers.clear();
         memberIntervals.clear();
         memberSink.clear();

@@ -260,28 +260,47 @@ public final class FunctionInstantiator implements Mutable {
 
     @Override
     public void clear() {
+        clear(true);
+    }
+
+    /**
+     * Releases per-expression state without ending the statement's retention window.
+     */
+    public void reset() {
+        clear(false);
+    }
+
+    private void clear(boolean isEndOfStatement) {
         Throwable failure = Misc.freeObjListBestEffort(null, parkedSubqueries);
         parkedSubqueries.clear();
         parkedCursors.clear();
-        instantiations.clear();
-        if (hasOversizedInstantiationFrame) {
-            boolean isStillOversized = false;
-            for (int i = 0, n = instantiations.getCapacity(); i < n; i++) {
-                isStillOversized |= instantiations.peekQuick(i).trim();
+        if (isEndOfStatement) {
+            instantiations.clear();
+            if (hasOversizedInstantiationFrame) {
+                boolean isStillOversized = false;
+                for (int i = 0, n = instantiations.getCapacity(); i < n; i++) {
+                    isStillOversized |= instantiations.peekQuick(i).trim();
+                }
+                hasOversizedInstantiationFrame = isStillOversized;
             }
-            hasOversizedInstantiationFrame = isStillOversized;
+        } else {
+            instantiations.rewind(0);
         }
         sharedBoundCursors.clear();
         sharedBoundHolders.clear();
         nullProbeMetadata.clear();
         failure = Misc.freeObjListBestEffort(failure, nullProbeConstants);
         nullProbeConstants.clear();
-        nullProbeSchema.clearAndTrim();
-        if (nullProbeColumnMetadata.size() > OutputSchema.MAX_RETAINED_CAPACITY) {
-            nullProbeColumnMetadata = new LongObjHashMap<>();
-        }
-        if (nullProbeNames.size() > OutputSchema.MAX_RETAINED_CAPACITY) {
-            nullProbeNames.restoreInitialCapacity();
+        if (isEndOfStatement) {
+            nullProbeSchema.clearAndTrim();
+            if (nullProbeColumnMetadata.size() > OutputSchema.MAX_RETAINED_CAPACITY) {
+                nullProbeColumnMetadata = new LongObjHashMap<>();
+            }
+            if (nullProbeNames.size() > OutputSchema.MAX_RETAINED_CAPACITY) {
+                nullProbeNames.restoreInitialCapacity();
+            }
+        } else {
+            nullProbeSchema.clear();
         }
         workerCloneDepth = 0;
         CairoException.rethrowCleanupFailure(failure);

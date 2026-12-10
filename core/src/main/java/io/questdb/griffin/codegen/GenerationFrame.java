@@ -61,6 +61,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.ObjObjHashMap;
 import io.questdb.std.RetainedCapacity;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 import java.io.Closeable;
 
@@ -221,8 +222,6 @@ final class GenerationFrame implements Closeable, Mutable {
         placements.clear();
         placedScans.clear();
         placedTables.clear();
-        peakSlotColumns = Math.max(peakSlotColumns, projectionSlotColumns.size());
-        projectionSlotColumns.clear();
         sharedConsumerCounts.clear();
         sharedConsumerEntries.clear();
         sharedConsumers.clear();
@@ -246,6 +245,36 @@ final class GenerationFrame implements Closeable, Mutable {
     @Override
     public void close() {
         clear();
+    }
+
+    @TestOnly
+    int getColumnRefCountCapacity() {
+        return columnReferenceCounts.capacity();
+    }
+
+    @TestOnly
+    int getProjectionPlanCapacity() {
+        return projectionReferencePlans.capacity();
+    }
+
+    @TestOnly
+    int getProjectionRefCountCapacity() {
+        return projectionReferenceCounts.capacity();
+    }
+
+    @TestOnly
+    int getSchemaCapacity() {
+        return schema.getCapacity();
+    }
+
+    @TestOnly
+    int getSlotColumnCapacity() {
+        return projectionSlotColumns.capacity();
+    }
+
+    @TestOnly
+    int getSlotColumnCount() {
+        return projectionSlotColumns.size();
     }
 
     void trimRetainedCapacity() {
@@ -471,6 +500,7 @@ final class GenerationFrame implements Closeable, Mutable {
      * The scope column a projection reserves for its output column at this index.
      */
     TableColumnMetadata projectionSlotColumn(int index, int type) {
+        peakSlotColumns = Math.max(peakSlotColumns, index + 1);
         TableColumnMetadata column = projectionSlotColumns.getQuiet(index);
         if (column == null || column.getColumnType() != type) {
             final String name = column != null ? column.getColumnName() : "$projection" + index;

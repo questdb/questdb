@@ -42,6 +42,7 @@ public final class BindScopeStack implements Mutable {
     private final ObjList<BindScope> scopes = new ObjList<>();
     private BindScope current;
     private int depth;
+    private int peakScopeCount;
     private int usedScopeCount;
 
     public BindScopeStack() {
@@ -50,14 +51,23 @@ public final class BindScopeStack implements Mutable {
 
     @Override
     public void clear() {
+        reset();
+        final int retainedScopeCount = retainedScopeCapacity.endUse(peakScopeCount);
+        peakScopeCount = 0;
+        if (scopes.size() > retainedScopeCount) {
+            scopes.remove(retainedScopeCount, scopes.size() - 1);
+        }
+    }
+
+    /**
+     * Resets active scopes without ending the statement's retention window.
+     */
+    public void reset() {
         depth = 0;
         for (int i = 0, n = usedScopeCount; i < n; i++) {
             scopes.getQuick(i).clear();
         }
-        final int retainedScopeCount = retainedScopeCapacity.endUse(usedScopeCount);
-        if (scopes.size() > retainedScopeCount) {
-            scopes.remove(retainedScopeCount, scopes.size() - 1);
-        }
+        peakScopeCount = Math.max(peakScopeCount, usedScopeCount);
         current = scopes.getQuick(0);
         usedScopeCount = 1;
     }

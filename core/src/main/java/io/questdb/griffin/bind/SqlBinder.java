@@ -262,6 +262,38 @@ public final class SqlBinder implements Mutable {
 
     @Override
     public void clear() {
+        resetScratch();
+        referencedColumns.clear();
+    }
+
+    /**
+     * Empties the temporaries of the function binder, which the compiler clears with the expression stages it owns.
+     */
+    public void clearExpressions() {
+        ctx.functionBinder.clear();
+    }
+
+    @TestOnly
+    public int getReferencedColumnsCapacity() {
+        return referencedColumns.getCapacity();
+    }
+
+    /**
+     * Resets binder state without ending the statement's retention window.
+     */
+    public void reset() {
+        resetScratch();
+        referencedColumns.reset();
+    }
+
+    /**
+     * Resets function-binder temporaries without ending the statement's retention window.
+     */
+    public void resetExpressions() {
+        ctx.functionBinder.reset();
+    }
+
+    private void resetScratch() {
         ctx.clear();
         expiryReadBinder.clear();
         expiryPolicyBinder.clear();
@@ -274,7 +306,6 @@ public final class SqlBinder implements Mutable {
         lateralBinder.clear();
         hintScopes.clear();
         updateBinder.clear();
-        referencedColumns.clear();
         wildcardReads.clear();
         if (parsedAliasSequences.size() > 0) {
             parsedAliasSequences.clear();
@@ -286,13 +317,6 @@ public final class SqlBinder implements Mutable {
         modelDepth = 0;
         predicateSource = null;
         parserCallback = null;
-    }
-
-    /**
-     * Empties the temporaries of the function binder, which the compiler clears with the expression stages it owns.
-     */
-    public void clearExpressions() {
-        ctx.functionBinder.clear();
     }
 
     /**
