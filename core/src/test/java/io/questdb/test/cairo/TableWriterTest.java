@@ -131,6 +131,66 @@ public class TableWriterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testActivityStampCountsLiveRowsParkedInO3Lag() throws Exception {
+        // A commit with an O3 max lag keeps the newest out-of-order rows in the writer's memory, and a later commit makes
+        // them visible, as ILP over TCP does on a non-WAL table. Live-partition rows parked that way are activity of the
+        // commit that makes them visible, as rows parked in WAL LAG are, also when that commit adds no rows of its own.
+        assertMemoryLeak(() -> {
+            final long liveDay = MicrosTimestampDriver.floor("2024-01-02");
+            final long firstCommitMicros = liveDay + 12 * Micros.HOUR_MICROS;
+            setCurrentMicros(firstCommitMicros);
+            try {
+                execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("INSERT INTO t VALUES (1, '2024-01-01T01:00:00.000000Z'), (2, '2024-01-02T01:00:00.000000Z')");
+                final TableToken token = engine.verifyTableName("t");
+                assertActivityStamp(token, firstCommitMicros);
+
+                final long icMicros = liveDay + 13 * Micros.HOUR_MICROS;
+                final long commitMicros = liveDay + 14 * Micros.HOUR_MICROS;
+                try (TableWriter writer = getWriter(token)) {
+                    setCurrentMicros(icMicros);
+                    // Older than the max timestamp, so the writer goes O3. The commit keeps the rows within the lag of
+                    // the newest one, the 06:00 row, in memory.
+                    appendRow(writer, "2024-01-02T00:30:00.000000Z", 3);
+                    appendRow(writer, "2024-01-02T05:00:00.000000Z", 4);
+                    appendRow(writer, "2024-01-02T06:00:00.000000Z", 5);
+                    writer.ic(Micros.HOUR_MICROS);
+                    assertActivityStamp(token, icMicros);
+                    assertQuery("t")
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .expectSize()
+                            .returns("""
+                                    x\tts
+                                    1\t2024-01-01T01:00:00.000000Z
+                                    3\t2024-01-02T00:30:00.000000Z
+                                    2\t2024-01-02T01:00:00.000000Z
+                                    4\t2024-01-02T05:00:00.000000Z
+                                    """);
+
+                    setCurrentMicros(commitMicros);
+                    writer.commit();
+                }
+                assertActivityStamp(token, commitMicros);
+                assertQuery("t")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                x\tts
+                                1\t2024-01-01T01:00:00.000000Z
+                                3\t2024-01-02T00:30:00.000000Z
+                                2\t2024-01-02T01:00:00.000000Z
+                                4\t2024-01-02T05:00:00.000000Z
+                                5\t2024-01-02T06:00:00.000000Z
+                                """);
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testActivityStampCountsLiveRowsParkedInWalLag() throws Exception {
         // The WAL apply parks a transaction's rows in LAG when a later transaction lands below them, and commits them
         // with that later transaction. Live-partition rows parked that way are activity of the commit that makes them
@@ -213,6 +273,124 @@ public class TableWriterTest extends AbstractCairoTest {
                                 3\t2024-01-01T02:00:00.000000Z
                                 2\t2024-01-02T01:00:00.000000Z
                                 5\t2024-01-02T02:00:00.000000Z
+                                """);
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testActivityStampIgnoresBackfillParkedInO3Lag() throws Exception {
+        // Rows of an older partition that a commit keeps in the O3 lag, and that a later commit makes visible, are a
+        // backfill, not activity of the live range: neither commit moves the stamp.
+        assertMemoryLeak(() -> {
+            final long liveDay = MicrosTimestampDriver.floor("2024-01-02");
+            final long firstCommitMicros = liveDay + 12 * Micros.HOUR_MICROS;
+            setCurrentMicros(firstCommitMicros);
+            try {
+                execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("INSERT INTO t VALUES (1, '2024-01-01T01:00:00.000000Z'), (2, '2024-01-02T01:00:00.000000Z')");
+                final TableToken token = engine.verifyTableName("t");
+                assertActivityStamp(token, firstCommitMicros);
+
+                try (TableWriter writer = getWriter(token)) {
+                    setCurrentMicros(liveDay + 13 * Micros.HOUR_MICROS);
+                    appendRow(writer, "2024-01-01T00:30:00.000000Z", 3);
+                    appendRow(writer, "2024-01-01T05:00:00.000000Z", 4);
+                    appendRow(writer, "2024-01-01T06:00:00.000000Z", 5);
+                    writer.ic(Micros.HOUR_MICROS);
+                    assertActivityStamp(token, firstCommitMicros);
+                    assertQuery("t")
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .expectSize()
+                            .returns("""
+                                    x\tts
+                                    3\t2024-01-01T00:30:00.000000Z
+                                    1\t2024-01-01T01:00:00.000000Z
+                                    4\t2024-01-01T05:00:00.000000Z
+                                    2\t2024-01-02T01:00:00.000000Z
+                                    """);
+
+                    setCurrentMicros(liveDay + 14 * Micros.HOUR_MICROS);
+                    writer.commit();
+                }
+                assertActivityStamp(token, firstCommitMicros);
+                assertQuery("t")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                x\tts
+                                3\t2024-01-01T00:30:00.000000Z
+                                1\t2024-01-01T01:00:00.000000Z
+                                4\t2024-01-01T05:00:00.000000Z
+                                5\t2024-01-01T06:00:00.000000Z
+                                2\t2024-01-02T01:00:00.000000Z
+                                """);
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testActivityStampIgnoresReadOnlyLiveDayAboveWritableDay() throws Exception {
+        // Rows aimed at a read-only live day restart nothing, whether it is the newest day or a day ahead of it holds
+        // rows. The floor range check walks down from the live day, which is the newest partition or one that a binary
+        // search finds, and stops at the writable day below the live floor.
+        assertMemoryLeak(() -> {
+            final long liveDay = MicrosTimestampDriver.floor("2024-01-02");
+            final long firstCommitMicros = liveDay + 12 * Micros.HOUR_MICROS;
+            setCurrentMicros(firstCommitMicros);
+            try {
+                execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("""
+                        INSERT INTO t VALUES
+                            (1, '2024-01-01T01:00:00.000000Z'),
+                            (2, '2024-01-02T01:00:00.000000Z'),
+                            (3, '2024-01-02T10:00:00.000000Z')
+                        """);
+                final TableToken token = engine.verifyTableName("t");
+                assertActivityStamp(token, firstCommitMicros);
+
+                setCurrentMicros(liveDay + 13 * Micros.HOUR_MICROS);
+                try (TableWriter writer = getWriter(token)) {
+                    writer.getTxWriter().setPartitionReadOnly(1, true);
+                    writer.bumpPartitionTableVersion();
+                    // Older than the max timestamp: the O3 read-only skip drops the row.
+                    appendRow(writer, "2024-01-02T02:00:00.000000Z", 4);
+                    writer.commit();
+                }
+                assertActivityStamp(token, firstCommitMicros);
+
+                // A row dated the next day opens a writable partition in the live range.
+                final long nextDayCommitMicros = liveDay + 14 * Micros.HOUR_MICROS;
+                setCurrentMicros(nextDayCommitMicros);
+                try (TableWriter writer = getWriter(token)) {
+                    appendRow(writer, "2024-01-03T00:00:00.000000Z", 5);
+                    writer.commit();
+                }
+                assertActivityStamp(token, nextDayCommitMicros);
+
+                // The next day's partition starts exactly at the live day's ceiling.
+                setCurrentMicros(liveDay + 15 * Micros.HOUR_MICROS);
+                try (TableWriter writer = getWriter(token)) {
+                    appendRow(writer, "2024-01-02T03:00:00.000000Z", 6);
+                    writer.commit();
+                }
+                assertActivityStamp(token, nextDayCommitMicros);
+                assertQuery("t")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                x\tts
+                                1\t2024-01-01T01:00:00.000000Z
+                                2\t2024-01-02T01:00:00.000000Z
+                                3\t2024-01-02T10:00:00.000000Z
+                                5\t2024-01-03T00:00:00.000000Z
                                 """);
             } finally {
                 setCurrentMicros(-1);

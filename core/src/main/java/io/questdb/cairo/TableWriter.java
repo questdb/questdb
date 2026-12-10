@@ -10498,9 +10498,14 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     private void dataCommitSucceeded() {
-        maxTimestampSinceLastCommit = txWriter.getLagRowCount() > 0
-                ? txWriter.getLagMaxTimestamp()
-                : Long.MIN_VALUE;
+        // A commit with an O3 max lag, such as ic(), can keep the newest rows in the in-memory O3 lag. The commit that
+        // makes them visible is activity, as for rows parked in WAL LAG, so keep the tracker until the lag empties: the
+        // lag always holds the newest row, which is the tracker's max.
+        if (!hasO3()) {
+            maxTimestampSinceLastCommit = txWriter.getLagRowCount() > 0
+                    ? txWriter.getLagMaxTimestamp()
+                    : Long.MIN_VALUE;
+        }
         pendingRowTimestamp = Long.MIN_VALUE;
     }
 
@@ -13223,14 +13228,22 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
      * read-only, and at least one exists. No commit can land rows in such partitions: the O3 read-only
      * skip drops them. Non-WAL in-order rows become no-op rows, and WAL in-order rows are routed to
      * that same O3 skip by the isLastPartitionReadOnly() gates. Walks down from the last partition of
-     * {@code floorHi}'s logical partition, which a binary search finds, so the cost is bounded by the
-     * partitions in the range, not by those past it, such as future-dated ones.
+     * {@code floorHi}'s logical partition, so the cost is bounded by the partitions in the range, not by
+     * those past it, such as future-dated ones. That is the newest partition unless one starts past
+     * {@code floorHi}'s logical partition, and only then does a binary search find it.
      */
     private boolean isFloorRangeReadOnly(long floorLo, long floorHi) {
-        // The partitions below this index are the ones that start before the logical partition after floorHi.
-        final int index = txWriter.findAttachedPartitionIndexByLoTimestamp(getCachedNextLogicalPartitionTimestamp(floorHi));
+        final long nextFloor = getCachedNextLogicalPartitionTimestamp(floorHi);
+        final int partitionCount = txWriter.getPartitionCount();
+        // The partitions below hi are the ones that start before the logical partition after floorHi: all of them in
+        // the common case, a commit into the newest logical partition.
+        int hi = partitionCount;
+        if (partitionCount > 0 && txWriter.getPartitionTimestampByIndex(partitionCount - 1) >= nextFloor) {
+            final int index = txWriter.findAttachedPartitionIndexByLoTimestamp(nextFloor);
+            hi = index > -1 ? index : -index - 1;
+        }
         boolean hasPartition = false;
-        for (int i = (index > -1 ? index : -index - 1) - 1; i > -1; i--) {
+        for (int i = hi - 1; i > -1; i--) {
             if (getCachedLogicalPartitionFloor(txWriter.getPartitionTimestampByIndex(i)) < floorLo) {
                 break;
             }
