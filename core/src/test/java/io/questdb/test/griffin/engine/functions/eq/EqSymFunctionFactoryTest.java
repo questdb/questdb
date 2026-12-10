@@ -25,10 +25,14 @@
 package io.questdb.test.griffin.engine.functions.eq;
 
 import com.sun.management.ThreadMXBean;
+import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.functions.SymbolFunction;
+import io.questdb.griffin.engine.functions.columns.SymbolColumn;
 import io.questdb.griffin.engine.functions.eq.EqSymFunctionFactory;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
@@ -55,6 +59,23 @@ public class EqSymFunctionFactoryTest extends AbstractCairoTest {
                 assertCount(factory, 1_000);
                 final long allocated = threadMXBean.getThreadAllocatedBytes(threadId) - before;
                 Assert.assertTrue("1,000 executions allocated " + allocated + " bytes", allocated < 4_000_000);
+            }
+        });
+    }
+
+    @Test
+    public void testInfallibleOnlyOverInfallibleArgs() throws Exception {
+        assertMemoryLeak(() -> {
+            // A filter passes SYMBOL columns, which cannot fail. A static-table SYMBOL function that
+            // no one audited may fail, on either side.
+            try (
+                    Function columns = new EqSymFunctionFactory.Func(new SymbolColumn(0, true), new SymbolColumn(1, true));
+                    Function unauditedLeft = new EqSymFunctionFactory.Func(unauditedSymbol(), new SymbolColumn(1, true));
+                    Function unauditedRight = new EqSymFunctionFactory.Func(new SymbolColumn(0, true), unauditedSymbol())
+            ) {
+                Assert.assertTrue(columns.isInfallible());
+                Assert.assertFalse(unauditedLeft.isInfallible());
+                Assert.assertFalse(unauditedRight.isInfallible());
             }
         });
     }
@@ -371,5 +392,40 @@ public class EqSymFunctionFactoryTest extends AbstractCairoTest {
         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
             TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, sink);
         }
+    }
+
+    // Keeps the default isInfallible(), false: it may fail on a row.
+    private static SymbolFunction unauditedSymbol() {
+        return new SymbolFunction() {
+            @Override
+            public int getInt(Record rec) {
+                return 0;
+            }
+
+            @Override
+            public CharSequence getSymbol(Record rec) {
+                return null;
+            }
+
+            @Override
+            public CharSequence getSymbolB(Record rec) {
+                return null;
+            }
+
+            @Override
+            public boolean isSymbolTableStatic() {
+                return true;
+            }
+
+            @Override
+            public CharSequence valueBOf(int key) {
+                return null;
+            }
+
+            @Override
+            public CharSequence valueOf(int key) {
+                return null;
+            }
+        };
     }
 }

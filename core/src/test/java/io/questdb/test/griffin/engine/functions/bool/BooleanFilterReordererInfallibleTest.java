@@ -487,6 +487,31 @@ public class BooleanFilterReordererInfallibleTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testRuntimeConstantTimestampEqualitiesMoveAheadOfCostlierGuard() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable();
+            bindVariables();
+            execute("INSERT INTO u (i, ts) VALUES (1, '2024-01-01'), (2, '2024-01-02')");
+            // Over bind variables alone the filter is a runtime constant, and FunctionParser hands its
+            // conjuncts to the reorderer unwrapped. An equality of a TIMESTAMP bind variable with a
+            // constant, or with another one, reads both values once, in init(), and so moves ahead of
+            // the costlier regex. $6 and $10 both hold 1970-01-01T00:00:01, and $4 matches.
+            final String guard = "$4 ~ 'abc'";
+            for (String conjunct : new String[]{"$6 = '1970-01-01T00:00:01.000000Z'", "$6 = $10"}) {
+                assertQuery("SELECT i FROM u WHERE " + guard + " AND " + conjunct)
+                        .noLeakCheck()
+                        .expectSize()
+                        .withPlanContaining("filter: (" + filterOf(conjunct) + " and " + filterOf(guard) + ")")
+                        .returns("""
+                                i
+                                1
+                                2
+                                """);
+            }
+        });
+    }
+
     private static void assertNoFailures(StringBuilder failures) {
         if (!failures.isEmpty()) {
             Assert.fail(failures.toString());
@@ -513,6 +538,7 @@ public class BooleanFilterReordererInfallibleTest extends AbstractCairoTest {
         bindVariableService.setDate(6, 1_000L);
         bindVariableService.setFloat(7, 1.5f);
         bindVariableService.setBoolean(8, true);
+        bindVariableService.setTimestamp(9, 1_000_000L);
         bindVariableService.setLong("lp", 2);
     }
 

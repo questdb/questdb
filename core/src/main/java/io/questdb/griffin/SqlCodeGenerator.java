@@ -8792,11 +8792,13 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 ExpressionNode filterExpr = slaveModel.getPostJoinWhereClause();
                 if (filterExpr != null) {
                     final RecordMetadata postJoinFilterMetadata = master.getMetadata();
-                    // A WINDOW or HORIZON JOIN outputs aggregates over each master row, not rows of
-                    // its inputs, so the inputs' page frames do not decide for its output.
+                    // A WINDOW JOIN outputs aggregates over each master row, not rows of its inputs,
+                    // so the inputs' page frames do not decide for its output. A HORIZON JOIN does
+                    // the same, but validateHorizonJoinFilter() rejects its post-join filter.
                     final int postJoinType = slaveModel.getJoinType();
+                    assert postJoinType != IQueryModel.JOIN_HORIZON;
                     final boolean isPostJoinFilterReorderable = isPageFrameRecordSource(master)
-                            || (isPageFrameJoin && postJoinType != IQueryModel.JOIN_WINDOW && postJoinType != IQueryModel.JOIN_HORIZON);
+                            || (isPageFrameJoin && postJoinType != IQueryModel.JOIN_WINDOW);
                     // Compile the post-join filter ONCE, then branch on its runtime-constant-ness.
                     // From here on `filter` must be freed on every path that does not hand it to a
                     // retained factory. The enclosing join-loop catch frees `joinFilter`/`master`,
@@ -8894,6 +8896,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 ObjList<Function> constFilterPerWorkerFilters = null;
                 try {
                     filter.init(null, executionContext);
+                    // SqlOptimiser.mergeConstIntoPostJoinWhereClause() leaves here only operators
+                    // over literals, and FunctionParser folds those to a constant.
+                    assert filter.isConstant();
                     if (filter.isConstant()) {
                         boolean filterValue = filter.getBool(null);
                         filter = Misc.free(filter);

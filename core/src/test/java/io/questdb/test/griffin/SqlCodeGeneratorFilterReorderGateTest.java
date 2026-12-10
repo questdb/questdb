@@ -223,6 +223,21 @@ public class SqlCodeGeneratorFilterReorderGateTest extends AbstractCairoTest {
                     .withPlanContaining("filter: (0<id and tag ~ a)")
                     .returns("id\n2\n3\n5\n");
 
+            // A Parquet file that read_parquet() scans: t's only partition, rows 1 to 4.
+            execute("CREATE TABLE tr AS (SELECT id, tag, ts FROM t) TIMESTAMP(ts) PARTITION BY DAY");
+            encodeTable("tr", "tr.parquet");
+            final String savedInputRoot = inputRoot;
+            // read_parquet() reads files under the input root only
+            inputRoot = root;
+            try {
+                assertQuery("SELECT id FROM read_parquet('tr.parquet') WHERE tag ~ 'a' AND id > 0")
+                        .noLeakCheck()
+                        .withPlanContaining("filter: (0<id and tag ~ a)", "parquet page frame scan")
+                        .returns("id\n2\n3\n");
+            } finally {
+                inputRoot = savedInputRoot;
+            }
+
             // Join filters over two tables: a nested loop LEFT, RIGHT and FULL join, the residual ON
             // of a hash LEFT, RIGHT and FULL join, and a filter after a LEFT, CROSS and ASOF join.
             assertQuery("SELECT a.id, b.id FROM t a LEFT JOIN t b ON a.tag ~ 'v' AND a.id >= b.id")
