@@ -167,8 +167,9 @@ public class LiveViewLeadRemovalCheck implements QuietCloseable {
         try {
             return isRemovalPossible(instance, reader, instance.getLastProcessedSeqTxn(), Derivation.APPLIED_BASE);
         } catch (CairoException e) {
-            LOG.info().$("live view could not tell whether its base still holds the rows of its lead, storing the lead [view=")
-                    .$(instance.getDefinition().getViewName())
+            LiveViewEvent.LEAD_REMOVAL_CHECK_FAILED.info(LOG)
+                    .$("live view could not tell whether its base still holds the rows of its lead, storing the lead [view=")
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", msg=").$safe(e.getFlyweightMessage())
                     .$(", errno=").$(e.getErrno())
                     .I$();

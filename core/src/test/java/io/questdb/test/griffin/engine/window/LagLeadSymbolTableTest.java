@@ -794,7 +794,7 @@ public class LagLeadSymbolTableTest extends AbstractCairoTest {
             }
 
             // Exercise AbstractAsOfJoinFastRecordCursor's getSymbolTable() and newSymbolTable()
-            // wraps directly and through a downstream AsOf Join Fast (not full-fat AsOf Join).
+            // wraps directly, plus chained AsOf Join Fast execution against the ::VARCHAR oracle.
             final String[][] fastAsofCases = {
                     {
                             "SELECT l.ts, l.id tag, r.k k FROM l ASOF JOIN r ON (l.k = r.k)",
@@ -821,7 +821,12 @@ public class LagLeadSymbolTableTest extends AbstractCairoTest {
                 final String downstreamOracle = "SELECT w.tag, p.price FROM (" + tc[1] + ") w ASOF JOIN prices_v p ON (w.k = p.k)";
                 assertQuery(downstreamFastAsof)
                         .noLeakCheck()
-                        .assertsPlanContaining("AsOf Join Fast", "AsOf Join Fast");
+                        .assertsPlanContaining("""
+                                SelectedRecord
+                                    AsOf Join Fast
+                                      condition: p.k=w.k
+                                        SelectedRecord
+                                            AsOf Join Fast""");
                 assertSqlCursors(downstreamOracle, downstreamFastAsof);
                 assertQuery("SELECT count() c FROM (" + downstreamFastAsof + ") WHERE price = 7")
                         .noLeakCheck()

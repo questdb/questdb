@@ -13,6 +13,7 @@ import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
@@ -4537,7 +4538,8 @@ public class SampleByFillTest extends AbstractCairoTest {
             final String[] shapes = {
                     "SELECT ts, k, first(s) AS f FROM t SAMPLE BY 1h FILL('missing')",
                     "SELECT ts, first(s) AS f FROM t SAMPLE BY 1h FILL('missing')",
-                    "SELECT ts, first(s) AS f FROM t SAMPLE BY 1h FILL('missing') ALIGN TO FIRST OBSERVATION"
+                    "SELECT ts, first(s) AS f FROM t SAMPLE BY 1h FILL('missing') ALIGN TO FIRST OBSERVATION",
+                    "SELECT ts, k, first(s) AS f FROM t SAMPLE BY 1h FILL('missing') ALIGN TO FIRST OBSERVATION"
             };
             for (String shape : shapes) {
                 try (
@@ -4548,6 +4550,13 @@ public class SampleByFillTest extends AbstractCairoTest {
                     Assert.assertFalse(shape, factory.getMetadata().isSymbolTableStatic(col));
                     Assert.assertNull(shape, cursor.getSymbolTable(col).getStaticSymbolTable());
                     Assert.assertFalse(shape, cursor.getSymbolTable(col).supportsKeyValueAccess());
+                    final SymbolTable cloned = cursor.newSymbolTable(col);
+                    try {
+                        Assert.assertNull(shape, cloned.getStaticSymbolTable());
+                        Assert.assertFalse(shape, cloned.supportsKeyValueAccess());
+                    } finally {
+                        Misc.freeIfCloseable(cloned);
+                    }
                 }
                 assertQuery("SELECT ts, f FROM (" + shape + ") WHERE f = 'missing'")
                         .noLeakCheck()
@@ -4577,27 +4586,68 @@ public class SampleByFillTest extends AbstractCairoTest {
             }
 
             // Existing fill literals (both key 0 and non-zero keys) reuse their existing key instead
-            // of splitting into duplicate groups under GROUP BY, DISTINCT, or count_distinct.
+            // of splitting into duplicate groups across all four fill cursor paths, including when
+            // NULL rows are present alongside non-null values.
+            execute("CREATE TABLE t_lin (ts TIMESTAMP, k SYMBOL, v DOUBLE, s SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t_lin VALUES
+                    ('2025-01-01T00:00:00.000000Z', 'k1', 1.0, 'alpha'),
+                    ('2025-01-01T02:00:00.000000Z', 'k1', 3.0, 'beta'),
+                    ('2025-01-01T03:00:00.000000Z', 'k1', 4.0, NULL)
+                    """);
+            // Absent literal on SampleByFillValueNotKeyedRecordCursor (mixed LINEAR + symbol fill).
+            final String linearMissing = "SELECT ts, avg(v) a, last(s) AS f FROM t_lin SAMPLE BY 1h FILL(LINEAR, 'missing')";
+            try (
+                    RecordCursorFactory factory = select(linearMissing);
+                    RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+            ) {
+                final int col = factory.getMetadata().getColumnIndex("f");
+                Assert.assertNull(cursor.getSymbolTable(col).getStaticSymbolTable());
+                final SymbolTable cloned = cursor.newSymbolTable(col);
+                try {
+                    Assert.assertNull(cloned.getStaticSymbolTable());
+                } finally {
+                    Misc.freeIfCloseable(cloned);
+                }
+            }
             for (String literal : new String[]{"alpha", "beta"}) {
                 final String[] existingShapes = {
-                        "SELECT ts, k, last(s) AS f FROM t SAMPLE BY 1h FILL('" + literal + "')",
-                        "SELECT ts, last(s) AS f FROM t SAMPLE BY 1h FILL('" + literal + "')",
-                        "SELECT ts, last(s) AS f FROM t SAMPLE BY 1h FILL('" + literal + "') ALIGN TO FIRST OBSERVATION",
-                        "SELECT ts, k, last(s) AS f FROM t SAMPLE BY 1h FROM '2025-01-01T00:00:00Z' TO '2025-01-01T03:00:00Z' FILL('" + literal + "')",
-                        "SELECT ts, last(s) AS f FROM (SELECT ts, s FROM t) SAMPLE BY 1h FILL('" + literal + "')"
+                        "SELECT ts, k, last(s) AS f FROM t_lin SAMPLE BY 1h FILL('" + literal + "')",
+                        "SELECT ts, last(s) AS f FROM t_lin SAMPLE BY 1h FILL('" + literal + "')",
+                        "SELECT ts, last(s) AS f FROM t_lin SAMPLE BY 1h FILL('" + literal + "') ALIGN TO FIRST OBSERVATION",
+                        "SELECT ts, k, last(s) AS f FROM t_lin SAMPLE BY 1h FROM '2025-01-01T00:00:00Z' TO '2025-01-01T04:00:00Z' FILL('" + literal + "')",
+                        "SELECT ts, last(s) AS f FROM (SELECT ts, s FROM t_lin) SAMPLE BY 1h FILL('" + literal + "')",
+                        "SELECT ts, k, last(s) AS f FROM t_lin SAMPLE BY 1h FILL('" + literal + "') ALIGN TO FIRST OBSERVATION",
+                        "SELECT ts, k, last(s) AS f FROM (SELECT ts, k, s FROM t_lin) SAMPLE BY 1h FILL('" + literal + "')",
+                        "SELECT ts, avg(v) a, last(s) AS f FROM t_lin SAMPLE BY 1h FILL(LINEAR, '" + literal + "')"
                 };
                 final String expectedGroupBy = "alpha".equals(literal)
                         ? """
                         f\tc
+                        \t1
                         alpha\t2
                         beta\t1
                         """
                         : """
                         f\tc
+                        \t1
                         alpha\t1
                         beta\t2
                         """;
                 for (String shape : existingShapes) {
+                    try (
+                            RecordCursorFactory factory = select(shape);
+                            RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+                    ) {
+                        final int col = factory.getMetadata().getColumnIndex("f");
+                        Assert.assertNotNull(shape, cursor.getSymbolTable(col).getStaticSymbolTable());
+                        final SymbolTable cloned = cursor.newSymbolTable(col);
+                        try {
+                            Assert.assertNotNull(shape, cloned.getStaticSymbolTable());
+                        } finally {
+                            Misc.freeIfCloseable(cloned);
+                        }
+                    }
                     assertQuery("SELECT f, count() c FROM (" + shape + ") GROUP BY f ORDER BY f")
                             .noLeakCheck()
                             .expectSize()
@@ -4607,6 +4657,7 @@ public class SampleByFillTest extends AbstractCairoTest {
                             .expectSize()
                             .returns("""
                                     f
+                                    
                                     alpha
                                     beta
                                     """);
@@ -4621,29 +4672,45 @@ public class SampleByFillTest extends AbstractCairoTest {
                 }
             }
 
-            // Reusing a compiled factory across a new insert that introduces the fill literal must
-            // resolve the new symbol key on reopen so both existing and filled rows share one group.
-            final String reuseSql = "SELECT f, count() c FROM (SELECT ts, k, last(s) AS f FROM t SAMPLE BY 1h FILL('gamma')) GROUP BY f ORDER BY f";
-            try (RecordCursorFactory factory = select(reuseSql)) {
-                assertFactory(factory)
-                        .withContext(sqlExecutionContext)
-                        .expectSize()
-                        .returns("""
-                                f\tc
-                                alpha\t1
-                                beta\t1
-                                gamma\t1
-                                """);
-                execute("INSERT INTO t VALUES ('2025-01-01T04:00:00.000000Z', 'k1', 'gamma')");
-                assertFactory(factory)
-                        .withContext(sqlExecutionContext)
-                        .expectSize()
-                        .returns("""
-                                f\tc
-                                alpha\t1
-                                beta\t1
-                                gamma\t3
-                                """);
+            // Reusing compiled factories across a new insert that introduces the fill literal must
+            // resolve the new symbol key on reopen across SampleByFillCursor, SampleByFillNoneRecordCursor,
+            // and SampleByFillValueNotKeyedRecordCursor.
+            final String[] reuseQueries = {
+                    "SELECT f, count() c FROM (SELECT ts, k, last(s) AS f FROM t_lin SAMPLE BY 1h FILL('gamma')) GROUP BY f ORDER BY f",
+                    "SELECT f, count() c FROM (SELECT ts, k, last(s) AS f FROM t_lin SAMPLE BY 1h FILL('gamma') ALIGN TO FIRST OBSERVATION) GROUP BY f ORDER BY f",
+                    "SELECT f, count() c FROM (SELECT ts, avg(v) a, last(s) AS f FROM t_lin SAMPLE BY 1h FILL(LINEAR, 'gamma')) GROUP BY f ORDER BY f"
+            };
+            final ObjList<RecordCursorFactory> reuseFactories = new ObjList<>(reuseQueries.length);
+            try {
+                for (String sql : reuseQueries) {
+                    final RecordCursorFactory factory = select(sql);
+                    reuseFactories.add(factory);
+                    assertFactory(factory)
+                            .withContext(sqlExecutionContext)
+                            .expectSize()
+                            .returns("""
+                                    f\tc
+                                    \t1
+                                    alpha\t1
+                                    beta\t1
+                                    gamma\t1
+                                    """);
+                }
+                execute("INSERT INTO t_lin VALUES ('2025-01-01T05:00:00.000000Z', 'k1', 6.0, 'gamma')");
+                for (int i = 0, n = reuseFactories.size(); i < n; i++) {
+                    assertFactory(reuseFactories.getQuick(i))
+                            .withContext(sqlExecutionContext)
+                            .expectSize()
+                            .returns("""
+                                    f\tc
+                                    \t1
+                                    alpha\t1
+                                    beta\t1
+                                    gamma\t3
+                                    """);
+                }
+            } finally {
+                Misc.freeObjList(reuseFactories);
             }
         });
     }

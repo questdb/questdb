@@ -466,6 +466,8 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
         private static final int DISPATCH_PREV_CACHE_SLOT = 5;
         private static final int DISPATCH_PREV_SLOT = 3;
         private static final int DISPATCH_TIMESTAMP_FILL = 4;
+        private static final int SYMBOL_FILL_NONE = -1;
+        private static final int SYMBOL_FILL_SHIFT = SymbolTable.VALUE_NOT_FOUND;
 
         protected final SampleByFillGrid grid;
         // A gap row is the SAMPLE BY source's current row with the gap's timestamp.
@@ -623,7 +625,7 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
             }
             if (hasNonNullSymbolFill) {
                 this.resolvedSymbolFillKeys = new int[metadata.getColumnCount()];
-                Arrays.fill(this.resolvedSymbolFillKeys, SymbolTable.VALUE_NOT_FOUND);
+                Arrays.fill(this.resolvedSymbolFillKeys, SYMBOL_FILL_NONE);
             } else {
                 this.resolvedSymbolFillKeys = null;
             }
@@ -1020,7 +1022,7 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
                     final CharSequence fillValue = nonNullSymbolFillValue(col);
                     resolvedSymbolFillKeys[col] = fillValue != null
                             ? FillValueSymbolTable.resolveExistingKey(baseCursor.getSymbolTable(col), fillValue)
-                            : SymbolTable.VALUE_NOT_FOUND;
+                            : SYMBOL_FILL_NONE;
                 }
             }
             sampleBySource = isSampleBySource ? (SampleByFillSource) baseCursor : null;
@@ -1288,9 +1290,7 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
         }
 
         private boolean shouldShiftSymbol(int columnIndex) {
-            return resolvedSymbolFillKeys != null
-                    && resolvedSymbolFillKeys[columnIndex] < 0
-                    && nonNullSymbolFillValue(columnIndex) != null;
+            return resolvedSymbolFillKeys != null && resolvedSymbolFillKeys[columnIndex] == SYMBOL_FILL_SHIFT;
         }
 
         /**

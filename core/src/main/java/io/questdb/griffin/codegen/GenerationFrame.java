@@ -199,8 +199,12 @@ final class GenerationFrame implements Closeable, Mutable {
         schema.clearAndTrim();
         columnNames.clear();
         columnReferenceCounts.clearAndTrim(OutputSchema.MAX_RETAINED_CAPACITY);
-        projectionReferencePlans.clear();
-        projectionReferenceOffsets.clear();
+        if (projectionReferencePlans.size() > OutputSchema.MAX_RETAINED_CAPACITY) {
+            projectionReferencePlans.restoreInitialCapacity();
+        } else {
+            projectionReferencePlans.clear();
+        }
+        projectionReferenceOffsets.clearAndTrim(OutputSchema.MAX_RETAINED_CAPACITY);
         projectionReferenceCounts.clearAndTrim(OutputSchema.MAX_RETAINED_CAPACITY);
         failure = freePendingProducers(failure);
         placements.clear();
@@ -355,13 +359,19 @@ final class GenerationFrame implements Closeable, Mutable {
         return SqlCodeGenerator.closeAfter(factory, empty);
     }
 
-    int getProjectionReferenceCount(ProjectPlan project, int columnIndex) {
+    int getProjectionReferenceCount(int offset, ProjectPlan project, int columnIndex) {
+        return offset >= 0
+                ? projectionReferenceCounts.getQuick(offset + columnIndex)
+                : getReferenceCount(project.getOutput().getColumnId(columnIndex));
+    }
+
+    int getProjectionReferenceOffset(ProjectPlan project) {
         for (int i = 0, n = projectionReferencePlans.size(); i < n; i++) {
             if (projectionReferencePlans.getQuick(i) == project) {
-                return projectionReferenceCounts.getQuick(projectionReferenceOffsets.getQuick(i) + columnIndex);
+                return projectionReferenceOffsets.getQuick(i);
             }
         }
-        return getReferenceCount(project.getOutput().getColumnId(columnIndex));
+        return -1;
     }
 
     int getReferenceCount(int columnId) {
@@ -460,10 +470,12 @@ final class GenerationFrame implements Closeable, Mutable {
     }
 
     void recordProjectionReferenceCounts(ProjectPlan project) {
+        final OutputSchema output = project.getOutput();
+        final int count = output.getColumnCount();
         projectionReferencePlans.add(project);
         projectionReferenceOffsets.add(projectionReferenceCounts.size());
-        final OutputSchema output = project.getOutput();
-        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+        projectionReferenceCounts.checkCapacity(projectionReferenceCounts.size() + count);
+        for (int i = 0; i < count; i++) {
             projectionReferenceCounts.add(getReferenceCount(output.getColumnId(i)));
         }
     }

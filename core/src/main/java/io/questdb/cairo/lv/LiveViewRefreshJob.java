@@ -20713,8 +20713,9 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             instance.recordRefreshFailure(nowUs);
         }
         if (t instanceof CairoException ce && ce.isSchemaMismatch()) {
-            LOG.critical().$("live view query no longer fits its columns, invalidating [view=")
-                    .$(instance.getDefinition().getViewName())
+            LiveViewEvent.REFRESH_SCHEMA_MISMATCH.critical(LOG)
+                    .$("live view query no longer fits its columns, invalidating [view=")
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", error=").$safe(ce.getFlyweightMessage()).I$();
             return Chars.toString(ce.getFlyweightMessage());
         }

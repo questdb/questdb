@@ -199,6 +199,7 @@ final class ProjectionFactoryGenerator {
             }
             final UniqueColumnNames names = frame.columnNames;
             names.clear();
+            final int referenceOffset = frame.getProjectionReferenceOffset(project);
             for (int i = 0; i < count; i++) {
                 final BoundExpression expression = project.getExpressions().getQuick(i);
                 Function function;
@@ -222,7 +223,7 @@ final class ProjectionFactoryGenerator {
                             != project.getOutput().getColumnType(i)) {
                         throw new IllegalStateException("UPDATE assignment output type has changed");
                     }
-                    function = memoizeProjectionFunction(function, frame.getProjectionReferenceCount(project, i));
+                    function = memoizeProjectionFunction(function, frame.getProjectionReferenceCount(referenceOffset, project, i));
                 } catch (Throwable th) {
                     Misc.free(function, th);
                     throw th;
@@ -300,7 +301,9 @@ final class ProjectionFactoryGenerator {
                         addColumnReferences(frame, expression, frame.getReferenceCount(columnId));
                     }
                 }
-                frame.recordProjectionReferenceCounts(project);
+                if (LogicalPlans.isComputedProjection(project)) {
+                    frame.recordProjectionReferenceCounts(project);
+                }
             }
             case FilterPlan filter -> addColumnReferences(frame, filter.getPredicate(), 1);
             case SortPlan sort -> {
