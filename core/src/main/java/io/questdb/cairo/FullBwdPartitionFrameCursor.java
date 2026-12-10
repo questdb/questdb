@@ -49,6 +49,11 @@ public class FullBwdPartitionFrameCursor extends AbstractFullPartitionFrameCurso
 
     @Override
     public PartitionFrame next(long skipTarget) {
+        return next(skipTarget, false);
+    }
+
+    @Override
+    public PartitionFrame next(long skipTarget, boolean isParquetRowGroupFilterActive) {
         while (partitionIndex > -1) {
             final long hi = reader.getPartitionRowCountFromMetadata(partitionIndex);
             if (hi < 1 && !reader.getTxFile().getPartitionHasDelta(partitionIndex)) {
@@ -58,7 +63,9 @@ public class FullBwdPartitionFrameCursor extends AbstractFullPartitionFrameCurso
                 frame.partitionIndex = partitionIndex;
                 frame.rowLo = 0;
                 frame.rowHi = hi;
-                if (hi <= skipTarget && !reader.getTxFile().getPartitionHasDelta(partitionIndex)) {
+                if (hi <= skipTarget
+                        && !reader.getTxFile().getPartitionHasDelta(partitionIndex)
+                        && (!isParquetRowGroupFilterActive || !reader.getTxFile().isPartitionParquet(partitionIndex))) {
                     // Skip-only skeleton: drop any prior nextSlow()'s state view.
                     frame.format = PartitionFormat.NATIVE;
                     frame.parquetMetaDecoder = null;
