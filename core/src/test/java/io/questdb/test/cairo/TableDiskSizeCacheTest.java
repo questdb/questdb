@@ -473,14 +473,67 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             execute("DROP TABLE x");
 
             // 5. DROP active (last) partition mid-measurement: 2024-01-02 transitions from sealed to
-            // active between Lock 1 and Lock 2 and must be walked, never cached as sealed.
+            // active between Lock 1 and Lock 2 and must be walked, never stamped unchangedSince or
+            // cached as sealed while active.
             createThreeDayTable(false, false);
             engine.releaseAllWriters();
             settle("x");
-            measureWithActionAtSecondStat(ff, () -> exec("ALTER TABLE x DROP PARTITION LIST '2024-01-03'"));
-            Assert.assertEquals(1, ff.countWalks("2024-01-02"));
-            Assert.assertEquals(0, ff.countWalks("2024-01-01"));
-            Assert.assertEquals(2, cache.getPartitionCount(token("x")));
+            try (
+                    Path path = new Path();
+                    TxReader laggingPreDropTx = new TxReader(configuration.getFilesFacade());
+                    TableDiskSizeCache.DiskSizeScratch scratch = new TableDiskSizeCache.DiskSizeScratch()
+            ) {
+                TableUtils.setTxReaderPath(laggingPreDropTx, tableDir(path, "x"), ColumnType.TIMESTAMP, PartitionBy.DAY);
+                TableUtils.safeReadTxn(laggingPreDropTx, configuration.getMillisecondClock(), configuration.getSpinLockTimeout());
+
+                // Keep the TableWriter pooled after DROP PARTITION so 2024-01-02 stays open and
+                // pre-extended as the active partition.
+                ff.clearStats();
+                ff.clearWalks();
+                ff.onNthLastModified(2, () -> {
+                    exec("ALTER TABLE x DROP PARTITION LIST '2024-01-03'");
+                    try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine)) {
+                        assertDiskSize(engine, ctx, "x");
+                    }
+                    ff.clearWalks();
+                });
+                measureDiskSize("x");
+                ff.assertFired();
+                Assert.assertEquals(1, ff.countWalks("2024-01-02"));
+                Assert.assertEquals(0, ff.countWalks("2024-01-01"));
+                Assert.assertEquals(2, cache.getPartitionCount(token("x")));
+
+                // Advance past the racy window with zero fresh queries in between. A second
+                // pre-drop caller still sees 2024-01-02 as sealed in its snapshot, yet Lock 2
+                // must walk it without publishing its pre-extended active size.
+                advanceClock(WINDOW_MICROS);
+                ff.clearWalks();
+                final long activeExpectedSize = Files.getDirSize(tableDir(path, "x"));
+                final long stalledPreDropSize = cache.getDiskSize(
+                        token("x"),
+                        laggingPreDropTx,
+                        ColumnType.TIMESTAMP,
+                        PartitionBy.DAY,
+                        path,
+                        scratch,
+                        SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER
+                );
+                Assert.assertEquals(activeExpectedSize, stalledPreDropSize);
+                Assert.assertEquals(1, ff.countWalks("2024-01-02"));
+                Assert.assertEquals(0, ff.countWalks("2024-01-01"));
+
+                // Sealing 2024-01-02 via a newer partition truncates its pre-extended files in
+                // place. Two back-to-back post-sealing queries at the same clock must both walk
+                // 2024-01-02 and report its exact truncated size (no stale cache hit and no
+                // RACY_WINDOW_MILLIS bypass).
+                execute("INSERT INTO x VALUES ('2024-01-04T01:00:00.000000Z', 1, 'v')");
+                engine.releaseAllWriters();
+                assertWalks(ff, "2024-01-02");
+                assertWalks(ff, "2024-01-02");
+                advanceClock(WINDOW_MICROS);
+                assertWalks(ff, "2024-01-02");
+                assertWalks(ff);
+            }
         });
     }
 
@@ -834,6 +887,182 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             assertDiskSize("np");
             // the only partition is the last one
             Assert.assertEquals(1, ff.countWalks("default"));
+        });
+    }
+
+    @Test
+    public void testLaggingSnapshotDoesNotResetSettledPartition() throws Exception {
+        final CacheFilesFacade ff = new CacheFilesFacade();
+        assertMemoryLeak(ff, () -> {
+            final TableDiskSizeCache cache = engine.getTableDiskSizeCache();
+
+            // 1. In-place append on a non-WAL table advances txn and rowCount while keeping
+            // partitionNameTxn unchanged: a lagging snapshot must walk the mutated partition
+            // without overwriting or forgetting the newer settled cache state.
+            createThreeDayTable(false, false);
+            engine.releaseAllWriters();
+            settle("x");
+            try (
+                    Path path = new Path();
+                    TxReader laggingTx = new TxReader(configuration.getFilesFacade());
+                    TableDiskSizeCache.DiskSizeScratch scratch = new TableDiskSizeCache.DiskSizeScratch()
+            ) {
+                TableUtils.setTxReaderPath(laggingTx, tableDir(path, "x"), ColumnType.TIMESTAMP, PartitionBy.DAY);
+                TableUtils.safeReadTxn(laggingTx, configuration.getMillisecondClock(), configuration.getSpinLockTimeout());
+                final long oldTxn = laggingTx.getTxn();
+                final long oldRowCount = laggingTx.getPartitionSize(1);
+                Assert.assertEquals(-1L, laggingTx.getPartitionNameTxn(1));
+
+                execute("INSERT INTO x SELECT timestamp_sequence('2024-01-02T22:00:00.000000Z', 1_000_000L), x, 'abc' FROM long_sequence(50)");
+                engine.releaseAllWriters();
+                Assert.assertEquals(-1L, (long) readTxn("x", txReader -> txReader.getPartitionNameTxn(1)));
+                Assert.assertTrue(readTxn("x", TxReader::getTxn) > oldTxn);
+                Assert.assertTrue(readTxn("x", txReader -> txReader.getPartitionSize(1)) > oldRowCount);
+
+                final long settledSize = settle("x");
+                ff.clearWalks();
+                final long laggingSize = cache.getDiskSize(
+                        token("x"),
+                        laggingTx,
+                        ColumnType.TIMESTAMP,
+                        PartitionBy.DAY,
+                        path,
+                        scratch,
+                        SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER
+                );
+                Assert.assertEquals(settledSize, laggingSize);
+                Assert.assertEquals(1, ff.countWalks("2024-01-02"));
+                Assert.assertEquals(0, ff.countWalks("2024-01-01"));
+            }
+            assertWalks(ff);
+            execute("DROP TABLE x");
+
+            // 2. WAL UPDATE advances txn and partition versionWord while keeping partitionNameTxn
+            // unchanged: a lagging snapshot must walk the updated partition without resetting it.
+            createThreeDayTable(true, false);
+            engine.releaseAllWriters();
+            settle("x");
+            try (
+                    Path path = new Path();
+                    TxReader laggingTx = new TxReader(configuration.getFilesFacade());
+                    TableDiskSizeCache.DiskSizeScratch scratch = new TableDiskSizeCache.DiskSizeScratch()
+            ) {
+                TableUtils.setTxReaderPath(laggingTx, tableDir(path, "x"), ColumnType.TIMESTAMP, PartitionBy.DAY);
+                TableUtils.safeReadTxn(laggingTx, configuration.getMillisecondClock(), configuration.getSpinLockTimeout());
+                final long oldTxn = laggingTx.getTxn();
+                final long oldNameTxn = laggingTx.getPartitionNameTxn(1);
+                final long oldVersionWord = laggingTx.getPartitionVersionWord(1);
+
+                execute("UPDATE x SET v = v + 1 WHERE ts IN '2024-01-02'");
+                drainWalQueue();
+                engine.releaseAllWriters();
+                Assert.assertEquals(oldNameTxn, (long) readTxn("x", txReader -> txReader.getPartitionNameTxn(1)));
+                Assert.assertTrue(readTxn("x", TxReader::getTxn) > oldTxn);
+                Assert.assertNotEquals(oldVersionWord, (long) readTxn("x", txReader -> txReader.getPartitionVersionWord(1)));
+
+                final long settledSize = settle("x");
+                ff.clearWalks();
+                final long laggingSize = cache.getDiskSize(
+                        token("x"),
+                        laggingTx,
+                        ColumnType.TIMESTAMP,
+                        PartitionBy.DAY,
+                        path,
+                        scratch,
+                        SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER
+                );
+                Assert.assertEquals(settledSize, laggingSize);
+                Assert.assertEquals(1, ff.countWalks("2024-01-02"));
+                Assert.assertEquals(0, ff.countWalks("2024-01-01"));
+            }
+            assertWalks(ff);
+        });
+    }
+
+    @Test
+    public void testLaggingSnapshotIgnoresRewrittenPartitionNameTxn() throws Exception {
+        final CacheFilesFacade ff = new CacheFilesFacade();
+        assertMemoryLeak(ff, () -> {
+            final TableDiskSizeCache cache = engine.getTableDiskSizeCache();
+            createThreeDayTable(false, false);
+            engine.releaseAllWriters();
+            settle("x");
+
+            try (
+                    Path path = new Path();
+                    TxReader laggingTx = new TxReader(configuration.getFilesFacade());
+                    TableDiskSizeCache.DiskSizeScratch scratch = new TableDiskSizeCache.DiskSizeScratch()
+            ) {
+                TableUtils.setTxReaderPath(laggingTx, tableDir(path, "x"), ColumnType.TIMESTAMP, PartitionBy.DAY);
+                TableUtils.safeReadTxn(laggingTx, configuration.getMillisecondClock(), configuration.getSpinLockTimeout());
+                Assert.assertEquals(-1L, laggingTx.getPartitionNameTxn(1));
+                Assert.assertEquals(-1L, laggingTx.getPartitionNameTxn(2));
+
+                // 1. Same-index rewrite (O(1) hint path in resolveTxnIndex): CONVERT PARTITION
+                // keeps 2024-01-02 at index 1 with a new partitionNameTxn. The lagging snapshot
+                // must reject the hint mismatch and walk the rewritten dir without statting it.
+                execute("ALTER TABLE x CONVERT PARTITION TO PARQUET LIST '2024-01-02'");
+                engine.releaseAllWriters();
+                final long day2NameTxn = readTxn("x", txReader -> {
+                    Assert.assertEquals(3, txReader.getPartitionCount());
+                    return txReader.getPartitionNameTxn(1);
+                });
+                Assert.assertNotEquals(-1L, day2NameTxn);
+                final String rewrittenDay2Dir = "2024-01-02." + day2NameTxn;
+
+                final long settledAfterConvert = settle("x");
+                ff.clearStats();
+                ff.clearWalks();
+                final long laggingSize = cache.getDiskSize(
+                        token("x"),
+                        laggingTx,
+                        ColumnType.TIMESTAMP,
+                        PartitionBy.DAY,
+                        path,
+                        scratch,
+                        SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER
+                );
+                Assert.assertEquals(settledAfterConvert, laggingSize);
+                Assert.assertEquals(0, ff.countStats(rewrittenDay2Dir));
+                Assert.assertEquals(1, ff.countWalks(rewrittenDay2Dir));
+                Assert.assertEquals(0, ff.countWalks("2024-01-01"));
+                assertWalks(ff);
+
+                // 2. Shifted-index rewrite (binary-search fallback in resolveTxnIndex): dropping
+                // 2024-01-01 shifts 2024-01-02 and 2024-01-03 to indexes 0 and 1, while 2024-01-03
+                // was lastTxnIndex (2) in laggingTx. The fallback must reject both nameTxn
+                // mismatches, skip stats, and never forget the settled rewritten partitions.
+                execute("ALTER TABLE x DROP PARTITION LIST '2024-01-01'");
+                execute("INSERT INTO x VALUES ('2024-01-04T01:00:00.000000Z', 1, 'v')");
+                execute("ALTER TABLE x CONVERT PARTITION TO PARQUET LIST '2024-01-03'");
+                engine.releaseAllWriters();
+                final long day3NameTxn = readTxn("x", txReader -> {
+                    Assert.assertEquals(3, txReader.getPartitionCount());
+                    Assert.assertEquals(day2NameTxn, txReader.getPartitionNameTxn(0));
+                    return txReader.getPartitionNameTxn(1);
+                });
+                Assert.assertNotEquals(-1L, day3NameTxn);
+                final String rewrittenDay3Dir = "2024-01-03." + day3NameTxn;
+
+                final long settledAfterShift = settle("x");
+                ff.clearStats();
+                ff.clearWalks();
+                final long shiftedLaggingSize = cache.getDiskSize(
+                        token("x"),
+                        laggingTx,
+                        ColumnType.TIMESTAMP,
+                        PartitionBy.DAY,
+                        path,
+                        scratch,
+                        SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER
+                );
+                Assert.assertEquals(settledAfterShift, shiftedLaggingSize);
+                Assert.assertEquals(0, ff.countStats(rewrittenDay2Dir));
+                Assert.assertEquals(0, ff.countStats(rewrittenDay3Dir));
+                Assert.assertEquals(1, ff.countWalks(rewrittenDay2Dir));
+                Assert.assertEquals(1, ff.countWalks(rewrittenDay3Dir));
+                assertWalks(ff);
+            }
         });
     }
 

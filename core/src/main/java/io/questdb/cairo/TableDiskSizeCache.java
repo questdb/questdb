@@ -384,7 +384,7 @@ public class TableDiskSizeCache {
         private long dirMtime;
         private long dirRevision;
         private long epoch;
-        private boolean evicted;
+        private boolean isEvicted;
         private long lastTxn = UNSET;
         // written by a call after its walk, without the lock
         private volatile PublishedSize publishedSize;
@@ -400,7 +400,7 @@ public class TableDiskSizeCache {
         }
 
         private void evict() {
-            evicted = true;
+            isEvicted = true;
             forget();
         }
 
@@ -622,7 +622,7 @@ public class TableDiskSizeCache {
                 final PartitionEntry partition = sealedPartitions.getQuick(i);
                 final long size = isTableReplaced
                         || isOldSchema
-                        || partition.evicted
+                        || partition.isEvicted
                         || partition.partitionTimestamp == lastPartitionTimestamp
                         ? WALK
                         : measurePartition(
