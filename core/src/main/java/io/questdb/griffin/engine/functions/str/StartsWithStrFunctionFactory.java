@@ -83,10 +83,5 @@ public class StartsWithStrFunctionFactory implements FunctionFactory {
         public Function getRight() {
             return prefixFunc;
         }
-
-        @Override
-        public boolean isInfallible() {
-            return Function.isInfallibleTextArg(strFunc) && Function.isInfallibleTextArg(prefixFunc);
-        }
     }
 }

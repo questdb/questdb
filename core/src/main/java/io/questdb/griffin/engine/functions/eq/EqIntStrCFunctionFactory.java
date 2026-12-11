@@ -25,7 +25,6 @@
 package io.questdb.griffin.engine.functions.eq;
 
 import io.questdb.cairo.CairoConfiguration;
-import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
@@ -82,11 +81,6 @@ public class EqIntStrCFunctionFactory implements FunctionFactory {
         @Override
         public boolean getBool(Record rec) {
             return negated != (left.getInt(rec) == right);
-        }
-
-        @Override
-        public boolean isInfallible() {
-            return Function.isInfallibleArg(left, ColumnType.INT);
         }
 
         @Override

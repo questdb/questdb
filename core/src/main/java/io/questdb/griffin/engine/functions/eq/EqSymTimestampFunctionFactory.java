@@ -112,11 +112,6 @@ public class EqSymTimestampFunctionFactory implements FunctionFactory {
             long timestamp = right.getTimestamp(rec);
             return negated == (timestamp != symbolConstant);
         }
-
-        @Override
-        public boolean isInfallible() {
-            return Function.isInfallibleArg(right, ColumnType.TIMESTAMP);
-        }
     }
 
     private static class VarSymbolConstTimestampFunction extends AbstractEqBinaryFunction {

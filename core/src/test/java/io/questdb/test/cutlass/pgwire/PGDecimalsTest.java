@@ -367,43 +367,6 @@ public class PGDecimalsTest extends BasePGTest {
     }
 
     @Test
-    public void testGuardedDecimalCastPreparedTwice() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
-            try (Statement statement = connection.createStatement()) {
-                statement.executeUpdate("CREATE TABLE t (id INT, n VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-                statement.executeUpdate(
-                        """
-                                INSERT INTO t VALUES
-                                    (1, '12.50', '2024-01-01T00:00:00.000000Z'),
-                                    (2, '', '2024-01-01T01:00:00.000000Z'),
-                                    (3, '3', '2024-01-01T02:00:00.000000Z'),
-                                    (4, 'abc', '2024-01-01T03:00:00.000000Z')
-                                """
-                );
-            }
-            drainWalQueue();
-            // The regex guards the cast, which fails on '' and 'abc'. Written order evaluates the
-            // regex first, so the cast never meets those values.
-            try (PreparedStatement statement = connection.prepareStatement("SELECT id FROM t WHERE n ~ ? AND n::DECIMAL(10, 2) > ?")) {
-                statement.setString(1, "^[0-9]+([.][0-9]+)?$");
-                statement.setBigDecimal(2, new BigDecimal("5"));
-                sink.clear();
-                try (ResultSet rs = statement.executeQuery()) {
-                    // 12.50 > 5; 3 is not.
-                    assertResultSet("id[INTEGER]\n1\n", sink, rs);
-                }
-                statement.setString(1, "^[0-9]+$");
-                statement.setBigDecimal(2, new BigDecimal("2.5"));
-                sink.clear();
-                try (ResultSet rs = statement.executeQuery()) {
-                    // '12.50' does not match ^[0-9]+$; 3 > 2.5.
-                    assertResultSet("id[INTEGER]\n3\n", sink, rs);
-                }
-            }
-        });
-    }
-
-    @Test
     public void testDecimalBind() throws Exception {
         assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
             try (Statement statement = connection.createStatement()) {

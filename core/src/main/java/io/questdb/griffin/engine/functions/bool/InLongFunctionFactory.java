@@ -237,11 +237,6 @@ public class InLongFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public boolean isInfallible() {
-            return Function.isInfallibleArg(tsFunc, ColumnType.LONG);
-        }
-
-        @Override
         public void toPlan(PlanSink sink) {
             sink.val(tsFunc);
             if (negated) {
@@ -293,12 +288,6 @@ public class InLongFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public boolean isInfallible() {
-            // init() reads the IN list; getBool() reads the key alone.
-            return Function.isInfallibleArg(keyFunc, ColumnType.LONG);
-        }
-
-        @Override
         public void toPlan(PlanSink sink) {
             sink.val(keyFunc);
             if (negated) {
@@ -325,11 +314,6 @@ public class InLongFunctionFactory implements FunctionFactory {
         @Override
         public boolean getBool(Record rec) {
             return negated != (longFunc.getLong(rec) == inVal);
-        }
-
-        @Override
-        public boolean isInfallible() {
-            return Function.isInfallibleArg(longFunc, ColumnType.LONG);
         }
 
         @Override
@@ -363,11 +347,6 @@ public class InLongFunctionFactory implements FunctionFactory {
             // Read the key once: both elements compare against it at the same width.
             final long val = longFunc.getLong(rec);
             return negated != (val == inVal0 || val == inVal1);
-        }
-
-        @Override
-        public boolean isInfallible() {
-            return Function.isInfallibleArg(longFunc, ColumnType.LONG);
         }
 
         @Override

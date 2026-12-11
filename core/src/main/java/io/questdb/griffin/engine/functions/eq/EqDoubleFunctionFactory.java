@@ -134,12 +134,6 @@ public class EqDoubleFunctionFactory implements FunctionFactory {
             final double r = right.getDouble(rec);
             return negated != Numbers.equals(l, r);
         }
-
-        @Override
-        public boolean isInfallible() {
-            return Function.isInfallibleArg(left, ColumnType.DOUBLE)
-                    && Function.isInfallibleArg(right, ColumnType.DOUBLE);
-        }
     }
 
     protected static class FuncDateIsNaN extends AbstractIsNaNFunction {
@@ -162,11 +156,6 @@ public class EqDoubleFunctionFactory implements FunctionFactory {
         public boolean getBool(Record rec) {
             return negated != (Numbers.isNull(arg.getDouble(rec)));
         }
-
-        @Override
-        public boolean isInfallible() {
-            return Function.isInfallibleArg(arg, ColumnType.DOUBLE);
-        }
     }
 
     protected static class FuncFloatIsNaN extends AbstractIsNaNFunction {
@@ -177,11 +166,6 @@ public class EqDoubleFunctionFactory implements FunctionFactory {
         @Override
         public boolean getBool(Record rec) {
             return negated != (Numbers.isNull(arg.getFloat(rec)));
-        }
-
-        @Override
-        public boolean isInfallible() {
-            return Function.isInfallibleArg(arg, ColumnType.FLOAT);
         }
     }
 

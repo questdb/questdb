@@ -143,11 +143,7 @@ import java.util.regex.Pattern;
  *       sets query: the UNION ALL of one plain GROUP BY per grouping set. The axis compares only
  *       when both queries run: the rewrite exists to check the rows grouping sets return, not
  *       which queries they accept. Catches wrong subtotals, a lost or duplicated grouping set and
- *       a wrong GROUPING_ID, which every other axis would reproduce on both of its sides.
- *       {@code GuardedFilterClause} writes one for every guarded filter: the same query with each
- *       guarded pair spelled as a CASE. Neither of the two can fail, so for that shape the axis
- *       fails a query that fails where its rewrite runs. Catches a filter that runs a condition
- *       ahead of the guard written before it, which fails the same way on every other axis.</li>
+ *       a wrong GROUPING_ID, which every other axis would reproduce on both of its sides.</li>
  *   <li>the spelling axis runs a query's {@link GeneratedQuery#spellingSql()}, the same query
  *       with {@code CASE WHEN x = 1}, {@code extract('day', ts)} and {@code ::TYPE} in place of
  *       {@code CASE x WHEN 1}, {@code extract(day FROM ts)} and {@code cast(x AS TYPE)}, on the
@@ -276,8 +272,6 @@ public class QueryRunner {
     private final TextPlanSink planSink = new TextPlanSink();
     private final boolean primaryHasAnyParquet;
     private final Pattern[] primaryPatterns;
-    // Guarded filter queries whose CASE spelling and pivot both ran, a part of referenceAxisRuns.
-    private int guardedReferenceAxisRuns;
     // Comparisons the reference axis ran, i.e. queries whose rewrite and pivot both ran.
     private int referenceAxisRuns;
     // Comparisons the spelling axis ran in which both spellings ran.
@@ -417,13 +411,6 @@ public class QueryRunner {
      */
     public int getMapPageAxisRuns() {
         return mapPageAxisRuns;
-    }
-
-    /**
-     * Guarded filter queries the reference axis compared with their CASE spelling.
-     */
-    public int getGuardedReferenceAxisRuns() {
-        return guardedReferenceAxisRuns;
     }
 
     /**
@@ -2306,21 +2293,10 @@ public class QueryRunner {
         executionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
         Outcome reference = runOnce(query.referenceSql(), rowsG, primaryHasAnyParquet, query.deterministic());
         try {
-            final boolean isGuardedFilter = query.shape() == QueryShape.GUARDED_FILTER;
-            if (isGuardedFilter && bJ.failure != null && reference.failure == null) {
-                // The guard runs before the condition it guards, so the query fails nowhere its CASE
-                // spelling runs; a runtime error here is a filter that ran the condition first.
-                return Result.failed(query.sql(), new AssertionError(
-                        "guarded filter failed where its CASE spelling ran: " + bJ.exceptionClass + ": "
-                                + bJ.exceptionMessage + ", CASE spelling: " + query.referenceSql()));
-            }
             if (bJ.failure != null || reference.failure != null) {
                 return null;
             }
             referenceAxisRuns++;
-            if (isGuardedFilter) {
-                guardedReferenceAxisRuns++;
-            }
             return reconcilePair(
                     query.sql(),
                     bJ,
@@ -2328,9 +2304,9 @@ public class QueryRunner {
                     rowsB,
                     rowsG,
                     query.deterministic(),
-                    isGuardedFilter ? "guarded filter reference divergence" : "grouping sets reference divergence",
-                    isGuardedFilter ? "guarded filter" : "grouping sets",
-                    isGuardedFilter ? "case spelling " : "union all    "
+                    "grouping sets reference divergence",
+                    "grouping sets",
+                    "union all    "
             );
         } finally {
             rowsG.clear();

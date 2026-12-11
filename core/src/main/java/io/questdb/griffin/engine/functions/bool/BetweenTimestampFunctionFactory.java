@@ -127,12 +127,6 @@ public class BetweenTimestampFunctionFactory implements FunctionFactory {
 
             return Math.min(fromTs, toTs) <= value && value <= Math.max(fromTs, toTs);
         }
-
-        @Override
-        public boolean isInfallible() {
-            // Converts a bound per row, which can overflow.
-            return false;
-        }
     }
 
     private static class ConstFunc extends BooleanFunction implements UnaryFunction {
@@ -157,11 +151,6 @@ public class BetweenTimestampFunctionFactory implements FunctionFactory {
             if (timestamp == Numbers.LONG_NULL) return false;
 
             return from <= timestamp && timestamp <= to;
-        }
-
-        @Override
-        public boolean isInfallible() {
-            return Function.isInfallibleArg(left, ColumnType.TIMESTAMP);
         }
 
         @Override
@@ -193,12 +182,6 @@ public class BetweenTimestampFunctionFactory implements FunctionFactory {
 
             return Math.min(fromTs, toTs) <= value && value <= Math.max(fromTs, toTs);
         }
-
-        @Override
-        public boolean isInfallible() {
-            // Converts a bound per row, which can overflow.
-            return false;
-        }
     }
 
     private static class RightConvertFunction extends VarBetweenFunction {
@@ -223,12 +206,6 @@ public class BetweenTimestampFunctionFactory implements FunctionFactory {
             }
 
             return Math.min(fromTs, toTs) <= value && value <= Math.max(fromTs, toTs);
-        }
-
-        @Override
-        public boolean isInfallible() {
-            // Converts a bound per row, which can overflow.
-            return false;
         }
     }
 
@@ -282,13 +259,6 @@ public class BetweenTimestampFunctionFactory implements FunctionFactory {
         @Override
         public Function getRight() {
             return to;
-        }
-
-        @Override
-        public boolean isInfallible() {
-            return Function.isInfallibleArg(arg, ColumnType.TIMESTAMP)
-                    && Function.isInfallibleArg(from, ColumnType.TIMESTAMP)
-                    && Function.isInfallibleArg(to, ColumnType.TIMESTAMP);
         }
 
         @Override

@@ -248,7 +248,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                           functions: [name,age,address,ts,dateadd('m',-1,ts1),dateadd('m',1,ts1)]
                             SelectedRecord
                                 Nested Loop Left Join
-                                  filter: (a.ts>=dateadd('m',-1,b2.ts) and b.age=10)
+                                  filter: (b.age=10 and a.ts>=dateadd('m',-1,b2.ts))
                                     Nested Loop Left Join
                                       filter: (a.ts>=dateadd('m',-1,b.ts) and dateadd('m',1,b.ts)>=a.ts)
                                         PageFrame

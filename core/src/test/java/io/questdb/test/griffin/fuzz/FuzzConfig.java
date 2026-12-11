@@ -44,7 +44,6 @@ public final class FuzzConfig {
     public static final String FAULT_PARALLEL_PROP = "questdb.fuzz.fault.parallel";
     public static final String FAULT_PCT_PROP = "questdb.fuzz.fault.pct";
     public static final String GROUPING_SETS_PROP = "questdb.fuzz.groupingsets";
-    public static final String GUARDED_FILTER_PROP = "questdb.fuzz.guardedfilter";
     public static final String HASH_JOIN_BUILD_PROP = "questdb.fuzz.hashjoin.build";
     public static final String HASH_JOIN_PAYLOAD_PROP = "questdb.fuzz.hashjoin.payload";
     public static final String HASH_JOIN_PROP = "questdb.fuzz.hashjoin";
@@ -90,7 +89,6 @@ public final class FuzzConfig {
     private final boolean isDiffStreamEnabled;
     private final boolean isFaultInjectionEnabled;
     private final boolean isGroupingSetsEnabled;
-    private final boolean isGuardedFilterEnabled;
     private final boolean isHashJoinEnabled;
     private final boolean isHorizonJoinEnabled;
     private final boolean isLatestOnEnabled;
@@ -185,10 +183,6 @@ public final class FuzzConfig {
         // QueryGenerator), and QueryRunner checks each against its UNION ALL rewrite. On by
         // default; pass -Dquestdb.fuzz.groupingsets=false to drop them.
         this.isGroupingSetsEnabled = Boolean.parseBoolean(System.getProperty(GROUPING_SETS_PROP, "true"));
-        // Filters that guard a condition which fails on the rows the guard rejects carve a band out
-        // of the SIMPLE range (see QueryGenerator), and QueryRunner checks each against its CASE
-        // spelling. On by default; pass -Dquestdb.fuzz.guardedfilter=false to drop them.
-        this.isGuardedFilterEnabled = Boolean.parseBoolean(System.getProperty(GUARDED_FILTER_PROP, "true"));
         // The fuzz tables share one row count, so the default rule copies a build's payload unless
         // a probe interval leaves the probe under half the build. Pass
         // -Dquestdb.fuzz.hashjoin.payload=row_ids or =copied to force every fused query onto one
@@ -288,10 +282,6 @@ public final class FuzzConfig {
 
     public boolean isGroupingSetsEnabled() {
         return isGroupingSetsEnabled;
-    }
-
-    public boolean isGuardedFilterEnabled() {
-        return isGuardedFilterEnabled;
     }
 
     public boolean isHashJoinEnabled() {

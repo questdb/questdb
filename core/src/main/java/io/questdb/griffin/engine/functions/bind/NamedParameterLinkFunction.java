@@ -269,15 +269,6 @@ public class NamedParameterLinkFunction implements Function {
         base.init(symbolTableSource, executionContext);
     }
 
-    /**
-     * The link returns the value of its bind variable, which the bind variable service converts to
-     * the variable's type when the value is set, before the query runs.
-     */
-    @Override
-    public boolean isInfallible() {
-        return true;
-    }
-
     @Override
     public boolean isNonDeterministic() {
         return true;

@@ -275,12 +275,6 @@ public abstract class AbstractLikeSymbolFunctionFactory extends AbstractLikeStrF
         }
 
         @Override
-        public boolean isInfallible() {
-            // init() matches the bound pattern against the dictionary; getBool() reads the key alone.
-            return Function.isInfallibleTextArg(value);
-        }
-
-        @Override
         public boolean isThreadSafe() {
             return value.isThreadSafe();
         }
@@ -356,11 +350,6 @@ public abstract class AbstractLikeSymbolFunctionFactory extends AbstractLikeStrF
         }
 
         @Override
-        public boolean isInfallible() {
-            return Function.isInfallibleTextArg(value);
-        }
-
-        @Override
         public boolean isThreadSafe() {
             return false;
         }
@@ -433,11 +422,6 @@ public abstract class AbstractLikeSymbolFunctionFactory extends AbstractLikeStrF
         }
 
         @Override
-        public boolean isInfallible() {
-            return Function.isInfallibleTextArg(value);
-        }
-
-        @Override
         public boolean isThreadSafe() {
             return false;
         }
@@ -506,11 +490,6 @@ public abstract class AbstractLikeSymbolFunctionFactory extends AbstractLikeStrF
                 }
             }
             symbolKeys.build();
-        }
-
-        @Override
-        public boolean isInfallible() {
-            return Function.isInfallibleTextArg(value);
         }
 
         @Override
@@ -586,11 +565,6 @@ public abstract class AbstractLikeSymbolFunctionFactory extends AbstractLikeStrF
         }
 
         @Override
-        public boolean isInfallible() {
-            return Function.isInfallibleTextArg(value);
-        }
-
-        @Override
         public boolean isThreadSafe() {
             return false;
         }
@@ -662,11 +636,6 @@ public abstract class AbstractLikeSymbolFunctionFactory extends AbstractLikeStrF
         }
 
         @Override
-        public boolean isInfallible() {
-            return Function.isInfallibleTextArg(value);
-        }
-
-        @Override
         public boolean isThreadSafe() {
             return false;
         }
@@ -728,11 +697,6 @@ public abstract class AbstractLikeSymbolFunctionFactory extends AbstractLikeStrF
             this.stateShared = false;
             extractSymbolKeys(value, symbolKeys, matcher);
             symbolKeys.build();
-        }
-
-        @Override
-        public boolean isInfallible() {
-            return Function.isInfallibleTextArg(value);
         }
 
         @Override
@@ -808,11 +772,6 @@ public abstract class AbstractLikeSymbolFunctionFactory extends AbstractLikeStrF
                 }
             }
             symbolKeys.build();
-        }
-
-        @Override
-        public boolean isInfallible() {
-            return Function.isInfallibleTextArg(value);
         }
 
         @Override

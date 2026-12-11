@@ -336,9 +336,7 @@ public final class QueryFuzzDriver {
         LOG.info().$("fuzz map page axis: ").$(runner.getMapPageAxisRuns()).$(" comparisons").$();
         LOG.info().$("fuzz stream axis: ").$(runner.getStreamAxisRuns()).$(" comparisons against the hash GROUP BY").$();
         LOG.info().$("fuzz reference axis: ").$(runner.getReferenceAxisRuns()).$(" comparisons across ")
-                .$(generatedByShape[QueryShape.GROUPING_SETS.ordinal()]).$(" grouping sets queries and ")
-                .$(generatedByShape[QueryShape.GUARDED_FILTER.ordinal()]).$(" guarded filter queries, ")
-                .$(runner.getGuardedReferenceAxisRuns()).$(" of them guarded filters")
+                .$(generatedByShape[QueryShape.GROUPING_SETS.ordinal()]).$(" grouping sets queries")
                 .$();
 
         if (failures.size() > 0) {
@@ -441,16 +439,6 @@ public final class QueryFuzzDriver {
                     "the reference axis compared none of the " + groupingSetsGenerated
                             + " grouping sets queries; the UNION ALL rewrite looks out of step with the engine",
                     runner.getReferenceAxisRuns() > 0
-            );
-        }
-        // The same for the guarded filters: a CASE spelling that stopped compiling would leave every
-        // guarded filter unchecked against it.
-        final int guardedFilterGenerated = generatedByShape[QueryShape.GUARDED_FILTER.ordinal()];
-        if (guardedFilterGenerated >= MIN_SHAPE_QUERIES_FOR_ACCEPT_FLOOR) {
-            Assert.assertTrue(
-                    "the reference axis compared none of the " + guardedFilterGenerated
-                            + " guarded filter queries; the CASE spelling looks out of step with the engine",
-                    runner.getGuardedReferenceAxisRuns() > 0
             );
         }
         // Guard the spelling axis the same way: a plain spelling that stopped compiling would
@@ -572,9 +560,6 @@ public final class QueryFuzzDriver {
             case GROUPING_SETS -> config.isGroupingSetsEnabled()
                     ? null
                     : "-D" + FuzzConfig.GROUPING_SETS_PROP + "=false";
-            case GUARDED_FILTER -> config.isGuardedFilterEnabled()
-                    ? null
-                    : "-D" + FuzzConfig.GUARDED_FILTER_PROP + "=false";
             case HASH_JOIN_GROUP_BY -> config.isHashJoinEnabled()
                     ? describeMissingJoinTables(tables)
                     : "-D" + FuzzConfig.HASH_JOIN_PROP + "=false";

@@ -63,16 +63,6 @@ public interface ColumnFunction extends Function {
         return false;
     }
 
-    /**
-     * A column of a page-frame record holds a stored value, which its getter returns: page frames
-     * convert lazily with quiet parsers, and join records, copied rows and the NULL rows of outer
-     * joins return stored or NULL values.
-     */
-    @Override
-    default boolean isInfallible() {
-        return true;
-    }
-
     @Override
     default void toPlan(PlanSink sink) {
         sink.putColumnName(getColumnIndex());

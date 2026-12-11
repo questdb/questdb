@@ -180,11 +180,6 @@ public class InDoubleFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public boolean isInfallible() {
-            return Function.isInfallibleArg(func, ColumnType.DOUBLE);
-        }
-
-        @Override
         public void toPlan(PlanSink sink) {
             sink.val(func);
             if (negated) {

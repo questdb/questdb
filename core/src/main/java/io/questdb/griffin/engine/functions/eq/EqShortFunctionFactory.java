@@ -25,7 +25,6 @@
 package io.questdb.griffin.engine.functions.eq;
 
 import io.questdb.cairo.CairoConfiguration;
-import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
@@ -63,12 +62,6 @@ public class EqShortFunctionFactory implements FunctionFactory {
         @Override
         public boolean getBool(Record rec) {
             return negated != (left.getShort(rec) == right.getShort(rec));
-        }
-
-        @Override
-        public boolean isInfallible() {
-            return Function.isInfallibleArg(left, ColumnType.SHORT)
-                    && Function.isInfallibleArg(right, ColumnType.SHORT);
         }
     }
 }

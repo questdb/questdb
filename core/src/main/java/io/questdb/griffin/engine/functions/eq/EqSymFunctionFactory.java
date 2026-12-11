@@ -153,11 +153,6 @@ public class EqSymFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public boolean isInfallible() {
-            return Function.isInfallibleTextArg(left) && Function.isInfallibleTextArg(right);
-        }
-
-        @Override
         public boolean isThreadSafe() {
             return false;
         }

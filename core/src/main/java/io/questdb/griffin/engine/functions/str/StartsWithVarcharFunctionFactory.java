@@ -107,11 +107,6 @@ public class StartsWithVarcharFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public boolean isInfallible() {
-            return Function.isInfallibleTextArg(value);
-        }
-
-        @Override
         public void toPlan(PlanSink sink) {
             sink.val(NAME).val('(');
             sink.val(value).val(", ");
@@ -156,11 +151,6 @@ public class StartsWithVarcharFunctionFactory implements FunctionFactory {
         @Override
         public Function getRight() {
             return startsWith;
-        }
-
-        @Override
-        public boolean isInfallible() {
-            return Function.isInfallibleTextArg(value) && Function.isInfallibleTextArg(startsWith);
         }
 
         @Override

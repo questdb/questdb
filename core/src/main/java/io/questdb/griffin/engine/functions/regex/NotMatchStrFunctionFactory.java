@@ -101,11 +101,6 @@ public class NotMatchStrFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public boolean isInfallible() {
-            return Function.isInfallibleTextArg(arg);
-        }
-
-        @Override
         public boolean isThreadSafe() {
             return false;
         }

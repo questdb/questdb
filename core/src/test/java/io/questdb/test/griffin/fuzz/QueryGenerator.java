@@ -28,7 +28,6 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.test.griffin.fuzz.clauses.GroupByClause;
 import io.questdb.test.griffin.fuzz.clauses.GroupingSetsClause;
-import io.questdb.test.griffin.fuzz.clauses.GuardedFilterClause;
 import io.questdb.test.griffin.fuzz.clauses.HashJoinGroupByClause;
 import io.questdb.test.griffin.fuzz.clauses.HorizonJoinClause;
 import io.questdb.test.griffin.fuzz.clauses.LatestOnClause;
@@ -64,11 +63,7 @@ import io.questdb.test.griffin.fuzz.expr.BindContext;
  * disabling it gives the band back to GROUP BY without an extra rnd draw. When
  * grouping sets fuzzing is enabled ({@code groupingSetsEnabled}, on by default),
  * ROLLUP, CUBE and GROUPING SETS queries take the band [60, 65) of the GROUP BY
- * range in the same way. When guarded filter fuzzing is enabled
- * ({@link FuzzConfig#isGuardedFilterEnabled()}, on by default), filters that guard
- * a condition which fails on the rows the guard rejects take the band [74, 78) of
- * the SIMPLE range, before the source is picked, so disabling it draws nothing
- * extra.
+ * range in the same way.
  * <p>
  * For non-join shapes the {@link FuzzSource} is usually a direct
  * reference to a real table, but occasionally wrapped in a subquery or
@@ -134,14 +129,6 @@ public final class QueryGenerator {
         if (hashJoinEnabled && pick >= 65 && pick < 70 && tables.size() >= 2) {
             FuzzTable other = pickOtherTable(rnd, tables, t);
             return HashJoinGroupByClause.generate(rnd, t, other, ctx, injectFaultFn, config).withShape(QueryShape.HASH_JOIN_GROUP_BY);
-        }
-
-        // Guarded filters: the band [74, 78) of the SIMPLE range, on real tables, which hold the
-        // texts the guards admit and reject. A function fault needs a clause that emits
-        // test_fault(), so it falls through to the shapes below.
-        if (config.isGuardedFilterEnabled() && !injectFaultFn && pick >= 74 && pick < 78) {
-            final FuzzTable other = tables.size() >= 2 ? pickOtherTable(rnd, tables, t) : t;
-            return GuardedFilterClause.generate(rnd, t, other).withShape(QueryShape.GUARDED_FILTER);
         }
 
         FuzzSource source = pickSource(rnd, t);

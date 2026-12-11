@@ -122,14 +122,12 @@ public final class HashJoinGroupByFunctions implements Closeable, SymbolTableSou
                 workerKeyFunctions = workers.getKeyFunctions();
             }
             if (metadata.getPostJoinFilter() != null) {
-                // The filter reads rows of the probe's and the build's page frames: the candidate
-                // admits framed inputs only.
-                filter = generator.compileBooleanFilter(metadata.getPostJoinFilter(), joined, executionContext, true);
+                filter = generator.compileBooleanFilter(metadata.getPostJoinFilter(), joined, executionContext);
                 if (!filter.supportsParallelism() || !filter.isStableWithinExecution()) {
                     throw SqlException.$(0, "unsupported fused hash join post-join filter");
                 }
                 workerFilters = generator.compileWorkerFiltersConditionally(executionContext,
-                        filter, workerCount, metadata.getPostJoinFilter(), joined, true);
+                        filter, workerCount, metadata.getPostJoinFilter(), joined);
             }
             final boolean isKeyed = isKeyed();
             // A null class requests LoopingRecordSink, which getInstance() builds, so branch on isKeyed only.

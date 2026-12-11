@@ -302,11 +302,6 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public boolean isInfallible() {
-            return Function.isInfallibleArg(left, ColumnType.TIMESTAMP);
-        }
-
-        @Override
         public void toPlan(PlanSink sink) {
             sink.val(left);
             if (negated) {
@@ -394,11 +389,6 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
         public boolean getBool(Record rec) {
             long ts = tsFunc.getTimestamp(rec);
             return negated != inList.binarySearch(ts, Vect.BIN_SEARCH_SCAN_UP) >= 0;
-        }
-
-        @Override
-        public boolean isInfallible() {
-            return Function.isInfallibleArg(tsFunc, ColumnType.TIMESTAMP);
         }
 
         @Override

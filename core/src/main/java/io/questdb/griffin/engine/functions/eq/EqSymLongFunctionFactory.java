@@ -178,11 +178,6 @@ public class EqSymLongFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public boolean isInfallible() {
-            return Function.isInfallibleArg(longFn, ColumnType.LONG);
-        }
-
-        @Override
         public void toPlan(PlanSink sink) {
             sink.val(longFn);
             if (negated) {

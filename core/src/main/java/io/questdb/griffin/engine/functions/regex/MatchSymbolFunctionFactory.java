@@ -192,11 +192,6 @@ public class MatchSymbolFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public boolean isInfallible() {
-            return Function.isInfallibleTextArg(symbolFun);
-        }
-
-        @Override
         public boolean isThreadSafe() {
             return false;
         }
@@ -315,12 +310,6 @@ public class MatchSymbolFunctionFactory implements FunctionFactory {
         @Override
         public boolean isConstant() {
             return false;
-        }
-
-        @Override
-        public boolean isInfallible() {
-            // init() matches the bound pattern against the dictionary; getBool() reads the key alone.
-            return Function.isInfallibleTextArg(symbolFun);
         }
 
         @Override

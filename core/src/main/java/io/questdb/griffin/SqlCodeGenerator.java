@@ -832,23 +832,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         CairoException.rethrowCleanupFailure(failure);
     }
 
-    /**
-     * Compiles a filter expression into a BOOLEAN function. With {@code isReorderable}, AND and OR
-     * chains run their conditions in cost order where that cannot raise an error (see
-     * {@link BooleanFilterReorderer}); the caller sets it only when every record the filter reads
-     * holds stored values, see {@code isPageFrameRecordSource()}. Without it the filter evaluates its
-     * conditions in the order they are written.
-     */
     @NotNull
     public Function compileBooleanFilter(
             ExpressionNode expr,
             RecordMetadata metadata,
-            SqlExecutionContext executionContext,
-            boolean isReorderable
+            SqlExecutionContext executionContext
     ) throws SqlException {
         final Function filter = functionParser.parseFunction(expr, metadata, executionContext);
         if (isBoolean(filter.getType())) {
-            return isReorderable ? BooleanFilterReorderer.reorder(filter) : filter;
+            return BooleanFilterReorderer.reorder(filter);
         }
         // a scalar boolean sub-query used directly as a predicate evaluates once per execution
         final Function coerced = BooleanSubQueryFunction.maybeWrap(filter, expr.position);
@@ -863,15 +855,14 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     public Function compileJoinFilter(
             ExpressionNode expr,
             RecordMetadata metadata,
-            SqlExecutionContext executionContext,
-            boolean isReorderable
+            SqlExecutionContext executionContext
     ) throws SqlException {
         // Caller owns metadata cleanup. Every call site in generateJoins
         // has an outer catch that frees the relevant join metadata (or the
         // master factory whose metadata it is), so freeing it here would
         // either double-free a JoinRecordMetadata or close a master
         // factory's still-in-use metadata.
-        return compileBooleanFilter(expr, metadata, executionContext, isReorderable);
+        return compileBooleanFilter(expr, metadata, executionContext);
     }
 
     /**
@@ -2243,25 +2234,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return false;
     }
 
-    // True when every record of the factory is a row of page frames: the factory serves page frames
-    // itself, or it filters a factory that does (an Async Filter, the runtime-const gate, or the
-    // serial Filter of a scan with parallel filters off). Such rows hold stored values, so a filter
-    // over them, or over a join of two such inputs, may run its conditions in cost order. A column
-    // that a projection, GROUP BY, window function or LIMIT computes when read can fail on a row
-    // that a condition written before the read rejects, so a filter over it keeps written order.
-    private static boolean isPageFrameRecordSource(RecordCursorFactory factory) {
-        if (factory.supportsPageFrameCursor()) {
-            return true;
-        }
-        if (factory.supportsFilterStealing() || factory instanceof FilteredRecordCursorFactory) {
-            // A factory that hands over its filter wraps the factory the filter reads, as does Filter.
-            final RecordCursorFactory base = factory.getBaseFactory();
-            assert base != null;
-            return base.supportsPageFrameCursor();
-        }
-        return false;
-    }
-
     private static boolean isRandomAccessLostToStream(RecordCursorFactory factory) {
         for (RecordCursorFactory f = factory; f != null && !f.recordCursorSupportsRandomAccess(); f = f.getBaseFactory()) {
             if (f.isRewindRecomputing()) {
@@ -2748,8 +2720,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 stolenFilter,
                 executionContext.getSharedQueryWorkerCount(),
                 stolenFilterExpr,
-                pageFrameLeaf.getMetadata(),
-                isPageFrameRecordSource(pageFrameLeaf)
+                pageFrameLeaf.getMetadata()
         );
 
         return new AsyncTopKRecordCursorFactory(
@@ -2981,8 +2952,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             SqlExecutionContext executionContext
     ) throws SqlException {
         if (intrinsicModel.filter != null) {
-            // The filter of a table query reads the table's rows.
-            return compileBooleanFilter(intrinsicModel.filter, readerMeta, executionContext, true);
+            return compileBooleanFilter(intrinsicModel.filter, readerMeta, executionContext);
         }
         return null;
     }
@@ -3177,8 +3147,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             SqlExecutionContext executionContext,
             AdaptiveSymbolPatternRecordCursorFactory.PreparedSymbolPatternFilter filter,
             int sharedQueryWorkerCount,
-            RecordMetadata metadata,
-            boolean isReorderable
+            RecordMetadata metadata
     ) throws SqlException {
         if (filter.isThreadSafe() || sharedQueryWorkerCount == 0) {
             return null;
@@ -3197,7 +3166,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 assert workerProvider instanceof SymbolKeySetProvider;
                 if (residualExpression != null) {
                     restoreWhereClause(residualExpression);
-                    workerResidual = compileBooleanFilter(residualExpression, metadata, executionContext, isReorderable);
+                    workerResidual = compileBooleanFilter(residualExpression, metadata, executionContext);
                 }
                 workerFilters.extendAndSet(
                         i,
@@ -3229,28 +3198,23 @@ public class SqlCodeGenerator implements Mutable, Closeable {
      * {@code filter} against, so every clone resolves a column reference the same way and the rows
      * a query returns cannot depend on which worker reduced a given page frame.
      * <p>
-     * The caller compiles {@code filter} with {@link #compileBooleanFilter} too, and passes the
-     * {@code isReorderable} it compiled the owner with: the owner hands its per-execution state to
-     * each copy through {@link Function#offerStateTo}, which pairs functions by their position in the
-     * tree, and {@link #compileBooleanFilter} reorders AND and OR chains only when told to. A caller
-     * that took the filter over from a filter factory recomputes the flag on the factory the filter
-     * read, with {@code isPageFrameRecordSource()}, as the owner did.
+     * The caller compiles {@code filter} with {@link #compileBooleanFilter} too: the owner hands its
+     * per-execution state to each copy through {@link Function#offerStateTo}, which pairs functions by
+     * their position in the tree, and {@link #compileBooleanFilter} reorders AND and OR chains.
      */
     @Nullable ObjList<Function> compileWorkerFiltersConditionally(
             SqlExecutionContext executionContext,
             @Nullable Function filter,
             int sharedQueryWorkerCount,
             @Nullable ExpressionNode filterExpr,
-            RecordMetadata metadata,
-            boolean isReorderable
+            RecordMetadata metadata
     ) throws SqlException {
         if (filter instanceof AdaptiveSymbolPatternRecordCursorFactory.PreparedSymbolPatternFilter preparedFilter) {
             return compilePreparedSymbolPatternWorkerFilters(
                     executionContext,
                     preparedFilter,
                     sharedQueryWorkerCount,
-                    metadata,
-                    isReorderable
+                    metadata
             );
         }
         if (filter != null && !filter.isThreadSafe() && sharedQueryWorkerCount > 0) {
@@ -3260,7 +3224,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             try {
                 for (int i = 0; i < sharedQueryWorkerCount; i++) {
                     restoreWhereClause(filterExpr); // restore original filters in node query models
-                    Function workerFilter = compileBooleanFilter(filterExpr, metadata, executionContext, isReorderable);
+                    Function workerFilter = compileBooleanFilter(filterExpr, metadata, executionContext);
                     workerFilters.extendAndSet(i, workerFilter);
                     assert filter.getClass() == workerFilter.getClass();
                 }
@@ -5945,10 +5909,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         model.setWhereClause(null);
 
         final RecordMetadata filterCompileMetadata = factory.getMetadata();
-        final boolean isReorderable = isPageFrameRecordSource(factory);
         final Function filter;
         try {
-            filter = compileBooleanFilter(filterExpr, filterCompileMetadata, executionContext, isReorderable);
+            filter = compileBooleanFilter(filterExpr, filterCompileMetadata, executionContext);
         } catch (Throwable e) {
             Misc.free(factory);
             throw e;
@@ -6064,8 +6027,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 filter,
                                 executionContext.getSharedQueryWorkerCount(),
                                 filterExpr,
-                                filterCompileMetadata,
-                                isReorderable
+                                filterCompileMetadata
                         );
                         final ExpressionNode jitFilterClone = deepClone(expressionNodePool, filterExpr);
                         // Keep the per-worker filters catch-visible until construction succeeds. The
@@ -6126,8 +6088,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         filter,
                         executionContext.getSharedQueryWorkerCount(),
                         filterExpr,
-                        filterCompileMetadata,
-                        isReorderable
+                        filterCompileMetadata
                 );
                 final ExpressionNode javaFilterClone = deepClone(expressionNodePool, filterExpr);
                 final ObjList<Function> javaPerWorkerFilters = perWorkerFilters;
@@ -6344,19 +6305,16 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 // where a filter is not thread safe, a copy of each build filter.
                 if (metadata.getBuildOnFilter() != null) {
                     // The build applies it per build frame, next to the build scan's own filter.
-                    final boolean isBuildOnFilterReorderable = isPageFrameRecordSource(buildInput);
-                    buildOnFilter = compileBooleanFilter(metadata.getBuildOnFilter(), buildInput.getMetadata(), executionContext,
-                            isBuildOnFilterReorderable);
+                    buildOnFilter = compileBooleanFilter(metadata.getBuildOnFilter(), buildInput.getMetadata(), executionContext);
                     workerBuildOnFilters = compileWorkerFiltersConditionally(executionContext, buildOnFilter,
-                            workerCount, metadata.getBuildOnFilter(), buildInput.getMetadata(), isBuildOnFilterReorderable);
+                            workerCount, metadata.getBuildOnFilter(), buildInput.getMetadata());
                 }
                 if (!buildInput.supportsPageFrameCursor()) {
                     // The build runs the stolen build filter over each frame it walks.
                     RecordCursorFactory filterFactory = buildInput;
                     Function borrowedFilter = filterFactory.getFilter();
                     workerBuildFilters = compileWorkerFiltersConditionally(executionContext, borrowedFilter,
-                            workerCount, filterFactory.getStealFilterExpr(), filterFactory.getBaseFactory().getMetadata(),
-                            isPageFrameRecordSource(filterFactory.getBaseFactory()));
+                            workerCount, filterFactory.getStealFilterExpr(), filterFactory.getBaseFactory().getMetadata());
                     // Until halfClose succeeds the original factory owns every stolen handle.
                     filterFactory.halfClose();
                     build = filterFactory.getBaseFactory();
@@ -6378,8 +6336,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     RecordCursorFactory filterFactory = probeInput;
                     Function borrowedFilter = filterFactory.getFilter();
                     workerFilters = compileWorkerFiltersConditionally(executionContext, borrowedFilter,
-                            workerCount, filterFactory.getStealFilterExpr(), filterFactory.getBaseFactory().getMetadata(),
-                            isPageFrameRecordSource(filterFactory.getBaseFactory()));
+                            workerCount, filterFactory.getStealFilterExpr(), filterFactory.getBaseFactory().getMetadata());
                     // Until halfClose succeeds the original factory owns every stolen handle.
                     filterFactory.halfClose();
                     probe = filterFactory.getBaseFactory();
@@ -6935,8 +6892,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     filter,
                     workerCount,
                     filterExpr,
-                    masterFactory.getMetadata(),
-                    isPageFrameRecordSource(masterFactory)
+                    masterFactory.getMetadata()
             );
 
             perWorkerSlaveFilters = compileWorkerFiltersConditionally(
@@ -6944,8 +6900,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     slaveFilter,
                     workerCount,
                     slaveFilterExpr,
-                    slaveFactory.getMetadata(),
-                    isPageFrameRecordSource(slaveFactory)
+                    slaveFactory.getMetadata()
             );
 
             // Transfer ownership of resources to factory/atom constructor. keyFunctions is
@@ -7635,9 +7590,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 }
 
                 RecordCursorFactory slaveToFree = null;
-                // True when both inputs of this join serve rows of page frames, so a filter over the
-                // pair reads stored values; see isPageFrameRecordSource().
-                boolean isPageFrameJoin = false;
                 Function joinFilter = null;
                 Function windowHiFunc = null;
                 Function windowLoFunc = null;
@@ -7662,7 +7614,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         if (unnestFilter != null) {
                             master = new FilteredRecordCursorFactory(
                                     master,
-                                    compileBooleanFilter(unnestFilter, master.getMetadata(), executionContext, isPageFrameRecordSource(master))
+                                    compileBooleanFilter(unnestFilter, master.getMetadata(), executionContext)
                             );
                         }
                         continue;
@@ -7759,7 +7711,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         }
                         final RecordMetadata masterMetadata = master.getMetadata();
                         final RecordMetadata slaveMetadata = slaveToFree.getMetadata();
-                        isPageFrameJoin = isPageFrameRecordSource(master) && isPageFrameRecordSource(slaveToFree);
 
                         switch (joinType) {
                             case IQueryModel.JOIN_CROSS_LEFT:
@@ -7773,7 +7724,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                         slaveMetadata,
                                         joinType == IQueryModel.JOIN_CROSS_LEFT ? masterMetadata.getTimestampIndex() : -1
                                 );
-                                joinFilter = compileJoinFilter(slaveModel.getOuterJoinExpressionClause(), joinMetadata, executionContext, isPageFrameJoin);
+                                joinFilter = compileJoinFilter(slaveModel.getOuterJoinExpressionClause(), joinMetadata, executionContext);
                                 // The nested loop rewinds its inner side, the master of a right join, per outer row.
                                 if (joinType == IQueryModel.JOIN_CROSS_RIGHT) {
                                     if (master.isRewindRecomputing()) {
@@ -8189,12 +8140,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                         parent = node;
                                     }
                                     if (parent != null) {
-                                        joinFilter = compileJoinFilter(parent, joinMetadata, executionContext, isPageFrameJoin);
+                                        joinFilter = compileJoinFilter(parent, joinMetadata, executionContext);
                                     }
                                 } else if (node != null) {
                                     // Dynamic window: compile the full filter without symbol extraction,
                                     // since the fast path (WindowJoinFastRecordCursorFactory) is not used.
-                                    joinFilter = compileJoinFilter(node, joinMetadata, executionContext, isPageFrameJoin);
+                                    joinFilter = compileJoinFilter(node, joinMetadata, executionContext);
                                 }
 
                                 if (joinFilter != null && joinFilter.isConstant()) {
@@ -8353,8 +8304,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                                         joinFilter,
                                                         executionContext.getSharedQueryWorkerCount(),
                                                         parent,
-                                                        joinMetadata,
-                                                        isPageFrameJoin
+                                                        joinMetadata
                                                 );
                                                 fastWorkerGroupByFuncs = compileWorkerGroupByFunctionsConditionally(
                                                         executionContext,
@@ -8369,8 +8319,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                                         masterFilter,
                                                         executionContext.getSharedQueryWorkerCount(),
                                                         masterFilterExpr,
-                                                        master.getMetadata(),
-                                                        isPageFrameRecordSource(master)
+                                                        master.getMetadata()
                                                 );
                                             } catch (Throwable th) {
                                                 Misc.freeObjList(fastWorkerJoinFilters, th);
@@ -8452,8 +8401,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                                         joinFilter,
                                                         executionContext.getSharedQueryWorkerCount(),
                                                         node,
-                                                        joinMetadata,
-                                                        isPageFrameJoin
+                                                        joinMetadata
                                                 );
                                                 stdWorkerGroupByFuncs = compileWorkerGroupByFunctionsConditionally(
                                                         executionContext,
@@ -8468,8 +8416,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                                         masterFilter,
                                                         executionContext.getSharedQueryWorkerCount(),
                                                         masterFilterExpr,
-                                                        master.getMetadata(),
-                                                        isPageFrameRecordSource(master)
+                                                        master.getMetadata()
                                                 );
                                             } catch (Throwable th) {
                                                 Misc.freeObjList(stdWorkerJoinFilters, th);
@@ -8742,7 +8689,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 processJoinContext(index == 1, isSameTable(master, slaveToFree), slaveModel.getJoinContext(), masterMetadata, slaveMetadata);
                                 joinMetadata = createJoinMetadata(masterAlias, masterMetadata, slaveModel.getName(), slaveMetadata, joinType == IQueryModel.JOIN_RIGHT_OUTER || joinType == IQueryModel.JOIN_FULL_OUTER ? -1 : masterMetadata.getTimestampIndex());
                                 if (slaveModel.getOuterJoinExpressionClause() != null) {
-                                    joinFilter = compileJoinFilter(slaveModel.getOuterJoinExpressionClause(), joinMetadata, executionContext, isPageFrameJoin);
+                                    joinFilter = compileJoinFilter(slaveModel.getOuterJoinExpressionClause(), joinMetadata, executionContext);
                                 }
 
                                 if (joinFilter != null && joinFilter.isConstant() && !joinFilter.getBool(null)) {
@@ -8805,13 +8752,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 ExpressionNode filterExpr = slaveModel.getPostJoinWhereClause();
                 if (filterExpr != null) {
                     final RecordMetadata postJoinFilterMetadata = master.getMetadata();
-                    // A WINDOW JOIN outputs aggregates over each master row, not rows of its inputs,
-                    // so the inputs' page frames do not decide for its output. A HORIZON JOIN does
-                    // the same, but validateHorizonJoinFilter() rejects its post-join filter.
-                    final int postJoinType = slaveModel.getJoinType();
-                    assert postJoinType != IQueryModel.JOIN_HORIZON;
-                    final boolean isPostJoinFilterReorderable = isPageFrameRecordSource(master)
-                            || (isPageFrameJoin && postJoinType != IQueryModel.JOIN_WINDOW);
                     // Compile the post-join filter ONCE, then branch on its runtime-constant-ness.
                     // From here on `filter` must be freed on every path that does not hand it to a
                     // retained factory. The enclosing join-loop catch frees `joinFilter`/`master`,
@@ -8819,7 +8759,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     // evaluation or a factory constructor) would otherwise leak it. Adoption is the
                     // terminal statement of each branch, so on success the catch is never reached
                     // and cannot double-free an already-owned filter.
-                    final Function filter = compileJoinFilter(filterExpr, postJoinFilterMetadata, executionContext, isPostJoinFilterReorderable);
+                    final Function filter = compileJoinFilter(filterExpr, postJoinFilterMetadata, executionContext);
                     // deepClone() runs after compileWorkerFiltersConditionally() (which restores the
                     // filter models) and can throw a node-pool OOM before the constructor adopts the
                     // filter and per-worker filters. Keep the list catch-visible until construction
@@ -8847,8 +8787,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     filter,
                                     executionContext.getSharedQueryWorkerCount(),
                                     filterExpr,
-                                    postJoinFilterMetadata,
-                                    isPostJoinFilterReorderable
+                                    postJoinFilterMetadata
                             );
                             final ExpressionNode postFilterClone = deepClone(expressionNodePool, filterExpr);
                             final ObjList<Function> postFilterPerWorkerFilters0 = postFilterPerWorkerFilters;
@@ -8897,10 +8836,16 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             // now it is time to check if we have constant conditions
             ExpressionNode constFilterExpr = model.getConstWhereClause();
             if (constFilterExpr != null) {
-                // The copies below compile with the same flag, and a GROUP BY that takes over their
-                // Async Filter recomputes it on master.
-                final boolean isConstFilterReorderable = isPageFrameRecordSource(master);
-                Function filter = compileBooleanFilter(constFilterExpr, null, executionContext, isConstFilterReorderable);
+                Function filter = functionParser.parseFunction(constFilterExpr, null, executionContext);
+                if (!isBoolean(filter.getType())) {
+                    // a scalar boolean sub-query used directly as a predicate evaluates once per execution
+                    final Function coerced = BooleanSubQueryFunction.maybeWrap(filter, constFilterExpr.position);
+                    if (coerced == null) {
+                        Misc.free(filter);
+                        throw SqlException.position(constFilterExpr.position).put("boolean expression expected");
+                    }
+                    filter = coerced;
+                }
                 // From here on `filter` must be freed on every path that does not hand it to a
                 // retained/returned factory. The enclosing catch only frees `master`, so a throw
                 // from filter.init() (or any pre-adoption step below) would otherwise leak the
@@ -8909,9 +8854,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 ObjList<Function> constFilterPerWorkerFilters = null;
                 try {
                     filter.init(null, executionContext);
-                    // SqlOptimiser.mergeConstIntoPostJoinWhereClause() leaves here only operators
-                    // over literals, and FunctionParser folds those to a constant.
-                    assert filter.isConstant();
                     if (filter.isConstant()) {
                         boolean filterValue = filter.getBool(null);
                         filter = Misc.free(filter);
@@ -8941,8 +8883,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     filter,
                                     executionContext.getSharedQueryWorkerCount(),
                                     constFilterExpr,
-                                    master.getMetadata(),
-                                    isConstFilterReorderable
+                                    master.getMetadata()
                             );
                             final ExpressionNode constFilterClone = deepClone(expressionNodePool, constFilterExpr);
                             final ObjList<Function> constFilterPerWorkerFilters0 = constFilterPerWorkerFilters;
@@ -9935,8 +9876,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                             state.getFilter(),
                             workerCount,
                             slaveFilterExprs.getQuick(s),
-                            slaveMeta,
-                            isPageFrameRecordSource(slaveFactory)
+                            slaveMeta
                     ));
                 }
             }
@@ -10039,8 +9979,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         filter,
                         workerCount,
                         filterExpr,
-                        masterFactory.getMetadata(),
-                        isPageFrameRecordSource(masterFactory)
+                        masterFactory.getMetadata()
                 );
                 // Transfer ownership to the factory, which frees every adopted resource when its
                 // constructor fails. The factory sizes the master page frames per execution.
@@ -10094,8 +10033,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     filter,
                     workerCount,
                     filterExpr,
-                    masterFactory.getMetadata(),
-                    isPageFrameRecordSource(masterFactory)
+                    masterFactory.getMetadata()
             );
 
             if (keyTypesCopy.getColumnCount() == 0) {
@@ -11649,7 +11587,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     perWorkerKeys = workers.getKeyFunctions();
                 }
                 perWorkerFilters = compileWorkerFiltersConditionally(executionContext, filter,
-                        executionContext.getSharedQueryWorkerCount(), filterExpr, base.getMetadata(), isPageFrameRecordSource(base));
+                        executionContext.getSharedQueryWorkerCount(), filterExpr, base.getMetadata());
 
                 final RecordCursorFactory base0 = base;
                 final ObjList<Function> recordFunctions0 = recordFunctions;
@@ -12476,8 +12414,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                             filterFactory.getFilter(),
                             executionContext.getSharedQueryWorkerCount(),
                             filterFactory.getStealFilterExpr(),
-                            filterBase.getMetadata(),
-                            isPageFrameRecordSource(filterBase)
+                            filterBase.getMetadata()
                     );
                     compiledFilter = filterFactory.getCompiledFilter();
                     bindVarMemory = filterFactory.getBindVarMemory();
@@ -12611,8 +12548,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 filter,
                                 executionContext.getSharedQueryWorkerCount(),
                                 filterExpr,
-                                factory.getMetadata(),
-                                isPageFrameRecordSource(factory)
+                                factory.getMetadata()
                         );
 
                         // Transfer ownership to the factory constructor.
@@ -12668,8 +12604,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                             filter,
                             executionContext.getSharedQueryWorkerCount(),
                             filterExpr,
-                            factory.getMetadata(),
-                            isPageFrameRecordSource(factory)
+                            factory.getMetadata()
                     );
 
                     // Transfer ownership to the factory constructor. The factory adopts the
@@ -16097,7 +16032,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             }
             if (residualRoot != null) {
                 residualExpression = deepClone(expressionNodePool, residualRoot);
-                residualFilter = compileBooleanFilter(residualRoot, queryMeta, executionContext, true);
+                residualFilter = compileBooleanFilter(residualRoot, queryMeta, executionContext);
             }
 
             // The adaptive owner is the sole owner of dfcFactory. Its delegates receive close-no-op
@@ -16940,8 +16875,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         filter,
                         executionContext.getSharedQueryWorkerCount(),
                         filterExpr,
-                        queryMeta,
-                        true
+                        queryMeta
                 );
                 return new AsyncFilteredRecordCursorFactory(
                         executionContext.getCairoEngine(),
@@ -17036,8 +16970,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 filter,
                                 executionContext.getSharedQueryWorkerCount(),
                                 filterExpr,
-                                queryMeta,
-                                true
+                                queryMeta
                         );
                         final ExpressionNode coveringFilterClone = deepClone(expressionNodePool, filterExpr);
                         final ObjList<Function> coveringPerWorkerFilters0 = coveringPerWorkerFilters;

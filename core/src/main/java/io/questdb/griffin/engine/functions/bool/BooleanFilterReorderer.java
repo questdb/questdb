@@ -33,12 +33,6 @@ import org.jetbrains.annotations.NotNull;
  * Statically reorders boolean filter conjunctions ({@code AND}) and disjunctions ({@code OR})
  * so cheaper predicates run first and short-circuit expensive ones (such as {@code LIKE},
  * {@code ILIKE}, and regex matches).
- * <p>
- * Only a predicate that cannot fail ({@link Function#isInfallible()}) moves ahead of the
- * predicates written before it. A predicate that can fail keeps all of them ahead of it, so it
- * runs on no row that a predicate written before it rejects, and the reordered filter fails only
- * where the written one fails. The caller reorders a filter only where every column it reads holds
- * a stored value; a column that a projection computes when read can fail too.
  */
 public final class BooleanFilterReorderer {
 
@@ -184,18 +178,15 @@ public final class BooleanFilterReorderer {
         for (int i = lo + 1; i < hi; i++) {
             final Function fn = terms.getQuick(i);
             final long key = sortKey(fn, isAnd);
-            // Insertion moves only fn to the left, and the terms it passes keep their order. A term
-            // that can fail stays put, so every term written before it still runs before it.
-            if (sortKey(terms.getQuick(i - 1), isAnd) <= key || !fn.isInfallible()) {
-                continue;
-            }
             int j = i - 1;
             while (j >= lo && sortKey(terms.getQuick(j), isAnd) > key) {
                 terms.setQuick(j + 1, terms.getQuick(j));
                 j--;
             }
-            terms.setQuick(j + 1, fn);
-            moved = true;
+            if (j + 1 != i) {
+                terms.setQuick(j + 1, fn);
+                moved = true;
+            }
         }
         return moved;
     }
