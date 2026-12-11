@@ -76,6 +76,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 
 import static io.questdb.cairo.TableUtils.TXN_FILE_NAME;
 
@@ -84,6 +85,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
     private final static Log LOG = LogFactory.getLog(DatabaseCheckpointAgent.class);
     private static volatile Runnable onBeforeMatViewIntervalMergeForTesting;
     private static volatile Runnable onMatViewDefinitionCheckpointedForTesting;
+    private static volatile Consumer<TableToken> onTableCheckpointedForTesting;
     private final CharSequenceLongHashMap checkpointSeqTxns = new CharSequenceLongHashMap(); // protected with #lock
     private final CairoConfiguration configuration;
     private final DeltaCheckpoint deltaCheckpoint;
@@ -132,6 +134,14 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
     @TestOnly
     public static void setOnMatViewDefinitionCheckpointedForTesting(@Nullable Runnable seam) {
         onMatViewDefinitionCheckpointedForTesting = seam;
+    }
+
+    /**
+     * Test seam: runs in CHECKPOINT CREATE Phase 1 right after each table is included in the checkpoint.
+     */
+    @TestOnly
+    public static void setOnTableCheckpointedForTesting(@Nullable Consumer<TableToken> seam) {
+        onTableCheckpointedForTesting = seam;
     }
 
     @TestOnly
@@ -325,18 +335,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
 
                 path.of(checkpointRoot).concat(configuration.getDbDirectory());
                 final int checkpointDbLen = path.size();
-                // delete contents of the checkpoint's "db" dir.
-                if (ff.exists(path.slash$())) {
-                    path.trimTo(checkpointDbLen).$();
-                    if (!ff.rmdir(path)) {
-                        throw CairoException.critical(ff.errno()).put("Could not remove checkpoint dir [dir=").put(path).put(']');
-                    }
-                }
-                // recreate the checkpoint's "db" dir.
-                path.trimTo(checkpointDbLen).slash$();
-                if (ff.mkdirs(path, configuration.getMkDirMode()) != 0) {
-                    throw CairoException.critical(ff.errno()).put("Could not create [dir=").put(path).put(']');
-                }
+                recreateCheckpointDbDir(checkpointRoot, checkpointDbLen);
 
                 // Suspend the WalPurgeJob to prevent WAL _event files from being deleted.
                 // This is needed for both incremental and non-incremental backups because
@@ -350,15 +349,9 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                 TableToken tableToken = null;
 
                 try {
-                    // Prepare table name registry for copying.
-                    path.trimTo(checkpointDbLen).$();
-                    tableNameRegistryStore.of(path, 0);
-                    path.trimTo(checkpointDbLen).$();
-
                     final ObjHashSet<TableToken> tables = new ObjHashSet<>();
                     final ObjList<TableToken> ordered = new ObjList<>();
-                    engine.getTableTokens(tables, false);
-                    engine.getDependentViewGraph().orderByDependentViews(tables, ordered);
+                    final ObjHashSet<TableToken> remainingTables = new ObjHashSet<>();
 
                     try (
                             MemoryCMARW mem = Vm.getCMARWInstance();
@@ -375,13 +368,28 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                         final ObjList<TableToken> matViewsToUpdate = new ObjList<>();
                         final ObjList<String> matViewBaseTableNames = new ObjList<>();
 
-                        // Phase 1: Copy metadata files for all tables and record base table seqTxns
-                        for (int t = 0, n = ordered.size(); t < n; t++) {
-                            tableToken = ordered.get(t);
-                            if (engine.isTableDropped(tableToken)) {
-                                LOG.info().$("skipping, table is dropped [table=").$(tableToken).I$();
-                                continue;
+                        for (; ; ) {
+                            // Prepare table name registry for copying.
+                            path.of(checkpointRoot).concat(configuration.getDbDirectory()).$();
+                            tableNameRegistryStore.of(path, 0);
+                            path.trimTo(checkpointDbLen).$();
+
+                            engine.getTableTokens(tables, false);
+                            engine.getDependentViewGraph().orderByDependentViews(tables, ordered);
+                            remainingTables.clear();
+                            for (int t = 0, n = ordered.size(); t < n; t++) {
+                                remainingTables.add(ordered.getQuick(t));
                             }
+
+                            boolean needsPhase1Retry = false;
+                            // Phase 1: Copy metadata files for all tables and record base table seqTxns
+                            for (int t = 0, n = ordered.size(); t < n; t++) {
+                                tableToken = ordered.get(t);
+                                remainingTables.remove(tableToken);
+                                if (engine.isTableDropped(tableToken)) {
+                                    LOG.info().$("skipping, table is dropped [table=").$(tableToken).I$();
+                                    continue;
+                                }
 
                             boolean isWalTable = engine.isWalTable(tableToken);
                             path.of(checkpointRoot).concat(configuration.getDbDirectory());
@@ -664,6 +672,17 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                                             continue;
                                         }
 
+                                        if (matViewDefinition != null && isMatViewBaseOutOfOrder(matViewDefinition, remainingTables)) {
+                                            // A concurrent ALTER MATERIALIZED VIEW ... WITH BASE (or base creation/rename) moved
+                                            // this view onto a base table that Phase 1 already checkpointed or has not scheduled.
+                                            // Restart Phase 1 so dependents are checkpointed before their base tables.
+                                            LOG.info().$("restarting checkpoint phase 1, materialized view base table is out of order [view=").$(tableToken)
+                                                    .$(", baseTable=").$safe(matViewDefinition.getBaseTableName())
+                                                    .I$();
+                                            needsPhase1Retry = true;
+                                            break;
+                                        }
+
                                         // restore the path
                                         path.of(checkpointRoot).concat(configuration.getDbDirectory()).concat(tableToken);
 
@@ -816,6 +835,10 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                                             matViewsToUpdate.add(tableToken);
                                             matViewBaseTableNames.add(matViewDefinition.getBaseTableName());
                                         }
+                                        final Consumer<TableToken> tableSeam = onTableCheckpointedForTesting;
+                                        if (tableSeam != null) {
+                                            tableSeam.accept(tableToken);
+                                        }
                                         break;
                                     } finally {
                                         Misc.free(reader);
@@ -826,6 +849,33 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                                     freezeLvInstance.endCheckpoint();
                                 }
                             }
+                                if (needsPhase1Retry) {
+                                    break;
+                                }
+                            }
+
+                            if (!needsPhase1Retry) {
+                                break;
+                            }
+
+                            // Reset Phase 1 artifacts and locks before retrying with updated dependency order.
+                            circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
+                            tableToken = null;
+                            mem.close(false);
+                            matViewFileReader.close();
+                            matViewFileWriter.close();
+                            tableNameRegistryStore.close();
+                            deltaCheckpoint.close();
+                            releaseScoreboardTxns(false);
+                            if (isIncrementalBackup) {
+                                engine.getBackupSeqPartLock().clear();
+                                engine.getBackupSeqPartLock().onLocked();
+                            }
+                            checkpointSeqTxns.clear();
+                            baseTableSeqTxns.clear();
+                            matViewsToUpdate.clear();
+                            matViewBaseTableNames.clear();
+                            recreateCheckpointDbDir(checkpointRoot, checkpointDbLen);
                         }
 
                         // Update mat view states with missing refresh intervals
@@ -905,6 +955,17 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
         }
     }
 
+    private boolean isMatViewBaseOutOfOrder(MatViewDefinition matViewDefinition, ObjHashSet<TableToken> remainingTables) {
+        final TableToken baseTableToken = engine.getTableTokenIfExists(matViewDefinition.getBaseTableName());
+        if (baseTableToken == null || engine.isTableDropped(baseTableToken) || !baseTableToken.isWal() || baseTableToken.isView()) {
+            return false;
+        }
+        if (remainingTables.contains(baseTableToken)) {
+            return false;
+        }
+        return !engine.getDependentViewGraph().isOnDependencyLoop(matViewDefinition);
+    }
+
     // Rewrites the checkpointed state of an invalid view with its backlog marked lost, keeping the rest of the state.
     private void markCheckpointedBacklogLost(
             CharSequence checkpointRoot,
@@ -920,6 +981,22 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
         LOG.info().$("marked materialized view backlog lost in the checkpoint [view=").$(matViewToken)
                 .$(", reason=").$(cause)
                 .I$();
+    }
+
+    private void recreateCheckpointDbDir(CharSequence checkpointRoot, int checkpointDbLen) {
+        path.of(checkpointRoot).concat(configuration.getDbDirectory());
+        // delete contents of the checkpoint's "db" dir.
+        if (ff.exists(path.slash$())) {
+            path.trimTo(checkpointDbLen).$();
+            if (!ff.rmdir(path)) {
+                throw CairoException.critical(ff.errno()).put("Could not remove checkpoint dir [dir=").put(path).put(']');
+            }
+        }
+        // recreate the checkpoint's "db" dir.
+        path.trimTo(checkpointDbLen).slash$();
+        if (ff.mkdirs(path, configuration.getMkDirMode()) != 0) {
+            throw CairoException.critical(ff.errno()).put("Could not create [dir=").put(path).put(']');
+        }
     }
 
     private void releaseScoreboardTxns(boolean schedulePartitionPurge) {

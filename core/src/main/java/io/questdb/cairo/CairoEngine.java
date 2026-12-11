@@ -5562,22 +5562,16 @@ public class CairoEngine implements Closeable, WriterSource {
             // or else from the state file, so the scan stops at the applied transactions.
             final long appliedSeqTxn = readMatViewAppliedSeqTxn(tableToken, path, pathLen);
             path.trimTo(pathLen).concat(tableToken);
-            boolean isStateLoaded = false;
-            Throwable readStateFailure = null;
-            try {
-                isStateLoaded = WalUtils.readMatViewState(
-                        path,
-                        tableToken,
-                        configuration,
-                        txnMem,
-                        walEventReader,
-                        reader,
-                        matViewStateReader,
-                        appliedSeqTxn
-                );
-            } catch (Throwable th) {
-                readStateFailure = th;
-            }
+            final boolean isStateLoaded = WalUtils.readMatViewState(
+                    path,
+                    tableToken,
+                    configuration,
+                    txnMem,
+                    walEventReader,
+                    reader,
+                    matViewStateReader,
+                    appliedSeqTxn
+            );
             if (isStateLoaded) {
                 state.initFromReader(matViewStateReader);
             }
@@ -5623,11 +5617,6 @@ public class CairoEngine implements Closeable, WriterSource {
                 if (!state.isInvalid()) {
                     target.enqueueInvalidate(tableToken, "base table is not WAL table");
                 }
-                return;
-            }
-
-            if (readStateFailure != null) {
-                logMatViewLoadFailure(tableToken, readStateFailure);
                 return;
             }
 

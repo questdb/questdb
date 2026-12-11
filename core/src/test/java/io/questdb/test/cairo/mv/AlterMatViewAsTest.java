@@ -4815,14 +4815,14 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
 
     @Test
     public void testBootLoadWithBrokenViewTxnLogKeepsLoadOutcome() throws Exception {
-        // A view whose transaction log the boot load cannot read loads as before: a view on a dropped base gets its
-        // invalidation, one on a present base its default state, and the view records no pending definition. The load
-        // logs why, except for a log shorter than the count in its header, whose short read leaves nothing to log, and
-        // the next view loads its pending definition. NOSYNC: under ADAPTIVE the engine's recovery pass opens the log
-        // first, and fails the boot.
+        // A view whose transaction log the boot load cannot read logs the load failure and records neither a pending
+        // definition nor a forced invalidation on default state (even when its base table is dropped, so a transient
+        // read error never wipes _mv.s on disk). The next view still loads its pending definition. NOSYNC: under
+        // ADAPTIVE the engine's recovery pass opens the log first, and fails the boot.
         setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
         assertMemoryLeak(() -> {
             final String seedError = "could not read pending definition of materialized view, recording none \\[view=price_1h~";
+            final String loadError = "could not load materialized view \\[view=price_1h~";
             for (int round = 0; round < 6; round++) {
                 final boolean isBaseDropped = round > 2;
                 final int brokenLog = round % 3;
@@ -4869,17 +4869,15 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
                     restartEngine((restarted, context) -> {
                         logCapture.drain();
                         Assert.assertEquals("round=" + finalRound, brokenLog == 0 ? 0 : 1, logCapture.countLoggedRE(seedError));
+                        Assert.assertEquals("round=" + finalRound, 1, logCapture.countLoggedRE(loadError));
                         final MatViewState state = viewState(restarted);
                         Assert.assertEquals(-1, state.getPendingDefinitionSeqTxn());
                         Assert.assertFalse(state.isInvalid());
                         final TableToken otherToken = restarted.verifyTableName("other_1h");
                         Assert.assertEquals(otherDefinitionSeqTxn, restarted.getMatViewStateStore().getViewState(otherToken).getPendingDefinitionSeqTxn());
-                        // the refresh job would open the broken log, so the test reads the tasks from the queue
-                        TestUtils.assertEquals(
-                                "round=" + finalRound,
-                                isBaseDropped ? "invalidate base table does not exist\n" : "",
-                                queuedViewTasks(restarted)
-                        );
+                        // the refresh job would open the broken log, so the test reads the tasks from the queue;
+                        // load failure must never enqueue a forced invalidation with default state
+                        TestUtils.assertEquals("round=" + finalRound, "", queuedViewTasks(restarted));
                     });
                 } finally {
                     logCapture.stop();

@@ -69,6 +69,7 @@ import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.TestTimestampType;
 import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.AfterClass;
 import org.junit.Assert;
@@ -88,6 +89,7 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -5941,6 +5943,46 @@ public class MatViewBackfillStateFileTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLoadMatViewReadStateMmapFaultOnMissingBaseBootPreservesStateFile() throws Exception {
+        assertLoadMatViewReadStateFaultPreservesStateFile(false, true, false);
+    }
+
+    @Test
+    public void testLoadMatViewReadStateMmapFaultOnMissingBasePromotePreservesStateFile() throws Exception {
+        assertLoadMatViewReadStateFaultPreservesStateFile(false, true, true);
+    }
+
+    @Test
+    public void testLoadMatViewReadStateMmapFaultOnNonWalBaseBootPreservesStateFile() throws Exception {
+        assertLoadMatViewReadStateFaultPreservesStateFile(true, true, false);
+    }
+
+    @Test
+    public void testLoadMatViewReadStateMmapFaultOnNonWalBasePromotePreservesStateFile() throws Exception {
+        assertLoadMatViewReadStateFaultPreservesStateFile(true, true, true);
+    }
+
+    @Test
+    public void testLoadMatViewReadStateOpenFaultOnMissingBaseBootPreservesStateFile() throws Exception {
+        assertLoadMatViewReadStateFaultPreservesStateFile(false, false, false);
+    }
+
+    @Test
+    public void testLoadMatViewReadStateOpenFaultOnMissingBasePromotePreservesStateFile() throws Exception {
+        assertLoadMatViewReadStateFaultPreservesStateFile(false, false, true);
+    }
+
+    @Test
+    public void testLoadMatViewReadStateOpenFaultOnNonWalBaseBootPreservesStateFile() throws Exception {
+        assertLoadMatViewReadStateFaultPreservesStateFile(true, false, false);
+    }
+
+    @Test
+    public void testLoadMatViewReadStateOpenFaultOnNonWalBasePromotePreservesStateFile() throws Exception {
+        assertLoadMatViewReadStateFaultPreservesStateFile(true, false, true);
+    }
+
+    @Test
     public void testPromoteWithUnappliedAndWindowP2WithBaseResumeDoesNotInvalidate() throws Exception {
         // B2: unapplied replicated WITH BASE b2 + RESUME (where b2.lastTxn > b1.lastTxn, or b1 is dropped),
         // as well as Window P2 apply of the same sequence, must not durably invalidate the healthy migrated view.
@@ -6450,6 +6492,210 @@ public class MatViewBackfillStateFileTest extends AbstractCairoTest {
     private void assertBackfillRecords(MatViewStateReader file) {
         Assert.assertEquals(ts("2024-09-12T19:00:00"), file.getBackfillFrontier());
         Assert.assertEquals(ts("2024-09-10T19:00:00"), file.getBackfillBucketEnd());
+    }
+
+    private void assertLoadMatViewReadStateFaultPreservesStateFile(
+            boolean isNonWalBase,
+            boolean isMmapFault,
+            boolean isPromote
+    ) throws Exception {
+        final AtomicBoolean isFaultArmed = new AtomicBoolean();
+        final AtomicLong txnLogFd = new AtomicLong(-1);
+        final StringSink txnLogSuffix = new StringSink();
+        final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                if (fd != -1) {
+                    txnLogFd.compareAndSet(fd, -1);
+                }
+                return super.close(fd);
+            }
+
+            @Override
+            public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+                if (isFaultArmed.get() && isMmapFault && fd != -1 && fd == txnLogFd.get()) {
+                    return -1;
+                }
+                return super.mmap(fd, len, offset, flags, memoryTag);
+            }
+
+            @Override
+            public long openRO(LPSZ name) {
+                if (isFaultArmed.get() && txnLogSuffix.length() > 0 && Utf8s.endsWithAscii(name, txnLogSuffix)) {
+                    if (!isMmapFault) {
+                        return -1;
+                    }
+                    final long fd = super.openRO(name);
+                    txnLogFd.set(fd);
+                    return fd;
+                }
+                return super.openRO(name);
+            }
+
+            @Override
+            public long openRONoCache(LPSZ name) {
+                if (isFaultArmed.get() && txnLogSuffix.length() > 0 && Utf8s.endsWithAscii(name, txnLogSuffix)) {
+                    if (!isMmapFault) {
+                        return -1;
+                    }
+                    final long fd = super.openRONoCache(name);
+                    txnLogFd.set(fd);
+                    return fd;
+                }
+                return super.openRONoCache(name);
+            }
+        };
+
+        assertMemoryLeak(ff, () -> {
+            setClock("2024-09-13T12:30:00");
+            createBase("('a', 10.0, '2024-09-11T00:00'), ('a', 2.0, '2024-09-11T12:00'), ('a', 30.0, '2024-09-13T12:00')");
+            execute("CREATE MATERIALIZED VIEW price_1h AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 48 HOURS");
+            execute("INSERT INTO base_price VALUES ('a', 35.0, '2024-09-13T12:10')");
+            drainWalAndMatViewQueues();
+
+            final int b1Id = engine.verifyTableName("base_price").getTableId();
+            final long b1Txn = baseTableTxn();
+            final long expectedFloor = ts("2024-09-11T12:00:00");
+            Assert.assertTrue(b1Txn > 0);
+            Assert.assertEquals(b1Txn, viewState().getLastRefreshBaseTxn());
+            Assert.assertEquals(b1Id, viewState().getBaseTableId());
+            Assert.assertEquals(expectedFloor, viewState().getLastRefreshFrozenBoundaryFloor());
+            Assert.assertEquals(48, viewState().getLastRefreshFrozenBoundaryLimitHoursOrMonths());
+
+            execute("CREATE TABLE base_b2 (sym SYMBOL, price DOUBLE, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base_b2 VALUES ('a', 777.0, '2024-09-11T00:00'), ('a', 300.0, '2024-09-13T12:00')");
+            drainWalQueue();
+
+            execute("DROP TABLE base_price");
+            drainWalQueue();
+            if (isNonWalBase) {
+                execute("CREATE TABLE base_price (sym SYMBOL, price DOUBLE, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            }
+
+            txnLogSuffix.clear();
+            txnLogSuffix.put(viewToken().getDirName())
+                    .put(Files.SEPARATOR).put(WalUtils.SEQ_DIR)
+                    .put(Files.SEPARATOR).put(WalUtils.TXNLOG_FILE_NAME);
+
+            final String loadError = "could not load materialized view \\[view=price_1h~";
+            final LogCapture logCapture = new LogCapture();
+            logCapture.start();
+            try {
+                if (isPromote) {
+                    demote();
+                    isFaultArmed.set(true);
+                    try {
+                        promote();
+                    } finally {
+                        isFaultArmed.set(false);
+                    }
+                    logCapture.drain();
+                    Assert.assertEquals(1, logCapture.countLoggedRE(loadError));
+                    drainWalAndMatViewQueues();
+                } else {
+                    engine.releaseInactive();
+                    engine.releaseAllWriters();
+                    try (
+                            CairoEngine restarted = new CairoEngine(configuration);
+                            SqlExecutionContext restartedContext = TestUtils.createSqlExecutionCtx(restarted)
+                    ) {
+                        restarted.load();
+                        isFaultArmed.set(true);
+                        try {
+                            restarted.buildViewGraphs();
+                        } finally {
+                            isFaultArmed.set(false);
+                        }
+                        logCapture.drain();
+                        Assert.assertEquals(1, logCapture.countLoggedRE(loadError));
+                        drainWalAndMatViewQueues(restarted);
+                    }
+                }
+            } finally {
+                isFaultArmed.set(false);
+                logCapture.stop();
+            }
+
+            // _mv.s on disk must keep its real state instead of being overwritten with -1 / LONG_NULL / 0.
+            final MatViewStateReader persisted = readStateFile();
+            Assert.assertEquals(b1Txn, persisted.getLastRefreshBaseTxn());
+            Assert.assertEquals(b1Id, persisted.getBaseTableId());
+            Assert.assertEquals(expectedFloor, persisted.getFrozenBoundaryFloor());
+            Assert.assertEquals(48, persisted.getFrozenBoundaryLimitHoursOrMonths());
+
+            // Recover cleanly after the transient fault clears: WITH BASE + RESUME SKIP BACKLOG must preserve
+            // gap row 2024-09-11T12:00 (2.0), and lagging-clock REFRESH FULL must preserve frozen row 2024-09-11T00:00 (10.0).
+            if (isPromote) {
+                demote();
+                promote();
+                drainWalAndMatViewQueues();
+                execute("ALTER MATERIALIZED VIEW price_1h WITH BASE base_b2 AS (SELECT sym, last(price) AS price, ts FROM base_b2 SAMPLE BY 1h)");
+                drainWalAndMatViewQueues();
+                execute("REFRESH MATERIALIZED VIEW price_1h RESUME SKIP BACKLOG");
+                drainWalAndMatViewQueues();
+                assertViewRows("""
+                        sym\tprice\tts
+                        a\t10.0\t2024-09-11T00:00:00.000000Z
+                        a\t2.0\t2024-09-11T12:00:00.000000Z
+                        a\t35.0\t2024-09-13T12:00:00.000000Z
+                        """);
+
+                setClock("2024-09-10T12:00:00");
+                execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+                drainWalAndMatViewQueues();
+                assertViewRows("""
+                        sym\tprice\tts
+                        a\t10.0\t2024-09-11T00:00:00.000000Z
+                        a\t300.0\t2024-09-13T12:00:00.000000Z
+                        """);
+            } else {
+                restartEngine((restarted, context) -> {
+                    drainWalAndMatViewQueues(restarted);
+                    final TableToken vt = restarted.verifyTableName("price_1h");
+                    final MatViewState st = restarted.getMatViewStateStore().getViewState(vt);
+                    Assert.assertNotNull(st);
+                    Assert.assertTrue(st.isInvalid());
+                    Assert.assertEquals(b1Txn, st.getLastRefreshBaseTxn());
+                    Assert.assertEquals(b1Id, st.getBaseTableId());
+                    Assert.assertEquals(expectedFloor, st.getLastRefreshFrozenBoundaryFloor());
+                    Assert.assertEquals(48, st.getLastRefreshFrozenBoundaryLimitHoursOrMonths());
+
+                    restarted.execute("ALTER MATERIALIZED VIEW price_1h WITH BASE base_b2 AS (SELECT sym, last(price) AS price, ts FROM base_b2 SAMPLE BY 1h)", context);
+                    drainWalAndMatViewQueues(restarted);
+                    restarted.execute("REFRESH MATERIALIZED VIEW price_1h RESUME SKIP BACKLOG", context);
+                    drainWalAndMatViewQueues(restarted);
+                    assertQuery("price_1h ORDER BY ts, sym")
+                            .withEngine(restarted)
+                            .withContext(context)
+                            .timestamp("ts")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns(replaceTs("""
+                                    sym\tprice\tts
+                                    a\t10.0\t2024-09-11T00:00:00.000000Z
+                                    a\t2.0\t2024-09-11T12:00:00.000000Z
+                                    a\t35.0\t2024-09-13T12:00:00.000000Z
+                                    """));
+
+                    setClock("2024-09-10T12:00:00");
+                    restarted.execute("REFRESH MATERIALIZED VIEW price_1h FULL", context);
+                    drainWalAndMatViewQueues(restarted);
+                    assertQuery("price_1h ORDER BY ts, sym")
+                            .withEngine(restarted)
+                            .withContext(context)
+                            .timestamp("ts")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns(replaceTs("""
+                                    sym\tprice\tts
+                                    a\t10.0\t2024-09-11T00:00:00.000000Z
+                                    a\t300.0\t2024-09-13T12:00:00.000000Z
+                                    """));
+                });
+            }
+        });
     }
 
     // The state file keeps b's records after the live state's write, the state takes them, and a restart loads them.
