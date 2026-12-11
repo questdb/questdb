@@ -64,6 +64,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * subsequent frames nor leak slots or native memory.
  */
 public class ParallelGroupByErrorTest extends AbstractCairoTest {
+    private static final int MIXED_TABLE_ROW_COUNT = 384;
 
     @Override
     @Before
@@ -409,19 +410,27 @@ public class ParallelGroupByErrorTest extends AbstractCairoTest {
             String sql,
             int iterations
     ) throws Exception {
-        final AtomicBoolean sawShardedFailure = new AtomicBoolean(false);
         for (int iter = 0; iter < iterations; iter++) {
             try (RecordCursorFactory factory = eng.select(sql, ctx)) {
                 final AsyncGroupByRecordCursorFactory asyncFactory = unwrapAsyncGroupByFactory(factory);
                 final AsyncGroupByAtom atom = asyncFactory.getAtom();
                 final UnorderedPageFrameSequence<AsyncGroupByAtom> frameSequence = asyncFactory.getFrameSequence();
                 final PerWorkerLocks locks = TestUtils.findPerWorkerLocks(factory, sql);
-                final AtomicBoolean sawSharded = new AtomicBoolean(false);
+                // SlotGatedWorkStealingStrategy holds the owner off every frame until this latch
+                // reaches zero. Each worker slot acquisition counts it down once, and a query never
+                // acquires more slots than it has frames, so acquisitions alone never open it: only
+                // the hook below does, once a worker releases its slot after a failure in a sharded
+                // reducer. Until then the workers take every frame in queue order, so the first
+                // failing frame runs on a worker, and the valid frames ahead of it have already
+                // flipped sharding on.
+                final CountDownLatch ownerGate = new CountDownLatch(MIXED_TABLE_ROW_COUNT + 1);
+                final AtomicBoolean sawShardedFailure = new AtomicBoolean(false);
+                locks.setTestAcquireLatch(ownerGate);
                 locks.setTestBeforeSlotRelease(() -> {
-                    if (atom.isSharded()) {
-                        sawSharded.set(true);
-                        if (!frameSequence.isActive()) {
-                            sawShardedFailure.set(true);
+                    if (atom.isSharded() && !frameSequence.isActive()) {
+                        sawShardedFailure.set(true);
+                        while (ownerGate.getCount() > 0) {
+                            ownerGate.countDown();
                         }
                     }
                 });
@@ -438,13 +447,13 @@ public class ParallelGroupByErrorTest extends AbstractCairoTest {
                     }
                     Assert.assertTrue("expected ImplicitCastException for: " + sql, failed);
                     TestUtils.assertNoSlotLeak(factory, sql);
-                    Assert.assertTrue("expected sharding to be enabled before failure for: " + sql, sawSharded.get());
+                    Assert.assertTrue("expected a worker to fail inside a sharded reducer for: " + sql, sawShardedFailure.get());
                 } finally {
+                    locks.setTestAcquireLatch(null);
                     locks.setTestBeforeSlotRelease(null);
                 }
             }
         }
-        Assert.assertTrue("expected at least one worker to fail inside a sharded reducer for: " + sql, sawShardedFailure.get());
     }
 
     private static void createMixedVarcharTable(CairoEngine eng, SqlExecutionContext ctx, boolean toParquet) throws Exception {
@@ -484,7 +493,7 @@ public class ParallelGroupByErrorTest extends AbstractCairoTest {
                         + keyExpr + ", 2::INT, 3::INT, "
                         + "CASE WHEN x % 5 = 0 THEN x ELSE NULL END, "
                         + vkExpr
-                        + " FROM long_sequence(384)",
+                        + " FROM long_sequence(" + MIXED_TABLE_ROW_COUNT + ")",
                 ctx
         );
         if (toParquet) {
