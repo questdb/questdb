@@ -99,11 +99,6 @@ public class CompositeColumnFileTrimTest extends AbstractCairoTest {
         assertMemoryLeak(() -> assertTrimmedAfterDedupMerge(true));
     }
 
-    /**
-     * Windows refuses to shorten a file while any view of it is mapped, and a reader of the partition maps its column
-     * files. The trim is best-effort: the refused bytes stay, exactly as they did before files were trimmed, and the
-     * close and the commits after it go on.
-     */
     @Test
     public void testFullyDuplicateCommitLeavesFilesUntouched() throws Exception {
         assertMemoryLeak(() -> assertFullyDuplicateCommitLeavesFilesUntouched(false, false, false, false));
@@ -129,6 +124,11 @@ public class CompositeColumnFileTrimTest extends AbstractCairoTest {
         assertMemoryLeak(() -> assertFullyDuplicateCommitLeavesFilesUntouched(true, false, false, false));
     }
 
+    /**
+     * Windows refuses to shorten a file while any view of it is mapped, and a reader of the partition maps its column
+     * files. The trim is best-effort: the refused bytes stay, exactly as they did before files were trimmed, and the
+     * close and the commits after it go on.
+     */
     @Test
     public void testRefusedTrimLeavesTheFileUsable() throws Exception {
         final WindowsMappedTruncateFacade ff = new WindowsMappedTruncateFacade();
@@ -181,18 +181,53 @@ public class CompositeColumnFileTrimTest extends AbstractCairoTest {
         }
     }
 
+    private static void createDedupDay() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, "1G");
+        // The merge leaves as many dead rows as live ones; nothing may fold them away before the files are looked at.
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_ROWS_RATIO, "10.0");
+        execute("CREATE TABLE x (v LONG, s STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts)");
+        execute("INSERT INTO x SELECT x, 'abc', timestamp_sequence('2024-01-01', 1_000_000L) FROM long_sequence(40_000)");
+        execute("INSERT INTO x VALUES (0, 'abc', '2024-01-03')");
+        drainWalQueue();
+    }
+
+    private static TreeMap<String, Long> partitionFileLengths(TableToken token, boolean isGeometryIgnored) throws IOException {
+        final TreeMap<String, Long> lengths = new TreeMap<>();
+        final java.nio.file.Path tableDir = Paths.get(configuration.getDbRoot(), token.getDirName());
+        try (Stream<java.nio.file.Path> files = java.nio.file.Files.walk(tableDir)) {
+            files.filter(java.nio.file.Files::isRegularFile)
+                    .filter(f -> f.getParent().getFileName().toString().startsWith("2024-"))
+                    .filter(f -> !isGeometryIgnored || !f.getFileName().toString().startsWith("_geometry"))
+                    .forEach(f -> lengths.put(tableDir.relativize(f).toString(), f.toFile().length()));
+        }
+        Assert.assertFalse(lengths.isEmpty());
+        return lengths;
+    }
+
+    private static void setPartitionPath(Path path, TableReader reader, TableToken token) {
+        path.of(configuration.getDbRoot()).concat(token.getDirName());
+        TableUtils.setPathForNativePartition(
+                path,
+                reader.getMetadata().getTimestampType(),
+                reader.getPartitionedBy(),
+                reader.getPartitionTimestampByIndex(0),
+                reader.getTxFile().getPartitionNameTxn(0)
+        );
+    }
+
     /**
      * Three hourly partitions, the last one included, through a frame cache of two: a commit whose every row matches a
      * stored one, values included, must leave every file of every partition as it was, as the non-composite path does.
      * A composite partition appends a geometry record on every commit, so its {@code _geometry} files are left out.
      */
     private void assertFullyDuplicateCommitLeavesFilesUntouched(
-            boolean mixedIo,
+            boolean isMixedIo,
             boolean isIndexed,
             boolean isComposite,
             boolean isTrimRefused
     ) throws Exception {
-        node1.setProperty(PropertyKey.DEBUG_CAIRO_ALLOW_MIXED_IO, mixedIo);
+        node1.setProperty(PropertyKey.DEBUG_CAIRO_ALLOW_MIXED_IO, isMixedIo);
         node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
         node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_FRAME_CACHE_SIZE, 2);
         node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, "1G");
@@ -248,32 +283,8 @@ public class CompositeColumnFileTrimTest extends AbstractCairoTest {
                 .returns(expected);
     }
 
-    private static TreeMap<String, Long> partitionFileLengths(TableToken token, boolean isGeometryIgnored) throws IOException {
-        final TreeMap<String, Long> lengths = new TreeMap<>();
-        final java.nio.file.Path tableDir = Paths.get(configuration.getDbRoot(), token.getDirName());
-        try (Stream<java.nio.file.Path> files = java.nio.file.Files.walk(tableDir)) {
-            files.filter(java.nio.file.Files::isRegularFile)
-                    .filter(f -> f.getParent().getFileName().toString().startsWith("2024-"))
-                    .filter(f -> !isGeometryIgnored || !f.getFileName().toString().startsWith("_geometry"))
-                    .forEach(f -> lengths.put(tableDir.relativize(f).toString(), f.toFile().length()));
-        }
-        Assert.assertFalse(lengths.isEmpty());
-        return lengths;
-    }
-
-    private static void setPartitionPath(Path path, TableReader reader, TableToken token) {
-        path.of(configuration.getDbRoot()).concat(token.getDirName());
-        TableUtils.setPathForNativePartition(
-                path,
-                reader.getMetadata().getTimestampType(),
-                reader.getPartitionedBy(),
-                reader.getPartitionTimestampByIndex(0),
-                reader.getTxFile().getPartitionNameTxn(0)
-        );
-    }
-
-    private void assertTrimmedAfterDedupMerge(boolean mixedIo) throws Exception {
-        node1.setProperty(PropertyKey.DEBUG_CAIRO_ALLOW_MIXED_IO, mixedIo);
+    private void assertTrimmedAfterDedupMerge(boolean isMixedIo) throws Exception {
+        node1.setProperty(PropertyKey.DEBUG_CAIRO_ALLOW_MIXED_IO, isMixedIo);
         // Pooled frame columns capture the FilesFacade they were built with; start from a fresh pool.
         engine.resetFrameFactory();
         createDedupDay();
@@ -289,14 +300,7 @@ public class CompositeColumnFileTrimTest extends AbstractCairoTest {
             Assert.assertTrue(reader.getTxFile().isPartitionComposite(0));
             final long e = reader.getGeometry().getE(0);
             Assert.assertTrue("the merge did not write at the tail [e=" + e + ']', e > 40_000);
-            path.of(configuration.getDbRoot()).concat(token.getDirName());
-            TableUtils.setPathForNativePartition(
-                    path,
-                    reader.getMetadata().getTimestampType(),
-                    reader.getPartitionedBy(),
-                    reader.getPartitionTimestampByIndex(0),
-                    reader.getTxFile().getPartitionNameTxn(0)
-            );
+            setPartitionPath(path, reader, token);
             final FilesFacade ff = configuration.getFilesFacade();
             assertFileLength(ff, path, "v.d", e * Long.BYTES);
             assertFileLength(ff, path, "ts.d", e * Long.BYTES);
@@ -308,16 +312,5 @@ public class CompositeColumnFileTrimTest extends AbstractCairoTest {
                 .noRandomAccess()
                 .expectSize()
                 .returns("c\ts\td\n40001\t2728020000\t1\n");
-    }
-
-    private static void createDedupDay() throws Exception {
-        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
-        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, "1G");
-        // The merge leaves as many dead rows as live ones; nothing may fold them away before the files are looked at.
-        node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_ROWS_RATIO, "10.0");
-        execute("CREATE TABLE x (v LONG, s STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts)");
-        execute("INSERT INTO x SELECT x, 'abc', timestamp_sequence('2024-01-01', 1_000_000L) FROM long_sequence(40_000)");
-        execute("INSERT INTO x VALUES (0, 'abc', '2024-01-03')");
-        drainWalQueue();
     }
 }
