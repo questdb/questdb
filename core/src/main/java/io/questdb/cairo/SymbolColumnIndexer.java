@@ -137,16 +137,20 @@ public class SymbolColumnIndexer implements ColumnIndexer, Mutable {
             long partitionNameTxn,
             boolean allowFreshIfMissing
     ) {
-        this.columnTop = columnTop;
-        try {
-            this.writer.of(path, name, columnNameTxn, partitionTimestamp, partitionNameTxn, allowFreshIfMissing);
-            this.ff = columnMem.getFilesFacade();
-            // we don't own the fd, it comes from column mem
-            this.fd = columnMem.getFd();
-        } catch (Throwable e) {
-            this.close();
-            throw e;
-        }
+        configureFollowerAndWriter(path, name, columnNameTxn, columnMem, columnTop, partitionTimestamp, partitionNameTxn, allowFreshIfMissing, false);
+    }
+
+    @Override
+    public void configureFollowerAndWriterOrInit(
+            Path path,
+            CharSequence name,
+            long columnNameTxn,
+            MemoryMA columnMem,
+            long columnTop,
+            long partitionTimestamp,
+            long partitionNameTxn
+    ) {
+        configureFollowerAndWriter(path, name, columnNameTxn, columnMem, columnTop, partitionTimestamp, partitionNameTxn, false, true);
     }
 
     @Override
@@ -310,6 +314,33 @@ public class SymbolColumnIndexer implements ColumnIndexer, Mutable {
     @Override
     public boolean tryLock(long expectedSequence) {
         return Unsafe.cas(this, SEQUENCE_OFFSET, expectedSequence, expectedSequence + 1);
+    }
+
+    private void configureFollowerAndWriter(
+            Path path,
+            CharSequence name,
+            long columnNameTxn,
+            MemoryMA columnMem,
+            long columnTop,
+            long partitionTimestamp,
+            long partitionNameTxn,
+            boolean allowFreshIfMissing,
+            boolean isInitIfUninitialised
+    ) {
+        this.columnTop = columnTop;
+        try {
+            if (isInitIfUninitialised) {
+                this.writer.openOrInit(path, name, columnNameTxn, partitionTimestamp, partitionNameTxn);
+            } else {
+                this.writer.of(path, name, columnNameTxn, partitionTimestamp, partitionNameTxn, allowFreshIfMissing);
+            }
+            this.ff = columnMem.getFilesFacade();
+            // we don't own the fd, it comes from column mem
+            this.fd = columnMem.getFd();
+        } catch (Throwable e) {
+            this.close();
+            throw e;
+        }
     }
 
     static {

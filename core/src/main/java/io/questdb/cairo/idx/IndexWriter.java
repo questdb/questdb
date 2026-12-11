@@ -284,6 +284,16 @@ public interface IndexWriter extends Closeable, Mutable {
     default void openFromO3Context(boolean isInit) {
     }
 
+    /**
+     * Opens an existing index key file or initializes a fresh one when the file is absent
+     * or holds an uninitialised partial-init leftover with no matching value files.
+     * Implementations that do not support partial-init recovery delegate to
+     * {@link #of(Path, CharSequence, long, long, long)}.
+     */
+    default void openOrInit(Path path, CharSequence name, long columnNameTxn, long partitionTimestamp, long partitionNameTxn) {
+        of(path, name, columnNameTxn, partitionTimestamp, partitionNameTxn);
+    }
+
     default void publishPendingPurges(
             MessageBus messageBus,
             TableToken tableToken,
@@ -409,6 +419,25 @@ public interface IndexWriter extends Closeable, Mutable {
      *                   a new index then needs no directory listing to start past what was there
      */
     default void setO3PathContext(Path path, CharSequence name, long columnNameTxn, long upcomingTxn, boolean hasNoFiles) {
+        setO3PathContext(path, name, columnNameTxn, upcomingTxn, hasNoFiles, false);
+    }
+
+    /**
+     * Installs path and mode context that the next {@link #openFromO3Context} call consumes.
+     *
+     * @param hasNoFiles          true when the caller has just removed every file of the column instance from the
+     *                            directory: a new index then needs no directory listing to start past what was there
+     * @param isExistingPartition true when opening an existing live partition: preserves any pre-existing initialised
+     *                            key file instead of unlinking it when opening with {@code isInit == true}
+     */
+    default void setO3PathContext(
+            Path path,
+            CharSequence name,
+            long columnNameTxn,
+            long upcomingTxn,
+            boolean hasNoFiles,
+            boolean isExistingPartition
+    ) {
     }
 
     /**

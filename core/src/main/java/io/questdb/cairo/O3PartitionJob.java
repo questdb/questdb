@@ -843,9 +843,9 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             final IndexWriter indexWriter = IndexFactory.createWriter(indexType, tableWriter.getConfiguration());
             try {
                 // A column whose first row in this partition is this very write has no index files yet,
-                // since the writer that would have built them was never opened for it. Build them now.
-                final boolean isFresh = !ff.exists(IndexFactory.keyFileName(indexType, partitionDir.trimTo(dirLen), colName, colNameTxn));
-                indexWriter.of(partitionDir.trimTo(dirLen), colName, colNameTxn, isFresh);
+                // since the writer that would have built them was never opened for it. Reopen any
+                // initialised .pk to keep sealTxn monotonic, or initialise when absent / partial-init.
+                ((PostingIndexWriter) indexWriter).openOrInit(partitionDir.trimTo(dirLen), colName, colNameTxn);
                 // The covered sidecar a deferred purge has to find later lives under the partition
                 // directory, which the path-based of() above does not carry.
                 indexWriter.setPartitionContext(partitionTimestamp, srcNameTxn, tableWriter);
@@ -868,8 +868,14 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 // current one, and droppable by the recovery walk if the commit never gets there.
                 indexWriter.setNextTxnAtSeal(tableWriter.getTxn() + 1L, tableWriter.getPostingSealSavePointCover());
                 // A no-op on the normal path; it only acts on a stale tail an earlier failure left at or
-                // above lo, which has to go before the same rows are recorded again.
-                indexWriter.rollbackConditionally(lo);
+                // above lo, which has to go before the same rows are recorded again. When rewriting from
+                // the column top, rotate sealTxn via discardForRebuild() so rollbackConditionally() does
+                // not truncate an existing .pk chain in place.
+                if (hasStaleIndexedTail && lo == columnTop) {
+                    ((PostingIndexWriter) indexWriter).discardForRebuild();
+                } else {
+                    indexWriter.rollbackConditionally(lo);
+                }
                 final LPSZ dataFile = dFile(partitionDir.trimTo(dirLen), colName, colNameTxn);
                 final long fd = openRO(ff, dataFile, LOG);
                 try {
@@ -1321,6 +1327,9 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     Frame target = frameFactory.openRW(stagingPath, partitionTimestamp, metadata, ctx.transientVersions, ctx, 0);
                     Frame source = frameFactory.openRO(sourcePath, partitionTimestamp, metadata, ctx.srcColumnVersions, sourceExtent)
             ) {
+                // Scratch staging holds column data for the merge below until cleanup removes the directory
+                // before publish; defer posting indexing so staging skips index builds completely.
+                target.setDeferPostingIndexing(true);
                 // One piece after another into the same files: open each column file once, not once per piece.
                 target.setKeepColumnsOpen(true);
                 source.setKeepColumnsOpen(true);
@@ -7921,6 +7930,16 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                         // table writer, which publishes them once no reader is
                         // pinned in their txn window.
                         indexWriter.setPartitionContext(partitionTimestamp, srcNameTxn, tableWriter);
+                        // Arm the upcoming table txn before the add() loop: once
+                        // add() crosses the spill budget and auto-seals at
+                        // MAX_GEN_COUNT, publishToChain() stamps that entry and
+                        // recordPostingSealPurge() copies its txnAtSeal. Without
+                        // this tag, inline seals fall back to txnAtSeal=0, so
+                        // recordPostingSealPurge() produces an empty [0, 0) window
+                        // and recoveryDropAbandoned() cannot drop them.
+                        // Keep the 1-arg overload because this method runs on
+                        // parallel O3 worker threads. No-op on BitmapIndexWriter.
+                        indexWriter.setNextTxnAtSeal(tableWriter.getTxn() + 1L);
 
                         // The column is present in the parquet file (looked up above). The decoder
                         // reads the rows of a column top the file keeps as NULL, so the index covers
@@ -7961,14 +7980,6 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                             indexWriter.setMaxValue(parquetMetadata.getIndexRowCount() - 1);
                         }
 
-                        // Tag the chain entry with the upcoming txn so that if
-                        // the surrounding O3 / parquet-rewrite path crashes
-                        // before txWriter.commit lands, recoveryDropAbandoned
-                        // on the next writer-open drops this entry. Without
-                        // the tag, slot[0].TXN_AT_SEAL defaults to 0 and the
-                        // entry would be undroppable, surfacing stale rows.
-                        // No-op on BitmapIndexWriter.
-                        indexWriter.setNextTxnAtSeal(tableWriter.getTxn() + 1L);
                         // Set the table's effective commit mode before either commit path below. These writers
                         // come from TableWriter's o3BasketPool and of() does not reset the mode, so without this
                         // the flush grade would depend on whether the pooled instance last passed through

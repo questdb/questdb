@@ -1176,12 +1176,18 @@ public class PostingSealPurgeTest extends AbstractCairoTest {
     public void testPurgeSparesIndexRecreatedFromColumnTop() throws Exception {
         final AtomicBoolean isArmed = new AtomicBoolean();
         final AtomicBoolean isKeyFileRemoved = new AtomicBoolean();
+        final AtomicReference<String> priorValueFileSuffix = new AtomicReference<>();
         final PostingSealPurgeJob[] purgeJob = {null};
         final FilesFacade ff = new TestFilesFacadeImpl() {
             @Override
             public long openRW(LPSZ name, int opts) {
                 final long fd = super.openRW(name, opts);
-                if (isKeyFileRemoved.get() && Utf8s.containsAscii(name, "s.pv.") && isArmed.compareAndSet(true, false)) {
+                final String priorSuffix = priorValueFileSuffix.get();
+                if (isArmed.get()
+                        && priorSuffix != null
+                        && Utf8s.containsAscii(name, "s.pv.")
+                        && !Utf8s.endsWithAscii(name, priorSuffix)
+                        && isArmed.compareAndSet(true, false)) {
                     runPurgeJob(purgeJob[0]);
                 }
                 return fd;
@@ -1189,7 +1195,7 @@ public class PostingSealPurgeTest extends AbstractCairoTest {
 
             @Override
             public boolean removeQuiet(LPSZ name) {
-                if (isArmed.get() && Utf8s.containsAscii(name, "s.pk.")) {
+                if (priorValueFileSuffix.get() != null && Utf8s.containsAscii(name, "s.pk.")) {
                     isKeyFileRemoved.set(true);
                 }
                 return super.removeQuiet(name);
@@ -1202,10 +1208,38 @@ public class PostingSealPurgeTest extends AbstractCairoTest {
             try (PostingSealPurgeJob job = new PostingSealPurgeJob(engine)) {
                 purgeJob[0] = job;
                 final TableToken token = prepareIndexRecreationFromColumnTop();
+                try (TableReader reader = engine.getReader(token);
+                     Path path = new Path().of(configuration.getDbRoot()).concat(token.getDirName())) {
+                    final long partitionTimestamp = MicrosTimestampDriver.floor("2024-01-01T00:00:00.000000Z");
+                    final int partitionIndex = reader.getTxFile().getPartitionIndex(partitionTimestamp);
+                    final long colNameTxn = reader.getColumnVersionReader().getColumnNameTxn(
+                            partitionTimestamp,
+                            reader.getMetadata().getWriterIndex(reader.getMetadata().getColumnIndex("s"))
+                    );
+                    TableUtils.setPathForNativePartition(
+                            path,
+                            reader.getTxFile().getTimestampType(),
+                            reader.getPartitionedBy(),
+                            partitionTimestamp,
+                            reader.getTxFile().getPartitionNameTxn(partitionIndex)
+                    );
+                    final long headSealTxn = PostingIndexUtils.readSealTxnFromKeyFile(
+                            configuration.getFilesFacade(),
+                            PostingIndexUtils.keyFileName(path, "s", colNameTxn)
+                    );
+                    assertTrue("fixture: the index must have a head", headSealTxn > -1);
+                    priorValueFileSuffix.set(
+                            colNameTxn == COLUMN_NAME_TXN_NONE
+                                    ? "s.pv." + headSealTxn
+                                    : "s.pv." + colNameTxn + "." + headSealTxn
+                    );
+                }
                 isArmed.set(true);
                 execute("INSERT INTO t SELECT timestamp_sequence('2024-01-01T21:00:00', 1_000_000L), 0, 'k' || x FROM long_sequence(3)");
                 drainWalQueue();
-                assertFalse("the purge must have run while the index was recreated", isArmed.get());
+                priorValueFileSuffix.set(null);
+                assertFalse("the key file must stay intact at column top", isKeyFileRemoved.get());
+                assertFalse("the purge must have run while the rotated value file was opened", isArmed.get());
                 assertFalse("table is suspended", engine.getTableSequencerAPI().isSuspended(token));
             }
             assertQuery("SELECT s, count() c FROM t WHERE s IN ('k0', 'k1', 'k2', 'k3') ORDER BY s")

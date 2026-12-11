@@ -97,6 +97,25 @@ public final class PostingIndexChainHeader {
     }
 
     /**
+     * Returns true when both header pages show an uninitialised or partial-init
+     * seqlock layout produced before {@code PostingIndexWriter.initKeyMemory}
+     * (or {@link #initialiseEmpty}) finishes publishing Page A: Page B is zero,
+     * and Page A has zero or torn {@code 2L} seqlock bounds (covering zero-filled
+     * allocations after a failed mmap, mid-init crashes, and torn 512-byte sector
+     * write reordering between offsets 0 and 4088). Returns false for stable
+     * published headers and for non-zero corrupt or odd seqlocks.
+     */
+    public static boolean isUninitialised(MemoryR keyMem) {
+        long seqStartA = keyMem.getLong(PostingIndexUtils.PAGE_A_OFFSET + PostingIndexUtils.V2_HEADER_OFFSET_SEQUENCE_START);
+        long seqEndA = keyMem.getLong(PostingIndexUtils.PAGE_A_OFFSET + PostingIndexUtils.V2_HEADER_OFFSET_SEQUENCE_END);
+        long seqStartB = keyMem.getLong(PostingIndexUtils.PAGE_B_OFFSET + PostingIndexUtils.V2_HEADER_OFFSET_SEQUENCE_START);
+        long seqEndB = keyMem.getLong(PostingIndexUtils.PAGE_B_OFFSET + PostingIndexUtils.V2_HEADER_OFFSET_SEQUENCE_END);
+        return seqStartB == 0L && seqEndB == 0L
+                && ((seqStartA == 0L && (seqEndA == 0L || seqEndA == 2L))
+                || (seqStartA == 2L && seqEndA == 0L));
+    }
+
+    /**
      * Publish a new header state to the inactive page and seqlock-flip it
      * to active. The previously-active page becomes inactive; readers still
      * mid-flight on it complete their seqlock retry and pick up the new
