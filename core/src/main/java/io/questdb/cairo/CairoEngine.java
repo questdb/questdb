@@ -2570,7 +2570,7 @@ public class CairoEngine implements Closeable, WriterSource {
             synchronized (this) {
                 planner = legacyPlanner;
                 if (planner == null) {
-                    planner = getSqlCompilerFactory().newLegacyPlanner(this);
+                    planner = SqlCompilerFactory.createLegacyPlanner(getSqlCompilerFactory(), this);
                     legacyPlanner = planner;
                 }
             }

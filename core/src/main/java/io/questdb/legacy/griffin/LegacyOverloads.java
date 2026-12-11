@@ -48,64 +48,60 @@ final class LegacyOverloads {
         return OVERLOAD_PRIORITY_MATRIX[OVERLOAD_PRIORITY_N * fromTag + toTag];
     }
 
-    static {
-        final short[][] overloadPriority = new short[][]{
-                /* 0 UNDEFINED   */  {DOUBLE, FLOAT, STRING, VARCHAR, LONG, TIMESTAMP, DATE, INT, CHAR, SHORT, BYTE, BOOLEAN}
-                /* 1  BOOLEAN    */, {BOOLEAN}
-                /* 2  BYTE       */, {BYTE, SHORT, INT, LONG, FLOAT, DOUBLE, DECIMAL}
-                /* 3  SHORT      */, {SHORT, INT, LONG, FLOAT, DOUBLE, CHAR, DECIMAL}
-                /* 4  CHAR       */, {CHAR, STRING, VARCHAR, SHORT, INT, LONG, FLOAT, DOUBLE}
-                /* 5  INT        */, {INT, LONG, FLOAT, DOUBLE, TIMESTAMP, DATE, DECIMAL}
-                /* 6  LONG       */, {LONG, DOUBLE, TIMESTAMP, DATE, DECIMAL}
-                /* 7  DATE       */, {DATE, TIMESTAMP, LONG, DOUBLE}
-                /* 8  TIMESTAMP  */, {TIMESTAMP, LONG, DATE, DOUBLE}
-                /* 9  FLOAT      */, {FLOAT, DOUBLE}
-                /* 10 DOUBLE     */, {DOUBLE}
-                /* 11 STRING     */, {STRING, VARCHAR, CHAR, DOUBLE, LONG, INT, FLOAT, SHORT, BYTE, TIMESTAMP, DATE, SYMBOL, IPv4}
-                /* 12 SYMBOL     */, {SYMBOL, STRING, VARCHAR, CHAR, INT, TIMESTAMP}
-                /* 13 LONG256    */, {LONG256, LONG}
-                /* 14 GEOBYTE    */, {GEOBYTE, GEOSHORT, GEOINT, GEOLONG, GEOHASH}
-                /* 15 GEOSHORT   */, {GEOSHORT, GEOINT, GEOLONG, GEOHASH}
-                /* 16 GEOINT     */, {GEOINT, GEOLONG, GEOHASH}
-                /* 17 GEOLONG    */, {GEOLONG, GEOHASH}
-                /* 18 BINARY     */, {BINARY}
-                /* 19 UUID       */, {UUID, STRING}
-                /* 20 CURSOR     */, {CURSOR}
-                /* 21 unused     */, {}
-                /* 22 unused     */, {}
-                /* 23 unused     */, {}
-                /* 24 LONG128    */, {LONG128}
-                /* 25 IPv4       */, {IPv4, STRING, VARCHAR}
-                /* 26 VARCHAR    */, {VARCHAR, STRING, CHAR, DOUBLE, LONG, INT, FLOAT, SHORT, BYTE, TIMESTAMP, DATE, SYMBOL, IPv4}
-                /* 27 ARRAY      */, {ARRAY}
-                /* 28 DECIMAL8   */, {DECIMAL8, DECIMAL16, DECIMAL32, DECIMAL64, DECIMAL128, DECIMAL256, DECIMAL}
-                /* 29 DECIMAL16  */, {DECIMAL16, DECIMAL32, DECIMAL64, DECIMAL128, DECIMAL256, DECIMAL}
-                /* 30 DECIMAL32  */, {DECIMAL32, DECIMAL64, DECIMAL128, DECIMAL256, DECIMAL}
-                /* 31 DECIMAL64  */, {DECIMAL64, DECIMAL128, DECIMAL256, DECIMAL}
-                /* 32 DECIMAL128 */, {DECIMAL128, DECIMAL256, DECIMAL}
-                /* 33 DECIMAL256 */, {DECIMAL256, DECIMAL}
-                /* 34 DECIMAL    */, {}
-                /* 35 unused     */, {}
-                /* 36 unused     */, {}
-                /* 37 unused     */, {}
-                /* 38 unused     */, {}
-                /* 39 INTERVAL   */, {INTERVAL, STRING}
-                /* 40 VARCHAR_SLICE */, {VARCHAR, STRING, CHAR, DOUBLE, LONG, INT, FLOAT, SHORT, BYTE, TIMESTAMP, DATE, SYMBOL, IPv4}
-                /* 41 NULL       */, {VARCHAR, STRING, DOUBLE, FLOAT, LONG, INT}
-        };
-        for (short fromTag = UNDEFINED; fromTag < NULL; fromTag++) {
-            for (short toTag = BOOLEAN; toTag <= NULL; toTag++) {
-                short value = OVERLOAD_NONE;
-                short[] priority = overloadPriority[fromTag];
-                for (short i = 0; i < priority.length; i++) {
-                    if (priority[i] == toTag) {
-                        value = i;
-                        break;
-                    }
-                }
-                OVERLOAD_PRIORITY_MATRIX[OVERLOAD_PRIORITY_N * fromTag + toTag] = value;
+    // Lists the types fromTag converts to, nearest first. Master listed its rows by position, which a type tag
+    // added after it would shift onto the wrong types; naming each row's tag keeps every row on its type.
+    private static void priority(short fromTag, short... toTags) {
+        for (int i = 0; i < toTags.length; i++) {
+            final int index = OVERLOAD_PRIORITY_N * fromTag + toTags[i];
+            if (OVERLOAD_PRIORITY_MATRIX[index] == OVERLOAD_NONE) {
+                OVERLOAD_PRIORITY_MATRIX[index] = i;
             }
         }
+    }
+
+    static {
+        // A type converts to no other type unless its row below lists it. Tags master left unused, and any tag
+        // added after master, keep that empty row.
+        for (short fromTag = UNDEFINED; fromTag < NULL; fromTag++) {
+            for (short toTag = BOOLEAN; toTag <= NULL; toTag++) {
+                OVERLOAD_PRIORITY_MATRIX[OVERLOAD_PRIORITY_N * fromTag + toTag] = OVERLOAD_NONE;
+            }
+        }
+        priority(UNDEFINED, DOUBLE, FLOAT, STRING, VARCHAR, LONG, TIMESTAMP, DATE, INT, CHAR, SHORT, BYTE, BOOLEAN);
+        priority(BOOLEAN, BOOLEAN);
+        priority(BYTE, BYTE, SHORT, INT, LONG, FLOAT, DOUBLE, DECIMAL);
+        priority(SHORT, SHORT, INT, LONG, FLOAT, DOUBLE, CHAR, DECIMAL);
+        priority(CHAR, CHAR, STRING, VARCHAR, SHORT, INT, LONG, FLOAT, DOUBLE);
+        priority(INT, INT, LONG, FLOAT, DOUBLE, TIMESTAMP, DATE, DECIMAL);
+        priority(LONG, LONG, DOUBLE, TIMESTAMP, DATE, DECIMAL);
+        priority(DATE, DATE, TIMESTAMP, LONG, DOUBLE);
+        priority(TIMESTAMP, TIMESTAMP, LONG, DATE, DOUBLE);
+        priority(FLOAT, FLOAT, DOUBLE);
+        priority(DOUBLE, DOUBLE);
+        priority(STRING, STRING, VARCHAR, CHAR, DOUBLE, LONG, INT, FLOAT, SHORT, BYTE, TIMESTAMP, DATE, SYMBOL, IPv4);
+        priority(SYMBOL, SYMBOL, STRING, VARCHAR, CHAR, INT, TIMESTAMP);
+        priority(LONG256, LONG256, LONG);
+        priority(GEOBYTE, GEOBYTE, GEOSHORT, GEOINT, GEOLONG, GEOHASH);
+        priority(GEOSHORT, GEOSHORT, GEOINT, GEOLONG, GEOHASH);
+        priority(GEOINT, GEOINT, GEOLONG, GEOHASH);
+        priority(GEOLONG, GEOLONG, GEOHASH);
+        priority(BINARY, BINARY);
+        priority(UUID, UUID, STRING);
+        priority(CURSOR, CURSOR);
+        priority(LONG128, LONG128);
+        priority(IPv4, IPv4, STRING, VARCHAR);
+        priority(VARCHAR, VARCHAR, STRING, CHAR, DOUBLE, LONG, INT, FLOAT, SHORT, BYTE, TIMESTAMP, DATE, SYMBOL, IPv4);
+        priority(ARRAY, ARRAY);
+        priority(DECIMAL8, DECIMAL8, DECIMAL16, DECIMAL32, DECIMAL64, DECIMAL128, DECIMAL256, DECIMAL);
+        priority(DECIMAL16, DECIMAL16, DECIMAL32, DECIMAL64, DECIMAL128, DECIMAL256, DECIMAL);
+        priority(DECIMAL32, DECIMAL32, DECIMAL64, DECIMAL128, DECIMAL256, DECIMAL);
+        priority(DECIMAL64, DECIMAL64, DECIMAL128, DECIMAL256, DECIMAL);
+        priority(DECIMAL128, DECIMAL128, DECIMAL256, DECIMAL);
+        priority(DECIMAL256, DECIMAL256, DECIMAL);
+        priority(INTERVAL, INTERVAL, STRING);
+        priority(VARCHAR_SLICE, VARCHAR, STRING, CHAR, DOUBLE, LONG, INT, FLOAT, SHORT, BYTE, TIMESTAMP, DATE, SYMBOL, IPv4);
+        // NULL keeps the zero row: a NULL argument matches any type at no distance, as in master, whose
+        // priority row for NULL its fill loop never reached.
         // When null used as func arg, default to string as function factory arg to avoid weird behaviour
         OVERLOAD_PRIORITY_MATRIX[OVERLOAD_PRIORITY_N * NULL + STRING] = OVERLOAD_FULL;
         // Do the same for symbol -> avoids weird null behaviour

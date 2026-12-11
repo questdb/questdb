@@ -57,7 +57,7 @@ public class LegacyPlannerImpl implements LegacyPlanner {
      * contract with the planner changed.
      */
     public static FunctionFactoryCache getFunctionFactoryCache(CairoEngine engine) {
-        return ((LegacyPlannerImpl) engine.getLegacyPlanner()).functionFactoryCache;
+        return of(engine).functionFactoryCache;
     }
 
     /**
@@ -65,7 +65,7 @@ public class LegacyPlannerImpl implements LegacyPlanner {
      * master leased one from {@link CairoEngine#getSqlCompiler()}.
      */
     public static SqlCompiler getSqlCompiler(CairoEngine engine) {
-        return ((LegacyPlannerImpl) engine.getLegacyPlanner()).getSqlCompiler();
+        return of(engine).getSqlCompiler();
     }
 
     @Override
@@ -94,5 +94,10 @@ public class LegacyPlannerImpl implements LegacyPlanner {
             factories.add(legacyFactoryOf(factory));
         }
         return new FunctionFactoryCache(engine.getConfiguration(), factories);
+    }
+
+    // SqlCompilerFactory.createLegacyPlanner() refuses any other planner, so the cast cannot fail.
+    private static LegacyPlannerImpl of(CairoEngine engine) {
+        return (LegacyPlannerImpl) engine.getLegacyPlanner();
     }
 }

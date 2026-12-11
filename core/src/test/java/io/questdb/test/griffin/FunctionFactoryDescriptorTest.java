@@ -97,6 +97,31 @@ public class FunctionFactoryDescriptorTest {
     }
 
     @Test
+    public void testControlSymbolsAndQuotesAreInvalidFunctionNames() {
+        // The rejected names and characters must not depend on which classes loaded first: a function
+        // cache built before any SQL parser class initialized validates the same as one built after.
+        for (String name : new String[]{";", ")", ",", "/*", "/*+", "*/", "--", "[", "]"}) {
+            try {
+                FunctionFactoryDescriptor.validateSignatureAndGetNameSeparator(name + "(I)");
+                Assert.fail("must reject function name: " + name);
+            } catch (SqlException e) {
+                Assert.assertEquals(0, e.getPosition());
+                TestUtils.assertEquals("invalid function name character: " + name + "(I)", e.getFlyweightMessage());
+            }
+        }
+        for (char c : new char[]{' ', '"', '\''}) {
+            final String signature = "a" + c + "b(I)";
+            try {
+                FunctionFactoryDescriptor.validateSignatureAndGetNameSeparator(signature);
+                Assert.fail("must reject function name character: " + c);
+            } catch (SqlException e) {
+                Assert.assertEquals(0, e.getPosition());
+                TestUtils.assertEquals("invalid character: " + c, e.getFlyweightMessage());
+            }
+        }
+    }
+
+    @Test
     public void testComparisonCastAndMembershipOverloads() {
         final FunctionFactoryCache cache = new FunctionFactoryCache(
                 new DefaultTestCairoConfiguration("."),

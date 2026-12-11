@@ -35,6 +35,7 @@ import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
 import io.questdb.legacy.griffin.LegacyPlannerImpl;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.griffin.GenerationStepContext;
 import io.questdb.test.tools.FaultInjectedException;
@@ -171,6 +172,80 @@ public class SqlCodeGeneratorCleanupTest extends AbstractCairoTest {
                         + " THEN price ELSE 0 END) OVER (PARTITION BY sym ORDER BY price) FROM "
                         + "(SELECT sym, price, ts FROM trades UNION ALL SELECT sym, price, ts FROM trades)"
         );
+    }
+
+    @Test
+    public void testLegacyHashJoinGroupByFilterContextFailuresCloseStolenFiltersOnce() throws Exception {
+        // Fails each read of the getter that AsyncFilterContext and every other page frame reducer
+        // allocate from, in turn. The build filter context adopts the filter stolen from the build input
+        // and frees it when its constructor fails, so the generator must not free it again.
+        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+        final FaultInjectingConfiguration config = new FaultInjectingConfiguration(
+                configuration,
+                FaultMethod.PAGE_FRAME_REDUCE_ROW_ID_LIST_CAPACITY,
+                null,
+                false
+        );
+        TestUtils.assertMemoryLeak(() -> {
+            try (
+                    CairoEngine faultEngine = new CairoEngine(config);
+                    SqlExecutionContextImpl context = new SqlExecutionContextImpl(faultEngine, 4)
+                            .with(faultEngine.getConfiguration().getFactoryProvider().getSecurityContextFactory().getRootContext(), null);
+                    SqlCompiler compiler = faultEngine.getSqlCompiler()
+            ) {
+                context.setParallelGroupByEnabled(true);
+                context.setParallelHashJoinGroupByEnabled(true);
+                faultEngine.execute("CREATE TABLE r (plant_id INT, energy DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", context);
+                faultEngine.execute("CREATE TABLE p (plant_id INT, country SYMBOL, capacity DOUBLE)", context);
+                faultEngine.execute("""
+                        INSERT INTO r SELECT (x % 4)::INT, x::DOUBLE, timestamp_sequence('2024-01-01', 3_600_000_000L)
+                        FROM long_sequence(100)""", context);
+                faultEngine.execute("INSERT INTO p VALUES (1, 'ES', 5.0), (2, 'IT', 7.0), (3, 'DE', 0.5)", context);
+                final String query = "SELECT p.country, count(*) n, sum(r.energy) energy FROM r JOIN p ON r.plant_id = p.plant_id"
+                        + " WHERE p.capacity > 1 AND (" + TestFaultFunctionFactory.CALL + " OR p.capacity < 0)"
+                        + " AND r.energy > 2 AND (" + TestFaultFunctionFactory.CALL + " OR r.energy < 0) ORDER BY country";
+                final String expected = """
+                        country\tn\tenergy
+                        ES\t24\t1224.0
+                        IT\t24\t1248.0
+                        """;
+                final StringSink planSink = new StringSink();
+                TestUtils.printSql(compiler, context, "EXPLAIN " + query, planSink);
+                TestUtils.assertContains(planSink, "Async Hash Join Group By");
+                TestUtils.assertContains(planSink, "buildFilter: (1<capacity and (test_fault() or capacity<0))");
+                int faultCount = 0;
+                for (int skippedReads = 0; ; skippedReads++) {
+                    TestFaultFunctionFactory.armCloseFailures(Integer.MAX_VALUE);
+                    config.setArmed(true, skippedReads);
+                    boolean isCompiled = false;
+                    try {
+                        try (RecordCursorFactory factory = compiler.compile(query, context).getRecordCursorFactory()) {
+                            isCompiled = true;
+                            config.setArmed(false);
+                            final StringSink resultSink = new StringSink();
+                            try (RecordCursor cursor = factory.getCursor(context)) {
+                                TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, resultSink);
+                            }
+                        } catch (FaultInjectedException e) {
+                            faultCount++;
+                        }
+                        Assert.assertTrue("query must instantiate test_fault()", TestFaultFunctionFactory.created() > 0);
+                        Assert.assertEquals(
+                                "each test_fault() must be closed exactly once, skipped reads: " + skippedReads,
+                                TestFaultFunctionFactory.created(),
+                                TestFaultFunctionFactory.closeCalls()
+                        );
+                    } finally {
+                        config.setArmed(false);
+                        TestFaultFunctionFactory.disarm();
+                    }
+                    if (isCompiled) {
+                        break;
+                    }
+                }
+                Assert.assertTrue("the sweep must fail the build and probe filter contexts", faultCount >= 2);
+            }
+        });
     }
 
     @Test

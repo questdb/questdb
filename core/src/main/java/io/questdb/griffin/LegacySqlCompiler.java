@@ -69,4 +69,14 @@ public interface LegacySqlCompiler extends QuietCloseable {
      * Compiles the SELECT of a view into its factory, as {@link SqlCompiler#generateViewFactory} does.
      */
     RecordCursorFactory generateViewFactory(CharSequence viewSql, SqlExecutionContext executionContext) throws SqlException;
+
+    /**
+     * Applies the leasing compiler's {@link SqlCompiler#setEnableJitNullChecks} switch, which tests set.
+     */
+    void setEnableJitNullChecks(boolean value);
+
+    /**
+     * Applies the leasing compiler's {@link SqlCompiler#setFullFatJoins} switch, which tests set.
+     */
+    void setFullFatJoins(boolean fullFatJoins);
 }

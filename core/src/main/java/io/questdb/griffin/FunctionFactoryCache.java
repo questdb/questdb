@@ -287,4 +287,15 @@ public class FunctionFactoryCache {
     private FunctionFactory createSwappingFactory(String name, FunctionFactory factory) throws SqlException {
         return new ArgSwappingFunctionFactory(name, factory);
     }
+
+    static {
+        // Populated here, where the sets live, rather than by a parser class: a descriptor validates its
+        // name against them whichever classes initialized before it.
+        for (int i = 0, n = SqlCompilerImpl.sqlControlSymbols.size(); i < n; i++) {
+            invalidFunctionNames.add(SqlCompilerImpl.sqlControlSymbols.getQuick(i));
+        }
+        invalidFunctionNameChars.add(' ');
+        invalidFunctionNameChars.add('"');
+        invalidFunctionNameChars.add('\'');
+    }
 }

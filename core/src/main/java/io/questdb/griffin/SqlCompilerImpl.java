@@ -252,6 +252,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     private boolean closed = false;
     // Created on first use, see isColumnNamedInExpiryPolicy().
     private GenericLexer expiryPolicyLexer;
+    // Test switches of the code generator, kept here so that every legacy compiler this one leases runs with them.
+    private boolean isFullFatJoins = false;
+    private boolean isJitNullChecksEnabled = true;
     private boolean isLastGeneratedSelectCacheable;
     //determines how compiler parses query text
     //true - compiler treats whole input as single query and doesn't stop on ';'. Default mode.
@@ -1190,12 +1193,20 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     @Override
     public void setEnableJitNullChecks(boolean value) {
         planner.setEnableJitNullChecks(value);
+        isJitNullChecksEnabled = value;
+        if (legacyCompiler != null) {
+            legacyCompiler.setEnableJitNullChecks(value);
+        }
     }
 
     @TestOnly
     @Override
     public void setFullFatJoins(boolean value) {
         planner.setFullFatJoins(value);
+        isFullFatJoins = value;
+        if (legacyCompiler != null) {
+            legacyCompiler.setFullFatJoins(value);
+        }
     }
 
     @TestOnly
@@ -7730,7 +7741,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
 
     private LegacySqlCompiler legacyCompiler() {
         if (legacyCompiler == null) {
-            legacyCompiler = engine.getLegacyPlanner().getSqlCompiler();
+            final LegacySqlCompiler compiler = engine.getLegacyPlanner().getSqlCompiler();
+            // A pooled compiler keeps the switches its previous lessee set, so set both every time.
+            compiler.setFullFatJoins(isFullFatJoins);
+            compiler.setEnableJitNullChecks(isJitNullChecksEnabled);
+            legacyCompiler = compiler;
         }
         return legacyCompiler;
     }

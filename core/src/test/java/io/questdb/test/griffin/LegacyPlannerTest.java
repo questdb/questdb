@@ -30,6 +30,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.DefaultCairoConfiguration;
+import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.file.BlockFileReader;
 import io.questdb.cairo.pool.SqlCompilerPool;
@@ -45,6 +46,7 @@ import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.griffin.BatchCallback;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.LegacyPlanner;
+import io.questdb.griffin.LegacySqlCompiler;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerFactory;
 import io.questdb.griffin.SqlCompilerFactoryImpl;
@@ -60,6 +62,7 @@ import io.questdb.legacy.griffin.SqlUtil;
 import io.questdb.legacy.griffin.model.IQueryModel;
 import io.questdb.legacy.griffin.model.QueryModel;
 import io.questdb.mp.SOCountDownLatch;
+import io.questdb.std.Chars;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
@@ -432,6 +435,65 @@ public class LegacyPlannerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCompilerFactoryMustCreateLegacyPlannerImpl() throws Exception {
+        // Legacy classes reach the planner's function cache and compiler pool through the engine, so a
+        // factory that wraps the planner in its own LegacyPlanner must fail where the engine creates it,
+        // naming the contract, instead of with a ClassCastException deep inside a legacy compile.
+        assertMemoryLeak(() -> {
+            final AtomicInteger closedDelegates = new AtomicInteger();
+            final SqlCompilerFactory factory = new SqlCompilerFactory() {
+                @Override
+                public SqlCompilerImpl getInstance(CairoEngine engine) {
+                    return SqlCompilerFactoryImpl.INSTANCE.getInstance(engine);
+                }
+
+                @Override
+                public LegacyPlanner newLegacyPlanner(CairoEngine engine) {
+                    final LegacyPlanner delegate = SqlCompilerFactory.super.newLegacyPlanner(engine);
+                    return new LegacyPlanner() {
+                        @Override
+                        public void close() {
+                            closedDelegates.incrementAndGet();
+                            delegate.close();
+                        }
+
+                        @Override
+                        public LegacySqlCompiler getSqlCompiler() {
+                            return delegate.getSqlCompiler();
+                        }
+                    };
+                }
+            };
+            setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+            try (
+                    CairoEngine planningEngine = new CairoEngine(configuration) {
+                        @Override
+                        public SqlCompilerFactory getSqlCompilerFactory() {
+                            return factory;
+                        }
+                    };
+                    SqlExecutionContextImpl context = new SqlExecutionContextImpl(planningEngine, 1)
+                            .with(AllowAllSecurityContext.INSTANCE, null, null, -1, null)
+            ) {
+                for (int i = 0; i < 2; i++) {
+                    try (SqlCompiler compiler = planningEngine.getSqlCompiler()) {
+                        compiler.compile("SELECT 1", context);
+                        Assert.fail("the engine must refuse a planner that is not a LegacyPlannerImpl");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "legacy planner must be io.questdb.legacy.griffin.LegacyPlannerImpl");
+                        TestUtils.assertContains(e.getFlyweightMessage(), "LegacyPlannerTest$");
+                    }
+                    Assert.assertEquals("the refused planner must be closed", i + 1, closedDelegates.get());
+                }
+                setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "false");
+                try (SqlCompiler compiler = planningEngine.getSqlCompiler()) {
+                    TestUtils.assertEquals("x\n1\n", printSql(compiler, context, "SELECT 1 x"));
+                }
+            }
+        });
+    }
+
+    @Test
     public void testConstructorFailureClosesAsOfJoinStolenFilterOnce() throws Exception {
         assertConstructorFailuresCloseOnce(FaultMethod.SQL_AS_OF_JOIN_LOOK_AHEAD, (config, faultEngine, context, fixture) ->
                 assertConstructorFailureClosesOnce(
@@ -788,6 +850,75 @@ public class LegacyPlannerTest extends AbstractCairoTest {
             setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
             printSql(PLAN_SQL);
             TestUtils.assertEquals(LEGACY_PLAN, sink);
+        });
+    }
+
+    @Test
+    public void testLeasedLegacyCompilerFollowsTestSwitches() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (sym SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE b (sym SYMBOL, w INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO a VALUES
+                    ('x', 1, '2024-01-01T00:00:01'),
+                    ('y', NULL, '2024-01-01T00:00:02'),
+                    ('x', -1, '2024-01-01T00:00:03')
+                    """);
+            execute("INSERT INTO b VALUES ('x', 10, '2024-01-01T00:00:00'), ('y', 20, '2024-01-01T00:00:00')");
+            final String asOfPlan = "EXPLAIN SELECT a.v, b.w FROM a ASOF JOIN b ON (sym)";
+            // Without null checks the compiled filter compares the INT NULL sentinel as the smallest
+            // INT, so it keeps the NULL row that a filter with null checks drops.
+            final String filter = "SELECT v FROM a WHERE v < 0";
+            final int jitMode = sqlExecutionContext.getJitMode();
+            sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                try {
+                    TestUtils.assertContains(printSql(compiler, sqlExecutionContext, asOfPlan), "AsOf Join Fast");
+                    TestUtils.assertEquals("v\n-1\n", printSql(compiler, sqlExecutionContext, filter));
+                    // set while the compiler holds a lease, and kept across the next lease
+                    for (int lease = 0; lease < 2; lease++) {
+                        compiler.setFullFatJoins(true);
+                        compiler.setEnableJitNullChecks(false);
+                        final CharSequence plan = printSql(compiler, sqlExecutionContext, asOfPlan);
+                        TestUtils.assertContains(plan, "AsOf Join");
+                        Assert.assertFalse(plan.toString(), Chars.contains(plan, "AsOf Join Fast"));
+                        TestUtils.assertEquals("v\nnull\n-1\n", printSql(compiler, sqlExecutionContext, filter));
+                        compiler.clear();
+                    }
+                } finally {
+                    compiler.setFullFatJoins(false);
+                    compiler.setEnableJitNullChecks(true);
+                }
+                // the lease the switches were set on goes back to the pool with them undone
+                TestUtils.assertContains(printSql(compiler, sqlExecutionContext, asOfPlan), "AsOf Join Fast");
+                TestUtils.assertEquals("v\n-1\n", printSql(compiler, sqlExecutionContext, filter));
+            } finally {
+                sqlExecutionContext.setJitMode(jitMode);
+            }
+        });
+    }
+
+    @Test
+    public void testLegacyPlannerFollowsMemoizationSwitch() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            // AbstractTest switches memoization off for every test, and the legacy planner must follow
+            allowFunctionMemoization();
+            execute("CREATE TABLE m (d DOUBLE)");
+            execute("INSERT INTO m VALUES (1.0), (2.0)");
+            final String sql = "SELECT d + 1.0 v, v * 2 w FROM m";
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                TestUtils.assertContains(printSql(compiler, sqlExecutionContext, "EXPLAIN " + sql), "memoize(d+1.0)");
+                io.questdb.griffin.codegen.SqlCodeGenerator.ALLOW_FUNCTION_MEMOIZATION = false;
+                try {
+                    final CharSequence plan = printSql(compiler, sqlExecutionContext, "EXPLAIN " + sql);
+                    Assert.assertFalse(plan.toString(), Chars.contains(plan, "memoize"));
+                    TestUtils.assertEquals("v\tw\n2.0\t4.0\n3.0\t6.0\n", printSql(compiler, sqlExecutionContext, sql));
+                } finally {
+                    io.questdb.griffin.codegen.SqlCodeGenerator.ALLOW_FUNCTION_MEMOIZATION = true;
+                }
+            }
         });
     }
 
@@ -1446,6 +1577,8 @@ public class LegacyPlannerTest extends AbstractCairoTest {
     @Test
     public void testSubQueryStabilityMatchesMaster() throws Exception {
         assertMemoryLeak(() -> {
+            // the plan below is the server's, which memoizes; AbstractTest switches memoization off for tests
+            allowFunctionMemoization();
             execute("CREATE TABLE si (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
                     INSERT INTO si VALUES

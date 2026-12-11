@@ -239,13 +239,4 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
         return resolver.createCall(resolution, node.token, node.position, args, argPositions,
                 literal != null ? literal.token : null, literal != null ? literal.position : 0, sqlExecutionContext);
     }
-
-    static {
-        for (int i = 0, n = SqlCompilerImpl.sqlControlSymbols.size(); i < n; i++) {
-            FunctionFactoryCache.invalidFunctionNames.add(SqlCompilerImpl.sqlControlSymbols.getQuick(i));
-        }
-        FunctionFactoryCache.invalidFunctionNameChars.add(' ');
-        FunctionFactoryCache.invalidFunctionNameChars.add('\"');
-        FunctionFactoryCache.invalidFunctionNameChars.add('\'');
-    }
 }

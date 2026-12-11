@@ -125,7 +125,7 @@ import java.util.ArrayDeque;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
-import static io.questdb.legacy.griffin.SqlCodeGenerator.ALLOW_FUNCTION_MEMOIZATION;
+import static io.questdb.griffin.codegen.SqlCodeGenerator.ALLOW_FUNCTION_MEMOIZATION;
 import static io.questdb.legacy.griffin.SqlCodeGenerator.joinsRequiringTimestamp;
 import static io.questdb.legacy.griffin.SqlKeywords.*;
 import static io.questdb.legacy.griffin.model.ExpressionNode.*;

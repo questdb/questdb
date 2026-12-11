@@ -452,6 +452,7 @@ import java.util.Arrays;
 
 import static io.questdb.cairo.ColumnType.*;
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.*;
+import static io.questdb.griffin.codegen.SqlCodeGenerator.ALLOW_FUNCTION_MEMOIZATION;
 import static io.questdb.legacy.griffin.SqlKeywords.*;
 import static io.questdb.legacy.griffin.model.ExpressionNode.*;
 import static io.questdb.legacy.griffin.model.IQueryModel.JOIN_UNNEST;
@@ -544,7 +545,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private static final IntObjHashMap<VectorAggregateFunctionConstructor> minConstructors = new IntObjHashMap<>();
     private static final IntObjHashMap<VectorAggregateFunctionConstructor> nsumConstructors = new IntObjHashMap<>();
     private static final IntObjHashMap<VectorAggregateFunctionConstructor> sumConstructors = new IntObjHashMap<>();
-    public static boolean ALLOW_FUNCTION_MEMOIZATION = true;
     private final ArrayColumnTypes arrayColumnTypes = new ArrayColumnTypes();
     private final BytecodeAssembler asm = new BytecodeAssembler();
     private final CairoConfiguration configuration;
@@ -6411,13 +6411,20 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 } else {
                     build = buildInput;
                 }
-                buildFilterContext = new AsyncFilterContext(configuration, LegacyRuntimeArguments.filterResources(buildCompiledFilter,
-                        buildBindVarMemory, buildBindVarFunctions, buildFilter, null, workerBuildFilters), workerCount, 0, 0, 0);
+                // AsyncFilterContext frees the filter resources on its own failure, so the finally below
+                // must no longer reach them once the constructor runs.
+                Function buildFilterOwned = buildFilter;
+                ObjList<Function> workerBuildFiltersOwned = workerBuildFilters;
+                CompiledFilter buildCompiledFilterOwned = buildCompiledFilter;
+                MemoryCARW buildBindVarMemoryOwned = buildBindVarMemory;
+                ObjList<Function> buildBindVarFunctionsOwned = buildBindVarFunctions;
                 buildFilter = null;
                 workerBuildFilters = null;
                 buildCompiledFilter = null;
                 buildBindVarMemory = null;
                 buildBindVarFunctions = null;
+                buildFilterContext = new AsyncFilterContext(configuration, LegacyRuntimeArguments.filterResources(buildCompiledFilterOwned,
+                        buildBindVarMemoryOwned, buildBindVarFunctionsOwned, buildFilterOwned, null, workerBuildFiltersOwned), workerCount, 0, 0, 0);
                 if (!probeInput.supportsPageFrameCursor()) {
                     RecordCursorFactory filterFactory = probeInput;
                     Function borrowedFilter = filterFactory.getFilter();

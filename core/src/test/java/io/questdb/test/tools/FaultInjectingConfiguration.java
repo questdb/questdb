@@ -30,6 +30,8 @@ import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.concurrent.atomic.AtomicInteger;
+
 /**
  * A configuration that throws a {@link FaultInjectedException} out of one getter. Tests use it to fail
  * a constructor at a chosen point of a factory's construction: each {@link FaultMethod} names a getter
@@ -46,6 +48,7 @@ import org.jetbrains.annotations.Nullable;
 public class FaultInjectingConfiguration extends CairoConfigurationWrapper {
     private final FaultMethod faultMethod;
     private final Enum<?> faultPoint;
+    private final AtomicInteger remainingSkippedCalls = new AtomicInteger();
     private volatile boolean isArmed;
 
     public FaultInjectingConfiguration(
@@ -129,11 +132,21 @@ public class FaultInjectingConfiguration extends CairoConfigurationWrapper {
     }
 
     public void setArmed(boolean isArmed) {
+        setArmed(isArmed, 0);
+    }
+
+    /**
+     * Arms the getter to return normally on its first {@code skippedCalls} calls and to throw on every
+     * call after them. A test that sweeps {@code skippedCalls} upward from 0 fails each read of the
+     * getter in turn, and stops once a statement completes: no read is left to fail.
+     */
+    public void setArmed(boolean isArmed, int skippedCalls) {
+        remainingSkippedCalls.set(skippedCalls);
         this.isArmed = isArmed;
     }
 
     private void throwIfArmed(FaultMethod candidate) {
-        if (isArmed && faultMethod == candidate) {
+        if (isArmed && faultMethod == candidate && remainingSkippedCalls.getAndDecrement() <= 0) {
             throw faultPoint != null ? new FaultInjectedException(faultPoint) : new FaultInjectedException();
         }
     }
