@@ -48,6 +48,7 @@ public class ApproxPercentileDoubleGroupByFunction extends DoubleFunction implem
     private ObjList<DoubleHistogram> histograms = new ObjList<>();
     private boolean isShared;
     private double percentile;
+    private ApproxPercentileDoubleGroupByFunction primary;
     private int valueIndex;
 
     public ApproxPercentileDoubleGroupByFunction(Function exprFunc, Function percentileFunc, int precision, int funcPosition) {
@@ -108,7 +109,10 @@ public class ApproxPercentileDoubleGroupByFunction extends DoubleFunction implem
         if (histogram.getTotalCount() == 0) {
             return Double.NaN;
         }
-        return histogram.getValueAtPercentile(percentile * 100);
+        // A shared copy reads the percentile its primary validated in init(): keyed GROUP BY
+        // factories never call init() on the copies that serve JOIN LATERAL outer references.
+        final double p = primary != null ? primary.percentile : percentile;
+        return histogram.getValueAtPercentile(p * 100);
     }
 
     @Override
@@ -146,6 +150,7 @@ public class ApproxPercentileDoubleGroupByFunction extends DoubleFunction implem
         this.valueIndex = primary.getValueIndex();
         this.histograms = ((ApproxPercentileDoubleGroupByFunction) primary).histograms;
         this.isShared = true;
+        this.primary = (ApproxPercentileDoubleGroupByFunction) primary;
     }
 
     @Override
