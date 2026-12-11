@@ -412,8 +412,11 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
         // Record this skip walk so a later walk can tell whether the cached frames match its cut.
         // A count-only skip (maxRowsAfterSkip == 0) never writes to frameAddressCache, so it leaves
         // any prior walk's cached layout intact.
+        // Mark the walk non-reusable until the loop completes so a mid-loop exception forces the
+        // next walk to drop any partial speculative entry rather than alias frameMemoryPool.
+        final int skipStartFrameCount = frameCount;
         if (maxRowsAfterSkip != 0) {
-            cachedSkipWalkFrameCount = frameCount;
+            cachedSkipWalkFrameCount = -1;
             cachedSkipWalkTarget = skipTarget;
         }
         PageFrame pageFrame;
@@ -443,6 +446,12 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
                     assert isEntity;
                     assert skipTarget <= Integer.MAX_VALUE;
                     frameSize = frameMemoryPool.countRows(pageFrame, (int) skipTarget);
+                } else if (frameCount < frameAddressCache.getFrameCount()
+                        && !frameAddressCache.describesCachedFrame(frameCount, pageFrame)) {
+                    // Repeated skip walk over an unresolved frame that never caches a resolved
+                    // count (e.g. a sub-window): slot frameCount already holds pass 1's landing
+                    // frame, so count this skipped frame via scratch without aliasing that slot.
+                    frameSize = frameMemoryPool.countRows(pageFrame);
                 } else {
                     frameAddressCache.add(frameCount++, pageFrame);
                     if (canClamp && maxRowsAfterSkip < frameSize - skipTarget) {
@@ -471,6 +480,14 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
                 rowCount.dec(skipTarget);
                 break;
             }
+            if (landingMemory != null && skipStartFrameCount == 0) {
+                // Speculatively cached unresolved frame at slot 0 deduplicated to <= skipTarget.
+                // Nothing has been yielded yet, so drop it now and keep slot 0 for the real
+                // landing frame: Pass 1 and Pass 2 then assign identical ordinals, keeping
+                // Pass 1 rowIds valid for recordAt() across rewinds and letting Pass 2 hit
+                // the cached landing frame directly.
+                resetFrameCache();
+            }
             rowCount.dec(frameSize);
             skipTarget -= frameSize;
             if (skipTarget == 0 && maxRowsAfterSkip == 0) {
@@ -479,6 +496,9 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
                 isExhausted = true;
                 return;
             }
+        }
+        if (maxRowsAfterSkip != 0) {
+            cachedSkipWalkFrameCount = skipStartFrameCount;
         }
 
         // page frame is null when table has no partitions so there's nothing to skip

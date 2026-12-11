@@ -233,6 +233,34 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
     }
 
     /**
+     * Tells whether the entry cached at {@code frameIndex} already stands for {@code frame}, i.e. the two
+     * describe the same rows in the same partition, in the same format. Only then do the cached addresses
+     * belong to the frame the caller is adding, and only then may {@link #add(int, PageFrame)} keep them.
+     */
+    public boolean describesCachedFrame(int frameIndex, @Transient PageFrame frame) {
+        if (frameIndex < 0 || frameIndex >= frameSizes.size()) {
+            return false;
+        }
+        final byte format = frame.getFormat();
+        if (frameFormats.getQuick(frameIndex) != format
+                || frameSizes.getQuick(frameIndex) != frame.getPartitionHi() - frame.getPartitionLo()
+                || rowIdOffsets.getQuick(frameIndex) != Rows.toRowID(frame.getPartitionIndex(), frame.getPartitionLo())
+                || indexRowLos.getQuick(frameIndex) != frame.getIndexRowLo()) {
+            return false;
+        }
+        if (hasCustomFrames && partitionFrameStates.getQuick(frameIndex) != frame.getPartitionFrameState()) {
+            return false;
+        }
+        if (format == PartitionFormat.PARQUET || frame.getPartitionFrameState() != 0) {
+            return parquetRowGroups.getQuick(frameIndex) == frame.getParquetRowGroup()
+                    && parquetRowGroupLos.getQuick(frameIndex) == frame.getParquetRowGroupLo()
+                    && parquetRowGroupHis.getQuick(frameIndex) == frame.getParquetRowGroupHi()
+                    && parquetDecoders.getQuick(frameIndex) == frame.getParquetDecoder();
+        }
+        return true;
+    }
+
+    /**
      * Returns the flat auxPageAddresses list for direct access.
      * Use with {@link #toColumnOffset(int)} for efficient batch operations.
      */
@@ -651,31 +679,6 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
                     .put("invalid page frame dedup key page count [actual=").put(count).put(']');
         }
         return count;
-    }
-
-    /**
-     * Tells whether the entry cached at {@code frameIndex} already stands for {@code frame}, i.e. the two
-     * describe the same rows in the same partition, in the same format. Only then do the cached addresses
-     * belong to the frame the caller is adding, and only then may {@link #add(int, PageFrame)} keep them.
-     */
-    private boolean describesCachedFrame(int frameIndex, @Transient PageFrame frame) {
-        final byte format = frame.getFormat();
-        if (frameFormats.getQuick(frameIndex) != format
-                || frameSizes.getQuick(frameIndex) != frame.getPartitionHi() - frame.getPartitionLo()
-                || rowIdOffsets.getQuick(frameIndex) != Rows.toRowID(frame.getPartitionIndex(), frame.getPartitionLo())
-                || indexRowLos.getQuick(frameIndex) != frame.getIndexRowLo()) {
-            return false;
-        }
-        if (hasCustomFrames && partitionFrameStates.getQuick(frameIndex) != frame.getPartitionFrameState()) {
-            return false;
-        }
-        if (format == PartitionFormat.PARQUET || frame.getPartitionFrameState() != 0) {
-            return parquetRowGroups.getQuick(frameIndex) == frame.getParquetRowGroup()
-                    && parquetRowGroupLos.getQuick(frameIndex) == frame.getParquetRowGroupLo()
-                    && parquetRowGroupHis.getQuick(frameIndex) == frame.getParquetRowGroupHi()
-                    && parquetDecoders.getQuick(frameIndex) == frame.getParquetDecoder();
-        }
-        return true;
     }
 
     /**
