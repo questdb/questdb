@@ -540,22 +540,26 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
      * {@code isParquetReached}, see {@link #isParquetInProbeReach(long, long, long, long)}:
      * without the copy, every slot that probes decodes the frames its matches land on into its own
      * share of the decode cache, where the copy decodes each frame once and caches none of them for
-     * the probe. While those frames fit a share, the ratio then weighs the native rows alone, so a
-     * build of Parquet rows alone copies for any such probe. Once they decode past a share,
-     * {@code isParquetOverReaderCache}, a slot whose matches move between them decodes them again and
-     * again, so the build copies for any such probe, however many native rows it has. The matches of
-     * a probe that cannot land on that many frames make the slots decode fewer frames in all than
-     * the copy would, however often they decode one again, so the ratio weighs all the build's rows,
-     * Parquet rows too, as it does a native build's, whatever the cache: such a build copies exactly
-     * when a native build of as many rows would. A native build is always in reach, and weighs all
-     * its rows. The probe's count is its frame rows, before any row filter, so a selective probe
-     * filter can copy a build it need not; the byte bound caps what that costs.
+     * While those frames fit a reader's cache, an unbounded probe weighs the native rows alone, so
+     * a build of Parquet rows alone copies for any such probe; a probe bounded by a LIMIT or client
+     * first-read row count ({@code isProbeLimited}) weighs all the build's rows instead, so a short
+     * read does not eagerly decode and copy an entire Parquet build that fits the reader's cache.
+     * Once the frames decode past a reader's cache, {@code isParquetOverReaderCache}, a reader
+     * whose matches move between them decodes them again and again, so the build copies for any
+     * probe in reach, however many native rows it has. The matches of a probe that cannot land on
+     * that many frames make the slots decode fewer frames in all than the copy would, however often
+     * they decode one again, so the ratio weighs all the build's rows, Parquet rows too, as it does
+     * a native build's, whatever the cache: such a build copies exactly when a native build of as
+     * many rows would. A native build is always in reach, and weighs all its rows. The probe's
+     * count is its frame rows, before any row filter, so a selective probe filter can copy a build
+     * it need not; the byte bound caps what that costs.
      */
     public static boolean isPayloadCopyWorthIt(
             long buildRows,
             long parquetBuildRows,
             boolean isParquetReached,
             boolean isParquetOverReaderCache,
+            boolean isProbeLimited,
             int copyRowSize,
             long probeRows,
             long copyMaxSize,
@@ -569,7 +573,7 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
         if (!isParquetReached) {
             return probeRows >= copyMinProbeRatio * buildRows;
         }
-        return isParquetOverReaderCache || probeRows >= copyMinProbeRatio * (buildRows - parquetBuildRows);
+        return isParquetOverReaderCache || probeRows >= copyMinProbeRatio * (isProbeLimited ? buildRows : buildRows - parquetBuildRows);
     }
 
     /**
@@ -1879,7 +1883,7 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
      * then read the copy. On failure the caller runs {@link #clear()}, which releases the copy.
      */
     void maybeCopyPayload(long probeRows, SqlExecutionCircuitBreaker circuitBreaker, PageFrameRoundDispatcher dispatcher) {
-        maybeCopyPayload(probeRows, false, circuitBreaker, dispatcher);
+        maybeCopyPayload(probeRows, false, false, circuitBreaker, dispatcher);
     }
 
     /**
@@ -1888,14 +1892,23 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
      * them for the fused GROUP BY, unless a filter that the join stole from its probe input keeps
      * the probe's rows: the probe's count is its frame rows, which such a filter thins, often to a
      * few, whose matches then read too few build rows to repay the copy. Such a probe copies only a
-     * build whose Parquet frames with kept rows decode past a probe reader's share of the decode
-     * cache, see {@link HashJoinBuildFrames#isReaderCacheExceeded(long)}, which its matches could land
-     * on as often as the copy decodes them, since the readers would otherwise decode them again and
-     * again; and only within the copy's byte bound.
+     * build whose Parquet frames with kept rows decode past a reader's decode cache, see
+     * {@link HashJoinBuildFrames#isReaderCacheExceeded(long)}, which its matches could land on as
+     * often as the copy decodes them, since the readers would otherwise decode them again and
+     * again; and only within the copy's byte bound. When {@code isProbeLimited} holds, the caller
+     * bounded {@code probeRows} by a LIMIT or client first-read row count, and Parquet rows count
+     * toward the probe ratio as native rows do unless the frames exceed a reader's decode cache.
      *
      * @param isProbeFiltered true when the execution's probe input runs a filter that the join stole
+     * @param isProbeLimited  true when a LIMIT or client first-read row count bounds {@code probeRows}
      */
-    void maybeCopyPayload(long probeRows, boolean isProbeFiltered, SqlExecutionCircuitBreaker circuitBreaker, PageFrameRoundDispatcher dispatcher) {
+    void maybeCopyPayload(
+            long probeRows,
+            boolean isProbeFiltered,
+            boolean isProbeLimited,
+            SqlExecutionCircuitBreaker circuitBreaker,
+            PageFrameRoundDispatcher dispatcher
+    ) {
         assert frozen != null && !isPayloadCopied;
         final double minProbeRatio = isBuiltInRounds ? copyParallelMinProbeRatio : copyMinProbeRatio;
         final long buildRows = frozen.getRowCount();
@@ -1904,7 +1917,7 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
                 && parquetBuildRows > 0
                 && buildFrames.isReaderCacheExceeded(parquetFrameRows);
         if ((!isProbeFiltered || isParquetOverReaderCache)
-                && isPayloadCopyWorthIt(buildRows, parquetBuildRows, isParquetReached, isParquetOverReaderCache, buildFrames.getCopyRowSize(), probeRows, copyMaxSize, minProbeRatio)) {
+                && isPayloadCopyWorthIt(buildRows, parquetBuildRows, isParquetReached, isParquetOverReaderCache, isProbeLimited, buildFrames.getCopyRowSize(), probeRows, copyMaxSize, minProbeRatio)) {
             if (isBuiltInRounds) {
                 // A parallel build keeps each partition's rows in one region of the heap, so a pass in
                 // heap order would walk the frames once per partition, or it keeps each frame's rows

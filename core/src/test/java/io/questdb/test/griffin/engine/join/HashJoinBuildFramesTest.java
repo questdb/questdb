@@ -963,17 +963,19 @@ public class HashJoinBuildFramesTest extends AbstractCairoTest {
                                         frozen.getKeyCount(), parquetFrameCount);
                                 // Without a byte bound and a probe ratio every payload that the copy can
                                 // hold copies, for any probe, and no payload that it cannot.
-                                Assert.assertEquals(caseLabel, !isVarSize, HashJoinBuildStage.isPayloadCopyWorthIt(buildRows, parquetFrameRows,
-                                        isParquetReached, isOverReaderCache, frames.getCopyRowSize(), probeRows, Long.MAX_VALUE, 0));
-                                // Nor under the configured bound and either configured probe ratio.
-                                if (isVarSize) {
-                                    for (double ratio : new double[]{
-                                            configuration.getSqlParallelHashJoinGroupByPayloadCopyMinProbeRatio(),
-                                            configuration.getSqlParallelHashJoinGroupByPayloadCopyParallelMinProbeRatio()
-                                    }) {
-                                        Assert.assertFalse(caseLabel, HashJoinBuildStage.isPayloadCopyWorthIt(buildRows, parquetFrameRows,
-                                                isParquetReached, isOverReaderCache, frames.getCopyRowSize(), probeRows,
-                                                configuration.getSqlParallelHashJoinGroupByPayloadCopyMaxSize(), ratio));
+                                for (boolean isProbeLimited : new boolean[]{false, true}) {
+                                    Assert.assertEquals(caseLabel, !isVarSize, HashJoinBuildStage.isPayloadCopyWorthIt(buildRows, parquetFrameRows,
+                                            isParquetReached, isOverReaderCache, isProbeLimited, frames.getCopyRowSize(), probeRows, Long.MAX_VALUE, 0));
+                                    // Nor under the configured bound and either configured probe ratio.
+                                    if (isVarSize) {
+                                        for (double ratio : new double[]{
+                                                configuration.getSqlParallelHashJoinGroupByPayloadCopyMinProbeRatio(),
+                                                configuration.getSqlParallelHashJoinGroupByPayloadCopyParallelMinProbeRatio()
+                                        }) {
+                                            Assert.assertFalse(caseLabel, HashJoinBuildStage.isPayloadCopyWorthIt(buildRows, parquetFrameRows,
+                                                    isParquetReached, isOverReaderCache, isProbeLimited, frames.getCopyRowSize(), probeRows,
+                                                    configuration.getSqlParallelHashJoinGroupByPayloadCopyMaxSize(), ratio));
+                                        }
                                     }
                                 }
                             }
@@ -983,18 +985,30 @@ public class HashJoinBuildFramesTest extends AbstractCairoTest {
                             // What keeps a payload that the copy holds from copying: a byte bound one
                             // byte short of the copy, and a build without rows; at the bound it copies.
                             final long copySize = buildRows * frames.getCopyRowSize();
-                            Assert.assertFalse(label, HashJoinBuildStage.isPayloadCopyWorthIt(buildRows, parquetFrameRows, true, true,
+                            Assert.assertFalse(label, HashJoinBuildStage.isPayloadCopyWorthIt(buildRows, parquetFrameRows, true, true, false,
                                     frames.getCopyRowSize(), buildRows, copySize - 1, 0));
-                            Assert.assertTrue(label, HashJoinBuildStage.isPayloadCopyWorthIt(buildRows, parquetFrameRows, true, true,
+                            Assert.assertTrue(label, HashJoinBuildStage.isPayloadCopyWorthIt(buildRows, parquetFrameRows, true, true, false,
                                     frames.getCopyRowSize(), buildRows, copySize, 0));
-                            Assert.assertFalse(label, HashJoinBuildStage.isPayloadCopyWorthIt(0, 0, true, true,
+                            Assert.assertFalse(label, HashJoinBuildStage.isPayloadCopyWorthIt(0, 0, true, true, false,
                                     frames.getCopyRowSize(), buildRows, Long.MAX_VALUE, 0));
                             // A probe that does not repay the copy under a probe ratio, in reach of the
                             // Parquet frames or not, while they fit a reader's share.
-                            Assert.assertFalse(label, HashJoinBuildStage.isPayloadCopyWorthIt(buildRows, parquetFrameRows, false, false,
+                            Assert.assertFalse(label, HashJoinBuildStage.isPayloadCopyWorthIt(buildRows, parquetFrameRows, false, false, false,
                                     frames.getCopyRowSize(), buildRows - 1, Long.MAX_VALUE, 1));
-                            Assert.assertFalse(label, HashJoinBuildStage.isPayloadCopyWorthIt(buildRows, parquetFrameRows, true, false,
+                            Assert.assertFalse(label, HashJoinBuildStage.isPayloadCopyWorthIt(buildRows, parquetFrameRows, true, false, false,
                                     frames.getCopyRowSize(), buildRows - parquetFrameRows - 1, Long.MAX_VALUE, 1));
+                            // A limited probe weighs all build rows, Parquet rows included, unless the
+                            // Parquet frames exceed a reader's decode cache.
+                            Assert.assertTrue(label, HashJoinBuildStage.isPayloadCopyWorthIt(buildRows, buildRows, true, false, false,
+                                    frames.getCopyRowSize(), 1, Long.MAX_VALUE, 0.4));
+                            Assert.assertFalse(label, HashJoinBuildStage.isPayloadCopyWorthIt(buildRows, buildRows, true, false, true,
+                                    frames.getCopyRowSize(), 1, Long.MAX_VALUE, 0.4));
+                            Assert.assertTrue(label, HashJoinBuildStage.isPayloadCopyWorthIt(buildRows, buildRows, true, true, true,
+                                    frames.getCopyRowSize(), 1, Long.MAX_VALUE, 0.4));
+                            Assert.assertFalse(label, HashJoinBuildStage.isPayloadCopyWorthIt(buildRows, parquetFrameRows, true, false, true,
+                                    frames.getCopyRowSize(), buildRows - 1, Long.MAX_VALUE, 1));
+                            Assert.assertTrue(label, HashJoinBuildStage.isPayloadCopyWorthIt(buildRows, parquetFrameRows, true, false, true,
+                                    frames.getCopyRowSize(), buildRows, Long.MAX_VALUE, 1));
                         }
                         if (isVarSize) {
                             // The frames refuse a copy they cannot hold, and the readers keep reading
@@ -1031,6 +1045,57 @@ public class HashJoinBuildFramesTest extends AbstractCairoTest {
                             Assert.assertEquals(label, 42 - 100, v);
                         }
                     }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testReaderCacheExceededRespectsProbeColumnSet() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT, a INT, b LONG, c LONG, d LONG)");
+            try (RecordCursorFactory factory = select("SELECT * FROM t")) {
+                final RecordMetadata metadata = factory.getMetadata();
+                // Payload columns: a (4B), b (8B), c (8B), d (8B) -> 28B total; duplicate b must not double-count.
+                final IntList payload = ints(1, 2, 2, 3, 4);
+                final long rows = 100;
+                // 4 readers -> getReaderCacheSize() = budget / 4 = 1,000B.
+                setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 4_000);
+
+                // 1. Empty probeColumnSet: only the output reader (full 4,000B budget) decodes 2,800B.
+                try (HashJoinBuildFrames emptyProbe = new HashJoinBuildFrames(configuration, payload, metadata, 4, new IntHashSet())) {
+                    Assert.assertFalse(emptyProbe.isReaderCacheExceeded(rows));
+                    // 142 * 28 = 3,976 <= 4,000 fits; 143 * 28 = 4,004 > 4,000 exceeds full budget.
+                    Assert.assertFalse(emptyProbe.isReaderCacheExceeded(142));
+                    Assert.assertTrue(emptyProbe.isReaderCacheExceeded(143));
+                }
+
+                // 2. Narrow probeColumnSet {a(1)} (4B): probe share is 1,000B.
+                final IntHashSet narrowProbe = new IntHashSet();
+                narrowProbe.add(1);
+                try (HashJoinBuildFrames frames = new HashJoinBuildFrames(configuration, payload, metadata, 4, narrowProbe)) {
+                    // 100 rows: probe decodes 400B <= 1,000B, output decodes 2,800B <= 4,000B.
+                    Assert.assertFalse(frames.isReaderCacheExceeded(100));
+                    // 143 rows: probe decodes 572B <= 1,000B, output decodes 4,004B > 4,000B -> exceeded.
+                    Assert.assertTrue(frames.isReaderCacheExceeded(143));
+                }
+
+                // 3. Wider probeColumnSet {b(2), c(3)} (16B): probe share (1,000B) exceeded before full budget.
+                final IntHashSet wideProbe = new IntHashSet();
+                wideProbe.add(2);
+                wideProbe.add(3);
+                try (HashJoinBuildFrames frames = new HashJoinBuildFrames(configuration, payload, metadata, 4, wideProbe)) {
+                    // 62 * 16 = 992 <= 1,000B and 62 * 28 = 1,736 <= 4,000B -> fits both.
+                    Assert.assertFalse(frames.isReaderCacheExceeded(62));
+                    // 63 * 16 = 1,008 > 1,000B share -> exceeded even though 63 * 28 = 1,764 <= 4,000B.
+                    Assert.assertTrue(frames.isReaderCacheExceeded(63));
+                }
+
+                // 4. Null probeColumnSet (all payload columns decoded by probe readers): 28B against 1,000B share.
+                try (HashJoinBuildFrames allProbe = new HashJoinBuildFrames(configuration, payload, metadata, 4, null)) {
+                    // 35 * 28 = 980 <= 1,000B -> fits; 36 * 28 = 1,008 > 1,000B -> exceeded.
+                    Assert.assertFalse(allProbe.isReaderCacheExceeded(35));
+                    Assert.assertTrue(allProbe.isReaderCacheExceeded(36));
                 }
             }
         });

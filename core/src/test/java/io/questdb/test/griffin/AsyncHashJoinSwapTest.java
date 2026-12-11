@@ -592,7 +592,7 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
             }) {
                 final long expected;
                 try (RecordCursorFactory factory = select("SELECT * FROM " + input); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    expected = cursor.size();
+                    expected = cursor.sizeEstimate();
                 }
                 assertSerialSize(input, expected, "SELECT * FROM " + input + " a LEFT JOIN n ON a.k = n.k", true);
                 assertSerialSize(input, expected, "SELECT * FROM n LEFT JOIN " + input + " b ON n.k = b.k", false);
@@ -608,7 +608,7 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
                     final int order = scan.getScanDirection() == RecordCursorFactory.SCAN_DIRECTION_BACKWARD ? ORDER_DESC : ORDER_ASC;
                     final long expected;
                     try (RecordCursor cursor = scan.getCursor(sqlExecutionContext)) {
-                        expected = cursor.size();
+                        expected = cursor.sizeEstimate();
                     }
                     try (PageFrameCursor frameCursor = scan.getPageFrameCursor(sqlExecutionContext, order)) {
                         Assert.assertEquals(sql.contains("WHERE"), frameCursor.hasActivePushdownFilter());

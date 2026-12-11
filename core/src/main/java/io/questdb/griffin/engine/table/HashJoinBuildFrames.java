@@ -170,6 +170,9 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
     // every payload column.
     @Nullable
     private final boolean[] probeDecodedPayload;
+    // Bytes a row that a worker probe reader decodes a Parquet frame to: the size of the distinct
+    // fixed-size columns in probeColumnSet, zero when probe readers decode no build column.
+    private final int probeDecodedRowSize;
     // The most probe readers that one execution reads through, which share the Parquet decode cache budget.
     private final int readerCount;
     // The copied payload of this execution, or zero while readers read the columns where they live.
@@ -254,9 +257,10 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
             this.payloadColumns[i] = column;
             this.payloadSymbols[i] = type == ColumnType.SYMBOL;
             this.payloadTypes[i] = type;
-            payloadColumnSet.add(column);
+            if (payloadColumnSet.add(column)) {
+                decodedRowSize += Math.max(ColumnType.sizeOf(columnType), 0);
+            }
             hasVarSizePayload |= isVarSize(type);
-            decodedRowSize += Math.max(ColumnType.sizeOf(columnType), 0);
             final int size = getCopySize(type);
             if (size < 0) {
                 isCopyable = false;
@@ -272,12 +276,15 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
         if (probeColumnSet == null) {
             this.probeColumnSet = payloadColumnSet;
             this.probeDecodedPayload = null;
+            this.probeDecodedRowSize = decodedRowSize;
         } else {
+            int probeDecodedRowSize = 0;
             this.probeColumnSet = new IntHashSet();
             for (int i = 0, m = probeColumnSet.size(); i < m; i++) {
                 final int column = probeColumnSet.get(i);
                 assert payloadColumnSet.contains(column);
                 this.probeColumnSet.add(column);
+                probeDecodedRowSize += Math.max(ColumnType.sizeOf(buildMetadata.getColumnType(column)), 0);
             }
             boolean[] decoded = null;
             for (int i = 0; i < n; i++) {
@@ -291,6 +298,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
                 }
             }
             this.probeDecodedPayload = decoded;
+            this.probeDecodedRowSize = probeDecodedRowSize;
         }
         this.copyOffsets = isCopyable ? offsets : new int[0];
         this.copyRowSize = isCopyable ? (offset + rowAlignment - 1) & -rowAlignment : 0;
@@ -557,22 +565,29 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
     }
 
     /**
-     * True when Parquet frames of this many rows in all decode to more than a probe reader's share
-     * of the decode cache, {@link #getReaderCacheSize()}. A reader decodes the payload columns of a
-     * frame for all its rows, and keeps the frames it decoded until they fill its share, after which
-     * it evicts the least recently used one, so a reader whose matches keep moving between more
-     * frames than its share holds decodes them again and again.
+     * True when Parquet frames of this many rows in all decode past a reader's decode cache: either
+     * the columns in {@code probeColumnSet} exceed a probe reader's share
+     * ({@link #getReaderCacheSize()}) when worker probe readers decode build columns, or the full
+     * payload exceeds the output reader's full budget
+     * ({@code cairo.sql.parquet.cache.memory.size}). A reader decodes its columns of a frame for
+     * all its rows, and keeps the frames it decoded until they fill its cache, after which it
+     * evicts the least recently used one, so a reader whose matches keep moving between more frames
+     * than its cache holds decodes them again and again.
      * <p>
      * A reader decodes no other column of the build scan: neither a join key, which the key table
      * holds, nor a column that only the build's own filters read, its scan's WHERE filter and an
      * outer join's ON condition on the build alone, which the build decodes once per frame through
      * pools of its own. The planner admits only fixed-size payload columns, so a frame decodes to the
-     * payload's size a row, which the share's budget counts. A payload column that a type change
-     * turned from a var-size type into a fixed-size one after its partition became Parquet decodes
-     * from the stored text instead, which this count misses.
+     * payload's size a row, which the budget counts. A payload column that a type change turned
+     * from a var-size type into a fixed-size one after its partition became Parquet decodes from
+     * the stored text instead, which this count misses.
      */
     public boolean isReaderCacheExceeded(long parquetFrameRows) {
-        return parquetFrameRows > getReaderCacheSize() / Math.max(decodedRowSize, 1);
+        final long cacheSize = configuration.getSqlParquetCacheMemorySize();
+        if (probeDecodedRowSize > 0 && parquetFrameRows > getReaderCacheSize() / probeDecodedRowSize) {
+            return true;
+        }
+        return parquetFrameRows > cacheSize / Math.max(decodedRowSize, 1);
     }
 
     /**

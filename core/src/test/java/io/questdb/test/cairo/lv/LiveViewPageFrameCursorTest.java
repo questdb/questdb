@@ -586,6 +586,72 @@ public class LiveViewPageFrameCursorTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSetPageFrameMaxRowsCapsBaseSlotAndLeadFrames() throws Exception {
+        assertMemoryLeak(() -> {
+            try (
+                    SqlExecutionContext context = new SqlExecutionContextImpl(engine, 2);
+                    LiveViewInMemoryTier tier = new LiveViewInMemoryTier(tierSchema(), COL_TS, PAGE_SIZE);
+                    LiveViewInMemoryBuffer disk = storeOf(0, 12)
+            ) {
+                context.changePageFrameSizes(8, 16);
+                final int slotIdx = tier.acquireRead();
+                // slot: 12 rows, overlap ts 9..12 then lead ts 13..20 (leadStart = 4, lead = 8 rows).
+                fillSlot(tier, slotIdx, disk, 12, 8);
+
+                // Ascending (seam): disk serves [0, 8), slot serves [0, 12).
+                final TestDiskPageFrameCursor ascBase = diskCursor(disk, identityTierColumns(), 8, 12);
+                try (LiveViewPageFrameCursor cursor = new LiveViewPageFrameCursor()) {
+                    cursor.of(context, ascBase, false, tier, slotIdx, tier.getSlot(slotIdx), tier.getSymbolCache(), identityTierColumns());
+                    // Cap above pageFrameMaxRows leaves original 12-row slot and 8-row lead intact.
+                    cursor.setPageFrameMaxRows(32);
+                    Assert.assertEquals(32, ascBase.lastPageFrameMaxRows);
+                    Assert.assertEquals("[4,12]", leadFrameRanges(cursor));
+                    cursor.toTop();
+
+                    // Cap of 3 delegates to base and splits both slot and lead frames to at most 3 rows.
+                    cursor.setPageFrameMaxRows(3);
+                    Assert.assertEquals(3, ascBase.lastPageFrameMaxRows);
+                    Assert.assertEquals("[4,7,7,10,10,12]", leadFrameRanges(cursor));
+                    cursor.toTop();
+                    final StringBuilder slotRanges = new StringBuilder();
+                    PageFrame frame;
+                    int frameCount = 0;
+                    while ((frame = cursor.next()) != null) {
+                        frameCount++;
+                        // First frame is the 8-row stub disk frame; subsequent frames are capped 3-row slot frames.
+                        if (frameCount > 1) {
+                            Assert.assertTrue(frame.getPartitionHi() - frame.getPartitionLo() <= 3);
+                            slotRanges.append('[').append(frame.getPartitionLo()).append(',').append(frame.getPartitionHi()).append(']');
+                        }
+                    }
+                    Assert.assertEquals("[0,3][3,6][6,9][9,12]", slotRanges.toString());
+                    cursor.toTop();
+                    assertTimestamps(drainTimestamps(cursor, metadataOf(identityTierColumns())), 1, 20);
+                }
+
+                // Descending (lead-only): slot serves lead [4, 12) in reverse before disk.
+                final int descSlotIdx = tier.acquireRead();
+                final TestDiskPageFrameCursor descBase = bwdDiskCursor(disk, identityTierColumns(), 8, 12);
+                try (LiveViewPageFrameCursor cursor = new LiveViewPageFrameCursor()) {
+                    cursor.of(context, descBase, true, tier, descSlotIdx, tier.getSlot(descSlotIdx), tier.getSymbolCache(), identityTierColumns());
+                    cursor.setPageFrameMaxRows(3);
+                    Assert.assertEquals(3, descBase.lastPageFrameMaxRows);
+                    final StringBuilder leadDescRanges = new StringBuilder();
+                    for (int i = 0; i < 3; i++) {
+                        final PageFrame frame = cursor.next();
+                        Assert.assertNotNull(frame);
+                        Assert.assertTrue(frame.getPartitionHi() - frame.getPartitionLo() <= 3);
+                        leadDescRanges.append('[').append(frame.getPartitionLo()).append(',').append(frame.getPartitionHi()).append(']');
+                    }
+                    Assert.assertEquals("[9,12][6,9][4,6]", leadDescRanges.toString());
+                    cursor.toTop();
+                    assertDescendingTimestamps(drainTimestamps(cursor, metadataOf(identityTierColumns()), true), 20, 1);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testPartitionScopedWalkServesTheDiskTierOnly() throws Exception {
         // toPartition() scopes the walk to one of the LV table's disk partitions, which
         // drops the tier out of the read until the next toTop(). The slot is not a
@@ -1289,6 +1355,7 @@ public class LiveViewPageFrameCursorTest extends AbstractCairoTest {
         private int nextFrame;
         // Counts the frames the cursor above asked for, so a test can prove it stopped at
         // the seam instead of pulling the hot tail and dropping it.
+        private long lastPageFrameMaxRows = -1;
         private int nextCalls;
         private long remainingRowsInInterval;
 
@@ -1397,6 +1464,11 @@ public class LiveViewPageFrameCursorTest extends AbstractCairoTest {
         @Override
         public TablePageFrameCursor of(SqlExecutionContext executionContext, PartitionFrameCursor partitionFrameCursor) {
             throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void setPageFrameMaxRows(long maxRows) {
+            lastPageFrameMaxRows = maxRows;
         }
 
         @Override

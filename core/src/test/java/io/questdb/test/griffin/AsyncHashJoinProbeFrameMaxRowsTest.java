@@ -104,6 +104,26 @@ public class AsyncHashJoinProbeFrameMaxRowsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testExtraNullColumnProbeRespectsFrameMaxRows() throws Exception {
+        // A WINDOW JOIN with constant-false ON collapses to ExtraNullColumnCursorFactory over the
+        // master scan. Probing it in a parallel hash join must still honor setPageFrameMaxRows()
+        // for both cairo.sql.parallel.hash.join.page.frame.max.rows and fan-out caps.
+        assertMemoryLeak(() -> {
+            createTables();
+            execute("CREATE TABLE wj (k INT, p DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            sqlExecutionContext.changePageFrameSizes(1, 50);
+            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_PAGE_FRAME_MAX_ROWS, 8);
+            final String probeSubquery = "SELECT t.k, t.v, avg(wj.p) p_avg FROM t WINDOW JOIN wj ON false RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW";
+            final String leftSql = "SELECT q.v, q.p_avg, d.w FROM (" + probeSubquery + ") q LEFT JOIN d ON q.k = d.k";
+            assertProbeFrames(leftSql, false, frameRows(100, 8));
+            // Fan-out cap below probe frame max rows (d3 has 3 rows/key; task cap 12 -> 4-row frames).
+            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_TASK_OUTPUT_MAX_ROWS, 12);
+            final String fanOutSql = "SELECT q.v, q.p_avg, d3.w FROM (" + probeSubquery + ") q LEFT JOIN d3 ON q.k = d3.k AND d3.w > q.v";
+            assertProbeFrames(fanOutSql, false, frameRows(100, 4));
+        });
+    }
+
+    @Test
     public void testFanOutFramesFollowTheSmallerCap() throws Exception {
         assertMemoryLeak(() -> {
             createTables();

@@ -436,7 +436,8 @@ class AsyncHashJoinRecordCursor implements NoRandomAccessRecordCursor {
                     probeRows += frameSequence.getFrameRowCount(i);
                 }
                 probeRowCount = probeRows;
-                atom.maybeCopyPayload(probeRows, circuitBreaker, buildRounds);
+                final boolean isProbeLimited = limitRows < probeRows;
+                atom.maybeCopyPayload(isProbeLimited ? limitRows : probeRows, isProbeLimited, circuitBreaker, buildRounds);
                 final HashJoinTupleRing ring = atom.getRing();
                 // Where the builds cap the frames' rows, a probe row may yield several tuples, and a
                 // task may write its cap of them.

@@ -87,21 +87,24 @@ public final class HashJoinInput implements QuietCloseable {
     }
 
     /**
-     * The size that the record cursor of a page frame scan reports when it opens over these frames,
-     * as {@code PageFrameRecordCursorImpl.size()} reports it, or that of a filter over that scan: -1
-     * under a filter, whose cursor keeps rows that it cannot count before it reads them, and -1 under
-     * a Parquet pushdown filter, which skips row groups whose rows the frame cursor counts; otherwise
-     * the frame cursor's size, which is -1 for a scan of timestamp intervals. The serial hash join
-     * swaps its inputs by these sizes, so a parallel hash join that reproduces its order computes them
-     * from the frame cursors it opens instead of the record cursors it never opens. Only a table scan
-     * that reads every row of its frames, rather than the rows of an index, reports its frames' rows as
-     * its size, and the planner makes no other scan the input of a join that may swap.
+     * The estimated size that the record cursor of a page frame scan reports when it opens over
+     * these frames, as {@code PageFrameRecordCursorImpl.sizeEstimate()} reports it, or that of a
+     * filter over that scan: -1 under a filter, whose cursor keeps rows that it cannot count before
+     * it reads them, and -1 under a Parquet pushdown filter, which skips row groups whose rows the
+     * frame cursor counts; otherwise the frame cursor's {@link PageFrameCursor#sizeEstimate()},
+     * which is -1 for a scan of timestamp intervals and reports the reader's row count for cold
+     * Delta tables without opening or binding Delta partition states. The serial hash join swaps
+     * its inputs by {@code RecordCursor.sizeEstimate()}, so a parallel hash join that reproduces
+     * its order computes the same estimate from the frame cursors it opens instead of the record
+     * cursors it never opens. Only a table scan that reads every row of its frames, rather than the
+     * rows of an index, reports its frames' rows as its size estimate, and the planner makes no
+     * other scan the input of a join that may swap.
      *
      * @param cursor          the scan's open page frame cursor
      * @param hasStolenFilter true when the input is a filter over the scan, see {@link #hasStolenFilter()}
      */
     public static long getSerialSize(PageFrameCursor cursor, boolean hasStolenFilter) {
-        return hasStolenFilter || cursor.hasActivePushdownFilter() ? -1 : cursor.size();
+        return hasStolenFilter || cursor.hasActivePushdownFilter() ? -1 : cursor.sizeEstimate();
     }
 
     @Override

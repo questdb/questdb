@@ -200,28 +200,141 @@ public class AsyncHashJoinTuningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPayloadCopyRespectsLimitAndFirstReadRows() throws Exception {
+        // Default probe ratios (0.4 serial, 0.125 parallel): a 64-row probe against a 32-row build
+        // copies when unbounded (64 >= 0.4 * 32 = 12.8), and skips the copy when a SQL LIMIT or
+        // client firstReadRows narrows the probe below the threshold.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_PARALLEL_MIN_ROWS, Long.MAX_VALUE);
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 8);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT (x % 32)::INT k, x v, timestamp_sequence('2024-01-01', 60_000_000) ts " +
+                    "FROM long_sequence(64)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE dn AS (SELECT (x - 1)::INT k, x * 10 w1, x * 20 w2, x * 30 w3, x * 40 w4, " +
+                    "timestamp_sequence('2024-01-01', 3_600_000_000) dts FROM long_sequence(32)) TIMESTAMP(dts) PARTITION BY DAY");
+            // Pure Parquet build: 32 rows across 4 row groups of 8 rows.
+            execute("CREATE TABLE dp_all AS (SELECT (x - 1)::INT k, x * 10 w1, x * 20 w2, x * 30 w3, x * 40 w4, " +
+                    "timestamp_sequence('2024-01-01', 3_600_000_000) dts FROM long_sequence(32)) TIMESTAMP(dts) PARTITION BY DAY");
+            execute("ALTER TABLE dp_all CONVERT PARTITION TO PARQUET WHERE dts < '2024-01-03'");
+            // Mixed build: 24 Parquet rows + 8 native rows.
+            execute("CREATE TABLE dp_mix AS (SELECT (x - 1)::INT k, x * 10 w1, x * 20 w2, x * 30 w3, x * 40 w4, " +
+                    "timestamp_sequence('2024-01-01', 3_600_000_000) dts FROM long_sequence(32)) TIMESTAMP(dts) PARTITION BY DAY");
+            execute("ALTER TABLE dp_mix CONVERT PARTITION TO PARQUET WHERE dts < '2024-01-02'");
+
+            for (String dim : new String[]{"dn", "dp_all", "dp_mix"}) {
+                final String baseSql = "SELECT t.v, d.w1, d.w2, d.w3, d.w4 FROM t JOIN " + dim + " d ON t.k = d.k";
+                // Unbounded copies all three builds.
+                assertCopiedWithRowCount(baseSql, 40, true);
+                // Small LIMIT below parquetFrameCount (4) and below ratio (12.8) skips copy.
+                assertCopiedWithRowCount(baseSql + " LIMIT 2", 40, false);
+                // LIMIT >= parquetFrameCount (4) still below ratio (12.8) skips copy even on pure Parquet.
+                assertCopiedWithRowCount(baseSql + " LIMIT 8", 40, false);
+                // LIMIT lo, hi uses upper bound (10 < 12.8 -> no copy; 20 >= 12.8 -> copies).
+                assertCopiedWithRowCount(baseSql + " LIMIT 2, 10", 40, false);
+                assertCopiedWithRowCount(baseSql + " LIMIT 2, 20", 40, true);
+                // LIMIT >= ratio (16 >= 12.8) or >= probeRows (64) or negative/NULL copies.
+                assertCopiedWithRowCount(baseSql + " LIMIT 16", 40, true);
+                assertCopiedWithRowCount(baseSql + " LIMIT 64", 40, true);
+                assertCopiedWithRowCount(baseSql + " LIMIT -5", 40, true);
+                // Client pagination (firstReadRows = 8 < 12.8) skips copy; unlimited (Long.MAX_VALUE) copies.
+                assertCopiedUnderFirstReadRows(baseSql, 8, false);
+                assertCopiedUnderFirstReadRows(baseSql, 20, true);
+                assertCopiedUnderFirstReadRows(baseSql, Long.MAX_VALUE, true);
+            }
+
+            // Pure Parquet build with LIMIT >= parquetFrameCount (4) still copies when the Parquet
+            // frames genuinely exceed the output reader's full decode cache (32 * 36 = 1,152B > 512B).
+            setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 512);
+            try {
+                final String pqSql = "SELECT t.v, d.w1, d.w2, d.w3, d.w4 FROM t JOIN dp_all d ON t.k = d.k";
+                assertCopiedWithRowCount(pqSql + " LIMIT 8", 40, true);
+                // Below parquetFrameCount (2 < 4): Parquet frames are not in probe reach, so no copy.
+                assertCopiedWithRowCount(pqSql + " LIMIT 2", 40, false);
+            } finally {
+                setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, null);
+            }
+
+            // Tight per-query memory limit: a LIMIT 5 join against a wide fixed-size build must
+            // succeed without allocating a ~16 MiB payload copy.
+            execute("CREATE TABLE fact_big AS (SELECT (x % 100_000)::INT k, x v, timestamp_sequence('2024-01-01', 100_000) ts " +
+                    "FROM long_sequence(200_000)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE dim_wide AS (SELECT (x - 1)::INT k, " +
+                    "x c1, x c2, x c3, x c4, x c5, x c6, x c7, x c8, " +
+                    "x c9, x c10, x c11, x c12, x c13, x c14, x c15, x c16 " +
+                    "FROM long_sequence(100_000))");
+            final String wideLimitSql = "SELECT fact_big.v, d.c1, d.c2, d.c3, d.c4, d.c5, d.c6, d.c7, d.c8, " +
+                    "d.c9, d.c10, d.c11, d.c12, d.c13, d.c14, d.c15, d.c16 " +
+                    "FROM fact_big JOIN dim_wide d ON fact_big.k = d.k LIMIT 5";
+            final String expectedWide = ordinary(wideLimitSql, sqlExecutionContext);
+            // Payload copy would be 100,000 * 136B = ~13.0 MiB on top of the ~4 MiB hash build.
+            // A 10 MiB limit passes without copy and would fail if the payload were copied.
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 10 * 1024 * 1024);
+            try (RecordCursorFactory factory = select(wideLimitSql)) {
+                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                Assert.assertNotNull(join);
+                Assert.assertEquals(expectedWide, result(factory, sqlExecutionContext));
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertFalse(join.getAtom().getStage(0).isPayloadCopied());
+                }
+            } finally {
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+            }
+        });
+    }
+
+    @Test
     public void testPayloadCopyRulePastTheReaderShare() throws Exception {
-        // A decode budget of 256 bytes: a probe reader's share of it, at most a third, holds fewer of
-        // dp's payload rows, a key and w, 12 bytes each, than the twelve of its Parquet frames, which
-        // therefore decode past the share. A copy ratio that no probe here reaches keeps the native
-        // build from copying.
-        setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 256);
+        // dp holds 12 Parquet rows with k (INT, 4B), w (LONG, 8B), w2 (LONG, 8B) -> 20B/row (240B
+        // total for k+w+w2, 144B for k+w). A copy ratio that no probe reaches keeps native builds
+        // from copying so every copy decision depends solely on Parquet decode cache overflow.
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_PARALLEL_MIN_ROWS, Long.MAX_VALUE);
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_PAYLOAD_COPY_MIN_PROBE_RATIO, "1000000");
         assertMemoryLeak(() -> {
             createProbeTable();
-            createBuildTable("dp", true);
+            execute("CREATE TABLE dp AS (SELECT (x % 8)::INT k, x * 10 w, x * 20 w2, timestamp_sequence('2024-01-01', 14_400_000_000) dts " +
+                    "FROM long_sequence(16)) TIMESTAMP(dts) PARTITION BY DAY");
+            execute("ALTER TABLE dp CONVERT PARTITION TO PARQUET WHERE dts < '2024-01-03'");
             createBuildTable("dn", false);
+
+            // 1. No pair filter on build columns (probeColumnSet is empty): only outputReader
+            // decodes k+w (12 * 12B = 144B) into the full decode budget.
             final String filtered = "SELECT t.v, d.w FROM t JOIN #d d ON t.k = d.k WHERE t.v % 2 = 0";
-            // A filtered probe copies the Parquet build past the share, as an unfiltered one does,
-            // and leaves the native build alone, as an unfiltered one does at this ratio.
+            final String filteredLeft = "SELECT t.v, d.w FROM t LEFT JOIN #d d ON t.k = d.k WHERE t.v % 2 = 0";
+            // Budget 256B: fits outputReader (144B <= 256B) even though a probe reader's share
+            // (<= 85B) would not hold 144B -> must NOT copy.
+            setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 256);
+            assertCopied(filtered.replace("#d", "dp"), false);
+            assertCopied(filteredLeft.replace("#d", "dp"), false);
+            assertCopied(filtered.replace("#d", "dn"), false);
+            // Budget 128B: exceeds outputReader's full budget (144B > 128B) -> copies Parquet, not native.
+            setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 128);
             assertCopied(filtered.replace("#d", "dp"), true);
+            assertCopied(filteredLeft.replace("#d", "dp"), true);
             assertCopied(filtered.replace("#d", "dn"), false);
             assertCopied("SELECT t.v, d.w FROM t JOIN dp d ON t.k = d.k", true);
             assertCopied("SELECT t.v, d.w FROM t JOIN dn d ON t.k = d.k", false);
-            // Builds in rounds copy on the workers, by the same rule.
+
+            // 2. Pair filter reading d.w (probeColumnSet = {w}, 8B/row -> 12 * 8B = 96B):
+            // Budget 256B gives each probe reader at most 256/3 = 85B < 96B, while full payload
+            // (144B) fits 256B -> probe reader share is exceeded, so it DOES copy Parquet.
+            setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 256);
+            final String pairFiltered = "SELECT t.v, d.w FROM t LEFT JOIN #d d ON t.k = d.k AND d.w > t.v WHERE t.v % 2 = 0";
+            assertCopied(pairFiltered.replace("#d", "dp"), true);
+            assertCopied(pairFiltered.replace("#d", "dn"), false);
+
+            // 3. Pair filter reading only d.k (4B/row -> 12 * 4B = 48B <= 64B share at budget 256B)
+            // while SELECT projects d.w and d.w2 (12 * 20B = 240B <= 256B full budget): neither
+            // probe reader share nor full budget is exceeded -> must NOT copy.
+            final String narrowPairFiltered = "SELECT t.v, d.w, d.w2 FROM t LEFT JOIN dp d ON t.k = d.k AND d.k > t.v % 3 WHERE t.v % 2 = 0";
+            assertCopiedWithRowCount(narrowPairFiltered, 24, false);
+
+            // 4. Parallel builds (in rounds) follow the same rule.
             setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_PARALLEL_MIN_ROWS, 0);
             setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_PAYLOAD_COPY_PARALLEL_MIN_PROBE_RATIO, "1000000");
+            setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 256);
+            assertCopied(filtered.replace("#d", "dp"), false);
+            assertCopied(pairFiltered.replace("#d", "dp"), true);
+            setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 128);
             assertCopied(filtered.replace("#d", "dp"), true);
             assertCopied(filtered.replace("#d", "dn"), false);
         });
@@ -264,6 +377,33 @@ public class AsyncHashJoinTuningTest extends AbstractCairoTest {
     }
 
     private static void assertCopied(String sql, boolean... isCopied) throws SqlException {
+        assertCopiedWithRowCount(sql, 16, isCopied);
+    }
+
+    private static void assertCopiedUnderFirstReadRows(String sql, long firstReadRows, boolean isCopied) throws SqlException {
+        final String expected = ordinary(sql, sqlExecutionContext);
+        try (RecordCursorFactory factory = select(sql)) {
+            final AsyncHashJoinRecordCursorFactory join = find(factory);
+            Assert.assertNotNull(sql, join);
+            sqlExecutionContext.setFirstReadRows(firstReadRows);
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                Assert.assertTrue(cursor.hasNext());
+                final HashJoinBuildStage stage = join.getAtom().getStage(0);
+                Assert.assertEquals(sql + ", firstReadRows " + firstReadRows, isCopied, stage.isPayloadCopied());
+            } finally {
+                sqlExecutionContext.setFirstReadRows(Long.MAX_VALUE);
+            }
+            // Full result matches serial plan under the same firstReadRows.
+            sqlExecutionContext.setFirstReadRows(firstReadRows);
+            try {
+                Assert.assertEquals(sql + ", firstReadRows " + firstReadRows, expected, result(factory, sqlExecutionContext));
+            } finally {
+                sqlExecutionContext.setFirstReadRows(Long.MAX_VALUE);
+            }
+        }
+    }
+
+    private static void assertCopiedWithRowCount(String sql, long copyRowBytes, boolean... isCopied) throws SqlException {
         assertParallelHashJoin(sql, sqlExecutionContext);
         try (RecordCursorFactory factory = select(sql)) {
             final AsyncHashJoinRecordCursorFactory join = find(factory);
@@ -274,8 +414,7 @@ public class AsyncHashJoinTuningTest extends AbstractCairoTest {
                 for (int k = 0; k < isCopied.length; k++) {
                     final HashJoinBuildStage stage = join.getAtom().getStage(k);
                     Assert.assertEquals(sql + ", stage " + k, isCopied[k], stage.isPayloadCopied());
-                    // A copied row holds the key, an INT, and w, a LONG, eight bytes apart.
-                    Assert.assertEquals(sql + ", stage " + k, isCopied[k] ? 16 * stage.getFrozenBuild().getRowCount() : 0, stage.getPayloadCopySize());
+                    Assert.assertEquals(sql + ", stage " + k, isCopied[k] ? copyRowBytes * stage.getFrozenBuild().getRowCount() : 0, stage.getPayloadCopySize());
                 }
             }
         }

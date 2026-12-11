@@ -906,6 +906,24 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
         );
     }
 
+    public static long calculatePageFrameRowLimit(
+            long partitionLo,
+            long partitionHi,
+            long pageFrameMinRows,
+            long pageFrameMaxRows,
+            int sharedQueryWorkerCount,
+            long pageFrameRowCap
+    ) {
+        return NativeFrameBoundaries.calculatePageFrameRowLimit(
+                partitionLo,
+                partitionHi,
+                pageFrameMinRows,
+                pageFrameMaxRows,
+                sharedQueryWorkerCount,
+                pageFrameRowCap
+        );
+    }
+
     /**
      * Populates column tops for a partition from column version metadata.
      * A column top value indicates the first row where the column has data;

@@ -550,6 +550,11 @@ public final class ExtraNullColumnCursorFactory extends AbstractRecordCursorFact
         }
 
         @Override
+        public void setPageFrameMaxRows(long maxRows) {
+            baseCursor.setPageFrameMaxRows(maxRows);
+        }
+
+        @Override
         public void setScanProfile(ReaderScanProfile profile) {
             baseCursor.setScanProfile(profile);
         }

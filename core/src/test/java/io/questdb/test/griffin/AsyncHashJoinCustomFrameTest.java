@@ -160,6 +160,71 @@ public class AsyncHashJoinCustomFrameTest extends AbstractCairoTest {
         }));
     }
 
+    @Test
+    public void testInexactDeltaSwapUsesSizeEstimate() throws Exception {
+        final AtomicInteger openCount = new AtomicInteger();
+        final AtomicInteger bindCount = new AtomicInteger();
+        assertMemoryLeak(() -> executeOnWorkers(WorkerPoolMode.FIBER_HOST, 2, null,
+                withCustomFrames(new AtomicInteger(), true, openCount, bindCount), LOG, (db, context) -> {
+                    context.setParallelHashJoinEnabled(true);
+                    db.execute("""
+                            CREATE TABLE small_t AS (
+                                SELECT (x % 6) k, x * 100 v, timestamp_sequence(0, 7_200_000_000) ts FROM long_sequence(12)
+                            ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                            """, context);
+                    db.execute("""
+                            CREATE TABLE large_t AS (
+                                SELECT (x % 6) k, x * 10 v, timestamp_sequence(0, 3_600_000_000) ts FROM long_sequence(48)
+                            ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                            """, context);
+                    markCustom(db, "small_t", 1);
+                    markCustom(db, "large_t", 2);
+
+                    final String sql = "SELECT small_t.k, small_t.v sv, large_t.v lv FROM small_t JOIN large_t ON small_t.k = large_t.k";
+                    final String expected = ordinaryRows(sql, context);
+
+                    // getCursor() must use sizeEstimate(), never opening or binding Delta states.
+                    openCount.set(0);
+                    bindCount.set(0);
+                    try (RecordCursorFactory factory = db.select(sql, context)) {
+                        final AsyncHashJoinRecordCursorFactory join = find(factory);
+                        Assert.assertNotNull(join);
+                        try (RecordCursor cursor = factory.getCursor(context)) {
+                            Assert.assertEquals("getCursor() must not open Delta states", 0, openCount.get());
+                            Assert.assertEquals("getCursor() must not bind Delta states", 0, bindCount.get());
+                            Assert.assertTrue("smaller left table must swap even with inexact Delta", join.getAtom().isSwapped());
+                            Assert.assertEquals(expected, readRows(cursor, factory));
+                        }
+                    }
+
+                    // LIMIT 0 opens and closes without touching any Delta partition state.
+                    openCount.set(0);
+                    bindCount.set(0);
+                    try (RecordCursorFactory factory = db.select(sql + " LIMIT 0", context);
+                         RecordCursor cursor = factory.getCursor(context)) {
+                        Assert.assertFalse(cursor.hasNext());
+                        Assert.assertEquals("LIMIT 0 must not open Delta states", 0, openCount.get());
+                        Assert.assertEquals("LIMIT 0 must not bind Delta states", 0, bindCount.get());
+                    }
+
+                    // Reversed direction: large_t JOIN small_t does not swap.
+                    final String reversed = "SELECT large_t.k, large_t.v lv, small_t.v sv FROM large_t JOIN small_t ON large_t.k = small_t.k";
+                    final String expectedReversed = ordinaryRows(reversed, context);
+                    openCount.set(0);
+                    bindCount.set(0);
+                    try (RecordCursorFactory factory = db.select(reversed, context)) {
+                        final AsyncHashJoinRecordCursorFactory join = find(factory);
+                        Assert.assertNotNull(join);
+                        try (RecordCursor cursor = factory.getCursor(context)) {
+                            Assert.assertEquals(0, openCount.get());
+                            Assert.assertEquals(0, bindCount.get());
+                            Assert.assertFalse(join.getAtom().isSwapped());
+                            Assert.assertEquals(expectedReversed, readRows(cursor, factory));
+                        }
+                    }
+                }));
+    }
+
     private static void createTables(CairoEngine db, SqlExecutionContext context) throws Exception {
         context.setParallelHashJoinEnabled(true);
         db.execute("""
@@ -204,6 +269,15 @@ public class AsyncHashJoinCustomFrameTest extends AbstractCairoTest {
     }
 
     private static CairoConfiguration withCustomFrames(AtomicInteger remainingDecodes) {
+        return withCustomFrames(remainingDecodes, false, null, null);
+    }
+
+    private static CairoConfiguration withCustomFrames(
+            AtomicInteger remainingDecodes,
+            boolean isInexact,
+            AtomicInteger openCount,
+            AtomicInteger bindCount
+    ) {
         return new CairoConfigurationWrapper(configuration) {
             @Override
             public PartitionFrameDecoder newPartitionFrameDecoder() {
@@ -212,7 +286,7 @@ public class AsyncHashJoinCustomFrameTest extends AbstractCairoTest {
 
             @Override
             public PartitionFrameStateFactory newPartitionFrameStateFactory(TableToken token) {
-                return new FixtureStateFactory(this);
+                return new FixtureStateFactory(this, isInexact, openCount, bindCount);
             }
         };
     }
@@ -220,15 +294,29 @@ public class AsyncHashJoinCustomFrameTest extends AbstractCairoTest {
     // Exposes each base window as custom subframes without changing its logical rows. Native
     // partitions have one window. The Parquet fixture has two row groups per partition.
     private static class FixtureStateFactory implements PartitionFrameStateFactory {
+        private final AtomicInteger bindCount;
         private final CairoConfiguration configuration;
+        private final boolean isInexact;
+        private final AtomicInteger openCount;
         private final Map<Long, PartitionFrameSource> sources = new HashMap<>();
 
-        private FixtureStateFactory(CairoConfiguration configuration) {
+        private FixtureStateFactory(
+                CairoConfiguration configuration,
+                boolean isInexact,
+                AtomicInteger openCount,
+                AtomicInteger bindCount
+        ) {
             this.configuration = configuration;
+            this.isInexact = isInexact;
+            this.openCount = openCount;
+            this.bindCount = bindCount;
         }
 
         @Override
         public void bind(long state) {
+            if (bindCount != null) {
+                bindCount.incrementAndGet();
+            }
             Assert.assertTrue(PartitionFrameState.isBound(state));
         }
 
@@ -253,6 +341,9 @@ public class AsyncHashJoinCustomFrameTest extends AbstractCairoTest {
 
         @Override
         public long open(TableReader reader, int partitionIndex, long readerSeqTxn) {
+            if (openCount != null) {
+                openCount.incrementAndGet();
+            }
             final boolean parquet = reader.getTxFile().isPartitionParquet(partitionIndex);
             final long rows = reader.getTxFile().getPartitionSize(partitionIndex);
             final int windows = parquet ? Math.toIntExact(rows / ROW_GROUP_ROWS) : 1;
@@ -266,11 +357,12 @@ public class AsyncHashJoinCustomFrameTest extends AbstractCairoTest {
             Unsafe.putLong(state + 3L * Long.BYTES, 1);
             Unsafe.putLong(state + 4L * Long.BYTES, SUBFRAME_ROWS);
             Unsafe.putLong(state + 5L * Long.BYTES, rows);
+            final long flags = PartitionFrameState.WINDOW_HAS_DELTA | (isInexact ? PartitionFrameState.WINDOW_ROW_COUNT_INEXACT : 0);
             for (int w = 0; w < windows; w++) {
                 final long summary = summaries + (long) w * PartitionFrameState.SUMMARY_LONGS * Long.BYTES;
                 Unsafe.putLong(summary + PartitionFrameState.SUMMARY_BASE_ROWS * Long.BYTES, windowRows);
                 Unsafe.putLong(summary + PartitionFrameState.SUMMARY_LOGICAL_ROWS * Long.BYTES, windowRows);
-                Unsafe.putLong(summary + PartitionFrameState.SUMMARY_FLAGS * Long.BYTES, PartitionFrameState.WINDOW_HAS_DELTA);
+                Unsafe.putLong(summary + PartitionFrameState.SUMMARY_FLAGS * Long.BYTES, flags);
             }
             final long nameTxn = reader.getTxFile().getPartitionNameTxn(partitionIndex);
             final PartitionFrameSource source = new PartitionFrameSource();
@@ -358,6 +450,11 @@ public class AsyncHashJoinCustomFrameTest extends AbstractCairoTest {
         }
 
         @Override
+        public long decodedRowCount(long resource) {
+            return Unsafe.getLong(resource + Long.BYTES);
+        }
+
+        @Override
         public long materializeRemaining(RowGroupBuffers buffers, int columnOffset, DirectIntList columns, int rowLo, int rowHi,
                                          long survivorRowsAddress, long survivorRowCount, boolean fillNulls) {
             remainingDecodes.incrementAndGet();
@@ -391,15 +488,16 @@ public class AsyncHashJoinCustomFrameTest extends AbstractCairoTest {
             final int columnCount = (int) (columns.size() / 2);
             final long rows = survivorCount < 0 || fillNulls ? rowHi - rowLo : survivorCount;
             final long columnBytes = rows * Long.BYTES;
-            final long resourceSize = Long.BYTES + columnCount * columnBytes;
+            final long resourceSize = 2L * Long.BYTES + columnCount * columnBytes;
             final long resource = Unsafe.malloc(resourceSize, MemoryTag.NATIVE_DEFAULT);
             Unsafe.putLong(resource, resourceSize);
+            Unsafe.putLong(resource + Long.BYTES, rows);
             try (DirectLongList views = new DirectLongList(Math.max(4, columnCount * 4L), MemoryTag.NATIVE_DEFAULT)) {
                 for (int i = 0; i < columnCount; i++) {
                     final int type = columns.get(2L * i + 1);
                     Assert.assertTrue(ColumnType.isTimestamp(type) || type == ColumnType.LONG);
                     final long base = findDataAddress(columns.get(2L * i), rowHi);
-                    final long result = resource + Long.BYTES + i * columnBytes;
+                    final long result = resource + 2L * Long.BYTES + i * columnBytes;
                     if (survivorCount < 0) {
                         Unsafe.copyMemory(base + (long) rowLo * Long.BYTES, result, columnBytes);
                     } else {
