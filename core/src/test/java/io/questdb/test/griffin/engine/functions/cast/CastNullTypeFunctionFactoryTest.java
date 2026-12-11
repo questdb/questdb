@@ -25,9 +25,7 @@
 package io.questdb.test.griffin.engine.functions.cast;
 
 import io.questdb.cairo.ColumnType;
-import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.SqlException;
-import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.cast.CastNullTypeFunctionFactory;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
@@ -35,6 +33,7 @@ import io.questdb.griffin.plan.logical.TypeExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.griffin.TestBindCallContext;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -56,33 +55,7 @@ public class CastNullTypeFunctionFactoryTest extends AbstractCairoTest {
     @Test
     public void testResultTypeAgreesWithBoundNull() throws SqlException {
         final CastNullTypeFunctionFactory factory = new CastNullTypeFunctionFactory();
-        final IntList scratchArgTypes = new IntList();
-        final BindCallContext bindContext = new BindCallContext() {
-            @Override
-            public SqlExecutionContext getExecutionContext() {
-                return sqlExecutionContext;
-            }
-
-            @Override
-            public IntList getScratchArgTypes() {
-                return scratchArgTypes;
-            }
-
-            @Override
-            public boolean hasEqualityOverload(int leftType, int rightType) {
-                return false;
-            }
-
-            @Override
-            public boolean isSymbolTableStatic(BoundExpression expression) {
-                return false;
-            }
-
-            @Override
-            public ConstantExpression nextConstant() {
-                return ConstantExpression.FACTORY.newInstance();
-            }
-        };
+        final TestBindCallContext bindContext = new TestBindCallContext(engine, sqlExecutionContext);
         final int[][] targetAndResult = {
                 {ColumnType.REGCLASS, ColumnType.NULL},
                 {ColumnType.REGPROCEDURE, ColumnType.NULL},

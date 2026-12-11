@@ -56,6 +56,8 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.TreeSet;
+
 public class FunctionBinderCallTest extends AbstractCairoTest {
     private static final int CONSTNESS = BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT;
     // the constness and the flags a call takes from its arguments
@@ -450,8 +452,8 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
             final StringSink failures = new StringSink();
             final LowerCaseCharSequenceObjHashMap<ObjList<FunctionFactoryDescriptor>> factories = engine.getFunctionFactoryCache().getFactories();
             final ObjList<CharSequence> names = factories.keys();
-            int ignoringCount = 0;
-            int readerCount = 0;
+            final TreeSet<String> ignoring = new TreeSet<>();
+            final TreeSet<String> reading = new TreeSet<>();
             for (int i = 0, n = names.size(); i < n; i++) {
                 final ObjList<FunctionFactoryDescriptor> overloads = factories.get(names.getQuick(i));
                 for (int k = 0, m = overloads.size(); k < m; k++) {
@@ -465,11 +467,7 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
                     for (String[] reader : readers) {
                         isReader |= reader[0].equals(factory.getSignature());
                     }
-                    if (isReader) {
-                        readerCount++;
-                    } else {
-                        ignoringCount++;
-                    }
+                    (isReader ? reading : ignoring).add(factory.getSignature());
                     if (factory.isArgumentIgnoring() == isReader) {
                         failures.put(factory.getSignature())
                                 .put(isReader ? " reads its arguments but declares" : " ignores its arguments but does not declare")
@@ -478,8 +476,14 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
                 }
             }
             TestUtils.assertEquals("", failures);
-            Assert.assertEquals(readers.length, readerCount);
-            Assert.assertEquals(14, ignoringCount);
+            Assert.assertEquals("[cast(oV), current_setting(s), typeOf(V)]", reading.toString());
+            Assert.assertEquals(
+                    "[VARCHAR(I), cast(Sq), current_schemas(T), format_type(II), pg_catalog.age(L), pg_catalog.current_schemas(T), "
+                            + "pg_catalog.pg_get_expr(SI), pg_catalog.pg_get_expr(SIT), pg_catalog.pg_get_partkeydef(I), "
+                            + "pg_catalog.pg_get_userbyid(I), pg_catalog.pg_table_is_visible(I), pg_get_expr(SI), pg_get_expr(SIT), "
+                            + "pg_get_partkeydef(I)]",
+                    ignoring.toString()
+            );
         });
     }
 

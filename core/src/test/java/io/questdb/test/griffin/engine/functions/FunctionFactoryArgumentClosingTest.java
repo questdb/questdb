@@ -40,7 +40,6 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.VirtualRecord;
-import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.SqlExecutionContext;
@@ -86,6 +85,7 @@ import io.questdb.griffin.engine.functions.constants.Long128Constant;
 import io.questdb.griffin.engine.functions.constants.Long256Constant;
 import io.questdb.griffin.engine.functions.constants.LongConstant;
 import io.questdb.griffin.engine.functions.constants.NullConstant;
+import io.questdb.griffin.engine.functions.constants.RegProcedureTypeConstant;
 import io.questdb.griffin.engine.functions.constants.ShortConstant;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.griffin.engine.functions.constants.SymbolConstant;
@@ -98,7 +98,6 @@ import io.questdb.griffin.model.WindowExpression;
 import io.questdb.griffin.plan.logical.BindVariableExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
-import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.TypeExpression;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.Chars;
@@ -111,9 +110,9 @@ import io.questdb.std.Long256;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
-import io.questdb.std.ObjectPool;
 import io.questdb.std.str.CharSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.griffin.TestBindCallContext;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.BeforeClass;
@@ -203,50 +202,9 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
     private final ObjList<Function> args = new ObjList<>();
     private final ObjList<BoundExpression> boundArgs = new ObjList<>();
     private final ObjList<BoundExpression> builtBoundArgs = new ObjList<>();
-    private final ObjectPool<ConstantExpression> constantPool = new ObjectPool<>(ConstantExpression.FACTORY, 8);
     private final Decimal128 decimal128 = new Decimal128();
     private final Decimal256 decimal256 = new Decimal256();
-    private final IntList scratchArgTypes = new IntList();
-    private final BindCallContext bindCallContext = new BindCallContext() {
-        @Override
-        public SqlExecutionContext getExecutionContext() {
-            return sqlExecutionContext;
-        }
-
-        @Override
-        public IntList getScratchArgTypes() {
-            return scratchArgTypes;
-        }
-
-        @Override
-        public boolean hasEqualityOverload(int leftType, int rightType) {
-            final ObjList<FunctionFactoryDescriptor> overloads = engine.getFunctionFactoryCache().getOverloadList("=");
-            if (overloads == null) {
-                return false;
-            }
-            final short leftTag = ColumnType.tagOf(leftType);
-            final short rightTag = ColumnType.tagOf(rightType);
-            for (int i = 0, n = overloads.size(); i < n; i++) {
-                final FunctionFactoryDescriptor overload = overloads.getQuick(i);
-                if (overload.getSigArgCount() == 2
-                        && FunctionFactoryDescriptor.toTypeTag(overload.getArgTypeWithFlags(0)) == leftTag
-                        && FunctionFactoryDescriptor.toTypeTag(overload.getArgTypeWithFlags(1)) == rightTag) {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        @Override
-        public boolean isSymbolTableStatic(BoundExpression expression) {
-            return false;
-        }
-
-        @Override
-        public ConstantExpression nextConstant() {
-            return constantPool.next();
-        }
-    };
+    private final TestBindCallContext bindCallContext = new TestBindCallContext(engine, sqlExecutionContext);
     private final ArrayColumnTypes partitionByKeyTypes = new ArrayColumnTypes().add(ColumnType.INT);
     private final RecordSink partitionBySink = new RecordSink() {
         @Override
@@ -1593,6 +1551,22 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     }));
                 }
             }
+            case ColumnType.REGPROCEDURE -> v.add(constant("regprocedure", p -> new RegProcedureTypeConstant() {
+                @Override
+                public void close() {
+                    p.onClose();
+                }
+
+                @Override
+                public void cursorClosed() {
+                    p.onCursorClosed();
+                }
+
+                @Override
+                public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                    p.onInit();
+                }
+            }));
             case ColumnType.RECORD -> {
                 final GenericRecordMetadata metadata = new GenericRecordMetadata();
                 metadata.add(new TableColumnMetadata("bbb", ColumnType.INT));
@@ -1697,7 +1671,7 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
         argPositions.clear();
         boundArgs.clear();
         builtBoundArgs.clear();
-        constantPool.clear();
+        bindCallContext.clear();
         probes.clear();
         final StringBuilder call = new StringBuilder(name).append('(');
         for (int s = 0, n = slots.size(); s < n; s++) {
@@ -1985,48 +1959,55 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
         }
         if (arg.isConstant()) {
             if (arg.isNullConstant()) {
-                return type == ColumnType.NULL ? constantPool.next().ofNull(0) : constantPool.next().ofNullOfType(type, 0);
+                return type == ColumnType.NULL ? bindCallContext.nextConstant().ofNull(0) : bindCallContext.nextConstant().ofNullOfType(type, 0);
             }
             return switch (ColumnType.tagOf(type)) {
-                case ColumnType.BOOLEAN -> constantPool.next().ofBoolean(arg.getBool(null), 0);
-                case ColumnType.BYTE -> constantPool.next().ofByte(arg.getByte(null), 0);
-                case ColumnType.SHORT -> constantPool.next().ofShort(arg.getShort(null), 0);
-                case ColumnType.CHAR -> constantPool.next().ofChar(arg.getChar(null), 0);
-                case ColumnType.INT -> constantPool.next().ofInt(arg.getInt(null), 0);
-                case ColumnType.IPv4 -> constantPool.next().ofIPv4(arg.getIPv4(null), 0);
-                case ColumnType.LONG -> constantPool.next().ofLong(arg.getLong(null), 0);
-                case ColumnType.DATE -> constantPool.next().ofDate(arg.getDate(null), 0);
-                case ColumnType.TIMESTAMP -> constantPool.next().ofTimestamp(arg.getTimestamp(null), type, 0);
-                case ColumnType.FLOAT -> constantPool.next().ofFloat(arg.getFloat(null), 0);
-                case ColumnType.DOUBLE -> constantPool.next().ofDouble(arg.getDouble(null), 0);
-                case ColumnType.STRING -> constantPool.next().ofString(Chars.toString(arg.getStrA(null)), 0);
-                case ColumnType.SYMBOL -> constantPool.next().ofSymbol(Chars.toString(arg.getSymbol(null)), 0);
-                case ColumnType.VARCHAR -> constantPool.next().ofVarchar(arg.getVarcharA(null), 0);
-                case ColumnType.UUID -> constantPool.next().ofUuid(arg.getLong128Lo(null), arg.getLong128Hi(null), 0);
+                case ColumnType.BOOLEAN -> bindCallContext.nextConstant().ofBoolean(arg.getBool(null), 0);
+                case ColumnType.BYTE -> bindCallContext.nextConstant().ofByte(arg.getByte(null), 0);
+                case ColumnType.SHORT -> bindCallContext.nextConstant().ofShort(arg.getShort(null), 0);
+                case ColumnType.CHAR -> bindCallContext.nextConstant().ofChar(arg.getChar(null), 0);
+                case ColumnType.INT -> bindCallContext.nextConstant().ofInt(arg.getInt(null), 0);
+                case ColumnType.IPv4 -> bindCallContext.nextConstant().ofIPv4(arg.getIPv4(null), 0);
+                case ColumnType.LONG -> bindCallContext.nextConstant().ofLong(arg.getLong(null), 0);
+                case ColumnType.DATE -> bindCallContext.nextConstant().ofDate(arg.getDate(null), 0);
+                case ColumnType.TIMESTAMP ->
+                        bindCallContext.nextConstant().ofTimestamp(arg.getTimestamp(null), type, 0);
+                case ColumnType.FLOAT -> bindCallContext.nextConstant().ofFloat(arg.getFloat(null), 0);
+                case ColumnType.DOUBLE -> bindCallContext.nextConstant().ofDouble(arg.getDouble(null), 0);
+                case ColumnType.STRING -> bindCallContext.nextConstant().ofString(Chars.toString(arg.getStrA(null)), 0);
+                case ColumnType.SYMBOL ->
+                        bindCallContext.nextConstant().ofSymbol(Chars.toString(arg.getSymbol(null)), 0);
+                case ColumnType.VARCHAR -> bindCallContext.nextConstant().ofVarchar(arg.getVarcharA(null), 0);
+                case ColumnType.UUID ->
+                        bindCallContext.nextConstant().ofUuid(arg.getLong128Lo(null), arg.getLong128Hi(null), 0);
                 case ColumnType.LONG128 ->
-                        constantPool.next().ofLong128(arg.getLong128Lo(null), arg.getLong128Hi(null), 0);
-                case ColumnType.LONG256 -> constantPool.next().ofLong256(arg.getLong256A(null), 0);
-                case ColumnType.GEOBYTE -> constantPool.next().ofGeoHash(arg.getGeoByte(null), type, 0);
-                case ColumnType.GEOSHORT -> constantPool.next().ofGeoHash(arg.getGeoShort(null), type, 0);
-                case ColumnType.GEOINT -> constantPool.next().ofGeoHash(arg.getGeoInt(null), type, 0);
-                case ColumnType.GEOLONG -> constantPool.next().ofGeoHash(arg.getGeoLong(null), type, 0);
+                        bindCallContext.nextConstant().ofLong128(arg.getLong128Lo(null), arg.getLong128Hi(null), 0);
+                case ColumnType.LONG256 -> bindCallContext.nextConstant().ofLong256(arg.getLong256A(null), 0);
+                case ColumnType.GEOBYTE -> bindCallContext.nextConstant().ofGeoHash(arg.getGeoByte(null), type, 0);
+                case ColumnType.GEOSHORT -> bindCallContext.nextConstant().ofGeoHash(arg.getGeoShort(null), type, 0);
+                case ColumnType.GEOINT -> bindCallContext.nextConstant().ofGeoHash(arg.getGeoInt(null), type, 0);
+                case ColumnType.GEOLONG -> bindCallContext.nextConstant().ofGeoHash(arg.getGeoLong(null), type, 0);
                 case ColumnType.INTERVAL -> {
                     final Interval interval = arg.getInterval(null);
-                    yield constantPool.next().ofInterval(interval.getLo(), interval.getHi(), type, 0);
+                    yield bindCallContext.nextConstant().ofInterval(interval.getLo(), interval.getHi(), type, 0);
                 }
-                case ColumnType.DECIMAL8 -> constantPool.next().ofDecimal(type, 0, 0, 0, arg.getDecimal8(null), 0);
-                case ColumnType.DECIMAL16 -> constantPool.next().ofDecimal(type, 0, 0, 0, arg.getDecimal16(null), 0);
-                case ColumnType.DECIMAL32 -> constantPool.next().ofDecimal(type, 0, 0, 0, arg.getDecimal32(null), 0);
-                case ColumnType.DECIMAL64 -> constantPool.next().ofDecimal(type, 0, 0, 0, arg.getDecimal64(null), 0);
+                case ColumnType.DECIMAL8 ->
+                        bindCallContext.nextConstant().ofDecimal(type, 0, 0, 0, arg.getDecimal8(null), 0);
+                case ColumnType.DECIMAL16 ->
+                        bindCallContext.nextConstant().ofDecimal(type, 0, 0, 0, arg.getDecimal16(null), 0);
+                case ColumnType.DECIMAL32 ->
+                        bindCallContext.nextConstant().ofDecimal(type, 0, 0, 0, arg.getDecimal32(null), 0);
+                case ColumnType.DECIMAL64 ->
+                        bindCallContext.nextConstant().ofDecimal(type, 0, 0, 0, arg.getDecimal64(null), 0);
                 case ColumnType.DECIMAL128 -> {
                     arg.getDecimal128(null, decimal128);
-                    yield constantPool.next().ofDecimal(type, 0, 0, decimal128.getHigh(), decimal128.getLow(), 0);
+                    yield bindCallContext.nextConstant().ofDecimal(type, 0, 0, decimal128.getHigh(), decimal128.getLow(), 0);
                 }
                 case ColumnType.DECIMAL256 -> {
                     arg.getDecimal256(null, decimal256);
-                    yield constantPool.next().ofDecimal(type, decimal256.getHh(), decimal256.getHl(), decimal256.getLh(), decimal256.getLl(), 0);
+                    yield bindCallContext.nextConstant().ofDecimal(type, decimal256.getHh(), decimal256.getHl(), decimal256.getLh(), decimal256.getLl(), 0);
                 }
-                case ColumnType.BINARY -> constantPool.next().ofBinaryNull(0);
+                case ColumnType.BINARY -> bindCallContext.nextConstant().ofBinaryNull(0);
                 default -> new ColumnExpression().of(index, type, 0);
             };
         }

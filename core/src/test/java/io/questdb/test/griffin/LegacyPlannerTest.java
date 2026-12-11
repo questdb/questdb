@@ -45,6 +45,7 @@ import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.griffin.BatchCallback;
 import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.EmptyRecordMetadata;
 import io.questdb.griffin.LegacyPlanner;
 import io.questdb.griffin.LegacySqlCompiler;
 import io.questdb.griffin.SqlCompiler;
@@ -56,6 +57,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.griffin.engine.table.CoveringIndexRecordCursorFactory;
+import io.questdb.legacy.griffin.FunctionParser;
 import io.questdb.legacy.griffin.LegacyPlannerImpl;
 import io.questdb.legacy.griffin.SqlOptimiser;
 import io.questdb.legacy.griffin.SqlUtil;
@@ -1142,6 +1144,21 @@ public class LegacyPlannerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTableFunctionKeepsItsRuntimeConstness() throws Exception {
+        // The legacy FunctionParser wraps a table function's CursorFunction in a LegacyCursorFunction, which keeps the
+        // runtime constness the function reports, as master's CursorFunction did: a catalogue function reports itself a
+        // runtime constant, long_sequence() does not.
+        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            try (io.questdb.legacy.griffin.SqlCompiler compiler = LegacyPlannerImpl.getSqlCompiler(engine)) {
+                final FunctionParser parser = new FunctionParser(configuration, engine.getFunctionFactoryCache());
+                assertTableFunctionConstness(compiler, parser, "all_tables()", true);
+                assertTableFunctionConstness(compiler, parser, "long_sequence(3)", false);
+            }
+        });
+    }
+
+    @Test
     public void testTimestampFloorRejectsNonConstantOffsetAndTimeZone() throws Exception {
         // The legacy planner builds timestamp_floor() and timestamp_floor_utc() without the bind-time checks of the
         // new planner, so the factory rejects an offset or a time zone that is neither a constant nor a runtime
@@ -2129,6 +2146,25 @@ public class LegacyPlannerTest extends AbstractCairoTest {
 
     // The name of the method or constructor whose body holds pos in a source stripped of comments and strings, or null
     // when no method holds it.
+    private static void assertTableFunctionConstness(
+            io.questdb.legacy.griffin.SqlCompiler compiler,
+            FunctionParser parser,
+            String expression,
+            boolean isRuntimeConstant
+    ) throws SqlException {
+        final Function function = parser.parseFunction(
+                compiler.testParseExpression(expression, QueryModel.FACTORY.newInstance()),
+                EmptyRecordMetadata.INSTANCE,
+                sqlExecutionContext
+        );
+        try {
+            Assert.assertEquals(ColumnType.CURSOR, function.getType());
+            Assert.assertEquals(isRuntimeConstant, function.isRuntimeConstant());
+        } finally {
+            Misc.free(function);
+        }
+    }
+
     private static String enclosingMethod(String source, int pos) {
         int depth = 0;
         for (int i = pos - 1; i >= 0; i--) {

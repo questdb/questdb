@@ -97,28 +97,18 @@ public class FunctionFactoryDescriptorTest {
     }
 
     @Test
-    public void testControlSymbolsAndQuotesAreInvalidFunctionNames() {
-        // The rejected names and characters must not depend on which classes loaded first: a function
-        // cache built before any SQL parser class initialized validates the same as one built after.
-        for (String name : new String[]{";", ")", ",", "/*", "/*+", "*/", "--", "[", "]"}) {
-            try {
-                FunctionFactoryDescriptor.validateSignatureAndGetNameSeparator(name + "(I)");
-                Assert.fail("must reject function name: " + name);
-            } catch (SqlException e) {
-                Assert.assertEquals(0, e.getPosition());
-                TestUtils.assertEquals("invalid function name character: " + name + "(I)", e.getFlyweightMessage());
-            }
+    public void testControlSymbolsAndQuotesAreInvalidFunctionNames() throws Exception {
+        // The rejected names and characters must not depend on which classes initialized first: a new JVM validates
+        // them before any SQL parser class initialized, and this one validates them again.
+        final StringBuilder expected = new StringBuilder();
+        for (String name : FunctionNameValidationMain.INVALID_NAMES) {
+            expected.append("0: invalid function name character: ").append(name).append("(I)\n");
         }
-        for (char c : new char[]{' ', '"', '\''}) {
-            final String signature = "a" + c + "b(I)";
-            try {
-                FunctionFactoryDescriptor.validateSignatureAndGetNameSeparator(signature);
-                Assert.fail("must reject function name character: " + c);
-            } catch (SqlException e) {
-                Assert.assertEquals(0, e.getPosition());
-                TestUtils.assertEquals("invalid character: " + c, e.getFlyweightMessage());
-            }
+        for (char c : FunctionNameValidationMain.INVALID_CHARS) {
+            expected.append("0: invalid character: ").append(c).append('\n');
         }
+        TestUtils.assertEquals(expected, TestUtils.runMainInNewJvm(FunctionNameValidationMain.class));
+        TestUtils.assertEquals(expected, FunctionNameValidationMain.validateInvalidNames());
     }
 
     @Test

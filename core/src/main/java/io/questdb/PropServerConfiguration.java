@@ -4351,7 +4351,7 @@ public class PropServerConfiguration implements ServerConfiguration {
             registerObsolete("shared.worker.affinity", PropertyKey.SHARED_NETWORK_WORKER_AFFINITY, PropertyKey.SHARED_QUERY_WORKER_AFFINITY, PropertyKey.SHARED_WRITE_WORKER_AFFINITY);
 
             registerDeprecated(PropertyKey.CAIRO_TXN_SCOREBOARD_FORMAT);
-            // 9.4.2 - 10.2.0 read it; the planner always propagates UNION columns by position now
+            // the planner propagates UNION columns by position whatever it says
             registerDeprecated(PropertyKey.CAIRO_SQL_LEGACY_UNION_COLUMN_PROPAGATION);
             registerDeprecated(
                     PropertyKey.HTTP_MIN_BIND_TO,

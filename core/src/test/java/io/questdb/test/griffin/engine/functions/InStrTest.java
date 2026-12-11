@@ -243,6 +243,27 @@ public class InStrTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCastSymbolKeepsResultType() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (s SYMBOL, v INT)");
+            execute("INSERT INTO x VALUES ('a', 1), ('a', 2), (NULL, 3), ('b', 4)");
+            for (String text : new String[]{"STRING", "VARCHAR"}) {
+                assertSqlWithTypes("v\na,b:" + text + "\n", "SELECT string_distinct_agg(s::" + text + ", ',') v FROM x");
+                assertSqlWithTypes("c\n2:LONG\n", "SELECT count_distinct(s::" + text + ") c FROM x");
+            }
+            execute("CREATE TABLE y AS (SELECT string_distinct_agg(s::VARCHAR, ',') v, string_distinct_agg(s::STRING, ',') w FROM x)");
+            assertQuery("SELECT \"column\", type FROM table_columns('y')")
+                    .noRandomAccess()
+                    .noLeakCheck()
+                    .returns("""
+                            column\ttype
+                            v\tVARCHAR
+                            w\tSTRING
+                            """);
+        });
+    }
+
+    @Test
     public void testCastNonStaticSymbolComparesText() throws Exception {
         // 'a' has two rnd_symbol keys.
         assertQuery("SELECT count() FROM long_sequence(100) WHERE rnd_symbol('a', 'a')::STRING IN ('a')")
@@ -384,11 +405,15 @@ public class InStrTest extends AbstractCairoTest {
             execute("CREATE TABLE y (s SYMBOL)");
             execute("INSERT INTO x VALUES ('abc', 'abc', 1), ('b', 'b', 2), (NULL, NULL, 3)");
             execute("INSERT INTO y VALUES ('zz'), ('b'), (NULL)");
-            assertCastSymbolIn("s::STRING IN (SELECT s FROM y)", "2\n3\n");
-            assertCastSymbolIn("s::STRING IN (SELECT s FROM y WHERE s = 'b')", "2\n");
-            assertCastSymbolIn("s::STRING IN (SELECT s FROM y WHERE s = 'none')", "");
-            assertCastSymbolIn("s::STRING IN (SELECT NULL)", "3\n");
-            assertCastSymbolIn("str::SYMBOL::STRING IN (SELECT s FROM y)", "2\n3\n");
+            for (String text : new String[]{"STRING", "VARCHAR"}) {
+                final String cast = "::" + text;
+                assertCastSymbolIn("s" + cast + " IN (SELECT s FROM y)", "2\n3\n");
+                assertCastSymbolIn("s" + cast + " IN (SELECT s FROM y WHERE s = 'b')", "2\n");
+                assertCastSymbolIn("s" + cast + " IN (SELECT s FROM y WHERE s = 'none')", "");
+                assertCastSymbolIn("s" + cast + " IN (SELECT NULL)", "3\n");
+                assertCastSymbolIn("s" + cast + " IN (SELECT 'b'" + cast + " FROM long_sequence(1))", "2\n");
+                assertCastSymbolIn("str::SYMBOL" + cast + " IN (SELECT s FROM y)", "2\n3\n");
+            }
         });
     }
 

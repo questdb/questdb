@@ -45,7 +45,8 @@ import static io.questdb.griffin.FunctionFactoryDescriptor.replaceSignatureNameA
  * trait of the delegate's call, an argument-indexed one for the other argument. It keeps the defaults of the traits that
  * speak of the call's first argument alone, which is the delegate's second: how it reads a SYMBOL, whether it provides
  * symbol keys, how it uses timestamp precision, and the match, membership or interval search of the first argument in
- * the others. A swapped call has exactly two arguments, so the hooks of variadic arguments do not apply.
+ * the others. A swapped call has exactly two arguments and reads both, so the hooks of variadic arguments and of
+ * discarded ones, see {@link FunctionFactory#markDiscardedArguments}, do not apply.
  */
 public class ArgSwappingFunctionFactory implements FunctionFactory {
     private final FunctionFactory delegate;

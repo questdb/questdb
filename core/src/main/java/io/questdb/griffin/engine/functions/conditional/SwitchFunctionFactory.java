@@ -100,7 +100,6 @@ public class SwitchFunctionFactory implements FunctionFactory {
     };
     private static final FiberLocal<ComparedInstant> tlComparedInstant = new FiberLocal<>(ComparedInstant::new);
     private static final FiberLocal<DoubleKeyIndex> tlDoubleKeys = new FiberLocal<>(DoubleKeyIndex::new);
-    private static final FiberLocal<LongList> tlIntegralKey = new FiberLocal<>(LongList::new);
     private static final FiberLocal<StringSink> tlKeyError = new FiberLocal<>(StringSink::new);
     private static final FiberLocal<IntList> tlKeyPositions = new FiberLocal<>(IntList::new);
     private static final FiberLocal<LongHashSet> tlLongKeySet = new FiberLocal<>(() -> new LongHashSet(16, LongHashSet.DEFAULT_LOAD_FACTOR, -1L));
@@ -470,38 +469,49 @@ public class SwitchFunctionFactory implements FunctionFactory {
     }
 
     /**
-     * Adds to {@code keys} the key of the key type that an integer or temporal WHEN value matches, and returns false
-     * without adding one when no key value equals it: a narrowing that is not exact, e.g. 1_000 for a BYTE key, a
-     * temporal value finer than the key, and a NULL for a BYTE or SHORT key, which holds no NULL, as with =. A NULL
-     * matches the NULL of any other key type. Both the binder and {@link #newInstance} read the keys by this rule, so
-     * the branches the binder marks discarded are those the switch discards.
+     * Adds to {@code keys} the key of the key type that an integer or temporal WHEN value matches, see
+     * {@link #integralKey}, and returns false without adding one when no key value equals it, see
+     * {@link #hasIntegralKey}.
      */
     private static boolean addIntegralKey(int keyType, int sourceType, long value, LongList keys) {
-        final short keyTag = ColumnType.tagOf(keyType);
-        if (value == Numbers.LONG_NULL) {
-            if (keyTag == ColumnType.BYTE || keyTag == ColumnType.SHORT) {
-                return false;
-            }
-            keys.add(keyTag == ColumnType.INT ? Numbers.INT_NULL : Numbers.LONG_NULL);
-            return true;
+        if (!hasIntegralKey(keyType, sourceType, value)) {
+            return false;
         }
-        if (isTemporal(keyType) && isTemporal(sourceType) && keyType != sourceType) {
-            final TimestampDriver driver = ComparedInstant.getDriver(keyType);
-            if (!driver.isExactFrom(value, sourceType)) {
-                return false;
-            }
-            value = driver.ceilFrom(value, sourceType);
-        }
-        final boolean isInRange = switch (keyTag) {
+        keys.add(integralKey(keyType, sourceType, value));
+        return true;
+    }
+
+    /**
+     * Whether a key value of the key type equals an integer or temporal WHEN value. None does for a narrowing that is
+     * not exact, e.g. 1_000 for a BYTE key, a temporal value finer than the key, and a NULL for a BYTE or SHORT key,
+     * which holds no NULL, as with =. A NULL matches the NULL of any other key type. Both the binder and
+     * {@link #newInstance} read the keys by this rule, so the branches the binder marks discarded are those the switch
+     * discards.
+     */
+    private static boolean hasIntegralKey(int keyType, int sourceType, long value) {
+        return switch (ColumnType.tagOf(keyType)) {
+            // LONG_NULL lies below both ranges
             case ColumnType.BYTE -> value >= Byte.MIN_VALUE && value <= Byte.MAX_VALUE;
             case ColumnType.SHORT -> value >= Short.MIN_VALUE && value <= Short.MAX_VALUE;
-            case ColumnType.INT -> value > Integer.MIN_VALUE && value <= Integer.MAX_VALUE;
-            default -> true;
+            case ColumnType.INT ->
+                    value == Numbers.LONG_NULL || value > Integer.MIN_VALUE && value <= Integer.MAX_VALUE;
+            default ->
+                    value == Numbers.LONG_NULL || !isTemporal(keyType) || !isTemporal(sourceType) || keyType == sourceType
+                            || ComparedInstant.getDriver(keyType).isExactFrom(value, sourceType);
         };
-        if (isInRange) {
-            keys.add(value);
+    }
+
+    /**
+     * The key value of the key type that an integer or temporal WHEN value matches, given that one does, see
+     * {@link #hasIntegralKey}: the value, the key type's NULL for a NULL, or a temporal value in the key's unit.
+     */
+    private static long integralKey(int keyType, int sourceType, long value) {
+        if (value == Numbers.LONG_NULL) {
+            return ColumnType.tagOf(keyType) == ColumnType.INT ? Numbers.INT_NULL : Numbers.LONG_NULL;
         }
-        return isInRange;
+        return isTemporal(keyType) && isTemporal(sourceType) && keyType != sourceType
+                ? ComparedInstant.getDriver(keyType).ceilFrom(value, sourceType)
+                : value;
     }
 
     private static void checkDuplicateBranches(
@@ -883,12 +893,10 @@ public class SwitchFunctionFactory implements FunctionFactory {
      * key value equals it: a narrowing that is not exact, e.g. 1_000 for a BYTE key, matches nothing, as with =.
      */
     private static Function getIntegralKey(int keyType, int constantType, long value) {
-        final LongList key = tlIntegralKey.get();
-        key.clear();
-        if (!addIntegralKey(keyType, constantType, value, key)) {
+        if (!hasIntegralKey(keyType, constantType, value)) {
             return null;
         }
-        final long keyValue = key.getQuick(0);
+        final long keyValue = integralKey(keyType, constantType, value);
         return switch (ColumnType.tagOf(keyType)) {
             case ColumnType.BYTE -> ByteConstant.newInstance((byte) keyValue);
             case ColumnType.SHORT -> ShortConstant.newInstance((short) keyValue);

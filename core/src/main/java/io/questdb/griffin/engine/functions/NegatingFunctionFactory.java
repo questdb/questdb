@@ -48,7 +48,8 @@ import static io.questdb.griffin.FunctionFactoryDescriptor.replaceSignatureName;
  * The negation of the delegate, a scalar boolean function. It declares every trait of the delegate's call that negation
  * keeps, and keeps the defaults of those that negation inverts: the match, membership or interval search the delegate
  * tests and the symbol keys it provides. A boolean is never NULL, so it propagates no NULL. A comparison has exactly two
- * arguments, so the hooks of variadic arguments do not apply.
+ * arguments and reads both, so the hooks of variadic arguments and of discarded ones, see
+ * {@link FunctionFactory#markDiscardedArguments}, do not apply.
  */
 public class NegatingFunctionFactory implements FunctionFactory {
     private final FunctionFactory delegate;

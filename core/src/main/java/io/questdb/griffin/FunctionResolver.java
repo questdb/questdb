@@ -1870,6 +1870,9 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         return OverloadResolver.resolve(overload, argTypes, argTraits, SqlKeywords.isCastKeyword(name), isWindowContext, argDistancesA, argDistancesB);
     }
 
+    // Selects the overload over the SYMBOL in place of its text, args[0], when the overload reads the SYMBOL as its
+    // text and returns the type the text's own overload returns, so that the call keeps its value and its type; null
+    // otherwise, with args as they were.
     private @Nullable FunctionFactoryDescriptor selectSymbolOverloadBound(
             CharSequence name,
             @Transient ObjList<BoundExpression> args,
@@ -1881,10 +1884,24 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         if (overload == null) {
             return null;
         }
+        final boolean isWindowContext = !sqlExecutionContext.getWindowContext().isEmpty();
+        final FunctionFactoryDescriptor textOverload = matchOverloadBound(name, overload, args, isWindowContext);
+        if (textOverload == null) {
+            return null;
+        }
+        // matchOverloadBound() leaves the types of the arguments it matched in argTypes
+        final int textResultType = textOverload.getFactory().getResultType(argTypes);
+        if (textResultType == ColumnType.UNDEFINED) {
+            return null;
+        }
         final BoundExpression text = args.getQuick(0);
         args.setQuick(0, symbol);
-        final FunctionFactoryDescriptor candidate = matchOverloadBound(name, overload, args, !sqlExecutionContext.getWindowContext().isEmpty());
-        if (candidate != null && candidate.getFactory().getSymbolReadBound(args).isText(isSymbolTableStatic)) {
+        final FunctionFactoryDescriptor candidate = matchOverloadBound(name, overload, args, isWindowContext);
+        if (
+                candidate != null
+                        && candidate.getFactory().getSymbolReadBound(args).isText(isSymbolTableStatic)
+                        && candidate.getFactory().getResultType(argTypes) == textResultType
+        ) {
             return candidate;
         }
         args.setQuick(0, text);

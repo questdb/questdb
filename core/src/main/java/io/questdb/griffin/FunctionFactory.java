@@ -324,9 +324,9 @@ public interface FunctionFactory {
     /**
      * How the function the factory builds over these arguments reads the first, a SYMBOL, see {@link SymbolRead}. The
      * binder binds a call over the text of a SYMBOL, see {@link #isSymbolText()}, over the SYMBOL itself where the
-     * overload it then selects reads the SYMBOL as its text, see {@link FunctionResolver#resolveCastOrOverload}: the
-     * function compares the SYMBOL's keys where the text would add the hashing of each row's value. Only the types and
-     * the constness of the arguments are read.
+     * overload it then selects reads the SYMBOL as its text and returns the type the text's overload returns, see
+     * {@link FunctionResolver#resolveCastOrOverload}: the function compares the SYMBOL's keys where the text would add
+     * the hashing of each row's value. Only the types and the constness of the arguments are read.
      */
     default SymbolRead getSymbolReadBound(@Transient ObjList<BoundExpression> args) {
         return SymbolRead.NONE;

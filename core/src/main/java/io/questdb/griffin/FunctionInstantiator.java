@@ -654,6 +654,15 @@ public final class FunctionInstantiator implements Mutable {
         }
     }
 
+    /**
+     * The constness a function of {@code flags} reports, {@link BoundExpression#CONSTANT},
+     * {@link BoundExpression#RUNTIME_CONSTANT} or neither: a constant that also reports itself runtime constant is a
+     * constant.
+     */
+    private static int constnessOf(int flags) {
+        return (flags & BoundExpression.CONSTANT) != 0 ? BoundExpression.CONSTANT : flags & BoundExpression.RUNTIME_CONSTANT;
+    }
+
     private static boolean isThreadSafe(ObjList<? extends Function> functions) {
         for (int i = 0, n = functions.size(); i < n; i++) {
             if (!functions.getQuick(i).isThreadSafe()) {
@@ -869,15 +878,6 @@ public final class FunctionInstantiator implements Mutable {
         } finally {
             endWorkerClones();
         }
-    }
-
-    /**
-     * The constness a function of {@code flags} reports, {@link BoundExpression#CONSTANT},
-     * {@link BoundExpression#RUNTIME_CONSTANT} or neither: a constant that also reports itself runtime constant is a
-     * constant.
-     */
-    private static int constnessOf(int flags) {
-        return (flags & BoundExpression.CONSTANT) != 0 ? BoundExpression.CONSTANT : flags & BoundExpression.RUNTIME_CONSTANT;
     }
 
     /**

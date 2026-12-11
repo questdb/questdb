@@ -289,8 +289,8 @@ public class FunctionFactoryCache {
     }
 
     static {
-        // Populated here, where the sets live, rather than by a parser class: a descriptor validates its
-        // name against them whichever classes initialized before it.
+        // The class that owns the sets fills them, so a descriptor validates its name against them whichever
+        // classes initialized before it.
         for (int i = 0, n = SqlCompilerImpl.sqlControlSymbols.size(); i < n; i++) {
             invalidFunctionNames.add(SqlCompilerImpl.sqlControlSymbols.getQuick(i));
         }

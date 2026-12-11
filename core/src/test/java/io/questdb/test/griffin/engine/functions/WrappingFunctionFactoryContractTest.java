@@ -41,6 +41,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.griffin.TestBindCallContext;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Test;
@@ -48,33 +49,7 @@ import org.junit.Test;
 public class WrappingFunctionFactoryContractTest extends AbstractCairoTest {
     private final IntList argPositions = new IntList();
     private final ObjList<BoundExpression> args = new ObjList<>();
-    private final IntList scratchArgTypes = new IntList();
-    private final BindCallContext bindContext = new BindCallContext() {
-        @Override
-        public SqlExecutionContext getExecutionContext() {
-            return sqlExecutionContext;
-        }
-
-        @Override
-        public IntList getScratchArgTypes() {
-            return scratchArgTypes;
-        }
-
-        @Override
-        public boolean hasEqualityOverload(int leftType, int rightType) {
-            return false;
-        }
-
-        @Override
-        public boolean isSymbolTableStatic(BoundExpression expression) {
-            return false;
-        }
-
-        @Override
-        public ConstantExpression nextConstant() {
-            return ConstantExpression.FACTORY.newInstance();
-        }
-    };
+    private final TestBindCallContext bindContext = new TestBindCallContext(engine, sqlExecutionContext);
 
     @Test
     public void testArgSwappingRemapsArgumentIndexedTraits() throws SqlException {
