@@ -34,6 +34,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
+import io.questdb.cairo.sql.ExecutionCircuitBreaker;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameAddressCache;
 import io.questdb.cairo.sql.PageFrameCursor;
@@ -775,6 +776,11 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
         });
     }
 
+    @Test
+    public void testLatestByLimitedFiberOwnerDoesAllWork() throws Exception {
+        assertLimitedFiberOwnerDoesAllWork(DrainTaskType.LATEST_BY);
+    }
+
     // A drain aborted by cancellation would leak the native arguments array; the leak check is
     // the regression assertion.
     @Test
@@ -1141,6 +1147,187 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
         });
     }
 
+    // A stream GROUP BY owner may take shards from the merge queue while it could park, as workers may stay busy
+    // reducing its later frames. The queue holds every query's shards in turn, so under a CPU limit the owner takes
+    // none: it would merge other queries' shards on its group's grant. Here the owner may publish, its group grants no
+    // helper permit, so it reduces its page frames itself, and another query's shard waits at the head of the merge
+    // queue. Helpers run the merge queue only once the owner has published its shards and parked.
+    @Test
+    public void testLimitedStreamGroupByOwnerLeavesForeignMergeShards() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+                @Override
+                public int getGroupByMergeShardQueueCapacity() {
+                    // Room for the foreign shard and all the owner's shards: the owner publishes them without waiting.
+                    return 512;
+                }
+
+                @Override
+                public int getGroupByShardingThreshold() {
+                    return 1;
+                }
+
+                @Override
+                public long getQueryContinuationWakeIntervalMillis() {
+                    return TimeUnit.HOURS.toMillis(1);
+                }
+
+                @Override
+                public int getSqlPageFrameMaxRows() {
+                    return 128;
+                }
+
+                @Override
+                public int getSqlPageFrameMinRows() {
+                    return 1;
+                }
+            };
+            final WorkerPoolConfiguration poolConfiguration = new WorkerPoolConfiguration() {
+                @Override
+                public Metrics getMetrics() {
+                    return Metrics.DISABLED;
+                }
+
+                @Override
+                public String getPoolName() {
+                    return "limited-stream-owner";
+                }
+
+                @Override
+                public int getWorkerCount() {
+                    return 0;
+                }
+
+                @Override
+                public WorkerPoolMode getWorkerPoolMode() {
+                    return WorkerPoolMode.FIBER_HOST;
+                }
+            };
+            final TestWorkerPool queryPool = new TestWorkerPool(poolConfiguration);
+            try (CairoEngine engine = new CairoEngine(configuration);
+                 SqlExecutionContext executionContext = TestUtils.createSqlExecutionCtx(engine, 1)) {
+                TestUtils.setupWorkerPool(queryPool, engine);
+                queryPool.start(LOG);
+                final int rows = 512;
+                engine.execute(
+                        "CREATE TABLE tab AS (SELECT x::TIMESTAMP ts, ('k' || x) key, x v FROM long_sequence(" + rows + ")) TIMESTAMP(ts) PARTITION BY DAY",
+                        executionContext
+                );
+                final String sql = "SELECT timestamp_floor('1d', ts) d, key, MAX(v) m FROM tab";
+                try (RecordCursorFactory factory = engine.select(sql, executionContext)) {
+                    TestUtils.assertFactoryInTree(factory, AsyncStreamGroupByRecordCursorFactory.class);
+                }
+
+                final MessageBus messageBus = engine.getMessageBus();
+                final QueryParallelFiberDispatcher dispatcher = messageBus.getQueryParallelFiberDispatcher();
+                final MPSequence pubSeq = messageBus.getGroupByMergeShardPubSeq();
+                final AtomicInteger foreignDoneCount = new AtomicInteger();
+                final AtomicInteger foreignMergeCount = new AtomicInteger();
+                final AtomicInteger limitedForeignMergeCount = new AtomicInteger();
+                final GroupByShardMerger foreignMerger = new GroupByShardMerger() {
+                    private final AsyncQueryProgressState progressState = new AsyncQueryProgressState();
+
+                    @Override
+                    public AsyncQueryProgressState getProgressState() {
+                        return progressState;
+                    }
+
+                    @Override
+                    public int maybeAcquire(int carrierId, boolean owner, ExecutionCircuitBreaker circuitBreaker) {
+                        return -1;
+                    }
+
+                    @Override
+                    public void mergeShard(int slotId, int shardIndex) {
+                        foreignMergeCount.incrementAndGet();
+                        if (Fiber.isDispatchLimited()) {
+                            limitedForeignMergeCount.incrementAndGet();
+                        }
+                    }
+
+                    @Override
+                    public void release(int slotId) {
+                    }
+                };
+                final long foreignCursor = pubSeq.next();
+                Assert.assertTrue("merge-shard queue slot must be available", foreignCursor > -1);
+                messageBus.getGroupByMergeShardQueue().get(foreignCursor).of(
+                        new PostAggregationCircuitBreaker(engine),
+                        new AtomicInteger(),
+                        foreignDoneCount::incrementAndGet,
+                        foreignMerger,
+                        0
+                );
+                pubSeq.done(foreignCursor);
+
+                final AtomicReference<Throwable> failure = new AtomicReference<>();
+                final AtomicInteger rowCount = new AtomicInteger();
+                final AtomicLong valueSum = new AtomicLong();
+                final FiberTask ownerTask = new FiberTask() {
+                    @Override
+                    protected void onError(Throwable th) {
+                        failure.compareAndSet(null, th);
+                    }
+
+                    @Override
+                    protected boolean runStep() {
+                        SuspensionScope.enterTimerShards(engine.getTimerShards());
+                        final SuspensionScope.Mode previousMode = SuspensionScope.enter(SuspensionScope.Mode.FIBER);
+                        try (RecordCursorFactory factory = engine.select(sql, executionContext);
+                             RecordCursor cursor = factory.getCursor(executionContext)) {
+                            final Record record = cursor.getRecord();
+                            while (cursor.hasNext()) {
+                                rowCount.incrementAndGet();
+                                valueSum.addAndGet(record.getLong(2));
+                            }
+                        } catch (SqlException e) {
+                            throw new AssertionError(e);
+                        } finally {
+                            SuspensionScope.restore(previousMode);
+                        }
+                        return true;
+                    }
+                };
+                final FiberDispatchContext limitedContext = new FiberDispatchContext() {
+                    @Override
+                    public boolean isParallelWorkLimited() {
+                        return true;
+                    }
+
+                    @Override
+                    public boolean tryAcquireHelperPermit() {
+                        return false;
+                    }
+                };
+                // A runtime with a dispatch controller grants its Fibers CPU.
+                final FiberRuntime ownerRuntime = new RecordingFiberDispatchController().createRuntime(1);
+                try {
+                    Assert.assertSame(LaunchResult.LAUNCHED, ownerRuntime.launch(ownerTask, limitedContext));
+                    final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+                    while (!ownerTask.isDone()) {
+                        Assert.assertTrue("the owner did not finish", System.nanoTime() < deadline);
+                        ownerRuntime.drain(8);
+                        if (pubSeq.current() > foreignCursor && ownerRuntime.getParkedFiberCount() == 1) {
+                            drainPublishedTasks(DrainTaskType.MERGE_SHARD, messageBus, dispatcher, failure);
+                        }
+                    }
+                } finally {
+                    closeRuntime(ownerRuntime);
+                }
+                Assert.assertNull(failure.get());
+                Assert.assertEquals("the limited owner merged another query's shard", 0, limitedForeignMergeCount.get());
+                Assert.assertEquals(1, foreignMergeCount.get());
+                Assert.assertEquals(1, foreignDoneCount.get());
+                Assert.assertTrue("the owner published no shard", pubSeq.current() > foreignCursor);
+                Assert.assertEquals(pubSeq.current(), messageBus.getGroupByMergeShardSubSeq().current());
+                Assert.assertEquals(rows, rowCount.get());
+                Assert.assertEquals(rows * (rows + 1L) / 2, valueSum.get());
+            } finally {
+                queryPool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
+            }
+        });
+    }
+
     @Test
     public void testLongTopKAdapterCreationFailureCompletesClaimedTaskOwnership() throws Exception {
         assertCountedAdapterCreationFailureCompletesOwnership(true);
@@ -1154,6 +1341,11 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
     @Test
     public void testLongTopKFiberOwnerHelpsOwnUnpublishedShards() throws Exception {
         assertParallelFiberOwnerHelpsOwnWork(DrainTaskType.LONG_TOP_K);
+    }
+
+    @Test
+    public void testLongTopKLimitedFiberOwnerDoesAllWork() throws Exception {
+        assertLimitedFiberOwnerDoesAllWork(DrainTaskType.LONG_TOP_K);
     }
 
     @Test
@@ -1358,6 +1550,11 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
     @Test
     public void testMergeShardFiberOwnerHelpsOwnUnpublishedShards() throws Exception {
         assertParallelFiberOwnerHelpsOwnWork(DrainTaskType.MERGE_SHARD);
+    }
+
+    @Test
+    public void testMergeShardLimitedFiberOwnerDoesAllWork() throws Exception {
+        assertLimitedFiberOwnerDoesAllWork(DrainTaskType.MERGE_SHARD);
     }
 
     @Test
@@ -2274,8 +2471,6 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
                 @Override
                 public boolean checkIfTrippedOrYield() {
                     Assert.assertFalse(checkIfTripped());
-                    // ResourceGroupRuntime.pollCpuGrant can throw cancellation on redispatch,
-                    // after the shared breaker's initial non-throwing cancellation check.
                     Assert.assertTrue(Fiber.yieldCooperatively());
                     statefulThrowExceptionIfTrippedNoThrottle();
                     Assert.fail("the suspended entry must have been cancelled");
@@ -2389,6 +2584,11 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
     @Test
     public void testVectorAggregateFiberOwnerHelpsOwnUnpublishedFrames() throws Exception {
         assertParallelFiberOwnerHelpsOwnWork(DrainTaskType.VECTOR_AGGREGATE);
+    }
+
+    @Test
+    public void testVectorAggregateLimitedFiberOwnerDoesAllWork() throws Exception {
+        assertLimitedFiberOwnerDoesAllWork(DrainTaskType.VECTOR_AGGREGATE);
     }
 
     @Test
@@ -3600,6 +3800,80 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
         });
     }
 
+    // A Fiber owner that holds a CPU grant it may not give up publishes none of its query's tasks, which helpers would
+    // run outside the grant, and does all of the query's work itself: an owner whose group keeps parallel work local,
+    // and an owner under a CPU limit that may not park, as a CREATE TABLE AS SELECT while it copies. An owner without a
+    // limit publishes tasks of the same query, which shows that the query has tasks to publish.
+    private static void assertLimitedFiberOwnerDoesAllWork(DrainTaskType taskType) throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final WorkerPoolConfiguration poolConfiguration = new WorkerPoolConfiguration() {
+                @Override
+                public Metrics getMetrics() {
+                    return Metrics.DISABLED;
+                }
+
+                @Override
+                public String getPoolName() {
+                    return "limited-fiber-owner-" + taskType;
+                }
+
+                @Override
+                public int getWorkerCount() {
+                    return 0;
+                }
+
+                @Override
+                public WorkerPoolMode getWorkerPoolMode() {
+                    return WorkerPoolMode.FIBER_HOST;
+                }
+            };
+            final TestWorkerPool queryPool = new TestWorkerPool(poolConfiguration);
+            try (CairoEngine engine = new CairoEngine(newSingleSlotConfiguration());
+                 SqlExecutionContext executionContext = TestUtils.createSqlExecutionCtx(engine, sharedWorkerCountOf(taskType))) {
+                TestUtils.setupWorkerPool(queryPool, engine);
+                queryPool.start(LOG);
+                final ParallelQuery query = createParallelQuery(taskType, engine, executionContext);
+                try (RecordCursorFactory factory = engine.select(query.sql(), executionContext)) {
+                    TestUtils.assertFactoryInTree(factory, query.factoryClass());
+                }
+                Assert.assertTrue(
+                        "an owner without a limit published no task",
+                        runOnGrantedFiberOwner(
+                                engine,
+                                executionContext,
+                                query,
+                                newDispatchContext(false, false),
+                                SuspensionScope.Mode.FIBER
+                        ) > 0
+                );
+                Assert.assertEquals(
+                        "an owner whose group keeps parallel work local published a task",
+                        0,
+                        runOnGrantedFiberOwner(
+                                engine,
+                                executionContext,
+                                query,
+                                newDispatchContext(true, true),
+                                SuspensionScope.Mode.FIBER
+                        )
+                );
+                Assert.assertEquals(
+                        "an owner under a CPU limit that may not park published a task",
+                        0,
+                        runOnGrantedFiberOwner(
+                                engine,
+                                executionContext,
+                                query,
+                                newDispatchContext(true, false),
+                                SuspensionScope.Mode.BLOCKING
+                        )
+                );
+            } finally {
+                queryPool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
+            }
+        });
+    }
+
     // The owner runs as a fiber of its own runtime, so it parks on the dispatcher instead of
     // stealing. With no consumers, its published tasks sit in the queue until the quiesce drain
     // aborts them; the owner must then fail the query instead of returning a partial result.
@@ -3719,52 +3993,6 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
             // Every clock read advances by the owner yield interval, so each helped unit of work
             // after the first one yields the carrier.
             final NanosecondClock nanosecondClock = () -> clockTicks.getAndAdd(1_000_000L);
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
-                @Override
-                public int getGroupByMergeShardQueueCapacity() {
-                    return 1;
-                }
-
-                @Override
-                public long getGroupByParallelTopKThreshold() {
-                    return 0;
-                }
-
-                @Override
-                public int getGroupByShardingThreshold() {
-                    return 1;
-                }
-
-                @Override
-                public int getGroupByTopKQueueCapacity() {
-                    return 1;
-                }
-
-                @Override
-                public int getLatestByQueueCapacity() {
-                    return 1;
-                }
-
-                @Override
-                public long getQueryContinuationWakeIntervalMillis() {
-                    return TimeUnit.HOURS.toMillis(1);
-                }
-
-                @Override
-                public int getSqlPageFrameMaxRows() {
-                    return 128;
-                }
-
-                @Override
-                public int getSqlPageFrameMinRows() {
-                    return 1;
-                }
-
-                @Override
-                public int getVectorAggregateQueueCapacity() {
-                    return 1;
-                }
-            };
             final WorkerPoolConfiguration poolConfiguration = new WorkerPoolConfiguration() {
                 @Override
                 public Metrics getMetrics() {
@@ -3787,12 +4015,9 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
                 }
             };
             final TestWorkerPool queryPool = new TestWorkerPool(poolConfiguration);
-            // LATEST BY splits its key range into one task per shared worker, so it needs
-            // several of them to leave the owner unpublished tasks to help with.
-            final int sharedWorkerCount = taskType == DrainTaskType.LATEST_BY ? 8 : 1;
-            try (CairoEngine engine = new CairoEngine(configuration);
+            try (CairoEngine engine = new CairoEngine(newSingleSlotConfiguration());
                  SqlCompiler compiler = engine.getSqlCompiler();
-                 SqlExecutionContext executionContext = TestUtils.createSqlExecutionCtx(engine, sharedWorkerCount);
+                 SqlExecutionContext executionContext = TestUtils.createSqlExecutionCtx(engine, sharedWorkerCountOf(taskType));
                  TestWorkerPool ownerPool = new TestWorkerPool(
                          "fiber-owner-helps-owner-" + taskType,
                          1,
@@ -3811,63 +4036,9 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
                 engine.getMessageBus().setQueryParallelFiberDispatcher(dispatcher);
                 queryPool.start(LOG);
 
-                final String sql;
-                final Class<?> expectedFactoryClass;
-                final int expectedRowCount;
-                final int valueColumnIndex;
-                final long expectedValueSum;
-                switch (taskType) {
-                    case LATEST_BY -> {
-                        engine.execute(
-                                """
-                                        CREATE TABLE tab AS (
-                                            SELECT x id, ('k' || (x % 64))::SYMBOL sym, timestamp_sequence(0, 1_000_000) ts
-                                            FROM long_sequence(4096)
-                                        ), INDEX(sym) TIMESTAMP(ts) PARTITION BY DAY""",
-                                executionContext
-                        );
-                        sql = "SELECT * FROM tab LATEST ON ts PARTITION BY sym";
-                        expectedFactoryClass = LatestByAllIndexedRecordCursorFactory.class;
-                        expectedRowCount = 64;
-                        valueColumnIndex = 0;
-                        expectedValueSum = 260_128;
-                    }
-                    case VECTOR_AGGREGATE -> {
-                        engine.execute(
-                                "CREATE TABLE tab AS (SELECT (x % 17)::INT k, x v FROM long_sequence(1024))",
-                                executionContext
-                        );
-                        sql = "SELECT k, SUM(v) s FROM tab";
-                        expectedFactoryClass = GroupByRecordCursorFactory.class;
-                        expectedRowCount = 17;
-                        valueColumnIndex = 1;
-                        expectedValueSum = 524_800;
-                    }
-                    case MERGE_SHARD -> {
-                        engine.execute(
-                                "CREATE TABLE tab AS (SELECT ('k' || x) key, x v FROM long_sequence(128))",
-                                executionContext
-                        );
-                        sql = "SELECT key, MAX(v) m FROM tab";
-                        expectedFactoryClass = AsyncGroupByRecordCursorFactory.class;
-                        expectedRowCount = 128;
-                        valueColumnIndex = 1;
-                        expectedValueSum = 8_256;
-                    }
-                    default -> {
-                        engine.execute(
-                                "CREATE TABLE tab AS (SELECT ('k' || x) key, x v FROM long_sequence(256))",
-                                executionContext
-                        );
-                        sql = "SELECT key, MAX(v) m FROM tab ORDER BY m DESC LIMIT 10";
-                        expectedFactoryClass = LongTopKRecordCursorFactory.class;
-                        expectedRowCount = 10;
-                        valueColumnIndex = 1;
-                        expectedValueSum = 2_515;
-                    }
-                }
-                try (RecordCursorFactory factory = compiler.compile(sql, executionContext).getRecordCursorFactory()) {
-                    TestUtils.assertFactoryInTree(factory, expectedFactoryClass);
+                final ParallelQuery query = createParallelQuery(taskType, engine, executionContext);
+                try (RecordCursorFactory factory = compiler.compile(query.sql(), executionContext).getRecordCursorFactory()) {
+                    TestUtils.assertFactoryInTree(factory, query.factoryClass());
                 }
 
                 final FiberRuntime ownerRuntime = ownerPool.getFiberRuntime();
@@ -3891,12 +4062,12 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
                     @Override
                     protected boolean runStep() {
                         SuspensionScope.enterTimerShards(engine.getTimerShards());
-                        try (RecordCursorFactory factory = engine.select(sql, executionContext);
+                        try (RecordCursorFactory factory = engine.select(query.sql(), executionContext);
                              RecordCursor cursor = factory.getCursor(executionContext)) {
                             final Record record = cursor.getRecord();
                             while (cursor.hasNext()) {
                                 rowCount.incrementAndGet();
-                                valueSum.addAndGet(record.getLong(valueColumnIndex));
+                                valueSum.addAndGet(record.getLong(query.valueColumnIndex()));
                             }
                         } catch (SqlException e) {
                             throw new AssertionError(e);
@@ -3968,9 +4139,9 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
                         drainPublishedTasks(taskType, messageBus, dispatcher, ownerFailure);
                     }
                     Assert.assertNull(ownerFailure.get());
-                    Assert.assertEquals(expectedRowCount, rowCount.get());
+                    Assert.assertEquals(query.rowCount(), rowCount.get());
                     Assert.assertTrue("owner cooperation must consult the injected clock", clockTicks.get() > 0);
-                    Assert.assertEquals(expectedValueSum, valueSum.get());
+                    Assert.assertEquals(query.valueSum(), valueSum.get());
                     Assert.assertEquals(pubSeq.current(), subSeq.current());
                     Assert.assertEquals(
                             messageBus.getGroupByMergeShardPubSeq().current(),
@@ -4917,6 +5088,72 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
         runtime.closeAfterDrained();
     }
 
+    // Creates the table of a query that publishes tasks of the type, and returns the query with its expected outcome.
+    private static ParallelQuery createParallelQuery(
+            DrainTaskType taskType,
+            CairoEngine engine,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        return switch (taskType) {
+            case LATEST_BY -> {
+                engine.execute(
+                        """
+                                CREATE TABLE tab AS (
+                                    SELECT x id, ('k' || (x % 64))::SYMBOL sym, timestamp_sequence(0, 1_000_000) ts
+                                    FROM long_sequence(4096)
+                                ), INDEX(sym) TIMESTAMP(ts) PARTITION BY DAY""",
+                        executionContext
+                );
+                yield new ParallelQuery(
+                        "SELECT * FROM tab LATEST ON ts PARTITION BY sym",
+                        LatestByAllIndexedRecordCursorFactory.class,
+                        64,
+                        0,
+                        260_128
+                );
+            }
+            case VECTOR_AGGREGATE -> {
+                engine.execute(
+                        "CREATE TABLE tab AS (SELECT (x % 17)::INT k, x v FROM long_sequence(1024))",
+                        executionContext
+                );
+                yield new ParallelQuery(
+                        "SELECT k, SUM(v) s FROM tab",
+                        GroupByRecordCursorFactory.class,
+                        17,
+                        1,
+                        524_800
+                );
+            }
+            case MERGE_SHARD -> {
+                engine.execute(
+                        "CREATE TABLE tab AS (SELECT ('k' || x) key, x v FROM long_sequence(128))",
+                        executionContext
+                );
+                yield new ParallelQuery(
+                        "SELECT key, MAX(v) m FROM tab",
+                        AsyncGroupByRecordCursorFactory.class,
+                        128,
+                        1,
+                        8_256
+                );
+            }
+            case LONG_TOP_K -> {
+                engine.execute(
+                        "CREATE TABLE tab AS (SELECT ('k' || x) key, x v FROM long_sequence(256))",
+                        executionContext
+                );
+                yield new ParallelQuery(
+                        "SELECT key, MAX(v) m FROM tab ORDER BY m DESC LIMIT 10",
+                        LongTopKRecordCursorFactory.class,
+                        10,
+                        1,
+                        2_515
+                );
+            }
+        };
+    }
+
     private static long drain(
             SqlCompiler compiler,
             SqlExecutionContext executionContext,
@@ -4950,6 +5187,70 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
             hasRun = true;
         }
         return hasRun;
+    }
+
+    private static FiberDispatchContext newDispatchContext(boolean isParallelWorkLimited, boolean isParallelWorkLocal) {
+        return new FiberDispatchContext() {
+            @Override
+            public boolean isParallelWorkLimited() {
+                return isParallelWorkLimited;
+            }
+
+            @Override
+            public boolean isParallelWorkLocal() {
+                return isParallelWorkLocal;
+            }
+        };
+    }
+
+    // Gives every query-parallel queue a single slot, and the queries of createParallelQuery() more tasks than that.
+    private static CairoConfiguration newSingleSlotConfiguration() {
+        return new DefaultTestCairoConfiguration(root) {
+            @Override
+            public int getGroupByMergeShardQueueCapacity() {
+                return 1;
+            }
+
+            @Override
+            public long getGroupByParallelTopKThreshold() {
+                return 0;
+            }
+
+            @Override
+            public int getGroupByShardingThreshold() {
+                return 1;
+            }
+
+            @Override
+            public int getGroupByTopKQueueCapacity() {
+                return 1;
+            }
+
+            @Override
+            public int getLatestByQueueCapacity() {
+                return 1;
+            }
+
+            @Override
+            public long getQueryContinuationWakeIntervalMillis() {
+                return TimeUnit.HOURS.toMillis(1);
+            }
+
+            @Override
+            public int getSqlPageFrameMaxRows() {
+                return 128;
+            }
+
+            @Override
+            public int getSqlPageFrameMinRows() {
+                return 1;
+            }
+
+            @Override
+            public int getVectorAggregateQueueCapacity() {
+                return 1;
+            }
+        };
     }
 
     private static void publishLatestByTask(
@@ -5056,6 +5357,73 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
         } else {
             Assert.assertSame(expectedFailure, Assert.assertThrows(expectedFailure.getClass(), action::run));
         }
+    }
+
+    // Runs the query on a Fiber that holds a CPU grant under the dispatch context, in the suspension mode, and runs the
+    // tasks that it publishes on this thread until it finishes. Returns how many tasks it published.
+    private static long runOnGrantedFiberOwner(
+            CairoEngine engine,
+            SqlExecutionContext executionContext,
+            ParallelQuery query,
+            FiberDispatchContext context,
+            SuspensionScope.Mode mode
+    ) {
+        final MessageBus messageBus = engine.getMessageBus();
+        final QueryParallelFiberDispatcher dispatcher = messageBus.getQueryParallelFiberDispatcher();
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
+        final AtomicInteger rowCount = new AtomicInteger();
+        final AtomicLong valueSum = new AtomicLong();
+        final FiberTask ownerTask = new FiberTask() {
+            @Override
+            protected void onError(Throwable th) {
+                failure.compareAndSet(null, th);
+            }
+
+            @Override
+            protected boolean runStep() {
+                SuspensionScope.enterTimerShards(engine.getTimerShards());
+                final SuspensionScope.Mode previousMode = SuspensionScope.enter(mode);
+                try (RecordCursorFactory factory = engine.select(query.sql(), executionContext);
+                     RecordCursor cursor = factory.getCursor(executionContext)) {
+                    final Record record = cursor.getRecord();
+                    while (cursor.hasNext()) {
+                        rowCount.incrementAndGet();
+                        valueSum.addAndGet(record.getLong(query.valueColumnIndex()));
+                    }
+                } catch (SqlException e) {
+                    throw new AssertionError(e);
+                } finally {
+                    SuspensionScope.restore(previousMode);
+                }
+                return true;
+            }
+        };
+        long publishedCount = 0;
+        for (DrainTaskType taskType : DrainTaskType.values()) {
+            publishedCount -= pubSeqOf(taskType, messageBus).current();
+        }
+        // A runtime with a dispatch controller grants its Fibers CPU.
+        final FiberRuntime ownerRuntime = new RecordingFiberDispatchController().createRuntime(1);
+        try {
+            Assert.assertSame(LaunchResult.LAUNCHED, ownerRuntime.launch(ownerTask, context));
+            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+            while (!ownerTask.isDone()) {
+                Assert.assertTrue("the owner did not finish", System.nanoTime() < deadline);
+                ownerRuntime.drain(8);
+                for (DrainTaskType taskType : DrainTaskType.values()) {
+                    drainPublishedTasks(taskType, messageBus, dispatcher, failure);
+                }
+            }
+        } finally {
+            closeRuntime(ownerRuntime);
+        }
+        Assert.assertNull(failure.get());
+        Assert.assertEquals(query.rowCount(), rowCount.get());
+        Assert.assertEquals(query.valueSum(), valueSum.get());
+        for (DrainTaskType taskType : DrainTaskType.values()) {
+            publishedCount += pubSeqOf(taskType, messageBus).current();
+        }
+        return publishedCount;
     }
 
     private static void runPublishedTask(
@@ -5165,6 +5533,12 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
         setter.invoke(taskPool, hook);
     }
 
+    // LATEST BY splits its key range into one task per shared worker, so it needs several of them to leave the owner
+    // unpublished tasks to help with.
+    private static int sharedWorkerCountOf(DrainTaskType taskType) {
+        return taskType == DrainTaskType.LATEST_BY ? 8 : 1;
+    }
+
     private static MCSequence subSeqOf(DrainTaskType taskType, MessageBus messageBus) {
         return switch (taskType) {
             case LATEST_BY -> messageBus.getLatestBySubSeq();
@@ -5202,6 +5576,9 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
     @FunctionalInterface
     private interface VectorEntryTestBody {
         void run(CairoEngine engine, VectorEntryRunMode mode) throws Exception;
+    }
+
+    private record ParallelQuery(String sql, Class<?> factoryClass, int rowCount, int valueColumnIndex, long valueSum) {
     }
 
     private static final class RealEntryFixture implements QuietCloseable {

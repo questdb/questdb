@@ -51,6 +51,7 @@ import io.questdb.mp.RingQueue;
 import io.questdb.mp.SCSequence;
 import io.questdb.mp.continuation.CancellationBinding;
 import io.questdb.mp.continuation.FiberCancellationSignal;
+import io.questdb.mp.continuation.FiberDispatchContext;
 import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.network.NetworkError;
 import io.questdb.std.FiberLocal;
@@ -128,6 +129,12 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
     // or HELD_NONE between tasks. Held across the run so its slot frees only after the last sub-frame.
     private long heldCollectCursor = HELD_NONE;
     private int heldSubFrameCount;
+    // The context that granted the helper permits of this query's tasks, see tryAcquireHelperPermit(). A detach leaves
+    // it, so every permit goes back where it came from.
+    private @Nullable FiberDispatchContext helperPermitContext;
+    // helperPermitTasks[i] while task i of a completion-tracked sequence holds a helper permit. The owner sets it before
+    // it publishes or stages the task, and the thread that ends the task clears it.
+    private boolean[] helperPermitTasks = new boolean[0];
     private long id;
     private boolean isClosing;
     // A completion-tracked sequence has no collect subscriber, so its owner never holds its shard's queue. Its tasks
@@ -280,6 +287,7 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         final PageFrameReduceDispatcher dispatcher = messageBus.getPageFrameReduceDispatcher();
         final boolean isFiberSuspendable = isFiberSuspendable();
         final boolean canPark = dispatcher != null && isFiberSuspendable;
+        boolean isStealing = isStealingAllowed();
         while (!done) {
             // Sampled before the work checks below: a producer that signals progress after the
             // checks but before the sample would otherwise be missed and this fiber would park.
@@ -304,7 +312,7 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
             // We were asked to steal work from the reduce queue and beyond, as much as we can.
             boolean nothingProcessed = true;
             try {
-                nothingProcessed = PageFrameReduceJob.consumeQueue(
+                nothingProcessed = !isStealing || PageFrameReduceJob.consumeQueue(
                         reduceQueue,
                         pageFrameReduceSubSeq,
                         localRecord,
@@ -336,6 +344,8 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
                 } else {
                     yieldOrPause(isFiberSuspendable);
                 }
+            } else {
+                isStealing = isStealingAllowed();
             }
         }
 
@@ -715,12 +725,14 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         // reset() must be called only if there are no tasks in progress for this page frame sequence
         assert taskCount == 0 || reduceFinishedCounter.get() == dispatchStartTaskIndex;
         assert isNoTaskStaged();
+        assert hasNoHelperPermits();
         if (registeredContext != null) {
             registeredContext.unregisterPageFrameSequence(this);
             registeredContext = null;
         }
 
         // prepare different frame sequence using the same object instance
+        helperPermitContext = null;
         frameCount = 0;
         taskCount = 0;
         dispatchStartTaskIndex = 0;
@@ -874,6 +886,21 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         return isCompletionTracked ? getResultTask(task.getTaskIndex()) : task;
     }
 
+    // A reducer that takes a completion-tracked task from the queue fills the task's result slot, so the queued task
+    // drops its references and its slot goes back to the publishers at once, as an unordered task's does. A reducer that
+    // waits for CPU then holds no slot, which the queue could reuse only after it. Returns the result slot to reduce
+    // instead, or null for a task that keeps its slot until the owner collects it.
+    @Nullable
+    PageFrameReduceTask takeQueuedTask(PageFrameReduceTask task, MCSequence subSeq, long cursor) {
+        if (!isCompletionTracked) {
+            return null;
+        }
+        final PageFrameReduceTask resultTask = getResultTask(task.getTaskIndex());
+        task.detach();
+        subSeq.done(cursor);
+        return resultTask;
+    }
+
     // A thread that fails to reduce a task reports it here, on every path that reduces one: PageFrameReduceJob,
     // PageFrameFiberTask, PageFrameReduceDispatcher and reduceLocally(). Per-frame data errors on a
     // completion-tracked sequence stay on the task's result slot and only cap further dispatch/reduction at that task
@@ -901,13 +928,14 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
     // Every path that ends a task calls this before the task's queue slot goes back to the publishers, whether it
     // reduced, failed, skipped or drained the task: PageFrameReduceJob, PageFrameFiberTask, PageFrameReduceDispatcher
     // and reduceLocally(). A completion-tracked task leaves its output in its result slot, so the queued task only
-    // drops its references, and the mark publishes the output to the owner.
+    // drops its references, the task gives its helper permit back, and the mark publishes the output to the owner.
     void onTaskReduced(PageFrameReduceTask task) {
         if (isCompletionTracked) {
             final int taskIndex = task.getTaskIndex();
             if (task != getResultTask(taskIndex)) {
                 task.detach();
             }
+            releaseHelperPermit(taskIndex);
             Unsafe.arrayPutOrdered(reducedTasks, taskIndex, 1);
             final IntConsumer hook = perFrameErrorHookForTesting;
             if (hook != null && getResultTask(taskIndex).hasError()) {
@@ -985,12 +1013,13 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         }
     }
 
-    // Waits until every dispatched task is reduced, stealing what it can, so that no task outlives the cursor.
+    // Waits until every dispatched task is reduced, stealing what it may, so that no task outlives the cursor.
     private void awaitReducedTasks() {
         final MCSequence reduceSubSeq = messageBus.getPageFrameReduceSubSeq(shard);
         final PageFrameReduceDispatcher dispatcher = messageBus.getPageFrameReduceDispatcher();
         final boolean isFiberSuspendable = isFiberSuspendable();
         final boolean canPark = dispatcher != null && isFiberSuspendable;
+        boolean isStealing = isStealingAllowed();
         while (true) {
             final long observedProgress = canPark ? getProgressVersion() : 0;
             skipStagedTasks();
@@ -1003,7 +1032,8 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
             }
             boolean isIdle = true;
             try {
-                isIdle = PageFrameReduceJob.consumeQueue(reduceQueue, reduceSubSeq, localRecord, workStealCircuitBreaker, this, dispatcher);
+                isIdle = !isStealing
+                        || PageFrameReduceJob.consumeQueue(reduceQueue, reduceSubSeq, localRecord, workStealCircuitBreaker, this, dispatcher);
             } catch (Throwable th) {
                 LOG.error()
                         .$("await error [id=").$(id)
@@ -1016,6 +1046,8 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
                 } else {
                     yieldOrPause(isFiberSuspendable);
                 }
+            } else {
+                isStealing = isStealingAllowed();
             }
         }
         // Every task ended, so every lane is free, and a task that the owner still records as staged is one that a thread
@@ -1106,6 +1138,7 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         resultTasks.setPos(reduceQueue.getCycle());
         if (reducedTasks.length < taskCount) {
             reducedTasks = new int[Numbers.ceilPow2(taskCount)];
+            helperPermitTasks = new boolean[reducedTasks.length];
         } else {
             Arrays.fill(reducedTasks, 0, taskCount, 0);
         }
@@ -1122,6 +1155,7 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
      * @return true if at least one task was dispatched or reduced; false otherwise
      */
     private boolean dispatch(int dispatchLimit, boolean countOnly) {
+        detachContextIfOwnerCannotPark();
         // the sequence used to steal worker jobs
         final MCSequence reduceSubSeq = messageBus.getPageFrameReduceSubSeq(shard);
         final MPSequence reducePubSeq = messageBus.getPageFrameReducePubSeq(shard);
@@ -1138,14 +1172,18 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
     ) {
         // A completion-tracked sequence dispatches through nextReduced() instead.
         assert !isCompletionTracked;
-        boolean hasPublication = dispatcher == null || dispatcher.tryAcquirePublication();
+        int publication = dispatcher != null
+                ? dispatcher.acquirePublication()
+                : PageFrameReduceDispatcher.PUBLICATION_ACQUIRED;
+        boolean hasPublication = publication == PageFrameReduceDispatcher.PUBLICATION_ACQUIRED;
         boolean idle = true;
         boolean dispatched = false;
         final int collectedTaskCount = collectedTaskIndex + 1;
+        boolean isStealing = isStealingAllowed();
 
         try {
             if (!hasPublication) {
-                if (!dispatcher.isCurrentFiberOwned()) {
+                if (publication == PageFrameReduceDispatcher.PUBLICATION_CLOSED) {
                     cancel(SqlExecutionCircuitBreaker.STATE_CANCELLED);
                 }
                 return false;
@@ -1182,7 +1220,7 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
                         dispatched = true;
                         break;
                     } else if (cursor == -1) {
-                        if (!workStealingStrategy.shouldSteal(collectedTaskCount)) {
+                        if (!isStealing || !workStealingStrategy.shouldSteal(collectedTaskCount)) {
                             return dispatched;
                         }
                         // start stealing work to unload the queue
@@ -1192,14 +1230,16 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
                             hasPublication = false;
                         }
                         if (stealWork(reduceQueue, reduceSubSeq, localRecord, workStealCircuitBreaker)) {
+                            isStealing = isStealingAllowed();
                             if (reduceFinishedCounter.get() > collectedTaskCount) {
                                 // We have something to collect, so let's do it!
                                 return true;
                             }
                             if (dispatcher != null) {
-                                hasPublication = dispatcher.tryAcquirePublication();
+                                publication = dispatcher.acquirePublication();
+                                hasPublication = publication == PageFrameReduceDispatcher.PUBLICATION_ACQUIRED;
                                 if (!hasPublication) {
-                                    if (!dispatcher.isCurrentFiberOwned()) {
+                                    if (publication == PageFrameReduceDispatcher.PUBLICATION_CLOSED) {
                                         cancel(SqlExecutionCircuitBreaker.STATE_CANCELLED);
                                     }
                                     return dispatched;
@@ -1230,7 +1270,7 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
             // specifically count only our items
 
             // join the gang to consume published tasks
-            while (reduceFinishedCounter.get() < dispatchStartTaskIndex) {
+            while (isStealing && reduceFinishedCounter.get() < dispatchStartTaskIndex) {
                 idle = false;
                 // The owner may take its own published frames here, so it lets the strategy hold
                 // it back first. An inactive sequence only drains, which the strategy must not hold.
@@ -1238,6 +1278,7 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
                     workStealingStrategy.onBeforeDirectSteal();
                 }
                 if (stealWork(reduceQueue, reduceSubSeq, localRecord, workStealCircuitBreaker)) {
+                    isStealing = isStealingAllowed();
                     if (isActive()) {
                         continue;
                     }
@@ -1245,7 +1286,7 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
                 break;
             }
 
-            if (idle) {
+            if (idle && isStealing) {
                 stealWork(reduceQueue, reduceSubSeq, localRecord, workStealCircuitBreaker);
             }
 
@@ -1260,14 +1301,21 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
     // Publishes tasks up to the limit without stealing, so that the workers keep reducing while the owner works
     // through the tasks it collected.
     private void dispatchAhead(int dispatchLimit, boolean countOnly) {
-        if (!isActive() || isPublicationRefusedForTesting) {
+        if (!isActive()) {
+            return;
+        }
+        detachContextIfOwnerCannotPark();
+        if (isPublicationRefusedForTesting) {
             return;
         }
         final PageFrameReduceDispatcher dispatcher = messageBus.getPageFrameReduceDispatcher();
-        if (dispatcher != null && !dispatcher.tryAcquirePublication()) {
+        final int publication = dispatcher != null
+                ? dispatcher.acquirePublication()
+                : PageFrameReduceDispatcher.PUBLICATION_ACQUIRED;
+        if (publication != PageFrameReduceDispatcher.PUBLICATION_ACQUIRED) {
             // As in dispatch0(), a quiescing dispatcher stops a query that none of its fibers runs, rather than leave
             // the owner to reduce every frame.
-            if (!dispatcher.isCurrentFiberOwned()) {
+            if (publication == PageFrameReduceDispatcher.PUBLICATION_CLOSED) {
                 cancel(SqlExecutionCircuitBreaker.STATE_CANCELLED);
             }
             return;
@@ -1295,8 +1343,15 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
                     // Binding the result slot may allocate, so it comes before the queue slot: a failure must not
                     // leave a claimed slot unpublished, which would stop every consumer of the shard.
                     prepareResultTask(taskIndex, countOnly);
+                    if (!tryAcquireHelperPermit(taskIndex)) {
+                        return;
+                    }
                 }
                 if (!publishTask(taskIndex, getResultTask(taskIndex).isCountOnly(), reducePubSeq)) {
+                    // A staged task keeps its permit while it stays staged.
+                    if (taskIndex >= dispatchStartTaskIndex) {
+                        releaseHelperPermit(taskIndex);
+                    }
                     return;
                 }
                 if (taskIndex < dispatchStartTaskIndex) {
@@ -1356,6 +1411,15 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         return resultTasks.getQuick(taskIndex % resultTasks.size());
     }
 
+    private boolean hasNoHelperPermits() {
+        for (int i = 0; i < taskCount && i < helperPermitTasks.length; i++) {
+            if (helperPermitTasks[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // The task is the first of its lane, or its lane's previous task is reduced. The mark that shows it also publishes
     // what that task wrote to the lane.
     private boolean isLaneFree(int taskIndex) {
@@ -1372,8 +1436,8 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
     }
 
     // The completion-tracked part of next(): returns the next task in order once it is reduced. While it waits, the
-    // owner publishes tasks up to the dispatch limit, steals work from its shard, reduces the task itself when the shard
-    // has no room for it, or parks.
+    // owner publishes tasks up to the dispatch limit, steals work from its shard, reduces the task itself when it could
+    // not publish it, or parks. An owner under a CPU limit does not steal, see isStealingAllowed().
     private long nextReduced(int dispatchLimit, boolean countOnly) {
         final int taskIndex = collectedTaskIndex + 1;
         assert taskIndex < taskCount;
@@ -1381,6 +1445,7 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         final MCSequence reduceSubSeq = messageBus.getPageFrameReduceSubSeq(shard);
         final boolean isFiberSuspendable = isFiberSuspendable();
         final boolean canPark = dispatcher != null && isFiberSuspendable;
+        boolean isStealing = isStealingAllowed();
         while (true) {
             // Sampled before the checks below, so that progress signalled in between wakes the park.
             final long observedProgress = canPark ? getProgressVersion() : 0;
@@ -1422,8 +1487,12 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
                 continue;
             }
             if (taskIndex == dispatchStartTaskIndex) {
-                // The shard has no room for the task. Stealing frees a slot; with nothing to steal, reduce it here.
-                if (!stealWork(reduceQueue, reduceSubSeq, localRecord, workStealCircuitBreaker)) {
+                // The owner could not publish the task: the shard has no room for it, the owner may not publish, or the
+                // query has no helper permit left. Stealing may free a slot; with nothing to steal, or no stealing
+                // allowed, the owner reduces the task here.
+                if (isStealing && stealWork(reduceQueue, reduceSubSeq, localRecord, workStealCircuitBreaker)) {
+                    isStealing = isStealingAllowed();
+                } else {
                     reduceLocally(countOnly);
                 }
                 continue;
@@ -1433,9 +1502,12 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
             // AsyncFilterConcurrencyBenchmark): an idle owner leaves every task to the workers, so a LIMIT waits for the
             // slowest of them, and its own tasks queue behind other queries' tasks. A read that parks in a task the
             // owner stole from its own query still sees the query's timeout, see enterReducerCancellationScope().
-            workStealingStrategy.onBeforeDirectSteal();
-            if (stealWork(reduceQueue, reduceSubSeq, localRecord, workStealCircuitBreaker)) {
-                continue;
+            if (isStealing) {
+                workStealingStrategy.onBeforeDirectSteal();
+                if (stealWork(reduceQueue, reduceSubSeq, localRecord, workStealCircuitBreaker)) {
+                    isStealing = isStealingAllowed();
+                    continue;
+                }
             }
             if (canPark) {
                 awaitProgress(dispatcher, observedProgress, false);
@@ -1623,6 +1695,15 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         reduceLocally(getResultTask(taskIndex));
     }
 
+    // Gives back the helper permit of a task that ends, or that the owner keeps after all.
+    private void releaseHelperPermit(int taskIndex) {
+        if (helperPermitTasks[taskIndex]) {
+            helperPermitTasks[taskIndex] = false;
+            assert helperPermitContext != null;
+            helperPermitContext.releaseHelperPermit();
+        }
+    }
+
     // Once the owner stops, it ends the staged tasks of the free lanes, which no thread took, without reducing them. A
     // lane whose previous task is in flight waits for that task: its thread may still take the staged task.
     private void skipStagedTasks() {
@@ -1640,17 +1721,38 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
     }
 
     // Stages a task whose lane's previous task is in flight, see stagedTasks. Returns false when the lane holds a staged
-    // task already.
+    // task already, or when the task gets no helper permit: the thread that takes a staged task reduces it as a helper.
     private boolean stageTask(int taskIndex, boolean countOnly) {
         final int lane = taskIndex % laneCount;
         if (ownerStagedTasks[lane] != STAGED_NONE) {
             return false;
         }
         prepareResultTask(taskIndex, countOnly);
-        // Publishes the bound result slot to the thread that takes the task.
+        if (!tryAcquireHelperPermit(taskIndex)) {
+            return false;
+        }
+        // Publishes the bound result slot and the permit to the thread that takes the task.
         Unsafe.arrayPutOrdered(stagedTasks, lane, taskIndex);
         ownerStagedTasks[lane] = taskIndex;
         dispatchStartTaskIndex++;
+        return true;
+    }
+
+    // Takes a helper permit for a task that the owner hands to helpers, see FiberDispatchContext.tryAcquireHelperPermit().
+    // Returns false when the owner reduces the task itself. Only completion-tracked sequences take permits: a sequence
+    // with a collect subscriber, which only tests use, publishes as before.
+    private boolean tryAcquireHelperPermit(int taskIndex) {
+        final FiberDispatchContext context = getDispatchContext();
+        if (context == null) {
+            return true;
+        }
+        if (!context.tryAcquireHelperPermit()) {
+            return false;
+        }
+        // A context only ever detaches, so every permit of a query comes from one context.
+        assert helperPermitContext == null || helperPermitContext == context;
+        helperPermitContext = context;
+        helperPermitTasks[taskIndex] = true;
         return true;
     }
 

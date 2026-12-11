@@ -41,6 +41,7 @@ import io.questdb.mp.RingQueue;
 import io.questdb.mp.SOUnboundedCountDownLatch;
 import io.questdb.mp.Sequence;
 import io.questdb.mp.continuation.CancellationBinding;
+import io.questdb.mp.continuation.Fiber;
 import io.questdb.mp.continuation.FiberCancellationSignal;
 import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.std.Misc;
@@ -157,7 +158,13 @@ public class GroupByMergeShardJob extends AbstractQueueConsumerJob<GroupByMergeS
                         postAggregationCircuitBreaker.cancel();
                     }
 
-                    if (((isOwnerHelping && !isOwnerTripped) || !ownerLoop.isOwnerParkable()) && strategy.shouldSteal(mergedCount)) {
+                    // The queue holds every query's shards in turn, so an owner under a CPU limit would merge other
+                    // queries' shards on its group's grant. While it can park, it leaves the queue to its helpers. A
+                    // limit may appear mid-query, so each pass reads it; a pass merges a shard or parks, which costs
+                    // far more than the read.
+                    final boolean isStealing = !ownerLoop.isOwnerParkable()
+                            || (isOwnerHelping && !isOwnerTripped && !Fiber.isDispatchLimited());
+                    if (isStealing && strategy.shouldSteal(mergedCount)) {
                         long cursor = subSeq.next();
                         if (cursor > -1) {
                             GroupByMergeShardTask task = queue.get(cursor);

@@ -65,6 +65,8 @@ public class Worker extends Thread {
     private final AtomicReference<WorkerLifecycle> lifecycle = new AtomicReference<>(WorkerLifecycle.BORN);
     private final Log log;
     private final Metrics metrics;
+    // Where a nap advice moves the idle ticker: the nap phase, or nowhere when napping is disabled.
+    private final long napAdviceTicker;
     private final long napThreshold;
     private final OnHaltAction onHaltAction;
     private final String poolName;
@@ -181,6 +183,7 @@ public class Worker extends Thread {
         this.criticalErrorLine = "0000-00-00T00:00:00.000000Z C Unhandled exception in worker " + getName();
         this.yieldThreshold = yieldThreshold;
         this.napThreshold = napThreshold;
+        this.napAdviceTicker = napThreshold < Long.MAX_VALUE ? napThreshold : 0;
         this.sleepThreshold = sleepThreshold;
         this.sleepMs = sleepMs;
         this.sleepNanos = TimeUnit.MILLISECONDS.toNanos(sleepMs);
@@ -356,8 +359,11 @@ public class Worker extends Thread {
                 break;
             }
 
+            // A Fiber unmounted here may wait a while for its next grant, such as for its CPU budget to
+            // refill. Nap as soon as this Worker runs out of work instead of spinning through the idle phase.
+            final boolean isNapAdvised = SuspensionScope.takeCarrierNapAdvice(carrierScope);
             if (isRunAsap) {
-                ticker = 0;
+                ticker = isNapAdvised ? napAdviceTicker : 0;
                 continue;
             }
             ticker++;
