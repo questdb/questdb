@@ -576,6 +576,8 @@ public class WalSyscallCountTest extends AbstractCairoTest {
         Assume.assumeFalse("ADAPTIVE makes its own calls; only its file set must match base", "adaptive".equals(commitMode));
         setCountProperty(PropertyKey.CAIRO_COMMIT_MODE, commitMode);
         setCountProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, isV2 ? 1000 : 0);
+        // Pin merge-append off so the apply pass takes the classic in-order fast-append path that expected() models.
+        setCountProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, false);
         final CountingFacade ff = new CountingFacade();
         assertMemoryLeak(ff, () -> {
             execute("CREATE TABLE x (ts TIMESTAMP, v LONG" + (isVarSize ? ", s STRING, vc VARCHAR, a DOUBLE[]" : "")
