@@ -972,18 +972,7 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
                             0
                     );
                 }
-                final TableToken tt = engine.verifyTableName("x");
-                try (WalWriter walWriter = engine.getWalWriter(tt)) {
-                    final int iIndex = walWriter.getMetadata().getColumnIndex("i");
-                    final int cIndex = walWriter.getMetadata().getColumnIndex("c");
-                    for (int r = 0; r < 50; r++) {
-                        final TableWriter.Row row = walWriter.newRow(lo + r * Micros.SECOND_MICROS);
-                        row.putInt(iIndex, 900_000 + r);
-                        row.putInt(cIndex, 7_000 + r);
-                        row.append();
-                    }
-                    walWriter.commitWithParams(lo, parseMicros("2024-01-02T00:00:00.000000Z"), WAL_DEDUP_MODE_REPLACE_RANGE);
-                }
+                replaceRestOfDayWithNewColumnRows(lo);
                 drainWalQueueOnOneWriter();
                 assertNotSuspended();
                 Assert.assertEquals(shape, before, snapshot(rowsBelowLo));
@@ -992,6 +981,48 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
                         .expectSize()
                         .returns("n\tnc\tsc\tsi\n50\t50\t351225\t45001225\n");
             }
+        });
+    }
+
+    /**
+     * The day has no geometry generation left, so the commit rewrites it as a fresh version. The column added last has
+     * no rows in the day yet: the rewrite reserves it for every row of the day, writes only the commit's 50 and leaves
+     * the rest as NULLs under the column's top. The trim gives the rows it reserved and never wrote back.
+     */
+    @Test
+    public void testSplitRemovalLeavesNoUnwrittenReservationInANewColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            buildCompositeFrontNextToMoveTailSibling();
+            execute("alter table x add column c int");
+            drainWalQueueOnOneWriter();
+            final long lo = siblingMinTimestamp() - 100 * Micros.SECOND_MICROS;
+            final long day = parseMicros(SPLIT_DAY + "T00:00:00.000000Z");
+            NearFullGeometryFixture.plantCommittedRecord(engine, "x", day, LAST_GEOMETRY_GENERATION, 0, false, 0, 0, 0);
+            replaceRestOfDayWithNewColumnRows(lo);
+            drainWalQueueOnOneWriter();
+            assertNotSuspended();
+
+            final TableToken tt = engine.verifyTableName("x");
+            try (TableReader reader = engine.getReader(tt); Path path = new Path()) {
+                // The fixture, not the fix: a fresh, plain version of the day holding the commit's rows past the top.
+                Assert.assertEquals(day, reader.getTxFile().getPartitionTimestampByIndex(0));
+                Assert.assertFalse(reader.getTxFile().isPartitionComposite(0));
+                final int c = reader.getMetadata().getColumnIndex("c");
+                final long top = reader.getColumnVersionReader().getColumnTop(day, c);
+                Assert.assertEquals(50, reader.getTxFile().getPartitionSize(0) - top);
+                Assert.assertTrue("the rewrite left no NULL under the top [top=" + top + ']', top * Integer.BYTES > Files.PAGE_SIZE);
+                path.of(configuration.getDbRoot()).concat(tt.getDirName());
+                TableUtils.setPathForNativePartition(path, reader.getMetadata().getTimestampType(), reader.getPartitionedBy(), day, reader.getTxFile().getPartitionNameTxn(0));
+                final long length = configuration.getFilesFacade().length(TableUtils.dFile(path, "c", reader.getColumnVersionReader().getColumnNameTxn(day, c)));
+                // Windows refuses to shorten a file while any view of it is mapped.
+                if (!Os.isWindows()) {
+                    Assert.assertEquals(Files.ceilPageSize(50 * Integer.BYTES), length);
+                }
+            }
+            assertQuery("select count() n, count(c) nc, sum(c) sc, sum(i) si from x where ts >= " + lo + "L::timestamp and ts < '2024-01-02'")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("n\tnc\tsc\tsi\n50\t50\t351225\t45001225\n");
         });
     }
 
@@ -3155,6 +3186,24 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
      * number for a later chain to open on. Note this is the COLUMN purge job, not
      * {@link AbstractCairoTest#drainPurgeJob()}, which drains the WAL.
      */
+
+    /**
+     * Replaces the day from {@code lo} on with 50 rows a second apart, i = 900_000.., and c = 7_000.. in the column
+     * added last.
+     */
+    private static void replaceRestOfDayWithNewColumnRows(long lo) throws Exception {
+        try (WalWriter walWriter = engine.getWalWriter(engine.verifyTableName("x"))) {
+            final int iIndex = walWriter.getMetadata().getColumnIndex("i");
+            final int cIndex = walWriter.getMetadata().getColumnIndex("c");
+            for (int r = 0; r < 50; r++) {
+                final TableWriter.Row row = walWriter.newRow(lo + r * Micros.SECOND_MICROS);
+                row.putInt(iIndex, 900_000 + r);
+                row.putInt(cIndex, 7_000 + r);
+                row.append();
+            }
+            walWriter.commitWithParams(lo, parseMicros("2024-01-02T00:00:00.000000Z"), WAL_DEDUP_MODE_REPLACE_RANGE);
+        }
+    }
     private static void runColumnPurgeJob() throws Exception {
         engine.releaseInactive();
         try (ColumnPurgeJob purgeJob = new ColumnPurgeJob(engine)) {

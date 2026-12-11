@@ -42,15 +42,15 @@ import java.util.TreeMap;
 import java.util.stream.Stream;
 
 /**
- * A merge-append plan grows each column file once, up front, to the extent the whole plan can reach, and that extent
- * is an upper bound: a dedup merge that drops rows writes less than it reserved. The column frames the plan writes
- * through give back what nobody wrote when they close, so the partition does not carry the over-estimate on disk
- * until something rewrites it.
+ * A merge-append plan grows each column file once, up front, to the extent the whole plan can reach. The forecast
+ * sizes every dedup merge, so a fixed-width file gets exactly the rows the merge writes, but the var-size data of the
+ * rows the dedup drops is still reserved. The column frames the plan writes through give back what nobody wrote when
+ * they close, so the partition does not carry the over-estimate on disk until something rewrites it. The trim of a
+ * fixed-width file, which a column top can leave over-reserved, is pinned in {@link O3PartitionCompactionTest}.
  * <p>
- * The fixture is a dedup merge whose every incoming row replaces one the piece holds, with a different value: the
- * plan reserves the piece's rows plus the incoming ones, and writes only the piece's rows. 20,000 rows of the
- * narrowest column are 160,000 bytes, more than a 64KiB page on Windows, so the over-estimate cannot hide in the
- * page-rounded slack of the last allocation.
+ * The dedup fixture is a merge whose every incoming row replaces one the piece holds, with a different value: the
+ * merge writes only the piece's rows. 20,000 rows of the narrowest column are 160,000 bytes, more than a 64KiB page on
+ * Windows, so an over-estimate cannot hide in the page-rounded slack of the last allocation.
  */
 public class CompositeColumnFileTrimTest extends AbstractCairoTest {
     private static final String REPLAY = "INSERT INTO x SELECT x + 100_000, 'abc', timestamp_sequence('2024-01-01T01:00:00', 1_000_000L) FROM long_sequence(20_000)";
@@ -62,41 +62,17 @@ public class CompositeColumnFileTrimTest extends AbstractCairoTest {
     @Test
     public void testDedupMergeReservesOnlyRowsItWritesWhenTrimIsRefused() throws Exception {
         final WindowsMappedTruncateFacade ff = new WindowsMappedTruncateFacade();
-        assertMemoryLeak(ff, () -> {
-            engine.resetFrameFactory();
-            createDedupDay();
-            final TableToken token = engine.verifyTableName("x");
-            try (TableReader reader = engine.getReader(token)) {
-                reader.openPartition(0);
-                execute(REPLAY);
-                drainWalQueue();
-                engine.releaseAllWriters();
-            }
-            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
-            try (TableReader reader = engine.getReader(token); Path path = new Path()) {
-                Assert.assertTrue(reader.getTxFile().isPartitionComposite(0));
-                final long e = reader.getGeometry().getE(0);
-                Assert.assertTrue("the merge did not write at the tail [e=" + e + ']', e > 40_000);
-                setPartitionPath(path, reader, token);
-                assertFileLengthExact(ff, path, "v.d", e * Long.BYTES);
-                assertFileLengthExact(ff, path, "ts.d", e * Long.BYTES);
-                assertFileLengthExact(ff, path, "s.i", (e + 1) * Long.BYTES);
-            }
-            assertQuery("SELECT count() c, sum(v) s, count_distinct(s) d FROM x")
-                    .noRandomAccess()
-                    .expectSize()
-                    .returns("c\ts\td\n40001\t2728020000\t1\n");
-        });
+        assertMemoryLeak(ff, () -> assertDedupMergeFileLengths(false, ff));
     }
 
     @Test
     public void testDedupMergeTrimsUnwrittenReservation() throws Exception {
-        assertMemoryLeak(() -> assertTrimmedAfterDedupMerge(false));
+        assertMemoryLeak(() -> assertDedupMergeFileLengths(false, null));
     }
 
     @Test
     public void testDedupMergeTrimsUnwrittenReservationWithMixedIo() throws Exception {
-        assertMemoryLeak(() -> assertTrimmedAfterDedupMerge(true));
+        assertMemoryLeak(() -> assertDedupMergeFileLengths(true, null));
     }
 
     @Test
@@ -154,28 +130,22 @@ public class CompositeColumnFileTrimTest extends AbstractCairoTest {
         });
     }
 
-    private static void assertFileLength(FilesFacade ff, Path partitionPath, String fileName, long liveBytes) {
+    /**
+     * The file holds the page-rounded {@code liveBytes}. A file the plan reserved exactly for has that length
+     * everywhere; one it over-reserved for has it once the trim gives the rest back, which Windows refuses while any
+     * view of the file is mapped, as the read-only frame the writer caches over the partition maps these same files.
+     */
+    private static void assertFileLength(FilesFacade ff, Path partitionPath, String fileName, long liveBytes, boolean isReservedExactly) {
         final int plen = partitionPath.size();
         try {
             final long length = ff.length(partitionPath.concat(fileName).$());
-            Assert.assertTrue(fileName + " is shorter than its rows [length=" + length + ", liveBytes=" + liveBytes + ']',
-                    length >= liveBytes);
-            // Windows refuses to shorten a file while any view of it is mapped, and the read-only frame the writer
-            // caches over the partition maps these same files, so the best-effort trim is refused there.
-            if (!Os.isWindows()) {
+            if (isReservedExactly || !Os.isWindows()) {
                 Assert.assertEquals(fileName + " kept bytes nobody wrote [liveBytes=" + liveBytes + ']',
                         Files.ceilPageSize(liveBytes), length);
+            } else {
+                Assert.assertTrue(fileName + " is shorter than its rows [length=" + length + ", liveBytes=" + liveBytes + ']',
+                        length >= liveBytes);
             }
-        } finally {
-            partitionPath.trimTo(plen);
-        }
-    }
-
-    private static void assertFileLengthExact(FilesFacade ff, Path partitionPath, String fileName, long liveBytes) {
-        final int plen = partitionPath.size();
-        try {
-            Assert.assertEquals(fileName + " kept bytes nobody wrote [liveBytes=" + liveBytes + ']',
-                    Files.ceilPageSize(liveBytes), ff.length(partitionPath.concat(fileName).$()));
         } finally {
             partitionPath.trimTo(plen);
         }
@@ -214,6 +184,49 @@ public class CompositeColumnFileTrimTest extends AbstractCairoTest {
                 reader.getPartitionTimestampByIndex(0),
                 reader.getTxFile().getPartitionNameTxn(0)
         );
+    }
+
+    private void assertDedupMergeFileLengths(boolean isMixedIo, WindowsMappedTruncateFacade refusingFacade) throws Exception {
+        node1.setProperty(PropertyKey.DEBUG_CAIRO_ALLOW_MIXED_IO, isMixedIo);
+        // Pooled frame columns capture the FilesFacade they were built with; start from a fresh pool.
+        engine.resetFrameFactory();
+        createDedupDay();
+        final TableToken token = engine.verifyTableName("x");
+        if (refusingFacade != null) {
+            try (TableReader reader = engine.getReader(token)) {
+                reader.openPartition(0);
+                execute(REPLAY);
+                drainWalQueue();
+                engine.releaseAllWriters();
+            }
+            Assert.assertTrue("no trim was refused under a mapped reader", refusingFacade.getRefusedTruncateCount() > 0);
+        } else {
+            execute(REPLAY);
+            drainWalQueue();
+            // Closes the writer, and with it every frame it kept open across commits.
+            engine.releaseAllWriters();
+        }
+
+        Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
+        try (TableReader reader = engine.getReader(token); Path path = new Path()) {
+            // The fixture, not the fix: a composite day whose plan merged in place.
+            Assert.assertTrue(reader.getTxFile().isPartitionComposite(0));
+            final long e = reader.getGeometry().getE(0);
+            Assert.assertTrue("the merge did not write at the tail [e=" + e + ']', e > 40_000);
+            setPartitionPath(path, reader, token);
+            final FilesFacade ff = configuration.getFilesFacade();
+            assertFileLength(ff, path, "v.d", e * Long.BYTES, true);
+            assertFileLength(ff, path, "ts.d", e * Long.BYTES, true);
+            // STRING: an N+1 aux vector of 8-byte offsets, and 4 + 2 * 3 data bytes per 'abc'.
+            assertFileLength(ff, path, "s.i", (e + 1) * Long.BYTES, true);
+            if (refusingFacade == null) {
+                assertFileLength(ff, path, "s.d", e * 10, false);
+            }
+        }
+        assertQuery("SELECT count() c, sum(v) s, count_distinct(s) d FROM x")
+                .noRandomAccess()
+                .expectSize()
+                .returns("c\ts\td\n40001\t2728020000\t1\n");
     }
 
     /**
@@ -281,36 +294,5 @@ public class CompositeColumnFileTrimTest extends AbstractCairoTest {
                 .noRandomAccess()
                 .expectSize()
                 .returns(expected);
-    }
-
-    private void assertTrimmedAfterDedupMerge(boolean isMixedIo) throws Exception {
-        node1.setProperty(PropertyKey.DEBUG_CAIRO_ALLOW_MIXED_IO, isMixedIo);
-        // Pooled frame columns capture the FilesFacade they were built with; start from a fresh pool.
-        engine.resetFrameFactory();
-        createDedupDay();
-        execute(REPLAY);
-        drainWalQueue();
-        // Closes the writer, and with it every frame it kept open across commits.
-        engine.releaseAllWriters();
-
-        final TableToken token = engine.verifyTableName("x");
-        Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
-        try (TableReader reader = engine.getReader(token); Path path = new Path()) {
-            // The fixture, not the fix: a composite day whose plan merged in place.
-            Assert.assertTrue(reader.getTxFile().isPartitionComposite(0));
-            final long e = reader.getGeometry().getE(0);
-            Assert.assertTrue("the merge did not write at the tail [e=" + e + ']', e > 40_000);
-            setPartitionPath(path, reader, token);
-            final FilesFacade ff = configuration.getFilesFacade();
-            assertFileLength(ff, path, "v.d", e * Long.BYTES);
-            assertFileLength(ff, path, "ts.d", e * Long.BYTES);
-            // STRING: an N+1 aux vector of 8-byte offsets, and 4 + 2 * 3 data bytes per 'abc'.
-            assertFileLength(ff, path, "s.i", (e + 1) * Long.BYTES);
-            assertFileLength(ff, path, "s.d", e * 10);
-        }
-        assertQuery("SELECT count() c, sum(v) s, count_distinct(s) d FROM x")
-                .noRandomAccess()
-                .expectSize()
-                .returns("c\ts\td\n40001\t2728020000\t1\n");
     }
 }
