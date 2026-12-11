@@ -45,6 +45,7 @@ import io.questdb.test.griffin.fuzz.types.Long256Type;
 import io.questdb.test.griffin.fuzz.types.SymbolType;
 import io.questdb.test.griffin.fuzz.types.TimestampType;
 import io.questdb.test.griffin.fuzz.types.UuidType;
+import io.questdb.test.griffin.fuzz.types.VarcharType;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -86,6 +87,11 @@ import java.util.regex.Pattern;
  * {@link #testAllNullCaseReachesAnOperand} pins one shape that stands for no
  * JIT defect: an all-NULL CASE as an operand, which threw from every read
  * until the compiler folded it to the NULL literal.
+ * <p>
+ * {@link #testVarcharComparesAgainstEmptyString} pins another: a VARCHAR column
+ * against an empty constant, which compiles to a function of its own that only
+ * the literal-vs-bind axis of {@code QueryRunner} checks against the general
+ * comparison.
  * <p>
  * The generator is random, so each assertion runs over a large corpus rather
  * than a single draw; the seed is fixed so a failure is reproducible.
@@ -511,8 +517,30 @@ public class FilterShapeCoverageTest {
         assertCorpusMatches("UUID ordering against a literal", orderingAgainstLiteral("c_uuid", UUID_LITERAL));
     }
 
+    @Test
+    public void testVarcharComparesAgainstEmptyString() {
+        // A VARCHAR value compared with an empty constant compiles to EmptyCheckFunc, which reads only
+        // the value's size: EqVarcharFunctionFactory builds it for ''::VARCHAR and
+        // EqVarcharStrFunctionFactory for ''::STRING. A bound empty string keeps the general comparison,
+        // so QueryRunner's literal-vs-bind axis checks one against the other, provided VarcharType and
+        // StringType spell the empty constant.
+        String corpus = generateCorpus(varcharColumns());
+        for (String type : new String[]{"VARCHAR", "STRING"}) {
+            for (String op : new String[]{"=", "!="}) {
+                assertCorpusMatches(
+                        "VARCHAR column " + op + " ''::" + type,
+                        varcharAgainstEmptyString(op, type),
+                        corpus
+                );
+            }
+        }
+    }
+
     private static void assertCorpusMatches(String what, Pattern pattern) {
-        String corpus = generateCorpus();
+        assertCorpusMatches(what, pattern, generateCorpus(columns()));
+    }
+
+    private static void assertCorpusMatches(String what, Pattern pattern, String corpus) {
         Assert.assertTrue(
                 "the generator produced no " + what + " in " + CORPUS_SIZE + " predicates",
                 pattern.matcher(corpus).find()
@@ -626,8 +654,7 @@ public class FilterShapeCoverageTest {
         return pairs;
     }
 
-    private static String generateCorpus() {
-        ObjList<FuzzColumn> columns = columns();
+    private static String generateCorpus(ObjList<FuzzColumn> columns) {
         Rnd rnd = new Rnd(0x5eed, 0xf117e5);
         StringSink corpus = new StringSink();
         for (int i = 0; i < CORPUS_SIZE; i++) {
@@ -722,5 +749,28 @@ public class FilterShapeCoverageTest {
                         + "|" + b + " (?:<=|>=|<|>) " + a
                         + ")\\b"
         );
+    }
+
+    /**
+     * Matches {@code c_varchar <op> ''::<type>}, in either operand order. The
+     * space ahead of {@code op} keeps {@code =} from matching inside {@code !=},
+     * {@code <=} or {@code >=}.
+     */
+    private static Pattern varcharAgainstEmptyString(String op, String type) {
+        String empty = "''::" + type;
+        return Pattern.compile("c_varchar " + op + " " + empty + "|" + empty + " " + op + " c_varchar");
+    }
+
+    /**
+     * A column list carrying a VARCHAR column, which {@link #columns()} leaves
+     * out: a column added there reweights every draw the shared corpus makes.
+     */
+    private static ObjList<FuzzColumn> varcharColumns() {
+        ObjList<FuzzColumn> columns = new ObjList<>();
+        columns.add(new FuzzColumn("sym", SymbolType.INSTANCE));
+        columns.add(new FuzzColumn("c_varchar", VarcharType.INSTANCE));
+        columns.add(new FuzzColumn("c_int", IntType.INSTANCE));
+        columns.add(new FuzzColumn("ts", TimestampType.INSTANCE));
+        return columns;
     }
 }

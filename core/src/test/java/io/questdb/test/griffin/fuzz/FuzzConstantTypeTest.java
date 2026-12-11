@@ -77,12 +77,13 @@ public class FuzzConstantTypeTest extends AbstractCairoTest {
             final IntHashSet seen = new IntHashSet();
             for (int i = 0; i < 1024; i++) {
                 final FuzzConstant constant = StringType.INSTANCE.generateConstant(rnd);
-                final int length = constant.isBindable() ? constant.bindValue().length() : 0;
-                if (seen.add(length)) {
+                // NULL is 0 and a length is its value plus one, so the empty string has a key of its own
+                final int key = constant.isBindable() ? constant.bindValue().length() + 1 : 0;
+                if (seen.add(key)) {
                     assertConstant(StringType.INSTANCE, constant, ColumnType.STRING);
                 }
             }
-            Assert.assertEquals("NULL and every generated length", 7, seen.size());
+            Assert.assertEquals("NULL and every generated length", 8, seen.size());
         });
     }
 

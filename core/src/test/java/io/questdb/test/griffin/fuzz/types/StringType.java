@@ -38,7 +38,9 @@ public final class StringType implements FuzzColumnType {
         if (rnd.nextInt(32) == 0) {
             return FuzzConstant.nonBindable("null");
         }
-        String v = rnd.nextString(1 + rnd.nextInt(6));
+        // Length 0 spells ''::STRING, which EqVarcharStrFunctionFactory compiles to EmptyCheckFunc against a
+        // VARCHAR value. A bound empty string keeps the general comparison, so the bind axis checks the two.
+        String v = rnd.nextString(rnd.nextInt(7));
         // A bare one-character literal infers CHAR, unlike the STRING bind replacement.
         return new FuzzConstant("'" + v + "'::STRING", "STRING", v);
     }
@@ -55,8 +57,8 @@ public final class StringType implements FuzzColumnType {
 
     @Override
     public String getRndCall() {
-        // length 3..8, nullRate 1:8
-        return "rnd_str(3, 8, 8)";
+        // length 3..8, nullRate 1:8, and one value in eight empty
+        return "CASE WHEN rnd_int(0, 7, 0) = 0 THEN '' ELSE rnd_str(3, 8, 8) END";
     }
 
     @Override

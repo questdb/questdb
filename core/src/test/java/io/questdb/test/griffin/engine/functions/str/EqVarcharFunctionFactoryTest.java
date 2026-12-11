@@ -24,10 +24,43 @@
 
 package io.questdb.test.griffin.engine.functions.str;
 
+import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.functions.eq.EqVarcharFunctionFactory;
 import io.questdb.test.AbstractCairoTest;
+import org.junit.Assert;
 import org.junit.Test;
 
 public class EqVarcharFunctionFactoryTest extends AbstractCairoTest {
+
+    @Test
+    public void testEmptyStringComparisonUsesEmptyCheckFunc() throws Exception {
+        // EmptyCheckFunc prints the same plan as ConstCheckFunc over an empty constant (k='') and reports
+        // the same cost, so only the filter's class shows that the comparison reads the value's size.
+        // Both classes are package-private, so the test names them by their binary names.
+        final String emptyCheck = EqVarcharFunctionFactory.class.getName() + "$EmptyCheckFunc";
+        final String constCheck = EqVarcharFunctionFactory.class.getName() + "$ConstCheckFunc";
+        final String nullCheck = EqVarcharFunctionFactory.NullCheckFunc.class.getName();
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (id INT, k VARCHAR)");
+            execute("INSERT INTO t VALUES (1, NULL), (2, ''), (3, ' '), (4, 'a')");
+            // a STRING constant resolves to EqVarcharStrFunctionFactory, a VARCHAR one to EqVarcharFunctionFactory
+            for (String empty : new String[]{"''", "''::VARCHAR"}) {
+                assertFilterClass(emptyCheck, "k = " + empty);
+                assertFilterClass(emptyCheck, empty + " = k");
+                assertFilterClass(emptyCheck, "k <> " + empty);
+                assertFilterClass(emptyCheck, "k != " + empty);
+                assertFilterClass(emptyCheck, "NOT (k = " + empty + ")");
+            }
+            // one character, one step inside the zero-length boundary, compares the value
+            assertFilterClass(constCheck, "k = ' '");
+            assertFilterClass(constCheck, "k = ' '::VARCHAR");
+            // NULL takes the branch ahead of the empty one in both factories
+            assertFilterClass(nullCheck, "k = NULL::STRING");
+            assertFilterClass(nullCheck, "k = NULL::VARCHAR");
+        });
+    }
 
     @Test
     public void testVarcharEqualsToStr() throws Exception {
@@ -157,4 +190,16 @@ public class EqVarcharFunctionFactoryTest extends AbstractCairoTest {
         });
     }
 
+    private static void assertFilterClass(String expectedClassName, String condition) throws SqlException {
+        try (RecordCursorFactory factory = select("SELECT id FROM t WHERE " + condition)) {
+            for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
+                final Function filter = f.getFilter();
+                if (filter != null) {
+                    Assert.assertEquals(condition, expectedClassName, filter.getClass().getName());
+                    return;
+                }
+            }
+            Assert.fail("no filter in the factory tree: " + condition);
+        }
+    }
 }

@@ -38,7 +38,9 @@ public final class VarcharType implements FuzzColumnType {
         if (rnd.nextInt(32) == 0) {
             return FuzzConstant.nonBindable("null");
         }
-        String v = rnd.nextString(1 + rnd.nextInt(6));
+        // Length 0 spells ''::VARCHAR, which EqVarcharFunctionFactory compiles to EmptyCheckFunc against a
+        // VARCHAR value. A bound empty string keeps the general comparison, so the bind axis checks the two.
+        String v = rnd.nextString(rnd.nextInt(7));
         return new FuzzConstant("'" + v + "'::VARCHAR", "VARCHAR", v);
     }
 
@@ -54,7 +56,8 @@ public final class VarcharType implements FuzzColumnType {
 
     @Override
     public String getRndCall() {
-        return "rnd_varchar(3, 8, 8)";
+        // length 3..8, nullRate 1:8, and one value in eight empty, which a comparison with '' matches
+        return "CASE WHEN rnd_int(0, 7, 0) = 0 THEN ''::VARCHAR ELSE rnd_varchar(3, 8, 8) END";
     }
 
     @Override
