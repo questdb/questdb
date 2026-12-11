@@ -40,6 +40,9 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.atomic.AtomicReference;
+
 public class DependentViewGraphAndStateStoreTest extends AbstractCairoTest {
     private final DependentViewGraph graph = new DependentViewGraph();
     private final ObjList<TableToken> ordered = new ObjList<>();
@@ -241,6 +244,15 @@ public class DependentViewGraphAndStateStoreTest extends AbstractCairoTest {
         // Calling remove a second time is a no-op.
         graph.removeLiveView(lv, base.getTableName());
         graph.removeLiveView(lv, "no-such-base");
+
+        // updateLiveViewToken swaps renamed token under synchronized monitor and ignores missing base.
+        graph.addLiveView(lv, base.getTableName());
+        TableToken lvRenamed = new TableToken("lv_renamed", lv.getDirName(), null, lv.getTableId(), TableToken.Type.LIVE_VIEW, true, false, false, true);
+        graph.updateLiveViewToken(lvRenamed, base.getTableName());
+        graph.updateLiveViewToken(lvRenamed, "no-such-base");
+        assertDependents(base, "lv_renamed");
+        graph.removeLiveView(lvRenamed, base.getTableName());
+        assertDependents(base);
     }
 
     @Test
@@ -257,6 +269,138 @@ public class DependentViewGraphAndStateStoreTest extends AbstractCairoTest {
             Assert.fail("expected circular dependency exception");
         } catch (CairoException e) {
             TestUtils.assertContains(e.getFlyweightMessage(), "circular dependency detected");
+        }
+    }
+
+    @Test
+    public void testLoopTolerantAddViewKeepsEdgeAndOrderTerminates() {
+        // The startup load and the rebase registration keep a view on a loop with its edge, for the caller to mark
+        // invalid, while the strict mode, CREATE's, refuses it. The checkpoint ordering walk terminates on the loop
+        // and emits every table once, the loop's views ahead of the table outside it.
+        TableToken table1 = newTableToken("table1");
+        TableToken viewA = newMatViewToken("viewA");
+        TableToken viewB = newMatViewToken("viewB");
+        TableToken viewC = newMatViewToken("viewC");
+        addDefinition(viewA, viewB);
+        addDefinition(viewC, table1);
+        final MatViewDefinition definitionB = createDefinition(viewB, viewA);
+        Assert.assertTrue(graph.isOnDependencyLoop(definitionB));
+        Assert.assertTrue(graph.addView(definitionB, true));
+        Assert.assertFalse(graph.addView(definitionB, true));
+        Assert.assertTrue(graph.isOnDependencyLoop(definitionB));
+        Assert.assertTrue(graph.isOnDependencyLoop(graph.getViewDefinition(viewA)));
+        Assert.assertFalse(graph.isOnDependencyLoop(graph.getViewDefinition(viewC)));
+        assertDependents(viewA, "viewB");
+        assertDependents(viewB, "viewA");
+
+        graph.orderByDependentViews(tableTokens, ordered);
+        Assert.assertEquals(4, ordered.size());
+        for (String name : new String[]{"table1", "viewA", "viewB", "viewC"}) {
+            Assert.assertTrue(name, indexOf(ordered, name) > -1);
+        }
+        Assert.assertTrue(indexOf(ordered, "viewC") < indexOf(ordered, "table1"));
+    }
+
+    @Test
+    public void testUpdateViewDefinitionMovesEdge() {
+        // A new definition that names another base table moves the view's edge, also when it closes a loop; one that
+        // names the same base table, in any case, leaves the edges as they are.
+        TableToken table1 = newTableToken("table1");
+        TableToken table2 = newTableToken("table2");
+        TableToken view1 = newMatViewToken("view1");
+        TableToken view2 = newMatViewToken("view2");
+        addDefinition(view1, table1);
+        addDefinition(view2, table1);
+        assertDependents(table1, "view1", "view2");
+
+        graph.updateViewDefinition(view2, createDefinition(view2, table2));
+        assertDependents(table1, "view1");
+        assertDependents(table2, "view2");
+        Assert.assertEquals("table2", graph.getViewDefinition(view2).getBaseTableName());
+
+        graph.updateViewDefinition(view2, createDefinition(view2, new TableToken("TABLE2", "TABLE2", null, 0, TableToken.Type.TABLE, true, false, false, true)));
+        assertDependents(table2, "view2");
+
+        // view1 on view2 and view2 on view1: the second move closes a loop, which the graph keeps
+        graph.updateViewDefinition(view1, createDefinition(view1, view2));
+        graph.updateViewDefinition(view2, createDefinition(view2, view1));
+        assertDependents(view2, "view1");
+        assertDependents(view1, "view2");
+        Assert.assertTrue(graph.isOnDependencyLoop(graph.getViewDefinition(view1)));
+        graph.orderByDependentViews(tableTokens, ordered);
+        Assert.assertTrue(indexOf(ordered, "view1") > -1 && indexOf(ordered, "view2") > -1);
+
+        // the removal of a moved view finds its edge under the new base table
+        graph.removeView(view2);
+        assertDependents(view1);
+
+        final TableToken missing = newMatViewToken("missing");
+        try {
+            graph.updateViewDefinition(missing, createDefinition(missing, table1));
+            Assert.fail("a view the graph does not hold has no definition to replace");
+        } catch (CairoException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "previous view definition was not found: missing");
+        }
+        assertDependents(table1);
+    }
+
+    @Test
+    public void testConcurrentRemoveViewAndUpdateViewDefinitionDoesNotLeakToken() throws Exception {
+        final TableToken base1 = newTableToken("base1");
+        final TableToken base2 = newTableToken("base2");
+        final int rounds = 200;
+        final CyclicBarrier barrier = new CyclicBarrier(2);
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
+
+        for (int i = 0; i < rounds; i++) {
+            final TableToken view = new TableToken("v_" + i, "v_" + i, null, i + 1, TableToken.Type.MAT_VIEW, true, false, false, true);
+            final TableToken viewRenamed = new TableToken("vr_" + i, "v_" + i, null, i + 1, TableToken.Type.MAT_VIEW, true, false, false, true);
+            Assert.assertTrue(graph.addView(createDefinition(view, base1)));
+
+            final Thread remover = new Thread(() -> {
+                try {
+                    barrier.await();
+                    graph.removeView(view);
+                } catch (Throwable th) {
+                    failure.compareAndSet(null, th);
+                }
+            });
+            final Thread updater = new Thread(() -> {
+                try {
+                    barrier.await();
+                    try {
+                        graph.updateViewDefinition(view, createDefinition(view, base2));
+                    } catch (CairoException expectedWhenRemovedFirst) {
+                        TestUtils.assertContains(expectedWhenRemovedFirst.getFlyweightMessage(), "previous view definition was not found");
+                    }
+                    graph.updateToken(viewRenamed);
+                } catch (Throwable th) {
+                    failure.compareAndSet(null, th);
+                }
+            });
+            remover.start();
+            updater.start();
+            remover.join();
+            updater.join();
+            if (failure.get() != null) {
+                throw new AssertionError("round " + i + " failed", failure.get());
+            }
+
+            // If removeView ran after updateViewDefinition, view must be absent from both base1 and base2.
+            // If updateViewDefinition ran after removeView, it threw and must not have added view to base2.
+            Assert.assertNull("round " + i + ": definition leaked", graph.getViewDefinition(view));
+            assertDependents(base1);
+            assertDependents(base2);
+            Assert.assertFalse("round " + i + ": ghost edge causes false loop", graph.isOnDependencyLoop(view.getTableName(), base2));
+        }
+    }
+
+    private void assertDependents(TableToken baseTableToken, String... expected) {
+        final ObjList<TableToken> sink = new ObjList<>();
+        graph.getDependentViews(baseTableToken, sink);
+        Assert.assertEquals(expected.length, sink.size());
+        for (int i = 0; i < expected.length; i++) {
+            Assert.assertEquals(expected[i], sink.getQuick(i).getTableName());
         }
     }
 
