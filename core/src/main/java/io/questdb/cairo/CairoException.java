@@ -195,6 +195,12 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
         return dataSyncFailure(ff, Files.findPathOfMapping(address), errno, operation, message);
     }
 
+    public static CairoException deltaBlockReplayRequired(TableToken tableToken) {
+        return critical(DELTA_BLOCK_REPLAY_REQUIRED)
+                .put("delta replay straddled committed catalog, retrying 1 by 1 [dirName=").put(tableToken.getDirName())
+                .put(", tableName=").put(tableToken.getTableName()).put(']');
+    }
+
     public static CairoException detachedColumnMetadataMismatch(int columnIndex, CharSequence columnName, CharSequence attribute) {
         return critical(METADATA_VALIDATION)
                 .put("Detached column [index=")
@@ -420,12 +426,6 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
                 .put("table is suspended [dirName=").put(tableToken.getDirName())
                 .put(", tableName=").put(tableToken.getTableName())
                 .put(']');
-    }
-
-    public static CairoException deltaBlockReplayRequired(TableToken tableToken) {
-        return critical(DELTA_BLOCK_REPLAY_REQUIRED)
-                .put("delta replay straddled committed catalog, retrying 1 by 1 [dirName=").put(tableToken.getDirName())
-                .put(", tableName=").put(tableToken.getTableName()).put(']');
     }
 
     public static CairoException txnApplyBlockError(TableToken tableToken) {

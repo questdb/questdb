@@ -448,6 +448,10 @@ public class WalTxnDetails implements QuietCloseable {
         return blockSize;
     }
 
+    public void clearLastBlockCutByRowLimit() {
+        isLastBlockCutByRowLimit = false;
+    }
+
     @Override
     public void close() {
         symbolIndexes = Misc.free(symbolIndexes);
@@ -567,10 +571,6 @@ public class WalTxnDetails implements QuietCloseable {
 
     public long getWalTxnTypeAndFlags(long seqTxn) {
         return transactionMeta.get((int) ((seqTxn - startSeqTxn) * TXN_METADATA_LONGS_SIZE + WAL_TXN_ROW_IN_ORDER_DATA_TYPE));
-    }
-
-    public void clearLastBlockCutByRowLimit() {
-        isLastBlockCutByRowLimit = false;
     }
 
     public boolean isLastBlockCutByRowLimit() {

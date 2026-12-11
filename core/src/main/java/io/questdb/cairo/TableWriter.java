@@ -16922,7 +16922,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                         );
                     }
                 } catch (CairoException | CairoError e) {
-                    LOG.error().$((Sinkable) e).$();
+                    if (!(e instanceof CairoException ce && ce.isDeltaBlockReplayError())) {
+                        LOG.error().$((Sinkable) e).$();
+                    }
                     success = false;
                     throw e;
                 }
@@ -16956,7 +16958,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 txWriter.updateMaxTimestamp(replaceMaxTimestamp);
             }
         } catch (Throwable th) {
-            LOG.error().$("failed to commit data block [table=").$(tableToken).$(", error=").$(th).I$();
+            if (!(th instanceof CairoException ce && ce.isDeltaBlockReplayError())) {
+                LOG.error().$("failed to commit data block [table=").$(tableToken).$(", error=").$(th).I$();
+            }
             throw th;
         } finally {
             // we are stealing work here it is possible we get exception from this method
