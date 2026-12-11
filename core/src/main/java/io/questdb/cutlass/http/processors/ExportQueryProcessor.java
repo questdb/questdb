@@ -51,6 +51,7 @@ import io.questdb.cutlass.http.HttpRequestHandler;
 import io.questdb.cutlass.http.HttpRequestHeader;
 import io.questdb.cutlass.http.HttpRequestProcessor;
 import io.questdb.cutlass.http.HttpResponseHeader;
+import io.questdb.cutlass.http.HttpSemantics;
 import io.questdb.cutlass.http.LocalValue;
 import io.questdb.cutlass.parquet.HTTPSerialParquetExporter;
 import io.questdb.cutlass.parquet.HybridColumnMaterializer;
@@ -87,7 +88,6 @@ import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.str.DirectUtf8Sequence;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
-import io.questdb.std.str.Utf8Sink;
 import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.NotNull;
 
@@ -419,18 +419,6 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
         }
     }
 
-    private static boolean hasControlChar(CharSequence text) {
-        for (int i = 0, n = text.length(); i < n; i++) {
-            final char c = text.charAt(i);
-            // CTL of RFC 5234. A header field may carry none of them but HTAB,
-            // and no file name needs that.
-            if (c < 0x20 || c == 0x7F) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     private static boolean isExpUrl(Utf8Sequence tok) {
         if (tok.size() != 4) {
             return false;
@@ -531,28 +519,6 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
         if (!Interval.NULL.equals(interval)) {
             interval.toSink(response.putQuote(), intervalType);
             response.putQuote();
-        }
-    }
-
-    /**
-     * Writes the text as the content of an RFC 9110 quoted-string. A backslash escapes each double
-     * quote and backslash, so neither can end the string early and leave the rest of the text, and
-     * the file extension after it, outside the quotes. The text must not hold control characters,
-     * since CR and LF would end the header line; parseUrl() rejects file names that hold them.
-     */
-    private static void putQuotedStringContent(Utf8Sink sink, CharSequence text) {
-        final int n = text.length();
-        int i = 0;
-        while (i < n) {
-            final char c = text.charAt(i++);
-            if (c < 128) {
-                if (c == '"' || c == '\\') {
-                    sink.putAscii('\\');
-                }
-                sink.putAscii(c);
-            } else {
-                i = Utf8s.encodeUtf16Char(sink, text, n, i, c);
-            }
         }
     }
 
@@ -939,7 +905,8 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                         } catch (SqlException | CairoException e) {
                             sendException(response, e.getPosition(), e.getFlyweightMessage(), state);
                             break OUT;
-                        } catch (PeerIsSlowToReadException | PeerDisconnectedException e) {
+                        } catch (PeerIsSlowToReadException | PeerDisconnectedException |
+                                 NoSpaceLeftInResponseBufferException e) {
                             throw e;
                         } catch (Throwable e) {
                             sendException(response, 0, e.getMessage(), state);
@@ -1216,19 +1183,21 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
             sendStoredError(response, state);
             return false;
         }
-        // for the log lines of the statements the request runs; the connection clears them
-        context.getOrCreateSqlExecutionContext(engine, sharedWorkerCount).setRequestVariables(state.getQueryVariables());
         DirectUtf8Sequence fileName = request.getUrlParam(URL_PARAM_FILENAME);
         state.fileName.clear();
+        int fileNameEscapes = 0;
         if (fileName != null && fileName.size() > 0) {
             if (!Utf8s.utf8ToUtf16(fileName.lo(), fileName.hi(), state.fileName)) {
+                state.fileName.clear();
                 info(state).$("Bad UTF8 encoding in filename").$();
                 sendException(response, 0, "Bad UTF8 encoding in filename", state);
                 return false;
             }
             // header() copies the file name into the Content-Disposition header, where CR or LF
             // would end the header line and let the URL add headers of its own to the response.
-            if (hasControlChar(state.fileName)) {
+            fileNameEscapes = HttpSemantics.countQuotedStringEscapes(state.fileName);
+            if (fileNameEscapes < 0) {
+                state.fileName.clear();
                 info(state).$("control character in filename").$();
                 sendException(response, 0, "filename must not contain control characters", state);
                 return false;
@@ -1250,12 +1219,31 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
             if (SqlKeywords.isParquetKeyword(format.asAsciiCharSequence())) {
                 exportModel.setFormat(COPY_FORMAT_PARQUET);
             } else if (!SqlKeywords.isCsvKeyword(format.asAsciiCharSequence())) {
+                state.fileName.clear();
                 errSink.clear();
                 errSink.put("unrecognised format [format=").put(format).put("]");
                 sendException(response, 0, errSink, state);
                 return false;
             }
         }
+        if (!state.fileName.isEmpty()) {
+            final boolean isParquet = exportModel.isParquetFormat();
+            final String contentType = isParquet ? CONTENT_TYPE_PARQUET : CONTENT_TYPE_CSV;
+            final String fileExtension = isParquet ? FILE_EXTENSION_PARQUET : FILE_EXTENSION_CSV;
+            final long maxHeaderBytes = context.getMaxChunkedHeaderBytes(contentType, configuration.getKeepAliveHeader());
+            // Valid UTF-8 round-trips to fileName.size() bytes, plus one backslash per quote or backslash,
+            // plus the prefix, extension, closing quote and CRLF.
+            final long contentDispositionBytes = (long) HttpResponseHeader.CONTENT_DISPOSITION_ATTACHMENT_PREFIX.length()
+                    + fileName.size() + fileNameEscapes + fileExtension.length() + 3;
+            if (contentDispositionBytes > maxHeaderBytes) {
+                state.fileName.clear();
+                info(state).$("filename is too long").$();
+                sendException(response, 0, "filename is too long", state);
+                return false;
+            }
+        }
+        // for the log lines of the statements the request runs; the connection clears them
+        context.getOrCreateSqlExecutionContext(engine, sharedWorkerCount).setRequestVariables(state.getQueryVariables());
         if (exportModel.isParquetFormat()) {
             if (!configureParquetOptions(request, response, state)) {
                 return false;
@@ -1515,11 +1503,10 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
         response.status(statusCode, contentType);
         final HttpResponseHeader headers = response.headers();
         if (!state.fileName.isEmpty()) {
-            headers.putAscii("Content-Disposition: attachment; filename=\"");
-            putQuotedStringContent(headers, state.fileName);
-            headers.putAscii(fileExtension).putAscii('"').putEOL();
+            headers.putContentDispositionAttachment(state.fileName, fileExtension);
         } else {
-            headers.putAscii("Content-Disposition: attachment; filename=\"questdb-query-").put(clock.getTicks()).putAscii(fileExtension).putAscii("\"").putEOL();
+            headers.putAscii(HttpResponseHeader.CONTENT_DISPOSITION_ATTACHMENT_PREFIX)
+                    .putAscii("questdb-query-").put(clock.getTicks()).putAscii(fileExtension).putAscii('"').putEOL();
         }
         headers.setKeepAlive(configuration.getKeepAliveHeader());
         response.sendHeader();

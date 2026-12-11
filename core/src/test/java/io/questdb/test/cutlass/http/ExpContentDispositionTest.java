@@ -28,9 +28,11 @@ import io.questdb.cutlass.http.client.HttpClient;
 import io.questdb.std.Rnd;
 import io.questdb.test.AbstractTest;
 import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
 import org.junit.Test;
 
 import java.io.ByteArrayOutputStream;
+import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
@@ -73,6 +75,19 @@ public class ExpContentDispositionTest extends AbstractTest {
             \r
             """;
     private static final String DEFAULT_FILE_NAME = "questdb-query-0.csv";
+    private static final String FILE_NAME_TOO_LONG_RESPONSE = """
+            HTTP/1.1 400 Bad request\r
+            Server: questDB/1.0\r
+            Date: Thu, 1 Jan 1970 00:00:00 GMT\r
+            Transfer-Encoding: chunked\r
+            Content-Type: application/json; charset=utf-8\r
+            Keep-Alive: timeout=5, max=10000\r
+            \r
+            42\r
+            {"query":"select 1 x","error":"filename is too long","position":0}\r
+            00\r
+            \r
+            """;
     private static final String NO_FILE_NAME_REQUEST = "GET /exp?query=select+1+x HTTP/1.1\r\n" + RequestHeaders;
 
     @Test
@@ -128,6 +143,204 @@ public class ExpContentDispositionTest extends AbstractTest {
     }
 
     @Test
+    public void testFileNameExactBufferBoundary() throws Exception {
+        // Send buffer 384 with Keep-Alive (34 bytes) and CSV Content-Type (39 bytes):
+        // fixed overhead is 9 + 8 + 21 + 39 + 28 + 39 + 34 = 178 bytes, plus 50 bytes of
+        // Content-Disposition wrapper (".csv"), leaving 156 escaped bytes for the filename.
+        getSimpleTester().withSendBufferSize(384).run((_, _) -> {
+            new SendAndReceiveRequestBuilder().executeMany(executor -> {
+                final String exactFit = "a".repeat(156);
+                executor.execute(csvRequest(exactFit), csvResponse(exactFit + ".csv"));
+                executor.execute(csvRequest("a".repeat(157)), FILE_NAME_TOO_LONG_RESPONSE);
+
+                // Escaping a quote adds one byte: 154 + 2 == 156 fits, 155 + 2 == 157 overflows.
+                final String exactEscapedFit = "a".repeat(154) + "%22";
+                executor.execute(csvRequest(exactEscapedFit), csvResponse("a".repeat(154) + "\\\".csv"));
+                executor.execute(csvRequest("a".repeat(155) + "%22"), FILE_NAME_TOO_LONG_RESPONSE);
+
+                // ExportQueryProcessor counts UTF-8 bytes rather than UTF-16 chars:
+                // 2-byte UTF-8: 78 * 2 == 156 fits; 157, 158 and 160 overflow.
+                executor.execute(csvRequest("%C3%A9".repeat(78)), csvResponse("é".repeat(78) + ".csv"));
+                executor.execute(csvRequest("%C3%A9".repeat(78) + "a"), FILE_NAME_TOO_LONG_RESPONSE);
+                executor.execute(csvRequest("%C3%A9".repeat(79)), FILE_NAME_TOO_LONG_RESPONSE);
+                executor.execute(csvRequest("%C3%A9".repeat(80)), FILE_NAME_TOO_LONG_RESPONSE);
+                executor.execute(csvRequest("%C3%A9".repeat(77) + "%22"), csvResponse("é".repeat(77) + "\\\".csv"));
+                executor.execute(csvRequest("%C3%A9".repeat(77) + "a%22"), FILE_NAME_TOO_LONG_RESPONSE);
+
+                // 3-byte UTF-8: 52 * 3 == 156 fits; 157, 159 and 162 overflow.
+                executor.execute(csvRequest("%E5%A0%B1".repeat(52)), csvResponse("報".repeat(52) + ".csv"));
+                executor.execute(csvRequest("%E5%A0%B1".repeat(52) + "a"), FILE_NAME_TOO_LONG_RESPONSE);
+                executor.execute(csvRequest("%E5%A0%B1".repeat(53)), FILE_NAME_TOO_LONG_RESPONSE);
+                executor.execute(csvRequest("%E5%A0%B1".repeat(54)), FILE_NAME_TOO_LONG_RESPONSE);
+
+                // 4-byte UTF-8 (UTF-16 surrogate pair): 39 * 4 == 156 fits; 157 and 160 overflow.
+                executor.execute(csvRequest("%F0%9F%98%80".repeat(39)), csvResponse("\uD83D\uDE00".repeat(39) + ".csv"));
+                executor.execute(csvRequest("%F0%9F%98%80".repeat(39) + "a"), FILE_NAME_TOO_LONG_RESPONSE);
+                executor.execute(csvRequest("%F0%9F%98%80".repeat(40)), FILE_NAME_TOO_LONG_RESPONSE);
+                executor.execute(
+                        csvRequest("%F0%9F%98%80".repeat(38) + "aa%5C"),
+                        csvResponse("\uD83D\uDE00".repeat(38) + "aa\\\\.csv")
+                );
+                executor.execute(csvRequest("%F0%9F%98%80".repeat(38) + "aaa%5C"), FILE_NAME_TOO_LONG_RESPONSE);
+
+                // Parquet adds 7 bytes for Content-Type (30 vs 23) and 4 bytes for ".parquet", leaving 145 bytes.
+                executor.execute(parquetRequest("a".repeat(146)), FILE_NAME_TOO_LONG_RESPONSE);
+                executor.execute(parquetRequest("a".repeat(144) + "%5C"), FILE_NAME_TOO_LONG_RESPONSE);
+                executor.execute(parquetRequest("%C3%A9".repeat(73)), FILE_NAME_TOO_LONG_RESPONSE);
+                executor.execute(parquetRequest("%C3%A9".repeat(72) + "%5C"), FILE_NAME_TOO_LONG_RESPONSE);
+                executor.execute(parquetRequest("%E5%A0%B1".repeat(49)), FILE_NAME_TOO_LONG_RESPONSE);
+                executor.execute(parquetRequest("%F0%9F%98%80".repeat(37)), FILE_NAME_TOO_LONG_RESPONSE);
+            });
+            try (TestHttpClient client = new TestHttpClient()) {
+                final String exactParquet = "a".repeat(145);
+                assertParquetContentDisposition(
+                        client.getHttpClient(),
+                        exactParquet,
+                        false,
+                        "attachment; filename=\"" + exactParquet + ".parquet\""
+                );
+                assertParquetContentDisposition(
+                        client.getHttpClient(),
+                        "a".repeat(143) + "\\",
+                        false,
+                        "attachment; filename=\"" + "a".repeat(143) + "\\\\.parquet\""
+                );
+                final String exactParquet2Byte = "é".repeat(72) + "a";
+                assertParquetContentDisposition(
+                        client.getHttpClient(),
+                        exactParquet2Byte,
+                        false,
+                        "attachment; filename=\"" + exactParquet2Byte + ".parquet\""
+                );
+                assertParquetContentDisposition(
+                        client.getHttpClient(),
+                        "é".repeat(71) + "a\\",
+                        false,
+                        "attachment; filename=\"" + "é".repeat(71) + "a\\\\.parquet\""
+                );
+                final String exactParquet3Byte = "報".repeat(48) + "a";
+                assertParquetContentDisposition(
+                        client.getHttpClient(),
+                        exactParquet3Byte,
+                        false,
+                        "attachment; filename=\"" + exactParquet3Byte + ".parquet\""
+                );
+                final String exactParquet4Byte = "\uD83D\uDE00".repeat(36) + "a";
+                assertParquetContentDisposition(
+                        client.getHttpClient(),
+                        exactParquet4Byte,
+                        false,
+                        "attachment; filename=\"" + exactParquet4Byte + ".parquet\""
+                );
+            }
+        });
+
+        // Connection: close adds 19 bytes ("Connection: close\r\n"), leaving 137 bytes for CSV.
+        getSimpleTester().withSendBufferSize(384).run((_, _) -> {
+            final String closeHeaders = "Host: localhost:9000\r\nConnection: close\r\n\r\n";
+            final String exactClose = "a".repeat(137);
+            new SendAndReceiveRequestBuilder().execute(
+                    "GET /exp?query=select+1+x&filename=" + exactClose + " HTTP/1.1\r\n" + closeHeaders,
+                    """
+                            HTTP/1.1 200 OK\r
+                            Server: questDB/1.0\r
+                            Date: Thu, 1 Jan 1970 00:00:00 GMT\r
+                            Transfer-Encoding: chunked\r
+                            Content-Type: text/csv; charset=utf-8\r
+                            Connection: close\r
+                            Content-Disposition: attachment; filename="%s.csv"\r
+                            Keep-Alive: timeout=5, max=10000\r
+                            \r
+                            08\r
+                            "x"\r
+                            1\r
+                            \r
+                            00\r
+                            \r
+                            """.formatted(exactClose)
+            );
+            new SendAndReceiveRequestBuilder().execute(
+                    "GET /exp?query=select+1+x&filename=" + "a".repeat(138) + " HTTP/1.1\r\n" + closeHeaders,
+                    """
+                            HTTP/1.1 400 Bad request\r
+                            Server: questDB/1.0\r
+                            Date: Thu, 1 Jan 1970 00:00:00 GMT\r
+                            Transfer-Encoding: chunked\r
+                            Content-Type: application/json; charset=utf-8\r
+                            Connection: close\r
+                            Keep-Alive: timeout=5, max=10000\r
+                            \r
+                            42\r
+                            {"query":"select 1 x","error":"filename is too long","position":0}\r
+                            00\r
+                            \r
+                            """
+            );
+        });
+
+        // Accept-Encoding: gzip adds 24 bytes ("Content-Encoding: gzip\r\n"), leaving 132 bytes.
+        getSimpleTester()
+                .withHttpServerConfigBuilder(new HttpServerConfigurationBuilder().withAllowDeflateBeforeSend(true))
+                .withSendBufferSize(384)
+                .run((_, _) -> {
+                    try (TestHttpClient client = new TestHttpClient()) {
+                        assertGzipCsvStatus(client.getHttpClient(), "a".repeat(132), "200");
+                        assertGzipCsvStatus(client.getHttpClient(), "a".repeat(133), "400");
+                    }
+                });
+
+        // Disabling server keep-alive adds Connection: close (+19 bytes), and clearing the JSON
+        // Keep-Alive header omits Keep-Alive (-34 bytes), leaving 156 - 19 + 34 = 171 bytes for CSV.
+        // PropServerConfiguration keeps Keep-Alive when http.server.keep.alive=false and clears it
+        // only when http.keep-alive.timeout or http.keep-alive.max is <= 0.
+        getSimpleTester()
+                .withHttpServerConfigBuilder(
+                        new HttpServerConfigurationBuilder()
+                                .withServerKeepAlive(false)
+                                .withJsonKeepAliveHeader(null)
+                )
+                .withSendBufferSize(384)
+                .run((_, _) -> {
+                    final String exactFit = "a".repeat(171);
+                    new SendAndReceiveRequestBuilder().execute(
+                            csvRequest(exactFit),
+                            """
+                                    HTTP/1.1 200 OK\r
+                                    Server: questDB/1.0\r
+                                    Date: Thu, 1 Jan 1970 00:00:00 GMT\r
+                                    Transfer-Encoding: chunked\r
+                                    Content-Type: text/csv; charset=utf-8\r
+                                    Connection: close\r
+                                    Content-Disposition: attachment; filename="%s.csv"\r
+                                    \r
+                                    08\r
+                                    "x"\r
+                                    1\r
+                                    \r
+                                    00\r
+                                    \r
+                                    """.formatted(exactFit)
+                    );
+                    new SendAndReceiveRequestBuilder().execute(
+                            csvRequest("a".repeat(172)),
+                            """
+                                    HTTP/1.1 400 Bad request\r
+                                    Server: questDB/1.0\r
+                                    Date: Thu, 1 Jan 1970 00:00:00 GMT\r
+                                    Transfer-Encoding: chunked\r
+                                    Content-Type: application/json; charset=utf-8\r
+                                    Connection: close\r
+                                    \r
+                                    42\r
+                                    {"query":"select 1 x","error":"filename is too long","position":0}\r
+                                    00\r
+                                    \r
+                                    """
+                    );
+                });
+    }
+
+    @Test
     public void testHeaderInjectionIsRejected() throws Exception {
         getSimpleTester().run((_, _) -> new SendAndReceiveRequestBuilder().executeMany(executor -> {
             final String[] fileNames = {
@@ -164,6 +377,35 @@ public class ExpContentDispositionTest extends AbstractTest {
     }
 
     @Test
+    public void testOversizedFileNameIsRejectedOnKeepAliveAndDoesNotRunQuery() throws Exception {
+        getSimpleTester().withSendBufferSize(512).run((engine, _) -> {
+            final ConcurrentLinkedQueue<String> registeredQueries = new ConcurrentLinkedQueue<>();
+            engine.getQueryRegistry().setListener((query, _, _) -> registeredQueries.add(query.toString()));
+            try {
+                new SendAndReceiveRequestBuilder().executeMany(executor -> {
+                    // First request sets the chunked response bookmark on this keep-alive connection.
+                    executor.execute(csvRequest("ok1"), csvResponse("ok1.csv"));
+                    // Raw quotes double during RFC 9110 escaping and exceed the 512-byte send buffer.
+                    final String manyQuotes = "\"".repeat(200);
+                    executor.execute(csvRequest(manyQuotes), FILE_NAME_TOO_LONG_RESPONSE);
+                    executor.execute(parquetRequest(manyQuotes), FILE_NAME_TOO_LONG_RESPONSE);
+                    executor.execute(parquetNoDelayRequest(manyQuotes), FILE_NAME_TOO_LONG_RESPONSE);
+                    // 150 2-byte UTF-8 chars expand to 300 bytes and exceed the 284-byte CSV / 273-byte Parquet budget.
+                    final String manyMultiByte = "%C3%A9".repeat(150);
+                    executor.execute(csvRequest(manyMultiByte), FILE_NAME_TOO_LONG_RESPONSE);
+                    executor.execute(parquetRequest(manyMultiByte), FILE_NAME_TOO_LONG_RESPONSE);
+                    executor.execute(parquetNoDelayRequest(manyMultiByte), FILE_NAME_TOO_LONG_RESPONSE);
+                    // Keep-alive stream must stay intact for the next valid request.
+                    executor.execute(csvRequest("ok2"), csvResponse("ok2.csv"));
+                });
+            } finally {
+                engine.getQueryRegistry().setListener(null);
+            }
+            TestUtils.assertEquals("[select 1 x, select 1 x]", registeredQueries.toString());
+        });
+    }
+
+    @Test
     public void testParquetFileNameIsEscaped() throws Exception {
         getSimpleTester().run((_, _) -> {
             try (TestHttpClient client = new TestHttpClient()) {
@@ -172,6 +414,34 @@ public class ExpContentDispositionTest extends AbstractTest {
                     assertParquetContentDisposition(client.getHttpClient(), "report", isNoDelay, "attachment; filename=\"report.parquet\"");
                     assertParquetContentDisposition(client.getHttpClient(), "a\"b\\c", isNoDelay, "attachment; filename=\"a\\\"b\\\\c.parquet\"");
                     assertParquetContentDisposition(client.getHttpClient(), "", isNoDelay, "attachment; filename=\"questdb-query-0.parquet\"");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testParquetSlowReaderAndTinyBufferHeaderOverflow() throws Exception {
+        // Fragmented sends exercise PeerIsSlowToReadException propagation out of QUERY_PARQUET_EXPORT_DATA.
+        getSimpleTester().withForceSendFragmentationChunkSize(1).run((_, _) -> {
+            try (TestHttpClient client = new TestHttpClient()) {
+                assertParquetContentDisposition(client.getHttpClient(), "a\"b\\c", false, "attachment; filename=\"a\\\"b\\\\c.parquet\"");
+            }
+        });
+
+        // The default Parquet header is 251 bytes and the JSON 400 error header is 192 bytes.
+        // At 224 bytes the Parquet header overflows while the 400 response fits, so this test
+        // fails if QUERY_PARQUET_EXPORT_DATA catches NoSpaceLeftInResponseBufferException as
+        // Throwable instead of letting the outer handler close the connection with no bytes.
+        getSimpleTester().withSendBufferSize(224).run((_, _) -> {
+            try (Socket socket = new Socket("127.0.0.1", 9001)) {
+                socket.setSoTimeout(30_000);
+                final String request = "GET /exp?query=select+1+x&fmt=parquet HTTP/1.1\r\n" + RequestHeaders;
+                socket.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));
+                final byte[] buf = new byte[512];
+                final int n = socket.getInputStream().read(buf);
+                if (n != -1) {
+                    final String received = new String(buf, 0, n, StandardCharsets.ISO_8859_1);
+                    Assert.fail("expected disconnect with no response bytes, got " + n + " bytes: " + received);
                 }
             }
         });
@@ -235,6 +505,23 @@ public class ExpContentDispositionTest extends AbstractTest {
             executor.execute(NO_FILE_NAME_REQUEST, csvResponse(DEFAULT_FILE_NAME));
             executor.execute(csvRequest("a%FF"), BAD_UTF8_RESPONSE);
             executor.execute(csvRequest(""), csvResponse(DEFAULT_FILE_NAME));
+            executor.execute(
+                    "GET /exp?query=select+1+x&filename=report&fmt=bogus HTTP/1.1\r\n" + RequestHeaders,
+                    """
+                            HTTP/1.1 400 Bad request\r
+                            Server: questDB/1.0\r
+                            Date: Thu, 1 Jan 1970 00:00:00 GMT\r
+                            Transfer-Encoding: chunked\r
+                            Content-Type: application/json; charset=utf-8\r
+                            Keep-Alive: timeout=5, max=10000\r
+                            \r
+                            50\r
+                            {"query":"select 1 x","error":"unrecognised format [format=bogus]","position":0}\r
+                            00\r
+                            \r
+                            """
+            );
+            executor.execute(NO_FILE_NAME_REQUEST, csvResponse(DEFAULT_FILE_NAME));
             executor.execute(csvRequest("a%22b"), csvResponse("a\\\"b.csv"));
             executor.execute(NO_FILE_NAME_REQUEST, csvResponse(DEFAULT_FILE_NAME));
         }));
@@ -263,12 +550,67 @@ public class ExpContentDispositionTest extends AbstractTest {
         });
     }
 
+    @Test
+    public void testRejectedFileNameWithVariablesAndSlowReader() throws Exception {
+        getSimpleTester()
+                .withSendBufferSize(512)
+                .withForceSendFragmentationChunkSize(1)
+                .run((_, _) -> new SendAndReceiveRequestBuilder().executeMany(executor -> {
+                    executor.execute(
+                            "GET /exp?query=select+@v+x&variables=%40v+%3A%3D+7&filename=a%0D%0Ab HTTP/1.1\r\n" + RequestHeaders,
+                            """
+                                    HTTP/1.1 400 Bad request\r
+                                    Server: questDB/1.0\r
+                                    Date: Thu, 1 Jan 1970 00:00:00 GMT\r
+                                    Transfer-Encoding: chunked\r
+                                    Content-Type: application/json; charset=utf-8\r
+                                    Keep-Alive: timeout=5, max=10000\r
+                                    \r
+                                    5b\r
+                                    {"query":"select @v x","error":"filename must not contain control characters","position":0}\r
+                                    00\r
+                                    \r
+                                    """
+                    );
+                    executor.execute(
+                            "GET /exp?query=select+@v+x&variables=%40v+%3A%3D+7&filename=" + "a".repeat(400) + " HTTP/1.1\r\n" + RequestHeaders,
+                            """
+                                    HTTP/1.1 400 Bad request\r
+                                    Server: questDB/1.0\r
+                                    Date: Thu, 1 Jan 1970 00:00:00 GMT\r
+                                    Transfer-Encoding: chunked\r
+                                    Content-Type: application/json; charset=utf-8\r
+                                    Keep-Alive: timeout=5, max=10000\r
+                                    \r
+                                    43\r
+                                    {"query":"select @v x","error":"filename is too long","position":0}\r
+                                    00\r
+                                    \r
+                                    """
+                    );
+                    executor.execute(NO_FILE_NAME_REQUEST, csvResponse(DEFAULT_FILE_NAME));
+                }));
+    }
+
     private static void assertCsvFileNames(String... urlParamAndHeaderFileName) throws Exception {
         getSimpleTester().run((_, _) -> new SendAndReceiveRequestBuilder().executeMany(executor -> {
             for (int i = 0; i < urlParamAndHeaderFileName.length; i += 2) {
                 executor.execute(csvRequest(urlParamAndHeaderFileName[i]), csvResponse(urlParamAndHeaderFileName[i + 1]));
             }
         }));
+    }
+
+    private static void assertGzipCsvStatus(HttpClient client, String fileName, String expectedStatus) {
+        final HttpClient.Request request = client.newRequest("localhost", 9001);
+        request.GET().url("/exp")
+                .query("query", "select 1 x")
+                .query("filename", fileName)
+                .header("Accept-Encoding", "gzip");
+        try (HttpClient.ResponseHeaders response = request.send()) {
+            response.await();
+            TestUtils.assertEquals(expectedStatus, response.getStatusCode());
+            response.getResponse().discard();
+        }
     }
 
     private static void assertParquetContentDisposition(
@@ -339,6 +681,10 @@ public class ExpContentDispositionTest extends AbstractTest {
             }
         }
         return csvResponse(decoded.replace("\\", "\\\\").replace("\"", "\\\"") + ".csv");
+    }
+
+    private static String parquetNoDelayRequest(String fileNameUrlParam) {
+        return "GET /exp?query=select+1+x&fmt=parquet&rmode=nodelay&filename=" + fileNameUrlParam + " HTTP/1.1\r\n" + RequestHeaders;
     }
 
     private static String parquetRequest(String fileNameUrlParam) {
