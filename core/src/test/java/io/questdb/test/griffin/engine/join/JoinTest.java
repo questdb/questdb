@@ -9984,28 +9984,28 @@ public class JoinTest extends AbstractCairoTest {
                     {
                             splice.formatted("(SELECT * FROM " + ordered + " WHERE rnd_double() < 2)"),
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    Materialize
-                                        Filter filter: rnd_double()<2
-                                            CoveringIndex on: sym with: ts, price
-                                              filter: sym='A'
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Materialize
+                                                Filter filter: rnd_double()<2
+                                                    CoveringIndex on: sym with: ts, price
+                                                      filter: sym='A'
+                                    """ + quotesScan
                     },
                     // on the right-hand side
                     {
                             "SELECT * FROM quotes q SPLICE JOIN (SELECT * FROM " + ordered + " WHERE rnd_double() < 2) w ON (q.sym = w.sym)",
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: w.sym=q.sym
-                            """ + quotesScan + """
-                                    Materialize
-                                        Filter filter: rnd_double()<2
-                                            CoveringIndex on: sym with: ts, price
-                                              filter: sym='A'
-                            """
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: w.sym=q.sym
+                                    """ + quotesScan + """
+                                            Materialize
+                                                Filter filter: rnd_double()<2
+                                                    CoveringIndex on: sym with: ts, price
+                                                      filter: sym='A'
+                                    """
                     },
                     // on both sides, with a per-row clock on the right-hand one
                     {
@@ -10029,265 +10029,265 @@ public class JoinTest extends AbstractCairoTest {
                     {
                             splice.formatted("(SELECT * FROM (SELECT ts, sym, price FROM %1$s WHERE sym IN ('A', 'B') ORDER BY ts) WHERE rnd_double() < 2)"),
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    Materialize
-                                        Filter filter: rnd_double()<2
-                                            CoveringIndex on: sym with: ts, price
-                                              filter: sym IN ['A','B']
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Materialize
+                                                Filter filter: rnd_double()<2
+                                                    CoveringIndex on: sym with: ts, price
+                                                      filter: sym IN ['A','B']
+                                    """ + quotesScan
                     },
                     // the per-row clocks
                     {
                             splice.formatted("(SELECT * FROM " + ordered + " WHERE systimestamp() > '1970-01-01')"),
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    Materialize
-                                        Filter filter: 1970-01-01T00:00:00.000000Z<systimestamp()
-                                            CoveringIndex on: sym with: ts, price
-                                              filter: sym='A'
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Materialize
+                                                Filter filter: 1970-01-01T00:00:00.000000Z<systimestamp()
+                                                    CoveringIndex on: sym with: ts, price
+                                                      filter: sym='A'
+                                    """ + quotesScan
                     },
                     {
                             splice.formatted("(SELECT * FROM " + ordered + " WHERE sysdate() > '1970-01-01'::date)"),
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    Materialize
-                                        Filter filter: 0<sysdate()
-                                            CoveringIndex on: sym with: ts, price
-                                              filter: sym='A'
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Materialize
+                                                Filter filter: 0<sysdate()
+                                                    CoveringIndex on: sym with: ts, price
+                                                      filter: sym='A'
+                                    """ + quotesScan
                     },
                     // a runtime-constant term and an unstable one in one WHERE
                     {
                             splice.formatted("(SELECT * FROM " + ordered + " WHERE now() > '1970-01-01' AND rnd_double() < 2)"),
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    Materialize
-                                        Filter filter: (1970-01-01T00:00:00.000000Z<now() and rnd_double()<2)
-                                            CoveringIndex on: sym with: ts, price
-                                              filter: sym='A'
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Materialize
+                                                Filter filter: (1970-01-01T00:00:00.000000Z<now() and rnd_double()<2)
+                                                    CoveringIndex on: sym with: ts, price
+                                                      filter: sym='A'
+                                    """ + quotesScan
                     },
                     // a runtime-constant WHERE passes the page frames up to the WHERE above it
                     {
                             splice.formatted("(SELECT * FROM (SELECT * FROM " + ordered + " WHERE now() > '1970-01-01') WHERE rnd_double() < 2)"),
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    Materialize
-                                        Filter filter: rnd_double()<2
-                                            Filter filter: 1970-01-01T00:00:00.000000Z<now()
-                                                CoveringIndex on: sym with: ts, price
-                                                  filter: sym='A'
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Materialize
+                                                Filter filter: rnd_double()<2
+                                                    Filter filter: 1970-01-01T00:00:00.000000Z<now()
+                                                        CoveringIndex on: sym with: ts, price
+                                                          filter: sym='A'
+                                    """ + quotesScan
                     },
                     // and through a projection that chooses columns
                     {
                             splice.formatted("(SELECT ts, sym FROM (SELECT * FROM " + ordered + " WHERE now() > '1970-01-01') WHERE rnd_double() < 2)"),
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    Materialize
-                                        Filter filter: rnd_double()<2
-                                            Filter filter: 1970-01-01T00:00:00.000000Z<now()
-                                                CoveringIndex on: sym with: ts
-                                                  filter: sym='A'
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Materialize
+                                                Filter filter: rnd_double()<2
+                                                    Filter filter: 1970-01-01T00:00:00.000000Z<now()
+                                                        CoveringIndex on: sym with: ts
+                                                          filter: sym='A'
+                                    """ + quotesScan
                     },
                     // a runtime-constant WHERE above the copy keeps its random access
                     {
                             splice.formatted("(SELECT * FROM (SELECT * FROM " + ordered + " WHERE rnd_double() < 2) WHERE now() > '1970-01-01')"),
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    Filter filter: 1970-01-01T00:00:00.000000Z<now()
-                                        Materialize
-                                            Filter filter: rnd_double()<2
-                                                CoveringIndex on: sym with: ts, price
-                                                  filter: sym='A'
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Filter filter: 1970-01-01T00:00:00.000000Z<now()
+                                                Materialize
+                                                    Filter filter: rnd_double()<2
+                                                        CoveringIndex on: sym with: ts, price
+                                                          filter: sym='A'
+                                    """ + quotesScan
                     },
                     // of two unstable WHEREs over one another, the lower one copies, and the upper one filters the copy
                     {
                             splice.formatted("(SELECT * FROM (SELECT * FROM " + ordered + " WHERE rnd_double() < 2) WHERE rnd_double() < 3)"),
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    Filter filter: rnd_double()<3
-                                        Materialize
-                                            Filter filter: rnd_double()<2
-                                                CoveringIndex on: sym with: ts, price
-                                                  filter: sym='A'
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Filter filter: rnd_double()<3
+                                                Materialize
+                                                    Filter filter: rnd_double()<2
+                                                        CoveringIndex on: sym with: ts, price
+                                                          filter: sym='A'
+                                    """ + quotesScan
                     },
                     // and so it does with a runtime-constant WHERE between them
                     {
                             splice.formatted("(SELECT * FROM (SELECT * FROM (SELECT * FROM " + ordered + " WHERE rnd_double() < 2) "
                                     + "WHERE now() > '1970-01-01') WHERE rnd_double() < 3)"),
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    Filter filter: rnd_double()<3
-                                        Filter filter: 1970-01-01T00:00:00.000000Z<now()
-                                            Materialize
-                                                Filter filter: rnd_double()<2
-                                                    CoveringIndex on: sym with: ts, price
-                                                      filter: sym='A'
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Filter filter: rnd_double()<3
+                                                Filter filter: 1970-01-01T00:00:00.000000Z<now()
+                                                    Materialize
+                                                        Filter filter: rnd_double()<2
+                                                            CoveringIndex on: sym with: ts, price
+                                                              filter: sym='A'
+                                    """ + quotesScan
                     },
                     // a LIMIT above the copy keeps its random access
                     {
                             splice.formatted("(SELECT * FROM " + ordered + " WHERE rnd_double() < 2 LIMIT 10)"),
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    Limit value: 10 skip-rows-max: 0 take-rows-max: 10
-                                        Materialize
-                                            Filter filter: rnd_double()<2
-                                                CoveringIndex on: sym with: ts, price
-                                                  filter: sym='A'
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Limit value: 10 skip-rows-max: 0 take-rows-max: 10
+                                                Materialize
+                                                    Filter filter: rnd_double()<2
+                                                        CoveringIndex on: sym with: ts, price
+                                                          filter: sym='A'
+                                    """ + quotesScan
                     },
                     {
                             splice.formatted("(SELECT * FROM (SELECT * FROM " + ordered + " WHERE rnd_double() < 2 LIMIT 10) WHERE now() > '1970-01-01')"),
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    Filter filter: 1970-01-01T00:00:00.000000Z<now()
-                                        Limit value: 10 skip-rows-max: 0 take-rows-max: 10
-                                            Materialize
-                                                Filter filter: rnd_double()<2
-                                                    CoveringIndex on: sym with: ts, price
-                                                      filter: sym='A'
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Filter filter: 1970-01-01T00:00:00.000000Z<now()
+                                                Limit value: 10 skip-rows-max: 0 take-rows-max: 10
+                                                    Materialize
+                                                        Filter filter: rnd_double()<2
+                                                            CoveringIndex on: sym with: ts, price
+                                                              filter: sym='A'
+                                    """ + quotesScan
                     },
                     // a set operation reads its first branch by row id; its second branch is no row-id join side
                     {
                             splice.formatted("(SELECT * FROM " + ordered + " WHERE rnd_double() < 2 "
                                     + "EXCEPT SELECT ts, sym, price FROM %1$s WHERE sym = 'A' AND price > 4.5 AND rnd_double() < 2)"),
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    Except
-                                        Materialize
-                                            Filter filter: rnd_double()<2
-                                                CoveringIndex on: sym with: ts, price
-                                                  filter: sym='A'
-                                        Hash
-                                            Filter filter: (4.5<price and rnd_double()<2)
-                                                CoveringIndex on: sym with: ts, price
-                                                  filter: sym='A'
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Except
+                                                Materialize
+                                                    Filter filter: rnd_double()<2
+                                                        CoveringIndex on: sym with: ts, price
+                                                          filter: sym='A'
+                                                Hash
+                                                    Filter filter: (4.5<price and rnd_double()<2)
+                                                        CoveringIndex on: sym with: ts, price
+                                                          filter: sym='A'
+                                    """ + quotesScan
                     },
                     // the references of a CTE in a set operation compile as models of their own
                     {
                             "WITH c AS (SELECT * FROM " + ordered + " WHERE rnd_double() < 2) "
                                     + "SELECT * FROM (SELECT * FROM c INTERSECT SELECT * FROM c WHERE price > 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    Intersect
-                                        Materialize
-                                            Filter filter: rnd_double()<2
-                                                CoveringIndex on: sym with: ts, price
-                                                  filter: sym='A'
-                                        Hash
-                                            Filter filter: rnd_double()<2
-                                                Async Filter workers: 1
-                                                  filter: 2<price
-                                                    CoveringIndex on: sym with: ts, price
-                                                      filter: sym='A'
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Intersect
+                                                Materialize
+                                                    Filter filter: rnd_double()<2
+                                                        CoveringIndex on: sym with: ts, price
+                                                          filter: sym='A'
+                                                Hash
+                                                    Filter filter: rnd_double()<2
+                                                        Async Filter workers: 1
+                                                          filter: 2<price
+                                                            CoveringIndex on: sym with: ts, price
+                                                              filter: sym='A'
+                                    """ + quotesScan
                     },
                     {
                             "WITH c AS (SELECT * FROM " + ordered + " WHERE rnd_double() < 2) "
                                     + "SELECT * FROM (SELECT * FROM c EXCEPT SELECT * FROM c WHERE price > 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    Except
-                                        Materialize
-                                            Filter filter: rnd_double()<2
-                                                CoveringIndex on: sym with: ts, price
-                                                  filter: sym='A'
-                                        Hash
-                                            Filter filter: rnd_double()<2
-                                                Async Filter workers: 1
-                                                  filter: 2<price
-                                                    CoveringIndex on: sym with: ts, price
-                                                      filter: sym='A'
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Except
+                                                Materialize
+                                                    Filter filter: rnd_double()<2
+                                                        CoveringIndex on: sym with: ts, price
+                                                          filter: sym='A'
+                                                Hash
+                                                    Filter filter: rnd_double()<2
+                                                        Async Filter workers: 1
+                                                          filter: 2<price
+                                                            CoveringIndex on: sym with: ts, price
+                                                              filter: sym='A'
+                                    """ + quotesScan
                     },
                     // a VIRTUAL projection above the copy keeps its random access
                     {
                             splice.formatted("(SELECT ts, sym, price * 2 p2 FROM (SELECT * FROM " + ordered + " WHERE rnd_double() < 2))"),
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    VirtualRecord
-                                      functions: [ts,sym,price*2]
-                                        Materialize
-                                            Filter filter: rnd_double()<2
-                                                CoveringIndex on: sym with: ts, price
-                                                  filter: sym='A'
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            VirtualRecord
+                                              functions: [ts,sym,price*2]
+                                                Materialize
+                                                    Filter filter: rnd_double()<2
+                                                        CoveringIndex on: sym with: ts, price
+                                                          filter: sym='A'
+                                    """ + quotesScan
                     },
                     {
                             splice.formatted("(SELECT ts, sym, price * 2 p2 FROM (SELECT * FROM (SELECT * FROM " + ordered + " WHERE now() > '1970-01-01') "
                                     + "WHERE rnd_double() < 2))"),
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    VirtualRecord
-                                      functions: [ts,sym,price*2]
-                                        Materialize
-                                            Filter filter: rnd_double()<2
-                                                Filter filter: 1970-01-01T00:00:00.000000Z<now()
-                                                    CoveringIndex on: sym with: ts, price
-                                                      filter: sym='A'
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            VirtualRecord
+                                              functions: [ts,sym,price*2]
+                                                Materialize
+                                                    Filter filter: rnd_double()<2
+                                                        Filter filter: 1970-01-01T00:00:00.000000Z<now()
+                                                            CoveringIndex on: sym with: ts, price
+                                                              filter: sym='A'
+                                    """ + quotesScan
                     },
                     // CTEs: a WHERE above one, and one shared by both sides
                     {
                             "WITH c AS " + ordered + " SELECT * FROM (SELECT * FROM c WHERE rnd_double() < 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    Materialize
-                                        Filter filter: rnd_double()<2
-                                            CoveringIndex on: sym with: ts, price
-                                              filter: sym='A'
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Materialize
+                                                Filter filter: rnd_double()<2
+                                                    CoveringIndex on: sym with: ts, price
+                                                      filter: sym='A'
+                                    """ + quotesScan
                     },
                     {
                             "WITH c AS " + ordered + " SELECT * FROM (SELECT * FROM c WHERE rnd_double() < 2) w "
                                     + "SPLICE JOIN (SELECT * FROM c WHERE rnd_double() < 2) q ON (w.sym = q.sym)",
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                            """ + copiedA + copiedA
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                    """ + copiedA + copiedA
                     },
             };
             for (String[] shape : shapes) {
@@ -11141,28 +11141,28 @@ public class JoinTest extends AbstractCairoTest {
                     {
                             "SELECT * FROM (SELECT * FROM %1$s WHERE sym = 'A' AND rnd_double() < 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    Materialize
-                                        Filter filter: rnd_double()<2
-                                            CoveringIndex on: sym with: ts, price
-                                              filter: sym='A'
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Materialize
+                                                Filter filter: rnd_double()<2
+                                                    CoveringIndex on: sym with: ts, price
+                                                      filter: sym='A'
+                                    """ + quotesScan
                     },
                     // on the right-hand side
                     {
                             "SELECT * FROM quotes q SPLICE JOIN (SELECT * FROM %1$s WHERE sym = 'A' AND rnd_double() < 2) w ON (q.sym = w.sym)",
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: w.sym=q.sym
-                            """ + quotesScan + """
-                                    Materialize
-                                        Filter filter: rnd_double()<2
-                                            CoveringIndex on: sym with: ts, price
-                                              filter: sym='A'
-                            """
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: w.sym=q.sym
+                                    """ + quotesScan + """
+                                            Materialize
+                                                Filter filter: rnd_double()<2
+                                                    CoveringIndex on: sym with: ts, price
+                                                      filter: sym='A'
+                                    """
                     },
                     // on both sides
                     {
@@ -11186,203 +11186,203 @@ public class JoinTest extends AbstractCairoTest {
                     {
                             "SELECT * FROM (SELECT * FROM %1$s WHERE sym IN ('A', 'B') AND ts < systimestamp()) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    Materialize
-                                        Filter filter: ts<systimestamp()
-                                            CoveringIndex on: sym with: ts, price
-                                              filter: sym IN ['A','B']
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Materialize
+                                                Filter filter: ts<systimestamp()
+                                                    CoveringIndex on: sym with: ts, price
+                                                      filter: sym IN ['A','B']
+                                    """ + quotesScan
                     },
                     // a symbol pattern served by the covering index
                     {
                             "SELECT * FROM (SELECT * FROM %1$s WHERE sym ~ 'A' AND rnd_double() < 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    Materialize
-                                        Filter filter: sym ~ A and rnd_double()<2
-                                            AdaptiveSymbolPattern policy: matching rows <= 2%, bounded probes route: one child per open
-                                                SymbolPatternIndex
-                                                  on: sym
-                                                    Table-order scan
-                                                    Frame forward scan on: ci
-                                                CoveringIndex on: sym with: ts, price
-                                                  filter: sym matches pattern
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: ci
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Materialize
+                                                Filter filter: sym ~ A and rnd_double()<2
+                                                    AdaptiveSymbolPattern policy: matching rows <= 2%, bounded probes route: one child per open
+                                                        SymbolPatternIndex
+                                                          on: sym
+                                                            Table-order scan
+                                                            Frame forward scan on: ci
+                                                        CoveringIndex on: sym with: ts, price
+                                                          filter: sym matches pattern
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: ci
+                                    """ + quotesScan
                     },
                     {
                             "SELECT * FROM (SELECT * FROM %1$s WHERE sym LIKE 'A%%' AND ts::date < sysdate()) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    Materialize
-                                        Filter filter: sym like A% and ts::date<sysdate()
-                                            AdaptiveSymbolPattern policy: matching rows <= 2%, bounded probes route: one child per open
-                                                SymbolPatternIndex
-                                                  on: sym
-                                                    Table-order scan
-                                                    Frame forward scan on: ci
-                                                CoveringIndex on: sym with: ts, price
-                                                  filter: sym matches pattern
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: ci
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Materialize
+                                                Filter filter: sym like A% and ts::date<sysdate()
+                                                    AdaptiveSymbolPattern policy: matching rows <= 2%, bounded probes route: one child per open
+                                                        SymbolPatternIndex
+                                                          on: sym
+                                                            Table-order scan
+                                                            Frame forward scan on: ci
+                                                        CoveringIndex on: sym with: ts, price
+                                                          filter: sym matches pattern
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: ci
+                                    """ + quotesScan
                     },
                     // an outer WHERE that names no column stays above the sub-query
                     {
                             "SELECT * FROM (SELECT * FROM (SELECT ts, sym, price FROM %1$s WHERE sym = 'A' AND ts < systimestamp()) WHERE rnd_double() < 2) w "
                                     + "SPLICE JOIN quotes q ON (w.sym = q.sym)",
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    Filter filter: rnd_double()<2
-                                        Materialize
-                                            Filter filter: ts<systimestamp()
-                                                CoveringIndex on: sym with: ts, price
-                                                  filter: sym='A'
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Filter filter: rnd_double()<2
+                                                Materialize
+                                                    Filter filter: ts<systimestamp()
+                                                        CoveringIndex on: sym with: ts, price
+                                                          filter: sym='A'
+                                    """ + quotesScan
                     },
                     // a runtime-constant WHERE passes the page frames up to the WHERE above it
                     {
                             "SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT ts, sym, price FROM %1$s WHERE sym = 'A') WHERE now() > '1970-01-01') "
                                     + "WHERE rnd_double() < 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    Materialize
-                                        Filter filter: rnd_double()<2
-                                            Filter filter: 1970-01-01T00:00:00.000000Z<now()
-                                                CoveringIndex on: sym with: ts, price
-                                                  filter: sym='A'
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Materialize
+                                                Filter filter: rnd_double()<2
+                                                    Filter filter: 1970-01-01T00:00:00.000000Z<now()
+                                                        CoveringIndex on: sym with: ts, price
+                                                          filter: sym='A'
+                                    """ + quotesScan
                     },
                     // and so does a constant-true one
                     {
                             "SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT ts, sym, price FROM %1$s WHERE sym = 'A') WHERE 1 = 1) "
                                     + "WHERE rnd_double() < 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    Materialize
-                                        Filter filter: rnd_double()<2
-                                            CoveringIndex on: sym with: ts, price
-                                              filter: sym='A'
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Materialize
+                                                Filter filter: rnd_double()<2
+                                                    CoveringIndex on: sym with: ts, price
+                                                      filter: sym='A'
+                                    """ + quotesScan
                     },
                     {
                             "SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT ts, sym, price FROM %1$s WHERE sym = 'A') WHERE now() > '1970-01-01') "
                                     + "WHERE 1 = 1) WHERE rnd_double() < 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    Materialize
-                                        Filter filter: rnd_double()<2
-                                            Filter filter: 1970-01-01T00:00:00.000000Z<now()
-                                                CoveringIndex on: sym with: ts, price
-                                                  filter: sym='A'
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Materialize
+                                                Filter filter: rnd_double()<2
+                                                    Filter filter: 1970-01-01T00:00:00.000000Z<now()
+                                                        CoveringIndex on: sym with: ts, price
+                                                          filter: sym='A'
+                                    """ + quotesScan
                     },
                     // a runtime-constant WHERE above the copy keeps its random access
                     {
                             "SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT ts, sym, price FROM %1$s WHERE sym = 'A') WHERE rnd_double() < 2) "
                                     + "WHERE now() > '1970-01-01') w SPLICE JOIN quotes q ON (w.sym = q.sym)",
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    Filter filter: 1970-01-01T00:00:00.000000Z<now()
-                                        Materialize
-                                            Filter filter: rnd_double()<2
-                                                CoveringIndex on: sym with: ts, price
-                                                  filter: sym='A'
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Filter filter: 1970-01-01T00:00:00.000000Z<now()
+                                                Materialize
+                                                    Filter filter: rnd_double()<2
+                                                        CoveringIndex on: sym with: ts, price
+                                                          filter: sym='A'
+                                    """ + quotesScan
                     },
                     {
                             "SELECT * FROM quotes q SPLICE JOIN (SELECT * FROM (SELECT * FROM (SELECT ts, sym, price FROM %1$s WHERE sym = 'A') "
                                     + "WHERE now() > '1970-01-01') WHERE rnd_double() < 2) w ON (q.sym = w.sym)",
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: w.sym=q.sym
-                            """ + quotesScan + """
-                                    Materialize
-                                        Filter filter: rnd_double()<2
-                                            Filter filter: 1970-01-01T00:00:00.000000Z<now()
-                                                CoveringIndex on: sym with: ts, price
-                                                  filter: sym='A'
-                            """
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: w.sym=q.sym
+                                    """ + quotesScan + """
+                                            Materialize
+                                                Filter filter: rnd_double()<2
+                                                    Filter filter: 1970-01-01T00:00:00.000000Z<now()
+                                                        CoveringIndex on: sym with: ts, price
+                                                          filter: sym='A'
+                                    """
                     },
                     // a projection that chooses columns passes the page frames up too
                     {
                             "SELECT * FROM (SELECT ts, sym FROM (SELECT * FROM (SELECT ts, sym, price FROM %1$s WHERE sym = 'A') WHERE now() > '1970-01-01') "
                                     + "WHERE rnd_double() < 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    Materialize
-                                        Filter filter: rnd_double()<2
-                                            Filter filter: 1970-01-01T00:00:00.000000Z<now()
-                                                CoveringIndex on: sym with: ts
-                                                  filter: sym='A'
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Materialize
+                                                Filter filter: rnd_double()<2
+                                                    Filter filter: 1970-01-01T00:00:00.000000Z<now()
+                                                        CoveringIndex on: sym with: ts
+                                                          filter: sym='A'
+                                    """ + quotesScan
                     },
                     {
                             "SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT ts, sym, price FROM %1$s WHERE sym IN ('A', 'B')) WHERE now() > '1970-01-01') "
                                     + "WHERE rnd_double() < 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    Materialize
-                                        Filter filter: rnd_double()<2
-                                            Filter filter: 1970-01-01T00:00:00.000000Z<now()
-                                                CoveringIndex on: sym with: ts, price
-                                                  filter: sym IN ['A','B']
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Materialize
+                                                Filter filter: rnd_double()<2
+                                                    Filter filter: 1970-01-01T00:00:00.000000Z<now()
+                                                        CoveringIndex on: sym with: ts, price
+                                                          filter: sym IN ['A','B']
+                                    """ + quotesScan
                     },
                     // a VIRTUAL projection above the copy keeps its random access
                     {
                             "SELECT * FROM (SELECT ts, sym, price * 2 p2 FROM %1$s WHERE sym = 'A' AND rnd_double() < 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    VirtualRecord
-                                      functions: [ts,sym,price*2]
-                                        Materialize
-                                            Filter filter: rnd_double()<2
-                                                CoveringIndex on: sym with: ts, price
-                                                  filter: sym='A'
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            VirtualRecord
+                                              functions: [ts,sym,price*2]
+                                                Materialize
+                                                    Filter filter: rnd_double()<2
+                                                        CoveringIndex on: sym with: ts, price
+                                                          filter: sym='A'
+                                    """ + quotesScan
                     },
                     {
                             "SELECT * FROM (SELECT ts, sym, price * 2 p2 FROM (SELECT * FROM (SELECT ts, sym, price FROM %1$s WHERE sym = 'A') "
                                     + "WHERE now() > '1970-01-01') WHERE rnd_double() < 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    VirtualRecord
-                                      functions: [ts,sym,price*2]
-                                        Materialize
-                                            Filter filter: rnd_double()<2
-                                                Filter filter: 1970-01-01T00:00:00.000000Z<now()
-                                                    CoveringIndex on: sym with: ts, price
-                                                      filter: sym='A'
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            VirtualRecord
+                                              functions: [ts,sym,price*2]
+                                                Materialize
+                                                    Filter filter: rnd_double()<2
+                                                        Filter filter: 1970-01-01T00:00:00.000000Z<now()
+                                                            CoveringIndex on: sym with: ts, price
+                                                              filter: sym='A'
+                                    """ + quotesScan
                     },
                     // a set operation reads its first branch by row id; its second branch is no row-id join side
                     {
@@ -11390,53 +11390,53 @@ public class JoinTest extends AbstractCairoTest {
                                     + "WHERE rnd_double() < 2 EXCEPT SELECT ts, sym, price FROM %1$s WHERE sym = 'A' AND price > 4.5 AND rnd_double() < 2) w "
                                     + "SPLICE JOIN quotes q ON (w.sym = q.sym)",
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    Except
-                                        Materialize
-                                            Filter filter: rnd_double()<2
-                                                Filter filter: 1970-01-01T00:00:00.000000Z<now()
-                                                    CoveringIndex on: sym with: ts, price
-                                                      filter: sym='A'
-                                        Hash
-                                            Filter filter: (4.5<price and rnd_double()<2)
-                                                CoveringIndex on: sym with: ts, price
-                                                  filter: sym='A'
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Except
+                                                Materialize
+                                                    Filter filter: rnd_double()<2
+                                                        Filter filter: 1970-01-01T00:00:00.000000Z<now()
+                                                            CoveringIndex on: sym with: ts, price
+                                                              filter: sym='A'
+                                                Hash
+                                                    Filter filter: (4.5<price and rnd_double()<2)
+                                                        CoveringIndex on: sym with: ts, price
+                                                          filter: sym='A'
+                                    """ + quotesScan
                     },
                     {
                             "SELECT * FROM (SELECT ts, sym, price FROM %1$s WHERE sym = 'A' AND rnd_double() < 2 "
                                     + "INTERSECT SELECT ts, sym, price FROM %1$s WHERE sym = 'A' AND price < 4.5) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    Intersect
-                                        Materialize
-                                            Filter filter: rnd_double()<2
-                                                CoveringIndex on: sym with: ts, price
-                                                  filter: sym='A'
-                                        Hash
-                                            Async Filter workers: 1
-                                              filter: price<4.5
-                                                CoveringIndex on: sym with: ts, price
-                                                  filter: sym='A'
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Intersect
+                                                Materialize
+                                                    Filter filter: rnd_double()<2
+                                                        CoveringIndex on: sym with: ts, price
+                                                          filter: sym='A'
+                                                Hash
+                                                    Async Filter workers: 1
+                                                      filter: price<4.5
+                                                        CoveringIndex on: sym with: ts, price
+                                                          filter: sym='A'
+                                    """ + quotesScan
                     },
                     // CTEs: a WHERE pushed into one, one above a shared one, a shared one on both sides
                     {
                             "WITH c AS (SELECT ts, sym, price FROM %1$s WHERE sym = 'A') SELECT * FROM (SELECT * FROM c WHERE rnd_double() < 2) w "
                                     + "SPLICE JOIN quotes q ON (w.sym = q.sym)",
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    Materialize
-                                        Filter filter: rnd_double()<2
-                                            CoveringIndex on: sym with: ts, price
-                                              filter: sym='A'
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Materialize
+                                                Filter filter: rnd_double()<2
+                                                    CoveringIndex on: sym with: ts, price
+                                                      filter: sym='A'
+                                    """ + quotesScan
                     },
                     {
                             "WITH c AS (SELECT ts, sym, price FROM %1$s WHERE sym = 'A') SELECT * FROM (SELECT * FROM c WHERE rnd_double() < 2) w "
@@ -11493,43 +11493,43 @@ public class JoinTest extends AbstractCairoTest {
                     {
                             "SELECT * FROM (SELECT * FROM %1$s WHERE sym = 'A' AND price > 0) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    Async Filter workers: 1
-                                      filter: 0<price
-                                        CoveringIndex on: sym with: ts, price
-                                          filter: sym='A'
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Async Filter workers: 1
+                                              filter: 0<price
+                                                CoveringIndex on: sym with: ts, price
+                                                  filter: sym='A'
+                                    """ + quotesScan
                     },
                     {
                             "SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT ts, sym, price FROM %1$s WHERE sym = 'A') WHERE now() > '1970-01-01') "
                                     + "WHERE price > 0) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    Filter filter: 1970-01-01T00:00:00.000000Z<now()
-                                        Async Filter workers: 1
-                                          filter: 0<price
-                                            CoveringIndex on: sym with: ts, price
-                                              filter: sym='A'
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Filter filter: 1970-01-01T00:00:00.000000Z<now()
+                                                Async Filter workers: 1
+                                                  filter: 0<price
+                                                    CoveringIndex on: sym with: ts, price
+                                                      filter: sym='A'
+                                    """ + quotesScan
                     },
                     // an unstable WHERE above a parallel filter reads rows that already have random access
                     {
                             "SELECT * FROM (SELECT * FROM (SELECT ts, sym, price FROM %1$s WHERE sym = 'A' AND price > 0) WHERE rnd_double() < 2) w "
                                     + "SPLICE JOIN quotes q ON (w.sym = q.sym)",
                             """
-                            SelectedRecord
-                                Splice Join
-                                  condition: q.sym=w.sym
-                                    Filter filter: rnd_double()<2
-                                        Async Filter workers: 1
-                                          filter: 0<price
-                                            CoveringIndex on: sym with: ts, price
-                                              filter: sym='A'
-                            """ + quotesScan
+                                    SelectedRecord
+                                        Splice Join
+                                          condition: q.sym=w.sym
+                                            Filter filter: rnd_double()<2
+                                                Async Filter workers: 1
+                                                  filter: 0<price
+                                                    CoveringIndex on: sym with: ts, price
+                                                      filter: sym='A'
+                                    """ + quotesScan
                     },
             };
             for (String[] shape : shapes) {

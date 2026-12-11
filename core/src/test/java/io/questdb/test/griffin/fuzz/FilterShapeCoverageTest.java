@@ -758,7 +758,7 @@ public class FilterShapeCoverageTest extends AbstractCairoTest {
                 source = FuzzSource.rowIdJoinSide(rnd, table, table, false);
                 kind = source.getFromSql().contains(" FROM t WHERE sym = '") ? 0
                         : source.getFromSql().contains(" WINDOW JOIN ") ? 2
-                        : 3;
+                          : 3;
             } else {
                 source = rnd.nextBoolean() ? FuzzSource.subquery(rnd, FuzzSource.direct(table)) : FuzzSource.cte(rnd, FuzzSource.direct(table), 0);
                 final Matcher matcher = FILTERED_INNER_QUERY.matcher(source.getPrefixSql() + source.getFromSql());

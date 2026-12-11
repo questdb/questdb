@@ -144,9 +144,11 @@ public class CoveringRowIdJoinFilterBenchmark {
                     + " CASE WHEN x % 2 = 0 THEN 'A' ELSE 'B' END, x::DOUBLE FROM long_sequence(" + rowsPerKey / 5 + ")", context);
             final String ordered = "(SELECT * FROM (SELECT ts, sym, price FROM ci WHERE sym = 'A' ORDER BY ts) WHERE " + filter + ")";
             final String sql = switch (join) {
-                case "splice" -> "SELECT * FROM (SELECT * FROM ci WHERE sym = 'A' AND " + filter + ") w SPLICE JOIN quotes q ON (w.sym = q.sym)";
-                case "horizon" -> "SELECT h.offset, count() c, sum(w.price) sp, avg(q.bid) ab FROM ci w HORIZON JOIN quotes q ON (w.sym = q.sym)"
-                        + " LIST (0s, 1s) AS h WHERE w.sym = 'A' AND " + filter;
+                case "splice" ->
+                        "SELECT * FROM (SELECT * FROM ci WHERE sym = 'A' AND " + filter + ") w SPLICE JOIN quotes q ON (w.sym = q.sym)";
+                case "horizon" ->
+                        "SELECT h.offset, count() c, sum(w.price) sp, avg(q.bid) ab FROM ci w HORIZON JOIN quotes q ON (w.sym = q.sym)"
+                                + " LIST (0s, 1s) AS h WHERE w.sym = 'A' AND " + filter;
                 case "splice-ordered" -> "SELECT * FROM " + ordered + " w SPLICE JOIN quotes q ON (w.sym = q.sym)";
                 case "horizon-ordered" -> "SELECT h.offset, count() c, sum(w.price) sp, avg(q.bid) ab FROM " + ordered
                         + " w HORIZON JOIN quotes q ON (w.sym = q.sym) LIST (0s, 1s) AS h";

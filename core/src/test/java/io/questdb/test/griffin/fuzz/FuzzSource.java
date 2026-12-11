@@ -346,13 +346,16 @@ public final class FuzzSource {
         final String ordered = "(" + scan + " ORDER BY " + table.getTsColumnName() + ")";
         final String orderedUnderNow = "(SELECT * FROM " + ordered + " WHERE now() > '1970-01-01')";
         final String sql = switch (rnd.nextInt(6)) {
-            case 0 -> "(" + scan + " AND " + covered.getQuick(rnd.nextInt(covered.size())) + (rnd.nextBoolean() ? " IS NOT NULL" : " IS NULL")
-                    + " AND rnd_double() < 2.0)";
-            case 1 -> "(SELECT * FROM (SELECT * FROM (" + scan + ") WHERE now() > '1970-01-01') WHERE rnd_double() < 2.0)";
+            case 0 ->
+                    "(" + scan + " AND " + covered.getQuick(rnd.nextInt(covered.size())) + (rnd.nextBoolean() ? " IS NOT NULL" : " IS NULL")
+                            + " AND rnd_double() < 2.0)";
+            case 1 ->
+                    "(SELECT * FROM (SELECT * FROM (" + scan + ") WHERE now() > '1970-01-01') WHERE rnd_double() < 2.0)";
             case 2 -> "(SELECT * FROM " + ordered + " WHERE rnd_double() < 2.0)";
             case 3 -> "(SELECT * FROM " + orderedUnderNow + " WHERE rnd_double() < 2.0)";
             case 4 -> "(SELECT * FROM " + orderedUnderNow + " WHERE 1 = 1)";
-            default -> "(SELECT * FROM " + orderedUnderNow + " WHERE (SELECT count() FROM " + table.getName() + ") >= 0)";
+            default ->
+                    "(SELECT * FROM " + orderedUnderNow + " WHERE (SELECT count() FROM " + table.getName() + ") >= 0)";
         };
         return new FuzzSource("", sql, new FuzzTable(table.getName(), cols, table.getTsColumnName()), false, true);
     }
@@ -388,9 +391,11 @@ public final class FuzzSource {
         final String sql = switch (rnd.nextInt(5)) {
             case 0 -> "(SELECT * FROM " + stream + " WHERE rnd_double() < 2.0)";
             case 1 -> "(SELECT * FROM " + streamUnderNow + " WHERE rnd_double() < 2.0)";
-            case 2 -> "(SELECT * FROM (SELECT * FROM " + stream + " WHERE rnd_double() < 3.0) WHERE rnd_double() < 2.0)";
+            case 2 ->
+                    "(SELECT * FROM (SELECT * FROM " + stream + " WHERE rnd_double() < 3.0) WHERE rnd_double() < 2.0)";
             case 3 -> "(SELECT * FROM " + streamUnderNow + " WHERE (SELECT count() FROM " + table.getName() + ") >= 0)";
-            default -> "(SELECT * FROM (SELECT ts, cnt * 2 AS cnt FROM " + streamUnderNow + ") WHERE rnd_double() < 2.0)";
+            default ->
+                    "(SELECT * FROM (SELECT ts, cnt * 2 AS cnt FROM " + streamUnderNow + ") WHERE rnd_double() < 2.0)";
         };
         final ObjList<FuzzColumn> cols = new ObjList<>();
         // the designated timestamp is the last column of a table
