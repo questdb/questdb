@@ -62,6 +62,7 @@ import io.questdb.griffin.model.ComparedInstant;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.BinarySequence;
+import io.questdb.std.BitSet;
 import io.questdb.std.CharSequenceHashSet;
 import io.questdb.std.CharSequenceObjHashMap;
 import io.questdb.std.Chars;
@@ -99,6 +100,7 @@ public class SwitchFunctionFactory implements FunctionFactory {
     };
     private static final FiberLocal<ComparedInstant> tlComparedInstant = new FiberLocal<>(ComparedInstant::new);
     private static final FiberLocal<DoubleKeyIndex> tlDoubleKeys = new FiberLocal<>(DoubleKeyIndex::new);
+    private static final FiberLocal<LongList> tlIntegralKey = new FiberLocal<>(LongList::new);
     private static final FiberLocal<StringSink> tlKeyError = new FiberLocal<>(StringSink::new);
     private static final FiberLocal<IntList> tlKeyPositions = new FiberLocal<>(IntList::new);
     private static final FiberLocal<LongHashSet> tlLongKeySet = new FiberLocal<>(() -> new LongHashSet(16, LongHashSet.DEFAULT_LOAD_FACTOR, -1L));
@@ -217,38 +219,60 @@ public class SwitchFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public Constness getConstness(@Transient ObjList<BoundExpression> args) {
-        if (args != null && args.size() >= 6 && args.size() % 2 == 0
-                && ColumnType.tagOf(args.getQuick(0).getDataType()) == ColumnType.BOOLEAN) {
-            boolean hasTrue = false;
-            boolean hasFalse = false;
-            for (int i = 1, n = args.size() - 1; i < n; i += 2) {
-                final BoundExpression key = args.getQuick(i);
-                if (key instanceof ConstantExpression c && ColumnType.tagOf(c.getDataType()) == ColumnType.BOOLEAN) {
-                    if (c.getBooleanValue()) {
-                        hasTrue = true;
-                    } else {
-                        hasFalse = true;
-                    }
-                }
-            }
-            if (hasTrue && hasFalse) {
-                boolean isAllConstant = true;
-                boolean isAllFixed = true;
-                for (int i = 0, n = args.size() - 1; i < n; i++) {
-                    final int argFlags = args.getQuick(i).getFunctionFlags();
-                    isAllConstant &= (argFlags & BoundExpression.CONSTANT) != 0;
-                    isAllFixed &= (argFlags & (BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT)) != 0;
-                }
-                return isAllConstant ? Constness.CONSTANT : isAllFixed ? Constness.RUNTIME_CONSTANT : Constness.ROW;
-            }
-        }
-        return Constness.ARGUMENTS;
-    }
-
-    @Override
     public String getSignature() {
         return "switch(V)";
+    }
+
+    /**
+     * Marks the branches the switch discards, see {@link #newInstance}: the THEN value and its WHEN constant when no key
+     * value equals the constant, and the ELSE of a BOOLEAN key that has both a TRUE and a FALSE branch. The keys read as
+     * {@link #bindCall} reads them, so a WHEN constant no key value equals is the one the key lookup holds no key for. A
+     * switch over a NULL operand, and one that compares a WHEN constant with =, keeps every branch.
+     */
+    @Override
+    public boolean markDiscardedArguments(@Transient ObjList<BoundExpression> args, BitSet discarded) {
+        if (args.size() < 3) {
+            return false;
+        }
+        int n = args.size();
+        final boolean hasElse = n % 2 == 0;
+        if (hasElse) {
+            n--;
+        }
+        final int keyType = args.getQuick(0).getDataType();
+        if (ColumnType.isNull(keyType) || !isKeyType(keyType)) {
+            return false;
+        }
+        final int lookupType = ColumnType.tagOf(keyType) == ColumnType.FLOAT ? ColumnType.DOUBLE : keyType;
+        final LongList longKeys = tlLongKeys.get();
+        final ObjList<CharSequence> strKeys = tlStrKeyList.get();
+        final IntList keyPositions = tlKeyPositions.get();
+        longKeys.clear();
+        strKeys.clear();
+        keyPositions.clear();
+        discarded.clear();
+        boolean hasDiscarded = false;
+        for (int i = 1; i < n; i += 2) {
+            if (!(args.getQuick(i) instanceof ConstantExpression constant)) {
+                return false;
+            }
+            final int keyCount = keyPositions.size();
+            try {
+                recordBoundKey(keyType, lookupType, constant, i, 0, longKeys, strKeys, keyPositions);
+            } catch (SqlException | ImplicitCastException e) {
+                return false;
+            }
+            if (keyPositions.size() == keyCount) {
+                discarded.set(i);
+                discarded.set(i + 1);
+                hasDiscarded = true;
+            }
+        }
+        if (hasElse && ColumnType.tagOf(keyType) == ColumnType.BOOLEAN && longKeys.size() == 2) {
+            discarded.set(n);
+            hasDiscarded = true;
+        }
+        return hasDiscarded;
     }
 
     /**
@@ -443,6 +467,41 @@ public class SwitchFunctionFactory implements FunctionFactory {
         final int returnType = CaseCommon.getFoldCommonType(fold);
         CaseCommon.checkCaseConstructor(position, returnType);
         return CaseCommon.getCaseFunctionType(returnType);
+    }
+
+    /**
+     * Adds to {@code keys} the key of the key type that an integer or temporal WHEN value matches, and returns false
+     * without adding one when no key value equals it: a narrowing that is not exact, e.g. 1_000 for a BYTE key, a
+     * temporal value finer than the key, and a NULL for a BYTE or SHORT key, which holds no NULL, as with =. A NULL
+     * matches the NULL of any other key type. Both the binder and {@link #newInstance} read the keys by this rule, so
+     * the branches the binder marks discarded are those the switch discards.
+     */
+    private static boolean addIntegralKey(int keyType, int sourceType, long value, LongList keys) {
+        final short keyTag = ColumnType.tagOf(keyType);
+        if (value == Numbers.LONG_NULL) {
+            if (keyTag == ColumnType.BYTE || keyTag == ColumnType.SHORT) {
+                return false;
+            }
+            keys.add(keyTag == ColumnType.INT ? Numbers.INT_NULL : Numbers.LONG_NULL);
+            return true;
+        }
+        if (isTemporal(keyType) && isTemporal(sourceType) && keyType != sourceType) {
+            final TimestampDriver driver = ComparedInstant.getDriver(keyType);
+            if (!driver.isExactFrom(value, sourceType)) {
+                return false;
+            }
+            value = driver.ceilFrom(value, sourceType);
+        }
+        final boolean isInRange = switch (keyTag) {
+            case ColumnType.BYTE -> value >= Byte.MIN_VALUE && value <= Byte.MAX_VALUE;
+            case ColumnType.SHORT -> value >= Short.MIN_VALUE && value <= Short.MAX_VALUE;
+            case ColumnType.INT -> value > Integer.MIN_VALUE && value <= Integer.MAX_VALUE;
+            default -> true;
+        };
+        if (isInRange) {
+            keys.add(value);
+        }
+        return isInRange;
     }
 
     private static void checkDuplicateBranches(
@@ -738,45 +797,8 @@ public class SwitchFunctionFactory implements FunctionFactory {
             LongList longKeys,
             IntList keyPositions
     ) {
-        final short lookupTag = ColumnType.tagOf(lookupType);
-        if (value == Numbers.LONG_NULL) {
-            if (lookupTag == ColumnType.BYTE || lookupTag == ColumnType.SHORT) {
-                return;
-            }
-            longKeys.add(lookupTag == ColumnType.INT ? Numbers.INT_NULL : Numbers.LONG_NULL);
+        if (addIntegralKey(lookupType, sourceType, value, longKeys)) {
             keyPositions.add(constantPosition);
-            return;
-        }
-        if (isTemporal(lookupType) && isTemporal(sourceType) && lookupType != sourceType) {
-            final TimestampDriver driver = ComparedInstant.getDriver(lookupType);
-            if (!driver.isExactFrom(value, sourceType)) {
-                return;
-            }
-            value = driver.ceilFrom(value, sourceType);
-        }
-        switch (lookupTag) {
-            case ColumnType.BYTE -> {
-                if (value >= Byte.MIN_VALUE && value <= Byte.MAX_VALUE) {
-                    longKeys.add((byte) value);
-                    keyPositions.add(constantPosition);
-                }
-            }
-            case ColumnType.SHORT -> {
-                if (value >= Short.MIN_VALUE && value <= Short.MAX_VALUE) {
-                    longKeys.add((short) value);
-                    keyPositions.add(constantPosition);
-                }
-            }
-            case ColumnType.INT -> {
-                if (value > Integer.MIN_VALUE && value <= Integer.MAX_VALUE) {
-                    longKeys.add((int) value);
-                    keyPositions.add(constantPosition);
-                }
-            }
-            default -> {
-                longKeys.add(value);
-                keyPositions.add(constantPosition);
-            }
         }
     }
 
@@ -861,27 +883,19 @@ public class SwitchFunctionFactory implements FunctionFactory {
      * key value equals it: a narrowing that is not exact, e.g. 1_000 for a BYTE key, matches nothing, as with =.
      */
     private static Function getIntegralKey(int keyType, int constantType, long value) {
-        final short keyTag = ColumnType.tagOf(keyType);
-        if (value == Numbers.LONG_NULL) {
-            return keyTag == ColumnType.BYTE || keyTag == ColumnType.SHORT ? null : Constants.getNullConstant(keyType);
+        final LongList key = tlIntegralKey.get();
+        key.clear();
+        if (!addIntegralKey(keyType, constantType, value, key)) {
+            return null;
         }
-        if (isTemporal(keyType) && isTemporal(constantType) && keyType != constantType) {
-            final TimestampDriver driver = ComparedInstant.getDriver(keyType);
-            if (!driver.isExactFrom(value, constantType)) {
-                return null;
-            }
-            value = driver.ceilFrom(value, constantType);
-        }
-        return switch (keyTag) {
-            case ColumnType.BYTE ->
-                    value >= Byte.MIN_VALUE && value <= Byte.MAX_VALUE ? ByteConstant.newInstance((byte) value) : null;
-            case ColumnType.SHORT ->
-                    value >= Short.MIN_VALUE && value <= Short.MAX_VALUE ? ShortConstant.newInstance((short) value) : null;
-            case ColumnType.INT ->
-                    value > Integer.MIN_VALUE && value <= Integer.MAX_VALUE ? IntConstant.newInstance((int) value) : null;
-            case ColumnType.LONG -> LongConstant.newInstance(value);
-            case ColumnType.DATE -> DateConstant.newInstance(value);
-            default -> TimestampConstant.newInstance(value, keyType);
+        final long keyValue = key.getQuick(0);
+        return switch (ColumnType.tagOf(keyType)) {
+            case ColumnType.BYTE -> ByteConstant.newInstance((byte) keyValue);
+            case ColumnType.SHORT -> ShortConstant.newInstance((short) keyValue);
+            case ColumnType.INT -> IntConstant.newInstance((int) keyValue);
+            case ColumnType.LONG -> LongConstant.newInstance(keyValue);
+            case ColumnType.DATE -> DateConstant.newInstance(keyValue);
+            default -> TimestampConstant.newInstance(keyValue, keyType);
         };
     }
 

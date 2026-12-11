@@ -32,6 +32,7 @@ import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
+import io.questdb.std.BitSet;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
@@ -57,6 +58,8 @@ public final class BoundExpressionRewriter implements Mutable {
     private final ObjectPool<ColumnExpression> columns;
     private final ColumnRemap columnRemap = new ColumnRemap();
     private final ObjectPool<ConstantExpression> constants;
+    // the arguments the function of a call discards, see FunctionFactory.markDiscardedArguments()
+    private final BitSet discardedArguments = new BitSet(BitSet.BITS_PER_WORD);
     private final ExpressionMap copies = new ExpressionMap() {
         @Override
         BoundExpression mapLeaf(BoundExpression leaf) {
@@ -487,14 +490,20 @@ public final class BoundExpressionRewriter implements Mutable {
      * follows its arguments and then reads only constants is constant, as a constant in place of the last column the call
      * reads makes it. A call whose arguments keep their constness, a call without arguments included, keeps the
      * constness its function reported, and so does an aggregate, which keeps its state over the rows of its group. No
-     * substitution rewrites a window function, which reads the rows of its window.
+     * substitution rewrites a window function, which reads the rows of its window. An argument the function of the call
+     * discards decides nothing, see {@link FunctionFactory#markDiscardedArguments}.
      */
-    private static int substitutedFlags(FunctionExpression call, ObjList<BoundExpression> arguments) {
+    private int substitutedFlags(FunctionExpression call, ObjList<BoundExpression> arguments) {
         int flags = call.getFunctionFlags();
         final int constness = BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT;
+        final FunctionFactory factory = call.getOverload().getFactory();
+        final boolean hasDiscarded = factory.markDiscardedArguments(arguments, discardedArguments);
         boolean isConstant = true;
         boolean isFixed = true;
         for (int i = 0, n = arguments.size(); i < n; i++) {
+            if (hasDiscarded && discardedArguments.get(i)) {
+                continue;
+            }
             final int argumentFlags = arguments.getQuick(i).getFunctionFlags();
             final int originalFlags = call.argumentAt(i).getFunctionFlags();
             flags |= argumentFlags & ~originalFlags & PROPAGATED_FLAGS;
@@ -503,7 +512,6 @@ public final class BoundExpressionRewriter implements Mutable {
             isFixed &= (argumentFlags & constness) != 0;
         }
         if (call.isAggregate()) {
-            final FunctionFactory factory = call.getOverload().getFactory();
             if (isFixed && !isConstant && !factory.isGroupingSetIndicator()) {
                 flags |= BoundExpression.RUNTIME_CONSTANT;
             } else {
@@ -512,7 +520,7 @@ public final class BoundExpressionRewriter implements Mutable {
         } else if (isConstnessDeclared(call, arguments)) {
             assert !call.isWindow() : "a substitution rewrites a window call";
             flags &= ~constness;
-            flags |= call.getOverload().getFactory().getConstness(arguments).flagsOf(isConstant, isFixed);
+            flags |= factory.getConstness(arguments).flagsOf(isConstant, isFixed);
         }
         return flags;
     }

@@ -31,6 +31,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.std.BitSet;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
@@ -208,8 +209,8 @@ public interface FunctionFactory {
 
     /**
      * Argument-sensitive constness override for factories whose result constness depends on the bound argument
-     * values or shape, such as timestamp {@code IN} with date-variable tick expressions or boolean {@code CASE}
-     * expressions whose unreachable {@code ELSE} branch is discarded.
+     * values or shape, such as timestamp {@code IN} with date-variable tick expressions. The constness follows from the
+     * arguments the function reads, see {@link #markDiscardedArguments}.
      */
     default Constness getConstness(@Transient ObjList<BoundExpression> args) {
         return getConstness();
@@ -357,9 +358,11 @@ public interface FunctionFactory {
 
     /**
      * Whether the function the factory builds ignores its arguments, as an empty catalogue cursor function such as
-     * {@code information_schema._pg_expandarray(V)} does. A SELECT-list cursor call whose overloads all declare this
-     * accepts a column of the SELECT's input as a typed NULL constant, because the planner joins the call once rather
-     * than per row and the factory discards its arguments.
+     * {@code information_schema._pg_expandarray(V)} does, and a scalar function whose value no argument decides, such
+     * as {@code format_type(II)}. The binder takes no flag for the call from its arguments. Inside a SELECT-list cursor call, a call
+     * whose overloads all declare this, the cursor call itself included, accepts a column of the SELECT's input as its
+     * argument, as a typed NULL constant, because the planner joins the cursor call once rather than per row and the
+     * factory discards its arguments.
      *
      * @return true when the factory ignores its arguments
      */
@@ -601,6 +604,25 @@ public interface FunctionFactory {
      * @return true when the window function's value is a count over the rows of its partition up to the current row
      */
     default boolean isPrefixCount() {
+        return false;
+    }
+
+    /**
+     * Marks the arguments that the scalar function the factory builds over {@code args} discards and never reads, such
+     * as the branch of a {@code CASE} whose WHEN constant no key value matches. The binder, a rewrite of a bound call,
+     * see {@link io.questdb.griffin.plan.logical.BoundExpressionRewriter}, and plan paranoia derive the constness of the
+     * call and the flags it takes from its arguments from the other arguments alone, as the function holds only those.
+     * A factory that ignores every argument declares {@link #isArgumentIgnoring()} instead.
+     * <p>
+     * The binder asks before {@link #bindCall} validates the arguments, and uses nothing a factory marks for a call its
+     * {@code bindCall} rejects. When the factory marks an argument, it first clears {@code discarded}, so that the set
+     * holds exactly the discarded arguments; when it marks none, the set holds anything.
+     *
+     * @param args      the bound arguments of the call, never modified
+     * @param discarded the set the factory marks the index of each discarded argument in
+     * @return true when the factory marks at least one argument
+     */
+    default boolean markDiscardedArguments(@Transient ObjList<BoundExpression> args, BitSet discarded) {
         return false;
     }
 

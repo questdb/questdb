@@ -383,6 +383,13 @@ public class TableFunctionSourceTest extends AbstractCairoTest {
             assertQuery(
                     "SELECT (information_schema._pg_expandarray(information_schema._pg_expandarray(x))).n AS n FROM t"
             ).noLeakCheck().noRandomAccess().returns("n\n");
+            // a scalar call whose value no argument decides ignores its arguments too
+            assertQuery("SELECT x, (information_schema._pg_expandarray(format_type(x, 1))).n AS n FROM t")
+                    .noLeakCheck().noRandomAccess().returns("x\tn\n");
+            assertQuery("SELECT x, (information_schema._pg_expandarray(pg_get_expr(s, x))).n AS n FROM t")
+                    .noLeakCheck().noRandomAccess().returns("x\tn\n");
+            assertQuery("SELECT x, (information_schema._pg_expandarray(pg_catalog.pg_get_userbyid(x))).n AS n FROM t")
+                    .noLeakCheck().noRandomAccess().returns("x\tn\n");
             assertError("SELECT table_partitions(s) FROM t", "s)", "constant expected");
             assertError("SELECT read_parquet(s) FROM t", "s)", "constant expected");
             // nested non-ignoring calls must not receive a substituted constant for an input column

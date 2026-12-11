@@ -99,6 +99,7 @@ import io.questdb.griffin.plan.logical.RequirementFact;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.TypeExpression;
 import io.questdb.griffin.plan.logical.WindowSpec;
+import io.questdb.std.BitSet;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.LongObjHashMap;
@@ -131,6 +132,8 @@ public final class FunctionInstantiator implements Mutable {
         }
     };
     private final MonotonicTimestampFunctionFactory.ConstantArguments constantArguments = new MonotonicTimestampFunctionFactory.ConstantArguments();
+    // the arguments the function of a call discards, see FunctionFactory.markDiscardedArguments()
+    private final BitSet discardedArguments = new BitSet(BitSet.BITS_PER_WORD);
     private final ObjectPool<InstantiationArguments> instantiations;
     private final ObjList<Function> nullProbeConstants = new ObjList<>(1);
     private final ObjList<String> nullProbeNames = new ObjList<>();
@@ -883,13 +886,17 @@ public final class FunctionInstantiator implements Mutable {
      * flags of a call from the declaration relies on; -1, no declaration, for an aggregate or a window function, which
      * reads rows, and for a cursor.
      */
-    private static int declaredConstness(FunctionExpression call, FunctionFactoryDescriptor overload, ObjList<Function> args) {
+    private int declaredConstness(FunctionExpression call, FunctionFactoryDescriptor overload, ObjList<Function> args) {
         if (call.isAggregate() || call.isWindow() || ColumnType.isCursor(call.getDataType())) {
             return -1;
         }
+        final boolean hasDiscarded = overload.getFactory().markDiscardedArguments(call.getArguments(), discardedArguments);
         boolean isConstant = true;
         boolean isFixed = true;
         for (int i = 0, n = args.size(); i < n; i++) {
+            if (hasDiscarded && discardedArguments.get(i)) {
+                continue;
+            }
             final Function arg = args.getQuick(i);
             isConstant &= arg.isConstant();
             isFixed &= arg.isConstant() || arg.isRuntimeConstant();

@@ -50,6 +50,7 @@ import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -57,6 +58,9 @@ import org.junit.Test;
 
 public class FunctionBinderCallTest extends AbstractCairoTest {
     private static final int CONSTNESS = BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT;
+    // the constness and the flags a call takes from its arguments
+    private static final int FLAGS = CONSTNESS | BoundExpression.NON_DETERMINISTIC | BoundExpression.RANDOM
+            | BoundExpression.NO_RANDOM_ACCESS | BoundExpression.NO_PARALLELISM;
 
     @Test
     public void testAggregateCallsMatchSqlText() throws Exception {
@@ -433,6 +437,163 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testConstantFactoriesDeclareTheyIgnoreArguments() throws Exception {
+        // a scalar function constant whatever its arguments takes no flag from them; unless it reads the type or the
+        // constant value of an argument, it ignores its arguments and declares so
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            final String[][] readers = {
+                    {"typeOf(V)", "reads the type of its argument"},
+                    {"cast(oV)", "reads the type it casts NULL to"},
+                    {"current_setting(s)", "reads the setting its constant argument names"}
+            };
+            final StringSink failures = new StringSink();
+            final LowerCaseCharSequenceObjHashMap<ObjList<FunctionFactoryDescriptor>> factories = engine.getFunctionFactoryCache().getFactories();
+            final ObjList<CharSequence> names = factories.keys();
+            int ignoringCount = 0;
+            int readerCount = 0;
+            for (int i = 0, n = names.size(); i < n; i++) {
+                final ObjList<FunctionFactoryDescriptor> overloads = factories.get(names.getQuick(i));
+                for (int k = 0, m = overloads.size(); k < m; k++) {
+                    final FunctionFactoryDescriptor overload = overloads.getQuick(k);
+                    final FunctionFactory factory = overload.getFactory();
+                    if (factory.isGroupBy() || factory.isWindow() || factory.isCursor() || overload.getSigArgCount() == 0
+                            || factory.getConstness() != FunctionFactory.Constness.CONSTANT) {
+                        continue;
+                    }
+                    boolean isReader = false;
+                    for (String[] reader : readers) {
+                        isReader |= reader[0].equals(factory.getSignature());
+                    }
+                    if (isReader) {
+                        readerCount++;
+                    } else {
+                        ignoringCount++;
+                    }
+                    if (factory.isArgumentIgnoring() == isReader) {
+                        failures.put(factory.getSignature())
+                                .put(isReader ? " reads its arguments but declares" : " ignores its arguments but does not declare")
+                                .put(" isArgumentIgnoring()\n");
+                    }
+                }
+            }
+            TestUtils.assertEquals("", failures);
+            Assert.assertEquals(readers.length, readerCount);
+            Assert.assertEquals(14, ignoringCount);
+        });
+    }
+
+    @Test
+    public void testSwitchTakesNoFlagFromDiscardedBranches() throws Exception {
+        // the branch of a WHEN constant no key value equals, and the ELSE a BOOLEAN key with both branches leaves
+        // nothing to match, decide neither the constness of the switch nor a flag it takes from its arguments, as the
+        // switch built holds no such branch; a rewrite of the call keeps it so
+        assertMemoryLeak(() -> {
+            final OutputSchema input = new OutputSchema()
+                    .add(20, "bo", ColumnType.BOOLEAN, true)
+                    .add(21, "i", ColumnType.INT, true)
+                    .add(22, "b", ColumnType.BYTE, true)
+                    .add(23, "s", ColumnType.STRING, true)
+                    .add(24, "l", ColumnType.LONG, true)
+                    .add(25, "sh", ColumnType.SHORT, true)
+                    .add(26, "u", ColumnType.UUID, true);
+            bindVariableService.clear();
+            bindVariableService.setBoolean("p", true);
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                 FunctionBindingHarness binder = new FunctionBindingHarness(engine, new FunctionParser(configuration, engine.getFunctionFactoryCache()))) {
+                final int random = binder.bind(compiler.parseExpression("rnd_int()"), input, null, sqlExecutionContext).getFunctionFlags() & FLAGS;
+                Assert.assertEquals(BoundExpression.RANDOM | BoundExpression.NON_DETERMINISTIC, random & (BoundExpression.RANDOM | BoundExpression.NON_DETERMINISTIC));
+                final int serial = binder.bind(compiler.parseExpression("s::SYMBOL::INT"), input, null, sqlExecutionContext).getFunctionFlags() & FLAGS;
+                Assert.assertEquals(BoundExpression.NO_PARALLELISM, serial & BoundExpression.NO_PARALLELISM);
+                final int parameter = BoundExpression.RUNTIME_CONSTANT | BoundExpression.NON_DETERMINISTIC;
+                final Object[][] cases = {
+                        {"CASE :p WHEN true THEN 1 WHEN false THEN 2 ELSE i END", parameter},
+                        {"CASE :p WHEN false THEN 2 WHEN true THEN 1 ELSE rnd_int() END", parameter},
+                        {"CASE bo WHEN true THEN 1 WHEN false THEN 2 ELSE rnd_int() END", 0},
+                        {"CASE bo WHEN true THEN 'a'::SYMBOL WHEN false THEN 'b'::SYMBOL ELSE s::SYMBOL END", 0},
+                        {"CASE b WHEN 1000 THEN rnd_int() ELSE 1 END", 0},
+                        {"CASE b WHEN NULL THEN rnd_int() ELSE 1 END", 0},
+                        {"CASE b WHEN -129 THEN rnd_int() ELSE 1 END", 0},
+                        {"CASE sh WHEN NULL THEN rnd_int() ELSE 1 END", 0},
+                        {"CASE sh WHEN -40_000 THEN rnd_int() ELSE 1 END", 0},
+                        {"CASE sh WHEN 40_000 THEN rnd_int() ELSE 1 END", 0},
+                        {"CASE bo WHEN NULL THEN rnd_int() ELSE 1 END", 0},
+                        {"CASE i WHEN 3_000_000_000L THEN rnd_int() ELSE 1 END", 0},
+                        {"CASE i WHEN -2_147_483_648L THEN rnd_int() ELSE 1 END", 0},
+                        {"CASE i WHEN 3_000_000_000L THEN s::SYMBOL::INT WHEN 2 THEN rnd_int() ELSE 1 END", random},
+                        // the switch keeps a branch a key value can match, the NULL of an INT or LONG key included,
+                        // every branch of a NULL operand, of a key type it looks up no key for and of a switch that
+                        // compares a WHEN constant with =, and the ELSE of a BOOLEAN key with one branch
+                        {"CASE b WHEN 1 THEN rnd_int() ELSE 1 END", random},
+                        {"CASE sh WHEN -32_768 THEN rnd_int() ELSE 1 END", random},
+                        {"CASE i WHEN NULL THEN rnd_int() ELSE 1 END", random},
+                        {"CASE l WHEN NULL THEN rnd_int() ELSE 1 END", random},
+                        {"CASE u WHEN '11111111-1111-1111-1111-111111111111' THEN rnd_int() ELSE 1 END", random},
+                        {"CASE bo WHEN true THEN 1 ELSE rnd_int() END", random},
+                        {"CASE i WHEN 1.5 THEN 2 WHEN 3_000_000_000L THEN rnd_int() ELSE 1 END", random},
+                        {"CASE NULL WHEN 1 THEN rnd_int() ELSE 2 END", random},
+                        {"CASE b WHEN 1000 THEN 2 ELSE s::SYMBOL::INT END", serial},
+                        {"CASE true WHEN true THEN 7 WHEN false THEN i ELSE rnd_int() END", 0}
+                };
+                for (Object[] c : cases) {
+                    final String text = (String) c[0];
+                    assertFlags(binder, text, binder.bind(compiler.parseExpression(text), input, null, sqlExecutionContext), input, (int) c[1]);
+                    binder.clear();
+                }
+                // a constant key and the branches it can reach fold the switch
+                for (String text : new String[]{"CASE 1::BYTE WHEN 1000 THEN i ELSE 7 END", "CASE true WHEN NULL THEN i ELSE 7 END"}) {
+                    final BoundExpression folded = binder.bind(compiler.parseExpression(text), input, null, sqlExecutionContext);
+                    Assert.assertTrue(text, folded instanceof ConstantExpression);
+                    Assert.assertEquals(text, 7, ((ConstantExpression) folded).getIntValue());
+                    binder.clear();
+                }
+                final BoundExpressionRewriter rewriter = binder.getRewriter();
+                final BoundExpression unreachableElse = binder.bind(compiler.parseExpression("CASE bo WHEN true THEN 1 WHEN false THEN 2 ELSE i END"),
+                        input, null, sqlExecutionContext);
+                assertFlags(binder, "random ELSE", rewriter.substituteColumn(unreachableElse, 21,
+                        binder.bind(compiler.parseExpression("rnd_int()"), input, null, sqlExecutionContext)), input, 0);
+                assertFlags(binder, "constant key", rewriter.substituteColumn(unreachableElse, 20,
+                        binder.bind(compiler.parseExpression("true"), input, null, sqlExecutionContext)), input, BoundExpression.CONSTANT);
+                assertFlags(binder, "parameter key", rewriter.substituteColumn(unreachableElse, 20,
+                        binder.bind(compiler.parseExpression(":p"), input, null, sqlExecutionContext)), input, parameter);
+                final BoundExpression unmatchable = binder.bind(compiler.parseExpression("CASE b WHEN 1000 THEN i ELSE 1 END"),
+                        input, null, sqlExecutionContext);
+                assertFlags(binder, "random unmatchable branch", rewriter.substituteColumn(unmatchable, 21,
+                        binder.bind(compiler.parseExpression("rnd_int()"), input, null, sqlExecutionContext)), input, 0);
+                assertFlags(binder, "constant key over an unmatchable branch", rewriter.substituteColumn(unmatchable, 22,
+                        binder.bind(compiler.parseExpression("3::BYTE"), input, null, sqlExecutionContext)), input, BoundExpression.CONSTANT);
+            }
+        });
+    }
+
+    @Test
+    public void testWindowCallTakesNoFlagFromArguments() throws Exception {
+        // the window function stores its value for each row of its window, so the outer call reads the same value on
+        // every read whatever its argument: a random, non-deterministic or serial argument gives the window call none of
+        // those flags, as the window function built reports none, and the argument records its own requirements;
+        // plan paranoia checks the binding against the function built
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x, (x % 2)::STRING s, timestamp_sequence('2024-01-01', 1_000_000) ts FROM long_sequence(4)) TIMESTAMP(ts)");
+            assertQuery("""
+                    SELECT x,
+                        count(rnd_int(1, 10, 0)) OVER () random,
+                        sum(x + (now() - now())) OVER (ORDER BY ts) non_deterministic,
+                        count(s::SYMBOL) OVER (PARTITION BY s) serial,
+                        first_value(s::SYMBOL::INT) OVER (ORDER BY ts) serial_value
+                    FROM t""")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x\trandom\tnon_deterministic\tserial\tserial_value
+                            1\t4\t1.0\t2\t1
+                            2\t4\t3.0\t2\t1
+                            3\t4\t6.0\t2\t1
+                            4\t4\t10.0\t2\t1
+                            """);
+        });
+    }
+
+    @Test
     public void testStackedArgumentsMatchSqlText() throws Exception {
         assertMemoryLeak(() -> {
             try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
@@ -519,6 +680,13 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
             }
             default -> {
             }
+        }
+    }
+
+    private static void assertFlags(FunctionBindingHarness binder, String text, BoundExpression expression, OutputSchema input, int flags) throws SqlException {
+        Assert.assertEquals(text, flags, expression.getFunctionFlags() & FLAGS);
+        try (Function function = binder.instantiate(expression, input, sqlExecutionContext)) {
+            Assert.assertEquals(text, flags, BoundExpression.functionFlags(function) & FLAGS);
         }
     }
 

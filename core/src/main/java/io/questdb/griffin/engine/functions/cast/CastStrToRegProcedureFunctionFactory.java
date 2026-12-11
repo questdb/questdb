@@ -31,6 +31,7 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.IntConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class CastStrToRegProcedureFunctionFactory implements FunctionFactory {
@@ -52,6 +53,11 @@ public class CastStrToRegProcedureFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean isArgumentIgnoring() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,
@@ -59,6 +65,7 @@ public class CastStrToRegProcedureFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) {
+        Misc.freeObjList(args);
         return REG_PROC_CONST;
     }
 }

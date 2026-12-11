@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin.engine.functions.conditional;
 
+import io.questdb.PropertyKey;
 import io.questdb.std.DoubleList;
 import io.questdb.std.Numbers;
 import io.questdb.std.Rnd;
@@ -433,6 +434,87 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                         true\tXBHYSBQYMI\tSVTNPIW\tFKPEV\tHELLO
                         false\tFNWG\tDGGI\tDVRVNGS\tHELLO2
                         """);
+    }
+
+    @Test
+    public void testBooleanIgnoredElseDecidesNoFlag() throws Exception {
+        // WHEN true and WHEN false leave the ELSE nothing to match: the CASE is as constant as its key and other
+        // branches, and neither random nor serial for an ELSE that is, on either planner
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x::INT i, x % 2 = 0 bo, ('s' || x) s FROM long_sequence(3))");
+            for (String isLegacy : new String[]{"false", "true"}) {
+                setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, isLegacy);
+                bindVariableService.clear();
+                bindVariableService.setBoolean("b", true);
+                assertQuery("SELECT CASE :b WHEN true THEN 1 WHEN false THEN 2 ELSE i END k FROM t")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("k\n1\n1\n1\n");
+                bindVariableService.setBoolean("b", false);
+                assertQuery("SELECT CASE :b WHEN false THEN 2 WHEN true THEN 1 ELSE i END k FROM t")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("k\n2\n2\n2\n");
+                assertQuery("SELECT CASE bo WHEN true THEN 'a'::SYMBOL WHEN false THEN 'b'::SYMBOL ELSE s::SYMBOL END k FROM t")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("k\nb\na\nb\n");
+                assertQuery("SELECT CASE bo WHEN true THEN 1 WHEN false THEN 2 ELSE rnd_int() END k FROM t")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("k\n2\n1\n2\n");
+                assertQuery("SELECT CASE true WHEN true THEN 1 WHEN false THEN i ELSE rnd_int() END k FROM t")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("k\n1\n1\n1\n");
+            }
+        });
+    }
+
+    @Test
+    public void testUnmatchableWhenDecidesNoFlag() throws Exception {
+        // a WHEN constant that no key value equals leaves its branch nothing to match: the CASE is as constant as its
+        // key and other branches, and neither random nor serial for a branch that is, on either planner
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t AS (
+                        SELECT x::INT i, x::BYTE b, x::SHORT sh, x l, x % 2 = 0 bo, ('s' || x) s,
+                            (x * 1_000)::DATE d, (x * 1_000_000)::TIMESTAMP ts
+                        FROM long_sequence(3)
+                    )""");
+            final String[] unmatchable = {
+                    "CASE b WHEN 1000 THEN %s ELSE 7 END",
+                    "CASE b WHEN -129 THEN %s ELSE 7 END",
+                    "CASE b WHEN NULL THEN %s ELSE 7 END",
+                    "CASE b WHEN NULL::STRING THEN %s ELSE 7 END",
+                    "CASE b WHEN NULL::VARCHAR THEN %s ELSE 7 END",
+                    "CASE sh WHEN 100_000 THEN %s ELSE 7 END",
+                    "CASE sh WHEN NULL THEN %s ELSE 7 END",
+                    "CASE sh WHEN -40_000 THEN %s ELSE 7 END",
+                    "CASE i WHEN 3_000_000_000L THEN %s ELSE 7 END",
+                    "CASE i WHEN -2_147_483_648L THEN %s ELSE 7 END",
+                    "CASE bo WHEN NULL THEN %s ELSE 7 END",
+                    "CASE d WHEN '1970-01-01T00:00:01.000001Z'::TIMESTAMP THEN %s ELSE 7 END",
+                    "CASE ts WHEN '1970-01-01T00:00:01.000000001Z'::TIMESTAMP_NS THEN %s ELSE 7 END",
+                    "CASE 1::BYTE WHEN 1000 THEN %s ELSE 7 END",
+                    "CASE true WHEN NULL THEN %s ELSE 7 END",
+                    "CASE i WHEN 3_000_000_000L THEN %s WHEN 2 THEN 8 ELSE 7 END",
+                    "CASE b WHEN 1000 THEN %s WHEN NULL THEN %<s WHEN 2 THEN 8 ELSE 7 END"
+            };
+            final String[] branches = {"i", "rnd_int()", "s::SYMBOL::INT", "l + i"};
+            for (String isLegacy : new String[]{"false", "true"}) {
+                setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, isLegacy);
+                for (String sql : unmatchable) {
+                    final boolean isTwoBranched = sql.contains("WHEN 2 THEN 8");
+                    for (String branch : branches) {
+                        assertQuery("SELECT " + String.format(sql, branch) + " k FROM t")
+                                .noLeakCheck()
+                                .expectSize()
+                                .returns(isTwoBranched ? "k\n7\n8\n7\n" : "k\n7\n7\n7\n");
+                    }
+                }
+            }
+        });
     }
 
     @Test

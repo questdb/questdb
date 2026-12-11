@@ -76,6 +76,7 @@ import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.TypeExpression;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.std.BitSet;
 import io.questdb.std.Chars;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
@@ -112,6 +113,8 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     private final BindContext ctx;
     private final Decimal128 decimal128 = new Decimal128();
     private final Decimal256 decimal256 = new Decimal256();
+    // the arguments the function of the call being bound discards, see FunctionFactory.markDiscardedArguments()
+    private final BitSet discardedArguments = new BitSet(BitSet.BITS_PER_WORD);
     private final ObjList<BoundExpression> expressionStack = new ObjList<>();
     /**
      * The column references of the expressions folds drop, each as {@code columnId << 32 | position}: the query
@@ -736,10 +739,17 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                 | (factory.supportsParallelism() ? 0 : BoundExpression.NO_PARALLELISM);
     }
 
-    private static int computeScalarConstness(FunctionFactory factory, ObjList<BoundExpression> arguments) {
+    /**
+     * The constness of a scalar call, which follows from the arguments its function reads as its factory declares:
+     * the arguments in {@code discarded}, when not null, decide nothing.
+     */
+    private static int computeScalarConstness(FunctionFactory factory, ObjList<BoundExpression> arguments, @Nullable BitSet discarded) {
         boolean isAllConstant = true;
         boolean isAllFixed = true;
         for (int i = 0, n = arguments.size(); i < n; i++) {
+            if (discarded != null && discarded.get(i)) {
+                continue;
+            }
             final int argFlags = arguments.getQuick(i).getFunctionFlags();
             isAllConstant &= (argFlags & BoundExpression.CONSTANT) != 0;
             isAllFixed &= (argFlags & (BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT)) != 0;
@@ -747,7 +757,17 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         return factory.getConstness(arguments).flagsOf(isAllConstant, isAllFixed);
     }
 
-    private static int computeScalarFlags(FunctionFactory factory, int resultType, int constnessFlags, ObjList<BoundExpression> arguments) {
+    /**
+     * The flags of a scalar call: those its factory declares, the constness, and the flags of the arguments its function
+     * reads, none when the factory ignores its arguments and none of the arguments in {@code discarded}, when not null.
+     */
+    private static int computeScalarFlags(
+            FunctionFactory factory,
+            int resultType,
+            int constnessFlags,
+            ObjList<BoundExpression> arguments,
+            @Nullable BitSet discarded
+    ) {
         boolean isNonDeterministic = factory.isNonDeterministic();
         boolean isRandom = factory.isRandom();
         boolean isStable = factory.isStableWithinExecution();
@@ -755,6 +775,9 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         boolean supportsParallelism = factory.supportsParallelism() && !ColumnType.isSymbol(resultType);
         if (!factory.isArgumentIgnoring()) {
             for (int i = 0, n = arguments.size(); i < n; i++) {
+                if (discarded != null && discarded.get(i)) {
+                    continue;
+                }
                 final int argFlags = arguments.getQuick(i).getFunctionFlags();
                 isNonDeterministic |= (argFlags & BoundExpression.NON_DETERMINISTIC) != 0;
                 isRandom |= (argFlags & BoundExpression.RANDOM) != 0;
@@ -771,6 +794,14 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                 | (supportsParallelism ? 0 : BoundExpression.NO_PARALLELISM);
     }
 
+    /**
+     * The flags of a window call: those its factory declares, the flags of its window, and stability within an
+     * execution while every argument has it. The call takes no other flag from its arguments, as the window function
+     * built reports none: the function stores its value for each row of its window, so every read of the call returns
+     * that value whatever an argument is, a random or non-deterministic one included, and the window factory alone reads
+     * the arguments. Each argument records its own requirements where it binds, and a planner choice that must not
+     * merge or repeat a volatile call reads the argument tree, see {@link io.questdb.griffin.plan.logical.LogicalPlans#isVolatile}.
+     */
     private static int computeWindowFlags(FunctionFactory factory, int winFlags, WindowContext windowContext, ObjList<BoundExpression> arguments) {
         boolean isStable = factory.isStableWithinExecution();
         for (int i = 0, n = arguments.size(); i < n; i++) {
@@ -1299,7 +1330,8 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             resolver.recordRequirementsBound(overload, position, name, (flags & BoundExpression.NON_DETERMINISTIC) != 0, executionContext);
             expression = describeCall(overload, name, type, flags, position);
         } else {
-            final int constnessFlags = computeScalarConstness(factory, arguments);
+            final BitSet discarded = factory.markDiscardedArguments(arguments, discardedArguments) ? discardedArguments : null;
+            final int constnessFlags = computeScalarConstness(factory, arguments, discarded);
             final boolean isPreChecked = (constnessFlags & BoundExpression.CONSTANT) == 0;
             if (isPreChecked) {
                 resolver.checkRequirementsBound(overload, position, name, executionContext);
@@ -1319,7 +1351,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                 );
                 expression = finishSimplifiedCall(overload, name, position, simplified);
             } else {
-                final int flags = computeScalarFlags(factory, type, constnessFlags, arguments);
+                final int flags = computeScalarFlags(factory, type, constnessFlags, arguments, discarded);
                 if ((flags & BoundExpression.CONSTANT) != 0 && isFoldableConstantType(type)) {
                     assert !isPreChecked;
                     try (Function folded = ctx.functionInstantiator.evaluateConstantCall(

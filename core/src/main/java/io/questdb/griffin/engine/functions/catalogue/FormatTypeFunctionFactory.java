@@ -51,6 +51,11 @@ public class FormatTypeFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean isArgumentIgnoring() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         Misc.freeObjList(args);
         return StrConstant.NULL;

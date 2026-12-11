@@ -50,6 +50,11 @@ public class UserByIdCatalogueFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean isArgumentIgnoring() {
+        return true;
+    }
+
+    @Override
     public boolean isRuntimeConstant() {
         return true;
     }
