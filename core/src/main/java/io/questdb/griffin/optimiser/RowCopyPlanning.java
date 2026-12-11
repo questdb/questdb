@@ -298,7 +298,7 @@ final class RowCopyPlanning {
         if (!PlanToFactoryRules.isSlaveMaterializable(join, step) || PlanToFactoryRules.copyRejectedColumn(step.getInput()) >= 0) {
             return false;
         }
-        final boolean isParallelGroupByEnabled = context.getExecutionContext().isParallelGroupByEnabled();
+        final boolean isParallelGroupByEnabled = context.isParallelGroupByEnabled();
         final ObjList<JoinInput> steps = ((JoinPlan) step.getInput()).getOrderedInputs();
         for (int i = 0, n = steps.size(); i < n; i++) {
             if (!LogicalPlans.isStableJoinStep(steps.getQuick(i), isParallelGroupByEnabled, null)) {

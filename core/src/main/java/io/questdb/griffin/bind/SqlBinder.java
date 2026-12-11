@@ -1242,7 +1242,10 @@ public final class SqlBinder implements Mutable {
         final ObjList<QueryColumn> columns = model.getColumns();
         for (int i = from, n = columns.size(); i < n; i++) {
             if (isParsedLiteralName(model, i)) {
-                overrides.aliasSet.remove(overrides.names.getQuick(i));
+                final CharSequence oldAlias = overrides.aliases.getQuick(i);
+                if (oldAlias != null) {
+                    overrides.aliasSet.remove(oldAlias);
+                }
             }
         }
         parsedAliasSequences.clear();
@@ -1254,7 +1257,7 @@ public final class SqlBinder implements Mutable {
                         configuration.getColumnAliasGeneratedMaxSize(), false)
                         : SqlUtil.createColumnAlias(ctx.characterStore, GenericLexer.unquote(token),
                         Chars.indexOfLastUnquoted(token, '.'), overrides.aliasSet, parsedAliasSequences, false);
-                overrides.names.setQuick(i, alias);
+                overrides.aliases.setQuick(i, alias);
                 overrides.aliasSet.add(alias);
             }
         }
@@ -1815,10 +1818,13 @@ public final class SqlBinder implements Mutable {
                     && ctx.selectAliases(model).excludes(ast.token)) {
                 if (overrides == null) {
                     overrides = ctx.selectOverrides(model);
-                    overrides.ensureNames(model);
+                    overrides.ensureAliases(model);
                 }
-                overrides.aliasSet.remove(overrides.names.getQuick(i));
-                overrides.names.setQuick(i, ast.token);
+                final CharSequence oldAlias = overrides.aliases.getQuick(i);
+                if (oldAlias != null) {
+                    overrides.aliasSet.remove(oldAlias);
+                }
+                overrides.aliases.setQuick(i, ast.token);
                 overrides.aliasSet.add(ast.token);
                 renameParsedLiterals(model, overrides, i + 1);
             }

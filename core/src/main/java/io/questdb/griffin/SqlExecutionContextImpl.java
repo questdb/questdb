@@ -543,17 +543,17 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
 
     @Override
     public boolean isParallelFilterEnabled() {
-        return parallelFilterEnabled && sharedQueryWorkerCount > 0;
+        return parallelFilterEnabled;
     }
 
     @Override
     public boolean isParallelGroupByEnabled() {
-        return parallelGroupByEnabled && sharedQueryWorkerCount > 0;
+        return parallelGroupByEnabled;
     }
 
     @Override
     public boolean isParallelHashJoinGroupByEnabled() {
-        return parallelHashJoinGroupByEnabled && isParallelGroupByEnabled();
+        return parallelHashJoinGroupByEnabled && isParallelGroupByEnabled() && sharedQueryWorkerCount > 0;
     }
 
     @Override
@@ -568,17 +568,17 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
 
     @Override
     public boolean isParallelTopKEnabled() {
-        return parallelTopKEnabled && sharedQueryWorkerCount > 0;
+        return parallelTopKEnabled;
     }
 
     @Override
     public boolean isParallelHorizonJoinEnabled() {
-        return parallelHorizonJoinEnabled && sharedQueryWorkerCount > 0;
+        return parallelHorizonJoinEnabled;
     }
 
     @Override
     public boolean isParallelWindowJoinEnabled() {
-        return parallelWindowJoinEnabled && sharedQueryWorkerCount > 0;
+        return parallelWindowJoinEnabled;
     }
 
     @Override

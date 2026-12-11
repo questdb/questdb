@@ -195,7 +195,11 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
         }
         nonDeterministicCalls.rejectExternalSource(subqueryRoot, position, executionContext);
         final Subquery subquery = planNodePools.subqueries.next().of(subqueryRoot, subqueryDepth,
-                LogicalPlans.isResultStable(subqueryRoot, executionContext.isParallelGroupByEnabled(), null));
+                LogicalPlans.isResultStable(
+                        subqueryRoot,
+                        executionContext.isParallelGroupByEnabled() && executionContext.getSharedQueryWorkerCount() > 0,
+                        null
+                ));
         subqueries.add(subquery);
         return subquery;
     }

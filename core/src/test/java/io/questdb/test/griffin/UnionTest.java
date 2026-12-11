@@ -38,7 +38,9 @@ import io.questdb.griffin.plan.logical.SetOperationCasts;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -3080,6 +3082,99 @@ public class UnionTest extends AbstractCairoTest {
                 Misc.free(col);
             }
         });
+    }
+
+    @Test
+    public void testImplicitCastConstantFoldingMatchesRuntimeCast() throws Exception {
+        assertMemoryLeak(() -> {
+            final IntList types = buildRepresentativeCastTypes();
+            final StringSink constSink = new StringSink();
+            final StringSink runtimeSink = new StringSink();
+            int pairsChecked = 0;
+
+            for (int i = 0, n = types.size(); i < n; i++) {
+                final int fromType = types.getQuick(i);
+                if (fromType == ColumnType.VARCHAR_SLICE) {
+                    continue;
+                }
+                for (int j = 0; j < n; j++) {
+                    final int toType = types.getQuick(j);
+                    if (fromType == toType
+                            || (ColumnType.isArray(toType) && ColumnType.decodeWeakArrayDimensionality(toType) == -1)
+                            || !FunctionResolver.hasImplicitCast(fromType, toType)) {
+                        continue;
+                    }
+                    final String[] literals = implicitCastSampleLiterals(fromType, toType);
+                    final String fromSqlType = ColumnType.nameOf(fromType);
+                    final String toSqlType = ColumnType.nameOf(toType);
+                    final String table = "ic_parity_" + pairsChecked;
+                    execute("CREATE TABLE " + table + " (v " + fromSqlType + ")");
+                    for (String lit : literals) {
+                        execute("TRUNCATE TABLE " + table);
+                        execute("INSERT INTO " + table + " VALUES (" + lit + ")");
+
+                        printSql("SELECT CAST(" + lit + " AS " + toSqlType + ") v", constSink);
+                        printSql("SELECT CAST(v AS " + toSqlType + ") v FROM " + table, runtimeSink);
+                        TestUtils.assertEquals(
+                                "constant vs runtime cast parity for " + fromSqlType + " (" + lit + ") -> " + toSqlType,
+                                runtimeSink,
+                                constSink
+                        );
+                    }
+                    pairsChecked++;
+                }
+            }
+            Assert.assertTrue("expected broad implicit-cast pair coverage, checked=" + pairsChecked, pairsChecked >= 100);
+        });
+    }
+
+    private static String[] implicitCastSampleLiterals(int fromType, int toType) {
+        final short fromTag = ColumnType.tagOf(fromType);
+        final short toTag = ColumnType.tagOf(toType);
+        return switch (fromTag) {
+            case ColumnType.STRING, ColumnType.SYMBOL, ColumnType.VARCHAR -> {
+                final String suffix = fromTag == ColumnType.STRING ? "" : "::" + ColumnType.nameOf(fromType);
+                final String sample = switch (toTag) {
+                    case ColumnType.UUID -> "'11111111-1111-1111-1111-111111111111'";
+                    case ColumnType.TIMESTAMP -> toType == ColumnType.TIMESTAMP_NANO
+                            ? "'2024-01-02T03:04:05.123456789Z'"
+                            : "'2024-01-02T03:04:05.123456Z'";
+                    case ColumnType.ARRAY -> ColumnType.decodeArrayDimensionality(toType) == 2
+                            ? "'{{1.5, 2.5}, {3.5, 4.5}}'"
+                            : "'{1.5, 2.5}'";
+                    case ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT, ColumnType.GEOLONG ->
+                            "'sp052w92p1p8'";
+                    default -> ColumnType.isDecimal(toType) ? "'1.5'" : "'abc'";
+                };
+                yield new String[]{sample + suffix, "NULL::" + ColumnType.nameOf(fromType)};
+            }
+            case ColumnType.UUID -> new String[]{"'11111111-1111-1111-1111-111111111111'::UUID", "NULL::UUID"};
+            case ColumnType.IPv4 ->
+                // Pre-existing CastIPv4ToStr/Varchar constant bug maps NULL::IPv4 to '0.0.0.0' while
+                // runtime returns NULL; cover non-null parity here.
+                    new String[]{"'1.2.3.4'::IPv4"};
+            case ColumnType.CHAR -> new String[]{"'5'::CHAR", "NULL::CHAR"};
+            case ColumnType.GEOBYTE -> new String[]{"#s", "NULL::" + ColumnType.nameOf(fromType)};
+            case ColumnType.GEOSHORT -> new String[]{"#sp", "NULL::" + ColumnType.nameOf(fromType)};
+            case ColumnType.GEOINT -> new String[]{"#sp05", "NULL::" + ColumnType.nameOf(fromType)};
+            case ColumnType.GEOLONG -> new String[]{"#sp052w92", "NULL::" + ColumnType.nameOf(fromType)};
+            case ColumnType.BYTE -> new String[]{"5::BYTE", "(-5)::BYTE"};
+            case ColumnType.SHORT -> new String[]{"5::SHORT", "(-5)::SHORT"};
+            case ColumnType.INT -> new String[]{"5", "-5", "NULL::INT"};
+            case ColumnType.LONG -> new String[]{"5L", "-5L", "NULL::LONG"};
+            case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32,
+                 ColumnType.DECIMAL64, ColumnType.DECIMAL128, ColumnType.DECIMAL256 -> {
+                final String fromSql = ColumnType.nameOf(fromType);
+                final int scale = Math.min(ColumnType.getDecimalScale(fromType), ColumnType.getDecimalScale(toType));
+                final String val = scale == 0 ? "5m" : "1.5m";
+                yield new String[]{
+                        val + "::" + fromSql,
+                        "(-" + val + ")::" + fromSql,
+                        "NULL::" + fromSql
+                };
+            }
+            default -> throw new AssertionError("missing sample literal for " + ColumnType.nameOf(fromType));
+        };
     }
 
     @Test

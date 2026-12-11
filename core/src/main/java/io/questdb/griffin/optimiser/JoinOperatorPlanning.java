@@ -421,7 +421,7 @@ final class JoinOperatorPlanning implements Mutable {
      * time frames its workers read.
      */
     boolean isParallelHorizon(HorizonJoinPlan horizon, boolean hasParallelFunctions, boolean isRandomAccessMaster) {
-        if (!context.getExecutionContext().isParallelHorizonJoinEnabled() || !hasParallelFunctions
+        if (!context.isParallelHorizonJoinEnabled() || !hasParallelFunctions
                 || horizon.getConsumer() != HorizonJoinPlan.Consumer.AGGREGATE && isRandomAccessMaster && !PlanToFactoryRules.isHorizonWithinSlotCap(horizon)) {
             return false;
         }
@@ -760,7 +760,6 @@ final class JoinOperatorPlanning implements Mutable {
         for (int i = 0, n = windowJoin.getSteps().size(); i < n; i++) {
             OperatorPlanning.validateConsumedTimestamp(windowJoin.getSteps().getQuick(i).getSlave());
         }
-        final SqlExecutionContext executionContext = context.getExecutionContext();
         final int masterTimestampIndex = OperatorPlanning.timestampIndex(master);
         final boolean isPageFrameMaster = OperatorPlanning.isPageFrameSource(master);
         for (int i = 0, n = windowJoin.getSteps().size(); i < n; i++) {
@@ -773,7 +772,7 @@ final class JoinOperatorPlanning implements Mutable {
             }
             final boolean hasPageFrames = isPageFrameMaster && windowJoin.getNullExtension(i) == WindowJoinStep.NullExtension.NULL_PADDING;
             final boolean isFilterStolen = i == 0 && !isPageFrameMaster && OperatorPlanning.isStolenFilter(master, OperatorPlanning.FilterConsumer.WINDOW_JOIN);
-            final boolean isParallel = executionContext.isParallelWindowJoinEnabled() && (hasPageFrames || isFilterStolen)
+            final boolean isParallel = context.isParallelWindowJoinEnabled() && (hasPageFrames || isFilterStolen)
                     && isParallelWindowJoinStep(step);
             if (!isParallel && !OperatorPlanning.isKnownYes(PhysicalProperties.supportsTimeFrameCursor(step.getSlave()))) {
                 final ScanPlan expiring = step.isTableSource() ? LogicalPlans.expiringScan(step.getSlave()) : null;

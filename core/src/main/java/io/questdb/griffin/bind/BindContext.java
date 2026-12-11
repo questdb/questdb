@@ -735,7 +735,7 @@ final class BindContext implements Mutable {
             return model.getAliasToColumnMap();
         }
         final SelectOverrides overrides = selectOverrides.get(model);
-        return overrides != null && overrides.names.size() > 0 ? overrides.aliasSet : model.getAliasToColumnMap();
+        return overrides != null && overrides.aliases.size() > 0 ? overrides.aliasSet : model.getAliasToColumnMap();
     }
 
     /**
@@ -745,8 +745,8 @@ final class BindContext implements Mutable {
     CharSequence selectAlias(QueryModel model, int index) {
         if (selectOverrideCount > 0) {
             final SelectOverrides overrides = selectOverrides.get(model);
-            if (overrides != null && overrides.names.size() > 0) {
-                return overrides.names.getQuick(index);
+            if (overrides != null && overrides.aliases.size() > 0) {
+                return overrides.aliases.getQuick(index);
             }
         }
         return model.getColumns().getQuick(index).getAlias();
@@ -769,11 +769,8 @@ final class BindContext implements Mutable {
      * {@link QueryColumn#getName()}.
      */
     CharSequence selectName(QueryModel model, int index) {
-        if (selectOverrideCount == 0) {
-            return model.getColumns().getQuick(index).getName();
-        }
-        final SelectOverrides overrides = selectOverrides.get(model);
-        return overrides != null && overrides.names.size() > 0 ? overrides.names.getQuick(index) : model.getColumns().getQuick(index).getName();
+        final CharSequence alias = selectAlias(model, index);
+        return alias != null ? alias : model.getColumns().getQuick(index).getAst().token;
     }
 
     SelectOverrides selectOverrides(QueryModel model) {
@@ -1042,33 +1039,24 @@ final class BindContext implements Mutable {
 
     static final class SelectOverrides implements Mutable {
         final LowerCaseCharSequenceHashSet aliasSet = new LowerCaseCharSequenceHashSet();
+        final ObjList<CharSequence> aliases = new ObjList<>();
         final ObjList<ExpressionNode> asts = new ObjList<>();
-        final ObjList<CharSequence> names = new ObjList<>();
 
         @Override
         public void clear() {
             aliasSet.clear();
+            aliases.clear();
             asts.clear();
-            names.clear();
         }
 
-        void ensureAsts(QueryModel model) {
-            if (asts.size() == 0) {
+        void ensureAliases(QueryModel model) {
+            if (aliases.size() == 0) {
                 final ObjList<QueryColumn> columns = model.getColumns();
                 for (int i = 0, n = columns.size(); i < n; i++) {
-                    asts.add(columns.getQuick(i).getAst());
-                }
-            }
-        }
-
-        void ensureNames(QueryModel model) {
-            if (names.size() == 0) {
-                final ObjList<QueryColumn> columns = model.getColumns();
-                for (int i = 0, n = columns.size(); i < n; i++) {
-                    final QueryColumn column = columns.getQuick(i);
-                    names.add(column.getName());
-                    if (column.getAlias() != null) {
-                        aliasSet.add(column.getAlias());
+                    final CharSequence alias = columns.getQuick(i).getAlias();
+                    aliases.add(alias);
+                    if (alias != null) {
+                        aliasSet.add(alias);
                     }
                 }
                 final LowerCaseCharSequenceObjHashMap<QueryColumn> map = model.getAliasToColumnMap();
@@ -1077,6 +1065,15 @@ final class BindContext implements Mutable {
                     if (key != null) {
                         aliasSet.add(key);
                     }
+                }
+            }
+        }
+
+        void ensureAsts(QueryModel model) {
+            if (asts.size() == 0) {
+                final ObjList<QueryColumn> columns = model.getColumns();
+                for (int i = 0, n = columns.size(); i < n; i++) {
+                    asts.add(columns.getQuick(i).getAst());
                 }
             }
         }

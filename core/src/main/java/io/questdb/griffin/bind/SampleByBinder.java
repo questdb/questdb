@@ -29,15 +29,13 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.griffin.CharacterStoreEntry;
-import io.questdb.griffin.DecimalUtil;
+import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.SqlParser;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.SubsampleValidator;
-import io.questdb.griffin.engine.functions.cast.CastStrToGeoHashFunctionFactory;
-import io.questdb.griffin.engine.functions.cast.CastVarcharToGeoHashFunctionFactory;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.griffin.engine.groupby.TimestampSamplerFactory;
 import io.questdb.griffin.model.ExpressionNode;
@@ -74,8 +72,6 @@ import io.questdb.std.Uuid;
 import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.datetime.DateLocaleFactory;
 import io.questdb.std.datetime.millitime.Dates;
-import io.questdb.std.str.StringSink;
-import io.questdb.std.str.Utf8String;
 
 import static io.questdb.griffin.bind.BindContext.*;
 
@@ -88,7 +84,6 @@ final class SampleByBinder {
     private final CairoConfiguration configuration;
     private final BindContext ctx;
     private final Long256Impl fillLong256 = new Long256Impl();
-    private final StringSink fillSink = new StringSink();
     private final Uuid fillUuid = new Uuid();
     private final WindowBinder windowBinder;
 
@@ -339,15 +334,28 @@ final class SampleByBinder {
         if (!GroupByUtils.isFillConversionRequired(fillType, targetType)) {
             return value;
         }
-        if (ColumnType.isArray(targetType)) {
-            if (fillType != ColumnType.STRING && fillType != ColumnType.SYMBOL) {
-                throw fillTypeMismatch(fillPosition, fillType, targetType);
+        if (FunctionResolver.hasImplicitCast(fillType, targetType)) {
+            try {
+                if (ColumnType.tagOf(targetType) == ColumnType.UUID) {
+                    validateUuidFill((ConstantExpression) value, fillType);
+                }
+                return ctx.functionBinder.bindCall(
+                        "cast",
+                        fillPosition,
+                        value,
+                        ctx.planNodes.types.next().of(targetType, fillPosition),
+                        ctx.emptySchema,
+                        executionContext
+                );
+            } catch (ImplicitCastException e) {
+                throw SqlException.$(fillPosition, e.getFlyweightMessage());
             }
-            return ctx.functionBinder.bindCall("cast", value.getPosition(), value,
-                    ctx.planNodes.types.next().of(targetType, value.getPosition()), ctx.emptySchema, executionContext);
+        }
+        if (ColumnType.isVarcharOrString(targetType) || ColumnType.isSymbol(targetType)) {
+            return value;
         }
         assert value instanceof ConstantExpression : "expected folded constant fill expression: " + value;
-        return foldFillConstant((ConstantExpression) value, fillType, targetType, fillPosition, executionContext);
+        return foldFillConstant((ConstantExpression) value, fillType, targetType, fillPosition);
     }
 
     private BoundExpression bindFillValue(ExpressionNode expression, SqlExecutionContext executionContext) throws SqlException {
@@ -455,8 +463,7 @@ final class SampleByBinder {
             ConstantExpression constant,
             int fillType,
             int targetType,
-            int fillPosition,
-            SqlExecutionContext executionContext
+            int fillPosition
     ) throws SqlException {
         final int pos = constant.getPosition();
         final short fromTag = ColumnType.tagOf(fillType);
@@ -466,90 +473,7 @@ final class SampleByBinder {
         final boolean isDouble = fromTag == ColumnType.DOUBLE;
         final boolean isString = fromTag == ColumnType.STRING || fromTag == ColumnType.VARCHAR;
         try {
-            if (ColumnType.isDecimal(targetType)) {
-                final ConstantExpression folded = DecimalUtil.castConstant(
-                        constant, targetType, fillPosition, executionContext.getDecimal256(), ctx.planNodes.constants.next(), pos
-                );
-                if (folded == null) {
-                    throw fillTypeMismatch(fillPosition, fillType, targetType);
-                }
-                return folded;
-            }
             return switch (toTag) {
-                case ColumnType.UUID -> {
-                    if (fromTag == ColumnType.VARCHAR) {
-                        SqlUtil.implicitCastStrAsUuid(constant.getVarcharValue(), fillUuid);
-                    } else {
-                        assert fromTag == ColumnType.STRING : ColumnType.nameOf(fillType);
-                        SqlUtil.implicitCastStrAsUuid(constant.getStrValue(), fillUuid);
-                    }
-                    yield ctx.planNodes.constants.next().ofUuid(fillUuid.getLo(), fillUuid.getHi(), pos);
-                }
-                case ColumnType.STRING, ColumnType.VARCHAR, ColumnType.SYMBOL -> {
-                    if (fromTag == ColumnType.UUID && toTag != ColumnType.SYMBOL) {
-                        if (constant.isNull()) {
-                            yield toTag == ColumnType.STRING
-                                    ? ctx.planNodes.constants.next().ofString(null, pos)
-                                    : ctx.planNodes.constants.next().ofVarchar(null, pos);
-                        }
-                        fillUuid.of(constant.getLong128Lo(), constant.getLong128Hi());
-                        fillSink.clear();
-                        fillUuid.toSink(fillSink);
-                        yield toTag == ColumnType.STRING
-                                ? ctx.planNodes.constants.next().ofString(fillSink.toString(), pos)
-                                : ctx.planNodes.constants.next().ofVarchar(new Utf8String(fillSink), pos);
-                    }
-                    if (fromTag == ColumnType.IPv4 && toTag != ColumnType.SYMBOL) {
-                        if (constant.isNull()) {
-                            yield toTag == ColumnType.STRING
-                                    ? ctx.planNodes.constants.next().ofString(null, pos)
-                                    : ctx.planNodes.constants.next().ofVarchar(null, pos);
-                        }
-                        fillSink.clear();
-                        Numbers.intToIPv4Sink(fillSink, constant.getIntValue());
-                        yield toTag == ColumnType.STRING
-                                ? ctx.planNodes.constants.next().ofString(fillSink.toString(), pos)
-                                : ctx.planNodes.constants.next().ofVarchar(new Utf8String(fillSink), pos);
-                    }
-                    if (fromTag == ColumnType.CHAR && toTag == ColumnType.SYMBOL) {
-                        final CharSequence text = constant.getStr();
-                        yield ctx.planNodes.constants.next().ofSymbol(text == null ? null : text.toString(), pos);
-                    }
-                    yield constant;
-                }
-                case ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT, ColumnType.GEOLONG -> {
-                    final int toBits = ColumnType.getGeoHashBits(targetType);
-                    if (fromTag == ColumnType.STRING || fromTag == ColumnType.SYMBOL) {
-                        yield ctx.planNodes.constants.next().ofGeoHash(
-                                CastStrToGeoHashFunctionFactory.parseGeoHash(constant.getStr(), fillPosition, toBits),
-                                targetType,
-                                pos
-                        );
-                    }
-                    if (fromTag == ColumnType.VARCHAR) {
-                        yield ctx.planNodes.constants.next().ofGeoHash(
-                                CastVarcharToGeoHashFunctionFactory.parseGeoHash(constant.getUtf8(), fillPosition, toBits),
-                                targetType,
-                                pos
-                        );
-                    }
-                    if (fromTag == ColumnType.CHAR && toTag == ColumnType.GEOBYTE) {
-                        yield ctx.planNodes.constants.next().ofGeoHash(
-                                SqlUtil.implicitCastCharAsGeoHash(constant.getChar(), targetType),
-                                targetType,
-                                pos
-                        );
-                    }
-                    if (ColumnType.isGeoHash(fillType)) {
-                        final int fromBits = ColumnType.getGeoHashBits(fillType);
-                        if (toBits < fromBits) {
-                            yield constant.isNull()
-                                    ? ctx.planNodes.constants.next().ofNullOfType(targetType, pos)
-                                    : ctx.planNodes.constants.next().ofGeoHash(constant.getLongValue() >> (fromBits - toBits), targetType, pos);
-                        }
-                    }
-                    throw fillTypeMismatch(fillPosition, fillType, targetType);
-                }
                 case ColumnType.BYTE -> ctx.planNodes.constants.next().ofByte(isText ? constant.getByte()
                         : isFloat ? SqlUtil.implicitCastFloatAsByte(constant.getFloat())
                           : isDouble ? SqlUtil.implicitCastDoubleAsByte(constant.getDouble())
@@ -590,10 +514,28 @@ final class SampleByBinder {
                     SqlUtil.implicitCastStrAsLong256(str, fillLong256);
                     yield ctx.planNodes.constants.next().ofLong256(fillLong256, pos);
                 }
+                case ColumnType.GEOBYTE -> {
+                    if (fromTag != ColumnType.CHAR) {
+                        throw fillTypeMismatch(fillPosition, fillType, targetType);
+                    }
+                    yield ctx.planNodes.constants.next().ofGeoHash(
+                            SqlUtil.implicitCastCharAsGeoHash(constant.getChar(), targetType),
+                            targetType,
+                            pos
+                    );
+                }
                 default -> throw fillTypeMismatch(fillPosition, fillType, targetType);
             };
         } catch (ImplicitCastException e) {
             throw SqlException.$(fillPosition, e.getFlyweightMessage());
+        }
+    }
+
+    private void validateUuidFill(ConstantExpression constant, int fillType) {
+        if (ColumnType.tagOf(fillType) == ColumnType.VARCHAR) {
+            SqlUtil.implicitCastStrAsUuid(constant.getVarcharValue(), fillUuid);
+        } else {
+            SqlUtil.implicitCastStrAsUuid(constant.getStrValue(), fillUuid);
         }
     }
 

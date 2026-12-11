@@ -606,9 +606,8 @@ final class OperatorPlanning implements Mutable {
      * parallel GROUP BY over grouping sets also needs workers and a bounded number of maps.
      */
     private AggregatePlan.Algorithm aggregateAlgorithm(AggregatePlan aggregate, LogicalPlan base) {
-        final SqlExecutionContext executionContext = context.getExecutionContext();
-        final int workerCount = executionContext.getSharedQueryWorkerCount();
-        if (!executionContext.isParallelGroupByEnabled()
+        final int workerCount = context.getExecutionContext().getSharedQueryWorkerCount();
+        if (!context.isParallelGroupByEnabled()
                 || aggregate.hasGroupingSets() && (workerCount == 0 || aggregate.getGroupingSets().size() > PARALLEL_GROUPING_SETS_MAP_BUDGET / (workerCount + 1))) {
             return AggregatePlan.Algorithm.SERIAL;
         }
@@ -676,7 +675,7 @@ final class OperatorPlanning implements Mutable {
         if (PlanToFactoryRules.isWindowKeepFlag(filter)) {
             return FilterPlan.Algorithm.WINDOW_KEEP_FLAG;
         }
-        return context.getExecutionContext().isParallelFilterEnabled() && isPageFrameInput ? FilterPlan.Algorithm.PARALLEL : FilterPlan.Algorithm.SERIAL;
+        return context.isParallelFilterEnabled() && isPageFrameInput ? FilterPlan.Algorithm.PARALLEL : FilterPlan.Algorithm.SERIAL;
     }
 
     /**
@@ -785,7 +784,7 @@ final class OperatorPlanning implements Mutable {
         final SqlExecutionContext executionContext = context.getExecutionContext();
         final ObjList<BoundExpression> keys = grouping.getGroupingExpressions();
         final ObjList<FunctionExpression> aggregates = grouping.getAggregates();
-        if (!executionContext.isStreamGroupByEnabled() || !LogicalPlans.isResultStable(base, executionContext.isParallelGroupByEnabled(), null)) {
+        if (!executionContext.isStreamGroupByEnabled() || !LogicalPlans.isResultStable(base, context.isParallelGroupByEnabled(), null)) {
             return false;
         }
         for (int i = 0, n = aggregates.size(); i < n; i++) {
@@ -809,8 +808,7 @@ final class OperatorPlanning implements Mutable {
      * another projection, the whole input must be a source of page frames.
      */
     private SortPlan.Algorithm parallelTopK(SortPlan sort) {
-        final SqlExecutionContext executionContext = context.getExecutionContext();
-        if (!executionContext.isParallelTopKEnabled()) {
+        if (!context.isParallelTopKEnabled()) {
             return SortPlan.Algorithm.LIMITED;
         }
         final LogicalPlan base = PlanToFactoryRules.generatedPlan(sort.getChild());
@@ -856,7 +854,7 @@ final class OperatorPlanning implements Mutable {
             joinPlanning.planHorizonAggregate(aggregate, (HorizonJoinPlan) aggregate.getChild());
             return;
         }
-        if (context.getExecutionContext().isParallelHashJoinGroupByEnabled()
+        if (context.isParallelHashJoinGroupByEnabled()
                 && (factory == PlanToFactoryRules.AggregateFactory.GROUP_BY || factory == PlanToFactoryRules.AggregateFactory.COUNT)) {
             final HashJoinAggregation hashJoin = hashJoinPlanning.plan(aggregate);
             if (hashJoin != null) {
@@ -924,7 +922,7 @@ final class OperatorPlanning implements Mutable {
      * {@link #isParallelResidual} decides, recorded on the scan.
      */
     private void planFilter(FilterPlan filter) {
-        final boolean isParallelEnabled = context.getExecutionContext().isParallelFilterEnabled();
+        final boolean isParallelEnabled = context.isParallelFilterEnabled();
         if (!PlanToFactoryRules.isFusedFilter(filter)) {
             filter.setAlgorithm(filterAlgorithm(filter, isKnownYes(PhysicalProperties.supportsPageFrameCursor(filter.getChild()))));
             return;
@@ -1218,7 +1216,7 @@ final class OperatorPlanning implements Mutable {
                 return null;
             }
         }
-        if (!context.getExecutionContext().isParallelGroupByEnabled() || (bucket.getFunctionFlags() & BoundExpression.NO_PARALLELISM) != 0
+        if (!context.isParallelGroupByEnabled() || (bucket.getFunctionFlags() & BoundExpression.NO_PARALLELISM) != 0
                 || !hasParallelFunctions(sample)) {
             return AggregatePlan.Algorithm.SERIAL;
         }

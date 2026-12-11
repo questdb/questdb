@@ -26,7 +26,6 @@ package io.questdb.griffin;
 
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
-import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
@@ -43,7 +42,6 @@ import io.questdb.griffin.engine.functions.constants.Decimal256Constant;
 import io.questdb.griffin.engine.functions.constants.Decimal32Constant;
 import io.questdb.griffin.engine.functions.constants.Decimal64Constant;
 import io.questdb.griffin.engine.functions.constants.Decimal8Constant;
-import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.Decimal;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
@@ -54,7 +52,6 @@ import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.fastdouble.FastFloatParser;
 import io.questdb.std.str.StringSink;
-import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
@@ -142,129 +139,6 @@ public final class DecimalUtil {
             case 0, 1, 2, 3 -> executionContext.getDecimal64();
             case 4 -> executionContext.getDecimal128();
             default -> executionContext.getDecimal256();
-        };
-    }
-
-    /**
-     * Implicitly casts a {@link ConstantExpression} to a target DECIMAL type into {@code out} without constructing
-     * runtime {@link Function}s. Returns {@code out} when supported, or {@code null} when no implicit cast to DECIMAL
-     * exists for the constant's type.
-     */
-    public static @Nullable ConstantExpression castConstant(
-            ConstantExpression source,
-            int targetType,
-            int position,
-            Decimal256 decimal,
-            ConstantExpression out,
-            int outPosition
-    ) {
-        final int fromType = source.getDataType();
-        final short fromTag = ColumnType.tagOf(fromType);
-        final int targetPrecision = ColumnType.getDecimalPrecision(targetType);
-        final int targetScale = ColumnType.getDecimalScale(targetType);
-
-        switch (fromTag) {
-            case ColumnType.STRING, ColumnType.SYMBOL, ColumnType.CHAR -> {
-                final CharSequence cs = source.getStr();
-                if (cs == null) {
-                    return out.ofNullOfType(targetType, outPosition);
-                }
-                try {
-                    decimal.ofString(cs, targetPrecision, targetScale);
-                } catch (NumericException e) {
-                    throw ImplicitCastException.inconvertibleValue(cs, fromType, targetType).position(position);
-                }
-                if (decimal.isNull()) {
-                    return out.ofNullOfType(targetType, outPosition);
-                }
-                return writeDecimalConstant(decimal, targetType, out, outPosition);
-            }
-            case ColumnType.VARCHAR -> {
-                final Utf8Sequence seq = source.getUtf8();
-                if (seq == null) {
-                    return out.ofNullOfType(targetType, outPosition);
-                }
-                try {
-                    decimal.ofString(seq.asAsciiCharSequence(), targetPrecision, targetScale);
-                } catch (NumericException e) {
-                    throw ImplicitCastException.inconvertibleValue(seq, ColumnType.VARCHAR, targetType).position(position);
-                }
-                if (decimal.isNull()) {
-                    return out.ofNullOfType(targetType, outPosition);
-                }
-                return writeDecimalConstant(decimal, targetType, out, outPosition);
-            }
-            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG -> {
-                if (source.isNull()) {
-                    return out.ofNullOfType(targetType, outPosition);
-                }
-                final long value = source.getLong();
-                if (value != 0 && Numbers.getPrecision(value) + targetScale > targetPrecision) {
-                    throw ImplicitCastException.inconvertibleValue(value, fromType, targetType).position(position);
-                }
-                decimal.ofLong(value, 0);
-                if (targetScale != 0 && value != 0) {
-                    decimal.rescale(targetScale);
-                }
-                return writeDecimalConstant(decimal, targetType, out, outPosition);
-            }
-            case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32,
-                 ColumnType.DECIMAL64, ColumnType.DECIMAL128, ColumnType.DECIMAL256 -> {
-                if (source.isNull()) {
-                    return out.ofNullOfType(targetType, outPosition);
-                }
-                final int fromScale = ColumnType.getDecimalScale(fromType);
-                switch (fromTag) {
-                    case ColumnType.DECIMAL8 -> decimal.ofLong((byte) source.getLongValue(), fromScale);
-                    case ColumnType.DECIMAL16 -> decimal.ofLong((short) source.getLongValue(), fromScale);
-                    case ColumnType.DECIMAL32 -> decimal.ofLong((int) source.getLongValue(), fromScale);
-                    case ColumnType.DECIMAL64 -> decimal.ofLong(source.getLongValue(), fromScale);
-                    case ColumnType.DECIMAL128 -> {
-                        final long lh = source.getDecimalLh();
-                        final long sign = lh < 0 ? -1L : 0L;
-                        decimal.of(sign, sign, lh, source.getLongValue(), fromScale);
-                    }
-                    case ColumnType.DECIMAL256 -> decimal.of(
-                            source.getDecimalHh(), source.getDecimalHl(), source.getDecimalLh(), source.getLongValue(), fromScale
-                    );
-                    default -> throw new AssertionError();
-                }
-                final long hh = decimal.getHh();
-                final long hl = decimal.getHl();
-                final long lh = decimal.getLh();
-                final long ll = decimal.getLl();
-                if (fromScale != targetScale) {
-                    try {
-                        decimal.rescale(targetScale);
-                    } catch (NumericException ignored) {
-                        decimal.of(hh, hl, lh, ll, fromScale);
-                        throw ImplicitCastException.inconvertibleValue(decimal, fromType, targetType).position(position);
-                    }
-                }
-                if (!decimal.comparePrecision(targetPrecision)) {
-                    decimal.of(hh, hl, lh, ll, fromScale);
-                    throw ImplicitCastException.inconvertibleValue(decimal, fromType, targetType).position(position);
-                }
-                return writeDecimalConstant(decimal, targetType, out, outPosition);
-            }
-            default -> {
-                return null;
-            }
-        }
-    }
-
-    private static ConstantExpression writeDecimalConstant(Decimal256 decimal, int targetType, ConstantExpression out, int outPosition) {
-        return switch (ColumnType.tagOf(targetType)) {
-            case ColumnType.DECIMAL8 -> out.ofDecimal(targetType, 0, 0, 0, (byte) decimal.getLl(), outPosition);
-            case ColumnType.DECIMAL16 -> out.ofDecimal(targetType, 0, 0, 0, (short) decimal.getLl(), outPosition);
-            case ColumnType.DECIMAL32 -> out.ofDecimal(targetType, 0, 0, 0, (int) decimal.getLl(), outPosition);
-            case ColumnType.DECIMAL64 -> out.ofDecimal(targetType, 0, 0, 0, decimal.getLl(), outPosition);
-            case ColumnType.DECIMAL128 ->
-                    out.ofDecimal(targetType, 0, 0, decimal.getLh(), decimal.getLl(), outPosition);
-            case ColumnType.DECIMAL256 -> out.ofDecimal(
-                    targetType, decimal.getHh(), decimal.getHl(), decimal.getLh(), decimal.getLl(), outPosition
-            );
-            default -> throw new AssertionError("unsupported decimal type: " + ColumnType.nameOf(targetType));
         };
     }
 

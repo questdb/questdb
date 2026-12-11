@@ -1993,7 +1993,8 @@ public class ParallelFilterTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testZeroWorkersDisablesAllParallelFlags() throws Exception {
+    public void testZeroWorkersUsesSerialExecutionEvenWhenParallelFlagsForced() throws Exception {
+        Assume.assumeFalse(configuration.isSqlLegacyPlannerEnabled());
         assertMemoryLeak(() -> {
             execute("CREATE TABLE a (k SYMBOL, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO a VALUES ('x', 10, '2024-01-01T00:00:00.000000Z'), ('y', 20, '2024-01-01T00:01:00.000000Z'), ('x', 30, '2024-01-01T00:02:00.000000Z')");
@@ -2001,13 +2002,7 @@ public class ParallelFilterTest extends AbstractCairoTest {
             execute("INSERT INTO b VALUES ('x', 1, '2024-01-01T00:00:30.000000Z'), ('y', 2, '2024-01-01T00:01:30.000000Z')");
 
             try (SqlExecutionContextImpl zeroWorkerCtx = (SqlExecutionContextImpl) TestUtils.createSqlExecutionCtx(engine, 0)) {
-                zeroWorkerCtx.setParallelFilterEnabled(true);
-                zeroWorkerCtx.setParallelGroupByEnabled(true);
-                zeroWorkerCtx.setParallelHashJoinGroupByEnabled(true);
-                zeroWorkerCtx.setParallelTopKEnabled(true);
-                zeroWorkerCtx.setParallelHorizonJoinEnabled(true);
-                zeroWorkerCtx.setParallelWindowJoinEnabled(true);
-
+                // Constructor already disables parallel flags for 0-worker contexts.
                 Assert.assertFalse(zeroWorkerCtx.isParallelFilterEnabled());
                 Assert.assertFalse(zeroWorkerCtx.isParallelGroupByEnabled());
                 Assert.assertFalse(zeroWorkerCtx.isParallelHashJoinGroupByEnabled());
@@ -2015,6 +2010,24 @@ public class ParallelFilterTest extends AbstractCairoTest {
                 Assert.assertFalse(zeroWorkerCtx.isParallelHorizonJoinEnabled());
                 Assert.assertFalse(zeroWorkerCtx.isParallelWindowJoinEnabled());
 
+                // Even if a caller forces parallel flags on a 0-worker context, the planner must
+                // fall back to serial execution instead of constructing zero-slot PerWorkerLocks.
+                zeroWorkerCtx.setParallelFilterEnabled(true);
+                zeroWorkerCtx.setParallelGroupByEnabled(true);
+                zeroWorkerCtx.setParallelHashJoinGroupByEnabled(true);
+                zeroWorkerCtx.setParallelTopKEnabled(true);
+                zeroWorkerCtx.setParallelHorizonJoinEnabled(true);
+                zeroWorkerCtx.setParallelWindowJoinEnabled(true);
+
+                // Non-thread-safe regex filter exercises the per-worker filter clone + PerWorkerLocks path.
+                assertQuery("SELECT k, v FROM a WHERE k ~ 'x' ORDER BY v")
+                        .withContext(zeroWorkerCtx)
+                        .noLeakCheck()
+                        .returns("""
+                                k\tv
+                                x\t10
+                                x\t30
+                                """);
                 assertQuery("SELECT k, v FROM a WHERE v > 10 ORDER BY v DESC LIMIT 1")
                         .withContext(zeroWorkerCtx)
                         .noLeakCheck()

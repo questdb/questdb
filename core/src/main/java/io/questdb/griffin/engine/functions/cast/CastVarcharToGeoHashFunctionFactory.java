@@ -113,7 +113,7 @@ public class CastVarcharToGeoHashFunctionFactory implements FunctionFactory {
         return result;
     }
 
-    public static long parseGeoHash(Utf8Sequence value, int position, int typeBits) throws SqlException {
+    private static long parseGeoHash(Utf8Sequence value, int position, int typeBits) throws SqlException {
         if (value == null || value.size() == 0) {
             return GeoHashes.NULL;
         }

@@ -513,7 +513,7 @@ final class AccessPathPlanning implements Mutable {
      */
     private boolean planPattern(ScanPlan scan, BoundExpression residual) throws SqlException {
         if (scan.isNativeTimestampOrderRequested() && scan.getRequestedOrder().getDirections().getQuick(0) == SortDirection.DESCENDING
-                && (scan.getLimitLo() == null || context.getExecutionContext().isParallelTopKEnabled()
+                && (scan.getLimitLo() == null || context.isParallelTopKEnabled()
                 && OperatorPlanning.isTopKCount(scan.getLimitLo(), scan.getLimitHi()))) {
             return false;
         }

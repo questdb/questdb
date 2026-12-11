@@ -205,6 +205,10 @@ final class OptimiserContext implements Mutable {
         return hasSharedSources;
     }
 
+    boolean isParallelFilterEnabled() {
+        return executionContext.isParallelFilterEnabled() && executionContext.getSharedQueryWorkerCount() > 0;
+    }
+
     /**
      * Whether the generator may run a keyed GROUP BY of the query level in parallel, which emits its groups in no fixed
      * order: the stability policy every pass that judges whether a plan yields the same rows on each evaluation
@@ -212,6 +216,22 @@ final class OptimiserContext implements Mutable {
      */
     boolean isParallelGroupByEnabled() {
         return isParallelGroupByEnabled;
+    }
+
+    boolean isParallelHashJoinGroupByEnabled() {
+        return executionContext.isParallelHashJoinGroupByEnabled() && executionContext.getSharedQueryWorkerCount() > 0;
+    }
+
+    boolean isParallelHorizonJoinEnabled() {
+        return executionContext.isParallelHorizonJoinEnabled() && executionContext.getSharedQueryWorkerCount() > 0;
+    }
+
+    boolean isParallelTopKEnabled() {
+        return executionContext.isParallelTopKEnabled() && executionContext.getSharedQueryWorkerCount() > 0;
+    }
+
+    boolean isParallelWindowJoinEnabled() {
+        return executionContext.isParallelWindowJoinEnabled() && executionContext.getSharedQueryWorkerCount() > 0;
     }
 
     /**
@@ -244,7 +264,7 @@ final class OptimiserContext implements Mutable {
      */
     void of(SqlExecutionContext executionContext, boolean isTimestampRequired) {
         this.executionContext = executionContext;
-        this.isParallelGroupByEnabled = executionContext.isParallelGroupByEnabled();
+        this.isParallelGroupByEnabled = executionContext.isParallelGroupByEnabled() && executionContext.getSharedQueryWorkerCount() > 0;
         this.isTimestampRequired = isTimestampRequired;
     }
 
