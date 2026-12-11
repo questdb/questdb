@@ -10437,22 +10437,6 @@ public class HorizonJoinTest extends AbstractCairoTest {
                 .returns(expectedResorted);
     }
 
-    // Asserts that the plan of the query copies exactly `copies` HORIZON JOIN left-hand sides, each copy directly above
-    // a serial filter that starts with `filter`.
-    private void assertPlanCopiesAboveFilter(String query, String filter, int copies) throws SqlException {
-        final String plan = queryResult("EXPLAIN " + query);
-        final String[] lines = plan.split("\n");
-        int copyCount = 0;
-        for (int i = 0; i < lines.length; i++) {
-            final int indent = lines[i].indexOf("Materialize");
-            if (indent > -1) {
-                Assert.assertTrue(plan, i + 1 < lines.length && lines[i + 1].startsWith(" ".repeat(indent + 4) + "Filter filter: " + filter));
-                copyCount++;
-            }
-        }
-        Assert.assertEquals(plan, copies, copyCount);
-    }
-
     // Asserts that the materialized view mv is valid and holds the rows of the query. A refresh whose query fails to
     // compile marks the view invalid and keeps the rows it had, so the rows alone do not show that the last one ran.
     private void assertViewValidAndMatchesQuery(String query) throws Exception {

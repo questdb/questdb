@@ -12484,28 +12484,6 @@ public class WindowJoinTest extends AbstractCairoTest {
         }
     }
 
-    // Asserts that the plan of the query copies exactly `copies` row-id join sides, each copy directly above a serial
-    // filter that starts with `filter` and reads an input that starts with `input`.
-    private void assertPlanCopiesAboveFilter(String query, String filter, String input, int copies) throws SqlException {
-        final String plan = queryResult("EXPLAIN " + query);
-        final String[] lines = plan.split("\n");
-        int copyCount = 0;
-        for (int i = 0; i < lines.length; i++) {
-            final int indent = lines[i].indexOf("Materialize");
-            if (indent > -1) {
-                final String filterIndent = " ".repeat(indent + 4);
-                Assert.assertTrue(
-                        plan,
-                        i + 2 < lines.length
-                                && lines[i + 1].startsWith(filterIndent + "Filter filter: " + filter)
-                                && lines[i + 2].startsWith(filterIndent + "    " + input)
-                );
-                copyCount++;
-            }
-        }
-        Assert.assertEquals(plan, copies, copyCount);
-    }
-
     private void assertSkipToAndCalculateSize(String select, int size) throws Exception {
         assertQuery("select count(*) from (" + select + ")")
                 .noLeakCheck()

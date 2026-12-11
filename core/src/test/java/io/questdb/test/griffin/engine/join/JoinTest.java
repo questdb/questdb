@@ -12939,28 +12939,6 @@ public class JoinTest extends AbstractCairoTest {
         assertHashJoinSql(query, expected, null, false, true);
     }
 
-    // Asserts that the plan of the query copies exactly `copies` row-id join sides, each copy directly above a serial
-    // filter that starts with `filter` and reads a scan that starts with `scan`.
-    private void assertPlanCopiesAboveFilter(String query, String filter, String scan, int copies) throws SqlException {
-        final String plan = queryResult("EXPLAIN " + query);
-        final String[] lines = plan.split("\n");
-        int copyCount = 0;
-        for (int i = 0; i < lines.length; i++) {
-            final int indent = lines[i].indexOf("Materialize");
-            if (indent > -1) {
-                final String filterIndent = " ".repeat(indent + 4);
-                Assert.assertTrue(
-                        plan,
-                        i + 2 < lines.length
-                                && lines[i + 1].startsWith(filterIndent + "Filter filter: " + filter)
-                                && lines[i + 2].startsWith(filterIndent + "    " + scan)
-                );
-                copyCount++;
-            }
-        }
-        Assert.assertEquals(plan, copies, copyCount);
-    }
-
     private void assertRepeatedJoinQuery(String query, String left, boolean expectSize) throws Exception {
         assertQuery(query.replace("#JOIN_TYPE#", left))
                 .noLeakCheck()
