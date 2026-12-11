@@ -28,6 +28,7 @@ import io.questdb.cairo.TxReader;
 import io.questdb.cairo.frm.Frame;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.QuietCloseable;
 
@@ -88,7 +89,7 @@ public class CompositeFrameCache implements QuietCloseable {
                     // Not certified at the txn this commit builds on - something committed since, or the commit that
                     // ran the last plan never certified it - or another version of the partition, another table
                     // shape, or an extent something other than a plan through this entry moved.
-                    e.evict();
+                    e.evict(false);
                 }
                 return e.use(partitionTimestamp, nameTxn, metadataVersion, ++clock);
             }
@@ -100,33 +101,62 @@ public class CompositeFrameCache implements QuietCloseable {
         if (victim == null) {
             return null;
         }
-        victim.evict();
+        // Only trim preallocated slack when this cache still holds the sole uncommitted/latest view of victim's files.
+        final boolean isTrimSafe = victim.target != null && (victim.marked || victim.certifiedTxn == tableTxn);
+        victim.evict(isTrimSafe);
         return victim.use(partitionTimestamp, nameTxn, metadataVersion, ++clock);
     }
 
     /**
-     * Run once the insert commit that ran this commit's plans has landed in {@code _txn}: trims what each plan
-     * {@link #release}d this commit reserved and did not write, resets its frame so nothing of this commit carries into
-     * the next, and stamps it with {@code tableTxn}, which makes it reusable by the next commit; and closes every other
-     * entry. An entry is not stamped either when its partition is no longer attached under the name txn it was
-     * opened at - the commit dropped it, or rebuilt it as a fresh version.
+     * Run once the insert commit that ran this commit's plans has landed in {@code _txn}: stamps every marked entry
+     * with {@code tableTxn} while keeping its preallocated extents warm for subsequent commits, trims non-preallocating
+     * over-reservations immediately, and closes every other entry (trimming untouched certified entries on partition
+     * rollover).
      *
-     * @param canKeep false when something other than the plans may have written the frames' files in this same txn;
-     *                every entry is closed then
+     * @param prevTableTxn the table's committed txn before this insert commit ran
+     * @param tableTxn     the table's committed txn after this insert commit landed
+     * @param canKeep      false when something other than the plans may have written the frames' files in this same
+     *                     txn; every entry is closed then
      */
-    public synchronized void certify(TxReader txReader, long tableTxn, boolean canKeep) {
+    public synchronized void certify(TxReader txReader, long prevTableTxn, long tableTxn, boolean canKeep) {
         for (int i = 0, n = entries.length; i < n; i++) {
             final Entry e = entries[i];
             if (e.inUse) {
                 // Cannot happen at a commit boundary; if it does, the entry closes when it is released.
                 e.evictOnRelease = true;
-            } else if (canKeep && e.marked && e.target != null
-                    && txReader.getPartitionNameTxnByPartitionTimestamp(e.partitionTimestamp, Long.MIN_VALUE) == e.nameTxn) {
-                e.target.resetReservation(true);
-                e.certifiedTxn = tableTxn;
-                e.marked = false;
+            } else if (e.target != null) {
+                final int partitionIndex = txReader.getPartitionIndex(e.partitionTimestamp);
+                final boolean isSamePartition = partitionIndex > -1 && txReader.getPartitionNameTxn(partitionIndex) == e.nameTxn;
+                if (canKeep && e.marked && isSamePartition) {
+                    // First commit on a freshly opened frame allocates exact sizes (maxPreallocSize == 0); trim any
+                    // dedup-merge over-estimate now without discarding the known file length. Reused frames keep their
+                    // geometric preallocation across commits until rollover, eviction, or writer close.
+                    if (e.target.getMaxPreallocSize() == 0) {
+                        e.target.trimUnusedReservation();
+                    }
+                    e.liveRowCount = txReader.getPartitionSize(partitionIndex);
+                    e.geometryRef = txReader.getGeometryRef(partitionIndex);
+                    if (txReader.isPartitionComposite(partitionIndex)) {
+                        e.hasPlainBounds = false;
+                    }
+                    e.certifiedTxn = tableTxn;
+                    e.marked = false;
+                } else if (e.marked) {
+                    // This plan was the writer in this txn (e.g. indexed table with canKeep == false); trim only if
+                    // the directory is still attached under the same name txn.
+                    e.evict(isSamePartition);
+                } else {
+                    // An unmarked entry (for instance, a previous hour after partition rollover) was not touched by
+                    // this commit when no other commit intervened and its partition metadata stayed identical.
+                    final boolean isUntouched = canKeep
+                            && e.certifiedTxn == prevTableTxn
+                            && isSamePartition
+                            && txReader.getPartitionSize(partitionIndex) == e.liveRowCount
+                            && txReader.getGeometryRef(partitionIndex) == e.geometryRef;
+                    e.evict(isUntouched);
+                }
             } else {
-                e.evict();
+                e.evict(false);
             }
         }
     }
@@ -147,22 +177,30 @@ public class CompositeFrameCache implements QuietCloseable {
                 if (e.inUse) {
                     e.evictOnRelease = true;
                 } else {
-                    e.evict();
+                    e.evict(false);
                 }
             }
         }
     }
 
     /**
-     * Closes every entry nobody is using and marks the ones in use to close on release.
+     * Closes every entry nobody is using without trimming, and marks entries in use to close on release.
      */
     public synchronized void evictAll() {
+        evictAll(-1L);
+    }
+
+    /**
+     * Closes every entry nobody is using, trimming preallocated tail space on entries still certified at
+     * {@code trimCertifiedTxn} (when non-negative), and marks entries in use to close on release.
+     */
+    public synchronized void evictAll(long trimCertifiedTxn) {
         for (int i = 0, n = entries.length; i < n; i++) {
             final Entry e = entries[i];
             if (e.inUse) {
                 e.evictOnRelease = true;
             } else {
-                e.evict();
+                e.evict(trimCertifiedTxn >= 0 && e.target != null && e.certifiedTxn == trimCertifiedTxn);
             }
         }
     }
@@ -191,18 +229,58 @@ public class CompositeFrameCache implements QuietCloseable {
     }
 
     /**
+     * Copies the certified plain-partition {@code (tsLo, tsHi)} bounds into {@code boundsOut} when this cache holds
+     * an idle certified entry matching the partition's version and extent. Avoids opening and mapping {@code ts.d}
+     * on steady-state in-order commits.
+     */
+    public synchronized boolean readPlainBounds(
+            long partitionTimestamp,
+            long nameTxn,
+            long metadataVersion,
+            long extent,
+            long tableTxn,
+            LongList boundsOut
+    ) {
+        for (int i = 0, n = entries.length; i < n; i++) {
+            final Entry e = entries[i];
+            if (!e.inUse
+                    && e.target != null
+                    && e.hasPlainBounds
+                    && e.partitionTimestamp == partitionTimestamp
+                    && e.certifiedTxn == tableTxn
+                    && e.nameTxn == nameTxn
+                    && e.metadataVersion == metadataVersion
+                    && e.extent == extent) {
+                boundsOut.add(e.plainTsLo, e.plainTsHi);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Returns an entry {@link #acquire} handed out, with the extent the plan left the partition at. A plan that went
      * through MARKS the entry, which keeps it only until {@link #certify}; until then nothing reuses it. With
      * {@code success} false, or after an {@link #evictAll} that ran while the entry was in use, its frames are closed.
      */
-    public synchronized void release(Entry entry, boolean success, long extent) {
+    public synchronized void release(
+            Entry entry,
+            boolean success,
+            long extent,
+            boolean hasPlainBounds,
+            long plainTsLo,
+            long plainTsHi
+    ) {
         assert entry.inUse;
         entry.inUse = false;
         entry.certifiedTxn = -1;
         if (!success || entry.evictOnRelease) {
-            entry.evict();
+            entry.evict(false);
         } else {
             entry.extent = extent;
+            entry.hasPlainBounds = hasPlainBounds;
+            entry.plainTsLo = plainTsLo;
+            entry.plainTsHi = plainTsHi;
             entry.marked = true;
         }
     }
@@ -213,13 +291,21 @@ public class CompositeFrameCache implements QuietCloseable {
         private boolean evictOnRelease;
         // The partition's physical extent E the last plan through this entry left it at.
         private long extent = -1;
+        // The partition's committed geometry ref at certification, used to detect untouched partitions on rollover.
+        private long geometryRef = -1;
+        // True when plainTsLo/plainTsHi hold the exact first/last row timestamps of a plain (non-composite) partition.
+        private boolean hasPlainBounds;
         private boolean inUse;
         private long lastUsed;
+        // The partition's committed live row count at certification, used to detect untouched partitions on rollover.
+        private long liveRowCount = -1;
         // Set when a plan went through this entry, cleared when certify() stamps it.
         private boolean marked;
         private long metadataVersion;
         private long nameTxn;
         private long partitionTimestamp = Long.MIN_VALUE;
+        private long plainTsHi;
+        private long plainTsLo;
         private FrameImpl source;
         private FrameImpl target;
 
@@ -241,23 +327,28 @@ public class CompositeFrameCache implements QuietCloseable {
             return target != null;
         }
 
-        private void evict() {
+        private void evict(boolean isTrimUnused) {
             if (target != null) {
                 LOG.debug().$("closing cached partition frames [partitionTimestamp=").$ts(partitionTimestamp)
                         .$(", nameTxn=").$(nameTxn)
+                        .$(", trim=").$(isTrimUnused)
                         .I$();
             }
-            if (target != null) {
-                // A cached frame trims only in certify(), right after the commit that wrote through it: by the time
-                // it closes, another handle may have written its files past the sizes it knows.
-                target.resetReservation(false);
-            }
+            // Close the read-only source BEFORE trimming target so its read-only mappings do not block ftruncate on Windows.
             source = Misc.free(source);
+            if (target != null) {
+                target.resetReservation(isTrimUnused);
+            }
             target = Misc.free(target);
             partitionTimestamp = Long.MIN_VALUE;
             nameTxn = -1;
             metadataVersion = -1;
             extent = -1;
+            liveRowCount = -1;
+            geometryRef = -1;
+            hasPlainBounds = false;
+            plainTsLo = 0;
+            plainTsHi = 0;
             certifiedTxn = -1;
             marked = false;
             evictOnRelease = false;

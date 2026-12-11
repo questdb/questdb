@@ -161,21 +161,39 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 : avgRowsPieceLim * minPieceMultiple;
         final FilesFacade ff = tableWriter.getFilesFacade();
 
-        // Steps 1 and 2 both read the designated-timestamp column, so it is mapped ONCE over the whole physical extent.
+        // Steps 1 and 2 read the designated-timestamp column only on a plain-bounds cache miss or when a cut runs.
         final long e = geometry.getE(partitionIndex);
         final long tsMapSize = e * Long.BYTES;
-        final long tsFd = openTimestampColumnRO(pathToTable, partitionTimestamp, srcNameTxn, tableWriter);
+        final boolean wasNotComposite = !txReader.isPartitionComposite(partitionIndex);
+        final CompositeFrameCache frameCache = tableWriter.getCompositeFrameCache();
+        boolean hasCachedPlainBounds = false;
+        long cachedPlainTsLo = 0;
+        long cachedPlainTsHi = 0;
+        if (wasNotComposite && frameCache != null && e > 0) {
+            cutsOut.clear();
+            if (frameCache.readPlainBounds(
+                    partitionTimestamp,
+                    srcNameTxn,
+                    tableWriter.getMetadataVersion(),
+                    e,
+                    tableWriter.getTxn(),
+                    cutsOut
+            )) {
+                hasCachedPlainBounds = true;
+                cachedPlainTsLo = cutsOut.getQuick(0);
+                cachedPlainTsHi = cutsOut.getQuick(1);
+            }
+            cutsOut.clear();
+        }
+        long tsFd = -1;
         long tsAddr = 0;
         try {
-            tsAddr = TableUtils.mapRO(ff, tsFd, tsMapSize, MemoryTag.MMAP_O3);
-
             // 1. The partition's pieces. One _geometry read, for THIS partition, and none for any other.
             boundsOut.clear();
             final int pieceCount = geometry.getPieceCount(partitionIndex);
             // A partition that is not yet composite reports its implicit piece's tsLo as the directory
             // timestamp, which is a safe routing floor but not necessarily a row it holds. Read it from
-            // the data, or that value gets published as the piece's permanent tsLo.
-            final boolean wasNotComposite = !txReader.isPartitionComposite(partitionIndex);
+            // the cache or data, or that value gets published as the piece's permanent tsLo.
             // A plain partition records its dedup key order as a bit in _txn: its one piece claims the order under
             // the current dedup version, which is the only version the bit can stand for.
             final long plainDedupSortVersion = wasNotComposite && txReader.isPartitionDedupSorted(partitionIndex)
@@ -185,14 +203,22 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 final long rowOffset = geometry.getPieceRowOffset(partitionIndex, p);
                 final long rowCount = geometry.getPieceRowCount(partitionIndex, p);
                 long tsLo = geometry.getPieceTimestampLo(partitionIndex, p);
-                if (p == 0 && wasNotComposite && rowCount > 0) {
-                    tsLo = Unsafe.getLong(tsAddr + rowOffset * Long.BYTES);
-                }
                 long tsHi = geometry.getPieceTimestampHi(partitionIndex, p);
-                if (tsHi == Numbers.LONG_NULL && rowCount > 0) {
-                    // A partition never written as a composite records no upper bound, and an unbounded piece claims
-                    // every incoming row, so it can be neither cut nor kept - which would make the FIRST write to any.
-                    tsHi = Unsafe.getLong(tsAddr + (rowOffset + rowCount - 1) * Long.BYTES);
+                if (p == 0 && wasNotComposite && rowCount > 0) {
+                    if (hasCachedPlainBounds) {
+                        tsLo = cachedPlainTsLo;
+                        tsHi = cachedPlainTsHi;
+                    } else {
+                        tsFd = openTimestampColumnRO(pathToTable, partitionTimestamp, srcNameTxn, tableWriter);
+                        tsAddr = TableUtils.mapRO(ff, tsFd, tsMapSize, MemoryTag.MMAP_O3);
+                        tsLo = Unsafe.getLong(tsAddr + rowOffset * Long.BYTES);
+                        // A partition never written as a composite records no upper bound, and an unbounded piece
+                        // claims every incoming row, so it can be neither cut nor kept.
+                        assert tsHi == Numbers.LONG_NULL;
+                        tsHi = Unsafe.getLong(tsAddr + (rowOffset + rowCount - 1) * Long.BYTES);
+                    }
+                } else {
+                    assert rowCount == 0 || tsHi != Numbers.LONG_NULL;
                 }
                 O3CompositeMergeStrategy.addPieceBounds(
                         boundsOut,
@@ -215,6 +241,10 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     final long cutTs = clusterCuts.getQuick(i);
                     final int piece = O3CompositeMergeStrategy.findPieceContaining(boundsOut, cutTs);
                     if (piece > -1) {
+                        if (tsAddr == 0) {
+                            tsFd = openTimestampColumnRO(pathToTable, partitionTimestamp, srcNameTxn, tableWriter);
+                            tsAddr = TableUtils.mapRO(ff, tsFd, tsMapSize, MemoryTag.MMAP_O3);
+                        }
                         applyCutResolved(boundsOut, piece, cutTs, tsAddr, e, 0, 0, true);
                     }
                 }
@@ -232,19 +262,25 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             // first leaves the lower cuts' indices valid. It also puts the real rows a cut spares in front of
             // the cut that promised them - the rows above it are bounded by the cut already applied - so a
             // promise the uniform-density estimate could not keep is dropped here rather than published.
-            for (int c = cutsOut.size() - O3CompositeMergeStrategy.LONGS_PER_CUT;
-                 c >= 0;
-                 c -= O3CompositeMergeStrategy.LONGS_PER_CUT) {
-                applyCutResolved(
-                        boundsOut,
-                        (int) cutsOut.getQuick(c),
-                        cutsOut.getQuick(c + 1),
-                        tsAddr,
-                        e,
-                        cutsOut.getQuick(c + 2),
-                        cutsOut.getQuick(c + 3),
-                        true
-                );
+            if (cutsOut.size() > 0) {
+                if (tsAddr == 0) {
+                    tsFd = openTimestampColumnRO(pathToTable, partitionTimestamp, srcNameTxn, tableWriter);
+                    tsAddr = TableUtils.mapRO(ff, tsFd, tsMapSize, MemoryTag.MMAP_O3);
+                }
+                for (int c = cutsOut.size() - O3CompositeMergeStrategy.LONGS_PER_CUT;
+                     c >= 0;
+                     c -= O3CompositeMergeStrategy.LONGS_PER_CUT) {
+                    applyCutResolved(
+                            boundsOut,
+                            (int) cutsOut.getQuick(c),
+                            cutsOut.getQuick(c + 1),
+                            tsAddr,
+                            e,
+                            cutsOut.getQuick(c + 2),
+                            cutsOut.getQuick(c + 3),
+                            true
+                    );
+                }
             }
 
             // A replace-range commit needs every piece fully inside or fully outside its declared range,
@@ -271,6 +307,10 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     if (tsHi != Numbers.LONG_NULL
                             && O3CompositeMergeStrategy.getTsLo(boundsOut, p) <= replaceRangeTsLo
                             && replaceRangeTsLo <= tsHi) {
+                        if (tsAddr == 0) {
+                            tsFd = openTimestampColumnRO(pathToTable, partitionTimestamp, srcNameTxn, tableWriter);
+                            tsAddr = TableUtils.mapRO(ff, tsFd, tsMapSize, MemoryTag.MMAP_O3);
+                        }
                         applyCutResolved(boundsOut, p, replaceRangeTsLo, tsAddr, e, 0, 0, false);
                     }
                 }
@@ -280,6 +320,10 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     if (tsHi != Numbers.LONG_NULL
                             && O3CompositeMergeStrategy.getTsLo(boundsOut, p) <= hiCutTs
                             && hiCutTs <= tsHi) {
+                        if (tsAddr == 0) {
+                            tsFd = openTimestampColumnRO(pathToTable, partitionTimestamp, srcNameTxn, tableWriter);
+                            tsAddr = TableUtils.mapRO(ff, tsFd, tsMapSize, MemoryTag.MMAP_O3);
+                        }
                         applyCutResolved(boundsOut, p, hiCutTs, tsAddr, e, 0, 0, false);
                     }
                 }
@@ -288,7 +332,9 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             if (tsAddr != 0) {
                 ff.munmap(tsAddr, tsMapSize, MemoryTag.MMAP_O3);
             }
-            ff.close(tsFd);
+            if (tsFd != -1) {
+                ff.close(tsFd);
+            }
         }
 
         // 3. Every O3 row assigned to a piece or to a gap between pieces.
@@ -587,6 +633,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     partitionTimestamp,
                     srcNameTxn,
                     eBefore,
+                    txReader.isPartitionComposite(partitionIndex),
                     oooColumns,
                     srcOooMax,
                     sortedTimestampsAddr,
@@ -912,6 +959,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             long partitionTimestamp,
             long srcNameTxn,
             long partitionE,
+            boolean wasComposite,
             ReadOnlyObjList<? extends MemoryCR> oooColumns,
             long srcOooMax,
             long sortedTimestampsAddr,
@@ -1002,6 +1050,9 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 cacheEntry.getSource().reopenRO(metadata, transientVersions, partitionE);
                 target = cacheEntry.getTarget();
                 source = cacheEntry.getSource();
+                // Consecutive commits hit the same cached partition: enable geometric preallocation up to the
+                // writer's append page size so steady-state appends amortize fallocate and mremap calls.
+                cacheEntry.getTarget().setMaxPreallocSize(tableWriter.getDataAppendPageSize());
             } else {
                 target = frameFactory.openRW(partitionPath, partitionTimestamp, metadata, transientVersions, columnTopSink, partitionE);
                 // Covering posting columns are indexed afterwards by the caller, once every column of the
@@ -1246,7 +1297,26 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 }
                 // Kept for the next commit when the plan went through; a plan that failed part-way leaves frames
                 // nothing describes, and those close.
-                frameCache.release(cacheEntry, success, e);
+                boolean hasPlainBounds = false;
+                long plainTsLo = 0;
+                long plainTsHi = 0;
+                if (success && !wasComposite && piecesOut.size() > 0 && e > 0) {
+                    long tiledTo = 0;
+                    boolean isTiled = true;
+                    for (int i = 0, n = piecesOut.size(); i < n; i += PIECES_STRIDE) {
+                        if (piecesOut.getQuick(i + 2) != tiledTo) {
+                            isTiled = false;
+                            break;
+                        }
+                        tiledTo += piecesOut.getQuick(i + 3);
+                    }
+                    if (isTiled && tiledTo == e) {
+                        hasPlainBounds = true;
+                        plainTsLo = piecesOut.getQuick(0);
+                        plainTsHi = piecesOut.getQuick(piecesOut.size() - PIECES_STRIDE + 1);
+                    }
+                }
+                frameCache.release(cacheEntry, success, e, hasPlainBounds, plainTsLo, plainTsHi);
             } else {
                 Misc.free(source);
                 Misc.free(target);

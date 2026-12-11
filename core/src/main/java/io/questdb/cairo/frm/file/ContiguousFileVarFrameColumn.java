@@ -59,6 +59,7 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
     private long auxFd = -1;
     private long auxMapAddr;
     private long auxMapSize;
+    private long auxPreallocStep;
     private boolean closed = false;
     private int columnIndex;
     private long columnTop;
@@ -68,6 +69,7 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
     private long dataFd = -1;
     private long dataMapAddr;
     private long dataMapSize;
+    private long dataPreallocStep;
     // See ContiguousFileFixFrameColumn#isAllocatedBytesKnown.
     private boolean isAllocatedAuxBytesKnown;
     private boolean isAllocatedDataBytesKnown;
@@ -82,6 +84,7 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
     // See setReadWindow: the top getColumnTop() reports is capped here, while columnTop stays the file's own.
     private long logicalRowHi = Long.MAX_VALUE;
     private long mapRowHi;
+    private long maxPreallocSize;
     private RecycleBin<FrameColumn> recycleBin;
     // See ContiguousFileFixFrameColumn#usedBytes, one per file.
     private long usedAuxBytes;
@@ -279,6 +282,9 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
                 dataFd = -1;
             }
             isTrimOnClose = false;
+            maxPreallocSize = 0;
+            auxPreallocStep = 0;
+            dataPreallocStep = 0;
             writeBuffer.close();
             closed = true;
 
@@ -493,6 +499,9 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
         isDedup = false;
         usedAuxBytes = 0;
         usedDataBytes = 0;
+        maxPreallocSize = 0;
+        auxPreallocStep = 0;
+        dataPreallocStep = 0;
 
         try {
             // Negative col top means column does not exist in the partition.
@@ -523,23 +532,8 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
     @Override
     public void resetReservation(boolean isTrimUnused) {
         // See ContiguousFileFixFrameColumn#resetReservation.
-        if (isTrimUnused && !isReadOnly) {
-            if (auxFd != -1 && allocatedAuxBytes > Files.ceilPageSize(usedAuxBytes)) {
-                if (auxMapAddr != 0) {
-                    ff.munmap(auxMapAddr, auxMapSize, MEMORY_TAG);
-                    auxMapAddr = 0;
-                    auxMapSize = 0;
-                }
-                ContiguousFileFixFrameColumn.trimUnused(ff, auxFd, allocatedAuxBytes, usedAuxBytes, columnIndex);
-            }
-            if (dataFd != -1 && allocatedDataBytes > Files.ceilPageSize(usedDataBytes)) {
-                if (dataMapAddr != 0) {
-                    ff.munmap(dataMapAddr, dataMapSize, MEMORY_TAG);
-                    dataMapAddr = 0;
-                    dataMapSize = 0;
-                }
-                ContiguousFileFixFrameColumn.trimUnused(ff, dataFd, allocatedDataBytes, usedDataBytes, columnIndex);
-            }
+        if (isTrimUnused) {
+            trimUnusedReservation();
         }
         allocatedAuxBytes = 0;
         allocatedDataBytes = 0;
@@ -548,6 +542,9 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
         isAllocatedAuxBytesKnown = false;
         isAllocatedDataBytesKnown = false;
         isTrimOnClose = false;
+        maxPreallocSize = 0;
+        auxPreallocStep = 0;
+        dataPreallocStep = 0;
     }
 
     @Override
@@ -571,6 +568,11 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
                 mapDataWritable(dataOffset + dataBytes);
             }
         }
+    }
+
+    @Override
+    public void setMaxPreallocSize(long maxPreallocSize) {
+        this.maxPreallocSize = Math.max(0, maxPreallocSize);
     }
 
     @Override
@@ -599,6 +601,38 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
         if (isAuxSyncPending) {
             ff.fsync(auxFd);
             isAuxSyncPending = false;
+        }
+    }
+
+    @Override
+    public void trimUnusedReservation() {
+        if (!isReadOnly) {
+            if (auxFd != -1 && isAllocatedAuxBytesKnown) {
+                final long trimmedAux = Files.ceilPageSize(usedAuxBytes);
+                if (allocatedAuxBytes > trimmedAux) {
+                    if (auxMapAddr != 0) {
+                        ff.munmap(auxMapAddr, auxMapSize, MEMORY_TAG);
+                        auxMapAddr = 0;
+                        auxMapSize = 0;
+                    }
+                    if (ContiguousFileFixFrameColumn.trimUnused(ff, auxFd, allocatedAuxBytes, usedAuxBytes, columnIndex)) {
+                        allocatedAuxBytes = trimmedAux;
+                    }
+                }
+            }
+            if (dataFd != -1 && isAllocatedDataBytesKnown) {
+                final long trimmedData = Files.ceilPageSize(usedDataBytes);
+                if (allocatedDataBytes > trimmedData) {
+                    if (dataMapAddr != 0) {
+                        ff.munmap(dataMapAddr, dataMapSize, MEMORY_TAG);
+                        dataMapAddr = 0;
+                        dataMapSize = 0;
+                    }
+                    if (ContiguousFileFixFrameColumn.trimUnused(ff, dataFd, allocatedDataBytes, usedDataBytes, columnIndex)) {
+                        allocatedDataBytes = trimmedData;
+                    }
+                }
+            }
         }
     }
 
@@ -645,7 +679,7 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
                 isAllocatedAuxBytesKnown = true;
             }
             if (size > allocatedAuxBytes) {
-                allocatedAuxBytes = allocate(auxFd, allocatedAuxBytes, size);
+                allocateAux(size);
             }
         }
     }
@@ -664,20 +698,38 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
                     return;
                 }
             }
-            allocatedDataBytes = allocate(dataFd, allocatedDataBytes, size);
+            allocateData(size);
         }
     }
 
     /**
-     * Grows the file to {@code size}, page-aligned, allocating only past {@code allocatedSize}, the length the file is
-     * known to have - see ContiguousFileFixFrameColumn#ensureAllocated.
+     * Grows the aux file to at least {@code size}, using geometric preallocation when enabled.
      */
-    private long allocate(long fd, long allocatedSize, long size) {
-        size = Files.ceilPageSize(size);
-        if (!ff.allocate(fd, allocatedSize, size)) {
-            throw CairoException.critical(ff.errno()).put("No space left [size=").put(size).put(", fd=").put(fd).put(']');
+    private void allocateAux(long size) {
+        final long exactSize = Files.ceilPageSize(size);
+        if (maxPreallocSize > Files.PAGE_SIZE) {
+            final long nextStep = ContiguousFileFixFrameColumn.nextPreallocStep(auxPreallocStep, maxPreallocSize);
+            final long targetSize = ContiguousFileFixFrameColumn.nextAllocationSize(allocatedAuxBytes, exactSize, nextStep);
+            allocatedAuxBytes = ContiguousFileFixFrameColumn.allocateRange(ff, auxFd, allocatedAuxBytes, exactSize, targetSize);
+            auxPreallocStep = allocatedAuxBytes == targetSize ? nextStep : 0;
+        } else {
+            allocatedAuxBytes = ContiguousFileFixFrameColumn.allocateRange(ff, auxFd, allocatedAuxBytes, exactSize, exactSize);
         }
-        return size;
+    }
+
+    /**
+     * Grows the data file to at least {@code size}, using geometric preallocation when enabled.
+     */
+    private void allocateData(long size) {
+        final long exactSize = Files.ceilPageSize(size);
+        if (maxPreallocSize > Files.PAGE_SIZE) {
+            final long nextStep = ContiguousFileFixFrameColumn.nextPreallocStep(dataPreallocStep, maxPreallocSize);
+            final long targetSize = ContiguousFileFixFrameColumn.nextAllocationSize(allocatedDataBytes, exactSize, nextStep);
+            allocatedDataBytes = ContiguousFileFixFrameColumn.allocateRange(ff, dataFd, allocatedDataBytes, exactSize, targetSize);
+            dataPreallocStep = allocatedDataBytes == targetSize ? nextStep : 0;
+        } else {
+            allocatedDataBytes = ContiguousFileFixFrameColumn.allocateRange(ff, dataFd, allocatedDataBytes, exactSize, exactSize);
+        }
     }
 
     /**

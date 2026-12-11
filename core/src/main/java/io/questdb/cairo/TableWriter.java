@@ -2360,6 +2360,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         final long wallClockMicros = configuration.getMicrosecondClock().getTicks();
 
         boolean committed;
+        final long initialTxn = txWriter.getTxn();
         final long initialCommittedRowCount = txWriter.getRowCount();
         walRowsProcessed = 0;
 
@@ -2420,7 +2421,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 // Before housekeeping, which commits on its own and so leaves whatever it touches uncertified. An
                 // indexed column's files have writers other than the plans in this very txn - the posting seal, the
                 // writer's own indexers - so a table with any index keeps nothing.
-                compositeFrameCache.certify(txWriter, txWriter.getTxn(), !hasIndexedColumn());
+                compositeFrameCache.certify(txWriter, initialTxn, txWriter.getTxn(), !hasIndexedColumn());
             }
             lastWalCommitTimestampMicros = wallClockMicros;
             housekeep(wallClockMicros);
@@ -5997,7 +5998,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
      * @param partitionIndex index of the logical partition's first physical partition
      */
     public void squashPartitionForce(int partitionIndex) {
-        evictCompositeFrames();
+        evictCompositeFrames(txWriter.getTxn());
         // Delta switches freeze this directory even when the logical partition has no split siblings.
         compactPartitionToPlain(partitionIndex, "forced squash");
         int lastLogicalPartitionIndex = partitionIndex;
@@ -10972,6 +10973,13 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         freeSymbolMapWriters();
         Misc.freeObjList(indexers);
         denseIndexers.clear();
+        if (compositeFrameCache != null) {
+            if (fullyConstructed && truncate && !distressed && !o3InError) {
+                compositeFrameCache.evictAll(txWriter.getTxn());
+            } else {
+                Misc.free(compositeFrameCache);
+            }
+        }
         Misc.free(txWriter);
         Misc.free(ddlMem);
         Misc.free(other);
@@ -10981,7 +10989,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         Misc.free(attachColumnVersionReader);
         Misc.free(attachIndexBuilder);
         Misc.free(columnVersionWriter);
-        Misc.free(compositeFrameCache);
         partitionGeometry = Misc.free(partitionGeometry);
         Misc.free(o3PartitionUpdateSink);
         Misc.free(slaveTxReader);
@@ -11351,6 +11358,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     private void evictCompositeFrames() {
         if (compositeFrameCache != null) {
             compositeFrameCache.evictAll();
+        }
+    }
+
+    private void evictCompositeFrames(long currentTableTxn) {
+        if (compositeFrameCache != null) {
+            compositeFrameCache.evictAll(currentTableTxn);
         }
     }
 
@@ -13858,7 +13871,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             return false;
         }
         // MAKE-PLAIN clamps column tops and TRIM-FILES shortens the files: no merge-append frame stays open across it.
-        evictCompositeFrames();
+        evictCompositeFrames(txWriter.getTxn());
         final long partitionTs = txWriter.getPartitionTimestampByIndex(partitionIndex);
         final long partitionNameTxn = txWriter.getPartitionNameTxn(partitionIndex);
         final long liveRows = txWriter.getPartitionSize(partitionIndex);
@@ -13974,7 +13987,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
      */
     private boolean trimPartitionFiles(long partitionTs, long partitionNameTxn, long liveRows) {
         // A cached frame knows its files' lengths; these are about to shrink.
-        evictCompositeFrames();
+        evictCompositeFrames(txWriter.getTxn());
         path.trimTo(pathSize);
         setPathForNativePartition(path, timestampType, partitionBy, partitionTs, partitionNameTxn);
         final int plen = path.size();
@@ -14327,7 +14340,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             return COMPACTION_NONE;
         }
         // From here on no merge-append frame stays open across the tail's move.
-        evictCompositeFrames();
+        evictCompositeFrames(txWriter.getTxn());
 
         final long partitionTs = txWriter.getPartitionTimestampByIndex(partitionIndex);
         final long srcNameTxn = txWriter.getPartitionNameTxn(partitionIndex);
@@ -22666,7 +22679,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             // Nothing to do
             return;
         }
-        evictCompositeFrames();
+        evictCompositeFrames(txWriter.getTxn());
 
         assert partitionIndexHi >= 0 && partitionIndexHi <= txWriter.getPartitionCount() && partitionIndexLo >= 0;
 

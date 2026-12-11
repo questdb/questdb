@@ -43,6 +43,8 @@ import static io.questdb.cairo.TableUtils.dFile;
 
 public class ContiguousFileFixFrameColumn implements FrameColumn {
     public static final int MEMORY_TAG = MemoryTag.MMAP_TABLE_WRITER;
+    // Initial step for geometric preallocation on cached columns; doubles per growth up to maxPreallocSize.
+    static final long MIN_PREALLOC_STEP = Math.max(Files.PAGE_SIZE, 64 * 1024L);
     private static final Log LOG = LogFactory.getLog(ContiguousFileFixFrameColumn.class);
     protected final FilesFacade ff;
     private final int fileOpts;
@@ -74,6 +76,10 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
     private long mapAddr;
     private long mapRowHi;
     private long mapSize;
+    // Cap for geometric preallocation on cached writable frames; 0 allocates exact page-aligned sizes.
+    private long maxPreallocSize;
+    // Last geometric growth step applied to this open file; 0 until the first preallocated extension.
+    private long preallocStep;
     private RecycleBin<FrameColumn> recycleBin;
     private int shl;
     // The bytes a close has to leave the file: its length when this open learnt it, raised to the end of every write
@@ -310,6 +316,8 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
                 fd = -1;
             }
             isTrimOnClose = false;
+            maxPreallocSize = 0;
+            preallocStep = 0;
             writeBuffer.close();
             closed = true;
 
@@ -400,6 +408,8 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
         allocatedBytes = 0;
         isAllocatedBytesKnown = false;
         usedBytes = 0;
+        maxPreallocSize = 0;
+        preallocStep = 0;
 
         try {
             // Negative col top means column does not exist in the partition.
@@ -420,20 +430,15 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
 
     @Override
     public void resetReservation(boolean isTrimUnused) {
-        if (isTrimUnused && fd > -1 && !isReadOnly && allocatedBytes > Files.ceilPageSize(usedBytes)) {
-            // Unmapped first: Windows refuses to shorten a mapped file, and no mapping may reach past the new end.
-            // The next write maps the file afresh.
-            if (mapAddr != 0) {
-                ff.munmap(mapAddr, mapSize, MEMORY_TAG);
-                mapAddr = 0;
-                mapSize = 0;
-            }
-            trimUnused(ff, fd, allocatedBytes, usedBytes, columnIndex);
+        if (isTrimUnused) {
+            trimUnusedReservation();
         }
         allocatedBytes = 0;
         usedBytes = 0;
         isAllocatedBytesKnown = false;
         isTrimOnClose = false;
+        maxPreallocSize = 0;
+        preallocStep = 0;
     }
 
     @Override
@@ -448,6 +453,11 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
                 mapWritable(size);
             }
         }
+    }
+
+    @Override
+    public void setMaxPreallocSize(long maxPreallocSize) {
+        this.maxPreallocSize = Math.max(0, maxPreallocSize);
     }
 
     @Override
@@ -472,6 +482,23 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
             // Flushes every dirty page of the file, the ones written through the mapping included.
             ff.fsync(fd);
             isSyncPending = false;
+        }
+    }
+
+    @Override
+    public void trimUnusedReservation() {
+        if (fd > -1 && !isReadOnly && isAllocatedBytesKnown) {
+            final long trimmedSize = Files.ceilPageSize(usedBytes);
+            if (allocatedBytes > trimmedSize) {
+                if (mapAddr != 0) {
+                    ff.munmap(mapAddr, mapSize, MEMORY_TAG);
+                    mapAddr = 0;
+                    mapSize = 0;
+                }
+                if (trimUnused(ff, fd, allocatedBytes, usedBytes, columnIndex)) {
+                    allocatedBytes = trimmedSize;
+                }
+            }
         }
     }
 
@@ -528,14 +555,44 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
                     return;
                 }
             }
-            size = Files.ceilPageSize(size);
-            // Only the growth: the file already holds allocatedBytes, and allocating from 0 would cost every extent
-            // the file has, not just the new ones.
-            if (!ff.allocate(fd, allocatedBytes, size)) {
-                throw CairoException.critical(ff.errno()).put("No space left [size=").put(size).put(", fd=").put(fd).put(']');
+            final long exactSize = Files.ceilPageSize(size);
+            if (maxPreallocSize > Files.PAGE_SIZE) {
+                final long nextStep = nextPreallocStep(preallocStep, maxPreallocSize);
+                final long targetSize = nextAllocationSize(allocatedBytes, exactSize, nextStep);
+                allocatedBytes = allocateRange(ff, fd, allocatedBytes, exactSize, targetSize);
+                preallocStep = allocatedBytes == targetSize ? nextStep : 0;
+            } else {
+                allocatedBytes = allocateRange(ff, fd, allocatedBytes, exactSize, exactSize);
             }
-            allocatedBytes = size;
         }
+    }
+
+    static long allocateRange(FilesFacade ff, long fd, long allocatedBytes, long exactSize, long targetSize) {
+        // Only the growth: the file already holds allocatedBytes, and allocating from 0 would cost every
+        // extent the file has, not just the new ones.
+        if (ff.allocate(fd, allocatedBytes, targetSize)) {
+            return targetSize;
+        }
+        // On a nearly full disk, retry with the exact page-aligned requirement before failing the commit.
+        if (targetSize > exactSize && ff.allocate(fd, allocatedBytes, exactSize)) {
+            return exactSize;
+        }
+        throw CairoException.critical(ff.errno()).put("No space left [size=").put(exactSize).put(", fd=").put(fd).put(']');
+    }
+
+    static long nextAllocationSize(long allocatedBytes, long exactSize, long step) {
+        final long preallocatedEnd = allocatedBytes <= Long.MAX_VALUE - step
+                ? allocatedBytes + step
+                : Long.MAX_VALUE;
+        return Files.ceilPageSize(Math.max(exactSize, preallocatedEnd));
+    }
+
+    static long nextPreallocStep(long currentStep, long maxPreallocSize) {
+        final long minStep = Math.min(maxPreallocSize, MIN_PREALLOC_STEP);
+        if (currentStep == 0) {
+            return minStep;
+        }
+        return currentStep > (maxPreallocSize >>> 1) ? maxPreallocSize : currentStep << 1;
     }
 
     /**
@@ -603,7 +660,7 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
      * Windows refuses while any view of the file is mapped, a reader's included, and the bytes then stay, which only
      * means the next open writes into them instead of allocating.
      */
-    static void trimUnused(FilesFacade ff, long fd, long allocatedBytes, long usedBytes, int columnIndex) {
+    static boolean trimUnused(FilesFacade ff, long fd, long allocatedBytes, long usedBytes, int columnIndex) {
         final long size = Files.ceilPageSize(usedBytes);
         if (allocatedBytes > size && !ff.truncate(fd, size)) {
             final int errno = ff.errno();
@@ -613,7 +670,9 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
                     .$(", used=").$(usedBytes)
                     .$(", errno=").$(errno)
                     .I$();
+            return false;
         }
+        return true;
     }
 
     private void of(int columnType, long columnTop, int columnIndex) {
