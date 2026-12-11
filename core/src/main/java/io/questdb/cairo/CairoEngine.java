@@ -337,7 +337,7 @@ public class CairoEngine implements Closeable, WriterSource {
     private final TxnScoreboardPool scoreboardPool;
     private final SequencerMetadataPool sequencerMetadataPool;
     private final SymbolMapCachePool symbolMapCachePool;
-    private final TableDiskSizeCache tableDiskSizeCache = new TableDiskSizeCache(this);
+    private final TableDiskSizeCache tableDiskSizeCache;
     private final TableFlagResolver tableFlagResolver;
     private final IDGenerator tableIdGenerator;
     private final TableMetadataPool tableMetadataPool;
@@ -507,6 +507,7 @@ public class CairoEngine implements Closeable, WriterSource {
             this.matViewTimerQueue = createMatViewTimerQueue();
             this.dependentViewGraph = createDependentViewGraph();
             this.viewGraph = createViewGraph();
+            this.tableDiskSizeCache = createTableDiskSizeCache();
             this.frameFactory = new FrameFactory(configuration, messageBus);
             this.dataID = DataID.open(configuration);
 
@@ -6240,6 +6241,10 @@ public class CairoEngine implements Closeable, WriterSource {
 
     protected SqlExecutionContext createRootExecutionContext() {
         return new SqlExecutionContextImpl(this, 0).with(AllowAllSecurityContext.INSTANCE);
+    }
+
+    protected @NotNull TableDiskSizeCache createTableDiskSizeCache() {
+        return new TableDiskSizeCache(this);
     }
 
     protected @NotNull TableNameRegistry createTableNameRegistry(CairoConfiguration configuration, TableFlagResolver tableFlagResolver) {
