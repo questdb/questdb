@@ -38,6 +38,7 @@ import io.questdb.test.griffin.fuzz.types.CharType;
 import io.questdb.test.griffin.fuzz.types.FuzzColumnType;
 import io.questdb.test.griffin.fuzz.types.StringType;
 import io.questdb.test.griffin.fuzz.types.SymbolType;
+import io.questdb.test.griffin.fuzz.types.VarcharType;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -110,6 +111,30 @@ public class FuzzConstantTypeTest extends AbstractCairoTest {
                 }
             }
             Assert.assertEquals("NULL and every symbol-domain member", SymbolType.DOMAIN.length + 1, seen.size());
+        });
+    }
+
+    @Test
+    public void testVarcharRndCallEmitsEmptyValues() throws Exception {
+        // VarcharType's rnd call is the only source of empty VARCHAR values in fuzz tables: vk draws from
+        // SymbolType.DOMAIN, and rnd_varchar(3, 8, 8) returns at least three characters. Without them,
+        // EmptyCheckFunc, which a comparison with '' compiles to, never matches a fuzz row.
+        assertMemoryLeak(() -> {
+            // loaded the way FuzzTableFactory loads a fuzz table
+            execute("CREATE TABLE t (v " + VarcharType.INSTANCE.getDdl() + ")");
+            execute("INSERT INTO t SELECT " + VarcharType.INSTANCE.getRndCall() + " v FROM long_sequence(1_000)");
+            // length() returns -1 for NULL and 0 for an empty value, so no class goes through EmptyCheckFunc
+            assertQuery("""
+                    SELECT DISTINCT
+                        CASE WHEN v IS NULL THEN 'null' WHEN length(v) = 0 THEN 'empty' ELSE 'non-empty' END value_class
+                    FROM t
+                    ORDER BY value_class
+                    """).expectSize().returns("""
+                    value_class
+                    empty
+                    non-empty
+                    null
+                    """);
         });
     }
 
