@@ -723,7 +723,7 @@ public class FuzzRunner {
                 if (transaction.reopenTable) {
                     // Table is dropped, reopen all writers.
                     for (int writerIndex = 0; writerIndex < walWriterCount; writerIndex++) {
-                        writers.getQuick(writerIndex).close();
+                        Misc.free(writers.getAndSetQuick(writerIndex, null));
                         writers.setQuick(writerIndex, (WalWriter) engine.getTableWriterAPI(tableName, "apply trans test"));
                     }
                 } else {
@@ -892,6 +892,23 @@ public class FuzzRunner {
     public void clearSeeds() {
         s0 = 0;
         s1 = 0;
+    }
+
+    /**
+     * Adds to the sink the timestamps of the rows that the createInitialTable methods copy into a new table whose
+     * designated timestamp has the type. A WAL table holds them once its first transaction applies. Call it after one
+     * of those methods created such a table.
+     */
+    public void collectInitialRowTimestamps(int timestampType, LongList sink) throws SqlException {
+        try (
+                RecordCursorFactory factory = engine.select("select ts from " + getDataTempTableName(timestampType), sqlExecutionContext);
+                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+        ) {
+            final Record record = cursor.getRecord();
+            while (cursor.hasNext()) {
+                sink.add(record.getTimestamp(0));
+            }
+        }
     }
 
     public TableToken createInitialTableEmptyNonWal(String tableName) throws SqlException {

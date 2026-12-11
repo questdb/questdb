@@ -249,7 +249,7 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
             @NotNull UnorderedPageFrameSequence<?> frameSequence,
             @Nullable UnorderedPageFrameSequence<?> stealingFrameSequence
     ) {
-        final long frameRowCount = frameSequence.getFrameRowCount(frameIndex);
+        long frameRowCount = frameSequence.getFrameRowCount(frameIndex);
         assert frameRowCount > 0;
         @SuppressWarnings("unchecked") final AsyncGroupByAtom atom = ((UnorderedPageFrameSequence<AsyncGroupByAtom>) frameSequence).getAtom();
 
@@ -268,6 +268,8 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
                 return;
             }
             final PageFrameMemory frameMemory = frameMemoryPool.navigateTo(frameIndex);
+            // A frame whose row count is inexact reports its decoded count once decoded.
+            frameRowCount = frameMemory.getRowCount();
             record.init(frameMemory);
 
             atom.resetLocalStats(slotId);
@@ -465,8 +467,7 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
             if (!frameSequence.isActive()) {
                 return;
             }
-            record = filterCtx.filter(record, frameSequence.getPageFrameAddressCache(), slotId, frameIndex,
-                    frameSequence.getFrameRowCount(frameIndex));
+            record = filterCtx.filter(record, frameSequence.getPageFrameAddressCache(), slotId, frameIndex);
             atom.resetLocalStats(slotId);
             final DirectLongList rows = filterCtx.getFilteredRows(slotId);
             final GroupByFunctionsUpdater functionUpdater = atom.getFunctionUpdater(slotId);

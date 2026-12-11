@@ -56,9 +56,11 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
+import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.cairo.wal.ApplyWal2TableJob;
+import io.questdb.cairo.wal.ViewWalWriter;
 import io.questdb.cairo.wal.WalLocker;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
@@ -67,6 +69,7 @@ import io.questdb.griffin.SqlCodeGenerator;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlParser;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.functions.catalogue.DumpThreadStacksFunctionFactory;
 import io.questdb.griffin.engine.functions.rnd.SharedRandom;
@@ -87,6 +90,8 @@ import io.questdb.std.FilesFacade;
 import io.questdb.std.FlyweightMessageContainer;
 import io.questdb.std.IOURingFacade;
 import io.questdb.std.IOURingFacadeImpl;
+import io.questdb.std.LowerCaseCharSequenceHashSet;
+import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.NumericException;
@@ -510,6 +515,8 @@ public abstract class AbstractCairoTest extends AbstractTest {
 
     @After
     public void tearDown() throws Exception {
+        // a test that failed half-way must not leave the next test's CREATE MATERIALIZED VIEW without the rules
+        SqlParser.setMatViewExplicitNamesCheckSkipped(false);
         try {
             tearDown(true);
             super.tearDown();
@@ -1002,6 +1009,20 @@ public abstract class AbstractCairoTest extends AbstractTest {
     }
 
     /**
+     * Runs a statement, typically CREATE MATERIALIZED VIEW, without the explicit column name rules that CREATE
+     * MATERIALIZED VIEW applies, the way versions before the rules ran it: the view's SQL may rely on generated
+     * column names and call zero-argument functions without parentheses.
+     */
+    protected static void executeWithoutExplicitNamesCheck(CharSequence sqlText) throws SqlException {
+        SqlParser.setMatViewExplicitNamesCheckSkipped(true);
+        try {
+            execute(sqlText);
+        } finally {
+            SqlParser.setMatViewExplicitNamesCheckSkipped(false);
+        }
+    }
+
+    /**
      * Runs {@code runnable} on its own ad-hoc {@link CairoEngine} bound to {@code pool}, same as a
      * plain {@link TestUtils#execute} call, except the shared engine's table-registry lock is
      * released first so the ad-hoc engine can create WAL tables of its own (the registry lock is
@@ -1117,6 +1138,32 @@ public abstract class AbstractCairoTest extends AbstractTest {
         if (isCompositePartitionRandomisationEnabled) {
             CompositePartitionRandomiser.sweepAfter(engine, executionContext, sqlText);
         }
+    }
+
+    // Gives the view the definition an earlier release recorded: its SQL with the dependencies, each "table" or
+    // "table:column,...", in the format version of such a definition, which has no version block, see
+    // ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION_INITIAL. An upgrade keeps the definition as it is. The WAL event
+    // of the definition carries the version, and its apply records the definition as a replica does, see
+    // ApplyWal2TableJob.
+    protected static void recordEarlierReleaseViewDefinition(String viewName, String... dependencies) {
+        final LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencyMap = new LowerCaseCharSequenceObjHashMap<>();
+        for (String dependency : dependencies) {
+            final int colon = dependency.indexOf(':');
+            final LowerCaseCharSequenceHashSet columns = new LowerCaseCharSequenceHashSet();
+            if (colon > -1) {
+                for (String column : dependency.substring(colon + 1).split(",")) {
+                    columns.add(column);
+                }
+            }
+            dependencyMap.put(colon > -1 ? dependency.substring(0, colon) : dependency, columns);
+        }
+        final TableToken viewToken = engine.verifyTableName(viewName);
+        final ViewDefinition current = engine.getViewGraph().getViewDefinition(viewToken);
+        Assert.assertNotNull(viewName, current);
+        try (ViewWalWriter walWriter = engine.getViewWalWriter(viewToken)) {
+            walWriter.replaceViewDefinition(current.getViewSql(), dependencyMap, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION_INITIAL);
+        }
+        drainWalAndViewQueues();
     }
 
     protected static void releaseInactive(CairoEngine engine) {
