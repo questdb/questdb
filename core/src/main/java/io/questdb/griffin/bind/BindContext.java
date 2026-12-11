@@ -42,6 +42,7 @@ import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.SubqueryCompiler;
 import io.questdb.griffin.TableFunctionSources;
 import io.questdb.griffin.model.ExpressionNode;
+import io.questdb.griffin.model.QueryColumn;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.model.WindowExpression;
 import io.questdb.griffin.plan.logical.AggregatePlan;
@@ -62,6 +63,7 @@ import io.questdb.griffin.plan.logical.PlanReadIds;
 import io.questdb.griffin.plan.logical.PlanTables;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.RequirementFact;
+import io.questdb.std.AbstractLowerCaseCharSequenceHashSet;
 import io.questdb.std.BoolList;
 import io.questdb.std.Chars;
 import io.questdb.std.GenericLexer;
@@ -69,8 +71,10 @@ import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.LowerCaseCharSequenceIntHashMap;
+import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
+import io.questdb.std.ObjObjHashMap;
 import io.questdb.std.ObjectPool;
 import org.jetbrains.annotations.Nullable;
 
@@ -124,9 +128,7 @@ final class BindContext implements Mutable {
      * {@link WildcardReads}. Only the SELECT of a view definition records them, see {@link #addWildcardColumn}.
      */
     final IntHashSet wildcardColumnIds = new IntHashSet();
-    final ObjList<BoundExpression> tmpArguments;
     final IntList tmpOuterColumns;
-    final IntList tmpPositions;
     final OutputSchema tmpScope;
     final ObjectPool<WindowExpression> windowSyntax;
     // whether each call of rowCountCalls counts every row, see classifyRowCount()
@@ -134,6 +136,8 @@ final class BindContext implements Mutable {
     // the calls classifyRowCount() classified in this compile
     private final ObjList<ExpressionNode> rowCountCalls = new ObjList<>();
     private final BindScopeStack scopes;
+    private final ObjList<SelectOverrides> selectOverridePool = new ObjList<>();
+    private final ObjObjHashMap<QueryModel, SelectOverrides> selectOverrides = new ObjObjHashMap<>();
     // type and position of each key the statement binds that a map key cannot hold, see addKey()
     private final IntList unsupportedKeys = new IntList();
     /**
@@ -142,11 +146,11 @@ final class BindContext implements Mutable {
      * resets it while it binds.
      */
     boolean isSetOperationBranch;
+    private int selectOverrideCount;
 
     /**
      * The context of the planner's binder; the statement's preparations, the expression rewriter and the function
-     * instantiator are the planner's, and the rewriter and instantiator share the argument, position and scope
-     * temporaries with this context.
+     * instantiator are the planner's, and the rewriter and instantiator share the scope temporary with this context.
      */
     BindContext(
             SubqueryCompiler subqueryCompiler,
@@ -175,8 +179,6 @@ final class BindContext implements Mutable {
         this.functionSources = functionSources;
         this.expressionRewriter = expressionRewriter;
         this.functionInstantiator = functionInstantiator;
-        this.tmpArguments = temporaries.arguments;
-        this.tmpPositions = temporaries.positions;
         this.tmpScope = temporaries.scope;
         this.tmpOuterColumns = temporaries.newIntList();
         this.planReadIds = planReadIds;
@@ -194,6 +196,13 @@ final class BindContext implements Mutable {
         wildcardColumnIds.clear();
         rowCountAnswers.clear();
         rowCountCalls.clear();
+        if (selectOverrideCount > 0) {
+            for (int i = 0; i < selectOverrideCount; i++) {
+                selectOverridePool.getQuick(i).clear();
+            }
+            selectOverrides.clear();
+            selectOverrideCount = 0;
+        }
         syntheticNodes.clear();
         windowSyntax.clear();
         unsupportedKeys.clear();
@@ -570,7 +579,7 @@ final class BindContext implements Mutable {
             return true;
         }
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
-            if (hasAggregate(model.getColumns().getQuick(i).getAst())) {
+            if (hasAggregate(selectAst(model, i))) {
                 return true;
             }
         }
@@ -690,18 +699,94 @@ final class BindContext implements Mutable {
         if (isOwnText && !executionContext.allowBareNoArgFunctionCalls()) {
             return;
         }
+        SelectOverrides overrides = null;
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
-            final ExpressionNode expression = model.getColumns().getQuick(i).getAst();
+            final ExpressionNode expression = selectAst(model, i);
             if (expression.type == ExpressionNode.LITERAL && !expression.isWildcard()
                     && FunctionBinder.findColumn(expression, scope, alias) == -1
                     && functionBinder.isNoArgCall(expression)) {
-                expression.type = ExpressionNode.FUNCTION;
-                if (isOwnText && bareNoArgCallPositions != null) {
-                    bareNoArgCallNames.add(Chars.toString(expression.token));
-                    bareNoArgCallPositions.add(expression.position);
+                if (overrides == null) {
+                    overrides = selectOverrides(model);
+                    overrides.ensureAsts(model);
                 }
+                final ExpressionNode promoted = bindingExpressions.next().of(
+                        ExpressionNode.FUNCTION, expression.token, expression.precedence, expression.position
+                );
+                promoted.isQuoted = expression.isQuoted;
+                overrides.asts.setQuick(i, promoted);
+                recordBareNoArgCall(expression);
             }
         }
+    }
+
+    void recordBareNoArgCall(ExpressionNode expression) {
+        if (expandedViews.size() == 0 && bareNoArgCallPositions != null) {
+            bareNoArgCallNames.add(Chars.toString(expression.token));
+            bareNoArgCallPositions.add(expression.position);
+        }
+    }
+
+    /**
+     * The alias set of {@code model}'s SELECT list, reflecting any binder-only column renames without mutating the
+     * parser's {@link QueryModel#getAliasToColumnMap()}.
+     */
+    AbstractLowerCaseCharSequenceHashSet selectAliases(QueryModel model) {
+        if (selectOverrideCount == 0) {
+            return model.getAliasToColumnMap();
+        }
+        final SelectOverrides overrides = selectOverrides.get(model);
+        return overrides != null && overrides.names.size() > 0 ? overrides.aliasSet : model.getAliasToColumnMap();
+    }
+
+    /**
+     * The alias of SELECT column {@code index} in {@code model}, reflecting binder-only renames without mutating
+     * {@link QueryColumn#getAlias()}.
+     */
+    CharSequence selectAlias(QueryModel model, int index) {
+        if (selectOverrideCount > 0) {
+            final SelectOverrides overrides = selectOverrides.get(model);
+            if (overrides != null && overrides.names.size() > 0) {
+                return overrides.names.getQuick(index);
+            }
+        }
+        return model.getColumns().getQuick(index).getAlias();
+    }
+
+    /**
+     * The AST of SELECT column {@code index} in {@code model}, reflecting bare no-arg function promotions without
+     * mutating parser {@link ExpressionNode}s.
+     */
+    ExpressionNode selectAst(QueryModel model, int index) {
+        if (selectOverrideCount == 0) {
+            return model.getColumns().getQuick(index).getAst();
+        }
+        final SelectOverrides overrides = selectOverrides.get(model);
+        return overrides != null && overrides.asts.size() > 0 ? overrides.asts.getQuick(index) : model.getColumns().getQuick(index).getAst();
+    }
+
+    /**
+     * The name of SELECT column {@code index} in {@code model}, reflecting binder-only renames without mutating
+     * {@link QueryColumn#getName()}.
+     */
+    CharSequence selectName(QueryModel model, int index) {
+        if (selectOverrideCount == 0) {
+            return model.getColumns().getQuick(index).getName();
+        }
+        final SelectOverrides overrides = selectOverrides.get(model);
+        return overrides != null && overrides.names.size() > 0 ? overrides.names.getQuick(index) : model.getColumns().getQuick(index).getName();
+    }
+
+    SelectOverrides selectOverrides(QueryModel model) {
+        SelectOverrides overrides = selectOverrides.get(model);
+        if (overrides == null) {
+            if (selectOverrideCount == selectOverridePool.size()) {
+                selectOverridePool.add(new SelectOverrides());
+            }
+            overrides = selectOverridePool.getQuick(selectOverrideCount++);
+            overrides.clear();
+            selectOverrides.put(model, overrides);
+        }
+        return overrides;
     }
 
     /**
@@ -858,13 +943,13 @@ final class BindContext implements Mutable {
         boolean isRowCount = false;
         if (hasNonNullRowCountOverload(call.token) && isInputFree(call.rhs)) {
             final BoundExpression argument = call.paramCount == 0 ? null : functionBinder.bind(call.rhs, emptySchema, null, executionContext);
-            if (argument != null && RequirementFact.firstAdministrative(argument) != null) {
+            if (argument != null && (!(argument instanceof ConstantExpression) || RequirementFact.firstAdministrative(argument) != null)) {
                 isRowCount = false;
             } else if (argument != null && ColumnType.isBoolean(argument.getDataType())) {
-                isRowCount = argument instanceof ConstantExpression;
+                isRowCount = true;
             } else {
                 final FunctionExpression count = call.windowExpression == null
-                        ? functionBinder.bindAggregate(call, emptySchema, null, executionContext)
+                        ? bindRowCountAggregate(call, argument, executionContext)
                         : bindOverAllRows(call, executionContext);
                 isRowCount = argument == null ? count.isRowCount() : isNonNullCount(count, executionContext);
             }
@@ -872,6 +957,16 @@ final class BindContext implements Mutable {
         rowCountCalls.add(call);
         rowCountAnswers.add(isRowCount);
         return isRowCount;
+    }
+
+    private FunctionExpression bindRowCountAggregate(ExpressionNode call, @Nullable BoundExpression argument, SqlExecutionContext executionContext)
+            throws SqlException {
+        final ObjList<BoundExpression> arguments = functionBinder.getCallArguments();
+        final int base = arguments.size();
+        if (argument != null) {
+            arguments.add(argument);
+        }
+        return (FunctionExpression) functionBinder.bindCall(call.token, call.position, base, emptySchema, executionContext);
     }
 
     /**
@@ -943,5 +1038,47 @@ final class BindContext implements Mutable {
             }
         }
         return -1;
+    }
+
+    static final class SelectOverrides implements Mutable {
+        final LowerCaseCharSequenceHashSet aliasSet = new LowerCaseCharSequenceHashSet();
+        final ObjList<ExpressionNode> asts = new ObjList<>();
+        final ObjList<CharSequence> names = new ObjList<>();
+
+        @Override
+        public void clear() {
+            aliasSet.clear();
+            asts.clear();
+            names.clear();
+        }
+
+        void ensureAsts(QueryModel model) {
+            if (asts.size() == 0) {
+                final ObjList<QueryColumn> columns = model.getColumns();
+                for (int i = 0, n = columns.size(); i < n; i++) {
+                    asts.add(columns.getQuick(i).getAst());
+                }
+            }
+        }
+
+        void ensureNames(QueryModel model) {
+            if (names.size() == 0) {
+                final ObjList<QueryColumn> columns = model.getColumns();
+                for (int i = 0, n = columns.size(); i < n; i++) {
+                    final QueryColumn column = columns.getQuick(i);
+                    names.add(column.getName());
+                    if (column.getAlias() != null) {
+                        aliasSet.add(column.getAlias());
+                    }
+                }
+                final LowerCaseCharSequenceObjHashMap<QueryColumn> map = model.getAliasToColumnMap();
+                for (int i = 0, n = map.getKeyCount(); i < n; i++) {
+                    final CharSequence key = map.getKey(i);
+                    if (key != null) {
+                        aliasSet.add(key);
+                    }
+                }
+            }
+        }
     }
 }

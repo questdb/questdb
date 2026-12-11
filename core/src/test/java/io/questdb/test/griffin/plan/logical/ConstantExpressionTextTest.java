@@ -25,13 +25,22 @@
 package io.questdb.test.griffin.plan.logical;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.GeoHashes;
+import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.std.Decimals;
 import io.questdb.std.Long256Impl;
 import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.function.Supplier;
 
 /**
  * Pins the text of a bound constant in each of its renderings: the text of a text constant
@@ -146,6 +155,249 @@ public class ConstantExpressionTextTest {
         Assert.assertEquals("a", a.getChars().toString());
         Assert.assertEquals(MULTI_BYTE, nonAscii.getChars().toString());
         Assert.assertEquals(MULTI_BYTE, nonAscii.getSymbolKeyText().toString());
+    }
+
+    @Test
+    public void testAllConstantTypesMatchRuntimeFunction() {
+        final ObjList<ConstantExpression> cases = buildAllCases();
+        for (int i = 0, n = cases.size(); i < n; i++) {
+            final ConstantExpression c = cases.getQuick(i);
+            final Function f = FunctionInstantiator.constantFunction(c);
+            final String label = describe(c);
+
+            Assert.assertEquals(label + " isNull", f.isNullConstant(), c.isNull());
+            assertSameOutcome(label + " getBool", () -> f.getBool(null), c::getBool);
+            assertSameOutcome(label + " getByte", () -> f.getByte(null), c::getByte);
+            assertSameOutcome(label + " getShort", () -> f.getShort(null), c::getShort);
+            assertSameOutcome(label + " getChar", () -> f.getChar(null), c::getChar);
+            assertSameOutcome(label + " getInt", () -> f.getInt(null), c::getInt);
+            assertSameOutcome(label + " getLong", () -> f.getLong(null), c::getLong);
+            assertSameFloatOutcome(label + " getFloat", () -> f.getFloat(null), c::getFloat);
+            assertSameDoubleOutcome(label + " getDouble", () -> f.getDouble(null), c::getDouble);
+            assertSameOutcome(label + " getDate", () -> f.getDate(null), c::getDate);
+            assertSameOutcome(label + " getTimestamp", () -> f.getTimestamp(null), c::getTimestamp);
+            assertSameOutcome(label + " getIPv4", () -> f.getIPv4(null), c::getIPv4);
+            assertSameStrOutcome(label + " getStr", () -> f.getStrA(null), c::getStr);
+            assertSameUtf8Outcome(label + " getUtf8", () -> f.getVarcharA(null), c::getUtf8);
+        }
+    }
+
+    private static void assertSameDoubleOutcome(String label, Supplier<Double> expected, Supplier<Double> actual) {
+        Throwable expectedErr = null;
+        double expectedVal = 0;
+        try {
+            expectedVal = expected.get();
+        } catch (Throwable t) {
+            expectedErr = t;
+        }
+        Throwable actualErr = null;
+        double actualVal = 0;
+        try {
+            actualVal = actual.get();
+        } catch (Throwable t) {
+            actualErr = t;
+        }
+        if (expectedErr != null || actualErr != null) {
+            assertSameException(label, expectedErr, actualErr);
+            return;
+        }
+        Assert.assertEquals(label, Double.doubleToRawLongBits(expectedVal), Double.doubleToRawLongBits(actualVal));
+    }
+
+    private static void assertSameException(String label, Throwable expected, Throwable actual) {
+        if (expected == null) {
+            Assert.fail(label + ": expected value, got " + actual);
+        }
+        if (actual == null) {
+            Assert.fail(label + ": expected " + expected + ", got value");
+        }
+        Assert.assertEquals(label + " exception class", expected.getClass(), actual.getClass());
+        if (expected instanceof ImplicitCastException) {
+            Assert.assertEquals(label + " exception message", expected.getMessage(), actual.getMessage());
+        }
+    }
+
+    private static void assertSameFloatOutcome(String label, Supplier<Float> expected, Supplier<Float> actual) {
+        Throwable expectedErr = null;
+        float expectedVal = 0;
+        try {
+            expectedVal = expected.get();
+        } catch (Throwable t) {
+            expectedErr = t;
+        }
+        Throwable actualErr = null;
+        float actualVal = 0;
+        try {
+            actualVal = actual.get();
+        } catch (Throwable t) {
+            actualErr = t;
+        }
+        if (expectedErr != null || actualErr != null) {
+            assertSameException(label, expectedErr, actualErr);
+            return;
+        }
+        Assert.assertEquals(label, Float.floatToRawIntBits(expectedVal), Float.floatToRawIntBits(actualVal));
+    }
+
+    private static <T> void assertSameOutcome(String label, Supplier<T> expected, Supplier<T> actual) {
+        Throwable expectedErr = null;
+        T expectedVal = null;
+        try {
+            expectedVal = expected.get();
+        } catch (Throwable t) {
+            expectedErr = t;
+        }
+        Throwable actualErr = null;
+        T actualVal = null;
+        try {
+            actualVal = actual.get();
+        } catch (Throwable t) {
+            actualErr = t;
+        }
+        if (expectedErr != null || actualErr != null) {
+            assertSameException(label, expectedErr, actualErr);
+            return;
+        }
+        Assert.assertEquals(label, expectedVal, actualVal);
+    }
+
+    private static void assertSameStrOutcome(String label, Supplier<CharSequence> expected, Supplier<CharSequence> actual) {
+        assertSameOutcome(
+                label,
+                () -> {
+                    final CharSequence s = expected.get();
+                    return s == null ? null : s.toString();
+                },
+                () -> {
+                    final CharSequence s = actual.get();
+                    return s == null ? null : s.toString();
+                }
+        );
+    }
+
+    private static void assertSameUtf8Outcome(String label, Supplier<Utf8Sequence> expected, Supplier<Utf8Sequence> actual) {
+        assertSameOutcome(
+                label,
+                () -> {
+                    final Utf8Sequence s = expected.get();
+                    return s == null ? null : s.toString();
+                },
+                () -> {
+                    final Utf8Sequence s = actual.get();
+                    return s == null ? null : s.toString();
+                }
+        );
+    }
+
+    private static ObjList<ConstantExpression> buildAllCases() {
+        final ObjList<ConstantExpression> cases = new ObjList<>();
+        cases.add(new ConstantExpression().ofNull(0));
+        cases.add(new ConstantExpression().ofBoolean(false, 0));
+        cases.add(new ConstantExpression().ofBoolean(true, 0));
+        cases.add(new ConstantExpression().ofByte(Byte.MIN_VALUE, 0));
+        cases.add(new ConstantExpression().ofByte((byte) -1, 0));
+        cases.add(new ConstantExpression().ofByte((byte) 0, 0));
+        cases.add(new ConstantExpression().ofByte((byte) 1, 0));
+        cases.add(new ConstantExpression().ofByte(Byte.MAX_VALUE, 0));
+        cases.add(new ConstantExpression().ofShort(Short.MIN_VALUE, 0));
+        cases.add(new ConstantExpression().ofShort((short) -1, 0));
+        cases.add(new ConstantExpression().ofShort((short) 0, 0));
+        cases.add(new ConstantExpression().ofShort((short) 65, 0));
+        cases.add(new ConstantExpression().ofShort(Short.MAX_VALUE, 0));
+        cases.add(new ConstantExpression().ofChar((char) 0, 0));
+        cases.add(new ConstantExpression().ofChar('0', 0));
+        cases.add(new ConstantExpression().ofChar('5', 0));
+        cases.add(new ConstantExpression().ofChar('9', 0));
+        cases.add(new ConstantExpression().ofChar('a', 0));
+        cases.add(new ConstantExpression().ofChar('é', 0));
+        cases.add(new ConstantExpression().ofInt(Numbers.INT_NULL, 0));
+        cases.add(new ConstantExpression().ofInt(Numbers.INT_NULL + 1, 0));
+        cases.add(new ConstantExpression().ofInt(-1, 0));
+        cases.add(new ConstantExpression().ofInt(0, 0));
+        cases.add(new ConstantExpression().ofInt(1, 0));
+        cases.add(new ConstantExpression().ofInt(Integer.MAX_VALUE, 0));
+        cases.add(new ConstantExpression().ofLong(Numbers.LONG_NULL, 0));
+        cases.add(new ConstantExpression().ofLong(Numbers.LONG_NULL + 1, 0));
+        cases.add(new ConstantExpression().ofLong(-1L, 0));
+        cases.add(new ConstantExpression().ofLong(0L, 0));
+        cases.add(new ConstantExpression().ofLong(1L, 0));
+        cases.add(new ConstantExpression().ofLong(Long.MAX_VALUE, 0));
+        cases.add(new ConstantExpression().ofDate(Numbers.LONG_NULL, 0));
+        cases.add(new ConstantExpression().ofDate(-86_400_000L, 0));
+        cases.add(new ConstantExpression().ofDate(0L, 0));
+        cases.add(new ConstantExpression().ofDate(1_700_000_000_000L, 0));
+        for (int tsType : new int[]{ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO}) {
+            cases.add(new ConstantExpression().ofTimestamp(Numbers.LONG_NULL, tsType, 0));
+            cases.add(new ConstantExpression().ofTimestamp(-1_000_000L, tsType, 0));
+            cases.add(new ConstantExpression().ofTimestamp(0L, tsType, 0));
+            cases.add(new ConstantExpression().ofTimestamp(1_700_000_000_123_456L, tsType, 0));
+        }
+        cases.add(new ConstantExpression().ofFloat(Float.NaN, 0));
+        cases.add(new ConstantExpression().ofFloat(Float.NEGATIVE_INFINITY, 0));
+        cases.add(new ConstantExpression().ofFloat(Float.POSITIVE_INFINITY, 0));
+        cases.add(new ConstantExpression().ofFloat(-0.0f, 0));
+        cases.add(new ConstantExpression().ofFloat(0.0f, 0));
+        cases.add(new ConstantExpression().ofFloat(Float.MIN_VALUE, 0));
+        cases.add(new ConstantExpression().ofFloat(-1.5f, 0));
+        cases.add(new ConstantExpression().ofFloat(Float.MAX_VALUE, 0));
+        cases.add(new ConstantExpression().ofDouble(Double.NaN, 0));
+        cases.add(new ConstantExpression().ofDouble(Double.NEGATIVE_INFINITY, 0));
+        cases.add(new ConstantExpression().ofDouble(Double.POSITIVE_INFINITY, 0));
+        cases.add(new ConstantExpression().ofDouble(-0.0, 0));
+        cases.add(new ConstantExpression().ofDouble(0.0, 0));
+        cases.add(new ConstantExpression().ofDouble(Double.MIN_VALUE, 0));
+        cases.add(new ConstantExpression().ofDouble(-1.5, 0));
+        cases.add(new ConstantExpression().ofDouble(1.0e100, 0));
+        cases.add(new ConstantExpression().ofDouble(Double.MAX_VALUE, 0));
+        final String[] texts = {
+                null, "", "0", "42", "-128", "3.25", "a", "abc",
+                "192.168.1.1", "2024-02-29T12:34:56.789000Z", MULTI_BYTE
+        };
+        for (String text : texts) {
+            cases.add(new ConstantExpression().ofString(text, 0));
+            cases.add(new ConstantExpression().ofSymbol(text, 0));
+            cases.add(new ConstantExpression().ofVarchar(text == null ? null : new Utf8String(text), 0));
+        }
+        cases.add(new ConstantExpression().ofIPv4(Numbers.IPv4_NULL, 0));
+        cases.add(new ConstantExpression().ofIPv4(1, 0));
+        cases.add(new ConstantExpression().ofIPv4(0xC0A80101, 0));
+        cases.add(new ConstantExpression().ofUuid(Numbers.LONG_NULL, Numbers.LONG_NULL, 0));
+        cases.add(new ConstantExpression().ofUuid(1L, 2L, 0));
+        cases.add(new ConstantExpression().ofLong128(Numbers.LONG_NULL, Numbers.LONG_NULL, 0));
+        cases.add(new ConstantExpression().ofLong128(1L, 2L, 0));
+        cases.add(new ConstantExpression().ofLong256(Long256Impl.NULL_LONG256, 0));
+        final Long256Impl l256 = new Long256Impl();
+        l256.setAll(12345L, 2L, 3L, 4L);
+        cases.add(new ConstantExpression().ofLong256(l256, 0));
+        cases.add(new ConstantExpression().ofGeoHash(GeoHashes.BYTE_NULL, ColumnType.getGeoHashTypeWithBits(5), 0));
+        cases.add(new ConstantExpression().ofGeoHash(0b10101L, ColumnType.getGeoHashTypeWithBits(5), 0));
+        cases.add(new ConstantExpression().ofGeoHash(GeoHashes.SHORT_NULL, ColumnType.getGeoHashTypeWithBits(10), 0));
+        cases.add(new ConstantExpression().ofGeoHash(0b1010101010L, ColumnType.getGeoHashTypeWithBits(10), 0));
+        cases.add(new ConstantExpression().ofGeoHash(GeoHashes.INT_NULL, ColumnType.getGeoHashTypeWithBits(20), 0));
+        cases.add(new ConstantExpression().ofGeoHash(12345L, ColumnType.getGeoHashTypeWithBits(20), 0));
+        cases.add(new ConstantExpression().ofGeoHash(GeoHashes.NULL, ColumnType.getGeoHashTypeWithBits(40), 0));
+        cases.add(new ConstantExpression().ofGeoHash(123456789L, ColumnType.getGeoHashTypeWithBits(40), 0));
+        cases.add(new ConstantExpression().ofDecimal(ColumnType.getDecimalType(2, 1), 0, 0, 0, Decimals.DECIMAL8_NULL, 0));
+        cases.add(new ConstantExpression().ofDecimal(ColumnType.getDecimalType(2, 1), 0, 0, 0, 12, 0));
+        cases.add(new ConstantExpression().ofDecimal(ColumnType.getDecimalType(4, 2), 0, 0, 0, Decimals.DECIMAL16_NULL, 0));
+        cases.add(new ConstantExpression().ofDecimal(ColumnType.getDecimalType(4, 2), 0, 0, 0, 1234, 0));
+        cases.add(new ConstantExpression().ofDecimal(ColumnType.getDecimalType(9, 2), 0, 0, 0, Decimals.DECIMAL32_NULL, 0));
+        cases.add(new ConstantExpression().ofDecimal(ColumnType.getDecimalType(9, 2), 0, 0, 0, 123456, 0));
+        cases.add(new ConstantExpression().ofDecimal(ColumnType.getDecimalType(18, 2), 0, 0, 0, Decimals.DECIMAL64_NULL, 0));
+        cases.add(new ConstantExpression().ofDecimal(ColumnType.getDecimalType(18, 2), 0, 0, 0, 123456789L, 0));
+        cases.add(new ConstantExpression().ofDecimal(ColumnType.getDecimalType(38, 4), 0, 0, Decimals.DECIMAL128_HI_NULL, Decimals.DECIMAL128_LO_NULL, 0));
+        cases.add(new ConstantExpression().ofDecimal(ColumnType.getDecimalType(38, 4), 0, 0, 1L, 2L, 0));
+        cases.add(new ConstantExpression().ofDecimal(ColumnType.getDecimalType(76, 4), Decimals.DECIMAL256_HH_NULL, Decimals.DECIMAL256_HL_NULL, Decimals.DECIMAL256_LH_NULL, Decimals.DECIMAL256_LL_NULL, 0));
+        cases.add(new ConstantExpression().ofDecimal(ColumnType.getDecimalType(76, 4), 0, 0, 1L, 2L, 0));
+        cases.add(new ConstantExpression().ofInterval(Numbers.LONG_NULL, Numbers.LONG_NULL, ColumnType.INTERVAL_TIMESTAMP_MICRO, 0));
+        cases.add(new ConstantExpression().ofInterval(0L, 100L, ColumnType.INTERVAL_TIMESTAMP_MICRO, 0));
+        cases.add(new ConstantExpression().ofInterval(0L, 100L, ColumnType.INTERVAL_TIMESTAMP_NANO, 0));
+        cases.add(new ConstantExpression().ofBinaryNull(0));
+        return cases;
+    }
+
+    private static String describe(ConstantExpression c) {
+        return ColumnType.nameOf(c.getDataType()) + "(long=" + c.getLongValue() + ", null=" + c.isNull() + ")";
     }
 
     private static void assertEquals(String message, String expected, CharSequence actual) {

@@ -136,10 +136,11 @@ final class CorrelatedChainRewriter {
             final int columnId = mapping.columnIdAt(i);
             int keyIndex = groupingIndex(aggregate, columnId);
             if (keyIndex < 0) {
-                final int type = input.getColumnType(input.getColumnIndexById(columnId));
+                final int inputIndex = input.getColumnIndexById(columnId);
+                final int type = input.getColumnType(inputIndex);
                 aggregate.getGroupingExpressions().add(context.column(columnId, type, aggregate.getPosition()));
                 keyIndex = aggregate.getGroupingExpressions().size() - 1;
-                ctx.insertColumn(output, keyIndex, context.newColumnId(), ctx.outerRefName(mapping.outerIdAt(i)), type);
+                ctx.insertColumn(output, keyIndex, input, inputIndex, context.newColumnId(), ctx.outerRefName(mapping.outerIdAt(i)));
             }
             mapping.setColumnIdAt(i, output.getColumnId(keyIndex));
         }

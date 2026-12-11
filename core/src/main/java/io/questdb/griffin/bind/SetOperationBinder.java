@@ -92,8 +92,9 @@ final class SetOperationBinder {
             targetTypes.add(type);
         }
         if (plan.isCastRequired()) {
-            validateCasts(left, targetTypes, plan.getPosition());
-            validateCasts(right, targetTypes, plan.getRightPosition());
+            final IntList castTypes = plan.getCastTypes();
+            validateCasts(left, castTypes, plan.getPosition());
+            validateCasts(right, castTypes, plan.getRightPosition());
         }
         if (plan.getOperation().isRowKeyed()) {
             for (int i = 0, n = targetTypes.size(); i < n; i++) {

@@ -258,6 +258,18 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     }
 
     /**
+     * Generates set-operation cast functions directly for parity testing against {@link io.questdb.griffin.plan.logical.SetOperationCasts#validateCast}.
+     */
+    @TestOnly
+    public static ObjList<Function> generateSetOperationCastFunctions(
+            SqlExecutionContext executionContext,
+            RecordMetadata castToMetadata,
+            RecordMetadata castFromMetadata
+    ) throws SqlException {
+        return SetOperationFactoryGenerator.generateCastFunctionsForTest(executionContext, castToMetadata, castFromMetadata);
+    }
+
+    /**
      * Consumes the generated query factory, or null for a statement without a query.
      */
     public RecordCursorFactory generateExplain(ExecutionModel model, @Nullable RecordCursorFactory factory, int format) {
@@ -457,7 +469,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             Misc.free(base, th);
             throw th;
         }
-        return new SelectedRecordCursorFactory(metadata, mapping, base);
+        return CodegenSupport.select(metadata, mapping, base, false);
     }
 
     /**
@@ -686,7 +698,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return factory;
     }
 
-    static RecordCursorFactory closeAfter(Closeable resource, RecordCursorFactory factory) {
+    static <T extends RecordCursorFactory> T closeAfter(Closeable resource, T factory) {
         try {
             Misc.free(resource);
         } catch (Throwable th) {
@@ -789,7 +801,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             leaf = generate(frame, input, executionContext);
             try {
                 final Function function = functionInstantiator.instantiate(predicate, input.getOutput(), leaf.getMetadata(), executionContext);
-                target.of(predicate, input.getOutput(), function, filter.getAlgorithm() == FilterPlan.Algorithm.PARALLEL
+                target.of(predicate, input.getOutput(), function, filter.getAlgorithm().isParallel()
                         && FilterFactoryGenerator.isJitApplicable(LogicalPlans.hasUpdateScan(filter.getChild()), executionContext));
                 if (input instanceof FunctionSourcePlan source) {
                     scanGenerator.configurePushdown(frame, source, leaf, predicate, executionContext);

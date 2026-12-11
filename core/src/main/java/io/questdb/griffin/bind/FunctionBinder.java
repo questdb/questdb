@@ -695,7 +695,13 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                         yield bindStandaloneName(node);
                     }
                     final int index = findColumn(node, frame.input, frame.inputAlias);
-                    yield index == -1 && isNoArgCall(node) ? resolveCall(node, 0) : createColumn(node, index);
+                    if (index == -1
+                            && (ctx.expandedViews.size() > 0 || frame.executionContext.allowBareNoArgFunctionCalls())
+                            && isNoArgCall(node)) {
+                        ctx.recordBareNoArgCall(node);
+                        yield resolveCall(node, 0);
+                    }
+                    yield createColumn(node, index);
                 }
                 case ExpressionNode.BIND_VARIABLE -> createParameter(node);
                 case ExpressionNode.MEMBER_ACCESS -> {

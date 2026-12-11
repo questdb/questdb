@@ -150,6 +150,23 @@ public final class LogicalPlans {
     }
 
     /**
+     * Walks the top-level conjuncts of an AND predicate tree in left-to-right order, stopping early when
+     * {@code visitor} returns {@link TreeWalk#STOP}. Returns {@code true} if every conjunct returned
+     * {@link TreeWalk#CONTINUE} (or {@link TreeWalk#SKIP_CHILDREN}), or {@code false} when stopped early.
+     */
+    public static boolean walkConjuncts(BoundExpression predicate, ExpressionVisitor visitor) {
+        if (predicate instanceof FunctionExpression call && call.isAnd()) {
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                if (!walkConjuncts(call.argumentAt(i), visitor)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return visitor.visit(predicate) != TreeWalk.STOP;
+    }
+
+    /**
      * Adds the ids of the input columns the expression reads that the sink does not hold yet, in the order a
      * projection reads them: a call's column arguments before its nested ones, the last argument of three or more
      * first.
@@ -932,17 +949,13 @@ public final class LogicalPlans {
      * True when the plan is a projection that only declares a designated timestamp over its unchanged input.
      */
     public static boolean isTimestampDeclarationOnly(LogicalPlan plan) {
-        if (!(plan instanceof ProjectPlan project) || !project.hasTimestampDeclaration()) {
+        if (!(plan instanceof ProjectPlan project) || !project.hasTimestampDeclaration() || !isIdentityColumnMapping(project)) {
             return false;
         }
         final OutputSchema input = project.getChild().getOutput();
-        if (project.getExpressions().size() != input.getColumnCount()) {
-            return false;
-        }
-        for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
-            if (!(project.getExpressions().getQuick(i) instanceof ColumnExpression column) || column.isCast() || !column.isDirectReference()
-                    || input.getColumnIndexById(column.getColumnId()) != i || input.getColumnType(i) != project.getOutput().getColumnType(i)
-                    || !Chars.equals(input.getColumnName(i), project.getOutput().getColumnName(i))) {
+        final OutputSchema output = project.getOutput();
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            if (!Chars.equals(input.getColumnName(i), output.getColumnName(i))) {
                 return false;
             }
         }
@@ -1379,21 +1392,30 @@ public final class LogicalPlans {
      * Skips column projections that keep every input column at its position and type: only the names differ.
      */
     public static LogicalPlan skipRenames(LogicalPlan plan) {
-        while (plan instanceof ProjectPlan project && !project.hasTimestampDeclaration() && !project.hasUpdateConversions()) {
-            final OutputSchema input = project.getChild().getOutput();
-            final OutputSchema output = project.getOutput();
-            if (output.getColumnCount() != input.getColumnCount() || output.getTimestampIndex() != input.getTimestampIndex()) {
-                return plan;
-            }
-            for (int i = 0, n = output.getColumnCount(); i < n; i++) {
-                if (!(project.getExpressions().getQuick(i) instanceof ColumnExpression column) || !column.isDirectReference() || column.isCast()
-                        || column.getColumnId() != input.getColumnId(i) || output.getColumnType(i) != input.getColumnType(i)) {
-                    return plan;
-                }
-            }
+        while (plan instanceof ProjectPlan project && !project.hasTimestampDeclaration()
+                && project.getOutput().getTimestampIndex() == project.getChild().getOutput().getTimestampIndex()
+                && isIdentityColumnMapping(project)) {
             plan = project.getChild();
         }
         return plan;
+    }
+
+    private static boolean isIdentityColumnMapping(ProjectPlan project) {
+        if (project.hasUpdateConversions()) {
+            return false;
+        }
+        final OutputSchema input = project.getChild().getOutput();
+        final OutputSchema output = project.getOutput();
+        if (output.getColumnCount() != input.getColumnCount()) {
+            return false;
+        }
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            if (!(project.getExpressions().getQuick(i) instanceof ColumnExpression column) || !column.isDirectReference() || column.isCast()
+                    || column.getColumnId() != input.getColumnId(i) || output.getColumnType(i) != input.getColumnType(i)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**

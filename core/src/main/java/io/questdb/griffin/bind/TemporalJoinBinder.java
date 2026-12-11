@@ -736,11 +736,10 @@ final class TemporalJoinBinder implements Mutable {
         }
     }
 
-    static CharSequence windowJoinAggregateName(ExpressionNode node, QueryModel model) {
+    private CharSequence windowJoinAggregateName(ExpressionNode node, QueryModel model) {
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
-            final QueryColumn column = model.getColumns().getQuick(i);
-            if (column.getAst() == node) {
-                return column.getName();
+            if (ctx.selectAst(model, i) == node) {
+                return ctx.selectName(model, i);
             }
         }
         return node.token;
@@ -989,8 +988,10 @@ final class TemporalJoinBinder implements Mutable {
 
         final BindScope.AggregateScope aggregateScope = bindScope.aggregate();
         aggregateScope.clearNodes();
+        final boolean isModelColumns = aggregateColumns == model.getColumns();
         for (int i = 0, n = aggregateColumns == null ? 0 : aggregateColumns.size(); i < n; i++) {
-            aggregateBinder.collectAggregateNodes(aggregateColumns.getQuick(i).getAst(), true, executionContext);
+            final ExpressionNode ast = isModelColumns ? ctx.selectAst(model, i) : aggregateColumns.getQuick(i).getAst();
+            aggregateBinder.collectAggregateNodes(ast, true, executionContext);
         }
         final IntList windowJoinAggregateSteps = bindScope.join().windowJoinAggregateSteps;
         windowJoinAggregateSteps.clear();
@@ -1048,15 +1049,16 @@ final class TemporalJoinBinder implements Mutable {
         aggregateColumns.clear();
         aggregateSources.clear();
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
-            collectWindowJoinAggregateOccurrences(model.getColumns().getQuick(i).getAst(), plan, aggregateSources, aggregateColumns);
+            collectWindowJoinAggregateOccurrences(ctx.selectAst(model, i), plan, aggregateSources, aggregateColumns);
         }
         scope.resetAliases();
         scope.projectionAliasIndexes.clear();
         final ProjectPlan project = ctx.planNodes.projects.next().of(plan, model.getModelPosition());
         scope.sourceProjectionIndexes.setAll(output.getColumnCount(), -1);
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
-            final QueryColumn column = model.getColumns().getQuick(i);
-            final ExpressionNode expression = column.getAst();
+            final ExpressionNode expression = ctx.selectAst(model, i);
+            final CharSequence columnAlias = ctx.selectAlias(model, i);
+            final CharSequence columnName = ctx.selectName(model, i);
             if (expression.isWildcard()) {
                 for (int s = 0, m = plan.getSteps().size(); s < m; s++) {
                     final WindowJoinStep step = plan.getSteps().getQuick(s);
@@ -1080,12 +1082,12 @@ final class TemporalJoinBinder implements Mutable {
             } else if (expression.type == ExpressionNode.LITERAL) {
                 rejectWindowJoinReads(expression, plan);
                 final int resolved = ctx.bindColumnIndex(expression, output, masterAlias);
-                ctx.addProjection(project, output, resolved, column.getAlias() != null ? column.getAlias() : output.getColumnName(resolved),
+                ctx.addProjection(project, output, resolved, columnAlias != null ? columnAlias : output.getColumnName(resolved),
                         expression.position, true);
             } else {
                 rejectWindowJoinReads(expression, plan);
                 final BoundExpression bound = ctx.functionBinder.bindValue(expression, output, masterAlias, aggregateSources, aggregateColumns, executionContext);
-                ctx.addProjection(project, bound, null, column.getName(), true);
+                ctx.addProjection(project, bound, null, columnName, true);
                 scope.projectionAliasIndexes.add(project.getExpressions().size() - 1);
             }
         }

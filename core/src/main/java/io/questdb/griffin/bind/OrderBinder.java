@@ -313,12 +313,13 @@ final class OrderBinder implements Mutable {
      * Whether every ORDER BY expression of {@code source}, whose one select column {@code column} counts its rows, orders
      * one row as it is: a constant, a row count, see {@link BindContext#isRowCount}, or the name of the column.
      */
-    boolean isRowCountOrder(QueryColumn column, QueryModel source, SqlExecutionContext executionContext) throws SqlException {
+    boolean isRowCountOrder(QueryModel model, int columnIndex, QueryModel source, SqlExecutionContext executionContext) throws SqlException {
+        final CharSequence columnName = ctx.selectName(model, columnIndex);
         for (int i = 0, n = source.getOrderBy().size(); i < n; i++) {
             final ExpressionNode order = source.getOrderBy().getQuick(i);
             if (order.type != ExpressionNode.CONSTANT && !ctx.isRowCount(order, executionContext)
                     && (order.type != ExpressionNode.LITERAL || FunctionBinder.qualifierEnd(order, null) >= 0
-                    || !isNameSpelling(column.getName(), order.token))) {
+                    || !isNameSpelling(columnName, order.token))) {
                 return false;
             }
         }
@@ -484,14 +485,13 @@ final class OrderBinder implements Mutable {
     }
 
     LogicalPlan bindRowCount(QueryModel model, QueryModel source, LogicalPlan input, SqlExecutionContext executionContext) throws SqlException {
-        final QueryColumn column = model.getColumns().getQuick(0);
-        final ExpressionNode expression = column.getAst();
+        final ExpressionNode expression = ctx.selectAst(model, 0);
         final FunctionExpression count = ctx.functionBinder.bindAggregate(ctx.rowCountCall(expression, executionContext), input.getOutput(), sourceAlias(source), executionContext);
         final AggregatePlan aggregate = ctx.aggregate(input, expression.position);
         aggregate.getAggregates().add(count);
         // The output keeps the SELECT name an enclosing query reads; the count factory names its column count under
         // any spelling, see PlanToFactoryRules.factoryColumnName.
-        aggregate.getOutput().add(ctx.planNodes.nextColumnId(), ctx.createOutputName(column.getName()), count.getDataType(), true);
+        aggregate.getOutput().add(ctx.planNodes.nextColumnId(), ctx.createOutputName(ctx.selectName(model, 0)), count.getDataType(), true);
         final boolean isOrderBound = !ctx.hasDeferredOrder(source);
         LogicalPlan result = aggregate;
         if (isOrderBound && source.getOrderBy().size() > 0) {
@@ -729,7 +729,7 @@ final class OrderBinder implements Mutable {
     ObjList<ExpressionNode> selectExpressions(QueryModel model) {
         selectExpressions.clear();
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
-            selectExpressions.add(model.getColumns().getQuick(i).getAst());
+            selectExpressions.add(ctx.selectAst(model, i));
         }
         return selectExpressions;
     }

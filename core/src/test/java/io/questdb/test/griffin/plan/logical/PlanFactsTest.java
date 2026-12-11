@@ -581,6 +581,56 @@ public class PlanFactsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDynamicPlanParanoiaToggle() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT)");
+            execute("INSERT INTO o VALUES (1, 1), (2, 2)");
+            execute("CREATE TABLE t (x INT, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES (10, 1, '2024-01-01T00:00:00.000000Z'), (20, 2, '2024-01-01T00:01:00.000000Z')");
+
+            final boolean wasParanoia = ParanoiaState.PLAN_PARANOIA_MODE;
+            try {
+                ParanoiaState.PLAN_PARANOIA_MODE = false;
+                final PlanNodePools pools = new PlanNodePools(configuration);
+                pools.scans.next().of(tableToken(), 0, 0);
+                pools.clear();
+                Assert.assertEquals(0, pools.getCheckedObjectCount());
+
+                try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                    try (RecordCursorFactory ignored = compiler.compile("SELECT x, ts FROM t ORDER BY ts LIMIT 1", sqlExecutionContext).getRecordCursorFactory()) {
+                        Assert.assertNull(compiler.getPlanForTesting().getStage());
+                    }
+
+                    // Enabling paranoia dynamically activates verification, copy checking, and pool checking on existing instances.
+                    ParanoiaState.PLAN_PARANOIA_MODE = true;
+                    pools.scans.next().of(tableToken(), 0, 0);
+                    pools.clear();
+                    Assert.assertTrue(pools.getCheckedObjectCount() > 0);
+
+                    try (RecordCursorFactory ignored = compiler.compile(
+                            "SELECT o.id, l.x FROM o JOIN LATERAL (SELECT x FROM t WHERE t.k = o.k LIMIT 1) l ORDER BY o.id",
+                            sqlExecutionContext
+                    ).getRecordCursorFactory()) {
+                        Assert.assertEquals(PlanStage.PHYSICAL, compiler.getPlanForTesting().getStage());
+                    }
+
+                    // Disabling paranoia dynamically skips verification and resets pool checks.
+                    ParanoiaState.PLAN_PARANOIA_MODE = false;
+                    pools.scans.next().of(tableToken(), 0, 0);
+                    pools.clear();
+                    Assert.assertEquals(0, pools.getCheckedObjectCount());
+
+                    try (RecordCursorFactory ignored = compiler.compile("SELECT x, ts FROM t ORDER BY ts LIMIT 1", sqlExecutionContext).getRecordCursorFactory()) {
+                        Assert.assertNull(compiler.getPlanForTesting().getStage());
+                    }
+                }
+            } finally {
+                ParanoiaState.PLAN_PARANOIA_MODE = wasParanoia;
+            }
+        });
+    }
+
+    @Test
     public void testUndecidedPhysicalFacts() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");

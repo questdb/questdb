@@ -266,26 +266,6 @@ public final class AggregateFactoryGenerator {
         }
     }
 
-    private static ObjList<ObjList<Function>> workerKeys(
-            GenerationFrame frame,
-            AggregatePlan plan,
-            ObjList<Function> keyFunctions,
-            RecordMetadata inputMetadata,
-            FunctionInstantiator instantiator,
-            SqlExecutionContext executionContext
-    ) throws SqlException {
-        final ObjList<BoundExpression> keys = plan.getGroupingExpressions();
-        final ObjList<BoundExpression> functionKeys = frame.expressions;
-        functionKeys.clear();
-        for (int i = 0, n = keys.size(); i < n; i++) {
-            if (!LogicalPlans.isColumnKey(plan, keys.getQuick(i))) {
-                functionKeys.add(keys.getQuick(i));
-            }
-        }
-        return instantiator.instantiateWorkerFunctions(functionKeys, plan.getChild().getOutput(), inputMetadata, keyFunctions,
-                executionContext.getSharedQueryWorkerCount(), executionContext);
-    }
-
     /**
      * Builds the count of the input rows, see {@link PlanToFactoryRules.AggregateFactory#COUNT}, or the single row of an
      * aggregate without aggregates: DISTINCT of constants aggregates globally even over an empty input, its outer
@@ -306,17 +286,12 @@ public final class AggregateFactoryGenerator {
             @Nullable PreparedFilter stolenFilter,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        ObjList<Function> keyFunctions = null;
-        ObjList<Function> recordFunctions = null;
-        ObjList<ObjList<GroupByFunction>> workerAggregates = null;
-        ObjList<ObjList<Function>> workerKeys = null;
-        ObjList<ObjList<Function>> sharedRecordFunctions = null;
-        AsyncFilterResources filterResources = null;
-        boolean isTransferred = false;
+        final int mark = frame.markResources();
+        frame.own(base);
         try {
             final ObjList<GroupByFunction> aggregates = new ObjList<>(plan.getAggregates().size());
-            keyFunctions = new ObjList<>(plan.getGroupingExpressions().size());
-            recordFunctions = new ObjList<>(plan.getOutput().getColumnCount());
+            final ObjList<Function> keyFunctions = frame.ownList(new ObjList<>(plan.getGroupingExpressions().size()));
+            final ObjList<Function> recordFunctions = frame.ownList(new ObjList<>(plan.getOutput().getColumnCount()));
             final ArrayColumnTypes keyTypes = frame.keyTypes;
             final ArrayColumnTypes valueTypes = frame.valueTypes;
             final ListColumnFilter columnFilter = frame.listColumnFilterA;
@@ -333,8 +308,9 @@ public final class AggregateFactoryGenerator {
                 metadata.setTimestampIndex(PhysicalProperties.timestampIndex(plan));
             }
             final int sharedConsumerCount = plan.getSharedConsumerCount();
+            ObjList<ObjList<Function>> sharedRecordFunctions = null;
             if (sharedConsumerCount > 0) {
-                sharedRecordFunctions = new ObjList<>(sharedConsumerCount);
+                sharedRecordFunctions = frame.ownSharedFunctions(new ObjList<>(sharedConsumerCount));
                 for (int i = 0; i < sharedConsumerCount; i++) {
                     final ObjList<Function> functions = new ObjList<>(recordFunctions.size());
                     sharedRecordFunctions.add(functions);
@@ -342,61 +318,43 @@ public final class AggregateFactoryGenerator {
                 }
             }
             final boolean isParallel = plan.getAlgorithm().isParallel();
-            final PreparedFilter filter = isParallel ? stolenFilter : null;
+            ObjList<ObjList<GroupByFunction>> workerAggregates = null;
+            ObjList<ObjList<Function>> workerKeys = null;
             if (isParallel) {
-                workerAggregates = functionInstantiator.instantiateWorkerAggregates(plan.getAggregates(), plan.getChild().getOutput(), base.getMetadata(),
-                        aggregates, executionContext.getSharedQueryWorkerCount(), executionContext);
-                workerKeys = workerKeys(frame, plan, keyFunctions, base.getMetadata(), functionInstantiator, executionContext);
-                if (filter != null) {
-                    filterGenerator.prepareParallel(frame, filter, base, executionContext);
-                }
+                final int workerCount = ParallelWorkers.count(executionContext);
+                workerAggregates = frame.ownWorkers(ParallelWorkers.cloneAggregates(
+                        functionInstantiator, plan.getAggregates(), plan.getChild().getOutput(), base.getMetadata(),
+                        aggregates, workerCount, executionContext
+                ));
+                workerKeys = frame.ownWorkers(ParallelWorkers.cloneComputedKeys(
+                        frame, plan, keyFunctions, base.getMetadata(), functionInstantiator, workerCount, executionContext
+                ));
             }
-            filterResources = filter != null ? filter.adopt() : new AsyncFilterResources();
+            final AsyncFilterResources filterResources = frame.own(ParallelWorkers.prepareFilter(
+                    frame, filterGenerator, stolenFilter, base, isParallel, -1, executionContext
+            ));
             if (plan.hasGroupingSets()) {
                 assert sharedRecordFunctions == null;
-                freeSharedRecordFunctions(sharedRecordFunctions, null);
-                sharedRecordFunctions = null;
-                isTransferred = true;
+                frame.commitResources(mark);
                 return generateGroupingSets(plan, base, metadata, columnFilter, keyTypes, valueTypes, aggregates, workerAggregates,
                         keyFunctions, workerKeys, recordFunctions, filterResources, isParallel, executionContext);
             }
             if (streamKeyIndex >= 0) {
                 assert sharedRecordFunctions == null;
-                freeSharedRecordFunctions(sharedRecordFunctions, null);
-                sharedRecordFunctions = null;
-                isTransferred = true;
+                final boolean isStreamBackward = plan.isStreamBackward();
+                frame.commitResources(mark);
                 return generateStreamGroupBy(base, metadata, columnFilter, keyTypes, valueTypes, streamKeyIndex,
                         aggregates, workerAggregates, keyFunctions, workerKeys, recordFunctions, filterResources, isParallel,
-                        plan.isStreamBackward(), executionContext);
+                        isStreamBackward, executionContext);
             }
-            isTransferred = true;
+            frame.commitResources(mark);
             return generateGroupBy(
                     base, metadata, columnFilter, keyTypes, valueTypes, aggregates, workerAggregates,
                     keyFunctions, workerKeys, recordFunctions, filterResources, sharedRecordFunctions, isParallel, executionContext
             );
         } catch (Throwable th) {
-            if (!isTransferred) {
-                freeSharedRecordFunctions(sharedRecordFunctions, th);
-                closeWorkers(workerAggregates, th);
-                closeWorkers(workerKeys, th);
-                Misc.freeObjList(recordFunctions, th);
-                Misc.freeObjList(keyFunctions, th);
-                Misc.free(filterResources, th);
-                Misc.free(base, th);
-            }
+            frame.releaseResources(mark, th);
             throw th;
-        }
-    }
-
-    private static void freeSharedRecordFunctions(@Nullable ObjList<ObjList<Function>> sharedRecordFunctions, @Nullable Throwable primary) {
-        if (sharedRecordFunctions != null) {
-            for (int i = 0, n = sharedRecordFunctions.size(); i < n; i++) {
-                if (primary == null) {
-                    Misc.freeObjList(sharedRecordFunctions.getQuick(i));
-                } else {
-                    Misc.freeObjList(sharedRecordFunctions.getQuick(i), primary);
-                }
-            }
         }
     }
 
@@ -483,9 +441,13 @@ public final class AggregateFactoryGenerator {
         final RecordCursorFactory leaf = codeGenerator.generateStolenFilter(frame, filter, prepared, executionContext);
         slaves.add(leaf);
         final CodegenSupport.ProjectedSelection selection = frame.projectedSelection;
-        selection.of(PlanToFactoryRules.horizonSlaveProjection(slave), leaf.getMetadata());
-        slaveMetadatas.add(selection.metadata);
-        slaveCrossIndexes.add(selection.crossIndex);
+        try {
+            selection.of(PlanToFactoryRules.horizonSlaveProjection(slave), leaf.getMetadata());
+            slaveMetadatas.add(selection.metadata);
+            slaveCrossIndexes.add(selection.crossIndex);
+        } finally {
+            selection.clear();
+        }
     }
 
     /**
@@ -585,10 +547,10 @@ public final class AggregateFactoryGenerator {
     }
 
     private RecordCursorFactory generateVector(GenerationFrame frame, AggregatePlan plan, RecordCursorFactory base, SqlExecutionContext executionContext) {
-        ObjList<VectorAggregateFunction> functions = null;
-        boolean isTransferred = false;
+        final int mark = frame.markResources();
+        frame.own(base);
         try {
-            functions = new ObjList<>(plan.getAggregates().size() + 1);
+            final ObjList<VectorAggregateFunction> functions = frame.ownList(new ObjList<>(plan.getAggregates().size() + 1));
             final BoundExpression keyExpression = plan.getGroupingExpressions().getQuick(0);
             final ColumnExpression key = PlanToFactoryRules.vectorKey(keyExpression);
             assert key != null;
@@ -629,18 +591,15 @@ public final class AggregateFactoryGenerator {
                 final VectorAggregateFunctionConstructor constructor = PlanToFactoryRules.vectorConstructor(call);
                 assert constructor != null;
                 final VectorAggregateFunction function = constructor.create(keyKind,
-                        index, base.getMetadata().getTimestampIndex(), executionContext.getSharedQueryWorkerCount());
+                        index, base.getMetadata().getTimestampIndex(), ParallelWorkers.count(executionContext));
                 functions.add(function);
             }
-            isTransferred = true;
+            frame.commitResources(mark);
             return generateVectorGroupBy(
                     base, metadata, types, functions, keyKind, keyIndex, symbolIndexes, executionContext
             );
         } catch (Throwable th) {
-            if (!isTransferred) {
-                Misc.freeObjList(functions, th);
-                Misc.free(base, th);
-            }
+            frame.releaseResources(mark, th);
             throw th;
         }
     }
@@ -783,12 +742,8 @@ public final class AggregateFactoryGenerator {
             IntList outputIndexes,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        ObjList<Function> sampleFunctions = null;
-        ObjList<Function> keyFunctions = null;
-        ObjList<Function> recordFunctions = null;
-        ObjList<ObjList<GroupByFunction>> workerAggregates = null;
-        ObjList<ObjList<Function>> workerKeys = null;
-        boolean isTransferred = false;
+        final int mark = frame.markResources();
+        frame.own(base);
         try {
             final OutputSchema input = plan.getChild().getOutput();
             final RecordMetadata baseMetadata = base.getMetadata();
@@ -797,8 +752,8 @@ public final class AggregateFactoryGenerator {
             final ArrayColumnTypes valueTypes = new ArrayColumnTypes().add(ColumnType.BYTE);
             final ListColumnFilter columnFilter = new ListColumnFilter();
             final IntList keySlots = new IntList();
-            sampleFunctions = new ObjList<>(plan.getOutput().getColumnCount());
-            recordFunctions = new ObjList<>(plan.getOutput().getColumnCount() + 1);
+            final ObjList<Function> sampleFunctions = frame.ownList(new ObjList<>(plan.getOutput().getColumnCount()));
+            final ObjList<Function> recordFunctions = frame.ownList(new ObjList<>(plan.getOutput().getColumnCount() + 1));
             instantiateAggregates(plan, input, baseMetadata, functionInstantiator, executionContext, aggregates, sampleFunctions, valueTypes);
             layOutColumnKeys(plan, input, baseMetadata, sampleFunctions, keyTypes, valueTypes, columnFilter, keySlots);
             final GenericRecordMetadata metadata = new GenericRecordMetadata();
@@ -812,7 +767,7 @@ public final class AggregateFactoryGenerator {
                     metadata.add(sampleMetadata.getColumnMetadata(i));
                 }
             }
-            keyFunctions = new ObjList<>(1);
+            final ObjList<Function> keyFunctions = frame.ownList(new ObjList<>(1));
             final Function bucket = functionInstantiator.instantiate(plan.getBucket(), input, baseMetadata, executionContext);
             keyFunctions.add(bucket);
             keyTypes.add(bucket.getType());
@@ -824,30 +779,28 @@ public final class AggregateFactoryGenerator {
             metadata.add(new TableColumnMetadata(bucketName, bucket.getType()));
             metadata.setTimestampIndex(metadata.getColumnCount() - 1);
             final boolean isParallel = plan.getPreAggregation().isParallel();
+            ObjList<ObjList<GroupByFunction>> workerAggregates = null;
+            ObjList<ObjList<Function>> workerKeys = null;
             if (isParallel) {
-                final int workerCount = executionContext.getSharedQueryWorkerCount();
-                workerAggregates = functionInstantiator.instantiateWorkerAggregates(plan.getAggregates(), input, baseMetadata, aggregates, workerCount, executionContext);
+                final int workerCount = ParallelWorkers.count(executionContext);
+                workerAggregates = frame.ownWorkers(ParallelWorkers.cloneAggregates(
+                        functionInstantiator, plan.getAggregates(), input, baseMetadata, aggregates, workerCount, executionContext
+                ));
                 final ObjList<BoundExpression> bucketExpressions = frame.expressions;
                 bucketExpressions.clear();
                 bucketExpressions.add(plan.getBucket());
-                workerKeys = functionInstantiator.instantiateWorkerFunctions(bucketExpressions, input, baseMetadata, keyFunctions, workerCount, executionContext);
-                if (stolenFilter != null) {
-                    filterGenerator.prepareParallel(frame, stolenFilter, base, executionContext);
-                }
+                workerKeys = frame.ownWorkers(functionInstantiator.instantiateWorkerFunctions(
+                        bucketExpressions, input, baseMetadata, keyFunctions, workerCount, executionContext
+                ));
             }
-            final AsyncFilterResources filterResources = isParallel && stolenFilter != null ? stolenFilter.adopt() : new AsyncFilterResources();
-            isTransferred = true;
+            final AsyncFilterResources filterResources = frame.own(ParallelWorkers.prepareFilter(
+                    frame, filterGenerator, stolenFilter, base, isParallel, -1, executionContext
+            ));
+            frame.commitResources(mark);
             return generateStreamGroupBy(base, metadata, columnFilter, keyTypes, valueTypes, keyTypes.getColumnCount() - 1, aggregates,
                     workerAggregates, keyFunctions, workerKeys, recordFunctions, filterResources, isParallel, false, executionContext);
         } catch (Throwable th) {
-            if (!isTransferred) {
-                closeWorkers(workerAggregates, th);
-                closeWorkers(workerKeys, th);
-                Misc.freeObjList(sampleFunctions, th);
-                Misc.freeObjList(recordFunctions, th);
-                Misc.freeObjList(keyFunctions, th);
-                Misc.free(base, th);
-            }
+            frame.releaseResources(mark, th);
             throw th;
         }
     }
@@ -945,15 +898,12 @@ public final class AggregateFactoryGenerator {
             @Nullable PreparedFilter stolenFilter,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        JoinRecordMetadata innerMetadata = null;
-        ObjList<Function> keyFunctions = null;
-        ObjList<Function> recordFunctions = null;
-        ObjList<ObjList<GroupByFunction>> workerAggregates = null;
-        ObjList<ObjList<Function>> workerKeys = null;
-        boolean isTransferred = false;
+        final int mark = frame.markResources();
+        frame.own(master);
+        frame.ownList(slaves);
         try {
             final OutputSchema output = horizon.getOutput();
-            innerMetadata = new JoinRecordMetadata(configuration, output.getColumnCount());
+            final JoinRecordMetadata innerMetadata = frame.own(new JoinRecordMetadata(configuration, output.getColumnCount()));
             final RecordMetadata masterMetadata = master.getMetadata();
             for (int i = 0, n = masterMetadata.getColumnCount(); i < n; i++) {
                 innerMetadata.add(horizon.getMasterAlias(), masterMetadata.getColumnMetadata(i));
@@ -970,8 +920,8 @@ public final class AggregateFactoryGenerator {
             }
             innerMetadata.setTimestampIndex(masterMetadata.getTimestampIndex());
             final ObjList<GroupByFunction> aggregates = new ObjList<>();
-            keyFunctions = new ObjList<>();
-            recordFunctions = new ObjList<>();
+            final ObjList<Function> keyFunctions = frame.ownList(new ObjList<>());
+            final ObjList<Function> recordFunctions = frame.ownList(new ObjList<>());
             final ArrayColumnTypes keyTypes = frame.keyTypes;
             final ArrayColumnTypes valueTypes = frame.valueTypes;
             final ListColumnFilter columnFilter = frame.listColumnFilterA;
@@ -980,14 +930,16 @@ public final class AggregateFactoryGenerator {
             columnFilter.clear();
             final RecordMetadata metadata;
             final boolean isParallel;
+            ObjList<ObjList<GroupByFunction>> workerAggregates = null;
+            ObjList<ObjList<Function>> workerKeys = null;
             switch (horizon.getConsumer()) {
                 case PROJECTION -> {
                     metadata = innerMetadata;
-                    isParallel = switch (horizon.getAlgorithm()) {
-                        case SERIAL -> false;
-                        case PARALLEL, PARALLEL_STOLEN_FILTER -> true;
-                        case null -> throw new IllegalStateException("horizon join has no physical choice");
-                    };
+                    final HorizonJoinPlan.Algorithm algorithm = horizon.getAlgorithm();
+                    if (algorithm == null) {
+                        throw new IllegalStateException("horizon join has no physical choice");
+                    }
+                    isParallel = algorithm.isParallel();
                 }
                 case AGGREGATE -> {
                     assert plan != null;
@@ -996,35 +948,27 @@ public final class AggregateFactoryGenerator {
                     metadata = metadata(plan, innerMetadata, recordFunctions);
                     isParallel = plan.getAlgorithm().isParallel();
                     if (isParallel) {
-                        workerAggregates = functionInstantiator.instantiateWorkerAggregates(plan.getAggregates(), plan.getChild().getOutput(), innerMetadata,
-                                aggregates, executionContext.getSharedQueryWorkerCount(), executionContext);
-                        workerKeys = workerKeys(frame, plan, keyFunctions, innerMetadata, functionInstantiator, executionContext);
+                        final int workerCount = ParallelWorkers.count(executionContext);
+                        workerAggregates = frame.ownWorkers(ParallelWorkers.cloneAggregates(
+                                functionInstantiator, plan.getAggregates(), plan.getChild().getOutput(), innerMetadata,
+                                aggregates, workerCount, executionContext
+                        ));
+                        workerKeys = frame.ownWorkers(ParallelWorkers.cloneComputedKeys(
+                                frame, plan, keyFunctions, innerMetadata, functionInstantiator, workerCount, executionContext
+                        ));
                     }
                 }
                 case null -> throw new IllegalStateException("horizon join has no consumer");
             }
-            final PreparedFilter filter = isParallel ? stolenFilter : null;
-            if (isParallel) {
-                if (filter != null) {
-                    filterGenerator.prepareParallel(frame, filter, master, executionContext);
-                    filter.getColumns().add(masterMetadata.getTimestampIndex());
-                }
-            }
-            final AsyncFilterResources filterResources = filter != null ? filter.adopt() : new AsyncFilterResources();
-            isTransferred = true;
+            final AsyncFilterResources filterResources = frame.own(ParallelWorkers.prepareFilter(
+                    frame, filterGenerator, stolenFilter, master, isParallel, masterMetadata.getTimestampIndex(), executionContext
+            ));
+            frame.commitResources(mark);
             return generateHorizonJoin(frame, horizon, master, slaves, slaveFilters, slaveMetadatas, slaveCrossIndexes, innerMetadata,
                     metadata, columnFilter, keyTypes, valueTypes, aggregates, workerAggregates, keyFunctions, workerKeys,
                     recordFunctions, filterResources, isParallel, executionContext);
         } catch (Throwable th) {
-            if (!isTransferred) {
-                closeWorkers(workerAggregates, th);
-                closeWorkers(workerKeys, th);
-                Misc.freeObjList(recordFunctions, th);
-                Misc.freeObjList(keyFunctions, th);
-                Misc.free(innerMetadata, th);
-                Misc.freeObjList(slaves, th);
-                Misc.free(master, th);
-            }
+            frame.releaseResources(mark, th);
             throw th;
         }
     }
@@ -1050,8 +994,8 @@ public final class AggregateFactoryGenerator {
         final ObjList<RecordMetadata> slaveMetadatas = new ObjList<>(slaveCount);
         final ObjList<IntList> slaveCrossIndexes = new ObjList<>(slaveCount);
         final boolean isFilterStolen = aggregate != null
-                ? aggregate.getAlgorithm() == AggregatePlan.Algorithm.PARALLEL_STOLEN_FILTER
-                : horizon.getAlgorithm() == HorizonJoinPlan.Algorithm.PARALLEL_STOLEN_FILTER;
+                ? aggregate.getAlgorithm() != null && aggregate.getAlgorithm().isFilterStolen()
+                : horizon.getAlgorithm() != null && horizon.getAlgorithm().isFilterStolen();
         final PreparedFilter prepared = frame.pushPreparedFilter(isFilterStolen);
         Throwable primary = null;
         try {
@@ -1101,24 +1045,30 @@ public final class AggregateFactoryGenerator {
             boolean isParallel,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        ObjList<HorizonJoinSlaveState> slaveStates = null;
-        AsyncFilterResources slaveFilterResources = null;
-        Function keyCheck = null;
-        ObjList<Function> workerKeyChecks = null;
-        boolean isTransferred = false;
+        final int mark = frame.markResources();
+        frame.own(master);
+        frame.ownList(slaves);
+        frame.own(filterResources);
+        frame.ownList(keyFunctions);
+        frame.ownList(recordFunctions);
+        frame.ownWorkers(workerKeyFunctions);
+        frame.ownWorkers(workerGroupByFunctions);
+        frame.own(innerMetadata);
         try {
             final RecordMetadata masterMetadata = master.getMetadata();
             final OutputSchema masterOutput = plan.getMaster().getOutput();
             final ObjList<HorizonJoinSlave> steps = plan.getSlaves();
             final int slaveCount = slaves.size();
             final boolean isProjection = plan.getConsumer() == HorizonJoinPlan.Consumer.PROJECTION;
-            final int workerCount = executionContext.getSharedQueryWorkerCount();
+            final int workerCount = ParallelWorkers.count(executionContext);
             if (isParallel) {
                 for (int s = 0; s < slaveCount; s++) {
                     final PreparedFilter slaveFilter = slaveFilters.getQuick(s);
                     if (slaveFilter != null) {
-                        slaveFilter.setWorkers(functionInstantiator.instantiateWorkers(slaveFilter.getPredicate(), slaveFilter.getInput(),
-                                slaves.getQuick(s).getMetadata(), slaveFilter.getFilter(), workerCount, executionContext));
+                        slaveFilter.setWorkers(ParallelWorkers.cloneFunction(
+                                functionInstantiator, slaveFilter.getPredicate(), slaveFilter.getInput(),
+                                slaves.getQuick(s).getMetadata(), slaveFilter.getFilter(), workerCount, executionContext
+                        ));
                     }
                 }
             }
@@ -1161,33 +1111,39 @@ public final class AggregateFactoryGenerator {
                 final int[] masterSymbols = key == null ? null : key.masterSymbolKeys;
                 final int[] slaveSymbols = key == null ? null : key.slaveSymbolKeys;
                 final BoundExpression keyCheckExpression = steps.getQuick(0).getKeyCheck();
+                Function keyCheck = null;
+                ObjList<Function> workerKeyChecks = null;
                 if (keyCheckExpression != null) {
-                    keyCheck = functionInstantiator.instantiate(keyCheckExpression, masterOutput, masterMetadata, executionContext);
+                    keyCheck = frame.own(functionInstantiator.instantiate(keyCheckExpression, masterOutput, masterMetadata, executionContext));
                     if (isParallel) {
-                        workerKeyChecks = functionInstantiator.instantiateWorkers(keyCheckExpression, masterOutput, masterMetadata,
-                                keyCheck, workerCount, executionContext);
+                        workerKeyChecks = frame.ownList(ParallelWorkers.cloneFunction(
+                                functionInstantiator, keyCheckExpression, masterOutput, masterMetadata,
+                                keyCheck, workerCount, executionContext
+                        ));
                     }
                 }
                 final PreparedFilter slaveFilter = slaveFilters.getQuick(0);
                 if (!isParallel) {
                     final RecordSink masterSink = key == null ? null : key.createMasterSink(configuration, asm, masterMetadata);
                     final RecordSink slaveSink = key == null ? null : key.createSlaveSink(configuration, asm, slave.getMetadata());
-                    final Function slaveFilterFunction = slaveFilter == null ? null : slaveFilter.adopt().takeFilter();
-                    isTransferred = true;
+                    final Function slaveFilterFunction = slaveFilter == null ? null : frame.own(slaveFilter.adopt().takeFilter());
+                    final int valueCount = valueTypes.getColumnCount();
+                    frame.commitResources(mark);
                     return isKeyed
                             ? new HorizonJoinRecordCursorFactory(configuration, asm, metadata, innerMetadata, master, slave, slaveFilterFunction, offsets,
                             masterTimestampIndex, groupByFunctions, recordFunctions, keyFunctions, keyTypes, valueTypes, joinKeyTypes,
                             masterSink, slaveSink, masterColumnCount, masterSymbols, slaveSymbols, keyCheck, columnFilter, columnSources, columnIndices)
                             : new HorizonJoinNotKeyedRecordCursorFactory(configuration, asm, metadata, innerMetadata, master, slave, slaveFilterFunction, offsets,
-                            masterTimestampIndex, groupByFunctions, valueTypes.getColumnCount(), joinKeyTypes, masterSink, slaveSink,
+                            masterTimestampIndex, groupByFunctions, valueCount, joinKeyTypes, masterSink, slaveSink,
                             masterColumnCount, masterSymbols, slaveSymbols, keyCheck, columnSources, columnIndices);
                 }
                 final RecordSinkTemplate masterSinkTemplate = key == null ? null : key.masterSinkTemplate(configuration, asm, masterMetadata);
                 final RecordSinkTemplate slaveSinkTemplate = key == null ? null : key.slaveSinkTemplate(configuration, asm, slave.getMetadata());
-                slaveFilterResources = slaveFilter != null ? slaveFilter.adopt() : null;
+                final AsyncFilterResources slaveFilterResources = slaveFilter != null ? frame.own(slaveFilter.adopt()) : null;
                 final AsyncHorizonJoinResources resources = new AsyncHorizonJoinResources(workerGroupByFunctions, keyFunctions,
                         workerKeyFunctions, filterResources, slaveFilterResources, keyCheck, workerKeyChecks);
-                isTransferred = true;
+                final int valueCount = valueTypes.getColumnCount();
+                frame.commitResources(mark);
                 return isKeyed
                         ? new AsyncHorizonJoinRecordCursorFactory(configuration, asm, executionContext.getCairoEngine(),
                         executionContext.getMessageBus(), metadata, innerMetadata, master, slave, offsets, masterTimestampIndex,
@@ -1196,12 +1152,12 @@ public final class AggregateFactoryGenerator {
                         resources, workerCount)
                         : new AsyncHorizonJoinNotKeyedRecordCursorFactory(configuration, asm, executionContext.getCairoEngine(),
                         executionContext.getMessageBus(), metadata, innerMetadata, master, slave, offsets, masterTimestampIndex,
-                        groupByFunctions, valueTypes.getColumnCount(), joinKeyTypes, masterSinkTemplate, slaveSinkTemplate,
+                        groupByFunctions, valueCount, joinKeyTypes, masterSinkTemplate, slaveSinkTemplate,
                         masterColumnCount, masterSymbols, slaveSymbols, columnSources, columnIndices, resources, workerCount);
             }
             final ColumnTypes[] joinKeyTypes = new ColumnTypes[slaveCount];
             final int masterTimestampType = masterMetadata.getTimestampType();
-            slaveStates = new ObjList<>(slaveCount);
+            final ObjList<HorizonJoinSlaveState> slaveStates = frame.ownList(new ObjList<>(slaveCount));
             for (int s = 0; s < slaveCount; s++) {
                 final JoinKeyLayout key = keys.getQuick(s);
                 final RecordCursorFactory slave = slaves.getQuick(s);
@@ -1230,35 +1186,38 @@ public final class AggregateFactoryGenerator {
                 if (keyCheckExpression != null) {
                     state.setKeyCheck(functionInstantiator.instantiate(keyCheckExpression, masterOutput, masterMetadata, executionContext));
                     if (isParallel) {
-                        state.setPerWorkerKeyChecks(functionInstantiator.instantiateWorkers(keyCheckExpression, masterOutput, masterMetadata,
-                                state.getKeyCheck(), workerCount, executionContext));
+                        state.setPerWorkerKeyChecks(ParallelWorkers.cloneFunction(
+                                functionInstantiator, keyCheckExpression, masterOutput, masterMetadata,
+                                state.getKeyCheck(), workerCount, executionContext
+                        ));
                     }
                 }
             }
             if (isProjection) {
                 if (!isParallel) {
-                    isTransferred = true;
+                    frame.commitResources(mark);
                     return new HorizonJoinProjectionRecordCursorFactory(configuration, innerMetadata, master, slaveStates,
                             offsets, masterTimestampIndex, columnSources, columnIndices);
                 }
                 final AsyncHorizonJoinResources resources = new AsyncHorizonJoinResources(null, null, null, filterResources, null, null, null);
-                isTransferred = true;
+                frame.commitResources(mark);
                 return new AsyncHorizonJoinProjectionRecordCursorFactory(configuration, executionContext.getCairoEngine(),
                         executionContext.getMessageBus(), innerMetadata, master, slaveStates, offsets, masterTimestampIndex,
                         columnSources, columnIndices, resources, reduceTaskFactory, workerCount);
             }
+            final int valueCount = valueTypes.getColumnCount();
             if (!isParallel) {
-                isTransferred = true;
+                frame.commitResources(mark);
                 return isKeyed
                         ? new MultiHorizonJoinRecordCursorFactory(configuration, asm, metadata, innerMetadata, master, slaveStates,
                         offsets, masterTimestampIndex, groupByFunctions, recordFunctions,
                         keyFunctions, keyTypes, valueTypes, columnFilter, columnSources, columnIndices)
                         : new MultiHorizonJoinNotKeyedRecordCursorFactory(configuration, asm, metadata, innerMetadata, master, slaveStates,
-                        offsets, masterTimestampIndex, groupByFunctions, valueTypes.getColumnCount(), columnSources, columnIndices);
+                        offsets, masterTimestampIndex, groupByFunctions, valueCount, columnSources, columnIndices);
             }
             final AsyncHorizonJoinResources resources = new AsyncHorizonJoinResources(workerGroupByFunctions, keyFunctions,
                     workerKeyFunctions, filterResources, null, null, null);
-            isTransferred = true;
+            frame.commitResources(mark);
             return isKeyed
                     ? new AsyncMultiHorizonJoinRecordCursorFactory(configuration, asm, executionContext.getCairoEngine(),
                     executionContext.getMessageBus(), metadata, innerMetadata, master, slaveStates, joinKeyTypes,
@@ -1266,23 +1225,10 @@ public final class AggregateFactoryGenerator {
                     valueTypes, columnFilter, columnSources, columnIndices, resources, workerCount)
                     : new AsyncMultiHorizonJoinNotKeyedRecordCursorFactory(configuration, asm, executionContext.getCairoEngine(),
                     executionContext.getMessageBus(), metadata, innerMetadata, master, slaveStates, joinKeyTypes,
-                    offsets, masterTimestampIndex, groupByFunctions, valueTypes.getColumnCount(), columnSources,
+                    offsets, masterTimestampIndex, groupByFunctions, valueCount, columnSources,
                     columnIndices, resources, workerCount);
         } catch (Throwable th) {
-            if (!isTransferred) {
-                Misc.free(innerMetadata, th);
-                AggregateFactoryGenerator.closeWorkers(workerGroupByFunctions, th);
-                AggregateFactoryGenerator.closeWorkers(workerKeyFunctions, th);
-                Misc.freeObjList(recordFunctions, th);
-                Misc.freeObjList(keyFunctions, th);
-                Misc.free(filterResources, th);
-                Misc.free(slaveFilterResources, th);
-                Misc.free(keyCheck, th);
-                Misc.freeObjList(workerKeyChecks, th);
-                Misc.freeObjList(slaveStates, th);
-                Misc.freeObjList(slaves, th);
-                Misc.free(master, th);
-            }
+            frame.releaseResources(mark, th);
             throw th;
         } finally {
             frame.horizonKeys.clear();

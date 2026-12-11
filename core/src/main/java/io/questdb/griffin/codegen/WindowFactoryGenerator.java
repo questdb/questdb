@@ -229,7 +229,7 @@ final class WindowFactoryGenerator {
             Misc.free(base, th);
             throw th;
         }
-        return generateCachedWindow(base, metadata, chainMetadata, chainTypes, indexes, copyFilter, sourceFilter,
+        return generateCachedWindow(frame, base, metadata, chainMetadata, chainTypes, indexes, copyFilter, sourceFilter,
                 frame.windowGroups, naturalFunctions, frame.windowSpecFunctions, frame.windowSpecs, windowMetadata,
                 symbolFunctions, isLight, isRowSelecting);
     }
@@ -340,10 +340,9 @@ final class WindowFactoryGenerator {
         if (!isCheckpointed) {
             return generateStreamingWindow(base, metadata, functions, specs, null, null, null, null, null, null);
         }
-        LiveViewCheckpointKeyProjector keyProjector = null;
-        LiveViewCheckpointRowsPlan rowsPlan = null;
-        LiveViewAnchor anchor = null;
-        boolean isTransferred = false;
+        final int mark = frame.markResources();
+        frame.own(base);
+        frame.ownList(functions);
         try {
             final OutputSchema input = plan.getChild().getOutput();
             final IntList sources = frame.intListC;
@@ -376,32 +375,28 @@ final class WindowFactoryGenerator {
                     anchorable.add(function);
                 }
             }
+            final LiveViewCheckpointKeyProjector keyProjector;
+            final LiveViewCheckpointRowsPlan rowsPlan;
             try {
                 final WindowPartitionKeys keys = frame.windowPartitionKeys.of(functionInstantiator, plan, sources, input,
                         inputMetadata, executionContext);
                 // the partition key every checkpoint-capable function shares, compiled once for every plan that names a key
-                keyProjector = LiveViewCheckpointFunctionCompiler.sharedKeyProjector(functions, windows, input, inputMetadata,
-                        configuration, asm, keys);
-                rowsPlan = LiveViewCheckpointFunctionCompiler.rowsPlan(functions, windows, input, inputMetadata, keyProjector,
-                        configuration, asm, keys);
+                keyProjector = frame.own(LiveViewCheckpointFunctionCompiler.sharedKeyProjector(functions, windows, input, inputMetadata,
+                        configuration, asm, keys));
+                rowsPlan = frame.own(LiveViewCheckpointFunctionCompiler.rowsPlan(functions, windows, input, inputMetadata, keyProjector,
+                        configuration, asm, keys));
             } finally {
                 frame.windowPartitionKeys.clear();
             }
             final LiveViewCheckpointRangePlan rangePlan = LiveViewCheckpointFunctionCompiler.rangePlan(functions, positions);
             final LiveViewWindowStatePlan windowStatePlan = LiveViewCheckpointFunctionCompiler.windowStatePlan(functions,
                     anchorable, inputMetadata);
-            anchor = compileAnchor(plan, functions, anchorable, input, inputMetadata, executionContext);
-            isTransferred = true;
+            final LiveViewAnchor anchor = frame.own(compileAnchor(plan, functions, anchorable, input, inputMetadata, executionContext));
+            frame.commitResources(mark);
             return generateStreamingWindow(base, metadata, functions, null, anchorable, keyProjector, rangePlan, rowsPlan,
                     windowStatePlan, anchor);
         } catch (Throwable th) {
-            if (!isTransferred) {
-                Misc.freeObjList(functions, th);
-                Misc.free(rowsPlan, th);
-                Misc.free(keyProjector, th);
-                Misc.free(anchor, th);
-                Misc.free(base, th);
-            }
+            frame.releaseResources(mark, th);
             throw th;
         }
     }
@@ -488,6 +483,7 @@ final class WindowFactoryGenerator {
      * {@code isRowSelecting} emits only the rows its single function keeps, see {@link FilterPlan.Algorithm#WINDOW_KEEP_FLAG}.
      */
     RecordCursorFactory generateCachedWindow(
+            GenerationFrame frame,
             RecordCursorFactory base,
             GenericRecordMetadata factoryMetadata,
             GenericRecordMetadata chainMetadata,
@@ -505,8 +501,12 @@ final class WindowFactoryGenerator {
             boolean isRowSelecting
     ) throws SqlException {
         assert isLight || !isRowSelecting : "only the light cached window selects rows by its keep flag";
-        CachedWindowMapGroups cachedWindowMapGroups = null;
-        boolean isTransferred = false;
+        final int mark = frame.markResources();
+        frame.own(base);
+        frame.ownList(naturalOrderFunctions);
+        for (ObjObjHashMap.Entry<IntList, SortGroup> entry : groupedWindow) {
+            frame.ownList(entry.value.functions);
+        }
         try {
             final ObjList<RecordComparator> windowComparators = new ObjList<>(groupedWindow.size());
             final ObjList<ObjList<WindowFunction>> functionGroups = new ObjList<>(groupedWindow.size());
@@ -523,13 +523,14 @@ final class WindowFactoryGenerator {
             // time so a group is by construction driven by one traversal. Built into a local
             // the outer catch can free: each group owns a map, and whichever factory is built
             // below takes ownership on entry to its constructor.
+            CachedWindowMapGroups cachedWindowMapGroups = null;
             if (cachedWindowMapSpecs != null) {
                 // Give the groups' key projection its own snapshot of the assembled chain layout.
                 final ArrayColumnTypes chainRecordTypes = new ArrayColumnTypes();
                 for (int c = 0, n = chainTypes.getColumnCount(); c < n; c++) {
                     chainRecordTypes.add(chainTypes.getColumnType(c));
                 }
-                cachedWindowMapGroups = CachedWindowMapGroups.of(
+                cachedWindowMapGroups = frame.own(CachedWindowMapGroups.of(
                         configuration,
                         asm,
                         functionGroups,
@@ -537,7 +538,7 @@ final class WindowFactoryGenerator {
                         cachedWindowSpecFunctions,
                         cachedWindowMapSpecs,
                         chainRecordTypes
-                );
+                ));
             }
 
             if (isLight) {
@@ -554,8 +555,8 @@ final class WindowFactoryGenerator {
                         sourceMap.add(columnIndexes.getQuick(c));
                     }
                 }
-                isTransferred = true;
-                final CachedWindowLightRecordCursorFactory lightFactory = new CachedWindowLightRecordCursorFactory(
+                frame.commitResources(mark);
+                final CachedWindowLightRecordCursorFactory lightFactory = frame.own(new CachedWindowLightRecordCursorFactory(
                         configuration,
                         base,
                         factoryMetadata,
@@ -568,16 +569,11 @@ final class WindowFactoryGenerator {
                         sourceMap,
                         cachedWindowMapGroups,
                         windowSymbolFunctions
-                );
-                cachedWindowMapGroups = null;
+                ));
                 if (isRowSelecting) {
-                    try {
-                        lightFactory.enableRowSelecting(lightFactory.getAllWindowFunctions().getQuick(0));
-                    } catch (Throwable th) {
-                        Misc.free(lightFactory, th);
-                        throw th;
-                    }
+                    lightFactory.enableRowSelecting(lightFactory.getAllWindowFunctions().getQuick(0));
                 }
+                frame.commitResources(mark);
                 return lightFactory;
             }
 
@@ -592,8 +588,8 @@ final class WindowFactoryGenerator {
                     null
             );
 
-            isTransferred = true;
-            final CachedWindowRecordCursorFactory cachedFactory = new CachedWindowRecordCursorFactory(
+            frame.commitResources(mark);
+            return new CachedWindowRecordCursorFactory(
                     configuration,
                     base,
                     recordSink,
@@ -608,17 +604,8 @@ final class WindowFactoryGenerator {
                     cachedWindowMapGroups,
                     windowSymbolFunctions
             );
-            cachedWindowMapGroups = null;
-            return cachedFactory;
         } catch (Throwable th) {
-            if (!isTransferred) {
-                Misc.free(base, th);
-                Misc.free(cachedWindowMapGroups, th);
-                for (ObjObjHashMap.Entry<IntList, SortGroup> entry : groupedWindow) {
-                    Misc.freeObjList(entry.value.functions, th);
-                }
-                Misc.freeObjList(naturalOrderFunctions, th);
-            }
+            frame.releaseResources(mark, th);
             throw th;
         } finally {
             // Factories retain the function lists, not this compilation lookup.
@@ -809,6 +796,11 @@ final class WindowFactoryGenerator {
                 Misc.free(base, th);
             }
             throw th;
+        } finally {
+            frame.windowSpecs.clear();
+            frame.windowSpecFunctions.clear();
+            frame.windowMetadata.clear();
+            frame.windowOutputColumns.clear();
         }
     }
 

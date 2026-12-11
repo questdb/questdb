@@ -364,7 +364,15 @@ public final class WindowJoinStep implements PlanFactSource {
      * frames under a filter it steals from the master.
      */
     public enum Algorithm {
-        PARALLEL, PARALLEL_STOLEN_FILTER, SERIAL
+        PARALLEL, PARALLEL_STOLEN_FILTER, SERIAL;
+
+        public boolean isFilterStolen() {
+            return this == PARALLEL_STOLEN_FILTER;
+        }
+
+        public boolean isParallel() {
+            return this == PARALLEL || this == PARALLEL_STOLEN_FILTER;
+        }
     }
 
     /**

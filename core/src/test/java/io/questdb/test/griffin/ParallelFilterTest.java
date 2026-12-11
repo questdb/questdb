@@ -1992,6 +1992,80 @@ public class ParallelFilterTest extends AbstractCairoTest {
         );
     }
 
+    @Test
+    public void testZeroWorkersDisablesAllParallelFlags() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (k SYMBOL, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO a VALUES ('x', 10, '2024-01-01T00:00:00.000000Z'), ('y', 20, '2024-01-01T00:01:00.000000Z'), ('x', 30, '2024-01-01T00:02:00.000000Z')");
+            execute("CREATE TABLE b (k SYMBOL, w LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO b VALUES ('x', 1, '2024-01-01T00:00:30.000000Z'), ('y', 2, '2024-01-01T00:01:30.000000Z')");
+
+            try (SqlExecutionContextImpl zeroWorkerCtx = (SqlExecutionContextImpl) TestUtils.createSqlExecutionCtx(engine, 0)) {
+                zeroWorkerCtx.setParallelFilterEnabled(true);
+                zeroWorkerCtx.setParallelGroupByEnabled(true);
+                zeroWorkerCtx.setParallelHashJoinGroupByEnabled(true);
+                zeroWorkerCtx.setParallelTopKEnabled(true);
+                zeroWorkerCtx.setParallelHorizonJoinEnabled(true);
+                zeroWorkerCtx.setParallelWindowJoinEnabled(true);
+
+                Assert.assertFalse(zeroWorkerCtx.isParallelFilterEnabled());
+                Assert.assertFalse(zeroWorkerCtx.isParallelGroupByEnabled());
+                Assert.assertFalse(zeroWorkerCtx.isParallelHashJoinGroupByEnabled());
+                Assert.assertFalse(zeroWorkerCtx.isParallelTopKEnabled());
+                Assert.assertFalse(zeroWorkerCtx.isParallelHorizonJoinEnabled());
+                Assert.assertFalse(zeroWorkerCtx.isParallelWindowJoinEnabled());
+
+                assertQuery("SELECT k, v FROM a WHERE v > 10 ORDER BY v DESC LIMIT 1")
+                        .withContext(zeroWorkerCtx)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                k\tv
+                                x\t30
+                                """);
+                assertQuery("SELECT k, sum(v) s FROM a WHERE v > 5 GROUP BY k ORDER BY k")
+                        .withContext(zeroWorkerCtx)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                k\ts
+                                x\t40
+                                y\t20
+                                """);
+                assertQuery("SELECT a.k, sum(b.w) s FROM a JOIN b ON a.k = b.k GROUP BY a.k ORDER BY a.k")
+                        .withContext(zeroWorkerCtx)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                k\ts
+                                x\t2
+                                y\t2
+                                """);
+                assertQuery("SELECT a.ts, sum(b.w) s FROM a WINDOW JOIN b ON a.k = b.k RANGE BETWEEN 1 MINUTE PRECEDING AND 1 MINUTE FOLLOWING EXCLUDE PREVAILING ORDER BY a.ts")
+                        .withContext(zeroWorkerCtx)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\ts
+                                2024-01-01T00:00:00.000000Z\t1
+                                2024-01-01T00:01:00.000000Z\t2
+                                2024-01-01T00:02:00.000000Z\tnull
+                                """);
+                assertQuery("SELECT h.offset, sum(b.w) s FROM a HORIZON JOIN b ON a.k = b.k LIST (0s, 60s) AS h ORDER BY h.offset")
+                        .withContext(zeroWorkerCtx)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                offset\ts
+                                0\t1
+                                60000000\t4
+                                """);
+            }
+        });
+    }
+
     private static class NpeCountingAtomicBooleanCircuitBreaker extends AtomicBooleanCircuitBreaker {
         final AtomicInteger npeCounter = new AtomicInteger();
 

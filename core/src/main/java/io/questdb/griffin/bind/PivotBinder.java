@@ -538,7 +538,6 @@ final class PivotBinder implements Mutable {
             return;
         }
         final WindowExpression syntax = windowBinder.resolveWindowSyntax(node.windowExpression, windowScope, executionContext);
-        node.windowExpression = syntax;
         final QueryModel input = pivot.getNestedModel();
         final OutputSchema scope = source.getOutput();
         final CharSequence alias = sourceAlias(input);

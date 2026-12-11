@@ -142,12 +142,21 @@ final class LatestByFactoryGenerator {
     ) {
         final ListColumnFilter listColumnFilterA = frame.listColumnFilterA;
         if (hasOnlySymbolKeys) {
-            final IntList partitionByColumnIndexes = new IntList(listColumnFilterA.size());
-            for (int i = 0, n = listColumnFilterA.size(); i < n; i++) {
-                partitionByColumnIndexes.add(listColumnFilterA.getColumnIndexFactored(i));
+            final IntList partitionByColumnIndexes;
+            final IntList copiedKeyValueCounts;
+            try {
+                partitionByColumnIndexes = new IntList(listColumnFilterA.size());
+                for (int i = 0, n = listColumnFilterA.size(); i < n; i++) {
+                    partitionByColumnIndexes.add(listColumnFilterA.getColumnIndexFactored(i));
+                }
+                copiedKeyValueCounts = keyValueCounts.size() == 0 ? null : new IntList(keyValueCounts);
+            } catch (Throwable th) {
+                Misc.free(frames, th);
+                Misc.free(filter, th);
+                throw th;
             }
             return new LatestByAllSymbolsFilteredRecordCursorFactory(configuration, metadata, frames, partitionByColumnIndexes,
-                    keyValueCounts.size() == 0 ? null : new IntList(keyValueCounts), filter, columnIndexes, columnSizeShifts);
+                    copiedKeyValueCounts, filter, columnIndexes, columnSizeShifts);
         }
         final RecordSink sink;
         try {

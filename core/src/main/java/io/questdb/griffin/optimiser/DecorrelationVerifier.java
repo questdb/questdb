@@ -27,6 +27,7 @@ package io.questdb.griffin.optimiser;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.ForwardingPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.JoinInput;
@@ -243,6 +244,7 @@ final class DecorrelationVerifier {
     }
 
     private static final class OnFacts {
+        private final ExpressionVisitor conjunctAdder = this::addConjunct;
         private final IntList pairs;
         private int otherCount;
         private int outerPairCount;
@@ -255,30 +257,26 @@ final class DecorrelationVerifier {
             return expression instanceof ColumnExpression column && !column.isCast() || expression instanceof OuterColumnExpression;
         }
 
-        private void addConjuncts(BoundExpression predicate) {
-            switch (predicate) {
-                case null -> {
-                    return;
+        private TreeWalk addConjunct(BoundExpression predicate) {
+            if (predicate instanceof FunctionExpression call && call.isEquality()
+                    && isColumnReference(call.argumentAt(0)) && isColumnReference(call.argumentAt(1))) {
+                final boolean isLeftOuter = call.argumentAt(0) instanceof OuterColumnExpression;
+                final boolean isRightOuter = call.argumentAt(1) instanceof OuterColumnExpression;
+                if (isLeftOuter || isRightOuter) {
+                    outerPairCount++;
+                } else {
+                    addPair(((ColumnExpression) call.argumentAt(0)).getColumnId(), ((ColumnExpression) call.argumentAt(1)).getColumnId());
                 }
-                case FunctionExpression call when call.isAnd() -> {
-                    addConjuncts(call.argumentAt(0));
-                    addConjuncts(call.argumentAt(1));
-                    return;
-                }
-                case FunctionExpression call when call.isEquality() && isColumnReference(call.argumentAt(0)) && isColumnReference(call.argumentAt(1)) -> {
-                    final boolean isLeftOuter = call.argumentAt(0) instanceof OuterColumnExpression;
-                    final boolean isRightOuter = call.argumentAt(1) instanceof OuterColumnExpression;
-                    if (isLeftOuter || isRightOuter) {
-                        outerPairCount++;
-                    } else {
-                        addPair(((ColumnExpression) call.argumentAt(0)).getColumnId(), ((ColumnExpression) call.argumentAt(1)).getColumnId());
-                    }
-                    return;
-                }
-                default -> {
-                }
+            } else {
+                otherCount++;
             }
-            otherCount++;
+            return TreeWalk.CONTINUE;
+        }
+
+        private void addConjuncts(BoundExpression predicate) {
+            if (predicate != null) {
+                LogicalPlans.walkConjuncts(predicate, conjunctAdder);
+            }
         }
 
         private void addPair(int left, int right) {

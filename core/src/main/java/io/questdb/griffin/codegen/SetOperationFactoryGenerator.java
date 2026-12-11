@@ -40,7 +40,6 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.engine.functions.cast.CastByteToCharFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastByteToDecimalFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastByteToStrFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastByteToVarcharFunctionFactory;
@@ -111,6 +110,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.cairo.ColumnType.*;
 
@@ -141,6 +141,15 @@ final class SetOperationFactoryGenerator {
         this.entityColumnFilter = entityColumnFilter;
     }
 
+    @TestOnly
+    static ObjList<Function> generateCastFunctionsForTest(
+            SqlExecutionContext executionContext,
+            RecordMetadata castToMetadata,
+            RecordMetadata castFromMetadata
+    ) throws SqlException {
+        return generateCastFunctions(executionContext, castToMetadata, castFromMetadata);
+    }
+
     private static Function castColumn(
             SqlExecutionContext executionContext,
             RecordMetadata castFromMetadata,
@@ -152,16 +161,16 @@ final class SetOperationFactoryGenerator {
     ) throws SqlException {
         final Function column = FunctionResolver.createColumn(0, i, castFromMetadata);
         return switch (toTag) {
-            case BOOLEAN, BYTE, LONG256, BINARY -> column;
+            case BOOLEAN, BYTE, CHAR, IPv4, DATE, UUID, LONG128, LONG256, BINARY -> {
+                if (fromTag != toTag) {
+                    throw unvalidatedCast();
+                }
+                yield column;
+            }
             // BOOLEAN is never cast to CHAR, SHORT, INT or LONG: both sides of such a pair are cast to STRING.
             // Narrower types are cast to wider types, never the other way around.
             case SHORT -> switch (fromTag) {
                 case BYTE, CHAR, SHORT -> column;
-                default -> throw unvalidatedCast();
-            };
-            case CHAR -> switch (fromTag) {
-                case BYTE -> new CastByteToCharFunctionFactory.Func(column);
-                case CHAR -> column;
                 default -> throw unvalidatedCast();
             };
             case INT -> switch (fromTag) {
@@ -180,29 +189,8 @@ final class SetOperationFactoryGenerator {
                 case BYTE, SHORT, INT, LONG, FLOAT, DOUBLE -> column;
                 default -> throw unvalidatedCast();
             };
-            case IPv4 -> {
-                if (fromTag != IPv4) {
-                    throw unvalidatedCast();
-                }
-                yield column;
-            }
-            case DATE -> {
-                if (fromTag != DATE) {
-                    throw unvalidatedCast();
-                }
-                yield column;
-            }
-            case UUID -> {
-                assert fromTag == UUID;
-                yield column;
-            }
-            case LONG128 -> {
-                assert fromTag == LONG128;
-                yield column;
-            }
             case TIMESTAMP -> castToTimestamp(column, fromTag, fromType, toType);
             case STRING -> castToString(column, fromTag, fromType);
-            case SYMBOL -> new CastSymbolToStrFunctionFactory.Func(column);
             case GEOBYTE, GEOSHORT, GEOINT, GEOLONG -> castToGeoHash(column, fromTag, fromType, toTag, toType);
             case DECIMAL8, DECIMAL16, DECIMAL32, DECIMAL64, DECIMAL128, DECIMAL256 ->
                     castToDecimal(executionContext, column, fromTag, fromType, toType);
@@ -214,20 +202,19 @@ final class SetOperationFactoryGenerator {
     }
 
     private static Function castToArray(Function column, int fromTag, int fromType, int toType) {
+        final int toDims = decodeWeakArrayDimensionality(toType);
+        if (decodeArrayElementType(toType) != DOUBLE || toDims == -1) {
+            throw unvalidatedCast();
+        }
         return switch (fromTag) {
             case ARRAY -> {
-                assert decodeArrayElementType(fromType) == DOUBLE;
-                assert decodeArrayElementType(toType) == DOUBLE;
                 final int fromDims = decodeWeakArrayDimensionality(fromType);
-                final int toDims = decodeWeakArrayDimensionality(toType);
-                assert toDims != -1 && fromDims <= toDims;
-                assert fromDims != -1 : "getUnionCastType() rejects arrays of unknown dimensionality";
+                if (decodeArrayElementType(fromType) != DOUBLE || fromDims == -1 || fromDims > toDims) {
+                    throw unvalidatedCast();
+                }
                 yield fromDims == toDims ? column : new CastDoubleArrayToDoubleArrayFunctionFactory.Func(column, toType, toDims - fromDims);
             }
-            case DOUBLE -> {
-                assert decodeArrayElementType(toType) == DOUBLE && decodeWeakArrayDimensionality(toType) != -1;
-                yield new CastDoubleToDoubleArray.Func(column, toType);
-            }
+            case BYTE, SHORT, INT, LONG, FLOAT, DOUBLE -> new CastDoubleToDoubleArray.Func(column, toType);
             default -> throw unvalidatedCast();
         };
     }
@@ -425,20 +412,24 @@ final class SetOperationFactoryGenerator {
             RecordCursorFactory right,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        ObjList<Function> leftCasts = null;
-        ObjList<Function> rightCasts = null;
-        boolean isTransferred = false;
+        final int mark = frame.markResources();
+        frame.own(left);
+        if (right != left) {
+            frame.own(right);
+        }
         try {
             final RecordMetadata leftMetadata = left.getMetadata();
             final RecordMetadata rightMetadata = right.getMetadata();
             final GenericRecordMetadata metadata;
+            ObjList<Function> leftCasts = null;
+            ObjList<Function> rightCasts = null;
             if (plan.isCastRequired()) {
                 metadata = new GenericRecordMetadata();
                 for (int i = 0, n = leftMetadata.getColumnCount(); i < n; i++) {
                     metadata.add(new TableColumnMetadata(Chars.toString(plan.getOutput().getColumnName(i)), plan.getCastTypes().getQuick(i)));
                 }
-                leftCasts = generateCastFunctions(executionContext, metadata, leftMetadata);
-                rightCasts = generateCastFunctions(executionContext, metadata, rightMetadata);
+                leftCasts = frame.ownList(generateCastFunctions(executionContext, metadata, leftMetadata));
+                rightCasts = frame.ownList(generateCastFunctions(executionContext, metadata, rightMetadata));
             } else {
                 metadata = GenericRecordMetadata.copyOfNew(leftMetadata);
                 if (plan.getOperation().isUnion()) {
@@ -449,25 +440,22 @@ final class SetOperationFactoryGenerator {
             if (plan.isMerged()) {
                 metadata.setTimestampIndex(plan.getOutput().getColumnIndexById(plan.getRequestedOrderColumnId()));
             }
-            isTransferred = true;
+            final SortDirection mergeDirection = plan.isMerged() ? plan.getRequestedOrderDirection() : null;
+            final SetOperationKind operation = plan.getOperation();
+            final int position = plan.getPosition();
+            final int rightPosition = plan.getRightPosition();
+            frame.commitResources(mark);
             final RecordCursorFactory result = generateSetOperation(
-                    frame, plan.getOperation(), metadata, left, right, leftCasts, rightCasts,
-                    plan.isMerged() ? plan.getRequestedOrderDirection() : null, plan.getPosition(), plan.getRightPosition(), executionContext
+                    frame, operation, metadata, left, right, leftCasts, rightCasts,
+                    mergeDirection, position, rightPosition, executionContext
             );
-            if (plan.getOperation().isUnion() && plan.isSymbolRestorationRequired()) {
+            if (operation.isUnion() && plan.isSymbolRestorationRequired()) {
                 // This helper consumes the completed union on success and on failure.
                 return maybeResymboliseUnion(result, plan.getSymbolColumns());
             }
             return result;
         } catch (Throwable th) {
-            if (!isTransferred) {
-                Misc.free(left, th);
-                if (right != left) {
-                    Misc.free(right, th);
-                }
-                Misc.freeObjList(leftCasts, th);
-                Misc.freeObjList(rightCasts, th);
-            }
+            frame.releaseResources(mark, th);
             throw th;
         }
     }
@@ -489,17 +477,25 @@ final class SetOperationFactoryGenerator {
             int positionB,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        boolean isTransferred = false;
+        final int mark = frame.markResources();
+        frame.own(factoryA);
+        if (factoryB != factoryA) {
+            frame.own(factoryB);
+        }
+        frame.ownList(castFunctionsA);
+        if (castFunctionsB != castFunctionsA) {
+            frame.ownList(castFunctionsB);
+        }
         try {
             if (operation == SetOperationKind.UNION_ALL) {
                 if (mergeDirection != null) {
-                    isTransferred = true;
+                    frame.commitResources(mark);
                     return MergeUnionAllRecordCursorFactoryBuilder.build(
                             metadata, factoryA, positionA, factoryB, positionB, castFunctionsA, castFunctionsB,
                             mergeDirection == SortDirection.ASCENDING, MERGE_CAST_FACTORY, executionContext
                     );
                 }
-                isTransferred = true;
+                frame.commitResources(mark);
                 return new UnionAllRecordCursorFactory(metadata, factoryA, factoryB, castFunctionsA, castFunctionsB);
             }
 
@@ -529,22 +525,13 @@ final class SetOperationFactoryGenerator {
             final RecordSink recordSink = CodegenSupport.wholeRowSink(
                     configuration, asm, entityColumnFilter, metadata, writeSymbolAsString
             );
-            isTransferred = true;
+            frame.commitResources(mark);
             return constructor.create(
                     configuration, metadata, factoryA, factoryB, castFunctionsA, castFunctionsB,
                     recordSink, keyTypes, valueTypes
             );
         } catch (Throwable th) {
-            if (!isTransferred) {
-                Misc.free(factoryA, th);
-                if (factoryB != factoryA) {
-                    Misc.free(factoryB, th);
-                }
-                Misc.freeObjList(castFunctionsA, th);
-                if (castFunctionsB != castFunctionsA) {
-                    Misc.freeObjList(castFunctionsB, th);
-                }
-            }
+            frame.releaseResources(mark, th);
             throw th;
         }
     }

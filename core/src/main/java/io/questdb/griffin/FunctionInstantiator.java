@@ -513,7 +513,7 @@ public final class FunctionInstantiator implements Mutable {
             int workerCount,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        if (owner.isThreadSafe()) {
+        if (workerCount <= 0 || owner.isThreadSafe()) {
             return null;
         }
         final ObjList<Function> workers = new ObjList<>(workerCount);
@@ -590,7 +590,7 @@ public final class FunctionInstantiator implements Mutable {
         if (!LogicalPlans.isUpdateCast(fromType, targetType)) {
             return fromType;
         }
-        return hasImplicitCast(fromType, targetType) ? targetType : fromType;
+        return FunctionResolver.hasImplicitCast(fromType, targetType) ? targetType : fromType;
     }
 
     /**
@@ -649,53 +649,6 @@ public final class FunctionInstantiator implements Mutable {
         for (int i = 0, n = workers.size(); i < n; i++) {
             PerWorkerFunctionList.close(workers.getQuick(i), primary);
         }
-    }
-
-    private static boolean hasImplicitCast(int fromType, int toType) {
-        switch (fromType) {
-            case ColumnType.STRING, ColumnType.SYMBOL -> {
-                if (toType == ColumnType.UUID
-                        || ColumnType.isTimestamp(toType)
-                        || ColumnType.isArray(toType)
-                        || ColumnType.isGeoHash(toType)
-                        || ColumnType.isDecimal(toType)) {
-                    return true;
-                }
-            }
-            case ColumnType.VARCHAR -> {
-                if (toType == ColumnType.UUID
-                        || ColumnType.isTimestamp(toType)
-                        || ColumnType.isGeoHash(toType)
-                        || ColumnType.isDecimal(toType)) {
-                    return true;
-                }
-            }
-            case ColumnType.UUID, ColumnType.IPv4 -> {
-                if (toType == ColumnType.STRING || toType == ColumnType.VARCHAR) {
-                    return true;
-                }
-            }
-            case ColumnType.CHAR -> {
-                if (toType == ColumnType.SYMBOL || ColumnType.isDecimal(toType)) {
-                    return true;
-                }
-            }
-            default -> {
-                if (ColumnType.isGeoHash(fromType) && ColumnType.isGeoHash(toType)
-                        && ColumnType.getGeoHashBits(toType) < ColumnType.getGeoHashBits(fromType)) {
-                    return true;
-                }
-            }
-        }
-        if (ColumnType.isDecimal(toType)) {
-            return switch (ColumnType.tagOf(fromType)) {
-                case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32,
-                     ColumnType.DECIMAL64, ColumnType.DECIMAL128, ColumnType.DECIMAL256,
-                     ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG -> true;
-                default -> false;
-            };
-        }
-        return false;
     }
 
     private static boolean isThreadSafe(ObjList<? extends Function> functions) {
@@ -888,7 +841,7 @@ public final class FunctionInstantiator implements Mutable {
             int workerCount,
             WorkerClone<F> clone
     ) throws SqlException {
-        if (isThreadSafe(owners)) {
+        if (workerCount <= 0 || isThreadSafe(owners)) {
             return null;
         }
         final ObjList<ObjList<F>> workers = new ObjList<>(workerCount);

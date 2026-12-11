@@ -60,6 +60,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 /**
@@ -78,27 +79,30 @@ public final class SqlOptimiser implements Mutable {
     private static final String ACCESS_PATH_PLANNING = "access path planning";
     private static final String BINDING = "SqlBinder.bind";
     private final AccessPathPlanning accessPathPlanning;
+    private final IntHashSet columnIds;
     private final OptimiserContext context;
     private final OperatorPlanning operatorPlanning;
     private final ObjList<OptimiserPass> passes = new ObjList<>(16);
     private final ColumnExpression tmpColumn = new ColumnExpression();
     private final IntIntHashMap tmpColumnMap = new IntIntHashMap();
     private final ObjList<BoundExpression> tmpConjuncts = new ObjList<>();
-    private final IntList tmpOrder = new IntList();
-    private final IntList tmpPairs = new IntList();
-    private final IntList tmpPending = new IntList();
+    private final ObjList<BoundExpression> tmpExpressions;
+    private final IntList tmpOrder;
+    private final IntList tmpPairs;
+    private final IntList tmpPending;
     private final ObjList<LogicalPlan> tmpPlanPath = new ObjList<>();
     private final ObjList<LogicalPlan> tmpPlans = new ObjList<>();
     private final ProjectPlan tmpProjection = new ProjectPlan();
     private final IntHashSet tmpProjectionIds = new IntHashSet();
+    private final OutputSchema tmpSchema;
     private final ObjList<JoinInput> tmpSteps = new ObjList<>();
-    private final PlanVerifier verifier;
     private final WindowCallMerge windowCallMerge;
     private PlanStage reachedStage;
     private final PlanVisitor stageMarks = plan -> {
         plan.setStage(reachedStage);
         return TreeWalk.CONTINUE;
     };
+    private @Nullable PlanVerifier verifier;
 
     /**
      * Allocates plan nodes from the given pools, whose owner empties them once the optimised plan and
@@ -119,13 +123,16 @@ public final class SqlOptimiser implements Mutable {
             TableFunctionSources functionSources,
             PlanTables planTables
     ) {
-        final IntHashSet columnIds = temporaries.ids;
+        this.columnIds = temporaries.ids;
         final IntList tmpIndexes = temporaries.indexes;
         final IntList tmpValues = temporaries.values;
         final IntList tmpKeys = temporaries.masterKeys;
         final IntList tmpSlaveKeys = temporaries.slaveKeys;
-        final ObjList<BoundExpression> tmpExpressions = temporaries.expressions;
-        final OutputSchema tmpSchema = temporaries.scope;
+        this.tmpExpressions = temporaries.expressions;
+        this.tmpOrder = temporaries.newIntList();
+        this.tmpPairs = temporaries.newIntList();
+        this.tmpPending = temporaries.newIntList();
+        this.tmpSchema = temporaries.scope;
         final IntIntHashMap substitution = temporaries.idMap;
         final UniqueColumnNames takenNames = temporaries.uniqueNames;
         context = new OptimiserContext(rewriter, callBinder, instantiator, functionSources, planNodes, planTables);
@@ -135,7 +142,7 @@ public final class SqlOptimiser implements Mutable {
         final ObjectPool<ProjectPlan> projects = planNodes.projects;
         final ObjectPool<SortPlan> sorts = planNodes.sorts;
         final ColumnReads columnReads = new ColumnReads();
-        final LogicalPlanCopier copier = new LogicalPlanCopier(context, planNodes, substitution);
+        final LogicalPlanCopier copier = new LogicalPlanCopier(context, planNodes, new IntIntHashMap());
         passes.add(new SampleByLowering(context, planNodes, characterStore, takenNames));
         passes.add(new JoinOrdering(context, columnReads, filters, new JoinOrderSolver(context, planNodes, columnIds, tmpIndexes, tmpValues, tmpSlaveKeys, tmpKeys,
                 tmpOrder, tmpPending, temporaries.readyInputs, temporaries.joinChildren, temporaries.joinChildrenPool, temporaries.joinTypes,
@@ -165,8 +172,6 @@ public final class SqlOptimiser implements Mutable {
         passes.add(new OrderPlanning(configuration, functionFactoryCache, columnIds));
         operatorPlanning = new OperatorPlanning(configuration, context, planNodes);
         accessPathPlanning = new AccessPathPlanning(configuration, context, operatorPlanning, tmpConjuncts, tmpExpressions, tmpKeys, tmpValues);
-        verifier = ParanoiaState.PLAN_PARANOIA_MODE
-                ? new PlanVerifier(tmpPlans, tmpSchema, columnIds, tmpSteps, tmpExpressions, tmpPairs) : null;
     }
 
     /**
@@ -200,12 +205,13 @@ public final class SqlOptimiser implements Mutable {
     public LogicalPlan optimise(LogicalPlan root, boolean isTimestampRequired, SqlExecutionContext executionContext) throws SqlException {
         clearPasses();
         context.of(executionContext, isTimestampRequired);
-        if (verifier != null) {
-            reachStage(root, PlanStage.BOUND, BINDING);
+        final PlanVerifier activeVerifier = verifier();
+        if (activeVerifier != null) {
+            reachStage(activeVerifier, root, PlanStage.BOUND, BINDING);
         }
         LogicalPlan plan = root;
         for (int i = 0, n = passes.size(); i < n; i++) {
-            plan = apply(passes.getQuick(i), plan);
+            plan = apply(activeVerifier, passes.getQuick(i), plan);
         }
         return plan;
     }
@@ -221,19 +227,20 @@ public final class SqlOptimiser implements Mutable {
      */
     public void planAccessPaths(LogicalPlan root, int depth, boolean isTimestampRequired, SqlExecutionContext executionContext) throws SqlException {
         context.of(executionContext, isTimestampRequired);
-        if (verifier != null) {
-            verifier.requireStage(root, PlanStage.REWRITTEN, ACCESS_PATH_PLANNING);
+        final PlanVerifier activeVerifier = verifier();
+        if (activeVerifier != null) {
+            activeVerifier.requireStage(root, PlanStage.REWRITTEN, ACCESS_PATH_PLANNING);
         }
         accessPathPlanning.plan(root, depth, isTimestampRequired);
-        if (verifier != null) {
+        if (activeVerifier != null) {
             final boolean hasSharedSources = context.hasSharedSources();
-            reachStage(root, PlanStage.PHYSICAL, ACCESS_PATH_PLANNING);
-            verifier.verifySharedSources(root, hasSharedSources);
+            reachStage(activeVerifier, root, PlanStage.PHYSICAL, ACCESS_PATH_PLANNING);
+            activeVerifier.verifySharedSources(root, hasSharedSources);
             final ObjList<Subquery> subqueries = accessPathPlanning.getSubqueries();
             for (int i = 0, n = subqueries.size(); i < n; i++) {
                 final LogicalPlan subqueryRoot = subqueries.getQuick(i).getRoot();
-                reachStage(subqueryRoot, PlanStage.PHYSICAL, ACCESS_PATH_PLANNING);
-                verifier.verifySharedSources(subqueryRoot, hasSharedSources);
+                reachStage(activeVerifier, subqueryRoot, PlanStage.PHYSICAL, ACCESS_PATH_PLANNING);
+                activeVerifier.verifySharedSources(subqueryRoot, hasSharedSources);
             }
         }
     }
@@ -250,15 +257,15 @@ public final class SqlOptimiser implements Mutable {
      * facts the pass compares its result with, checks the plan the pass returns by the pass's own checks, then records
      * the stage the pass produces and verifies the plan at it.
      */
-    private LogicalPlan apply(OptimiserPass pass, LogicalPlan plan) throws SqlException {
-        if (verifier == null) {
+    private LogicalPlan apply(@Nullable PlanVerifier activeVerifier, OptimiserPass pass, LogicalPlan plan) throws SqlException {
+        if (activeVerifier == null) {
             return pass.apply(plan);
         }
-        verifier.requireStage(plan, pass.getRequiredStage(), pass.getName());
-        pass.record(plan, verifier);
+        activeVerifier.requireStage(plan, pass.getRequiredStage(), pass.getName());
+        pass.record(plan, activeVerifier);
         final LogicalPlan rewritten = pass.apply(plan);
-        pass.verify(rewritten, verifier);
-        reachStage(rewritten, pass.getProducedStage(), pass.getName());
+        pass.verify(rewritten, activeVerifier);
+        reachStage(activeVerifier, rewritten, pass.getProducedStage(), pass.getName());
         return rewritten;
     }
 
@@ -281,9 +288,19 @@ public final class SqlOptimiser implements Mutable {
      * Records {@code stage} on every node of the plan {@code step} produced, see {@link LogicalPlan#getStage}, and
      * verifies the invariants of the stage on the plan.
      */
-    private void reachStage(LogicalPlan plan, PlanStage stage, String step) {
+    private void reachStage(PlanVerifier activeVerifier, LogicalPlan plan, PlanStage stage, String step) {
         reachedStage = stage;
         plan.walkTopDown(stageMarks);
-        verifier.verify(plan, stage, step);
+        activeVerifier.verify(plan, stage, step);
+    }
+
+    private @Nullable PlanVerifier verifier() {
+        if (!ParanoiaState.PLAN_PARANOIA_MODE) {
+            return null;
+        }
+        if (verifier == null) {
+            verifier = new PlanVerifier(tmpPlans, tmpSchema, columnIds, tmpSteps, tmpExpressions, tmpPairs);
+        }
+        return verifier;
     }
 }

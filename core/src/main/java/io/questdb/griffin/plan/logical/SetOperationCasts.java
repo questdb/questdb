@@ -298,7 +298,8 @@ public final class SetOperationCasts {
             if (fromTag == ARRAY && decodeWeakArrayDimensionality(fromType) > decodeWeakArrayDimensionality(toType)) {
                 throw SqlException.$(position, "array cast to lower dimensionality is not supported [column=").put(column).put(']');
             }
-        } else if (!isSupportedCast(fromTag, fromType, toTag)) {
+        }
+        if (!isSupportedCast(fromTag, fromType, toTag, toType)) {
             throw SqlException.unsupportedCast(position, column, fromType, toType);
         }
     }
@@ -307,21 +308,42 @@ public final class SetOperationCasts {
         return isSymbolColumn(branch, index) ? SYMBOL : branch.getOutput().getColumnType(index);
     }
 
-    private static boolean isSupportedCast(int fromTag, int fromType, int toTag) {
+    private static boolean isSupportedCast(int fromTag, int fromType, int toTag, int toType) {
         return switch (toTag) {
+            case BOOLEAN, BYTE, CHAR, IPv4, DATE, UUID, LONG128, LONG256, BINARY -> fromTag == toTag;
+            case SHORT -> fromTag == BYTE || fromTag == CHAR || fromTag == SHORT;
+            case INT -> fromTag == BYTE || fromTag == SHORT || fromTag == CHAR || fromTag == INT;
             case LONG -> fromTag == BYTE || fromTag == SHORT || fromTag == CHAR || fromTag == INT || fromTag == LONG;
             case FLOAT -> fromTag == BYTE || fromTag == SHORT || fromTag == INT || fromTag == LONG || fromTag == FLOAT;
             case DOUBLE ->
                     fromTag == BYTE || fromTag == SHORT || fromTag == INT || fromTag == LONG || fromTag == FLOAT || fromTag == DOUBLE;
-            case IPv4, DATE -> fromTag == toTag;
             case TIMESTAMP -> fromTag == DATE || fromTag == TIMESTAMP;
-            case STRING, VARCHAR ->
-                    fromTag != BINARY && (fromTag != ARRAY || decodeArrayElementType(fromType) == DOUBLE);
-            case GEOBYTE, GEOSHORT, GEOINT, GEOLONG ->
-                    fromTag == STRING || fromTag == VARCHAR || fromTag >= toTag && fromTag <= GEOLONG;
+            case INTERVAL -> fromTag == INTERVAL
+                    && (fromType == toType || fromType == INTERVAL_TIMESTAMP_MICRO && toType == INTERVAL_TIMESTAMP_NANO);
+            case ARRAY -> decodeArrayElementType(toType) == DOUBLE
+                    && decodeWeakArrayDimensionality(toType) != -1
+                    && (fromTag == ARRAY
+                    && decodeArrayElementType(fromType) == DOUBLE
+                    && decodeWeakArrayDimensionality(fromType) != -1
+                    && decodeWeakArrayDimensionality(fromType) <= decodeWeakArrayDimensionality(toType)
+                    || fromTag == BYTE || fromTag == SHORT || fromTag == INT
+                    || fromTag == LONG || fromTag == FLOAT || fromTag == DOUBLE);
+            case STRING, VARCHAR -> switch (fromTag) {
+                case BOOLEAN, CHAR, STRING, VARCHAR,
+                     BYTE, SHORT, INT, LONG, DATE, TIMESTAMP, FLOAT, DOUBLE,
+                     UUID, IPv4, SYMBOL, LONG256,
+                     GEOBYTE, GEOSHORT, GEOINT, GEOLONG,
+                     DECIMAL8, DECIMAL16, DECIMAL32, DECIMAL64, DECIMAL128, DECIMAL256,
+                     INTERVAL -> true;
+                case ARRAY -> decodeArrayElementType(fromType) == DOUBLE;
+                default -> false;
+            };
+            case GEOBYTE, GEOSHORT, GEOINT, GEOLONG -> fromTag == STRING
+                    || fromTag == VARCHAR
+                    || ColumnType.isGeoHash(fromType) && getGeoHashBits(fromType) >= getGeoHashBits(toType);
             case DECIMAL8, DECIMAL16, DECIMAL32, DECIMAL64, DECIMAL128, DECIMAL256 -> ColumnType.isDecimalType(fromTag)
                     || fromTag == BYTE || fromTag == SHORT || fromTag == INT || fromTag == LONG || fromTag == STRING || fromTag == VARCHAR;
-            default -> true;
+            default -> false;
         };
     }
 }

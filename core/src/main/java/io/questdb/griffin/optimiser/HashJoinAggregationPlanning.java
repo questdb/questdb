@@ -98,6 +98,7 @@ final class HashJoinAggregationPlanning implements Mutable {
     private IntList payloadColumns;
     private OutputSchema payloadOutput;
     private final ExpressionVisitor payloadReads = this::visitPayloadRead;
+    private final ExpressionVisitor postConjunctCheck = this::visitPostConjunct;
     private BoundExpression postJoinFilter;
     private ProjectPlan projection;
     private final ExpressionVisitor castsKept = this::visitCast;
@@ -262,15 +263,11 @@ final class HashJoinAggregationPlanning implements Mutable {
     }
 
     private boolean isPostConjunct(BoundExpression expression) {
-        if (expression instanceof FunctionExpression call && call.isAnd()) {
-            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-                if (!isPostConjunct(call.argumentAt(i))) {
-                    return false;
-                }
-            }
-            return true;
-        }
-        return onlyReads(expression, masterOutput) || onlyReads(expression, slaveOutput);
+        return LogicalPlans.walkConjuncts(expression, postConjunctCheck);
+    }
+
+    private TreeWalk visitPostConjunct(BoundExpression conjunct) {
+        return onlyReads(conjunct, masterOutput) || onlyReads(conjunct, slaveOutput) ? TreeWalk.CONTINUE : TreeWalk.STOP;
     }
 
     private boolean onlyReads(BoundExpression expression, OutputSchema schema) {

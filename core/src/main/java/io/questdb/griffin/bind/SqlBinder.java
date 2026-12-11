@@ -164,7 +164,7 @@ public final class SqlBinder implements Mutable {
         this.windowBinder = new WindowBinder(ctx, temporaries);
         this.lateralBinder = new LateralBinder(ctx, this, configuration.getSqlModelPoolCapacity());
         this.joinBinder = new JoinBinder(ctx, this, configuration, lateralBinder, joinGraphBuilder, temporaries);
-        this.sampleByBinder = new SampleByBinder(ctx, this, configuration, functionParser.getFunctionResolver(), windowBinder);
+        this.sampleByBinder = new SampleByBinder(ctx, this, configuration, windowBinder);
         this.orderBinder = new OrderBinder(ctx, sampleByBinder);
         this.aggregateBinder = new AggregateBinder(ctx, orderBinder, sampleByBinder);
         this.temporalJoinBinder = new TemporalJoinBinder(ctx, this, orderBinder, aggregateBinder, joinBinder, windowBinder);
@@ -398,17 +398,18 @@ public final class SqlBinder implements Mutable {
         scope.add(columnId, GenericLexer.unquote(alias), expression.getDataType(), true);
     }
 
-    private static boolean hasComputedColumn(QueryModel model) {
+    private boolean hasComputedColumn(QueryModel model) {
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
-            if (model.getColumns().getQuick(i).getAst().type != ExpressionNode.LITERAL) {
+            if (ctx.selectAst(model, i).type != ExpressionNode.LITERAL) {
                 return true;
             }
         }
         return false;
     }
 
-    private static boolean isParsedLiteralName(QueryColumn column) {
-        return column.isAliasSynthesized() && column.getAst().type == ExpressionNode.LITERAL;
+    private boolean isParsedLiteralName(QueryModel model, int index) {
+        return model.getColumns().getQuick(index).isAliasSynthesized()
+                && ctx.selectAst(model, index).type == ExpressionNode.LITERAL;
     }
 
     private static boolean isProjectionReference(ExpressionNode expression, OutputSchema source, OutputSchema scope) {
@@ -651,7 +652,6 @@ public final class SqlBinder implements Mutable {
         }
         final boolean isOrderBound = !ctx.isSetOperationBranch;
         final QueryModel source = model.getNestedModel();
-        linkWindowExpressions(model);
         if (source == null) {
             throw new IllegalStateException("query block has no source");
         }
@@ -738,8 +738,8 @@ public final class SqlBinder implements Mutable {
                 && source.getSampleBy() == null
                 && !hasBlockGrouping(model, source)
                 && bindScope.outerColumnCount() == outerColumnBase
-                && isRowCountColumn(model.getColumns().getQuick(0), executionContext)
-                && orderBinder.isRowCountOrder(model.getColumns().getQuick(0), source, executionContext)) {
+                && isRowCountColumn(model, 0, executionContext)
+                && orderBinder.isRowCountOrder(model, 0, source, executionContext)) {
             final LogicalPlan counted = orderBinder.bindRowCount(model, source, input, executionContext);
             return source.getSubsample() == null ? counted : sampleByBinder.bindSubsample(counted, sourcePlan, source, executionContext);
         }
@@ -801,7 +801,7 @@ public final class SqlBinder implements Mutable {
         final BindScope.CursorScope cursorScope = bindScope.cursorOrNull();
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
             final QueryColumn column = model.getColumns().getQuick(i);
-            final ExpressionNode expression = window != null ? window.selectExpressions.getQuick(i) : column.getAst();
+            final ExpressionNode expression = window != null ? window.selectExpressions.getQuick(i) : ctx.selectAst(model, i);
             if (expression.isWildcard()) {
                 boolean hasMatch = false;
                 for (int k = 0, count = output.getColumnCount(); k < count; k++) {
@@ -820,14 +820,14 @@ public final class SqlBinder implements Mutable {
                 continue;
             }
             if (!hasWindows && bindScope.hasOuterScopes()) {
-                validateOuterNames(expression, model.getColumns(), i, output, sourceAlias(source));
+                validateOuterNames(expression, model, i, output, sourceAlias(source));
             }
             final int cursorSource = cursorScope != null && i < cursorScope.projectionSources.size()
                     ? cursorScope.projectionSources.getQuick(i) : -1;
             final int aliasIndex = window != null && window.aliasIds.getQuick(i) >= 0
                     ? output.getColumnIndexById(window.aliasIds.getQuick(i)) : -1;
-            final int index = bindSelectColumn(project, output, bindingScope, source, column, expression, aliasIndex, cursorSource, referenceScope,
-                    translating, null, ColumnType.UNDEFINED, executionContext);
+            final int index = bindSelectColumn(project, output, bindingScope, source, column, ctx.selectName(model, i), ctx.selectAlias(model, i),
+                    expression, aliasIndex, cursorSource, referenceScope, translating, null, ColumnType.UNDEFINED, executionContext);
             final int last = project.getExpressions().size() - 1;
             if (isHorizonJoin && index >= 0 && index == output.getTimestampIndex()
                     && (bindScope.preferredTimestampColumnId < 0 || TemporalJoinBinder.isExactHorizonColumn(expression, output, index))) {
@@ -1113,14 +1113,14 @@ public final class SqlBinder implements Mutable {
         final BindScope scope = ctx.scope();
         final ObjList<QueryColumn> columns = model.getColumns();
         for (int i = 0, n = columns.size(); i < n; i++) {
-            final ExpressionNode ast = columns.getQuick(i).getAst();
+            final ExpressionNode ast = ctx.selectAst(model, i);
             if (ctx.isCursorCall(ast)) {
                 final BindScope.CursorScope cursor = scope.cursor();
                 if (cursor.projectionSources.size() == 0) {
                     cursor.projectionSources.setAll(columns.size(), -1);
                 }
                 final int count = cursor.sources.size();
-                if (addCursorNode(ast, columns.getQuick(i).getName()) == count) {
+                if (addCursorNode(ast, ctx.selectName(model, i)) == count) {
                     cursor.projectionSources.setQuick(i, count);
                 }
             } else {
@@ -1198,8 +1198,8 @@ public final class SqlBinder implements Mutable {
     /**
      * Whether the select column counts the rows of its block, see {@link BindContext#isRowCount}.
      */
-    private boolean isRowCountColumn(QueryColumn column, SqlExecutionContext executionContext) throws SqlException {
-        return ctx.isRowCount(column.getAst(), executionContext);
+    private boolean isRowCountColumn(QueryModel model, int index, SqlExecutionContext executionContext) throws SqlException {
+        return ctx.isRowCount(ctx.selectAst(model, index), executionContext);
     }
 
     private LowerCaseCharSequenceObjHashMap<CharSequence> mergeHints(
@@ -1238,29 +1238,24 @@ public final class SqlBinder implements Mutable {
      * SqlParser#generateColumnAlias, against the names the other columns of the block hold now, so they end up named
      * as SqlParser names them where the columns before them have the names they hold now.
      */
-    private void renameParsedLiterals(QueryModel model, int from) {
+    private void renameParsedLiterals(QueryModel model, BindContext.SelectOverrides overrides, int from) {
         final ObjList<QueryColumn> columns = model.getColumns();
-        final LowerCaseCharSequenceObjHashMap<QueryColumn> aliases = model.getAliasToColumnMap();
         for (int i = from, n = columns.size(); i < n; i++) {
-            final QueryColumn column = columns.getQuick(i);
-            if (isParsedLiteralName(column)) {
-                aliases.remove(column.getAlias());
+            if (isParsedLiteralName(model, i)) {
+                overrides.aliasSet.remove(overrides.names.getQuick(i));
             }
         }
         parsedAliasSequences.clear();
         for (int i = from, n = columns.size(); i < n; i++) {
-            final QueryColumn column = columns.getQuick(i);
-            if (isParsedLiteralName(column)) {
-                final CharSequence token = column.getAst().token;
-                column.setAlias(
-                        configuration.isColumnAliasExpressionEnabled()
-                                ? SqlUtil.createExprColumnAlias(ctx.characterStore, token, aliases, parsedAliasSequences,
-                                configuration.getColumnAliasGeneratedMaxSize(), false)
-                                : SqlUtil.createColumnAlias(ctx.characterStore, GenericLexer.unquote(token),
-                                Chars.indexOfLastUnquoted(token, '.'), aliases, parsedAliasSequences, false),
-                        QueryColumn.SYNTHESIZED_ALIAS_POSITION
-                );
-                model.addField(column);
+            if (isParsedLiteralName(model, i)) {
+                final CharSequence token = ctx.selectAst(model, i).token;
+                final CharSequence alias = configuration.isColumnAliasExpressionEnabled()
+                        ? SqlUtil.createExprColumnAlias(ctx.characterStore, token, overrides.aliasSet, parsedAliasSequences,
+                        configuration.getColumnAliasGeneratedMaxSize(), false)
+                        : SqlUtil.createColumnAlias(ctx.characterStore, GenericLexer.unquote(token),
+                        Chars.indexOfLastUnquoted(token, '.'), overrides.aliasSet, parsedAliasSequences, false);
+                overrides.names.setQuick(i, alias);
+                overrides.aliasSet.add(alias);
             }
         }
     }
@@ -1306,14 +1301,14 @@ public final class SqlBinder implements Mutable {
      * LATERAL scope while a later select column aliases another value under it: the column reads only earlier aliases,
      * where a projection over windows reads the later column.
      */
-    private void validateOuterNames(ExpressionNode node, ObjList<QueryColumn> columns, int columnIndex, OutputSchema source,
+    private void validateOuterNames(ExpressionNode node, QueryModel model, int columnIndex, OutputSchema source,
                                     CharSequence sourceAlias) throws SqlException {
         if (node == null || node.type == ExpressionNode.QUERY) {
             return;
         }
         if (node.type != ExpressionNode.LITERAL) {
             for (int i = 0, n = node.operandCount(); i < n; i++) {
-                validateOuterNames(node.operandAt(i), columns, columnIndex, source, sourceAlias);
+                validateOuterNames(node.operandAt(i), model, columnIndex, source, sourceAlias);
             }
             return;
         }
@@ -1322,9 +1317,9 @@ public final class SqlBinder implements Mutable {
             return;
         }
         final CharSequence name = GenericLexer.unquote(node.token);
-        for (int i = 0, n = columns.size(); i < n; i++) {
-            if (i != columnIndex && Chars.equalsIgnoreCase(columns.getQuick(i).getName(), name)) {
-                if (i > columnIndex && ctx.functionBinder.outerColumnId(columns.getQuick(i).getAst(), source, sourceAlias) != outerId) {
+        for (int i = 0, n = model.getColumns().size(); i < n; i++) {
+            if (i != columnIndex && Chars.equalsIgnoreCase(ctx.selectName(model, i), name)) {
+                if (i > columnIndex && ctx.functionBinder.outerColumnId(ctx.selectAst(model, i), source, sourceAlias) != outerId) {
                     throw SqlException.invalidColumn(node.position, node.token);
                 }
                 return;
@@ -1437,15 +1432,6 @@ public final class SqlBinder implements Mutable {
             }
         }
         return false;
-    }
-
-    static void linkWindowExpressions(QueryModel model) {
-        for (int i = 0, n = model.getColumns().size(); i < n; i++) {
-            if (model.getColumns().getQuick(i) instanceof WindowExpression window
-                    && window.getAst() != null && window.getAst().windowExpression == null) {
-                window.getAst().windowExpression = window;
-            }
-        }
     }
 
     static SortDirection sortDirection(int modelDirection) {
@@ -1645,8 +1631,9 @@ public final class SqlBinder implements Mutable {
      */
     int bindSelectColumn(
             ProjectPlan project, OutputSchema output, OutputSchema bindingScope, QueryModel source, QueryColumn column,
-            ExpressionNode expression, int aliasIndex, int cursorSource, OutputSchema referenceScope,
-            BindScope.TranslatingAliases translating, CharSequence requestedName, int updateTargetType, SqlExecutionContext executionContext
+            CharSequence columnName, CharSequence columnAlias, ExpressionNode expression, int aliasIndex, int cursorSource,
+            OutputSchema referenceScope, BindScope.TranslatingAliases translating, CharSequence requestedName, int updateTargetType,
+            SqlExecutionContext executionContext
     ) throws SqlException {
         final BindScope bindScope = ctx.scope();
         final CharSequence alias = sourceAlias(source);
@@ -1655,7 +1642,7 @@ public final class SqlBinder implements Mutable {
         if (expression.type != ExpressionNode.LITERAL || foundIndex == -1 && ctx.functionBinder.isOuterScopeColumn(expression)) {
             final BindScope.CursorScope cursor = bindScope.cursorOrNull();
             final CharSequence name = requestedName != null ? requestedName
-                    : cursorSource < 0 ? column.getName() : cursor.names.getQuick(cursorSource);
+                    : cursorSource < 0 ? columnName : cursor.names.getQuick(cursorSource);
             if (getColumnIndexQuiet(project.getOutput(), name) >= 0) {
                 throw SqlException.duplicateColumn(column.getAliasPosition() > 0 ? column.getAliasPosition() : expression.position, name);
             }
@@ -1667,7 +1654,7 @@ public final class SqlBinder implements Mutable {
                       : ctx.functionBinder.bindValue(expression, scope, alias, executionContext);
             ctx.addProjection(project, bound, null, name, true);
             bindScope.projectionAliasIndexes.add(project.getExpressions().size() - 1);
-            exposeProjectionReference(referenceScope, project, column.getName(), output);
+            exposeProjectionReference(referenceScope, project, columnName, output);
             if (translating != null) {
                 translating.addArguments(bound, output, ctx.characterStore);
             }
@@ -1676,13 +1663,13 @@ public final class SqlBinder implements Mutable {
         if (referenceScope != null && aliasIndex < 0 && isProjectionReference(expression, output, referenceScope)) {
             final int index = getColumnIndexQuiet(referenceScope, expression.token);
             ctx.addProjection(project, ctx.planNodes.columns.next().of(referenceScope.getColumnId(index), referenceScope.getColumnType(index), expression.position),
-                    null, column.getAlias() != null ? column.getAlias() : expression.token, true);
+                    null, columnAlias != null ? columnAlias : expression.token, true);
             bindScope.projectionAliasIndexes.add(project.getExpressions().size() - 1);
-            exposeProjectionReference(referenceScope, project, column.getName(), output);
+            exposeProjectionReference(referenceScope, project, columnName, output);
             return -1;
         }
         final int index = aliasIndex >= 0 ? aliasIndex : FunctionBinder.checkColumn(expression, foundIndex, bindingScope, alias);
-        CharSequence name = requestedName != null ? requestedName : column.getAlias() != null ? column.getAlias() : output.getColumnName(index);
+        CharSequence name = requestedName != null ? requestedName : columnAlias != null ? columnAlias : output.getColumnName(index);
         final int dot = FunctionBinder.qualifierEnd(expression, bindingScope);
         final boolean isSourceAliasReusable = dot < 0 || Chars.equalsIgnoreCase(name, expression.token, dot + 1, expression.token.length());
         if (translating != null) {
@@ -1695,7 +1682,7 @@ public final class SqlBinder implements Mutable {
         if (isTranslatingCopy) {
             bindScope.addTranslatingCopyId(project.getOutput().getColumnId(project.getOutput().getColumnCount() - 1));
         }
-        exposeProjectionReference(referenceScope, project, column.getName(), output);
+        exposeProjectionReference(referenceScope, project, columnName, output);
         return index;
     }
 
@@ -1820,16 +1807,20 @@ public final class SqlBinder implements Mutable {
      */
     void nameWholeQuotedColumns(QueryModel model, OutputSchema input) {
         final ObjList<QueryColumn> columns = model.getColumns();
+        BindContext.SelectOverrides overrides = null;
         for (int i = 0, n = columns.size(); i < n; i++) {
-            final QueryColumn column = columns.getQuick(i);
-            final ExpressionNode ast = column.getAst();
-            if (isParsedLiteralName(column) && ast.isQuoted
+            final ExpressionNode ast = ctx.selectAst(model, i);
+            if (isParsedLiteralName(model, i) && ast.isQuoted
                     && Chars.indexOfLastUnquoted(ast.token, '.') >= 0 && FunctionBinder.qualifierEnd(ast, input) < 0
-                    && model.getAliasToColumnMap().excludes(ast.token)) {
-                model.getAliasToColumnMap().remove(column.getAlias());
-                column.setAlias(ast.token, QueryColumn.SYNTHESIZED_ALIAS_POSITION);
-                model.addField(column);
-                renameParsedLiterals(model, i + 1);
+                    && ctx.selectAliases(model).excludes(ast.token)) {
+                if (overrides == null) {
+                    overrides = ctx.selectOverrides(model);
+                    overrides.ensureNames(model);
+                }
+                overrides.aliasSet.remove(overrides.names.getQuick(i));
+                overrides.names.setQuick(i, ast.token);
+                overrides.aliasSet.add(ast.token);
+                renameParsedLiterals(model, overrides, i + 1);
             }
         }
     }

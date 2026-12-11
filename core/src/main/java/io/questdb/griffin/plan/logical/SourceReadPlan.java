@@ -49,8 +49,7 @@ public final class SourceReadPlan extends ReadPlan {
      */
     public void addColumn(int columnId, int index, boolean isVisible) {
         final OutputSchema sourceOutput = source.getInput().getOutput();
-        getOutput().add(columnId, sourceOutput.getColumnName(index), sourceOutput.getColumnType(index), isVisible);
-        getOutput().setSymbolTableStatic(getOutput().getColumnCount() - 1, sourceOutput.isSymbolTableStatic(index));
+        getOutput().addColumnAs(sourceOutput, index, columnId, sourceOutput.getColumnName(index), isVisible);
         getTargetColumnIds().add(sourceOutput.getColumnId(index));
     }
 

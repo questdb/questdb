@@ -123,7 +123,6 @@ final class Decorrelation implements OptimiserPass {
     private final PlanReadIds planReadIds;
     private final IntIntHashMap substitution;
     private final IntList tmpColumnIds;
-    private final DecorrelationCarriers verificationCarriers = ParanoiaState.PLAN_PARANOIA_MODE ? new DecorrelationCarriers() : null;
     private final ScalarCompensation compensation;
     private final DecorrelationContext ctx;
     private final DecorrelationDomains domains;
@@ -173,7 +172,7 @@ final class Decorrelation implements OptimiserPass {
         this.planReadIds = planReadIds;
         mapping = new OuterColumnMapping(tmpValues, tmpKeys);
         ctx = new DecorrelationContext(context, planNodes, copier, characterStore, mapping, chain, tmpIndexes, tmpSlaveKeys,
-                tmpSchema, substitution, takenNames, planReadIds, verificationCarriers);
+                tmpSchema, substitution, takenNames, planReadIds);
         domains = new DecorrelationDomains(ctx, mapping, context, planNodes, tmpSteps);
         final IntList ids = new IntList();
         keys = new CorrelationKeys(ctx, mapping, context, tmpPairs, ids);
@@ -229,10 +228,13 @@ final class Decorrelation implements OptimiserPass {
 
     @Override
     public void verify(LogicalPlan plan, PlanVerifier verifier) {
+        final DecorrelationCarriers verificationCarriers = ctx.verificationCarriers();
         try {
             verifier.verifyDecorrelation(plan, getName(), verificationCarriers);
         } finally {
-            verificationCarriers.clear();
+            if (verificationCarriers != null) {
+                verificationCarriers.clear();
+            }
         }
     }
 
@@ -284,11 +286,11 @@ final class Decorrelation implements OptimiserPass {
             final int columnId = input.getColumnId(i);
             if (mapping.mappedIndex(columnId, lo, hi) < 0) {
                 project.getExpressions().add(context.column(columnId, input.getColumnType(i), position));
-                project.getOutput().add(context.newColumnId(), input.getColumnName(i), input.getColumnType(i), input.getMetadata(i), input.isVisible(i));
-                project.getOutput().setSymbolTableStatic(
-                        project.getOutput().getColumnCount() - 1,
-                        input.isSymbolTableStatic(i)
-                );
+                project.getOutput().addColumnAs(input, i, context.newColumnId(), input.getColumnName(i),
+                        input.isVisible(i), input.getColumnQualifier(i));
+                if (i == input.getTimestampIndex()) {
+                    project.getOutput().setTimestampIndex(project.getOutput().getColumnCount() - 1);
+                }
             }
         }
         for (int k = 0, m = domains.outerIds().size(); k < m; k++) {
@@ -493,7 +495,7 @@ final class Decorrelation implements OptimiserPass {
                         if (driven != null) {
                             compensation.addDriven(input, driven);
                         } else if (input.getInput() instanceof ProjectPlan project && compensation.isScalarProjection(project)
-                                && input.getJoinType() == JoinKind.INNER && rejectsZeroCount(input.getOnResidual(), project)) {
+                                && input.getJoinType() == JoinKind.INNER && compensation.rejectsZeroCount(input.getOnResidual(), project)) {
                             compensation.keepUncompensated(project);
                         }
                         input.setInput(decorrelateBlock(input.getInput(), false, inputBase));
@@ -689,11 +691,7 @@ final class Decorrelation implements OptimiserPass {
             if (exposed < 0) {
                 final OutputSchema input = project.getChild().getOutput();
                 final int inputIndex = input.getColumnIndexById(columnId);
-                final int type = input.getColumnType(inputIndex);
-                project.getExpressions().add(context.column(columnId, type, project.getPosition()));
-                exposed = context.newColumnId();
-                output.add(exposed, liftedName(output, input.getColumnName(inputIndex)), type, false);
-                output.setSymbolTableStatic(output.getColumnCount() - 1, input.isSymbolTableStatic(inputIndex));
+                exposed = ctx.exposeColumn(project, input, columnId, liftedName(output, input.getColumnName(inputIndex)), project.getPosition());
             }
             substitution.put(columnId, exposed);
         }

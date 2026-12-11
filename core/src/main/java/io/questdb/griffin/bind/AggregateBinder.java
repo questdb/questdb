@@ -183,22 +183,22 @@ final class AggregateBinder implements Mutable {
                 && column.isDirectReference() && !column.isCast() && column.getColumnId() == timestampId;
     }
 
-    private static boolean isSelectAlias(ExpressionNode literal, QueryModel model) {
+    private boolean isSelectAlias(ExpressionNode literal, QueryModel model) {
         if (FunctionBinder.qualifierEnd(literal, null) >= 0) {
             return false;
         }
         final CharSequence name = GenericLexer.unquote(literal.token);
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
-            if (isNameSpelling(model.getColumns().getQuick(i).getName(), name)) {
+            if (isNameSpelling(ctx.selectName(model, i), name)) {
                 return true;
             }
         }
         return false;
     }
 
-    private static boolean isSelectedExpression(ExpressionNode expression, QueryModel model) {
+    private boolean isSelectedExpression(ExpressionNode expression, QueryModel model) {
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
-            if (ExpressionNode.compareNodesExact(expression, model.getColumns().getQuick(i).getAst())) {
+            if (ExpressionNode.compareNodesExact(expression, ctx.selectAst(model, i))) {
                 return true;
             }
         }
@@ -329,19 +329,12 @@ final class AggregateBinder implements Mutable {
             final int group = keyIndexes.indexOf(rolledKeys.getQuick(31), 0, keyIndexes.size());
             throw SqlException.$(groupBy.getQuick(group).position, "SAMPLE BY FILL with grouping sets supports at most 31 rolled-up keys");
         }
-        final ExpressionNode call = ctx.bindingExpressions.next().of(ExpressionNode.FUNCTION, "grouping_id", 0, position);
-        call.paramCount = argumentCount;
-        if (argumentCount == 1) {
-            call.rhs = agg.groupingNodes.getQuick(rolledKeys.getQuick(0));
-        } else if (argumentCount == 2) {
-            call.lhs = agg.groupingNodes.getQuick(rolledKeys.getQuick(0));
-            call.rhs = agg.groupingNodes.getQuick(rolledKeys.getQuick(1));
-        } else {
-            for (int a = argumentCount - 1; a >= 0; a--) {
-                call.args.add(agg.groupingNodes.getQuick(rolledKeys.getQuick(a)));
-            }
+        final ObjList<BoundExpression> arguments = ctx.functionBinder.getCallArguments();
+        final int base = arguments.size();
+        for (int a = 0; a < argumentCount; a++) {
+            arguments.add(aggregate.getGroupingExpressions().getQuick(rolledKeys.getQuick(a)));
         }
-        final BoundExpression bound = ctx.functionBinder.bindGroupByExpression(call, aggregateScope, sourceAlias(source), executionContext);
+        final BoundExpression bound = ctx.functionBinder.bindCall("grouping_id", position, base, aggregateScope, executionContext);
         aggregate.getAggregates().add((FunctionExpression) bound);
         aggregate.getOutput().add(ctx.planNodes.nextColumnId(), ctx.createOutputName("grouping_set_fill_key"), bound.getDataType(), false);
     }
@@ -358,8 +351,8 @@ final class AggregateBinder implements Mutable {
                 : agg.selectExpressions.getQuick(timestampIndex);
         final CharSequence name = timestampIndex < 0
                 ? SqlUtil.createColumnAlias(ctx.characterStore, input.getColumnName(sampleByBinder.sampleByTimestampIndex(input)), -1,
-                model.getAliasToColumnMap(), scope.aliasSequences, false)
-                : model.getColumns().getQuick(timestampIndex).getName();
+                ctx.selectAliases(model), scope.aliasSequences, false)
+                : ctx.selectName(model, timestampIndex);
         agg.groupingNodes.add(timestamp);
         aggregate.setBucketKeyIndex(aggregate.getGroupingExpressions().size());
         addGroupingKey(aggregate, bucket, ctx.createOutputName(name), false, bucket.getPosition());
@@ -396,14 +389,13 @@ final class AggregateBinder implements Mutable {
         final BindScope.AggregateScope agg = scope.aggregate();
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
             if (expression == agg.selectExpressions.getQuick(i)) {
-                return model.getColumns().getQuick(i).getName();
+                return ctx.selectName(model, i);
             }
         }
         // An aggregate first seen inside an expression keeps its generated name.
         for (int i = 0, n = model.getColumns().size(); expression.type != ExpressionNode.LITERAL && !ctx.isAggregate(expression) && i < n; i++) {
-            final QueryColumn column = model.getColumns().getQuick(i);
             if (ExpressionNode.compareNodesExact(expression, agg.selectExpressions.getQuick(i))) {
-                return column.getName();
+                return ctx.selectName(model, i);
             }
         }
         if (expression.type == ExpressionNode.LITERAL) {
@@ -1052,8 +1044,8 @@ final class AggregateBinder implements Mutable {
         if (expression != group && (group.type != ExpressionNode.LITERAL || group.token.charAt(0) != '"'
                 && (expression.type != ExpressionNode.LITERAL || !Chars.equals(group.token, expression.token)))) {
             for (int i = 0, n = model.getColumns().size(); i < n; i++) {
-                if (model.getColumns().getQuick(i).getAst() == expression) {
-                    return model.getColumns().getQuick(i).getName();
+                if (ctx.selectAst(model, i) == expression) {
+                    return ctx.selectName(model, i);
                 }
             }
         }
@@ -1252,7 +1244,7 @@ final class AggregateBinder implements Mutable {
         if (source.getSampleBy() != null) {
             final int timestampIndex = sampleByBinder.sampleByTimestampIndex(input);
             for (int i = 0, n = model.getColumns().size(); i < n && timestampIndex >= 0; i++) {
-                final ExpressionNode column = model.getColumns().getQuick(i).getAst();
+                final ExpressionNode column = ctx.selectAst(model, i);
                 if (column.type == ExpressionNode.LITERAL && FunctionBinder.findColumn(column, input, sourceAlias(source)) == timestampIndex) {
                     return true;
                 }
@@ -1272,7 +1264,7 @@ final class AggregateBinder implements Mutable {
     private boolean isGroupingSelect(QueryModel model) {
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
             final QueryColumn column = model.getColumns().getQuick(i);
-            if (column.isWindowExpression() || ctx.isAggregate(column.getAst())) {
+            if (column.isWindowExpression() || ctx.isAggregate(ctx.selectAst(model, i))) {
                 return false;
             }
         }
@@ -1299,7 +1291,7 @@ final class AggregateBinder implements Mutable {
             return false;
         }
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
-            final ExpressionNode column = model.getColumns().getQuick(i).getAst();
+            final ExpressionNode column = ctx.selectAst(model, i);
             if (column.isWildcard() || column.type == ExpressionNode.LITERAL && FunctionBinder.findColumn(column, input, sourceAlias(source)) == index) {
                 return false;
             }
@@ -1362,7 +1354,7 @@ final class AggregateBinder implements Mutable {
                     final ExpressionNode group = groupBy.getQuick(k);
                     if (findGroupingExpression(resolveGroupBy(group, model), source, aggregate) == keyIndex) {
                         if (group.type == ExpressionNode.LITERAL
-                                && !Chars.equalsIgnoreCase(distinctGroupingName(keyIndex, model, source, aggregate), GenericLexer.unquote(column.getName()))) {
+                                && !Chars.equalsIgnoreCase(distinctGroupingName(keyIndex, model, source, aggregate), GenericLexer.unquote(ctx.selectName(model, i)))) {
                             return true;
                         }
                         break;
@@ -1402,7 +1394,7 @@ final class AggregateBinder implements Mutable {
         }
         for (int i = 0, n = source.getOrderBy().size(); i < n; i++) {
             final ExpressionNode order = source.getOrderBy().getQuick(i);
-            if ((order.type != ExpressionNode.LITERAL || model.getAliasToColumnMap().excludes(order.token))
+            if ((order.type != ExpressionNode.LITERAL || ctx.selectAliases(model).excludes(order.token))
                     && sampleByBinder.referencesSampleByTimestamp(order, input, source)) {
                 return true;
             }
@@ -1536,16 +1528,15 @@ final class AggregateBinder implements Mutable {
                 if (ordinal < 1 || ordinal > model.getColumns().size()) {
                     throw SqlException.$(group.position, "GROUP BY position ").put(ordinal).put(" is not in select list");
                 }
-                return model.getColumns().getQuick(ordinal - 1).getAst();
+                return ctx.selectAst(model, ordinal - 1);
             } catch (NumericException ignored) {
                 return group;
             }
         }
         if (group.type == ExpressionNode.LITERAL && FunctionBinder.qualifierEnd(group, null) < 0) {
             for (int i = 0, n = model.getColumns().size(); i < n; i++) {
-                final QueryColumn column = model.getColumns().getQuick(i);
-                if (isNameSpelling(column.getAlias(), GenericLexer.unquote(group.token))) {
-                    return column.getAst();
+                if (isNameSpelling(ctx.selectAlias(model, i), GenericLexer.unquote(group.token))) {
+                    return ctx.selectAst(model, i);
                 }
             }
         }
@@ -1776,7 +1767,7 @@ final class AggregateBinder implements Mutable {
         agg.selectExpressions.clear();
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
             final ExpressionNode expression = selectExpressions == null
-                    ? model.getColumns().getQuick(i).getAst() : selectExpressions.getQuick(i);
+                    ? ctx.selectAst(model, i) : selectExpressions.getQuick(i);
             agg.selectExpressions.add(hasSampleByFill ? ExpressionNode.deepClone(ctx.bindingExpressions, expression) : expression);
         }
         agg.orderExpressions.clear();
@@ -1821,7 +1812,7 @@ final class AggregateBinder implements Mutable {
                 collectGroupingExpressions(expression, model, source, aggregate, executionContext);
                 if (agg.isImplicitAggregation && selectExpressions == null && expression.type == ExpressionNode.LITERAL && !expression.isWildcard()) {
                     final OutputSchema schema = input.getOutput();
-                    final CharSequence name = model.getColumns().getQuick(i).getName();
+                    final CharSequence name = ctx.selectName(model, i);
                     final int index = FunctionBinder.findColumn(expression, schema, sourceAlias(source));
                     if (index >= 0 && getColumnIndexQuiet(schema, name) < 0
                             && (!scope.hasReferenceScopeColumns() || getColumnIndexQuiet(scope.referenceScope(), name) < 0)) {
@@ -1974,16 +1965,17 @@ final class AggregateBinder implements Mutable {
                 }
             } else {
                 BoundExpression bound = bindAggregateOutput(expression, source, aggregate, executionContext);
+                final CharSequence columnName = ctx.selectName(model, i);
                 if (ColumnType.isCursor(bound.getDataType())) {
-                    throw SqlException.$(column.getAst().position, "cursor function cannot be used as a column [column=").put(column.getName()).put(']');
+                    throw SqlException.$(ctx.selectAst(model, i).position, "cursor function cannot be used as a column [column=").put(columnName).put(']');
                 }
                 final int index = bound instanceof ColumnExpression ref ? aggregate.getOutput().getColumnIndexById(ref.getColumnId()) : -1;
                 if (index >= 0 && i < groupBy.size() && nonAggregateCount == groupBy.size() && sampleBy == null && !((ColumnExpression) bound).isDirectReference()
-                        && Chars.equalsIgnoreCase(expression.token, column.getName())
+                        && Chars.equalsIgnoreCase(expression.token, columnName)
                         && findGroupingExpression(resolveGroupBy(groupBy.getQuick(i), model), source, aggregate) == index) {
                     bound = ctx.planNodes.columns.next().of(((ColumnExpression) bound).getColumnId(), bound.getDataType(), bound.getPosition());
                 }
-                ctx.addProjection(project, bound, index < 0 ? null : aggregate.getOutput().getMetadata(index), column.getName(), true);
+                ctx.addProjection(project, bound, index < 0 ? null : aggregate.getOutput().getMetadata(index), columnName, true);
             }
         }
         for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
@@ -2178,7 +2170,7 @@ final class AggregateBinder implements Mutable {
         }
         final ObjList<QueryColumn> columns = model.getColumns();
         for (int i = 0, n = columns.size(); i < n; i++) {
-            final ExpressionNode ast = columns.getQuick(i).getAst();
+            final ExpressionNode ast = ctx.selectAst(model, i);
             if (!ctx.hasAggregate(ast)) {
                 rejectAmbiguousColumns(ast, input, inputAlias);
             }
@@ -2186,14 +2178,14 @@ final class AggregateBinder implements Mutable {
         for (int i = 0, n = keys.size(); i < n; i++) {
             boolean isSelected = false;
             for (int k = 0, m = columns.size(); k < m && !isSelected; k++) {
-                isSelected = equalGroupingExpressions(keys.getQuick(i), columns.getQuick(k).getAst(), source, input);
+                isSelected = equalGroupingExpressions(keys.getQuick(i), ctx.selectAst(model, k), source, input);
             }
             if (!isSelected) {
                 throw SqlException.$(groupBy.getQuick(i).position, "HORIZON JOIN GROUP BY column must match a non-aggregate SELECT column");
             }
         }
         for (int i = 0, n = columns.size(); i < n; i++) {
-            final ExpressionNode ast = columns.getQuick(i).getAst();
+            final ExpressionNode ast = ctx.selectAst(model, i);
             boolean isGrouped = ctx.hasAggregate(ast);
             for (int k = 0, m = keys.size(); k < m && !isGrouped; k++) {
                 isGrouped = equalGroupingExpressions(keys.getQuick(k), ast, source, input);

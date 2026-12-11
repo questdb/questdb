@@ -2553,6 +2553,57 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         return cast;
     }
 
+    /**
+     * Reports whether {@link #createImplicitCast} wraps a non-constant function of {@code fromType} in a cast to
+     * {@code toType}. Keep aligned with {@link #createImplicitCastOrNull}.
+     */
+    public static boolean hasImplicitCast(int fromType, int toType) {
+        switch (fromType) {
+            case ColumnType.STRING, ColumnType.SYMBOL -> {
+                if (toType == ColumnType.UUID
+                        || ColumnType.isTimestamp(toType)
+                        || ColumnType.isArray(toType) && ColumnType.decodeArrayElementType(toType) == ColumnType.DOUBLE
+                        || ColumnType.isGeoHash(toType)
+                        || ColumnType.isDecimal(toType)) {
+                    return true;
+                }
+            }
+            case ColumnType.VARCHAR, ColumnType.VARCHAR_SLICE -> {
+                if (toType == ColumnType.UUID
+                        || ColumnType.isTimestamp(toType)
+                        || ColumnType.isGeoHash(toType)
+                        || ColumnType.isDecimal(toType)) {
+                    return true;
+                }
+            }
+            case ColumnType.UUID, ColumnType.IPv4 -> {
+                if (toType == ColumnType.STRING || toType == ColumnType.VARCHAR) {
+                    return true;
+                }
+            }
+            case ColumnType.CHAR -> {
+                if (toType == ColumnType.SYMBOL || ColumnType.isDecimal(toType)) {
+                    return true;
+                }
+            }
+            default -> {
+                if (ColumnType.isGeoHash(fromType) && ColumnType.isGeoHash(toType)
+                        && ColumnType.getGeoHashBits(toType) < ColumnType.getGeoHashBits(fromType)) {
+                    return true;
+                }
+            }
+        }
+        if (ColumnType.isDecimal(toType)) {
+            return switch (ColumnType.tagOf(fromType)) {
+                case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32,
+                     ColumnType.DECIMAL64, ColumnType.DECIMAL128, ColumnType.DECIMAL256,
+                     ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG -> true;
+                default -> false;
+            };
+        }
+        return false;
+    }
+
     @Nullable
     private Function createImplicitCastOrNull(
             int position,
@@ -2578,7 +2629,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
                     );
                 }
             }
-            case ColumnType.VARCHAR -> {
+            case ColumnType.VARCHAR, ColumnType.VARCHAR_SLICE -> {
                 if (toType == ColumnType.UUID) {
                     return new CastVarcharToUuidFunctionFactory.Func(function);
                 } else if (ColumnType.isTimestamp(toType)) {

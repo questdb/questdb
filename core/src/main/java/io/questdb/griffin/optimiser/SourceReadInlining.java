@@ -132,11 +132,10 @@ final class SourceReadInlining implements OptimiserPass {
             final int index = sourceOutput.getColumnIndexById(read.getTargetColumnIds().getQuick(i));
             final int type = output.getColumnType(i);
             project.getExpressions().add(context.column(copy.getOutput().getColumnId(index), type, read.getPosition()));
-            project.getOutput().add(output.getColumnId(i), output.getColumnName(i), type, false);
-            project.getOutput().setSymbolTableStatic(
-                    project.getOutput().getColumnCount() - 1,
-                    copy.getOutput().isSymbolTableStatic(index)
-            );
+            project.getOutput().addColumnAs(copy.getOutput(), index, output.getColumnId(i), output.getColumnName(i), output.isVisible(i));
+            if (index == copy.getOutput().getTimestampIndex()) {
+                project.getOutput().setTimestampIndex(i);
+            }
         }
         lastInlined = project;
         return project;

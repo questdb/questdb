@@ -286,6 +286,10 @@ public final class SortPlan extends ForwardingPlan {
             return this == LIMITED || this == PRESORTED_LIMITED || this == COPIED_LIMITED || this == PRESORTED_COPIED_LIMITED || isTopK();
         }
 
+        public boolean isFilterStolen() {
+            return this == PARALLEL_FILTERED_TOP_K;
+        }
+
         /**
          * Whether the algorithm builds no sort, as the input delivers the order.
          */
@@ -299,6 +303,13 @@ public final class SortPlan extends ForwardingPlan {
          */
         public boolean isInputReadByRowId() {
             return this == LIGHT || this == LIMITED || this == PRESORTED_LIMITED || this == LONG_TOP_K;
+        }
+
+        /**
+         * Whether the algorithm keeps the top rows of the LIMIT across parallel workers.
+         */
+        public boolean isParallel() {
+            return this == PARALLEL_TOP_K || this == PARALLEL_FILTERED_TOP_K;
         }
 
         /**

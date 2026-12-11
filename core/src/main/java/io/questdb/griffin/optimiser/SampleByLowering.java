@@ -186,10 +186,9 @@ final class SampleByLowering implements OptimiserPass {
             final int columnId = planNodes.nextColumnId();
             final CharSequence name = takenNames.take(sample.getOutput().getColumnName(i), characterStore);
             project.getExpressions().add(key);
-            if (key instanceof ColumnExpression column) {
+            if (key instanceof ColumnExpression column && !column.isCast()) {
                 final int index = input.getColumnIndexById(column.getColumnId());
-                output.add(columnId, name, key.getDataType(), input.getMetadata(index), false);
-                output.setSymbolTableStatic(output.getColumnCount() - 1, input.isSymbolTableStatic(index));
+                output.addColumnAs(input, index, columnId, name, false);
             } else {
                 output.add(columnId, name, key.getDataType(), false);
             }

@@ -40,6 +40,7 @@ import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.std.BitSet;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
@@ -50,6 +51,28 @@ import org.jetbrains.annotations.Nullable;
 final class CodegenSupport {
 
     private CodegenSupport() {
+    }
+
+    /**
+     * Declares the column at {@code timestampIndex} the designated timestamp of the rows of the input. Consumes the
+     * input on entry, including failure.
+     */
+    static RecordCursorFactory declareTimestamp(RecordCursorFactory base, int timestampIndex) {
+        final GenericRecordMetadata metadata = new GenericRecordMetadata();
+        final IntList mapping;
+        try {
+            final RecordMetadata baseMetadata = base.getMetadata();
+            mapping = new IntList(baseMetadata.getColumnCount());
+            for (int i = 0, n = baseMetadata.getColumnCount(); i < n; i++) {
+                metadata.add(baseMetadata.getColumnMetadata(i));
+                mapping.add(i);
+            }
+            metadata.setTimestampIndex(timestampIndex);
+        } catch (Throwable th) {
+            Misc.free(base, th);
+            throw th;
+        }
+        return select(metadata, mapping, base, false);
     }
 
     /**
@@ -85,6 +108,32 @@ final class CodegenSupport {
             target.add(encodedSortKey(index, directions.getQuick(i)));
         }
         return target;
+    }
+
+    /**
+     * Wraps {@code base} in a {@link SelectedRecordCursorFactory}, optionally composing {@code mapping} through an
+     * inner {@link SelectedRecordCursorFactory}. Consumes {@code base} on entry, including failure.
+     */
+    static RecordCursorFactory select(RecordMetadata metadata, IntList mapping, RecordCursorFactory base, boolean unwrapBase) {
+        final RecordCursorFactory target;
+        try {
+            target = unwrapBase ? unwrapSelected(base, mapping) : base;
+        } catch (Throwable th) {
+            Misc.free(base, th);
+            throw th;
+        }
+        return new SelectedRecordCursorFactory(metadata, mapping, target);
+    }
+
+    /**
+     * Wraps {@code base} in a {@link SelectedRecordCursorFactory} only when {@code mapping} is non-null and reorders
+     * or narrows {@code base}'s columns; otherwise returns {@code base} directly. Consumes {@code base} on entry.
+     */
+    static RecordCursorFactory selectIfNeeded(RecordMetadata metadata, @Nullable IntList mapping, RecordCursorFactory base) {
+        if (mapping == null || !SelectedRecordCursorFactory.isCrossedIndex(mapping) && base.getMetadata().getColumnCount() == mapping.size()) {
+            return base;
+        }
+        return select(metadata, mapping, base, false);
     }
 
     /**

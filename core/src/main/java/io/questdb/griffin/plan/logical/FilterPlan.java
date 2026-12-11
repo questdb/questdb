@@ -98,5 +98,12 @@ public final class FilterPlan extends ForwardingPlan {
         public boolean isFiltering() {
             return this == PARALLEL || this == SERIAL || this == WINDOW_KEEP_FLAG;
         }
+
+        /**
+         * Whether the generator runs the filter in parallel over page frames.
+         */
+        public boolean isParallel() {
+            return this == PARALLEL;
+        }
     }
 }

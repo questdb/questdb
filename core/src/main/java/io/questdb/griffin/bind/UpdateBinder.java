@@ -101,7 +101,7 @@ final class UpdateBinder implements Mutable {
 
     private SqlException aggregateException(QueryModel model) {
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
-            final ExpressionNode value = model.getColumns().getQuick(i).getAst();
+            final ExpressionNode value = ctx.selectAst(model, i);
             if (value.type == ExpressionNode.FUNCTION && ctx.functionFactoryCache.isGroupBy(value.token)) {
                 return SqlException.$(value.position, "Unsupported function in SET clause");
             }
@@ -113,15 +113,18 @@ final class UpdateBinder implements Mutable {
      * Binds one SET assignment as a select column named after the target column; a plain source column of another
      * type binds again as a value, for the conversion.
      */
-    private void bindAssignment(QueryColumn column, ProjectPlan project, OutputSchema output, QueryModel source, SqlExecutionContext executionContext) throws SqlException {
+    private void bindAssignment(QueryModel model, int columnIndex, ProjectPlan project, OutputSchema output, QueryModel source, SqlExecutionContext executionContext) throws SqlException {
+        final QueryColumn column = model.getColumns().getQuick(columnIndex);
+        final ExpressionNode ast = ctx.selectAst(model, columnIndex);
+        final CharSequence name = ctx.selectName(model, columnIndex);
         final OutputSchema targetOutput = targetScan.getOutput();
-        final int targetIndex = getColumnIndexQuiet(targetOutput, column.getName());
+        final int targetIndex = getColumnIndexQuiet(targetOutput, name);
         final int targetType = targetIndex < 0 ? ColumnType.UNDEFINED : targetOutput.getColumnType(targetIndex);
-        final int index = binder.bindSelectColumn(project, output, output, source, column, column.getAst(), -1, -1, null, null,
-                targetIndex < 0 ? column.getName() : targetOutput.getColumnName(targetIndex), targetType, executionContext);
+        final int index = binder.bindSelectColumn(project, output, output, source, column, name, ctx.selectAlias(model, columnIndex), ast, -1, -1, null, null,
+                targetIndex < 0 ? name : targetOutput.getColumnName(targetIndex), targetType, executionContext);
         if (index >= 0 && targetIndex >= 0 && targetType != output.getColumnType(index)) {
             project.getExpressions().setQuick(project.getExpressions().size() - 1,
-                    ctx.functionBinder.bind(column.getAst(), output, sourceAlias(source), executionContext));
+                    ctx.functionBinder.bind(ast, output, sourceAlias(source), executionContext));
         }
     }
 
@@ -201,7 +204,6 @@ final class UpdateBinder implements Mutable {
     LogicalPlan bind(QueryModel model, SqlExecutionContext executionContext) throws SqlException {
         final BindScope scope = ctx.scope();
         final QueryModel source = model.getNestedModel();
-        SqlBinder.linkWindowExpressions(model);
         binder.validateBlockWindows(model, source);
         final ExpressionNode where = binder.copyWhereClause(source);
         final LogicalPlan sourcePlan = binder.bindBlockSource(model, source, where, executionContext);
@@ -223,7 +225,7 @@ final class UpdateBinder implements Mutable {
         scope.sourceProjectionIndexes.setAll(output.getColumnCount(), -1);
         binder.clearCursorColumns();
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
-            bindAssignment(model.getColumns().getQuick(i), project, output, source, executionContext);
+            bindAssignment(model, i, project, output, source, executionContext);
         }
         prepareAssignments(model, project, executionContext);
         return orderBinder.designateTimestamp(project);

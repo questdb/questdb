@@ -227,7 +227,14 @@ final class SampleByFactoryGenerator {
             Function tzFunc,
             int tzFuncPos
     ) throws SqlException {
-        boolean isTransferred = false;
+        final int mark = frame.markResources();
+        frame.own(groupByFactory);
+        frame.own(fillToFunc);
+        frame.own(fillFromFunc);
+        frame.own(offsetFunc);
+        frame.own(tzFunc);
+        frame.ownList(constantFills);
+        frame.ownList(fillValues);
         try {
             final FillPlan.Algorithm algorithm = fill.getAlgorithm();
             if (algorithm == null) {
@@ -371,10 +378,9 @@ final class SampleByFactoryGenerator {
                 final ListColumnFilter sortKeys = CodegenSupport.fillSingleSortKey(
                         frame.listColumnFilterA, timestampIndex, SortDirection.ASCENDING
                 );
-                final RecordCursorFactory base = groupByFactory;
-                groupByFactory = null;
-                groupByFactory = sortGenerator.generateSort(sortMetadata, base, sortKeys, fill.getSortAlgorithm(), fill.isSortEncoded(),
-                        configuration.getSqlSortValueMaxBytes());
+                frame.untrack(mark, groupByFactory);
+                groupByFactory = frame.own(sortGenerator.generateSort(sortMetadata, groupByFactory, sortKeys, fill.getSortAlgorithm(), fill.isSortEncoded(),
+                        configuration.getSqlSortValueMaxBytes()));
             }
 
             // A keyed fill copies the rows of an input without random access as it finds its keys.
@@ -404,10 +410,10 @@ final class SampleByFactoryGenerator {
             // Transferred slots were nulled in the per-column branch; this frees
             // any residual non-transferred fill functions. Detach each slot before
             // close so the outer rollback cannot retry a function whose close throws.
+            frame.untrack(mark, fillValues);
             final Throwable cleanupFailure = Misc.freeObjListBestEffort(null, fillValues);
-            fillValues = null;
             CairoException.rethrowCleanupFailure(cleanupFailure);
-            isTransferred = true;
+            frame.commitResources(mark);
             return new SampleByFillRecordCursorFactory(
                     asm,
                     configuration,
@@ -439,12 +445,7 @@ final class SampleByFactoryGenerator {
                     isSampleBySource
             );
         } catch (Throwable th) {
-            if (!isTransferred) {
-                Misc.freeObjList(fillValues, th);
-                Misc.freeObjList(constantFills, th);
-                GroupByUtils.freeSampleByTemporalFunctionsBestEffort(th, tzFunc, offsetFunc, fillFromFunc, fillToFunc);
-                Misc.free(groupByFactory, th);
-            }
+            frame.releaseResources(mark, th);
             throw th;
         }
     }
@@ -476,7 +477,14 @@ final class SampleByFactoryGenerator {
             int sampleToFuncPos,
             boolean isPreAggregated
     ) throws SqlException {
-        boolean isTransferred = false;
+        final int mark = frame.markResources();
+        frame.own(sampleToFunc);
+        frame.own(sampleFromFunc);
+        frame.own(offsetFunc);
+        frame.own(timezoneNameFunc);
+        frame.own(base);
+        frame.ownList(fillConstants);
+        frame.ownList(recordFunctions);
         try {
             if (algorithm == null) {
                 throw new IllegalStateException("SAMPLE BY algorithm is not planned");
@@ -487,7 +495,7 @@ final class SampleByFactoryGenerator {
             final int fillCount = fillModes.size();
             if (algorithm == SampleByPlan.Algorithm.INTERPOLATE) {
                 assert fillConstants == null;
-                isTransferred = true;
+                frame.commitResources(mark);
                 return new SampleByInterpolateRecordCursorFactory(
                         asm,
                         configuration,
@@ -516,7 +524,8 @@ final class SampleByFactoryGenerator {
             if (algorithm == SampleByPlan.Algorithm.FILL_NONE) {
                 assert fillConstants == null;
                 if (keyTypes.getColumnCount() == 0) {
-                    isTransferred = true;
+                    final int valueCount = valueTypes.getColumnCount();
+                    frame.commitResources(mark);
                     return new SampleByFillNoneNotKeyedRecordCursorFactory(
                             asm,
                             configuration,
@@ -525,7 +534,7 @@ final class SampleByFactoryGenerator {
                             projectionMetadata,
                             groupByFunctions,
                             recordFunctions,
-                            valueTypes.getColumnCount(),
+                            valueCount,
                             timestampIndex,
                             timestampType,
                             timezoneNameFunc,
@@ -540,7 +549,7 @@ final class SampleByFactoryGenerator {
                     );
                 }
 
-                isTransferred = true;
+                frame.commitResources(mark);
                 return new SampleByFillNoneRecordCursorFactory(
                         asm,
                         configuration,
@@ -571,7 +580,8 @@ final class SampleByFactoryGenerator {
                     groupByFunctions, recordFunctions, fillModes, fillConstants
             );
 
-            isTransferred = true;
+            final int valueCount = valueTypes.getColumnCount();
+            frame.commitResources(mark);
             return new SampleByFillValueNotKeyedRecordCursorFactory(
                     asm,
                     configuration,
@@ -582,7 +592,7 @@ final class SampleByFactoryGenerator {
                     projectionMetadata,
                     groupByFunctions,
                     recordFunctions,
-                    valueTypes.getColumnCount(),
+                    valueCount,
                     timestampIndex,
                     timestampType,
                     timezoneNameFunc,
@@ -596,12 +606,7 @@ final class SampleByFactoryGenerator {
                     samplingIntervalUnit
             );
         } catch (Throwable th) {
-            if (!isTransferred) {
-                GroupByUtils.freeAssembledProjectionFunctions(recordFunctions, null, th);
-                Misc.freeObjList(fillConstants, th);
-                Misc.free(base, th);
-                GroupByUtils.freeSampleByTemporalFunctionsBestEffort(th, timezoneNameFunc, offsetFunc, sampleFromFunc, sampleToFunc);
-            }
+            frame.releaseResources(mark, th);
             throw th;
         }
     }
@@ -661,17 +666,12 @@ final class SampleByFactoryGenerator {
             RecordCursorFactory groupByFactory,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        ObjList<Function> values = null;
-        ObjList<Function> constants = null;
-        Function from = null;
-        Function to = null;
-        Function timezone = null;
-        Function offset = null;
-        boolean isTransferred = false;
+        final int mark = frame.markResources();
+        frame.own(groupByFactory);
         try {
             final RecordMetadata metadata = groupByFactory.getMetadata();
             final int entryCount = plan.getTargetColumnIds().size();
-            values = frame.functions;
+            final ObjList<Function> values = frame.ownList(frame.functions);
             values.clear();
             values.setPos(entryCount);
             for (int i = 0; i < entryCount; i++) {
@@ -689,19 +689,20 @@ final class SampleByFactoryGenerator {
             final int timestampIndex = input.getColumnIndexById(plan.getTimestampColumnId());
             final int timestampType = metadata.getColumnType(timestampIndex);
             final TimestampDriver driver = getTimestampDriver(timestampType);
-            from = plan.getFrom() == null ? driver.getTimestampConstantNull()
-                    : functionInstantiator.instantiate(plan.getFrom(), input, metadata, executionContext);
+            final Function from = frame.own(plan.getFrom() == null ? driver.getTimestampConstantNull()
+                    : functionInstantiator.instantiate(plan.getFrom(), input, metadata, executionContext));
             assignUndefinedType(from, timestampType, executionContext);
-            to = plan.getTo() == null ? driver.getTimestampConstantNull()
-                    : functionInstantiator.instantiate(plan.getTo(), input, metadata, executionContext);
+            final Function to = frame.own(plan.getTo() == null ? driver.getTimestampConstantNull()
+                    : functionInstantiator.instantiate(plan.getTo(), input, metadata, executionContext));
             assignUndefinedType(to, timestampType, executionContext);
             final TimestampSampler sampler = TimestampSamplerFactory.getInstance(driver, plan.getStride(), plan.getPeriodUnit(), plan.getPeriodUnitPosition());
+            Function timezone = null;
             if (plan.getTimezone() != null) {
-                timezone = functionInstantiator.instantiate(plan.getTimezone(), input, metadata, executionContext);
+                timezone = frame.own(functionInstantiator.instantiate(plan.getTimezone(), input, metadata, executionContext));
                 assignUndefinedType(timezone, STRING, executionContext);
             }
-            offset = plan.getOffset() == null ? StrConstant.NULL
-                    : functionInstantiator.instantiate(plan.getOffset(), input, metadata, executionContext);
+            final Function offset = frame.own(plan.getOffset() == null ? StrConstant.NULL
+                    : functionInstantiator.instantiate(plan.getOffset(), input, metadata, executionContext));
             assignUndefinedType(offset, STRING, executionContext);
 
             final int columnCount = metadata.getColumnCount();
@@ -712,7 +713,7 @@ final class SampleByFactoryGenerator {
                 columnToEntry.setQuick(input.getColumnIndexById(plan.getTargetColumnIds().getQuick(i)), i);
             }
             final IntList modes = new IntList(columnCount);
-            constants = new ObjList<>(columnCount);
+            final ObjList<Function> constants = frame.ownList(new ObjList<>(columnCount));
             for (int col = 0; col < columnCount; col++) {
                 final int entry = columnToEntry.getQuick(col);
                 if (col == timestampIndex) {
@@ -750,23 +751,22 @@ final class SampleByFactoryGenerator {
                     }
                 }
             }
-            isTransferred = true;
-            return generateFillFactory(frame, plan, groupByFactory, timestampIndex, timestampType, plan.getStride(), plan.getPeriodUnit(), sampler,
-                    modes, constants, values, from, to, plan.getToPosition(), offset, plan.getOffsetPosition(),
-                    timezone, plan.getTimezonePosition());
+            final long stride = plan.getStride();
+            final char periodUnit = plan.getPeriodUnit();
+            final int toPosition = plan.getToPosition();
+            final int offsetPosition = plan.getOffsetPosition();
+            final int timezonePosition = plan.getTimezonePosition();
+            frame.commitResources(mark);
+            return generateFillFactory(frame, plan, groupByFactory, timestampIndex, timestampType, stride, periodUnit, sampler,
+                    modes, constants, values, from, to, toPosition, offset, offsetPosition, timezone, timezonePosition);
         } catch (Throwable th) {
-            if (!isTransferred) {
-                Misc.freeObjList(values, th);
-                Misc.freeObjList(constants, th);
-                GroupByUtils.freeSampleByTemporalFunctionsBestEffort(th, timezone, offset, from, to);
-                Misc.free(groupByFactory, th);
-            }
+            frame.releaseResources(mark, th);
             throw th;
         }
     }
 
     RecordCursorFactory generateSampleBy(GenerationFrame frame, SampleByPlan sample, SqlExecutionContext executionContext) throws SqlException {
-        if (sample.getPreAggregation() == AggregatePlan.Algorithm.PARALLEL_STOLEN_FILTER) {
+        if (sample.getPreAggregation() != null && sample.getPreAggregation().isFilterStolen()) {
             final PreparedFilter prepared = frame.pushPreparedFilter();
             Throwable primary = null;
             try {
@@ -794,39 +794,32 @@ final class SampleByFactoryGenerator {
             @Nullable PreparedFilter stolenFilter,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        Function timezone = null;
-        Function offset = null;
-        Function from = null;
-        Function to = null;
-        ObjList<Function> records = null;
-        ObjList<Function> fillConstants = null;
-        boolean isTransferred = false;
+        final int mark = frame.markResources();
+        frame.own(base);
         try {
             final OutputSchema input = plan.getChild().getOutput();
             final RecordMetadata baseMetadata = base.getMetadata();
-            timezone = plan.getTimezone() == null ? StrConstant.NULL
-                    : functionInstantiator.instantiate(plan.getTimezone(), input, baseMetadata, executionContext);
+            final Function timezone = frame.own(plan.getTimezone() == null ? StrConstant.NULL
+                    : functionInstantiator.instantiate(plan.getTimezone(), input, baseMetadata, executionContext));
             assignUndefinedType(timezone, STRING, executionContext);
-            offset = plan.getOffset() == null ? StrConstant.NULL
-                    : functionInstantiator.instantiate(plan.getOffset(), input, baseMetadata, executionContext);
+            final Function offset = frame.own(plan.getOffset() == null ? StrConstant.NULL
+                    : functionInstantiator.instantiate(plan.getOffset(), input, baseMetadata, executionContext));
             assignUndefinedType(offset, STRING, executionContext);
             final int timestampIndex = plan.isTimestampRequired()
                     ? baseMetadata.getTimestampIndex() : input.getColumnIndexById(plan.getTimestampColumnId());
             final int timestampType = baseMetadata.getColumnType(timestampIndex);
             final TimestampDriver driver = getTimestampDriver(timestampType);
-            from = plan.getFrom() == null ? driver.getTimestampConstantNull()
-                    : functionInstantiator.instantiate(plan.getFrom(), input, baseMetadata, executionContext);
+            Function from = frame.own(plan.getFrom() == null ? driver.getTimestampConstantNull()
+                    : functionInstantiator.instantiate(plan.getFrom(), input, baseMetadata, executionContext));
             assignUndefinedType(from, timestampType, executionContext);
-            to = plan.getTo() == null ? driver.getTimestampConstantNull()
-                    : functionInstantiator.instantiate(plan.getTo(), input, baseMetadata, executionContext);
+            Function to = frame.own(plan.getTo() == null ? driver.getTimestampConstantNull()
+                    : functionInstantiator.instantiate(plan.getTo(), input, baseMetadata, executionContext));
             assignUndefinedType(to, timestampType, executionContext);
             if (plan.getAlgorithm() != SampleByPlan.Algorithm.INTERPOLATE && plan.getTimezone() != null && CommonUtils.isSubDayUnit(plan.getPeriodUnit())) {
-                final Function rawFrom = from;
-                from = null;
-                from = toSampleByUtc(rawFrom, plan, input, baseMetadata, timezone, driver, timestampType, executionContext);
-                final Function rawTo = to;
-                to = null;
-                to = toSampleByUtc(rawTo, plan, input, baseMetadata, timezone, driver, timestampType, executionContext);
+                frame.untrack(mark, from);
+                from = frame.own(toSampleByUtc(from, plan, input, baseMetadata, timezone, driver, timestampType, executionContext));
+                frame.untrack(mark, to);
+                to = frame.own(toSampleByUtc(to, plan, input, baseMetadata, timezone, driver, timestampType, executionContext));
             }
             final TimestampSampler sampler = TimestampSamplerFactory.getInstance(driver, plan.getStride(), plan.getPeriodUnit(), plan.getPeriodUnitPosition());
 
@@ -866,13 +859,18 @@ final class SampleByFactoryGenerator {
                     throw new IllegalStateException("SAMPLE BY base does not read a symbol index");
                 }
                 final int searchPageSize = configuration.getSampleByIndexSearchPageSize();
-                isTransferred = true;
+                final int timezonePosition = plan.getTimezonePosition();
+                final int offsetPosition = plan.getOffsetPosition();
+                final int fromPosition = plan.getFromPosition();
+                final int toPosition = plan.getToPosition();
+                final char periodUnit = plan.getPeriodUnit();
+                frame.commitResources(mark);
                 return new SampleByFirstLastRecordCursorFactory(
                         configuration, base, sampler, metadata,
                         firstLastIndexes, firstLastKinds, firstLastPositions, baseMetadata,
-                        timezone, plan.getTimezonePosition(), offset, plan.getOffsetPosition(),
+                        timezone, timezonePosition, offset, offsetPosition,
                         timestampIndex, symbolFilter, searchPageSize, from,
-                        plan.getFromPosition(), to, plan.getToPosition(), plan.getPeriodUnit()
+                        fromPosition, to, toPosition, periodUnit
                 );
             }
 
@@ -884,12 +882,13 @@ final class SampleByFactoryGenerator {
             listColumnFilterA.clear();
             valueTypes.add(plan.getAlgorithm() == SampleByPlan.Algorithm.INTERPOLATE ? BYTE : timestampType);
             final ObjList<GroupByFunction> aggregates = new ObjList<>(calls.size());
-            records = new ObjList<>(output.getColumnCount());
+            final ObjList<Function> records = frame.ownList(new ObjList<>(output.getColumnCount()));
             AggregateFactoryGenerator.instantiateAggregates(plan, input, baseMetadata, functionInstantiator, executionContext, aggregates, records, valueTypes);
             AggregateFactoryGenerator.layOutColumnKeys(plan, input, baseMetadata, records, keyTypes, valueTypes, listColumnFilterA, frame.intListA);
             final int fillCount = plan.getFillModes().size();
+            ObjList<Function> fillConstants = null;
             if (plan.getAlgorithm() == SampleByPlan.Algorithm.FILL_VALUE) {
-                fillConstants = new ObjList<>(fillCount);
+                fillConstants = frame.ownList(new ObjList<>(fillCount));
                 fillConstants.setPos(fillCount);
                 for (int k = 0, n = Math.min(fillCount, aggregates.size()); k < n; k++) {
                     final BoundExpression value = plan.getFillValues().getQuick(k);
@@ -923,9 +922,8 @@ final class SampleByFactoryGenerator {
             }
             if (plan.getPreAggregation() != null) {
                 final IntList outputIndexes = new IntList(keys.size() + calls.size());
-                final RecordCursorFactory rows = base;
-                base = null;
-                base = aggregateGenerator.generatePreAggregation(frame, plan, rows, stolenFilter, metadata, outputIndexes, executionContext);
+                frame.untrack(mark, base);
+                base = frame.own(aggregateGenerator.generatePreAggregation(frame, plan, base, stolenFilter, metadata, outputIndexes, executionContext));
                 // the interpolation reads the symbol keys from where the stream GROUP BY outputs them
                 for (int i = 0, n = keys.size(); i < n; i++) {
                     if (records.getQuick(i) instanceof MapSymbolColumn symbol) {
@@ -933,18 +931,21 @@ final class SampleByFactoryGenerator {
                     }
                 }
             }
-            isTransferred = true;
-            return generateSampleByFactory(frame, plan.getAlgorithm(), base, metadata, sampler, plan.getPeriodUnit(), aggregates, records,
-                    timestampIndex, timestampType, plan.getFillModes(), fillConstants, groupByFunctionPositions,
-                    timezone, plan.getTimezonePosition(), offset, plan.getOffsetPosition(),
-                    from, plan.getFromPosition(), to, plan.getToPosition(), plan.getPreAggregation() != null);
+            final SampleByPlan.Algorithm algorithm = plan.getAlgorithm();
+            final char periodUnit = plan.getPeriodUnit();
+            final ObjList<FillMode> fillModes = plan.getFillModes();
+            final int timezonePosition = plan.getTimezonePosition();
+            final int offsetPosition = plan.getOffsetPosition();
+            final int fromPosition = plan.getFromPosition();
+            final int toPosition = plan.getToPosition();
+            final boolean isPreAggregated = plan.getPreAggregation() != null;
+            frame.commitResources(mark);
+            return generateSampleByFactory(frame, algorithm, base, metadata, sampler, periodUnit, aggregates, records,
+                    timestampIndex, timestampType, fillModes, fillConstants, groupByFunctionPositions,
+                    timezone, timezonePosition, offset, offsetPosition,
+                    from, fromPosition, to, toPosition, isPreAggregated);
         } catch (Throwable th) {
-            if (!isTransferred) {
-                Misc.freeObjList(records, th);
-                Misc.freeObjList(fillConstants, th);
-                Misc.free(base, th);
-                GroupByUtils.freeSampleByTemporalFunctionsBestEffort(th, timezone, offset, from, to);
-            }
+            frame.releaseResources(mark, th);
             throw th;
         }
     }

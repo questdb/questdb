@@ -24,8 +24,22 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.IndexType;
+import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.FunctionFactoryCache;
+import io.questdb.griffin.FunctionResolver;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.codegen.SqlCodeGenerator;
 import io.questdb.griffin.engine.functions.rnd.SharedRandom;
+import io.questdb.griffin.plan.logical.SetOperationCasts;
+import io.questdb.std.IntList;
+import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
+import org.junit.Assert;
 import org.junit.Test;
 
 import java.util.Arrays;
@@ -3022,5 +3036,263 @@ public class UnionTest extends AbstractCairoTest {
                 .ddl(null)
                 .expectSize()
                 .returns("x\n0\n2\n");
+    }
+
+    @Test
+    public void testFunctionResolverHasImplicitCastParity() throws Exception {
+        assertMemoryLeak(() -> {
+            final FunctionFactoryCache cache = engine.getFunctionFactoryCache();
+            final FunctionResolver resolver = new FunctionResolver(configuration, cache);
+            final IntList types = buildRepresentativeCastTypes();
+
+            for (int i = 0, n = types.size(); i < n; i++) {
+                final int fromType = types.getQuick(i);
+                final GenericRecordMetadata fromMeta = singleColumnMeta(fromType);
+                final Function col;
+                try {
+                    col = FunctionResolver.createColumn(0, 0, fromMeta);
+                } catch (SqlException e) {
+                    continue;
+                }
+                for (int j = 0; j < n; j++) {
+                    final int toType = types.getQuick(j);
+                    if (fromType == toType || (ColumnType.isArray(toType) && ColumnType.decodeWeakArrayDimensionality(toType) == -1)) {
+                        continue;
+                    }
+                    final boolean expected = FunctionResolver.hasImplicitCast(fromType, toType);
+                    final Function input = FunctionResolver.createColumn(0, 0, fromMeta);
+                    Function cast = null;
+                    try {
+                        cast = resolver.createImplicitCast(0, input, toType, sqlExecutionContext);
+                        Assert.assertEquals(
+                                "hasImplicitCast parity for " + ColumnType.nameOf(fromType) + " -> " + ColumnType.nameOf(toType),
+                                expected,
+                                cast != null
+                        );
+                    } finally {
+                        if (cast != null) {
+                            Misc.free(cast);
+                        } else {
+                            Misc.free(input);
+                        }
+                    }
+                }
+                Misc.free(col);
+            }
+        });
+    }
+
+    @Test
+    public void testLong128UnionWithStringAndVarcharThrowsSqlException() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t128 (x LONG128)");
+            execute("INSERT INTO t128 VALUES (to_long128(1, 2))");
+            execute("CREATE TABLE ts (x STRING)");
+            execute("INSERT INTO ts VALUES ('a')");
+            execute("CREATE TABLE tv (x VARCHAR)");
+            execute("INSERT INTO tv VALUES ('a')");
+
+            assertException(
+                    "SELECT x FROM t128 UNION ALL SELECT x FROM ts",
+                    0,
+                    "unsupported cast [column=x, from=LONG128, to=STRING]"
+            );
+            assertException(
+                    "SELECT x FROM t128 UNION ALL SELECT x FROM tv",
+                    0,
+                    "unsupported cast [column=x, from=LONG128, to=VARCHAR]"
+            );
+            assertException(
+                    "SELECT x FROM t128 UNION SELECT x FROM ts",
+                    0,
+                    "unsupported cast [column=x, from=LONG128, to=STRING]"
+            );
+            assertException(
+                    "SELECT x FROM t128 EXCEPT SELECT x FROM ts",
+                    0,
+                    "unsupported cast [column=x, from=LONG128, to=STRING]"
+            );
+        });
+    }
+
+    @Test
+    public void testThreeBranchMergedUnionAllNumericDoubleAndArray() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ti (ts TIMESTAMP, v INT) TIMESTAMP(ts)");
+            execute("INSERT INTO ti VALUES ('2025-01-01T00:00:01.000000Z', 1), ('2025-01-01T00:00:04.000000Z', NULL)");
+            execute("CREATE TABLE td (ts TIMESTAMP, v DOUBLE) TIMESTAMP(ts)");
+            execute("INSERT INTO td VALUES ('2025-01-01T00:00:02.000000Z', 2.5)");
+            execute("CREATE TABLE ta (ts TIMESTAMP, v DOUBLE[]) TIMESTAMP(ts)");
+            execute("INSERT INTO ta VALUES ('2025-01-01T00:00:03.000000Z', ARRAY[3.0, 4.0])");
+
+            assertQuery("""
+                    SELECT * FROM (
+                        SELECT ts, v FROM ti
+                        UNION ALL
+                        SELECT ts, v FROM td
+                        UNION ALL
+                        SELECT ts, v FROM ta
+                    ) ORDER BY ts
+                    """)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            ts\tv
+                            2025-01-01T00:00:01.000000Z\t[1.0]
+                            2025-01-01T00:00:02.000000Z\t[2.5]
+                            2025-01-01T00:00:03.000000Z\t[3.0,4.0]
+                            2025-01-01T00:00:04.000000Z\tnull
+                            """);
+
+            execute("CREATE TABLE tb (ts TIMESTAMP, v BYTE) TIMESTAMP(ts)");
+            execute("INSERT INTO tb VALUES ('2025-01-01T00:00:00.000000Z', 7)");
+            execute("CREATE TABLE tf (ts TIMESTAMP, v FLOAT) TIMESTAMP(ts)");
+            execute("INSERT INTO tf VALUES ('2025-01-01T00:00:01.500000Z', 1.5)");
+
+            assertQuery("""
+                    SELECT * FROM (
+                        SELECT ts, v FROM tb
+                        UNION ALL
+                        SELECT ts, v FROM tf
+                        UNION ALL
+                        SELECT ts, v FROM td
+                        UNION ALL
+                        SELECT ts, v FROM ta
+                    ) ORDER BY ts
+                    """)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            ts\tv
+                            2025-01-01T00:00:00.000000Z\t[7.0]
+                            2025-01-01T00:00:01.500000Z\t[1.5]
+                            2025-01-01T00:00:02.000000Z\t[2.5]
+                            2025-01-01T00:00:03.000000Z\t[3.0,4.0]
+                            """);
+        });
+    }
+
+    @Test
+    public void testValidateCastAndCodegenFullMatrixParity() throws Exception {
+        assertMemoryLeak(() -> {
+            final IntList types = buildRepresentativeCastTypes();
+            for (int i = 0, n = types.size(); i < n; i++) {
+                final int fromType = types.getQuick(i);
+                final GenericRecordMetadata fromMeta = singleColumnMeta(fromType);
+                final boolean canCreateColumn;
+                if (fromType == ColumnType.NULL) {
+                    canCreateColumn = true;
+                } else {
+                    Function probe = null;
+                    boolean ok = true;
+                    try {
+                        probe = FunctionResolver.createColumn(0, 0, fromMeta);
+                    } catch (SqlException e) {
+                        ok = false;
+                    } finally {
+                        Misc.free(probe);
+                    }
+                    canCreateColumn = ok;
+                }
+
+                for (int j = 0; j < n; j++) {
+                    final int toType = types.getQuick(j);
+                    final GenericRecordMetadata toMeta = singleColumnMeta(toType);
+                    boolean validated = true;
+                    try {
+                        SetOperationCasts.validateCast(fromType, toType, "c", 0);
+                    } catch (SqlException e) {
+                        validated = false;
+                    }
+
+                    if (!canCreateColumn) {
+                        continue;
+                    }
+
+                    if (validated) {
+                        ObjList<Function> funcs = null;
+                        try {
+                            funcs = SqlCodeGenerator.generateSetOperationCastFunctions(sqlExecutionContext, toMeta, fromMeta);
+                            Assert.assertEquals(
+                                    "cast function count for " + ColumnType.nameOf(fromType) + " -> " + ColumnType.nameOf(toType),
+                                    1,
+                                    funcs.size()
+                            );
+                        } catch (IllegalStateException e) {
+                            Assert.fail("validateCast accepted " + ColumnType.nameOf(fromType)
+                                    + " -> " + ColumnType.nameOf(toType) + " but codegen threw: " + e.getMessage());
+                        } finally {
+                            Misc.freeObjList(funcs);
+                        }
+                    } else if (fromType != ColumnType.NULL) {
+                        ObjList<Function> funcs = null;
+                        try {
+                            funcs = SqlCodeGenerator.generateSetOperationCastFunctions(sqlExecutionContext, toMeta, fromMeta);
+                            Assert.fail("validateCast rejected " + ColumnType.nameOf(fromType)
+                                    + " -> " + ColumnType.nameOf(toType) + " but codegen unexpectedly succeeded");
+                        } catch (IllegalStateException | SqlException expected) {
+                            // Expected: rejected by codegen or cast factory
+                        } finally {
+                            Misc.freeObjList(funcs);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    private static IntList buildRepresentativeCastTypes() {
+        final IntList types = new IntList();
+        types.add(ColumnType.BOOLEAN);
+        types.add(ColumnType.BYTE);
+        types.add(ColumnType.SHORT);
+        types.add(ColumnType.CHAR);
+        types.add(ColumnType.INT);
+        types.add(ColumnType.LONG);
+        types.add(ColumnType.DATE);
+        types.add(ColumnType.TIMESTAMP_MICRO);
+        types.add(ColumnType.TIMESTAMP_NANO);
+        types.add(ColumnType.FLOAT);
+        types.add(ColumnType.DOUBLE);
+        types.add(ColumnType.STRING);
+        types.add(ColumnType.SYMBOL);
+        types.add(ColumnType.LONG256);
+        types.add(ColumnType.getGeoHashTypeWithBits(4));
+        types.add(ColumnType.getGeoHashTypeWithBits(5));
+        types.add(ColumnType.getGeoHashTypeWithBits(10));
+        types.add(ColumnType.getGeoHashTypeWithBits(20));
+        types.add(ColumnType.getGeoHashTypeWithBits(40));
+        types.add(ColumnType.BINARY);
+        types.add(ColumnType.UUID);
+        types.add(ColumnType.LONG128);
+        types.add(ColumnType.IPv4);
+        types.add(ColumnType.VARCHAR);
+        types.add(ColumnType.VARCHAR_SLICE);
+        types.add(ColumnType.encodeArrayType(ColumnType.DOUBLE, 1));
+        types.add(ColumnType.encodeArrayType(ColumnType.DOUBLE, 2));
+        types.add(ColumnType.encodeArrayTypeWithWeakDims(ColumnType.DOUBLE, true));
+        types.add(ColumnType.getDecimalType(2, 1));
+        types.add(ColumnType.getDecimalType(4, 2));
+        types.add(ColumnType.getDecimalType(9, 2));
+        types.add(ColumnType.getDecimalType(18, 2));
+        types.add(ColumnType.getDecimalType(38, 4));
+        types.add(ColumnType.getDecimalType(76, 4));
+        types.add(ColumnType.REGCLASS);
+        types.add(ColumnType.REGPROCEDURE);
+        types.add(ColumnType.ARRAY_STRING);
+        types.add(ColumnType.INTERVAL_TIMESTAMP_MICRO);
+        types.add(ColumnType.INTERVAL_TIMESTAMP_NANO);
+        types.add(ColumnType.NULL);
+        return types;
+    }
+
+    private static GenericRecordMetadata singleColumnMeta(int type) {
+        final GenericRecordMetadata meta = new GenericRecordMetadata();
+        meta.add(new TableColumnMetadata("c", type, IndexType.NONE, 0, false, null));
+        return meta;
     }
 }

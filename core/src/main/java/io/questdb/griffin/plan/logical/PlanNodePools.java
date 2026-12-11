@@ -83,21 +83,21 @@ public final class PlanNodePools implements Mutable {
     public final ObjectPool<WindowJoinStep> windowJoinSteps;
     public final ObjectPool<WindowPlan> windowPlans;
     public final ObjectPool<WindowSpec> windowSpecs;
-    private final PlanFactRecorder clearedFacts = ParanoiaState.PLAN_PARANOIA_MODE ? new PlanFactRecorder() : null;
-    // the pools verifyCleared() checks, the facts of a new object of each, and the most objects each handed out at once
-    private final ObjList<ObjectPool<? extends PlanFactSource>> factPools = ParanoiaState.PLAN_PARANOIA_MODE ? new ObjList<>() : null;
-    private final IntList factPoolPeaks = ParanoiaState.PLAN_PARANOIA_MODE ? new IntList() : null;
-    private final ObjList<PlanFactRecorder> newFacts = ParanoiaState.PLAN_PARANOIA_MODE ? new ObjList<>() : null;
     private int checkedObjectCount;
+    private PlanFactRecorder clearedFacts;
     private int columnPoolPeak;
     private int constantPoolPeak;
     private int cursorPoolPeak;
+    // the pools verifyCleared() checks, the facts of a new object of each, and the most objects each handed out at once
+    private IntList factPoolPeaks;
+    private ObjList<ObjectPool<? extends PlanFactSource>> factPools;
     private int functionPoolPeak;
     private int groupingSetPoolPeak;
     private int hashJoinAggregationPoolPeak;
     private int joinDependencyPoolPeak;
     private int joinEqualityPoolPeak;
     private int joinGraphPoolPeak;
+    private ObjList<PlanFactRecorder> newFacts;
     private int nextColumnId;
     private int outerColumnPoolPeak;
     private int parameterPoolPeak;
@@ -145,30 +145,8 @@ public final class PlanNodePools implements Mutable {
         this.windowJoinSteps = new ObjectPool<>(WindowJoinStep.FACTORY, 2, planCapacity);
         this.windowPlans = new ObjectPool<>(WindowPlan.FACTORY, 4, planCapacity);
         this.windowSpecs = new ObjectPool<>(WindowSpec.FACTORY, 4, planCapacity);
-        if (factPools != null) {
-            addFactPool(aggregates, AggregatePlan.FACTORY);
-            addFactPool(distincts, DistinctPlan.FACTORY);
-            addFactPool(domainReads, DomainReadPlan.FACTORY);
-            addFactPool(fills, FillPlan.FACTORY);
-            addFactPool(filters, FilterPlan.FACTORY);
-            addFactPool(functionSources, FunctionSourcePlan.FACTORY);
-            addFactPool(horizonJoinPlans, HorizonJoinPlan.FACTORY);
-            addFactPool(horizonJoinSlaves, HorizonJoinSlave.FACTORY);
-            addFactPool(joinInputs, JoinInput.FACTORY);
-            addFactPool(joins, JoinPlan.FACTORY);
-            addFactPool(latestByPlans, LatestByPlan.FACTORY);
-            addFactPool(limits, LimitPlan.FACTORY);
-            addFactPool(projects, ProjectPlan.FACTORY);
-            addFactPool(sampleByPlans, SampleByPlan.FACTORY);
-            addFactPool(scans, ScanPlan.FACTORY);
-            addFactPool(setOperations, SetOperationPlan.FACTORY);
-            addFactPool(sorts, SortPlan.FACTORY);
-            addFactPool(sourceReads, SourceReadPlan.FACTORY);
-            addFactPool(unnestSpecs, UnnestSpec.FACTORY);
-            addFactPool(windowJoinPlans, WindowJoinPlan.FACTORY);
-            addFactPool(windowJoinSteps, WindowJoinStep.FACTORY);
-            addFactPool(windowPlans, WindowPlan.FACTORY);
-            addFactPool(windowSpecs, WindowSpec.FACTORY);
+        if (ParanoiaState.PLAN_PARANOIA_MODE) {
+            ensureFactPools();
         }
     }
 
@@ -215,7 +193,9 @@ public final class PlanNodePools implements Mutable {
     }
 
     private void clear(boolean isEndOfStatement) {
-        if (factPools != null) {
+        final boolean isParanoia = ParanoiaState.PLAN_PARANOIA_MODE;
+        if (isParanoia) {
+            ensureFactPools();
             for (int i = 0, n = factPools.size(); i < n; i++) {
                 factPoolPeaks.setQuick(i, Math.max(factPoolPeaks.getQuick(i), factPools.getQuick(i).getPeakPos()));
             }
@@ -224,6 +204,8 @@ public final class PlanNodePools implements Mutable {
             joinDependencyPoolPeak = Math.max(joinDependencyPoolPeak, joinDependencies.getPeakPos());
             joinEqualityPoolPeak = Math.max(joinEqualityPoolPeak, joinEqualities.getPeakPos());
             joinGraphPoolPeak = Math.max(joinGraphPoolPeak, joinGraphs.getPeakPos());
+        } else {
+            checkedObjectCount = 0;
         }
         clearExpressions(isEndOfStatement);
         releasePool(aggregates, isEndOfStatement);
@@ -255,13 +237,14 @@ public final class PlanNodePools implements Mutable {
         releasePool(windowPlans, isEndOfStatement);
         releasePool(windowSpecs, isEndOfStatement);
         nextColumnId = 0;
-        if (clearedFacts != null) {
+        if (isParanoia) {
             verifyCleared();
         }
     }
 
     private void clearExpressions(boolean isEndOfStatement) {
-        if (clearedFacts != null) {
+        final boolean isParanoia = ParanoiaState.PLAN_PARANOIA_MODE;
+        if (isParanoia) {
             columnPoolPeak = Math.max(columnPoolPeak, columns.getPeakPos());
             constantPoolPeak = Math.max(constantPoolPeak, constants.getPeakPos());
             cursorPoolPeak = Math.max(cursorPoolPeak, cursors.getPeakPos());
@@ -279,9 +262,42 @@ public final class PlanNodePools implements Mutable {
         releasePool(parameters, isEndOfStatement);
         releasePool(subqueries, isEndOfStatement);
         releasePool(types, isEndOfStatement);
-        if (clearedFacts != null) {
+        if (isParanoia) {
             verifyClearedExpressions();
         }
+    }
+
+    private void ensureFactPools() {
+        if (factPools != null) {
+            return;
+        }
+        clearedFacts = new PlanFactRecorder();
+        factPools = new ObjList<>();
+        factPoolPeaks = new IntList();
+        newFacts = new ObjList<>();
+        addFactPool(aggregates, AggregatePlan.FACTORY);
+        addFactPool(distincts, DistinctPlan.FACTORY);
+        addFactPool(domainReads, DomainReadPlan.FACTORY);
+        addFactPool(fills, FillPlan.FACTORY);
+        addFactPool(filters, FilterPlan.FACTORY);
+        addFactPool(functionSources, FunctionSourcePlan.FACTORY);
+        addFactPool(horizonJoinPlans, HorizonJoinPlan.FACTORY);
+        addFactPool(horizonJoinSlaves, HorizonJoinSlave.FACTORY);
+        addFactPool(joinInputs, JoinInput.FACTORY);
+        addFactPool(joins, JoinPlan.FACTORY);
+        addFactPool(latestByPlans, LatestByPlan.FACTORY);
+        addFactPool(limits, LimitPlan.FACTORY);
+        addFactPool(projects, ProjectPlan.FACTORY);
+        addFactPool(sampleByPlans, SampleByPlan.FACTORY);
+        addFactPool(scans, ScanPlan.FACTORY);
+        addFactPool(setOperations, SetOperationPlan.FACTORY);
+        addFactPool(sorts, SortPlan.FACTORY);
+        addFactPool(sourceReads, SourceReadPlan.FACTORY);
+        addFactPool(unnestSpecs, UnnestSpec.FACTORY);
+        addFactPool(windowJoinPlans, WindowJoinPlan.FACTORY);
+        addFactPool(windowJoinSteps, WindowJoinStep.FACTORY);
+        addFactPool(windowPlans, WindowPlan.FACTORY);
+        addFactPool(windowSpecs, WindowSpec.FACTORY);
     }
 
     /**

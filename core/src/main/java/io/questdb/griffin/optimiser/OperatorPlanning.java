@@ -307,9 +307,7 @@ final class OperatorPlanning implements Mutable {
      * residual, which the SAMPLE BY keys by that symbol or by none; null when the SAMPLE BY reads no such scan.
      */
     static ScanPlan firstLastIndexScan(SampleByPlan sample, LogicalPlan base) {
-        while (base instanceof ProjectPlan project && PlanToFactoryRules.isPassThroughProjection(project)) {
-            base = project.getChild();
-        }
+        base = PlanToFactoryRules.skipPassThroughProjections(base);
         if (base instanceof FilterPlan filter && PlanToFactoryRules.isFusedFilter(filter)) {
             base = filter.getChild();
         }
@@ -504,13 +502,13 @@ final class OperatorPlanning implements Mutable {
         if (!PlanToFactoryRules.isFusedFilter(filter)) {
             final FilterPlan.Algorithm algorithm = filter.getAlgorithm();
             isStolen = isPageFrameSource(filter.getChild())
-                    && (algorithm == FilterPlan.Algorithm.PARALLEL || isGateStolen && algorithm == FilterPlan.Algorithm.GATE);
+                    && (algorithm != null && algorithm.isParallel() || isGateStolen && algorithm == FilterPlan.Algorithm.GATE);
         } else {
             final ScanPlan scan = (ScanPlan) filter.getChild();
             final FilterPlan.Algorithm algorithm = scan.getResidualAlgorithm();
             final boolean isLimited = PhysicalProperties.implementsLimit(filter) == PhysicalProperties.Capability.YES;
             final boolean isCovering = scan.getIndexRead() == ScanPlan.IndexRead.COVERING;
-            final boolean isParallel = algorithm == FilterPlan.Algorithm.PARALLEL;
+            final boolean isParallel = algorithm != null && algorithm.isParallel();
             isStolen = switch (scan.getAccessPath()) {
                 case PAGE_FRAMES -> algorithm != null && (algorithm.isFiltering()
                         ? (isParallel || isSerialScanFilterStolen) && !isLimited : isGateStolen && algorithm == FilterPlan.Algorithm.GATE);
@@ -563,10 +561,7 @@ final class OperatorPlanning implements Mutable {
         if (!(input instanceof ProjectPlan) || PhysicalProperties.timestampIndex(input) != -1) {
             return;
         }
-        LogicalPlan source = input;
-        do {
-            source = source.inputAt(0);
-        } while (source instanceof ProjectPlan);
+        final LogicalPlan source = LogicalPlans.skipProjects(input);
         if (source instanceof LatestByPlan latest && latest.isTimestampOrderInherited()) {
             throw SqlException.$(latest.getPosition(), "TIMESTAMP column is required but not provided");
         }

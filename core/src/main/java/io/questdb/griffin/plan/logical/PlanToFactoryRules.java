@@ -68,16 +68,6 @@ public final class PlanToFactoryRules {
     }
 
     /**
-     * The factory the generator builds for the aggregate: the one operator planning records, see
-     * {@link AggregatePlan#getFactory}, and before it does, the one the plan derives, see
-     * {@link #derivedAggregateFactory}.
-     */
-    public static AggregateFactory aggregateFactory(AggregatePlan aggregate) {
-        final AggregateFactory factory = aggregate.getFactory();
-        return factory != null ? factory : derivedAggregateFactory(aggregate);
-    }
-
-    /**
      * The factory the shape of the aggregate, the access path of the scan under it and the fusion of the GROUP BY into
      * the hash join under it decide, which operator planning records, see {@link AggregatePlan#getFactory}.
      */
@@ -944,12 +934,21 @@ public final class PlanToFactoryRules {
     }
 
     /**
+     * Skips pass-through projections above {@code plan}.
+     */
+    public static LogicalPlan skipPassThroughProjections(LogicalPlan plan) {
+        while (plan instanceof ProjectPlan project && isPassThroughProjection(project)) {
+            plan = project.getChild();
+        }
+        return plan;
+    }
+
+    /**
      * The selection an ASOF or HORIZON JOIN reads the filter of its slave through, or null when it reads the filter
      * directly.
      */
     public static ProjectPlan temporalSlaveProjection(LogicalPlan slave) {
-        return generatedPlan(slave) instanceof ProjectPlan project && isPeelableProjection(project)
-                && !LogicalPlans.isComputedProjection(project) ? project : null;
+        return generatedPlan(slave) instanceof ProjectPlan project && projectionFactory(project) == ProjectionFactory.SELECTION ? project : null;
     }
 
     /**
@@ -1119,7 +1118,7 @@ public final class PlanToFactoryRules {
      * count, and a GROUP BY without keys or grouping sets, of every algorithm but the GROUP BY fused into a hash join.
      */
     private static boolean isRowComputedOnce(AggregatePlan aggregate) {
-        final AggregateFactory factory = aggregateFactory(aggregate);
+        final AggregateFactory factory = aggregate.getFactory();
         return (factory == AggregateFactory.COUNT || factory == AggregateFactory.GROUP_BY && aggregate.getGroupingExpressions().size() == 0
                 && !aggregate.hasGroupingSets()) && aggregate.getAlgorithm() != AggregatePlan.Algorithm.HASH_JOIN;
     }

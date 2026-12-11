@@ -50,7 +50,6 @@ import io.questdb.griffin.engine.orderby.SortedLightRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.SortedRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncFilterResources;
 import io.questdb.griffin.engine.table.AsyncTopKRecordCursorFactory;
-import io.questdb.griffin.engine.table.SelectedRecordCursorFactory;
 import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
@@ -95,28 +94,6 @@ final class SortFactoryGenerator {
         this.recordComparatorCompiler = recordComparatorCompiler;
     }
 
-    /**
-     * Declares the column at {@code timestampIndex} the designated timestamp of the rows of the input. Consumes the
-     * input on entry, including failure.
-     */
-    private static RecordCursorFactory declareTimestamp(RecordCursorFactory base, int timestampIndex) {
-        final GenericRecordMetadata metadata = new GenericRecordMetadata();
-        final IntList mapping;
-        try {
-            final RecordMetadata baseMetadata = base.getMetadata();
-            mapping = new IntList(baseMetadata.getColumnCount());
-            for (int i = 0, n = baseMetadata.getColumnCount(); i < n; i++) {
-                metadata.add(baseMetadata.getColumnMetadata(i));
-                mapping.add(i);
-            }
-            metadata.setTimestampIndex(timestampIndex);
-        } catch (Throwable th) {
-            Misc.free(base, th);
-            throw th;
-        }
-        return new SelectedRecordCursorFactory(metadata, mapping, base);
-    }
-
     // Consumes the input and limit bounds.
     private static RecordCursorFactory applyLimit(RecordCursorFactory base, @Nullable LimitBounds bounds) {
         return bounds == null ? base : new LimitRecordCursorFactory(base, bounds, null);
@@ -126,17 +103,22 @@ final class SortFactoryGenerator {
      * Builds the top-K that keeps the first {@code count} rows of the order of the sort's single key. Consumes the
      * input on entry, including failure.
      */
-    private static RecordCursorFactory generateLongTopK(SortPlan sort, RecordCursorFactory base, long count) {
+    private static RecordCursorFactory generateLongTopK(SortPlan sort, RecordCursorFactory base, LimitPlan limit) {
         final GenericRecordMetadata metadata;
+        final int keyIndex;
+        final long count;
+        final boolean isAscending;
         try {
             metadata = GenericRecordMetadata.copyOfNew(base.getMetadata());
             metadata.setTimestampIndex(PhysicalProperties.timestampIndex(sort));
+            keyIndex = sort.getChild().getOutput().getColumnIndexById(sort.getColumnIds().getQuick(0));
+            count = LogicalPlans.limitValue((ConstantExpression) limit.getLo());
+            isAscending = sort.getDirections().getQuick(0) != SortDirection.DESCENDING;
         } catch (Throwable th) {
             Misc.free(base, th);
             throw th;
         }
-        final int keyIndex = sort.getChild().getOutput().getColumnIndexById(sort.getColumnIds().getQuick(0));
-        return new LongTopKRecordCursorFactory(metadata, base, keyIndex, (int) count, sort.getDirections().getQuick(0) != SortDirection.DESCENDING);
+        return new LongTopKRecordCursorFactory(metadata, base, keyIndex, (int) count, isAscending);
     }
 
     private static int sourceIndex(@Nullable ProjectPlan projection, OutputSchema sorted, OutputSchema source, int sortedIndex) {
@@ -147,15 +129,24 @@ final class SortFactoryGenerator {
 
     // Consumes the input and optional limit bounds on entry, including failure.
     RecordCursorFactory generate(GenerationFrame frame, SortPlan sort, RecordCursorFactory base, @Nullable LimitBounds bounds) throws SqlException {
-        boolean isInputTransferred = false;
-        boolean isLimitTransferred = false;
+        final int mark = frame.markResources();
+        frame.own(base);
+        frame.own(bounds);
         try {
             final SortPlan.Algorithm algorithm = sort.getAlgorithm();
+            if (algorithm == null) {
+                throw new IllegalStateException("sort algorithm is not planned");
+            }
             if (algorithm.isInputOrder()) {
-                isInputTransferred = true;
-                final RecordCursorFactory ordered = algorithm == SortPlan.Algorithm.INPUT_ORDER ? base
-                        : declareTimestamp(base, PhysicalProperties.timestampIndex(sort));
-                isLimitTransferred = true;
+                final RecordCursorFactory ordered;
+                if (algorithm == SortPlan.Algorithm.INPUT_ORDER) {
+                    ordered = base;
+                } else {
+                    final int timestampIndex = PhysicalProperties.timestampIndex(sort);
+                    frame.untrack(mark, base);
+                    ordered = CodegenSupport.declareTimestamp(base, timestampIndex);
+                }
+                frame.commitResources(mark);
                 return applyLimit(ordered, bounds);
             }
             final OutputSchema input = sort.getChild().getOutput();
@@ -173,25 +164,22 @@ final class SortFactoryGenerator {
                     assert bounds != null;
                     final boolean isPresorted = algorithm == SortPlan.Algorithm.PRESORTED_LIMITED
                             || algorithm == SortPlan.Algorithm.PRESORTED_COPIED_LIMITED;
-                    isInputTransferred = true;
-                    isLimitTransferred = true;
-                    return generateSort(metadata, base, keys, algorithm, sort.isEncoded(), bounds, isPresorted ? Math.abs(firstKey) - 1 : -1,
-                            sort.isScanAgainstOrder(), valueMaxBytes);
+                    final int preSortedIndex = isPresorted ? Math.abs(firstKey) - 1 : -1;
+                    final boolean isEncoded = sort.isEncoded();
+                    final boolean isScanAgainstOrder = sort.isScanAgainstOrder();
+                    frame.commitResources(mark);
+                    return generateSort(metadata, base, keys, algorithm, isEncoded, bounds, preSortedIndex, isScanAgainstOrder, valueMaxBytes);
                 }
                 default -> {
-                    isInputTransferred = true;
-                    final RecordCursorFactory sorted = generateSort(metadata, base, keys, algorithm, sort.isEncoded(), valueMaxBytes);
-                    isLimitTransferred = true;
+                    final boolean isEncoded = sort.isEncoded();
+                    frame.untrack(mark, base);
+                    final RecordCursorFactory sorted = generateSort(metadata, base, keys, algorithm, isEncoded, valueMaxBytes);
+                    frame.commitResources(mark);
                     return applyLimit(sorted, bounds);
                 }
             }
         } catch (Throwable th) {
-            if (!isInputTransferred) {
-                Misc.free(base, th);
-            }
-            if (!isLimitTransferred) {
-                Misc.free(bounds, th);
-            }
+            frame.releaseResources(mark, th);
             throw th;
         }
     }
@@ -205,14 +193,13 @@ final class SortFactoryGenerator {
             throws SqlException {
         final ProjectPlan projection = PlanToFactoryRules.parallelTopKProjection(sort);
         final LogicalPlan source = PlanToFactoryRules.parallelTopKSource(sort);
-        final boolean isFilterStolen = sort.getAlgorithm() == SortPlan.Algorithm.PARALLEL_FILTERED_TOP_K;
+        final boolean isFilterStolen = sort.getAlgorithm().isFilterStolen();
         final PreparedFilter prepared = frame.pushPreparedFilter(isFilterStolen);
+        final int mark = frame.markResources();
         final RecordCursorFactory topK;
-        RecordCursorFactory leaf = null;
-        boolean isLeafTransferred = false;
         Throwable primary = null;
         try {
-            leaf = codeGenerator.generateSource(frame, source, prepared, executionContext);
+            final RecordCursorFactory leaf = frame.own(codeGenerator.generateSource(frame, source, prepared, executionContext));
             final long count = LogicalPlans.limitValue((ConstantExpression) limit.getLo());
             assert count > 0 && count <= Integer.MAX_VALUE;
             if (ParanoiaState.PLAN_PARANOIA_MODE && !leaf.supportsPageFrameCursor()) {
@@ -229,19 +216,16 @@ final class SortFactoryGenerator {
             final GenericRecordMetadata metadata = GenericRecordMetadata.copyOfNew(leafMetadata);
             final int timestampIndex = PhysicalProperties.timestampIndex(sort);
             metadata.setTimestampIndex(timestampIndex < 0 ? -1 : sourceIndex(projection, sorted, input, timestampIndex));
-            if (isFilterStolen) {
-                filterGenerator.prepareParallel(frame, prepared, leaf, executionContext);
-            }
-            final AsyncFilterResources filterResources = isFilterStolen ? prepared.adopt() : new AsyncFilterResources();
-            isLeafTransferred = true;
+            final AsyncFilterResources filterResources = frame.own(
+                    ParallelWorkers.prepareFilter(frame, filterGenerator, prepared, leaf, true, -1, executionContext)
+            );
+            final int workerCount = ParallelWorkers.count(executionContext);
+            frame.commitResources(mark);
             topK = new AsyncTopKRecordCursorFactory(executionContext.getCairoEngine(), configuration, executionContext.getMessageBus(),
-                    metadata, leaf, filterResources, recordComparatorCompiler, keys, leafMetadata, count,
-                    executionContext.getSharedQueryWorkerCount());
+                    metadata, leaf, filterResources, recordComparatorCompiler, keys, leafMetadata, count, workerCount);
         } catch (Throwable th) {
             primary = th;
-            if (!isLeafTransferred) {
-                Misc.free(leaf, th);
-            }
+            frame.releaseResources(mark, th);
             throw th;
         } finally {
             frame.popPreparedFilter(isFilterStolen, primary);
@@ -276,15 +260,19 @@ final class SortFactoryGenerator {
         if (!(plan instanceof SortPlan sort)) {
             throw new IllegalStateException("sorted limit requires a sort under stable projections");
         }
-        if (sort.getAlgorithm() == SortPlan.Algorithm.PARALLEL_TOP_K || sort.getAlgorithm() == SortPlan.Algorithm.PARALLEL_FILTERED_TOP_K) {
+        final SortPlan.Algorithm algorithm = sort.getAlgorithm();
+        if (algorithm == null) {
+            throw new IllegalStateException("sort algorithm is not planned");
+        }
+        if (algorithm.isParallel()) {
             return generateParallelTopK(frame, sort, limit, executionContext);
         }
         final RecordCursorFactory base = codeGenerator.generate(frame, sort.getChild(), executionContext);
         if (limit.getApplication() == LimitPlan.Application.INPUT) {
             return generate(frame, sort, base, null);
         }
-        if (sort.getAlgorithm() == SortPlan.Algorithm.LONG_TOP_K) {
-            return generateLongTopK(sort, base, LogicalPlans.limitValue((ConstantExpression) limit.getLo()));
+        if (algorithm == SortPlan.Algorithm.LONG_TOP_K) {
+            return generateLongTopK(sort, base, limit);
         }
         return generate(frame, sort, base, codeGenerator.instantiateLimit(limit, base, executionContext));
     }

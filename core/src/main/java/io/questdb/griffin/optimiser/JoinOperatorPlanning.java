@@ -36,6 +36,7 @@ import io.questdb.griffin.plan.logical.BuildSideRule;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.DomainReadPlan;
+import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
@@ -60,6 +61,7 @@ import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.SourceReadPlan;
+import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowJoinStep;
 import io.questdb.griffin.plan.logical.WindowPlan;
@@ -85,9 +87,13 @@ final class JoinOperatorPlanning implements Mutable {
     private final ObjList<JoinPlan> undecidedJoins = new ObjList<>();
     private final ObjList<JoinInput> undecidedSteps = new ObjList<>();
     private boolean isFullFatJoins;
+    private FunctionExpression foundSymbolEquality;
     private FunctionExpression removedSymbolEquality;
     // The id of the column columnSource() stopped at, in the plan it returned.
     private int sourceColumnId;
+    private WindowJoinPlan symbolEqualityJoin;
+    private WindowJoinStep symbolEqualityStep;
+    private final ExpressionVisitor symbolEqualityFinder = this::findWindowJoinSymbolEquality;
 
     JoinOperatorPlanning(OptimiserContext context, RowCopyPlanning rowCopyPlanning, OrderProof proof) {
         this.context = context;
@@ -99,7 +105,10 @@ final class JoinOperatorPlanning implements Mutable {
     @Override
     public void clear() {
         keyColumnIds.clear();
+        foundSymbolEquality = null;
         removedSymbolEquality = null;
+        symbolEqualityJoin = null;
+        symbolEqualityStep = null;
         undecidedInputIndexes.clear();
         undecidedJoins.clear();
         undecidedSteps.clear();
@@ -1015,30 +1024,45 @@ final class JoinOperatorPlanning implements Mutable {
      * slave; null when none does. A column of the master of the window join and a slave column have the symbol table
      * of their source, see {@link #symbolKey}, and an aggregate of an earlier step the one its scope records.
      */
-    private FunctionExpression windowJoinSymbolEquality(WindowJoinPlan windowJoin, WindowJoinStep step, BoundExpression predicate) {
-        if (!(predicate instanceof FunctionExpression call)) {
-            return null;
+    private TreeWalk findWindowJoinSymbolEquality(BoundExpression predicate) {
+        if (!(predicate instanceof FunctionExpression call) || !call.isEquality()
+                || !(call.argumentAt(0) instanceof ColumnExpression left) || !(call.argumentAt(1) instanceof ColumnExpression right)) {
+            return TreeWalk.CONTINUE;
         }
-        if (call.isAnd() && call.getArgumentCount() == 2) {
-            final FunctionExpression left = windowJoinSymbolEquality(windowJoin, step, call.argumentAt(0));
-            return left != null ? left : windowJoinSymbolEquality(windowJoin, step, call.argumentAt(1));
-        }
-        if (!call.isEquality() || !(call.argumentAt(0) instanceof ColumnExpression left) || !(call.argumentAt(1) instanceof ColumnExpression right)) {
-            return null;
-        }
-        final OutputSchema scope = step.getScope();
-        final int splitIndex = scope.getColumnCount() - step.getSlave().getOutput().getColumnCount();
+        final OutputSchema scope = symbolEqualityStep.getScope();
+        final int splitIndex = scope.getColumnCount() - symbolEqualityStep.getSlave().getOutput().getColumnCount();
         final int leftIndex = scope.getColumnIndexById(left.getColumnId());
         final int rightIndex = scope.getColumnIndexById(right.getColumnId());
         if (leftIndex < 0 || rightIndex < 0 || (leftIndex < splitIndex) == (rightIndex < splitIndex)
                 || scope.getColumnType(leftIndex) != ColumnType.SYMBOL || scope.getColumnType(rightIndex) != ColumnType.SYMBOL) {
-            return null;
+            return TreeWalk.CONTINUE;
         }
         final int masterId = leftIndex < splitIndex ? left.getColumnId() : right.getColumnId();
         final int slaveId = leftIndex < splitIndex ? right.getColumnId() : left.getColumnId();
-        final LogicalPlan master = windowJoin.getMaster();
+        final LogicalPlan master = symbolEqualityJoin.getMaster();
         final boolean isMasterStatic = master.getOutput().getColumnIndexById(masterId) >= 0
                 ? symbolKey(master, masterId) != JoinInput.SymbolKey.NONE : scope.isSymbolTableStatic(Math.min(leftIndex, rightIndex));
-        return isMasterStatic && symbolKey(step.getSlave(), slaveId) != JoinInput.SymbolKey.NONE ? call : null;
+        if (isMasterStatic && symbolKey(symbolEqualityStep.getSlave(), slaveId) != JoinInput.SymbolKey.NONE) {
+            foundSymbolEquality = call;
+            return TreeWalk.STOP;
+        }
+        return TreeWalk.CONTINUE;
+    }
+
+    private FunctionExpression windowJoinSymbolEquality(WindowJoinPlan windowJoin, WindowJoinStep step, BoundExpression predicate) {
+        if (predicate == null) {
+            return null;
+        }
+        symbolEqualityJoin = windowJoin;
+        symbolEqualityStep = step;
+        foundSymbolEquality = null;
+        try {
+            LogicalPlans.walkConjuncts(predicate, symbolEqualityFinder);
+            return foundSymbolEquality;
+        } finally {
+            symbolEqualityJoin = null;
+            symbolEqualityStep = null;
+            foundSymbolEquality = null;
+        }
     }
 }

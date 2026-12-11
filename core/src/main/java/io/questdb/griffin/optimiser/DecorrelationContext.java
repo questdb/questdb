@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.optimiser;
 
+import io.questdb.ParanoiaState;
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.CharacterStore;
 import io.questdb.griffin.CharacterStoreEntry;
@@ -72,8 +73,6 @@ import org.jetbrains.annotations.Nullable;
 final class DecorrelationContext implements Mutable {
     static final String OUTER_REF_PREFIX = "__qdb_outer_ref__";
     private static final String ROW_MARKER_PREFIX = "__qdb_row_marker__";
-    @Nullable
-    private final DecorrelationCarriers carriers;
     private final ObjList<LogicalPlan> chain;
     private final CharacterStore characterStore;
     private final OptimiserContext context;
@@ -87,6 +86,8 @@ final class DecorrelationContext implements Mutable {
     private final UniqueColumnNames takenNames;
     private final IntList tmpColumnIds;
     private final OutputSchema tmpSchema;
+    @Nullable
+    private DecorrelationCarriers carriers;
     private int carrierSequence;
     private IntList columnIdSink;
     private int domainSequence;
@@ -126,8 +127,7 @@ final class DecorrelationContext implements Mutable {
             OutputSchema tmpSchema,
             IntIntHashMap substitution,
             UniqueColumnNames takenNames,
-            PlanReadIds planReadIds,
-            @Nullable DecorrelationCarriers carriers
+            PlanReadIds planReadIds
     ) {
         this.context = context;
         this.planNodes = planNodes;
@@ -141,7 +141,6 @@ final class DecorrelationContext implements Mutable {
         this.substitution = substitution;
         this.takenNames = takenNames;
         this.planReadIds = planReadIds;
-        this.carriers = carriers;
     }
 
     @Override
@@ -233,7 +232,7 @@ final class DecorrelationContext implements Mutable {
      * filter and UNNEST arguments read to.
      */
     private void recordCarriers(JoinInput step) {
-        if (carriers == null) {
+        if (!ParanoiaState.PLAN_PARANOIA_MODE) {
             return;
         }
         recordCarriers(step, step.getOnResidual());
@@ -278,8 +277,9 @@ final class DecorrelationContext implements Mutable {
      * Records a carrier of the step for {@link DecorrelationVerifier}, which reads it right after decorrelation.
      */
     void addCarrier(JoinInput step, int columnId) {
-        if (carriers != null) {
-            carriers.add(step, columnId);
+        final DecorrelationCarriers verificationCarriers = verificationCarriers();
+        if (verificationCarriers != null) {
+            verificationCarriers.add(step, columnId);
         }
     }
 
@@ -371,14 +371,9 @@ final class DecorrelationContext implements Mutable {
      */
     int exposeColumn(ProjectPlan project, OutputSchema input, int columnId, CharSequence name, int position) {
         final int index = input.getColumnIndexById(columnId);
-        final int type = input.getColumnType(index);
-        project.getExpressions().add(context.column(columnId, type, position));
+        project.getExpressions().add(context.column(columnId, input.getColumnType(index), position));
         final int exposedId = context.newColumnId();
-        project.getOutput().add(exposedId, name, type, false);
-        project.getOutput().setSymbolTableStatic(
-                project.getOutput().getColumnCount() - 1,
-                input.isSymbolTableStatic(index)
-        );
+        project.getOutput().addColumnAs(input, index, exposedId, name, false);
         return exposedId;
     }
 
@@ -392,15 +387,14 @@ final class DecorrelationContext implements Mutable {
         final OutputSchema output = project.getOutput();
         for (int i = 0, n = source.getColumnCount(); i < n; i++) {
             final int columnId = source.getColumnId(i);
-            final int type = source.getColumnType(i);
-            project.getExpressions().add(context.column(columnId, type, position));
+            project.getExpressions().add(context.column(columnId, source.getColumnType(i), position));
             final int forwardedId = context.newColumnId();
-            output.add(forwardedId, source.getColumnName(i), type, source.getMetadata(i), source.isVisible(i), source.getColumnQualifier(i));
-            output.setSymbolTableStatic(output.getColumnCount() - 1, source.isSymbolTableStatic(i));
+            output.addColumnAs(source, i, forwardedId, source.getColumnName(i), source.isVisible(i), source.getColumnQualifier(i));
             if (remap != null) {
                 remap.put(columnId, forwardedId);
             }
         }
+        output.setTimestampIndex(source.getTimestampIndex());
         return project;
     }
 
@@ -408,14 +402,14 @@ final class DecorrelationContext implements Mutable {
         return outerAliases.keyIndex(outerId) < 0;
     }
 
-    void insertColumn(OutputSchema output, int index, int columnId, CharSequence name, int type) {
+    void insertColumn(OutputSchema output, int index, OutputSchema source, int sourceIndex, int columnId, CharSequence name) {
         final OutputSchema copy = tmpSchema;
         copy.copyFrom(output);
         final int timestampId = output.getTimestampColumnId();
         output.clear();
         for (int i = 0, n = copy.getColumnCount(); i <= n; i++) {
             if (i == index) {
-                output.add(columnId, name, type, false);
+                output.addColumnAs(source, sourceIndex, columnId, name, false);
             }
             if (i < n) {
                 output.addColumnFrom(copy, i);
@@ -676,7 +670,7 @@ final class DecorrelationContext implements Mutable {
      */
     void remap(LogicalPlan node, IntIntHashMap columnIds) {
         copier.remap(node, columnIds);
-        if (carriers != null && node instanceof JoinPlan join) {
+        if (ParanoiaState.PLAN_PARANOIA_MODE && carriers != null && node instanceof JoinPlan join) {
             carriers.remap(join, columnIds);
         }
     }
@@ -753,5 +747,16 @@ final class DecorrelationContext implements Mutable {
         for (int i = 0, n = output.getColumnCount(); i < n; i++) {
             output.setColumnName(i, takenNames.take(output.getColumnName(i), characterStore), output.getColumnQualifier(i));
         }
+    }
+
+    @Nullable
+    DecorrelationCarriers verificationCarriers() {
+        if (!ParanoiaState.PLAN_PARANOIA_MODE) {
+            return null;
+        }
+        if (carriers == null) {
+            carriers = new DecorrelationCarriers();
+        }
+        return carriers;
     }
 }

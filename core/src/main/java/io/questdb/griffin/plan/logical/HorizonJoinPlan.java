@@ -217,7 +217,15 @@ public final class HorizonJoinPlan extends LogicalPlan {
     public enum Algorithm {
         SERIAL,
         PARALLEL,
-        PARALLEL_STOLEN_FILTER
+        PARALLEL_STOLEN_FILTER;
+
+        public boolean isFilterStolen() {
+            return this == PARALLEL_STOLEN_FILTER;
+        }
+
+        public boolean isParallel() {
+            return this == PARALLEL || this == PARALLEL_STOLEN_FILTER;
+        }
     }
 
     /**

@@ -261,7 +261,7 @@ final class ScanFactoryGenerator {
             Misc.free(base, th);
             throw th;
         }
-        final boolean isParallel = scan.getResidualAlgorithm() == FilterPlan.Algorithm.PARALLEL;
+        final boolean isParallel = scan.getResidualAlgorithm() != null && scan.getResidualAlgorithm().isParallel();
         if (stolenFilter != null) {
             stolenFilter.of(residual, scan.getOutput(), filter, isParallel && FilterFactoryGenerator.isJitApplicable(scan.isUpdate(), executionContext));
             return base;
@@ -337,7 +337,7 @@ final class ScanFactoryGenerator {
             return factory;
         }
         return filterGenerator.generateCovering(frame, residual, scan.getOutput(), (CoveringIndexRecordCursorFactory) factory, coveredFilter,
-                executionContext, scan.getResidualAlgorithm() == FilterPlan.Algorithm.PARALLEL,
+                executionContext, scan.getResidualAlgorithm() != null && scan.getResidualAlgorithm().isParallel(),
                 scan.getCoveredFilterLimit(), scan.isResidualPreTouched());
     }
 
@@ -519,34 +519,30 @@ final class ScanFactoryGenerator {
         if (filter == null) {
             throw new AssertionError("symbol pattern provider declaration differs from the instantiated function");
         }
+        final int mark = frame.markResources();
+        frame.own(filter);
         ObjList<Function> workerFilters = null;
         Function limit = null;
-        PartitionFrameCursorFactory frames = null;
         final BoundExpression limitCount = isCovering ? scan.getCoveredFilterLimit() : scan.getFilterLimit();
-        final boolean isParallel = scan.getResidualAlgorithm() == FilterPlan.Algorithm.PARALLEL && stolenFilter == null;
-        boolean isTransferred = false;
+        final boolean isParallel = scan.getResidualAlgorithm() != null && scan.getResidualAlgorithm().isParallel() && stolenFilter == null;
         try {
             if (isParallel) {
-                workerFilters = filterGenerator.instantiatePatternWorkers(frame, pattern, residual, input, metadata, filter, executionContext);
+                workerFilters = frame.ownList(filterGenerator.instantiatePatternWorkers(frame, pattern, residual, input, metadata, filter, executionContext));
                 if (limitCount != null) {
-                    limit = filterGenerator.instantiateLimit(frame, limitCount, input, executionContext);
+                    limit = frame.own(filterGenerator.instantiateLimit(frame, limitCount, input, executionContext));
                 }
             }
-            frames = newFrames(scan, buildIntervals(scan, scanIntervals, table), table, frameOrder(scan));
+            final PartitionFrameCursorFactory frames = frame.own(newFrames(scan, buildIntervals(scan, scanIntervals, table), table, frameOrder(scan)));
             configurePushdown(frame, frames, predicate, scan, metadata, table, executionContext);
             final int limitPosition = limitCount == null ? 0 : limitCount.getPosition();
             final boolean isTimeFrameSupported = PhysicalProperties.supportsPageFrameTimeFrameCursor(scan, true) == PhysicalProperties.Capability.YES;
-            isTransferred = true;
+            final boolean isPreTouched = scan.isResidualPreTouched();
+            frame.commitResources(mark);
             return generateSymbolPatternIndex(frames, metadata, table, indexes, shifts, filter, predicate, pattern, residual, input,
                     workerFilters, limit, limitPosition, scan.getIndexOrder(), isCovering,
-                    isParallel, scan.isResidualPreTouched(), isTimeFrameSupported, stolenFilter, executionContext);
+                    isParallel, isPreTouched, isTimeFrameSupported, stolenFilter, executionContext);
         } catch (Throwable th) {
-            if (!isTransferred) {
-                Misc.free(frames, th);
-                Misc.free(filter, th);
-                Misc.freeObjList(workerFilters, th);
-                Misc.free(limit, th);
-            }
+            frame.releaseResources(mark, th);
             throw th;
         }
     }
@@ -750,7 +746,7 @@ final class ScanFactoryGenerator {
             Misc.free(base, th);
             throw th;
         }
-        return new SelectedRecordCursorFactory(metadata, mapping, base);
+        return CodegenSupport.select(metadata, mapping, base, false);
     }
 
     RecordCursorFactory generateLatestBy(GenerationFrame frame, LatestByPlan latest, ScanPlan scan, SqlExecutionContext executionContext) throws SqlException {

@@ -881,7 +881,10 @@ public final class PhysicalProperties {
         if (horizon != null) {
             return computed(isKeyed, ScanDirection.FORWARD);
         }
-        final PlanToFactoryRules.AggregateFactory factory = PlanToFactoryRules.aggregateFactory(aggregate);
+        final PlanToFactoryRules.AggregateFactory factory = aggregate.getFactory();
+        if (factory == null) {
+            return properties(Capability.UNKNOWN, Capability.NO, Capability.NO, Capability.NO, ScanDirection.UNKNOWN);
+        }
         if (factory == PlanToFactoryRules.AggregateFactory.POSTING_DISTINCT || factory == PlanToFactoryRules.AggregateFactory.COUNT) {
             return computed(Capability.NO, ScanDirection.FORWARD);
         }
@@ -908,7 +911,11 @@ public final class PhysicalProperties {
      * the one over grouping sets and a stream GROUP BY never do.
      */
     private static Capability aggregateSharedCursors(AggregatePlan aggregate) {
-        if (PlanToFactoryRules.aggregateFactory(aggregate) != PlanToFactoryRules.AggregateFactory.GROUP_BY || aggregate.hasGroupingSets()
+        final PlanToFactoryRules.AggregateFactory factory = aggregate.getFactory();
+        if (factory == null) {
+            return Capability.UNKNOWN;
+        }
+        if (factory != PlanToFactoryRules.AggregateFactory.GROUP_BY || aggregate.hasGroupingSets()
                 || isStream(aggregate)) {
             return Capability.NO;
         }
@@ -933,8 +940,14 @@ public final class PhysicalProperties {
             return streamTimestampIndex(aggregate);
         }
         final int timestampIndex = aggregate.getOutput().getTimestampIndex();
-        final PlanToFactoryRules.AggregateFactory factory = PlanToFactoryRules.aggregateFactory(aggregate);
-        if (factory == PlanToFactoryRules.AggregateFactory.HORIZON || timestampIndex < 0) {
+        if (timestampIndex < 0) {
+            return -1;
+        }
+        final PlanToFactoryRules.AggregateFactory factory = aggregate.getFactory();
+        if (factory == null) {
+            return PlanToFactoryRules.horizonRead(aggregate) != null ? timestampIndex : UNKNOWN_TIMESTAMP;
+        }
+        if (factory == PlanToFactoryRules.AggregateFactory.HORIZON) {
             return timestampIndex;
         }
         if (factory != PlanToFactoryRules.AggregateFactory.GROUP_BY) {
@@ -1123,7 +1136,7 @@ public final class PhysicalProperties {
      */
     private static TableToken filteredTableToken(@Nullable FilterPlan.Algorithm algorithm, TableToken input) {
         return algorithm == FilterPlan.Algorithm.FOLDED_TRUE || algorithm == FilterPlan.Algorithm.GATE
-                || algorithm == FilterPlan.Algorithm.PARALLEL ? input : null;
+                || algorithm != null && algorithm.isParallel() ? input : null;
     }
 
     /**
@@ -1396,7 +1409,7 @@ public final class PhysicalProperties {
      * Whether a filter runs in parallel, as operator planning records it.
      */
     private static Capability parallel(@Nullable FilterPlan.Algorithm algorithm) {
-        return algorithm == null ? Capability.UNKNOWN : Capability.of(algorithm == FilterPlan.Algorithm.PARALLEL);
+        return algorithm == null ? Capability.UNKNOWN : Capability.of(algorithm.isParallel());
     }
 
     private static int project(ProjectPlan project, @Nullable LimitPlan sortedLimit) {
@@ -1688,7 +1701,8 @@ public final class PhysicalProperties {
             case SYMBOL_INDEX -> scan.getIndexRead() == ScanPlan.IndexRead.COVERING ? null : table;
             case LATEST_BY_VALUE, LATEST_BY_VALUES ->
                     scan.getKeySubquery() == null && scan.getIndexRead() == ScanPlan.IndexRead.COVERING ? null : table;
-            case SYMBOL_PATTERN -> scan.getResidualAlgorithm() == FilterPlan.Algorithm.PARALLEL ? table : null;
+            case SYMBOL_PATTERN ->
+                    scan.getResidualAlgorithm() != null && scan.getResidualAlgorithm().isParallel() ? table : null;
             case EMPTY, UPDATE_STUB, POSTING_DISTINCT -> null;
             case null -> throw new IllegalStateException("scan access path is not planned");
         };
@@ -1917,7 +1931,11 @@ public final class PhysicalProperties {
                 case null -> Capability.UNKNOWN;
             };
             case AggregatePlan aggregate -> {
-                if (PlanToFactoryRules.aggregateFactory(aggregate) != PlanToFactoryRules.AggregateFactory.GROUP_BY
+                final PlanToFactoryRules.AggregateFactory factory = aggregate.getFactory();
+                if (factory == null) {
+                    yield Capability.UNKNOWN;
+                }
+                if (factory != PlanToFactoryRules.AggregateFactory.GROUP_BY
                         || aggregate.getAlgorithm() == AggregatePlan.Algorithm.HASH_JOIN
                         || aggregate.getGroupingExpressions().size() == 0 || aggregate.hasGroupingSets() || isStream(aggregate)) {
                     yield Capability.NO;
@@ -2128,7 +2146,7 @@ public final class PhysicalProperties {
             if (step.getNullExtension() == WindowJoinStep.NullExtension.NONE) {
                 final WindowJoinStep.Algorithm algorithm = step.getAlgorithm();
                 final Capability isSerial = algorithm == null ? Capability.UNKNOWN : Capability.of(algorithm == WindowJoinStep.Algorithm.SERIAL);
-                final ScanDirection direction = algorithm == WindowJoinStep.Algorithm.PARALLEL_STOLEN_FILTER
+                final ScanDirection direction = algorithm != null && algorithm.isFilterStolen()
                         ? stolenFilterDirection(windowJoin.getMaster(), master) : direction(properties);
                 properties = properties(Capability.NO, Capability.NO, Capability.NO, and(isSerial, capability(properties, ORDER_ADVICE)), direction);
             }
@@ -2157,7 +2175,7 @@ public final class PhysicalProperties {
         }
         final ObjList<WindowJoinStep> steps = windowJoin.getSteps();
         final LogicalPlan master = windowJoin.getMaster();
-        TableToken table = steps.size() > 0 && steps.getQuick(0).getAlgorithm() == WindowJoinStep.Algorithm.PARALLEL_STOLEN_FILTER
+        TableToken table = steps.size() > 0 && steps.getQuick(0).getAlgorithm() != null && steps.getQuick(0).getAlgorithm().isFilterStolen()
                 ? stolenFilterLeafTableToken(PlanToFactoryRules.stolenFilter(master)) : tableToken(master);
         for (int i = 0, n = steps.size(); i < n; i++) {
             final WindowJoinStep step = steps.getQuick(i);

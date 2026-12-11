@@ -108,14 +108,7 @@ final class ProjectionFactoryGenerator {
     }
 
     private static RecordCursorFactory newSelected(GenericRecordMetadata metadata, IntList mapping, RecordCursorFactory base, LogicalPlan input) {
-        final RecordCursorFactory target;
-        try {
-            target = input instanceof JoinPlan ? CodegenSupport.unwrapSelected(base, mapping) : base;
-        } catch (Throwable th) {
-            Misc.free(base, th);
-            throw th;
-        }
-        return new SelectedRecordCursorFactory(metadata, mapping, target);
+        return CodegenSupport.select(metadata, mapping, base, input instanceof JoinPlan);
     }
 
     private static boolean hasOutputReference(BoundExpression expression, OutputSchema output, OutputSchema input) {

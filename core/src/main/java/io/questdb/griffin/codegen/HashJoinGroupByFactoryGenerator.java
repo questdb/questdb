@@ -25,7 +25,6 @@
 package io.questdb.griffin.codegen;
 
 import io.questdb.cairo.CairoConfiguration;
-import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.FunctionInstantiator;
@@ -115,36 +114,37 @@ final class HashJoinGroupByFactoryGenerator {
 
     private AsyncHashJoinGroupByRecordCursorFactory generateOrientation(GenerationFrame frame, HashJoinAggregation hashJoin,
                                                                         BoundExpression gate, SqlExecutionContext executionContext) throws SqlException {
-        RecordCursorFactory probe = null;
-        RecordCursorFactory build = null;
-        HashJoinGroupByFunctions functions = null;
-        Function buildOnFilter = null;
-        ObjList<Function> workerBuildOnFilters = null;
-        AsyncFilterContext probeContext = null;
-        AsyncFilterContext buildContext = null;
-        final PreparedFilter probeFilter = frame.pushPreparedFilter();
-        final PreparedFilter buildFilter = frame.pushPreparedFilter();
+        final int mark = frame.markResources();
+        int pushedFilters = 0;
         Throwable primary = null;
-        boolean isTransferred = false;
         try {
+            final PreparedFilter probeFilter = frame.pushPreparedFilter();
+            pushedFilters = 1;
+            final PreparedFilter buildFilter = frame.pushPreparedFilter();
+            pushedFilters = 2;
             // The ordinary plan builds the master first, and the first build of a bind variable without a type infers it.
             final boolean isMasterBuilt = hashJoin.getBuildSide() == BuildSide.MASTER;
+            RecordCursorFactory build = null;
             if (isMasterBuilt) {
-                build = generateInput(frame, hashJoin.getBuildInput(), hashJoin.getBuildRead(), buildFilter, executionContext);
+                build = frame.own(generateInput(frame, hashJoin.getBuildInput(), hashJoin.getBuildRead(), buildFilter, executionContext));
             }
-            probe = generateInput(frame, hashJoin.getProbeInput(), hashJoin.getProbeRead(), probeFilter, executionContext);
+            RecordCursorFactory probe = frame.own(generateInput(frame, hashJoin.getProbeInput(), hashJoin.getProbeRead(), probeFilter, executionContext));
             if (!isMasterBuilt) {
-                build = generateInput(frame, hashJoin.getBuildInput(), hashJoin.getBuildRead(), buildFilter, executionContext);
+                build = frame.own(generateInput(frame, hashJoin.getBuildInput(), hashJoin.getBuildRead(), buildFilter, executionContext));
             }
-            final int workers = executionContext.getSharedQueryWorkerCount();
+            final int workers = ParallelWorkers.count(executionContext);
             final OutputSchema buildInput = hashJoin.getBuildOutput();
-            try (HashJoinGroupByMetadata metadata = new HashJoinGroupByMetadata(configuration, asm, hashJoin,
-                    probe.getMetadata(), columnIds(hashJoin.getProbeOutput()), build.getMetadata(), columnIds(buildInput))) {
-                functions = new HashJoinGroupByFunctions(configuration, asm, instantiator, hashJoin, metadata, workers, executionContext);
+            final HashJoinGroupByMetadata metadata = new HashJoinGroupByMetadata(configuration, asm, hashJoin,
+                    probe.getMetadata(), columnIds(hashJoin.getProbeOutput()), build.getMetadata(), columnIds(buildInput));
+            final AsyncHashJoinGroupByRecordCursorFactory factory;
+            try {
+                final HashJoinGroupByFunctions functions = frame.own(new HashJoinGroupByFunctions(configuration, asm, instantiator, hashJoin, metadata, workers, executionContext));
                 final BoundExpression on = hashJoin.getBuildOnFilter();
+                Function buildOnFilter = null;
+                ObjList<Function> workerBuildOnFilters = null;
                 if (on != null) {
-                    buildOnFilter = instantiator.instantiate(on, buildInput, build.getMetadata(), executionContext);
-                    workerBuildOnFilters = instantiator.instantiateWorkers(on, buildInput, build.getMetadata(), buildOnFilter, workers, executionContext);
+                    buildOnFilter = frame.own(instantiator.instantiate(on, buildInput, build.getMetadata(), executionContext));
+                    workerBuildOnFilters = frame.ownList(ParallelWorkers.cloneFunction(instantiator, on, buildInput, build.getMetadata(), buildOnFilter, workers, executionContext));
                 }
                 if (hashJoin.getProbeRead() == HashJoinAggregation.InputRead.STOLEN_FILTER) {
                     filterGenerator.prepareParallel(frame, probeFilter, probe, executionContext);
@@ -152,35 +152,30 @@ final class HashJoinGroupByFactoryGenerator {
                 if (hashJoin.getBuildRead() == HashJoinAggregation.InputRead.STOLEN_FILTER) {
                     filterGenerator.prepareParallel(frame, buildFilter, build, executionContext);
                 }
-                probeContext = filterContext(probeFilter, workers);
-                buildContext = filterContext(buildFilter, workers);
+                final AsyncFilterContext probeContext = frame.own(filterContext(probeFilter, workers));
+                final AsyncFilterContext buildContext = frame.own(filterContext(buildFilter, workers));
                 if (gate != null) {
-                    probe = gate(gate, probe, hashJoin.getProbeOutput(), executionContext);
-                    build = gate(gate, build, buildInput, executionContext);
+                    frame.untrack(mark, probe);
+                    probe = frame.own(gate(gate, probe, hashJoin.getProbeOutput(), executionContext));
+                    frame.untrack(mark, build);
+                    build = frame.own(gate(gate, build, buildInput, executionContext));
                 }
-                isTransferred = true;
-                return new AsyncHashJoinGroupByRecordCursorFactory(executionContext.getCairoEngine(), probe, build,
+                frame.commitResources(mark);
+                factory = new AsyncHashJoinGroupByRecordCursorFactory(executionContext.getCairoEngine(), probe, build,
                         buildContext, buildOnFilter, workerBuildOnFilters, metadata, functions, probeContext,
                         hashJoin.getJoinType() != JoinKind.INNER, workers, hashJoin.getJoinType(), isMasterBuilt);
+            } catch (Throwable th) {
+                Misc.free(metadata, th);
+                throw th;
             }
+            return SqlCodeGenerator.closeAfter(metadata, factory);
         } catch (Throwable th) {
             primary = th;
+            frame.releaseResources(mark, th);
             throw th;
         } finally {
-            Throwable failure = primary;
-            if (!isTransferred) {
-                failure = Misc.freeBestEffort(failure, functions);
-                failure = Misc.freeBestEffort(failure, buildOnFilter);
-                failure = Misc.freeObjListBestEffort(failure, workerBuildOnFilters);
-                failure = Misc.freeBestEffort(failure, probeContext);
-                failure = Misc.freeBestEffort(failure, buildContext);
-                failure = Misc.freeBestEffort(failure, probe);
-                failure = Misc.freeBestEffort(failure, build);
-            }
-            frame.popPreparedFilter(failure);
-            frame.popPreparedFilter(failure);
-            if (primary == null) {
-                CairoException.rethrowCleanupFailure(failure);
+            for (int i = 0; i < pushedFilters; i++) {
+                frame.popPreparedFilter(primary);
             }
         }
     }

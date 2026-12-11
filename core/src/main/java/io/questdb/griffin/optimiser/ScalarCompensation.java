@@ -105,11 +105,16 @@ final class ScalarCompensation implements Mutable {
     private final ConjunctTest uncompensatedConjuncts = this::keepsUncompensatedConjunct;
     private AggregatePlan checkedAggregate;
     private EmptyGroupValue checkedEmptyValue;
+    private ProjectPlan checkedScalar;
     private final ExpressionVisitor aggregateColumnCheck = expression -> expression instanceof ColumnExpression column
             && checkedAggregate.getOutput().getColumnIndexById(column.getColumnId()) >= checkedAggregate.getGroupingExpressions().size()
             ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private final ExpressionVisitor emptyValueCheck = expression -> expression instanceof ColumnExpression column
             && emptyGroupValue(column.getColumnId(), checkedAggregate) == checkedEmptyValue
+            ? TreeWalk.STOP : TreeWalk.CONTINUE;
+    private final ExpressionVisitor keepsEveryCountCheck = conjunct -> keepsEveryCountConjunct(conjunct, checkedScalar)
+            ? TreeWalk.CONTINUE : TreeWalk.STOP;
+    private final ExpressionVisitor rejectsZeroCountCheck = conjunct -> rejectsZeroCountConjunct(conjunct, checkedScalar)
             ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private AggregatePlan scalarAggregate;
     private BoundExpression boundChecks;
@@ -262,12 +267,9 @@ final class ScalarCompensation implements Mutable {
         return !(lo instanceof ConstantExpression first) || !(hi instanceof ConstantExpression) && LogicalPlans.limitValue(first) > 0;
     }
 
-    private static boolean keepsEveryCount(BoundExpression predicate, ProjectPlan scalar) {
+    private static boolean keepsEveryCountConjunct(BoundExpression predicate, ProjectPlan scalar) {
         if (!(predicate instanceof FunctionExpression call)) {
             return false;
-        }
-        if (call.isAnd()) {
-            return keepsEveryCount(call.argumentAt(0), scalar) && keepsEveryCount(call.argumentAt(1), scalar);
         }
         final FunctionExpression comparison = countComparison(call);
         final int countSide = countComparisonSide(comparison, scalar);
@@ -285,6 +287,18 @@ final class ScalarCompensation implements Mutable {
             case GREATER_OR_EQUAL -> value <= 0;
             default -> false;
         };
+    }
+
+    private boolean keepsEveryCount(BoundExpression predicate, ProjectPlan scalar) {
+        if (predicate == null) {
+            return false;
+        }
+        checkedScalar = scalar;
+        try {
+            return LogicalPlans.walkConjuncts(predicate, keepsEveryCountCheck);
+        } finally {
+            checkedScalar = null;
+        }
     }
 
     /**
@@ -722,12 +736,9 @@ final class ScalarCompensation implements Mutable {
         return isNegativeConstant(lo) || hi != null && isNegativeConstant(hi);
     }
 
-    static boolean rejectsZeroCount(BoundExpression predicate, ProjectPlan scalar) {
+    private static boolean rejectsZeroCountConjunct(BoundExpression predicate, ProjectPlan scalar) {
         if (!(predicate instanceof FunctionExpression call)) {
             return false;
-        }
-        if (call.isAnd()) {
-            return rejectsZeroCount(call.argumentAt(0), scalar) || rejectsZeroCount(call.argumentAt(1), scalar);
         }
         final FunctionExpression comparison = countComparison(call);
         final int countSide = countComparisonSide(comparison, scalar);
@@ -737,6 +748,18 @@ final class ScalarCompensation implements Mutable {
         final ComparisonOperator operator = countOperator(call, comparison);
         final long value = constant.getLongValue();
         return operator != null && !operator.test(countSide == 0 ? 0 : value, countSide == 0 ? value : 0);
+    }
+
+    boolean rejectsZeroCount(BoundExpression predicate, ProjectPlan scalar) {
+        if (predicate == null) {
+            return false;
+        }
+        checkedScalar = scalar;
+        try {
+            return !LogicalPlans.walkConjuncts(predicate, rejectsZeroCountCheck);
+        } finally {
+            checkedScalar = null;
+        }
     }
 
     void addCompensation(int columnId, CharSequence name, BoundExpression expression) {
@@ -852,13 +875,18 @@ final class ScalarCompensation implements Mutable {
             final BoundExpression empty = emptyValue(project, i, join.getOutput());
             final BoundExpression value = empty != null ? empty : planNodes.columns.next().of(output.getColumnId(i), output.getColumnType(i), position);
             compensated.getExpressions().add(value);
-            compensated.getOutput().add(columnId, output.getColumnName(i), value.getDataType(), output.getMetadata(i), output.isVisible(i));
             if (empty == null) {
+                compensated.getOutput().addColumnAs(output, i, columnId, output.getColumnName(i), output.isVisible(i), output.getColumnQualifier(i));
                 final int joinIndex = join.getOutput().getColumnIndexById(output.getColumnId(i));
                 compensated.getOutput().setSymbolTableStatic(
                         i,
                         joinIndex >= 0 && join.getOutput().isSymbolTableStatic(joinIndex)
                 );
+            } else {
+                compensated.getOutput().add(columnId, output.getColumnName(i), value.getDataType(), output.getMetadata(i), output.isVisible(i), output.getColumnQualifier(i));
+                if (output.isNameProtected(i)) {
+                    compensated.getOutput().protectName(i);
+                }
             }
         }
         final int mappedEnd = domainBase + domainBase - base;
@@ -999,10 +1027,11 @@ final class ScalarCompensation implements Mutable {
             if (name != null) {
                 project.getExpressions().add(value);
                 final int remappedId = context.newColumnId();
-                project.getOutput().add(remappedId, name, value.getDataType(), true);
-                final boolean isStatic = value instanceof ColumnExpression col
-                        && output.isSymbolTableStatic(output.getColumnIndexById(col.getColumnId()));
-                project.getOutput().setSymbolTableStatic(project.getOutput().getColumnCount() - 1, isStatic);
+                if (value instanceof ColumnExpression col) {
+                    project.getOutput().addColumnAs(output, output.getColumnIndexById(col.getColumnId()), remappedId, name, true);
+                } else {
+                    project.getOutput().add(remappedId, name, value.getDataType(), true);
+                }
                 consumerRemap.put(compensatedIds.getQuick(i), remappedId);
             } else {
                 final int index = output.getColumnIndexById(compensatedIds.getQuick(i));
@@ -1013,7 +1042,6 @@ final class ScalarCompensation implements Mutable {
                 project.getOutput().setSymbolTableStatic(index, isStatic);
             }
         }
-        project.getOutput().setTimestampIndex(output.getTimestampIndex());
         return endCompensation(project, consumerRemap);
     }
 
@@ -1093,13 +1121,12 @@ final class ScalarCompensation implements Mutable {
                 final int columnId = tmpColumnIds.getQuick(k);
                 final int aggregateIndex = aggregate.getOutput().getColumnIndexById(columnId);
                 if (aggregateIndex >= keyCount && pairIndex(carrierColumnIds, columnId) < 0) {
-                    final int type = aggregate.getOutput().getColumnType(aggregateIndex);
-                    project.getExpressions().add(planNodes.columns.next().of(columnId, type, project.getPosition()));
-                    final int carrierId = context.newColumnId();
-                    project.getOutput().add(carrierId, ctx.sequencedName(CARRIER_PREFIX, project.getOutput()), type, false);
-                    project.getOutput().setSymbolTableStatic(
-                            project.getOutput().getColumnCount() - 1,
-                            aggregate.getOutput().isSymbolTableStatic(aggregateIndex)
+                    final int carrierId = ctx.exposeColumn(
+                            project,
+                            aggregate.getOutput(),
+                            columnId,
+                            ctx.sequencedName(CARRIER_PREFIX, project.getOutput()),
+                            project.getPosition()
                     );
                     carrierColumnIds.add(columnId);
                     carrierColumnIds.add(carrierId);

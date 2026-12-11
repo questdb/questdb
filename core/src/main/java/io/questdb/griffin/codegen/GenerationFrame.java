@@ -38,6 +38,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.IntervalExtractor;
 import io.questdb.griffin.ParquetPushdownExtractor;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
+import io.questdb.griffin.engine.functions.PerWorkerFunctionList;
 import io.questdb.griffin.engine.join.DomainKeepingEmptyRecordCursorFactory;
 import io.questdb.griffin.engine.join.SharedRecordCursorFactory;
 import io.questdb.griffin.engine.table.MasterSuffixRows;
@@ -76,6 +77,10 @@ import java.io.Closeable;
  */
 final class GenerationFrame implements Closeable, Mutable {
     private static final String FREED_SHARED_FACTORY = "shared cursor reads a factory the generator freed";
+    private static final int RESOURCE_CLOSEABLE = 0;
+    private static final int RESOURCE_CLOSEABLE_LIST = 1;
+    private static final int RESOURCE_PER_WORKER_LIST = 2;
+    private static final int RESOURCE_SHARED_FUNC_LISTS = 3;
     final UniqueColumnNames columnNames = new UniqueColumnNames();
     final IntList columnReferenceCounts = new IntList();
     final ObjList<BoundExpression> expressions = new ObjList<>();
@@ -109,6 +114,8 @@ final class GenerationFrame implements Closeable, Mutable {
     final WindowFactoryGenerator.WindowPartitionKeys windowPartitionKeys = new WindowFactoryGenerator.WindowPartitionKeys();
     final ObjList<WindowFunction> windowSpecFunctions = new ObjList<>();
     final ObjList<WindowMapSpec> windowSpecs = new ObjList<>();
+    private final IntList ownedResourceKinds = new IntList();
+    private final ObjList<Object> ownedResources = new ObjList<>();
     /**
      * The entries of the decorrelation domains whose factories a read built before the generator reached them, which
      * the frame owns until the generator reaches them, see {@link #claimProducer}.
@@ -218,6 +225,7 @@ final class GenerationFrame implements Closeable, Mutable {
         projectionReferenceOffsets.clear();
         peakProjectionRefCounts = Math.max(peakProjectionRefCounts, projectionReferenceCounts.size());
         projectionReferenceCounts.clear();
+        failure = releaseResources(0, failure);
         failure = freePendingProducers(failure);
         placements.clear();
         placedScans.clear();
@@ -602,6 +610,98 @@ final class GenerationFrame implements Closeable, Mutable {
             failure = Misc.freeBestEffort(failure, sharedFactories.getQuick(pendingProducers.getQuick(i)));
         }
         pendingProducers.clear();
+        return failure;
+    }
+
+    int markResources() {
+        return ownedResources.size();
+    }
+
+    <T extends Closeable> @Nullable T own(@Nullable T resource) {
+        if (resource != null) {
+            ownedResources.add(resource);
+            ownedResourceKinds.add(RESOURCE_CLOSEABLE);
+        }
+        return resource;
+    }
+
+    <T extends Closeable> @Nullable ObjList<T> ownList(@Nullable ObjList<T> list) {
+        if (list != null) {
+            ownedResources.add(list);
+            ownedResourceKinds.add(RESOURCE_CLOSEABLE_LIST);
+        }
+        return list;
+    }
+
+    @Nullable ObjList<ObjList<Function>> ownSharedFunctions(@Nullable ObjList<ObjList<Function>> shared) {
+        if (shared != null) {
+            ownedResources.add(shared);
+            ownedResourceKinds.add(RESOURCE_SHARED_FUNC_LISTS);
+        }
+        return shared;
+    }
+
+    <F extends Function> @Nullable ObjList<ObjList<F>> ownWorkers(@Nullable ObjList<ObjList<F>> workers) {
+        if (workers != null) {
+            ownedResources.add(workers);
+            ownedResourceKinds.add(RESOURCE_PER_WORKER_LIST);
+        }
+        return workers;
+    }
+
+    void commitResources(int mark) {
+        for (int i = mark, n = ownedResources.size(); i < n; i++) {
+            ownedResources.setQuick(i, null);
+        }
+        ownedResources.setPos(mark);
+        ownedResourceKinds.setPos(mark);
+    }
+
+    @SuppressWarnings("unchecked")
+    @Nullable Throwable releaseResources(int mark, @Nullable Throwable primary) {
+        Throwable failure = primary;
+        for (int i = ownedResources.size() - 1; i >= mark; i--) {
+            final Object resource = ownedResources.getQuick(i);
+            ownedResources.setQuick(i, null);
+            if (resource == null) {
+                continue;
+            }
+            failure = switch (ownedResourceKinds.getQuick(i)) {
+                case RESOURCE_CLOSEABLE -> Misc.freeBestEffort(failure, (Closeable) resource);
+                case RESOURCE_CLOSEABLE_LIST ->
+                        Misc.freeObjListBestEffort(failure, (ObjList<? extends Closeable>) resource);
+                case RESOURCE_PER_WORKER_LIST ->
+                        PerWorkerFunctionList.closePerWorker(failure, (ObjList<? extends ObjList<? extends Function>>) resource);
+                case RESOURCE_SHARED_FUNC_LISTS ->
+                        freeSharedFunctionsBestEffort(failure, (ObjList<ObjList<Function>>) resource);
+                default -> throw new IllegalStateException("unknown resource kind: " + ownedResourceKinds.getQuick(i));
+            };
+        }
+        ownedResources.setPos(mark);
+        ownedResourceKinds.setPos(mark);
+        return failure;
+    }
+
+    void untrack(int mark, @Nullable Object resource) {
+        if (resource == null) {
+            return;
+        }
+        for (int i = ownedResources.size() - 1; i >= mark; i--) {
+            if (ownedResources.getQuick(i) == resource) {
+                ownedResources.setQuick(i, null);
+                return;
+            }
+        }
+    }
+
+    private static @Nullable Throwable freeSharedFunctionsBestEffort(
+            @Nullable Throwable primary,
+            ObjList<ObjList<Function>> sharedRecordFunctions
+    ) {
+        Throwable failure = primary;
+        for (int i = 0, n = sharedRecordFunctions.size(); i < n; i++) {
+            failure = Misc.freeObjListBestEffort(failure, sharedRecordFunctions.getQuick(i));
+        }
         return failure;
     }
 

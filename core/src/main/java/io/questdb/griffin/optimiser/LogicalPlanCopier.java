@@ -81,7 +81,6 @@ import org.jetbrains.annotations.Nullable;
 final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
     private final IntIntHashMap columnIds;
     private final OptimiserContext context;
-    private final PlanFactRecorder copiedFacts = ParanoiaState.PLAN_PARANOIA_MODE ? new PlanFactRecorder() : null;
     private final ObjList<JoinInput> copiedInputs = new ObjList<>();
     private final ObjList<AggregatePlan> copiedProducers = new ObjList<>();
     private final ObjList<DomainReadPlan> copiedReads = new ObjList<>();
@@ -89,8 +88,10 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
     private final ObjList<JoinInput> originalInputs = new ObjList<>();
     private final ObjList<AggregatePlan> originalProducers = new ObjList<>();
     private final PlanNodePools planNodes;
-    private final PlanFactRecorder sourceFacts = ParanoiaState.PLAN_PARANOIA_MODE ? new PlanFactRecorder() : null;
+    private @Nullable PlanFactRecorder copiedFacts;
+    private boolean isVerifyingCopy;
     private IntIntHashMap remappedIds;
+    private @Nullable PlanFactRecorder sourceFacts;
 
     LogicalPlanCopier(OptimiserContext context, PlanNodePools planNodes, IntIntHashMap columnIds) {
         this.context = context;
@@ -100,11 +101,13 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
 
     @Override
     public void clear() {
+        columnIds.clear();
         clearCopies();
         if (sourceFacts != null) {
             sourceFacts.clear();
             copiedFacts.clear();
         }
+        isVerifyingCopy = false;
         remappedIds = null;
     }
 
@@ -276,7 +279,7 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
         clone.setToleranceInterval(input.getToleranceInterval());
         originalInputs.add(input);
         copiedInputs.add(clone);
-        if (sourceFacts != null) {
+        if (isVerifyingCopy) {
             sourceFacts.pair(input, clone);
         }
         return clone;
@@ -454,7 +457,7 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
             stepClone.setHi(step.getHi(), step.getHiExpression(), step.getHiSign(), step.getHiTimeUnit(), step.getHiPosition());
             stepClone.setTableSource(step.isTableSource());
             clone.getSteps().add(stepClone);
-            if (sourceFacts != null) {
+            if (isVerifyingCopy) {
                 sourceFacts.pair(step, stepClone);
             }
         }
@@ -465,21 +468,27 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
     private LogicalPlan copy(LogicalPlan plan, @Nullable ObjList<JoinInput> readInputs) {
         columnIds.clear();
         clearCopies();
-        if (sourceFacts != null) {
+        isVerifyingCopy = ParanoiaState.PLAN_PARANOIA_MODE;
+        if (isVerifyingCopy) {
+            if (sourceFacts == null) {
+                sourceFacts = new PlanFactRecorder();
+                copiedFacts = new PlanFactRecorder();
+            }
             sourceFacts.rename(columnIds);
         }
         assignTreeColumnIds(plan, readInputs);
         final LogicalPlan copy = copyTree(plan, readInputs);
         shareCopiedSources();
-        if (sourceFacts != null) {
+        if (isVerifyingCopy) {
             PlanVerifier.verifyCopy(plan, copy, sourceFacts, copiedFacts);
+            isVerifyingCopy = false;
         }
         return copy;
     }
 
     private LogicalPlan copyTree(LogicalPlan plan, @Nullable ObjList<JoinInput> readInputs) {
         final LogicalPlan copy = cloneNode(plan);
-        if (sourceFacts != null) {
+        if (isVerifyingCopy) {
             sourceFacts.pair(plan, copy);
         }
         remap(copy, columnIds);

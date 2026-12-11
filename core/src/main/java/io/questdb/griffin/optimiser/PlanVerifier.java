@@ -222,6 +222,8 @@ public final class PlanVerifier {
     private final ObjList<LogicalPlan> visited;
     private int aliasCount;
     private OutputSchema aliasScope;
+    private BoundExpression expectedConjunct;
+    private final ExpressionVisitor conjunctMatch = conjunct -> conjunct == expectedConjunct ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private BoundExpression expressionRoot;
     private OutputSchema expressionScope;
     private LogicalPlan node;
@@ -380,9 +382,19 @@ public final class PlanVerifier {
     /**
      * Whether {@code conjunct} is, by identity, one of the conjuncts of the AND tree {@code predicate}.
      */
-    private static boolean isConjunct(BoundExpression predicate, BoundExpression conjunct) {
-        return predicate == conjunct || predicate instanceof FunctionExpression call && call.isAnd()
-                && (isConjunct(call.argumentAt(0), conjunct) || isConjunct(call.argumentAt(1), conjunct));
+    private boolean isConjunct(BoundExpression predicate, BoundExpression conjunct) {
+        if (predicate == conjunct) {
+            return true;
+        }
+        if (predicate == null) {
+            return false;
+        }
+        expectedConjunct = conjunct;
+        try {
+            return !LogicalPlans.walkConjuncts(predicate, conjunctMatch);
+        } finally {
+            expectedConjunct = null;
+        }
     }
 
     private static boolean sameColumns(OutputSchema output, OutputSchema input) {

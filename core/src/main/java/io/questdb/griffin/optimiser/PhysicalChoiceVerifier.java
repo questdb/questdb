@@ -262,7 +262,7 @@ final class PhysicalChoiceVerifier {
         if (horizon != null ? !OperatorPlanning.hasParallelFunctions(aggregate) : !OperatorPlanning.isParallelGroupBy(aggregate, source)) {
             return false;
         }
-        return algorithm == AggregatePlan.Algorithm.PARALLEL_STOLEN_FILTER ? PlanToFactoryRules.stolenFilter(source) != null
+        return algorithm.isFilterStolen() ? PlanToFactoryRules.stolenFilter(source) != null
                 : !isUnsatisfied(PhysicalProperties.supportsPageFrameCursor(source), isPlanned);
     }
 
@@ -613,7 +613,7 @@ final class PhysicalChoiceVerifier {
             case SERIAL -> true;
             case PARALLEL, PARALLEL_STOLEN_FILTER -> (PlanToFactoryRules.isHorizonWithinSlotCap(horizon)
                     || PhysicalProperties.supportsRandomAccess(master) != PhysicalProperties.Capability.YES)
-                    && (algorithm == HorizonJoinPlan.Algorithm.PARALLEL
+                    && (!algorithm.isFilterStolen()
                     ? !isUnsatisfied(PhysicalProperties.supportsPageFrameCursor(master), isPlanned)
                     : PlanToFactoryRules.stolenFilter(master) != null);
         };
@@ -849,7 +849,7 @@ final class PhysicalChoiceVerifier {
         return algorithm.isInputOrder() && algorithm != PhysicalProperties.deliveredSortAlgorithm(sort,
                 algorithm == SortPlan.Algorithm.TIMESTAMP_DECLARATION, OrderProof.NONE)
                 || algorithm.isBounded() && !sort.isLimited()
-                || algorithm == SortPlan.Algorithm.PARALLEL_FILTERED_TOP_K && PlanToFactoryRules.stolenFilter(PlanToFactoryRules.parallelTopKSource(sort)) == null
+                || algorithm.isFilterStolen() && PlanToFactoryRules.stolenFilter(PlanToFactoryRules.parallelTopKSource(sort)) == null
                 ? PlanVerifier.SORT_ALGORITHM : null;
     }
 

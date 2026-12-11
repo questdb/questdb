@@ -319,6 +319,13 @@ public final class AggregatePlan extends GroupingPlan {
         HASH_JOIN, PARALLEL, PARALLEL_STOLEN_FILTER, SERIAL, VECTORISED;
 
         /**
+         * Whether the GROUP BY steals the filter of its input and runs it in parallel on the frames under it.
+         */
+        public boolean isFilterStolen() {
+            return this == PARALLEL_STOLEN_FILTER;
+        }
+
+        /**
          * Whether the GROUP BY aggregates on several workers, each over its share of the page frames of its input or
          * of the frames under the filter it steals.
          */

@@ -26,8 +26,12 @@ package io.questdb.griffin.plan.logical;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GeoHashes;
-import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.MillisTimestampDriver;
+import io.questdb.cairo.NanosTimestampDriver;
+import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.SqlUtil;
+import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.model.IntervalSearch;
 import io.questdb.std.Chars;
 import io.questdb.std.Decimal128;
@@ -106,6 +110,18 @@ public final class ConstantExpression extends BoundExpression {
         return administrativeFact;
     }
 
+    /**
+     * The BOOLEAN value of the constant, applying the same implicit conversions as
+     * {@link io.questdb.cairo.sql.Function#getBool}.
+     */
+    public boolean getBool() {
+        return switch (ColumnType.tagOf(getDataType())) {
+            case ColumnType.BOOLEAN -> longValue != 0;
+            case ColumnType.NULL -> false;
+            default -> throw new UnsupportedOperationException();
+        };
+    }
+
     public boolean getBooleanValue() {
         return longValue != 0;
     }
@@ -120,8 +136,9 @@ public final class ConstantExpression extends BoundExpression {
             return (byte) longValue;
         }
         return switch (ColumnType.tagOf(type)) {
+            case ColumnType.BOOLEAN -> (byte) (longValue != 0 ? 1 : 0);
             case ColumnType.NULL -> 0;
-            case ColumnType.CHAR -> castCharToNumber((char) longValue, ColumnType.BYTE);
+            case ColumnType.CHAR -> SqlUtil.implicitCastCharAsType((char) longValue, ColumnType.BYTE);
             case ColumnType.STRING -> SqlUtil.implicitCastStrAsByte(getStrValue());
             case ColumnType.VARCHAR -> SqlUtil.implicitCastVarcharAsByte(getVarcharValue());
             default -> throw new UnsupportedOperationException();
@@ -143,6 +160,7 @@ public final class ConstantExpression extends BoundExpression {
             return (char) longValue;
         }
         return switch (ColumnType.tagOf(type)) {
+            case ColumnType.BOOLEAN -> longValue != 0 ? 'T' : 'F';
             case ColumnType.SHORT -> (char) (short) longValue;
             case ColumnType.STRING -> SqlUtil.implicitCastStrAsChar(getStrValue());
             case ColumnType.VARCHAR -> SqlUtil.implicitCastVarcharAsChar(getVarcharValue());
@@ -175,6 +193,27 @@ public final class ConstantExpression extends BoundExpression {
         return getText();
     }
 
+    /**
+     * The DATE value of the constant, applying the same implicit conversions as
+     * {@link io.questdb.cairo.sql.Function#getDate}.
+     */
+    public long getDate() {
+        final int type = getDataType();
+        if (type == ColumnType.DATE) {
+            return longValue;
+        }
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.BOOLEAN -> longValue != 0 ? 1L : 0L;
+            case ColumnType.INT -> Numbers.intToLong((int) longValue);
+            case ColumnType.LONG -> longValue;
+            case ColumnType.TIMESTAMP -> ColumnType.getTimestampDriver(type).toDate(longValue);
+            case ColumnType.STRING -> MillisTimestampDriver.INSTANCE.implicitCast(getStrValue());
+            case ColumnType.VARCHAR -> MillisTimestampDriver.INSTANCE.implicitCastVarchar(getVarcharValue());
+            case ColumnType.NULL -> Numbers.LONG_NULL;
+            default -> throw new UnsupportedOperationException();
+        };
+    }
+
     public long getDecimalHh() {
         return hh;
     }
@@ -197,13 +236,14 @@ public final class ConstantExpression extends BoundExpression {
             return Double.longBitsToDouble(longValue);
         }
         return switch (ColumnType.tagOf(type)) {
+            case ColumnType.BOOLEAN -> longValue != 0 ? 1.0 : 0.0;
             case ColumnType.FLOAT -> Float.intBitsToFloat((int) longValue);
             case ColumnType.BYTE -> (byte) longValue;
             case ColumnType.SHORT -> (short) longValue;
             case ColumnType.INT -> Numbers.intToDouble((int) longValue);
             case ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP ->
                     longValue != Numbers.LONG_NULL ? longValue : Double.NaN;
-            case ColumnType.CHAR -> castCharToNumber((char) longValue, ColumnType.DOUBLE);
+            case ColumnType.CHAR -> SqlUtil.implicitCastCharAsType((char) longValue, ColumnType.DOUBLE);
             case ColumnType.NULL -> Double.NaN;
             case ColumnType.STRING, ColumnType.SYMBOL -> SqlUtil.implicitCastStrAsDouble(getStrValue());
             case ColumnType.VARCHAR -> SqlUtil.implicitCastVarcharAsDouble(getVarcharValue());
@@ -226,11 +266,13 @@ public final class ConstantExpression extends BoundExpression {
             return Float.intBitsToFloat((int) longValue);
         }
         return switch (ColumnType.tagOf(type)) {
+            case ColumnType.DOUBLE -> (float) Double.longBitsToDouble(longValue);
+            case ColumnType.BOOLEAN -> longValue != 0 ? 1f : 0f;
             case ColumnType.BYTE -> (byte) longValue;
             case ColumnType.SHORT -> (short) longValue;
             case ColumnType.INT -> Numbers.intToFloat((int) longValue);
             case ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP -> Numbers.longToFloat(longValue);
-            case ColumnType.CHAR -> castCharToNumber((char) longValue, ColumnType.FLOAT);
+            case ColumnType.CHAR -> SqlUtil.implicitCastCharAsType((char) longValue, ColumnType.FLOAT);
             case ColumnType.NULL -> Float.NaN;
             case ColumnType.STRING -> SqlUtil.implicitCastStrAsFloat(getStrValue());
             case ColumnType.VARCHAR -> SqlUtil.implicitCastVarcharAsFloat(getVarcharValue());
@@ -244,6 +286,26 @@ public final class ConstantExpression extends BoundExpression {
     }
 
     /**
+     * The IPv4 value of the constant, applying the same implicit conversions as
+     * {@link io.questdb.cairo.sql.Function#getIPv4}.
+     */
+    public int getIPv4() {
+        final int type = getDataType();
+        if (type == ColumnType.IPv4) {
+            return (int) longValue;
+        }
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.STRING, ColumnType.SYMBOL -> SqlUtil.implicitCastStrAsIPv4(getStrValue());
+            case ColumnType.VARCHAR -> {
+                final Utf8Sequence v = getVarcharValue();
+                yield SqlUtil.implicitCastStrAsIPv4(v != null ? v.asAsciiCharSequence() : null);
+            }
+            case ColumnType.NULL -> Numbers.IPv4_NULL;
+            default -> throw new UnsupportedOperationException();
+        };
+    }
+
+    /**
      * The INT value of the constant, applying the same implicit conversions as
      * {@link io.questdb.cairo.sql.Function#getInt}.
      */
@@ -253,11 +315,14 @@ public final class ConstantExpression extends BoundExpression {
             return (int) longValue;
         }
         return switch (ColumnType.tagOf(type)) {
+            case ColumnType.BOOLEAN -> longValue != 0 ? 1 : 0;
             case ColumnType.BYTE -> (byte) longValue;
             case ColumnType.SHORT -> (short) longValue;
-            case ColumnType.CHAR -> castCharToNumber((char) longValue, ColumnType.INT);
+            case ColumnType.IPv4 -> (int) longValue;
+            case ColumnType.CHAR -> SqlUtil.implicitCastCharAsType((char) longValue, ColumnType.INT);
             case ColumnType.NULL -> Numbers.INT_NULL;
-            case ColumnType.STRING, ColumnType.SYMBOL -> SqlUtil.implicitCastStrAsInt(getStrValue());
+            case ColumnType.STRING -> SqlUtil.implicitCastStrAsInt(getStrValue());
+            case ColumnType.SYMBOL -> value == null ? SymbolTable.VALUE_IS_NULL : 0;
             case ColumnType.VARCHAR -> SqlUtil.implicitCastVarcharAsInt(getVarcharValue());
             default -> throw new UnsupportedOperationException();
         };
@@ -298,11 +363,14 @@ public final class ConstantExpression extends BoundExpression {
             return longValue;
         }
         return switch (ColumnType.tagOf(type)) {
+            case ColumnType.BOOLEAN -> longValue != 0 ? 1L : 0L;
             case ColumnType.BYTE -> (byte) longValue;
             case ColumnType.SHORT -> (short) longValue;
             case ColumnType.INT -> Numbers.intToLong((int) longValue);
+            case ColumnType.IPv4 -> (int) longValue;
+            case ColumnType.LONG256 -> long256.getLong0();
             case ColumnType.DATE, ColumnType.TIMESTAMP -> longValue;
-            case ColumnType.CHAR -> castCharToNumber((char) longValue, ColumnType.LONG);
+            case ColumnType.CHAR -> SqlUtil.implicitCastCharAsType((char) longValue, ColumnType.LONG);
             case ColumnType.NULL -> Numbers.LONG_NULL;
             case ColumnType.STRING, ColumnType.SYMBOL -> SqlUtil.implicitCastStrAsLong(getStrValue());
             case ColumnType.VARCHAR -> SqlUtil.implicitCastVarcharAsLong(getVarcharValue());
@@ -336,9 +404,10 @@ public final class ConstantExpression extends BoundExpression {
             return (short) longValue;
         }
         return switch (ColumnType.tagOf(type)) {
+            case ColumnType.BOOLEAN -> (short) (longValue != 0 ? 1 : 0);
             case ColumnType.BYTE -> (byte) longValue;
             case ColumnType.NULL -> 0;
-            case ColumnType.CHAR -> castCharToNumber((char) longValue, ColumnType.SHORT);
+            case ColumnType.CHAR -> SqlUtil.implicitCastCharAsType((char) longValue, ColumnType.SHORT);
             case ColumnType.STRING -> SqlUtil.implicitCastStrAsShort(getStrValue());
             case ColumnType.VARCHAR -> SqlUtil.implicitCastVarcharAsShort(getVarcharValue());
             default -> throw new UnsupportedOperationException();
@@ -358,20 +427,26 @@ public final class ConstantExpression extends BoundExpression {
     }
 
     /**
-     * The UTF-16 text of a STRING, SYMBOL, VARCHAR or non-zero CHAR constant, matching
-     * {@link io.questdb.cairo.sql.Function#getStrA}; null for a NULL value, a zero CHAR, or any other type.
+     * The UTF-16 text of the constant, applying the same implicit conversions as
+     * {@link io.questdb.cairo.sql.Function#getStrA}.
      */
     public CharSequence getStr() {
-        if (ColumnType.tagOf(getDataType()) == ColumnType.CHAR) {
-            final char c = (char) longValue;
-            if (c == 0) {
-                return null;
+        return switch (ColumnType.tagOf(getDataType())) {
+            case ColumnType.STRING, ColumnType.SYMBOL -> (String) value;
+            case ColumnType.VARCHAR -> getText();
+            case ColumnType.CHAR -> {
+                final char c = (char) longValue;
+                if (c == 0) {
+                    yield null;
+                }
+                decodedText.clear();
+                decodedText.put(c);
+                yield decodedText;
             }
-            decodedText.clear();
-            decodedText.put(c);
-            return decodedText;
-        }
-        return getText();
+            case ColumnType.BOOLEAN -> longValue != 0 ? "true" : "false";
+            case ColumnType.NULL -> null;
+            default -> throw new UnsupportedOperationException();
+        };
     }
 
     public String getStrValue() {
@@ -420,14 +495,36 @@ public final class ConstantExpression extends BoundExpression {
         };
     }
 
+    /**
+     * The TIMESTAMP value of the constant, applying the same implicit conversions as
+     * {@link io.questdb.cairo.sql.Function#getTimestamp}.
+     */
+    public long getTimestamp() {
+        final int type = getDataType();
+        if (ColumnType.isTimestamp(type)) {
+            return longValue;
+        }
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.BOOLEAN -> longValue != 0 ? 1L : 0L;
+            case ColumnType.INT -> Numbers.intToLong((int) longValue);
+            case ColumnType.LONG -> longValue;
+            case ColumnType.DATE -> MicrosTimestampDriver.INSTANCE.fromDate(longValue);
+            case ColumnType.STRING -> NanosTimestampDriver.INSTANCE.implicitCast(getStrValue());
+            case ColumnType.SYMBOL -> NanosTimestampDriver.INSTANCE.implicitCast(getStrValue(), ColumnType.SYMBOL);
+            case ColumnType.VARCHAR -> NanosTimestampDriver.INSTANCE.implicitCastVarchar(getVarcharValue());
+            case ColumnType.NULL -> Numbers.LONG_NULL;
+            default -> throw new UnsupportedOperationException();
+        };
+    }
+
     public CharSequence getTimestampText() {
         assert ColumnType.isTimestamp(getDataType());
         return (CharSequence) value;
     }
 
     /**
-     * The UTF-8 bytes of a VARCHAR, STRING, SYMBOL or non-zero CHAR constant, matching
-     * {@link io.questdb.cairo.sql.Function#getVarcharA}; null for a NULL value, a zero CHAR, or any other type.
+     * The UTF-8 bytes of the constant, applying the same implicit conversions as
+     * {@link io.questdb.cairo.sql.Function#getVarcharA}.
      */
     public Utf8Sequence getUtf8() {
         return switch (ColumnType.tagOf(getDataType())) {
@@ -450,7 +547,9 @@ public final class ConstantExpression extends BoundExpression {
                 decodedUtf8.put(c);
                 yield decodedUtf8;
             }
-            default -> null;
+            case ColumnType.BOOLEAN -> longValue != 0 ? BooleanFunction.UTF_8_TRUE : BooleanFunction.UTF_8_FALSE;
+            case ColumnType.NULL -> null;
+            default -> throw new UnsupportedOperationException();
         };
     }
 
@@ -807,13 +906,5 @@ public final class ConstantExpression extends BoundExpression {
                 && longValue == 0
                 && source == null
                 && value == null;
-    }
-
-    private static byte castCharToNumber(char c, int toType) {
-        final int v = c - '0';
-        if (v > -1 && v < 10) {
-            return (byte) v;
-        }
-        throw ImplicitCastException.inconvertibleValue(c, ColumnType.CHAR, toType);
     }
 }

@@ -2491,7 +2491,8 @@ public class MatViewTest extends AbstractCairoTest {
                     {"select sym, version, ts from base_price", "alter table base_price drop column version", "[12]"},
                     {"select sym, version, ts from base_price", "alter table base_price rename column version to version_x", "[12]"},
                     {"select * from base_price", "alter table base_price drop column version", "[14]"},
-                    {"select sym, \"version\", ts from base_price", "alter table base_price drop column version", "[12]"}
+                    {"select sym, \"version\", ts from base_price", "alter table base_price drop column version", "[12]"},
+                    {"select sym, length(version) as vlen, ts from base_price", "alter table base_price drop column version", "[19]"}
             };
             for (String[] c : cases) {
                 executeWithRewriteTimestamp(
@@ -2561,6 +2562,21 @@ public class MatViewTest extends AbstractCairoTest {
                 execute("drop table base_price");
                 drainQueues();
             }
+
+            // A bare zero-argument function call nested inside an expression is also rewritten with () when stored.
+            executeWithRewriteTimestamp(
+                    "create table base_price (sym varchar, v double, ts #TIMESTAMP) timestamp(ts) partition by DAY WAL"
+            );
+            execute("insert into base_price values('gbpusd', 1.5, '2024-09-10T12:01')");
+            execute("create materialized view mv_nested as (select sym, length(version) as vlen, ts from base_price)");
+            drainQueues();
+            assertQuery("select view_sql from materialized_views where view_name = 'mv_nested'")
+                    .noRandomAccess()
+                    .noLeakCheck()
+                    .returns("view_sql\nselect sym, length(version()) as vlen, ts from base_price\n");
+            execute("drop materialized view mv_nested");
+            execute("drop table base_price");
+            drainQueues();
         });
     }
 

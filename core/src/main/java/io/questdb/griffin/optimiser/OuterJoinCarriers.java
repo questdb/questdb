@@ -242,8 +242,7 @@ final class OuterJoinCarriers implements Mutable {
             final int columnId = nestedOutput.getColumnId(i);
             final int type = nestedOutput.getColumnType(i);
             project.getExpressions().add(context.column(columnId, type, position));
-            output.add(columnId, nestedOutput.getColumnName(i), type, nestedOutput.getMetadata(i), nestedOutput.isVisible(i), nestedOutput.getColumnQualifier(i));
-            output.setSymbolTableStatic(output.getColumnCount() - 1, nestedOutput.isSymbolTableStatic(i));
+            output.addColumnFrom(nestedOutput, i);
         }
         ctx.uniqueNames(output);
         final IntList outerIds = domains.outerIds();

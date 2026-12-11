@@ -3969,6 +3969,84 @@ public class SampleByFillTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFillValueDecimalWidthsAndOverflow() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t_fv_dec_w (
+                        d8 DECIMAL(2,1),
+                        d16 DECIMAL(4,1),
+                        d32 DECIMAL(9,2),
+                        d64 DECIMAL(18,2),
+                        d128 DECIMAL(38,2),
+                        d256 DECIMAL(76,2),
+                        ts TIMESTAMP
+                    ) TIMESTAMP(ts) PARTITION BY DAY""");
+            execute("""
+                    INSERT INTO t_fv_dec_w VALUES
+                    (1.1m, 12.3m, 1234.56m, 1234567890.12m, 12345678901234567890.12m, 1234567890123456789012345678901234567890.12m, '2024-01-01T00:00:00.000000Z'),
+                    (2.2m, 23.4m, 2345.67m, 2345678901.23m, 23456789012345678901.23m, 2345678901234567890123456789012345678901.23m, '2024-01-01T02:00:00.000000Z')
+                    """);
+
+            // Negative DECIMAL128 -> DECIMAL256 exercises two's-complement sign extension;
+            // all 6 widths are exercised as both source and target decimal types.
+            assertQuery("""
+                    SELECT ts, first(d8), first(d16), first(d32), first(d64), first(d128), first(d256)
+                    FROM t_fv_dec_w
+                    SAMPLE BY 1h FILL(
+                        (-1.5m)::DECIMAL(2,1),
+                        (-12.5m)::DECIMAL(4,1),
+                        (-123.45m)::DECIMAL(9,2),
+                        (-123456789.01m)::DECIMAL(18,2),
+                        (-98765432109876543210.5m)::DECIMAL(25,1),
+                        (-98765432109876543210.5m)::DECIMAL(25,1)
+                    )""")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tfirst\tfirst1\tfirst2\tfirst3\tfirst4\tfirst5
+                            2024-01-01T00:00:00.000000Z\t1.1\t12.3\t1234.56\t1234567890.12\t12345678901234567890.12\t1234567890123456789012345678901234567890.12
+                            2024-01-01T01:00:00.000000Z\t-1.5\t-12.5\t-123.45\t-123456789.01\t-98765432109876543210.50\t-98765432109876543210.50
+                            2024-01-01T02:00:00.000000Z\t2.2\t23.4\t2345.67\t2345678901.23\t23456789012345678901.23\t2345678901234567890123456789012345678901.23
+                            """);
+
+            // DECIMAL256 source -> DECIMAL256 target, VARCHAR/STRING -> DECIMAL, NULL typed constants, integer -> DECIMAL.
+            assertQuery("""
+                    SELECT ts, first(d8), first(d32), first(d64), first(d128), first(d256)
+                    FROM t_fv_dec_w
+                    SAMPLE BY 1h FILL(
+                        NULL::DECIMAL(2,1),
+                        '42.5'::VARCHAR,
+                        7,
+                        'NaN'::VARCHAR,
+                        (-1000000000000000000000000000000000000000.25m)::DECIMAL(45,2)
+                    )""")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tfirst\tfirst1\tfirst2\tfirst3\tfirst4
+                            2024-01-01T00:00:00.000000Z\t1.1\t1234.56\t1234567890.12\t12345678901234567890.12\t1234567890123456789012345678901234567890.12
+                            2024-01-01T01:00:00.000000Z\t\t42.50\t7.00\t\t-1000000000000000000000000000000000000000.25
+                            2024-01-01T02:00:00.000000Z\t2.2\t2345.67\t2345678901.23\t23456789012345678901.23\t2345678901234567890123456789012345678901.23
+                            """);
+
+            // Overflow and parse failures across integer, string, varchar, and decimal rescale/precision.
+            String sql = "SELECT ts, first(d8) FROM t_fv_dec_w SAMPLE BY 1h FILL(10)";
+            assertQuery(sql).noLeakCheck().fails(sql.indexOf("10"), "inconvertible value: 10 [INT -> DECIMAL(2,1)]");
+
+            sql = "SELECT ts, first(d8) FROM t_fv_dec_w SAMPLE BY 1h FILL('abc'::VARCHAR)";
+            assertQuery(sql).noLeakCheck().fails(sql.indexOf("::"), "inconvertible value: `abc` [VARCHAR -> DECIMAL(2,1)]");
+
+            sql = "SELECT ts, first(d8) FROM t_fv_dec_w SAMPLE BY 1h FILL(12.3m)";
+            assertQuery(sql).noLeakCheck().fails(sql.indexOf("12.3m"), "inconvertible value: 12.3 [DECIMAL(3,1) -> DECIMAL(2,1)]");
+
+            sql = "SELECT ts, first(d8) FROM t_fv_dec_w SAMPLE BY 1h FILL(1.23m)";
+            assertQuery(sql).noLeakCheck().fails(sql.indexOf("1.23m"), "inconvertible value: 1.23 [DECIMAL(3,2) -> DECIMAL(2,1)]");
+        });
+    }
+
+    @Test
     public void testFillValueStringCastsToDecimalAggregate() throws Exception {
         // STRING -> DECIMAL implicit cast exists via CastStrToDecimalFunctionFactory.
         assertMemoryLeak(() -> {

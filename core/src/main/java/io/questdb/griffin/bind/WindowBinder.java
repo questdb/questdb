@@ -34,6 +34,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.griffin.CompilerTemporaries;
+import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.NonDeterministicCalls;
 import io.questdb.griffin.SqlException;
@@ -293,16 +294,45 @@ final class WindowBinder implements Mutable {
      * The expression bound over the window input when it evaluates a volatile function, otherwise null.
      */
     private BoundExpression bindVolatile(ExpressionNode expression, QueryModel source, SqlExecutionContext executionContext) {
-        if (hasSubQuery(expression)) {
+        if (hasSubQuery(expression) || !ctx.scope().hasOuterScopes() && !hasPotentiallyVolatileCall(expression)) {
             return null;
         }
+        final int bareCallsBase = ctx.bareNoArgCallPositions != null ? ctx.bareNoArgCallPositions.size() : 0;
         try {
             final BoundExpression bound = ctx.functionBinder.bind(expression, windowInputScope(),
-                    sourceAlias(source), ColumnType.STRING, executionContext);
+                    sourceAlias(source), ColumnType.UNDEFINED, executionContext);
             return LogicalPlans.isVolatile(bound) ? bound : null;
         } catch (SqlException e) {
+            if (ctx.bareNoArgCallPositions != null && ctx.bareNoArgCallPositions.size() > bareCallsBase) {
+                ctx.bareNoArgCallNames.setPos(bareCallsBase);
+                ctx.bareNoArgCallPositions.setPos(bareCallsBase);
+            }
             return null;
         }
+    }
+
+    private boolean hasPotentiallyVolatileCall(ExpressionNode node) {
+        if (node == null) {
+            return false;
+        }
+        if (node.type == ExpressionNode.FUNCTION || node.type == ExpressionNode.OPERATION || node.type == ExpressionNode.LITERAL) {
+            final ObjList<FunctionFactoryDescriptor> overloads = ctx.functionFactoryCache.getOverloadList(node.token);
+            if (overloads != null) {
+                for (int i = 0, n = overloads.size(); i < n; i++) {
+                    final FunctionFactoryDescriptor descriptor = overloads.getQuick(i);
+                    if ((node.type != ExpressionNode.LITERAL || descriptor.getSigArgCount() == 0)
+                            && !descriptor.getFactory().isStableWithinExecution()) {
+                        return true;
+                    }
+                }
+            }
+        }
+        for (int i = 0, n = node.operandCount(); i < n; i++) {
+            if (hasPotentiallyVolatileCall(node.operandAt(i))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -318,7 +348,7 @@ final class WindowBinder implements Mutable {
             if (window.aliasIds.getQuick(column) < 0 && areWindowsBound(copy)) {
                 final BoundExpression bound = bindVolatile(replaceWindowReferences(copy), source, executionContext);
                 if (bound != null) {
-                    window.aliasIds.setQuick(column, appendWindowInputExpression(bound, model.getColumns().getQuick(column).getName(), copy.position));
+                    window.aliasIds.setQuick(column, appendWindowInputExpression(bound, ctx.selectName(model, column), copy.position));
                 }
             }
         }
@@ -362,7 +392,7 @@ final class WindowBinder implements Mutable {
         final ProjectPlan project = ctx.planNodes.projects.next().of(input, model.getModelPosition());
         final ObjList<QueryColumn> columns = model.getColumns();
         for (int i = 0, n = columns.size(); i < n; i++) {
-            final ExpressionNode ast = columns.getQuick(i).getAst();
+            final ExpressionNode ast = ctx.selectAst(model, i);
             if (ast.isWildcard()) {
                 for (int k = 0, count = output.getColumnCount(); k < count; k++) {
                     if (isWildcardColumn(ast, output, k, sourceAlias(source))) {
@@ -375,14 +405,14 @@ final class WindowBinder implements Mutable {
                 final BoundExpression bound = ctx.functionBinder.bindValue(ast, windowInputScope(), sourceAlias(source), executionContext);
                 final int id = ctx.planNodes.nextColumnId();
                 project.getExpressions().add(bound);
-                project.getOutput().add(id, ctx.createOutputName(columns.getQuick(i).getName()), bound.getDataType(), false);
+                project.getOutput().add(id, ctx.createOutputName(ctx.selectName(model, i)), bound.getDataType(), false);
                 windowScope.aliasIds.setQuick(i, id);
             } else {
                 addWindowInnerLiterals(project, output, ast, source, ast.windowExpression == null);
             }
         }
         for (int i = 0, n = columns.size(); i < n; i++) {
-            final WindowExpression window = columns.getQuick(i).getAst().windowExpression;
+            final WindowExpression window = ctx.selectAst(model, i).windowExpression;
             if (window != null) {
                 addWindowInnerLiterals(project, output, window.getPartitionBy(), source);
                 addWindowInnerLiterals(project, output, window.getOrderBy(), source);
@@ -565,7 +595,7 @@ final class WindowBinder implements Mutable {
 
     private boolean hasPureComputedColumn(QueryModel model) {
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
-            if (isPureComputedColumn(model.getColumns().getQuick(i).getAst())) {
+            if (isPureComputedColumn(ctx.selectAst(model, i))) {
                 return true;
             }
         }
@@ -678,7 +708,7 @@ final class WindowBinder implements Mutable {
      * A window function argument may name an earlier computed column, which it reads as a column of the inner
      * projection.
      */
-    private boolean referencesEarlierAlias(ExpressionNode node, ObjList<QueryColumn> columns, int columnIndex, OutputSchema source,
+    private boolean referencesEarlierAlias(ExpressionNode node, QueryModel model, int columnIndex, OutputSchema source,
                                            boolean isWindowArgument) {
         if (node == null) {
             return false;
@@ -687,12 +717,12 @@ final class WindowBinder implements Mutable {
             if (FunctionBinder.qualifierEnd(node, null) >= 0 || getColumnIndexQuiet(source, node.token) >= 0) {
                 return false;
             }
-            final int index = selectAliasIndex(columns, GenericLexer.unquote(node.token));
-            return index >= 0 && index < columnIndex && (!isWindowArgument || !isPureComputedColumn(columns.getQuick(index).getAst()));
+            final int index = selectAliasIndex(model, GenericLexer.unquote(node.token));
+            return index >= 0 && index < columnIndex && (!isWindowArgument || !isPureComputedColumn(ctx.selectAst(model, index)));
         }
         isWindowArgument |= node.windowExpression != null;
         for (int i = 0, n = node.operandCount(); i < n; i++) {
-            if (referencesEarlierAlias(node.operandAt(i), columns, columnIndex, source, isWindowArgument)) {
+            if (referencesEarlierAlias(node.operandAt(i), model, columnIndex, source, isWindowArgument)) {
                 return true;
             }
         }
@@ -874,14 +904,14 @@ final class WindowBinder implements Mutable {
         }
         if (isAlias) {
             for (int i = 0, n = model.getColumns().size(); i < n; i++) {
-                final ExpressionNode selected = model.getColumns().getQuick(i).getAst();
+                final ExpressionNode selected = ctx.selectAst(model, i);
                 if (window.aliasIds.getQuick(i) >= 0 && selected.type == ExpressionNode.LITERAL && Chars.equalsIgnoreCase(selected.token, expression.token)) {
                     return windowColumnReference(window.aliasIds.getQuick(i), expression.position);
                 }
             }
             for (int i = 0, n = model.getColumns().size(); i < n; i++) {
-                final QueryColumn column = model.getColumns().getQuick(i);
-                if (!Chars.equalsIgnoreCase(column.getName(), expression.token)) {
+                final CharSequence columnName = ctx.selectName(model, i);
+                if (!Chars.equalsIgnoreCase(columnName, expression.token)) {
                     continue;
                 }
                 if (i == columnIndex && isOuter) {
@@ -891,8 +921,9 @@ final class WindowBinder implements Mutable {
                 if (id == -2 || i == columnIndex) {
                     throw SqlException.invalidColumn(expression.position, expression.token);
                 }
+                final ExpressionNode columnAst = ctx.selectAst(model, i);
                 if (id < 0 && !isWindowArgument && i < window.selectExpressions.size()
-                        && findWindowPosition(column.getAst()) >= 0 && !ctx.hasAggregation(model, source)) {
+                        && findWindowPosition(columnAst) >= 0 && !ctx.hasAggregation(model, source)) {
                     window.aliasReferences.add(expression);
                     window.aliasReferenceColumns.add(i);
                     return expression;
@@ -901,7 +932,7 @@ final class WindowBinder implements Mutable {
                     final ExpressionNode aliased;
                     window.aliasIds.setQuick(i, -2);
                     try {
-                        aliased = rewriteWindowAliases(copyWindowSyntax(column.getAst(), column.getAst()),
+                        aliased = rewriteWindowAliases(copyWindowSyntax(columnAst, columnAst),
                                 model, source, i, AliasContext.WINDOW_ARGUMENT, executionContext);
                     } finally {
                         window.aliasIds.setQuick(i, -1);
@@ -922,7 +953,7 @@ final class WindowBinder implements Mutable {
                         id = ref.getColumnId();
                     } else {
                         assert aliased != null;
-                        id = appendWindowInputExpression(bound, column.getName(), aliased.position);
+                        id = appendWindowInputExpression(bound, columnName, aliased.position);
                     }
                     window.aliasIds.setQuick(i, id);
                 }
@@ -960,11 +991,11 @@ final class WindowBinder implements Mutable {
     /**
      * The first SELECT column the alias names, or -1.
      */
-    private int selectAliasIndex(ObjList<QueryColumn> columns, CharSequence alias) {
+    private int selectAliasIndex(QueryModel model, CharSequence alias) {
         final LowerCaseCharSequenceIntHashMap indexes = ctx.scope().selectAliasIndexes();
         if (indexes.size() == 0) {
-            for (int i = 0, n = columns.size(); i < n; i++) {
-                indexes.putIfAbsent(columns.getQuick(i).getName(), i);
+            for (int i = 0, n = model.getColumns().size(); i < n; i++) {
+                indexes.putIfAbsent(ctx.selectName(model, i), i);
             }
         }
         return indexes.get(alias);
@@ -975,7 +1006,7 @@ final class WindowBinder implements Mutable {
      */
     private ExpressionNode selectedOrderExpression(QueryModel model, ExpressionNode order) {
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
-            final ExpressionNode selected = model.getColumns().getQuick(i).getAst();
+            final ExpressionNode selected = ctx.selectAst(model, i);
             if (ExpressionNode.compareNodesExact(order, selected)) {
                 return selected;
             }
@@ -998,9 +1029,9 @@ final class WindowBinder implements Mutable {
     ) throws SqlException {
         ExpressionNode name = order;
         if (FunctionBinder.qualifierEnd(order, null) < 0 && getColumnIndexQuiet(scope, order.token) < 0) {
-            final int index = selectAliasIndex(model.getColumns(), order.token);
+            final int index = selectAliasIndex(model, order.token);
             if (index > -1) {
-                final ExpressionNode selected = model.getColumns().getQuick(index).getAst();
+                final ExpressionNode selected = ctx.selectAst(model, index);
                 if (selected.type == ExpressionNode.LITERAL) {
                     name = selected;
                 } else if (findWindowPosition(selected) < 0) {
@@ -1103,7 +1134,7 @@ final class WindowBinder implements Mutable {
         if (index < 0) {
             return node.token;
         }
-        final CharSequence alias = model.getColumns().getQuick(index).getName();
+        final CharSequence alias = ctx.selectName(model, index);
         return Chars.indexOf(alias, '.') < 0 ? alias : node.token;
     }
 
@@ -1154,7 +1185,7 @@ final class WindowBinder implements Mutable {
         }
         bindScope.resetAliases(windowScope.input.getOutput());
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
-            final ExpressionNode selected = model.getColumns().getQuick(i).getAst();
+            final ExpressionNode selected = ctx.selectAst(model, i);
             final ExpressionNode ast = copyWindowSyntax(selected, selected);
             if (ast.windowExpression != null && ctx.isConstantRowCount(ast, executionContext)) {
                 ast.rhs = null;
@@ -1344,7 +1375,7 @@ final class WindowBinder implements Mutable {
         try {
             boolean hasReferences = false;
             for (int i = 1, n = columns.size(); i < n && !hasReferences; i++) {
-                hasReferences = referencesEarlierAlias(columns.getQuick(i).getAst(), columns, i, source, false);
+                hasReferences = referencesEarlierAlias(ctx.selectAst(model, i), model, i, source, false);
             }
             return hasReferences;
         } finally {
@@ -1364,7 +1395,7 @@ final class WindowBinder implements Mutable {
             final BindScope.WindowScope window = ctx.scope().window();
             for (int i = 1, n = columns.size(); i < n && !hasReferences; i++) {
                 if (window.aliasIds.getQuick(i) < 0) {
-                    hasReferences = referencesEarlierAlias(window.selectExpressions.getQuick(i), columns, i, source, false);
+                    hasReferences = referencesEarlierAlias(window.selectExpressions.getQuick(i), model, i, source, false);
                 }
             }
             return hasReferences;
@@ -1375,7 +1406,7 @@ final class WindowBinder implements Mutable {
 
     boolean hasWindows(QueryModel model, QueryModel source) {
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
-            if (findWindowPosition(model.getColumns().getQuick(i).getAst()) >= 0) {
+            if (findWindowPosition(ctx.selectAst(model, i)) >= 0) {
                 return true;
             }
         }
@@ -1392,7 +1423,7 @@ final class WindowBinder implements Mutable {
             return false;
         }
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
-            final ExpressionNode expression = model.getColumns().getQuick(i).getAst();
+            final ExpressionNode expression = ctx.selectAst(model, i);
             if (expression.windowExpression == null && ctx.hasAggregate(expression)) {
                 return false;
             }
@@ -1559,7 +1590,7 @@ final class WindowBinder implements Mutable {
     void validateWindowAggregation(QueryModel model, QueryModel source) throws SqlException {
         boolean hasTopLevelWindow = false;
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
-            hasTopLevelWindow |= validateWindowAggregation(model.getColumns().getQuick(i).getAst());
+            hasTopLevelWindow |= validateWindowAggregation(ctx.selectAst(model, i));
         }
         for (int i = 0, n = source.getOrderBy().size(); i < n; i++) {
             hasTopLevelWindow |= validateWindowAggregation(source.getOrderBy().getQuick(i));
@@ -1583,7 +1614,7 @@ final class WindowBinder implements Mutable {
             }
             boolean isSelected = false;
             for (int k = 0, count = model.getColumns().size(); k < count; k++) {
-                if (ExpressionNode.compareNodesExact(expression, model.getColumns().getQuick(k).getAst())) {
+                if (ExpressionNode.compareNodesExact(expression, ctx.selectAst(model, k))) {
                     isSelected = true;
                     break;
                 }

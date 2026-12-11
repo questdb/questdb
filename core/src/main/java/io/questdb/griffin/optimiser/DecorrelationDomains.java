@@ -167,12 +167,7 @@ final class DecorrelationDomains implements Mutable {
         final ObjList<JoinInput> prefixInputs = prefix.getInputs();
         for (int i = 0, n = prefixInputs.size(); i < n; i++) {
             final JoinInput input = prefixInputs.getQuick(i);
-            final OutputSchema source = input.getSourceOutput();
-            for (int c = 0, m = source.getColumnCount(); c < m; c++) {
-                output.add(source.getColumnId(c), source.getColumnName(c), source.getColumnType(c), source.getMetadata(c),
-                        source.isVisible(c), input.getBindingAlias());
-                output.setSymbolTableStatic(output.getColumnCount() - 1, source.isSymbolTableStatic(c));
-            }
+            output.addColumnsFrom(input.getSourceOutput(), input.getBindingAlias());
         }
         output.setTimestampColumnId(LogicalPlans.joinTimestampColumnId(prefix, prefix.getOrderedInputs().size()));
         return prefix;
@@ -196,11 +191,7 @@ final class DecorrelationDomains implements Mutable {
             final int type = inputOutput.getColumnType(index);
             domain.getGroupingExpressions().add(context.column(inputOutput.getColumnId(index), type, position));
             final int columnId = context.newColumnId();
-            domain.getOutput().add(columnId, ctx.outerRefName(outerId), type, false);
-            domain.getOutput().setSymbolTableStatic(
-                    domain.getOutput().getColumnCount() - 1,
-                    inputOutput.isSymbolTableStatic(index)
-            );
+            domain.getOutput().addColumnAs(inputOutput, index, columnId, ctx.outerRefName(outerId), false);
             mapping.push(outerId, columnId);
         }
         Producer producer = producers.getQuiet(producerCount);
@@ -224,11 +215,7 @@ final class DecorrelationDomains implements Mutable {
             final int outerId = domainOuterIds.getQuick(i);
             final int index = producer.outerIds.indexOf(outerId, 0, producer.outerIds.size());
             final int columnId = context.newColumnId();
-            read.getOutput().add(columnId, ctx.outerRefName(outerId), producerOutput.getColumnType(index), false);
-            read.getOutput().setSymbolTableStatic(
-                    read.getOutput().getColumnCount() - 1,
-                    producerOutput.isSymbolTableStatic(index)
-            );
+            read.getOutput().addColumnAs(producerOutput, index, columnId, ctx.outerRefName(outerId), false);
             read.getTargetColumnIds().add(producerOutput.getColumnId(index));
             mapping.push(outerId, columnId);
         }

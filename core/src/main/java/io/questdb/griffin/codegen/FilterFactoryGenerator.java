@@ -402,31 +402,30 @@ final class FilterFactoryGenerator implements Mutable {
             GenerationFrame frame, BoundExpression predicate, OutputSchema input, CoveringIndexRecordCursorFactory base, Function filter,
             SqlExecutionContext executionContext, boolean isParallel, BoundExpression limitCount, boolean isPreTouched
     ) throws SqlException {
-        Function limit = null;
-        ObjList<Function> workers = null;
-        boolean isTransferred = false;
+        final int mark = frame.markResources();
+        frame.own(base);
+        frame.own(filter);
         try {
+            Function limit = null;
+            ObjList<Function> workers = null;
             IntHashSet columns = null;
             if (isParallel) {
                 if (limitCount != null) {
-                    limit = instantiateLimit(frame, limitCount, input, executionContext);
+                    limit = frame.own(instantiateLimit(frame, limitCount, input, executionContext));
                 }
                 columns = new IntHashSet();
                 collectColumnIndexes(predicate, input, columns);
-                workers = functionInstantiator.instantiateWorkers(predicate, input, base.getMetadata(), filter,
-                        executionContext.getSharedQueryWorkerCount(), executionContext);
+                workers = frame.ownList(ParallelWorkers.cloneFunction(
+                        functionInstantiator, predicate, input, base.getMetadata(), filter,
+                        ParallelWorkers.count(executionContext), executionContext
+                ));
             }
             final int limitPosition = limitCount == null ? 0 : limitCount.getPosition();
-            isTransferred = true;
+            frame.commitResources(mark);
             return generateJavaFilter(base, filter, isParallel, columns, workers,
                     limit, limitPosition, isPreTouched, executionContext);
         } catch (Throwable th) {
-            if (!isTransferred) {
-                Misc.freeObjList(workers, th);
-                Misc.free(limit, th);
-                Misc.free(filter, th);
-                Misc.free(base, th);
-            }
+            frame.releaseResources(mark, th);
             throw th;
         }
     }
@@ -516,8 +515,16 @@ final class FilterFactoryGenerator implements Mutable {
         if (frame.masterSuffixScan == null || frame.masterSuffixScan.getOutput() != input) {
             return limit;
         }
-        frame.masterSuffixRows = new MasterSuffixRows(configuration.getSqlMaxNegativeLimit());
-        return new MasterSuffixLimitFunction(limit, frame.masterSuffixRows);
+        frame.masterSuffixScan = null;
+        try {
+            final MasterSuffixRows rows = new MasterSuffixRows(configuration.getSqlMaxNegativeLimit());
+            final Function wrapped = new MasterSuffixLimitFunction(limit, rows);
+            frame.masterSuffixRows = rows;
+            return wrapped;
+        } catch (Throwable th) {
+            Misc.free(limit, th);
+            throw th;
+        }
     }
 
     /**
@@ -571,10 +578,10 @@ final class FilterFactoryGenerator implements Mutable {
             Function filter,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        if (filter.isThreadSafe()) {
+        final int workerCount = ParallelWorkers.count(executionContext);
+        if (workerCount <= 0 || filter.isThreadSafe()) {
             return null;
         }
-        final int workerCount = executionContext.getSharedQueryWorkerCount();
         final ObjList<Function> workers = new ObjList<>(workerCount);
         functionInstantiator.beginWorkerClones();
         try {
@@ -613,8 +620,8 @@ final class FilterFactoryGenerator implements Mutable {
         }
         final FunctionExpression pattern = target.getPattern();
         target.setWorkers(pattern == null
-                ? functionInstantiator.instantiateWorkers(predicate, input, leaf.getMetadata(), target.getFilter(),
-                executionContext.getSharedQueryWorkerCount(), executionContext)
+                ? ParallelWorkers.cloneFunction(functionInstantiator, predicate, input, leaf.getMetadata(), target.getFilter(),
+                ParallelWorkers.count(executionContext), executionContext)
                 : instantiatePatternWorkers(frame, pattern, target.getPatternResidual(), input, leaf.getMetadata(),
                 target.getFilter(), executionContext));
     }
@@ -662,8 +669,8 @@ final class FilterFactoryGenerator implements Mutable {
             } else {
                 limitPosition = 0;
             }
-            jit.setWorkers(functionInstantiator.instantiateWorkers(predicate, input, base.getMetadata(), filter,
-                    executionContext.getSharedQueryWorkerCount(), executionContext));
+            jit.setWorkers(ParallelWorkers.cloneFunction(functionInstantiator, predicate, input, base.getMetadata(), filter,
+                    ParallelWorkers.count(executionContext), executionContext));
             resources = jit.adopt();
         } catch (Throwable th) {
             primary = th;

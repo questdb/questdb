@@ -115,6 +115,12 @@ final class AccessPathPlanning implements Mutable {
     private final ObjList<Subquery> subqueries = new ObjList<>();
     private final IntList tableColumnIndexes;
     private final ConjunctTest unfoldedConjuncts = this::isUnfoldedConjunct;
+    private IntList countKeyCounts;
+    private IntList countKeyIds;
+    private final ExpressionVisitor keyValueCounter = this::countKeyValueConjunct;
+    private FunctionExpression foundWithin;
+    private OutputSchema withinOutput;
+    private final ExpressionVisitor withinFinder = this::findWithinConjunct;
     /**
      * The decorrelation domains with reads the walk has planned: the walk plans a domain where it first reaches the
      * domain or one of its reads, as the generator builds it there, see {@link DomainReadPlan}.
@@ -163,56 +169,10 @@ final class AccessPathPlanning implements Mutable {
         intervals.clear();
         intervals.of(ColumnType.TIMESTAMP_MICRO);
         keys.clear();
-    }
-
-    /**
-     * Adds to {@code counts}, by key, the values of each key the residual admits, as the conjuncts that compare a key
-     * to constant or bind variable values list them, and returns false when a disjunction or a test of a key against
-     * another value or by exclusion may admit any value of a key.
-     */
-    private static boolean countKeyValues(BoundExpression expression, IntList keyIds, IntList counts) {
-        if (!(expression instanceof FunctionExpression call)) {
-            return true;
-        }
-        if (call.isAnd()) {
-            return countKeyValues(call.argumentAt(0), keyIds, counts) && countKeyValues(call.argumentAt(1), keyIds, counts);
-        }
-        if (call.isOr()) {
-            return false;
-        }
-        if (call.isEquality()) {
-            for (int i = 0; i < 2; i++) {
-                final int key = keyPosition(call.argumentAt(i), keyIds);
-                if (key >= 0) {
-                    final BoundExpression value = call.argumentAt(1 - i);
-                    if (!(value instanceof ConstantExpression) && !(value instanceof BindVariableExpression)) {
-                        return false;
-                    }
-                    counts.increment(key, 1);
-                }
-            }
-            return true;
-        }
-        if (call.isMembershipTest()) {
-            final int key = keyPosition(call.argumentAt(0), keyIds);
-            if (key >= 0) {
-                for (int i = 1, n = call.getArgumentCount(); i < n; i++) {
-                    if (call.argumentAt(i) instanceof CursorExpression) {
-                        return false;
-                    }
-                }
-                counts.increment(key, call.getArgumentCount() - 1);
-            }
-            return true;
-        }
-        if (call.getComparisonOperator() == ComparisonOperator.NOT_EQUAL) {
-            return keyPosition(call.argumentAt(0), keyIds) < 0 && keyPosition(call.argumentAt(1), keyIds) < 0;
-        }
-        if (call.isNot()) {
-            return call.argumentAt(0) instanceof FunctionExpression negated && negated.isMembershipTest()
-                    && keyPosition(negated.argumentAt(0), keyIds) < 0;
-        }
-        return true;
+        countKeyCounts = null;
+        countKeyIds = null;
+        foundWithin = null;
+        withinOutput = null;
     }
 
     private static int keyPosition(BoundExpression expression, IntList keyIds) {
@@ -221,14 +181,72 @@ final class AccessPathPlanning implements Mutable {
     }
 
     /**
+     * Adds to {@link #countKeyCounts}, by key, the values of each key a conjunct admits, as comparisons of a key to
+     * constant or bind variable values list them, and stops when a disjunction or a test of a key against another
+     * value or by exclusion may admit any value of a key.
+     */
+    private TreeWalk countKeyValueConjunct(BoundExpression expression) {
+        if (!(expression instanceof FunctionExpression call)) {
+            return TreeWalk.CONTINUE;
+        }
+        if (call.isOr()) {
+            return TreeWalk.STOP;
+        }
+        if (call.isEquality()) {
+            for (int i = 0; i < 2; i++) {
+                final int key = keyPosition(call.argumentAt(i), countKeyIds);
+                if (key >= 0) {
+                    final BoundExpression value = call.argumentAt(1 - i);
+                    if (!(value instanceof ConstantExpression) && !(value instanceof BindVariableExpression)) {
+                        return TreeWalk.STOP;
+                    }
+                    countKeyCounts.increment(key, 1);
+                }
+            }
+            return TreeWalk.CONTINUE;
+        }
+        if (call.isMembershipTest()) {
+            final int key = keyPosition(call.argumentAt(0), countKeyIds);
+            if (key >= 0) {
+                for (int i = 1, n = call.getArgumentCount(); i < n; i++) {
+                    if (call.argumentAt(i) instanceof CursorExpression) {
+                        return TreeWalk.STOP;
+                    }
+                }
+                countKeyCounts.increment(key, call.getArgumentCount() - 1);
+            }
+            return TreeWalk.CONTINUE;
+        }
+        if (call.getComparisonOperator() == ComparisonOperator.NOT_EQUAL) {
+            return keyPosition(call.argumentAt(0), countKeyIds) < 0 && keyPosition(call.argumentAt(1), countKeyIds) < 0
+                    ? TreeWalk.CONTINUE : TreeWalk.STOP;
+        }
+        if (call.isNot()) {
+            return call.argumentAt(0) instanceof FunctionExpression negated && negated.isMembershipTest()
+                    && keyPosition(negated.argumentAt(0), countKeyIds) < 0
+                    ? TreeWalk.CONTINUE : TreeWalk.STOP;
+        }
+        return TreeWalk.CONTINUE;
+    }
+
+    /**
      * Records on the scan how many values of each LATEST BY key the residual admits, see
      * {@link ScanPlan#getLatestKeyValueCounts}: those the conjuncts over the key list, and {@link Integer#MAX_VALUE}
      * for a key no conjunct bounds or for every key when one conjunct may admit any value.
      */
-    private static void recordKeyValueCounts(ScanPlan scan, BoundExpression residual, IntList keyIds) {
+    private void recordKeyValueCounts(ScanPlan scan, BoundExpression residual, IntList keyIds) {
         final IntList counts = scan.getLatestKeyValueCounts();
         counts.setAll(keyIds.size(), 0);
-        if (!countKeyValues(residual, keyIds, counts)) {
+        countKeyIds = keyIds;
+        countKeyCounts = counts;
+        final boolean isBounded;
+        try {
+            isBounded = LogicalPlans.walkConjuncts(residual, keyValueCounter);
+        } finally {
+            countKeyIds = null;
+            countKeyCounts = null;
+        }
+        if (!isBounded) {
             counts.setAll(keyIds.size(), Integer.MAX_VALUE);
         }
         for (int i = 0, n = counts.size(); i < n; i++) {
@@ -274,18 +292,30 @@ final class AccessPathPlanning implements Mutable {
      * The first top-level within() conjunct whose GeoHash prefixes are all constants the column takes, or null.
      */
     private FunctionExpression collectWithin(BoundExpression predicate, OutputSchema output) {
-        if (!(predicate instanceof FunctionExpression call)) {
+        if (predicate == null) {
             return null;
         }
-        if (call.isAnd()) {
-            final FunctionExpression left = collectWithin(call.argumentAt(0), output);
-            return left != null ? left : collectWithin(call.argumentAt(1), output);
+        withinOutput = output;
+        foundWithin = null;
+        try {
+            LogicalPlans.walkConjuncts(predicate, withinFinder);
+            return foundWithin;
+        } finally {
+            withinOutput = null;
+            foundWithin = null;
         }
-        if (call.getPatternMatch() != FunctionFactory.PatternMatch.GEOHASH_PREFIX || !(call.argumentAt(0) instanceof ColumnExpression column)
-                || output.getColumnIndexById(column.getColumnId()) < 0) {
-            return null;
+    }
+
+    private TreeWalk findWithinConjunct(BoundExpression predicate) {
+        if (predicate instanceof FunctionExpression call
+                && call.getPatternMatch() == FunctionFactory.PatternMatch.GEOHASH_PREFIX
+                && call.argumentAt(0) instanceof ColumnExpression column
+                && withinOutput.getColumnIndexById(column.getColumnId()) >= 0
+                && PlanToFactoryRules.hasConstantWithinPrefixes(call)) {
+            foundWithin = call;
+            return TreeWalk.STOP;
         }
-        return PlanToFactoryRules.hasConstantWithinPrefixes(call) ? call : null;
+        return TreeWalk.CONTINUE;
     }
 
     private TreeWalk findCursor(BoundExpression expression) {
@@ -834,7 +864,7 @@ final class AccessPathPlanning implements Mutable {
     }
 
     private void walkAggregate(AggregatePlan aggregate, boolean isTimestampRequired) throws SqlException {
-        if (PlanToFactoryRules.aggregateFactory(aggregate) == PlanToFactoryRules.AggregateFactory.HORIZON) {
+        if (PlanToFactoryRules.horizonRead(aggregate) != null) {
             final HorizonJoinPlan horizon = (HorizonJoinPlan) aggregate.getChild();
             final boolean isHorizonTimestampRequired = operatorPlanning.requiresInputTimestamp(aggregate, 0, isTimestampRequired);
             walkHorizon(horizon, isHorizonTimestampRequired);
