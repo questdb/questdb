@@ -37,6 +37,7 @@ import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.idx.PostingIndexUtils;
+import io.questdb.cairo.idx.PostingIndexWriter;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
 import io.questdb.cutlass.auth.AuthUtils;
 import io.questdb.cutlass.http.BrowserAllowedOrigins;
@@ -544,6 +545,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final boolean posthogEnabled;
     private final int postingIndexAdaptiveDeltaAtOrAbove;
     private final boolean postingIndexAutoIncludeTimestamp;
+    private final int postingIndexDirectKeyFloor;
     private final byte postingIndexRowIdEncoding;
     private final long postingIndexerSpillBytesMax;
     private final int postingSealGenThreshold;
@@ -1981,6 +1983,7 @@ public class PropServerConfiguration implements ServerConfiguration {
                 default -> PostingIndexUtils.ENCODING_ADAPTIVE;
             };
             this.postingIndexAdaptiveDeltaAtOrAbove = getInt(properties, env, PropertyKey.CAIRO_POSTING_INDEX_ADAPTIVE_DELTA_AT_OR_ABOVE, 2000);
+            this.postingIndexDirectKeyFloor = getInt(properties, env, PropertyKey.DEBUG_CAIRO_POSTING_INDEX_DIRECT_KEY_FLOOR, PostingIndexWriter.DIRECT_KEY_FLOOR);
             this.postingIndexerSpillBytesMax = getLongSize(properties, env, PropertyKey.CAIRO_POSTING_INDEX_INDEXER_SPILL_BYTES_MAX, 256L << 20);
             this.postingSealGenThreshold = getInt(properties, env, PropertyKey.CAIRO_POSTING_SEAL_GEN_THRESHOLD, 16);
             this.postingSealPurgeOutboxMax = getInt(properties, env, PropertyKey.CAIRO_POSTING_SEAL_PURGE_OUTBOX_MAX, 8192);
@@ -2144,7 +2147,7 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.o3PartitionClusterBinWidth = Math.max(1, getMicros(properties, env, PropertyKey.CAIRO_O3_PARTITION_CLUSTER_BIN_WIDTH, Micros.MINUTE_MICROS));
             this.o3PartitionClusterMaxBins = Math.max(1, Math.min(1 << 20, getInt(properties, env, PropertyKey.CAIRO_O3_PARTITION_CLUSTER_MAX_BINS, 4096)));
             this.o3PartitionPreSplitMinPieceMultiple = Math.max(1, getInt(properties, env, PropertyKey.CAIRO_O3_PARTITION_PRESPLIT_MIN_PIECE_MULTIPLE, 2));
-            this.o3PartitionMergeAppendEnabled = getBoolean(properties, env, PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, false);
+            this.o3PartitionMergeAppendEnabled = getBoolean(properties, env, PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, true);
             this.o3PartitionMergeAppendFrameCacheSize = Math.max(0, getInt(properties, env, PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_FRAME_CACHE_SIZE, 2));
             this.partitionCompactionDeadRowsRatio = getDouble(properties, env, PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_ROWS_RATIO, "1.0");
             // Defaults below the waste ratio, so lowering dead.rows.ratio on its own never leaves an invalid pair.
@@ -5732,6 +5735,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public int getPostingIndexAdaptiveDeltaAtOrAbove() {
             return postingIndexAdaptiveDeltaAtOrAbove;
+        }
+
+        @Override
+        public int getPostingIndexDirectKeyFloor() {
+            return postingIndexDirectKeyFloor;
         }
 
         @Override

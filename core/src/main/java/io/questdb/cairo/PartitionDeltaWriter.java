@@ -51,9 +51,18 @@ public interface PartitionDeltaWriter extends QuietCloseable {
     }
 
     /**
-     * Creates or opens the complete catalog before the table commits has_delta.
+     * Builds the complete catalog before the table commits has_delta, discarding whatever an earlier setup left in
+     * the partition.
      */
     void initialize(TableWriter writer, int partitionIndex);
+
+    /**
+     * Proves that no Run visible at the locked writer's sequence transaction uses this stable
+     * column ID as a key. False (including unavailable metadata) retains the native-base files.
+     */
+    default boolean isColumnPurgeSafe(TableWriter writer, int partitionIndex, int stableColumnId) {
+        return false;
+    }
 
     /**
      * Returns whether WAL apply may start the next transaction that can write Delta state.
@@ -85,6 +94,18 @@ public interface PartitionDeltaWriter extends QuietCloseable {
      *                   only accessed during this call
      */
     void readTimestampBounds(TableWriter writer, int partitionIndex, long boundsAddr);
+
+    /**
+     * Gives the partition catalog's index on {@code columnIndex} the covers table metadata now lists, after a
+     * covered column was dropped at {@code seqTxn}. Readers at earlier transactions keep the previous covers.
+     */
+    default void replaceIndexCovers(
+            TableWriter writer,
+            int partitionIndex,
+            int columnIndex,
+            long seqTxn
+    ) {
+    }
 
     /**
      * Finishes pending initialization and rolls back rows. Returns whether a catalog exists.

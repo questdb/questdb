@@ -304,6 +304,7 @@ public class MutableModelsTest {
         model.setExpiryWindowBarrier(true);
         model.setExpiryViewNameExpr(newExpressionNode());
         model.getExpiryWindowPartitionBy().add(newExpressionNode());
+        model.setWrittenInView(true);
         // Setup HorizonJoinContext
         HorizonJoinContext hjc = model.getHorizonJoinContext();
         hjc.setMode(HorizonJoinContext.MODE_RANGE);

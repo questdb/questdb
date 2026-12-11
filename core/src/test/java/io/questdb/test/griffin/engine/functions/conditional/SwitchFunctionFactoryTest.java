@@ -1161,6 +1161,30 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDuplicateNullKeyCharSequenceOperand() throws Exception {
+        // A second WHEN NULL could never match, just as a repeated non-NULL key could not. The THEN
+        // values own native memory, so the leak check catches a value the error path drops.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tanc (s STRING, v VARCHAR, sym SYMBOL, j VARCHAR)");
+            execute("""
+                    INSERT INTO tanc VALUES (NULL, NULL, NULL, '{"a":"A","b":"B"}')
+                    """);
+            // s::symbol has no static symbol table, so it takes the CharSequence-keyed path
+            for (String operand : new String[]{"s", "v", "sym", "s::symbol"}) {
+                final String sql = "SELECT CASE " + operand
+                        + " WHEN NULL THEN json_extract(j, '$.a')"
+                        + " WHEN NULL THEN json_extract(j, '$.b') END FROM tanc";
+                assertQuery(sql).noLeakCheck().fails(sql.lastIndexOf("NULL"), "duplicate branch");
+            }
+            // the parser turns this searched CASE into the same switch()
+            final String searched = "SELECT CASE"
+                    + " WHEN s IS NULL THEN json_extract(j, '$.a')"
+                    + " WHEN s IS NULL THEN json_extract(j, '$.b') END FROM tanc";
+            assertQuery(searched).noLeakCheck().fails(searched.lastIndexOf("NULL"), "duplicate branch");
+        });
+    }
+
+    @Test
     public void testFloat() throws Exception {
         assertQuery("""
                 select\s

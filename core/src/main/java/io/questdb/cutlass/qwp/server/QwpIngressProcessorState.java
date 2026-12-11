@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CommitFailedException;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.wal.DurabilityTier;
 import io.questdb.cairo.wal.DurableAckRegistry;
@@ -395,7 +396,8 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         this.maxResponseErrorMessageLength = Math.max(0, (int) ((maxResponseContentLength - 100) / 1.5));
         try {
             this.streamingDecoder = new QwpStreamingDecoder(
-                    configuration.getQwpMaxRowsPerTable()
+                    configuration.getQwpMaxRowsPerTable(),
+                    TableUtils.effectiveMaxFileNameLength(engine.getConfiguration().getMaxFileNameLength())
             );
             this.walAppender = new QwpWalAppender(
                     configuration.autoCreateNewColumns(),
@@ -2437,14 +2439,14 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             if (e.getErrorCode() != QwpParseException.ErrorCode.DELTA_DICT_GAP) {
                 streamingDecoder.releaseCachedResources();
             }
-            LOG.error().$('[').$(fd).$("] QWP v1 parse error: ").$(e.getFlyweightMessage()).$();
+            LOG.error().$('[').$(fd).$("] QWP v1 parse error: ").$safe(e.getFlyweightMessage()).$();
             reject(statusForParseError(e.getErrorCode()), e.getFlyweightMessage(), fd);
         } else if (th instanceof CommitFailedException e) {
             LOG.error().$('[').$(fd).$("] commit failed: ").$(e.getMessage()).$();
             tudCache.setDistressed();
             rejectCommitError(e.getReason());
         } else if (th instanceof CairoException e) {
-            LOG.error().$('[').$(fd).$("] cairo error: ").$(e.getFlyweightMessage()).$();
+            LOG.error().$('[').$(fd).$("] cairo error: ").$safe(e.getFlyweightMessage()).$();
             rejectCairoError(e);
         } else {
             LOG.critical().$('[').$(fd).$("] unexpected error: ").$(th).$();

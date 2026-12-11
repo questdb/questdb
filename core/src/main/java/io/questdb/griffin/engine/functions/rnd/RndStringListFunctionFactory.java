@@ -36,6 +36,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.StrFunction;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.Transient;
@@ -61,6 +62,7 @@ public class RndStringListFunctionFactory implements FunctionFactory {
 
         final ObjList<String> symbols = new ObjList<>(args.size());
         copyConstants(args, argPositions, symbols);
+        Misc.freeObjList(args);
         return new Func(symbols);
     }
 

@@ -35,6 +35,7 @@ import io.questdb.cairo.lv.LiveViewCheckpointRoot;
 import io.questdb.cairo.lv.LiveViewCheckpointSuperblock;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineReader;
 import io.questdb.cairo.lv.LiveViewCheckpointWindowRoot;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.wal.WalPurgeJob;
@@ -46,7 +47,6 @@ import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.std.TestFilesFacadeImpl;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
@@ -113,10 +113,6 @@ public class LiveViewCheckpointForwardCompatTest extends AbstractLiveViewCheckpo
     // A plausible top-level file a future release adds beside _timeline, the way this branch
     // added _retirements.
     private static final String FUTURE_TOP_LEVEL_ARTEFACT = "_lineage";
-    // What the restore logs when it leaves a fallback to the rebuild rather than heal the roots it
-    // stepped over.
-    private static final String HEAL_DECLINED =
-            "live view checkpoint heal declined, a boundary's timestamp group grew after its seal";
     // What the restore logs when the base rows the heal folded are not the rows the view's output
     // holds over the same interval.
     private static final String HEAL_DECLINED_ROWS =
@@ -148,11 +144,11 @@ public class LiveViewCheckpointForwardCompatTest extends AbstractLiveViewCheckpo
     // Three gates can produce the same outcome here - a valid view holding correct rows - and
     // the state a case can read afterwards does not say which one fired. The log does, so every
     // case names its own gate rather than settling for the shared ending.
-    private static final LogCapture capture = new LogCapture();
+    private static final LiveViewEventRecorder events = new LiveViewEventRecorder();
 
     @After
     public void resetClock() {
-        capture.stop();
+        events.stop();
         setCurrentMicros(-1);
     }
 
@@ -162,7 +158,7 @@ public class LiveViewCheckpointForwardCompatTest extends AbstractLiveViewCheckpo
         // head-only case to have a predecessor to fall back to.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
         setCurrentMicros(0);
-        capture.start();
+        events.start();
     }
 
     @Test
@@ -194,9 +190,8 @@ public class LiveViewCheckpointForwardCompatTest extends AbstractLiveViewCheckpo
 
             // The fallback gate, not the rebuild one: the restore walked past the head it could
             // not read and landed on the newest boundary it could.
-            capture.drain();
-            capture.assertLogged("live view checkpoint restore fell back past corrupt roots, reconstructing");
-            capture.assertNotLogged("live view restart rebuilding from applied base");
+            events.assertLogged(LiveViewEvent.CORRUPT_ROOTS_RESTORE_FALLBACK);
+            events.assertNotLogged(LiveViewEvent.RESTART_REBUILD);
 
             final LiveViewInstance instance = instance("lv");
             Assert.assertFalse("a newer head must not invalidate the view", instance.isInvalid());
@@ -238,10 +233,9 @@ public class LiveViewCheckpointForwardCompatTest extends AbstractLiveViewCheckpo
             drainWalQueue();
             rollBackTheHead();
 
-            capture.drain();
-            capture.assertLogged("reconstructed corrupt live view checkpoint roots");
-            capture.assertNotLogged(HEAL_DECLINED_ROWS);
-            capture.assertNotLogged("live view rebuild from the applied base refused");
+            events.assertLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCTED);
+            events.assertNotLogged(LiveViewEvent.HEAL_DECLINED_ROWS_ON_FRONTIER, LiveViewEvent.HEAL_DECLINED_ROWS, LiveViewEvent.HEAL_DECLINED_ROWS_ON_TIMESTAMP);
+            events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
             assertRestoredFromTimeline("lv");
             Assert.assertFalse("the heal must not leave the view blocked", instance("lv").isCheckpointRecoveryBlocked());
             Assert.assertTrue("the drain must repair the late row's commit", repairedRows() > 0);
@@ -286,11 +280,10 @@ public class LiveViewCheckpointForwardCompatTest extends AbstractLiveViewCheckpo
             seedFiveBoundaries(null, 30, "acct-1");
             rollBackTheHead();
 
-            capture.drain();
-            capture.assertLogged("live view checkpoint restore fell back past corrupt roots, reconstructing");
-            capture.assertLogged("reconstructed corrupt live view checkpoint roots");
-            capture.assertNotLogged(HEAL_DECLINED);
-            capture.assertNotLogged("live view checkpoint timeline rebuild does not match durable materialization");
+            events.assertLogged(LiveViewEvent.CORRUPT_ROOTS_RESTORE_FALLBACK);
+            events.assertLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCTED);
+            events.assertNotLogged(LiveViewEvent.HEAL_DECLINED_GROUP_GREW);
+            events.assertNotLogged(LiveViewRefreshJob.RESTORE_MISMATCH_MESSAGE);
             assertRestoredFromTimeline("lv");
             assertNoRefreshFaults("lv");
             Assert.assertEquals(
@@ -340,10 +333,9 @@ public class LiveViewCheckpointForwardCompatTest extends AbstractLiveViewCheckpo
                     2026-01-01T09:00:40.000000Z\tacct-2\t1042.0\t3
                     """);
             assertViewMatchesRecompute();
-            capture.drain();
-            capture.assertLogged("live view checkpoint restore fell back past corrupt roots, reconstructing");
-            capture.assertLogged(HEAL_DECLINED_ROWS);
-            capture.assertNotLogged("reconstructed corrupt live view checkpoint roots");
+            events.assertLogged(LiveViewEvent.CORRUPT_ROOTS_RESTORE_FALLBACK);
+            events.assertLogged(HEAL_DECLINED_ROWS);
+            events.assertNotLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCTED);
             assertRebuiltFromAppliedBase("lv");
             assertNoRefreshFaults("lv");
         });
@@ -359,11 +351,10 @@ public class LiveViewCheckpointForwardCompatTest extends AbstractLiveViewCheckpo
             seedFiveBoundaries(null, 40, "acct-2");
             rollBackTheHead();
 
-            capture.drain();
-            capture.assertLogged("live view checkpoint restore fell back past corrupt roots, reconstructing");
-            capture.assertLogged("reconstructed corrupt live view checkpoint roots");
-            capture.assertNotLogged(HEAL_DECLINED);
-            capture.assertNotLogged("live view checkpoint timeline rebuild does not match durable materialization");
+            events.assertLogged(LiveViewEvent.CORRUPT_ROOTS_RESTORE_FALLBACK);
+            events.assertLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCTED);
+            events.assertNotLogged(LiveViewEvent.HEAL_DECLINED_GROUP_GREW);
+            events.assertNotLogged(LiveViewRefreshJob.RESTORE_MISMATCH_MESSAGE);
             assertRestoredFromTimeline("lv");
             Assert.assertFalse(instance("lv").isInvalid());
             assertNoRefreshFaults("lv");
@@ -425,10 +416,9 @@ public class LiveViewCheckpointForwardCompatTest extends AbstractLiveViewCheckpo
             assertViewRows(viewRows);
             rollBackTheHead();
 
-            capture.drain();
-            capture.assertLogged("reconstructed corrupt live view checkpoint roots");
-            capture.assertNotLogged(HEAL_DECLINED);
-            capture.assertNotLogged("live view rebuild from the applied base refused");
+            events.assertLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCTED);
+            events.assertNotLogged(LiveViewEvent.HEAL_DECLINED_GROUP_GREW);
+            events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
             assertRestoredFromTimeline("lv");
             Assert.assertFalse("the heal must not leave the view blocked", instance("lv").isCheckpointRecoveryBlocked());
             assertNoRefreshFaults("lv");
@@ -465,10 +455,9 @@ public class LiveViewCheckpointForwardCompatTest extends AbstractLiveViewCheckpo
             drainWalQueue();
             rollBackTheHead();
 
-            capture.drain();
-            capture.assertLogged("reconstructed corrupt live view checkpoint roots");
-            capture.assertNotLogged(HEAL_DECLINED);
-            capture.assertNotLogged(HEAL_DECLINED_ROWS);
+            events.assertLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCTED);
+            events.assertNotLogged(LiveViewEvent.HEAL_DECLINED_GROUP_GREW);
+            events.assertNotLogged(LiveViewEvent.HEAL_DECLINED_ROWS_ON_FRONTIER, LiveViewEvent.HEAL_DECLINED_ROWS, LiveViewEvent.HEAL_DECLINED_ROWS_ON_TIMESTAMP);
             assertRestoredFromTimeline("lv");
             Assert.assertFalse("the heal must not leave the view blocked", instance("lv").isCheckpointRecoveryBlocked());
             Assert.assertTrue("the drain must repair the late row's commit", repairedRows() > 0);
@@ -516,10 +505,9 @@ public class LiveViewCheckpointForwardCompatTest extends AbstractLiveViewCheckpo
             // The heal folds the head from the base table, tie included, and then seals the
             // frontier above it at the view's applied base seqTxn. The restore lands on that root
             // and replays nothing, so no row above the head is lost and the tie is not folded twice.
-            capture.drain();
-            capture.assertLogged("live view checkpoint restore fell back past corrupt roots, reconstructing");
-            capture.assertLogged("reconstructed corrupt live view checkpoint roots");
-            capture.assertNotLogged(HEAL_DECLINED);
+            events.assertLogged(LiveViewEvent.CORRUPT_ROOTS_RESTORE_FALLBACK);
+            events.assertLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCTED);
+            events.assertNotLogged(LiveViewEvent.HEAL_DECLINED_GROUP_GREW);
             assertRestoredFromTimeline("lv");
             assertNoRefreshFaults("lv");
             Assert.assertEquals(
@@ -568,14 +556,13 @@ public class LiveViewCheckpointForwardCompatTest extends AbstractLiveViewCheckpo
                 TestUtils.copyDirectory(crashImage, checkpoints, engine.getConfiguration().getMkDirMode());
                 Assert.assertTrue(ff.rmdir(crashImage));
             }
-            capture.start();
+            events.start();
             restart();
 
-            capture.drain();
             // The splice healed the ceiling, so nothing reads as corrupt any more: the restore's
             // own row count is what refuses the generation.
-            capture.assertNotLogged("live view checkpoint restore fell back past corrupt roots");
-            capture.assertLogged("live view checkpoint timeline rebuild does not match durable materialization");
+            events.assertNotLogged(LiveViewEvent.CORRUPT_ROOTS_RESTORE_FALLBACK);
+            events.assertLogged(LiveViewRefreshJob.RESTORE_MISMATCH_MESSAGE);
             assertRebuiltFromAppliedBase("lv");
             assertLiveViewsReportsNoRecovery();
             assertNoRefreshFaults("lv");
@@ -603,12 +590,11 @@ public class LiveViewCheckpointForwardCompatTest extends AbstractLiveViewCheckpo
             Assert.assertEquals("the splice re-versions the ceiling in place", BOUNDARIES, countSealedBoundaries("lv"));
 
             shutdown();
-            capture.start();
+            events.start();
             restart();
 
-            capture.drain();
-            capture.assertNotLogged("live view checkpoint restore fell back past corrupt roots");
-            capture.assertLogged("live view checkpoint timeline rebuild does not match durable materialization");
+            events.assertNotLogged(LiveViewEvent.CORRUPT_ROOTS_RESTORE_FALLBACK);
+            events.assertLogged(LiveViewRefreshJob.RESTORE_MISMATCH_MESSAGE);
             assertHealFallbackRefused();
         });
     }
@@ -694,8 +680,7 @@ public class LiveViewCheckpointForwardCompatTest extends AbstractLiveViewCheckpo
             setSuperblockFormatVersion(checkpointsRoot, LiveViewCheckpointSuperblock.SLOT_FORMAT_VERSION);
             restart();
             Assert.assertFalse(instance("lv").isCheckpointRecoveryBlocked());
-            capture.drain();
-            capture.assertLogged("live view re-derived from the applied base after base WAL loss");
+            events.assertLogged("live view re-derived from the applied base after base WAL loss");
 
             // The rows are right here only because this base still holds every row the view was
             // built from. A base that had since lost history to TTL, DROP/DETACH PARTITION or
@@ -759,10 +744,9 @@ public class LiveViewCheckpointForwardCompatTest extends AbstractLiveViewCheckpo
             // itself, and this build cannot show that replaying today's surviving base rows
             // reproduces the output those roots stand for - TTL, DROP PARTITION and TRUNCATE
             // all take source rows a live view keeps its own output for.
-            capture.drain();
-            capture.assertLogged("live view checkpoint timeline declares an unsupported format version");
-            capture.assertNotLogged("live view checkpoint timeline carries a foreign layout version");
-            capture.assertNotLogged("live view restart rebuilding from applied base");
+            events.assertLogged("live view checkpoint timeline declares an unsupported format version");
+            events.assertNotLogged(LiveViewEvent.TIMELINE_FOREIGN_LAYOUT_VERSION);
+            events.assertNotLogged(LiveViewEvent.RESTART_REBUILD);
 
             final LiveViewInstance instance = instance("lv");
             Assert.assertTrue(instance.isCheckpointRecoveryBlocked());
@@ -886,10 +870,7 @@ public class LiveViewCheckpointForwardCompatTest extends AbstractLiveViewCheckpo
             );
 
             restart();
-            capture.drain();
-            capture.assertLogged(
-                    "live view checkpoint directory holds an entry outside the current layout"
-            );
+            events.assertLogged(LiveViewEvent.CHECKPOINT_DIRECTORY_FOREIGN_ENTRY);
             assertRebuiltFromTheBase();
             Assert.assertFalse(
                     "the reset must remove the whole directory, not recover the half it can read",
@@ -914,8 +895,7 @@ public class LiveViewCheckpointForwardCompatTest extends AbstractLiveViewCheckpo
             Assert.assertTrue("cannot create the staged work set", staged.createNewFile());
 
             restart();
-            capture.drain();
-            capture.assertNotLogged("live view checkpoint directory holds an entry outside the current layout");
+            events.assertNotLogged(LiveViewEvent.CHECKPOINT_DIRECTORY_FOREIGN_ENTRY);
             assertRestoredFromTimeline("lv");
             assertLiveViewsReportsNoRecovery();
             Assert.assertEquals("the restore must keep every boundary", BOUNDARIES, countSealedBoundaries("lv"));
@@ -956,11 +936,10 @@ public class LiveViewCheckpointForwardCompatTest extends AbstractLiveViewCheckpo
             commitAndRefresh("('" + timestamp(50) + "', 'acct-1', 100.0)");
             assertViewRows(viewRows);
             Assert.assertTrue(instance("lv").isCheckpointRecoveryBlocked());
-            capture.drain();
-            capture.assertLogged("live view checkpoint restore fell back past corrupt roots, reconstructing");
-            capture.assertLogged(HEAL_DECLINED_ROWS + " [view=lv, lowTsExclusive=2026-01-01T09:00:30.000000Z, "
+            events.assertLogged(LiveViewEvent.CORRUPT_ROOTS_RESTORE_FALLBACK);
+            events.assertLogged(LiveViewEvent.HEAL_DECLINED_ROWS, HEAL_DECLINED_ROWS + " [view=lv, lowTsExclusive=2026-01-01T09:00:30.000000Z, "
                     + "highTsInclusive=2026-01-01T09:00:40.000000Z, durableRows=1, baseRows=0]");
-            capture.assertNotLogged("reconstructed corrupt live view checkpoint roots");
+            events.assertNotLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCTED);
 
             // A declined heal leaves the timeline as the build that sealed it left it, so that
             // build comes back on the head it sealed, and the row above it reads 663.0 over five.
@@ -1006,11 +985,10 @@ public class LiveViewCheckpointForwardCompatTest extends AbstractLiveViewCheckpo
             // 1034.0 over three at 09:00:10.
             assertViewRows(viewRows);
             Assert.assertTrue(instance("lv").isCheckpointRecoveryBlocked());
-            capture.drain();
-            capture.assertLogged("live view checkpoint restore fell back past corrupt roots, reconstructing");
-            capture.assertLogged(HEAL_DECLINED_ROWS + " [view=lv, lowTsExclusive=2026-01-01T08:59:50.000000Z, "
+            events.assertLogged(LiveViewEvent.CORRUPT_ROOTS_RESTORE_FALLBACK);
+            events.assertLogged(LiveViewEvent.HEAL_DECLINED_ROWS, HEAL_DECLINED_ROWS + " [view=lv, lowTsExclusive=2026-01-01T08:59:50.000000Z, "
                     + "highTsInclusive=2026-01-01T09:00:00.000000Z, durableRows=2, baseRows=1]");
-            capture.assertNotLogged("reconstructed corrupt live view checkpoint roots");
+            events.assertNotLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCTED);
 
             // The build that sealed both heads comes back on them, and its repair of the late row
             // resumes from the lower head it sealed, which holds 08:59:55's row.
@@ -1120,11 +1098,10 @@ public class LiveViewCheckpointForwardCompatTest extends AbstractLiveViewCheckpo
         Files.write(timeline.toPath(), bytes);
 
         restart();
-        capture.drain();
-        capture.assertNotLogged("live view checkpoint timeline declares an unsupported format version");
-        capture.assertNotLogged("live view checkpoint timeline carries a foreign layout version");
-        capture.assertNotLogged("live view checkpoint directory was written by another format");
-        capture.assertNotLogged("live view restart rebuilding from applied base");
+        events.assertNotLogged(LiveViewEvent.TIMELINE_UNSUPPORTED_FORMAT, LiveViewEvent.STARTUP_TIMELINE_UNSUPPORTED_FORMAT);
+        events.assertNotLogged(LiveViewEvent.TIMELINE_FOREIGN_LAYOUT_VERSION);
+        events.assertNotLogged(LiveViewEvent.STARTUP_CHECKPOINT_DIRECTORY_FOREIGN_FORMAT);
+        events.assertNotLogged(LiveViewEvent.RESTART_REBUILD);
 
         final LiveViewInstance instance = instance("lv");
         Assert.assertFalse(instance.isCheckpointRecoveryBlocked());
@@ -1249,11 +1226,10 @@ public class LiveViewCheckpointForwardCompatTest extends AbstractLiveViewCheckpo
      * "this directory is newer than me", over bytes whose every checksum agrees.
      */
     private void assertTheDecoderGateRefused(String refusal) {
-        capture.drain();
-        capture.assertNotLogged("live view checkpoint timeline carries a foreign layout version");
-        capture.assertNotLogged("live view checkpoint directory holds an entry outside the current layout");
-        capture.assertLogged("could not restore live view from checkpoint timeline, rebuilding derived state");
-        capture.assertLogged("newestRefusal=live view checkpoint " + refusal);
+        events.assertNotLogged(LiveViewEvent.TIMELINE_FOREIGN_LAYOUT_VERSION);
+        events.assertNotLogged(LiveViewEvent.CHECKPOINT_DIRECTORY_FOREIGN_ENTRY);
+        events.assertLogged(LiveViewEvent.TIMELINE_RESTORE_FAILED);
+        events.assertLogged("newestRefusal=live view checkpoint " + refusal);
     }
 
     /**
@@ -1366,10 +1342,9 @@ public class LiveViewCheckpointForwardCompatTest extends AbstractLiveViewCheckpo
         drainWalQueue();
         rollBackTheNewestHeads(2);
 
-        capture.drain();
-        capture.assertLogged("reconstructed corrupt live view checkpoint roots [view=lv, "
+        events.assertLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCTED, "[view=lv, "
                 + "predecessorMaxTs=2026-01-01T09:00:20.000000Z, corruptCeilingMaxTs=2026-01-01T09:00:40.000000Z, roots=2");
-        capture.assertNotLogged(HEAL_DECLINED_ROWS);
+        events.assertNotLogged(LiveViewEvent.HEAL_DECLINED_ROWS_ON_FRONTIER, LiveViewEvent.HEAL_DECLINED_ROWS, LiveViewEvent.HEAL_DECLINED_ROWS_ON_TIMESTAMP);
         assertRestoredFromTimeline("lv");
         Assert.assertFalse("the heal must not leave the view blocked", instance("lv").isCheckpointRecoveryBlocked());
         Assert.assertTrue("the drain must repair the late row's commit", repairedRows() > 0);
@@ -1568,10 +1543,9 @@ public class LiveViewCheckpointForwardCompatTest extends AbstractLiveViewCheckpo
         fault.arm(onFault);
         rollBackTheHead();
         Assert.assertTrue("the heal's frontier seal must have been failed", fault.hasFired());
-        capture.drain();
-        capture.assertLogged("live view checkpoint restore fell back past corrupt roots, reconstructing");
-        capture.assertLogged("could not reconstruct corrupt live view checkpoint roots [view=lv");
-        capture.assertNotLogged("reconstructed corrupt live view checkpoint roots");
+        events.assertLogged(LiveViewEvent.CORRUPT_ROOTS_RESTORE_FALLBACK);
+        events.assertLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCT_FAILED, "[view=lv");
+        events.assertNotLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCTED);
     }
 
     private File metaSegmentFile(File checkpointsRoot, long segmentId) {

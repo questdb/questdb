@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cutlass.http.processors.LineHttpProcessorConfiguration;
 import io.questdb.cutlass.line.tcp.DefaultColumnTypes;
@@ -169,7 +170,10 @@ public class QwpUdpReceiver extends SynchronizedJob implements Closeable {
             );
 
             this.messageHeader = new QwpMessageHeader();
-            this.messageCursor = new QwpMessageCursor(configuration.getMaxRowsPerTable());
+            this.messageCursor = new QwpMessageCursor(
+                    configuration.getMaxRowsPerTable(),
+                    TableUtils.effectiveMaxFileNameLength(engine.getConfiguration().getMaxFileNameLength())
+            );
             // Each table keeps its schema parse on its cache entry, bounded like the
             // tables this receiver holds open.
             this.messageCursor.setSchemaCache(tudCache);
@@ -446,11 +450,11 @@ public class QwpUdpReceiver extends SynchronizedJob implements Closeable {
                     // separately from parse errors.
                     droppedStaleTableCount++;
                     LOG.error().$("dropping datagram, table update details unavailable: ")
-                            .$(e.getFlyweightMessage()).$();
+                            .$safe(e.getFlyweightMessage()).$();
                     return datagramState | DATAGRAM_DROPPED;
                 }
                 if (tud == null) {
-                    LOG.error().$("failed to get table update details for: ").$(tableBlock.getTableName()).$();
+                    LOG.error().$("failed to get table update details for: ").$safe(tableBlock.getTableNameUtf8()).$();
                     continue;
                 }
                 final boolean hadUncommittedRows = !tud.isFirstRow();
@@ -466,7 +470,7 @@ public class QwpUdpReceiver extends SynchronizedJob implements Closeable {
             }
         } catch (Throwable t) {
             droppedParseErrorCount++;
-            LOG.error().$("datagram processing error: ").$(t.getMessage()).$();
+            LOG.error().$("datagram processing error: ").$safe(t.getMessage()).$();
             // Keep the bits earlier table blocks accumulated: their appended
             // rows stay buffered and must still count toward the forced-commit
             // threshold.

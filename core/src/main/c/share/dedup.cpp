@@ -151,6 +151,113 @@ int64_t merge_dedup_long_index_int_keys(
     return dest - dest_index;
 }
 
+// Same contract as merge_dedup_long_index_int_keys, when existing partition rows within each
+// timestamp are already in dedup key order (O3 rows are already in key order with unique keys per
+// timestamp). Merges each tied timestamp group with a two-pointer scan so the output is in key
+// order by construction without binary search, bit vectors, or a second sort pass.
+template<typename LambdaDiff>
+int64_t merge_dedup_long_index_int_keys_key_ordered(
+        const uint64_t *src,
+        int64_t src_lo,
+        const int64_t src_hi_incl,
+        const index_t *index,
+        int64_t index_lo,
+        const int64_t index_hi_incl,
+        index_t *dest_index,
+        const LambdaDiff compare,
+        const bool skip_mode
+) {
+    int64_t &src_pos = src_lo;
+    int64_t &index_pos = index_lo;
+    index_t *dest = dest_index;
+
+    while (src_pos <= src_hi_incl && index_pos <= index_hi_incl) {
+        // Perform normal merge until the timestamp matches.
+        if (src[src_pos] < index[index_pos].ts) {
+            (*dest).ts = src[src_pos];
+            // The first bit is used by merge procedures to know where to take the value from. 1 indicates column, 0 O3 data
+            (*dest).i = src_pos | (1ull << 63);
+            dest++;
+            src_pos++;
+        } else if (src[src_pos] > index[index_pos].ts) {
+            *dest++ = index[index_pos];
+            index_pos++;
+        } else {
+            // index_ts == src_ts
+            const uint64_t conflict_ts = src[src_pos];
+            while (src_pos <= src_hi_incl && src[src_pos] == conflict_ts
+                   && index_pos <= index_hi_incl && index[index_pos].ts == conflict_ts) {
+                const int diff = compare(src_pos, index[index_pos].i);
+                if (diff < 0) {
+                    (*dest).ts = conflict_ts;
+                    (*dest).i = src_pos | (1ull << 63);
+                    ++dest;
+                    ++src_pos;
+                } else if (diff > 0) {
+                    *dest++ = index[index_pos];
+                    ++index_pos;
+                } else {
+                    // src key == o3 key: consume O3 row (replace src in UPSERT, keep src in SKIP).
+                    // Advance across any run of equal src keys so every matching src row behaves
+                    // the same way as the binary-search merge.
+                    const index_t matched_o3 = index[index_pos];
+                    ++index_pos;
+                    do {
+                        (*dest).ts = conflict_ts;
+                        (*dest).i = skip_mode ? (src_pos | (1ull << 63)) : matched_o3.i;
+                        ++dest;
+                        ++src_pos;
+                    } while (src_pos <= src_hi_incl && src[src_pos] == conflict_ts
+                             && compare(src_pos, matched_o3.i) == 0);
+                }
+            }
+            while (src_pos <= src_hi_incl && src[src_pos] == conflict_ts) {
+                (*dest).ts = conflict_ts;
+                (*dest).i = src_pos | (1ull << 63);
+                ++dest;
+                ++src_pos;
+            }
+            while (index_pos <= index_hi_incl && index[index_pos].ts == conflict_ts) {
+                *dest++ = index[index_pos];
+                ++index_pos;
+            }
+        }
+    }
+
+    if (index_pos <= index_hi_incl) {
+        __MEMCPY(dest, &index[index_pos], (index_hi_incl - index_pos + 1) * sizeof(index_t));
+        dest += index_hi_incl - index_pos + 1;
+    } else {
+        for (; src_pos <= src_hi_incl; src_pos++, dest++) {
+            (*dest).ts = src[src_pos];
+            // The first bit is used by merge procedures to know where to take the value from. 1 indicates column, 0 O3 data
+            (*dest).i = src_pos | (1ull << 63);
+        }
+    }
+
+    return dest - dest_index;
+}
+
+template<typename LambdaDiff>
+inline int64_t dispatch_merge_dedup_long_index_int_keys(
+        const uint64_t *src,
+        const int64_t src_lo,
+        const int64_t src_hi_incl,
+        const index_t *index,
+        const int64_t index_lo,
+        const int64_t index_hi_incl,
+        index_t *dest_index,
+        const LambdaDiff compare,
+        const bool skip_mode,
+        const bool src_key_ordered
+) {
+    return src_key_ordered
+           ? merge_dedup_long_index_int_keys_key_ordered(
+                   src, src_lo, src_hi_incl, index, index_lo, index_hi_incl, dest_index, compare, skip_mode)
+           : merge_dedup_long_index_int_keys(
+                   src, src_lo, src_hi_incl, index, index_lo, index_hi_incl, dest_index, compare, skip_mode);
+}
+
 // Keeps one row per timestamp of a timestamp-sorted index. Rows with the same timestamp are in
 // commit order, so UPSERT keeps the last row of each run (the latest write wins), while SKIP
 // (skip_mode == true) keeps the first row (the earliest write wins). The function supports
@@ -346,11 +453,15 @@ int64_t dedup_sorted_timestamp_index_many_addresses(
                     break;
                 }
                 case 4: {
-                    diff = compare_dedup_column_fixed<int32_t, TIdx>(col_key, l, r, segment_bits, segment_mask);
+                    diff = (ColumnType) col_key->column_type == ColumnType::FLOAT
+                           ? compare_dedup_column_fixed<float_key, TIdx>(col_key, l, r, segment_bits, segment_mask)
+                           : compare_dedup_column_fixed<int32_t, TIdx>(col_key, l, r, segment_bits, segment_mask);
                     break;
                 }
                 case 8: {
-                    diff = compare_dedup_column_fixed<int64_t, TIdx>(col_key, l, r, segment_bits, segment_mask);
+                    diff = (ColumnType) col_key->column_type == ColumnType::DOUBLE
+                           ? compare_dedup_column_fixed<double_key, TIdx>(col_key, l, r, segment_bits, segment_mask)
+                           : compare_dedup_column_fixed<int64_t, TIdx>(col_key, l, r, segment_bits, segment_mask);
                     break;
                 }
                 case 16: {
@@ -575,6 +686,9 @@ inline bool is_column_merge_identical(
     return true;
 }
 
+// Whether rows [lo1, hi1) of column 1 hold the same values as rows [lo2, hi2) of column 2. The ranges are
+// rows of the partition and of the commit, while a column's data starts at its column top: data row
+// r - column_top holds row r. The lambdas take data rows.
 template<typename IsNotNull, typename AreNotEqual>
 inline bool is_column_replace_identical(
         int64_t column_top1, int64_t lo1, int64_t hi1,
@@ -622,10 +736,25 @@ inline bool is_column_replace_identical(
             0
     );
     auto compare_row_count = row_count - max_col_top_rel;
-    if (compare_row_count > 0 && are_not_equal_lambda(lo1 + max_col_top_rel, lo2 + max_col_top_rel, compare_row_count)) {
+    if (compare_row_count > 0 && are_not_equal_lambda(
+            lo1 - column_top1 + max_col_top_rel,
+            lo2 - column_top2 + max_col_top_rel,
+            compare_row_count)) {
         return false;
     }
     return true;
+}
+
+// Whether any of the size rows from data row lo1 of column 1 differs from the row at the same distance
+// from data row lo2 of column 2
+template<typename RowNotEqual>
+inline bool is_any_row_not_equal(int64_t lo1, int64_t lo2, int64_t size, RowNotEqual &&row_not_equal_lambda) {
+    for (int64_t i = 0; i < size; i++) {
+        if (row_not_equal_lambda(lo1 + i, lo2 + i)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 template<typename T>
@@ -678,18 +807,18 @@ bool is_varchar_column_merge_identical(
         const index_t *merge_index, int64_t merge_index_rows
 ) {
     const VarcharAuxEntryInlined *aux_ptrs[2] = {aux1, aux2};
+    auto row_not_equal = [&](int64_t index1, int64_t index2) -> bool {
+        return compare_varchar(
+                (uint8_t *) aux1, data1, std::numeric_limits<int64_t>::max(), index1,
+                (uint8_t *) aux2, data2, std::numeric_limits<int64_t>::max(), index2
+        ) != 0;
+    };
     if (merge_index != nullptr) {
         return is_column_merge_identical(
                 column_top1, lo1_pos, hi1_pos,
                 column_top2, lo2_pos, hi2_pos,
                 merge_index, merge_index_rows,
-                // are_not_equal
-                [&](int64_t index1, int64_t index2) -> bool {
-                    return compare_varchar(
-                            (uint8_t *) aux1, data1, std::numeric_limits<int64_t>::max(), index1,
-                            (uint8_t *) aux2, data2, std::numeric_limits<int64_t>::max(), index2
-                    ) != 0;
-                },
+                row_not_equal,
                 // is_not_null_lambda
                 [&](int data_index, int64_t index) -> bool {
                     return !(aux_ptrs[data_index][index].header & HEADER_FLAG_NULL);
@@ -701,32 +830,7 @@ bool is_varchar_column_merge_identical(
                 column_top2, lo2_pos, hi2_pos,
                 // are_not_equal
                 [&](int64_t lo1, int64_t lo2, int64_t size) -> bool {
-
-                    // Aux entry is 10 bytes of meta + 6 bytes of pointer for both split and inlined
-                    // Compare first 10 bytes of aux entries
-                    auto aux1_cmp = reinterpret_cast<const VarcharAuxEntryBoth *>(aux1 + lo1);
-                    auto aux2_cmp = reinterpret_cast<const VarcharAuxEntryBoth *>(aux2 + lo2);
-                    for (int64_t i = 0; i < size; i++) {
-                        auto aux1_entry = aux1_cmp[i];
-                        auto aux2_entry = aux2_cmp[i];
-                        if (aux1_entry.header1 != aux2_entry.header1 ||
-                            aux1_entry.header2 != aux2_entry.header2) {
-                            return true;
-                        }
-                    }
-                    // Compare data
-                    auto data1_offset_lo = aux1_cmp[0].get_data_offset();
-                    auto data1_offset_hi = aux1_cmp[size - 1].get_data_offset();
-                    auto data2_offset_lo = aux2_cmp[0].get_data_offset();
-                    auto data2_offset_hi = aux2_cmp[size - 1].get_data_offset();
-                    if (data1_offset_hi - data1_offset_lo != data2_offset_hi - data2_offset_lo) {
-                        return true;
-                    }
-                    if (memcmp(data1 + data1_offset_lo, data2 + data2_offset_lo,
-                               data1_offset_hi - data1_offset_lo) != 0) {
-                        return true;
-                    }
-                    return false;
+                    return is_any_row_not_equal(lo1, lo2, size, row_not_equal);
                 },
                 // is_not_null_lambda
                 [&](int data_index, int64_t lo, int64_t hi) -> bool {
@@ -751,26 +855,24 @@ bool is_str_bin_column_merge_identical(
     constexpr T null_len(-1);
     const int64_t *aux_ptrs[2] = {aux1, aux2};
     const uint8_t *data_ptrs[2] = {data1, data2};
+    auto row_not_equal = [&](int64_t index1, int64_t index2) -> bool {
+        auto data1_offset = aux1[index1];
+        auto data2_offset = aux2[index2];
+        T len1 = *(T *) (data1 + data1_offset);
+        T len2 = *(T *) (data2 + data2_offset);
+
+        return len1 != len2 ||
+               (len1 > 0 && memcmp(
+                       data1 + data1_offset + sizeof(T),
+                       data2 + data2_offset + sizeof(T),
+                       len1 * char_size_bytes) != 0);
+    };
     if (merge_index != nullptr) {
         return is_column_merge_identical(
                 column_top1, lo1_pos, hi1_pos,
                 column_top2, lo2_pos, hi2_pos,
                 merge_index, merge_index_rows,
-                // are_not_equal
-                [&](int64_t index1, int64_t index2) -> bool {
-                    // data was not null, check new data is the same
-                    auto data1_offset = aux1[index1];
-                    auto data2_offset = aux2[index2];
-                    T len1 = *(T * )(data1 + data1_offset);
-                    T len2 = *(T * )(data2 + data2_offset);
-
-                    return len1 != len2 ||
-                           (len1 > 0 && memcmp(
-                                   data1 + data1_offset + sizeof(T),
-                                   data2 + data2_offset + sizeof(T),
-                                   len1 * char_size_bytes) != 0);
-
-                },
+                row_not_equal,
                 // is_not_null_lambda
                 [&](int data_index, int64_t index) -> bool {
                     auto offset = aux_ptrs[data_index][index];
@@ -782,23 +884,11 @@ bool is_str_bin_column_merge_identical(
         return is_column_replace_identical(
                 column_top1, lo1_pos, hi1_pos,
                 column_top2, lo2_pos, hi2_pos,
+                // are_not_equal
                 [&](int64_t lo1, int64_t lo2, int64_t size) -> bool {
-
-                    // Compare data
-                    auto data1_offset_lo = aux1[lo1];
-                    auto data1_offset_hi = aux1[lo1 + size - 1];
-                    auto data2_offset_lo = aux2[lo2];
-                    auto data2_offset_hi = aux2[lo2 + size - 1];
-                    if (data1_offset_hi - data1_offset_lo != data2_offset_hi - data2_offset_lo
-                        || memcmp(
-                            data1 + data1_offset_lo,
-                            data2 + data2_offset_lo,
-                            data1_offset_hi - data1_offset_lo
-                    ) != 0) {
-                        return true;
-                    }
-                    return false;
+                    return is_any_row_not_equal(lo1, lo2, size, row_not_equal);
                 },
+                // is_not_null_lambda
                 [&](int data_index, int64_t lo, int64_t hi) -> bool {
                     auto data1_offset_lo = aux_ptrs[data_index][lo];
                     auto data1_offset_hi = aux_ptrs[data_index][hi];
@@ -827,22 +917,22 @@ bool is_array_column_merge_identical(
         const index_t *merge_index, int64_t merge_index_rows
 ) {
     const ArrayAuxEntry *aux_ptrs[2] = {aux1, aux2};
+    auto row_not_equal = [&](int64_t index1, int64_t index2) -> bool {
+        int32_t size1 = aux1[index1].data_size;
+        int32_t size2 = aux2[index2].data_size;
+        if (size1 != size2) {
+            return true;
+        }
+        auto offset1 = aux1[index1].offset_48 & ARRAY_OFFSET_MAX;
+        auto offset2 = aux2[index2].offset_48 & ARRAY_OFFSET_MAX;
+        return memcmp(data1 + offset1, data2 + offset2, size1) != 0;
+    };
     if (merge_index != nullptr) {
         return is_column_merge_identical(
                 column_top1, lo1_pos, hi1_pos,
                 column_top2, lo2_pos, hi2_pos,
                 merge_index, merge_index_rows,
-                // are_not_equal
-                [&](int64_t index1, int64_t index2) -> bool {
-                    int32_t size1 = aux1[index1].data_size;
-                    int32_t size2 = aux2[index2].data_size;
-                    if (size1 != size2) {
-                        return true;
-                    }
-                    auto offset1 = aux1[index1].offset_48 & ARRAY_OFFSET_MAX;
-                    auto offset2 = aux2[index2].offset_48 & ARRAY_OFFSET_MAX;
-                    return memcmp(data1 + offset1, data2 + offset2, size1) != 0;
-                },
+                row_not_equal,
                 // is_not_null_lambda
                 [&](int data_index, int64_t index) -> bool {
                     return aux_ptrs[data_index][index].data_size > 0;
@@ -854,30 +944,8 @@ bool is_array_column_merge_identical(
                 column_top2, lo2_pos, hi2_pos,
                 // are_not_equal
                 [&](int64_t lo1, int64_t lo2, int64_t size) -> bool {
-                    auto data1_offset_lo = aux1[lo1].offset_48 & ARRAY_OFFSET_MAX;
-                    auto data1_offset_hi = aux1[lo1 + size - 1].offset_48 & ARRAY_OFFSET_MAX;
-                    auto data2_offset_lo = aux2[lo2].offset_48 & ARRAY_OFFSET_MAX;
-                    auto data2_offset_hi = aux2[lo2 + size - 1].offset_48 & ARRAY_OFFSET_MAX;
-
-                    if (data1_offset_hi - data1_offset_lo != data2_offset_hi - data2_offset_lo) {
-                        // Compare array sizes
-                        for (int64_t i = 0; i < size; i++) {
-                            if (aux1[lo1 + i].data_size != aux2[lo2 + i].data_size) {
-                                return true;
-                            }
-                        }
-
-                        // Compare array data
-                        if (memcmp(
-                                data1 + data1_offset_lo,
-                                data2 + data2_offset_lo,
-                                data1_offset_hi - data1_offset_lo
-                        ) != 0)
-                            return true;
-                    }
-                    return false;
+                    return is_any_row_not_equal(lo1, lo2, size, row_not_equal);
                 },
-
                 // is_not_null_lambda
                 [&](int data_index, int64_t lo, int64_t hi) -> bool {
                     auto aux = aux_ptrs[data_index];
@@ -890,6 +958,185 @@ bool is_array_column_merge_identical(
                 }
         );
     }
+}
+
+// Key comparison of two rows named by merge index entries: an entry's row id carries bit 63 for a row of the
+// partition column, which reads NULL below the column top, and no bit for a row of the O3 data. The order is the
+// one the dedup of the O3 data sorts by and the merge above searches in: keys in the order of the key list,
+// fixed-size values as signed integers of their width, variable-size values by length and then by bytes.
+constexpr uint64_t merge_index_column_bit = 1ull << 63;
+
+template<typename T>
+inline T read_merge_index_fixed(const dedup_column *col, uint64_t i) {
+    if (i & merge_index_column_bit) {
+        const auto row = static_cast<int64_t>(i & ~merge_index_column_bit);
+        return row >= col->get_column_top() ? col->get_column_data<T>()[row] : col->get_null_value<T>();
+    }
+    return col->get_o3_data<T>()[i];
+}
+
+template<typename T>
+inline int compare_merge_index_fixed(const dedup_column *col, uint64_t l, uint64_t r) {
+    const T l_val = read_merge_index_fixed<T>(col, l);
+    const T r_val = read_merge_index_fixed<T>(col, r);
+    // One of the values can be MIN of the type (null value)
+    // and subtraction can result in type overflow
+    return (l_val > r_val) - (l_val < r_val);
+}
+
+inline int compare_merge_index_varchar(const dedup_column *col, uint64_t l, uint64_t r) {
+    const auto cols = col->get_column_data_pointers();
+    const column_pointer *l_col = &cols[(l & merge_index_column_bit) ? 0 : 1];
+    const column_pointer *r_col = &cols[(r & merge_index_column_bit) ? 0 : 1];
+    const auto l_row = static_cast<int64_t>(l & ~merge_index_column_bit);
+    const auto r_row = static_cast<int64_t>(r & ~merge_index_column_bit);
+    const bool l_top = (l & merge_index_column_bit) && l_row < col->get_column_top();
+    const bool r_top = (r & merge_index_column_bit) && r_row < col->get_column_top();
+    if (l_top || r_top) {
+        // A row below the column top is NULL, which compares as size -1: equal to a stored NULL, below the rest.
+        const int32_t l_size = l_top ? -1 : read_varchar_size(l_col->aux_data + l_row * sizeof(VarcharAuxEntrySplit));
+        const int32_t r_size = r_top ? -1 : read_varchar_size(r_col->aux_data + r_row * sizeof(VarcharAuxEntrySplit));
+        return (l_size > r_size) - (l_size < r_size);
+    }
+    return compare_varchar(l_col, l_row, r_col, r_row);
+}
+
+inline const uint8_t *read_merge_index_str_bin(const dedup_column *col, uint64_t i) {
+    if (i & merge_index_column_bit) {
+        const auto row = static_cast<int64_t>(i & ~merge_index_column_bit);
+        if (row < col->get_column_top()) {
+            return col->get_null_value_ptr();
+        }
+        // Var-data offsets are always 64-bit, for STRING as for BINARY.
+        return col->get_column_var_data<uint8_t>() + col->get_column_data<int64_t>()[row];
+    }
+    return col->get_o3_var_data<uint8_t>() + col->get_o3_data<int64_t>()[i];
+}
+
+inline int compare_merge_index_rows(const dedup_column *keys, int32_t key_count, uint64_t l, uint64_t r) {
+    for (int32_t c = 0; c < key_count; c++) {
+        const dedup_column *col = &keys[c];
+        int diff;
+        switch (col->value_size_bytes) {
+            case 1:
+                diff = compare_merge_index_fixed<int8_t>(col, l, r);
+                break;
+            case 2:
+                diff = compare_merge_index_fixed<int16_t>(col, l, r);
+                break;
+            case 4:
+                diff = (ColumnType) col->column_type == ColumnType::FLOAT
+                       ? compare_merge_index_fixed<float_key>(col, l, r)
+                       : compare_merge_index_fixed<int32_t>(col, l, r);
+                break;
+            case 8:
+                diff = (ColumnType) col->column_type == ColumnType::DOUBLE
+                       ? compare_merge_index_fixed<double_key>(col, l, r)
+                       : compare_merge_index_fixed<int64_t>(col, l, r);
+                break;
+            case 16:
+                diff = compare_merge_index_fixed<__int128>(col, l, r);
+                break;
+            case 32:
+                diff = compare_merge_index_fixed<int256>(col, l, r);
+                break;
+            case -1:
+                switch ((ColumnType) (col->column_type)) {
+                    case ColumnType::VARCHAR:
+                        diff = compare_merge_index_varchar(col, l, r);
+                        break;
+                    case ColumnType::STRING:
+                        diff = compare_str_bin<int32_t, 2>(
+                                read_merge_index_str_bin(col, l),
+                                read_merge_index_str_bin(col, r)
+                        );
+                        break;
+                    case ColumnType::BINARY:
+                        diff = compare_str_bin<int64_t, 1>(
+                                read_merge_index_str_bin(col, l),
+                                read_merge_index_str_bin(col, r)
+                        );
+                        break;
+                    default:
+                        assertm(false, "unsupported column type");
+                        return 0;
+                }
+                break;
+            default:
+                assertm(false, "unsupported column value_size_bytes for comparison");
+                return 0;
+        }
+        if (diff != 0) {
+            return diff;
+        }
+    }
+    return 0;
+}
+
+// Counts the runs of equal timestamps of a dedup merge index whose rows are not in key order and, when sort is
+// set, puts each of them in key order. Rows with equal keys keep the order the merge gave them: after the merge
+// they are either copies of one O3 row or partition rows, which the merge emits in ascending row order, so the
+// row id breaks the tie and no stable sort is needed.
+inline int64_t dedup_merge_index_key_order(
+        index_t *index,
+        const int64_t count,
+        const dedup_column *keys,
+        const int32_t key_count,
+        const bool sort
+) {
+    int64_t unordered = 0;
+    int64_t lo = 0;
+    while (lo < count) {
+        int64_t hi = lo + 1;
+        while (hi < count && index[hi].ts == index[lo].ts) {
+            hi++;
+        }
+        if (hi - lo > 1) {
+            bool ordered = true;
+            for (int64_t k = lo + 1; k < hi; k++) {
+                if (compare_merge_index_rows(keys, key_count, index[k - 1].i, index[k].i) > 0) {
+                    ordered = false;
+                    break;
+                }
+            }
+            if (!ordered) {
+                unordered++;
+                if (sort) {
+                    std::sort(
+                            index + lo, index + hi,
+                            [&](const index_t &l, const index_t &r) -> bool {
+                                const int diff = compare_merge_index_rows(keys, key_count, l.i, r.i);
+                                return diff != 0 ? diff < 0 : l.i < r.i;
+                            }
+                    );
+                }
+            }
+        }
+        lo = hi;
+    }
+    return unordered;
+}
+
+// Finds the first partition row in (row_lo, row_hi_incl] that has the timestamp of the row before it and a
+// smaller key, or -1 when the rows of every timestamp in [row_lo, row_hi_incl] are in key order.
+inline int64_t dedup_column_find_key_disorder(
+        const uint64_t *src,
+        const int64_t row_lo,
+        const int64_t row_hi_incl,
+        const dedup_column *keys,
+        const int32_t key_count
+) {
+    for (int64_t row = row_lo + 1; row <= row_hi_incl; row++) {
+        if (src[row - 1] == src[row]
+            && compare_merge_index_rows(
+                keys, key_count,
+                static_cast<uint64_t>(row - 1) | merge_index_column_bit,
+                static_cast<uint64_t>(row) | merge_index_column_bit
+        ) > 0) {
+            return row;
+        }
+    }
+    return -1;
 }
 
 extern "C" {
@@ -978,9 +1225,11 @@ Java_io_questdb_std_Vect_mergeDedupTimestampWithLongIndexIntKeys(
         jlong tempIndexAddr,
         jint dedupKeyCount,
         jlong dedupColBuffs,
-        jboolean skipMode
+        jboolean skipMode,
+        jboolean srcKeyOrdered
 ) {
     const bool skip_mode = skipMode;
+    const bool src_key_ordered = srcKeyOrdered;
     auto *src = reinterpret_cast<uint64_t *> (srcTimestampAddr);
     auto data_lo = __JLONG_REINTERPRET_CAST__(int64_t, mergeDataLo);
     auto data_hi = __JLONG_REINTERPRET_CAST__(int64_t, mergeDataHi);
@@ -995,84 +1244,113 @@ Java_io_questdb_std_Vect_mergeDedupTimestampWithLongIndexIntKeys(
         switch (col_key->value_size_bytes) {
             // inline comparison of 1 column type without any loops and switches
             case 1: {
-                return merge_dedup_long_index_int_keys(
+                return dispatch_merge_dedup_long_index_int_keys(
                         src, data_lo, data_hi,
                         index, index_lo, index_hi, index_tmp,
                         *reinterpret_cast<const MergeColumnComparer<int8_t> *>(src_keys),
-                        skip_mode
+                        skip_mode,
+                        src_key_ordered
                 );
             }
             case 2: {
-                return merge_dedup_long_index_int_keys(
+                return dispatch_merge_dedup_long_index_int_keys(
                         src, data_lo, data_hi,
                         index, index_lo, index_hi, index_tmp,
                         *reinterpret_cast<const MergeColumnComparer<int16_t> *>(src_keys),
-                        skip_mode
+                        skip_mode,
+                        src_key_ordered
                 );
             }
             case 4: {
-                return merge_dedup_long_index_int_keys(
+                if ((ColumnType) col_key->column_type == ColumnType::FLOAT) {
+                    return dispatch_merge_dedup_long_index_int_keys(
+                            src, data_lo, data_hi,
+                            index, index_lo, index_hi,
+                            index_tmp,
+                            *reinterpret_cast<const MergeColumnComparer<float_key> *>(src_keys),
+                            skip_mode,
+                            src_key_ordered
+                    );
+                }
+                return dispatch_merge_dedup_long_index_int_keys(
                         src, data_lo, data_hi,
                         index, index_lo, index_hi,
                         index_tmp,
                         *reinterpret_cast<const MergeColumnComparer<int32_t> *>(src_keys),
-                        skip_mode
+                        skip_mode,
+                        src_key_ordered
                 );
             }
             case 8: {
-                return merge_dedup_long_index_int_keys(
+                if ((ColumnType) col_key->column_type == ColumnType::DOUBLE) {
+                    return dispatch_merge_dedup_long_index_int_keys(
+                            src, data_lo, data_hi,
+                            index, index_lo, index_hi,
+                            index_tmp,
+                            *reinterpret_cast<const MergeColumnComparer<double_key> *>(src_keys),
+                            skip_mode,
+                            src_key_ordered
+                    );
+                }
+                return dispatch_merge_dedup_long_index_int_keys(
                         src, data_lo, data_hi,
                         index, index_lo, index_hi,
                         index_tmp,
                         *reinterpret_cast<const MergeColumnComparer<int64_t> *>(src_keys),
-                        skip_mode
+                        skip_mode,
+                        src_key_ordered
                 );
             }
             case 16: {
-                return merge_dedup_long_index_int_keys(
+                return dispatch_merge_dedup_long_index_int_keys(
                         src, data_lo, data_hi,
                         index, index_lo, index_hi,
                         index_tmp,
                         *reinterpret_cast<const MergeColumnComparer<__int128> *>(src_keys),
-                        skip_mode
+                        skip_mode,
+                        src_key_ordered
                 );
             }
             case 32: {
-                return merge_dedup_long_index_int_keys(
+                return dispatch_merge_dedup_long_index_int_keys(
                         src, data_lo, data_hi,
                         index, index_lo, index_hi,
                         index_tmp,
                         *reinterpret_cast<const MergeColumnComparer<int256> *>(src_keys),
-                        skip_mode
+                        skip_mode,
+                        src_key_ordered
                 );
             }
             case -1: {
                 switch ((ColumnType) (col_key->column_type)) {
                     case ColumnType::VARCHAR: {
-                        return merge_dedup_long_index_int_keys(
+                        return dispatch_merge_dedup_long_index_int_keys(
                                 src, data_lo, data_hi,
                                 index, index_lo, index_hi,
                                 index_tmp,
                                 *reinterpret_cast<const MergeVarcharColumnComparer *>(src_keys),
-                                skip_mode
+                                skip_mode,
+                                src_key_ordered
                         );
                     }
                     case ColumnType::STRING: {
-                        return merge_dedup_long_index_int_keys(
+                        return dispatch_merge_dedup_long_index_int_keys(
                                 src, data_lo, data_hi,
                                 index, index_lo, index_hi,
                                 index_tmp,
                                 *reinterpret_cast<const MergeStrBinColumnComparer<int32_t, 2> *>(src_keys),
-                                skip_mode
+                                skip_mode,
+                                src_key_ordered
                         );
                     }
                     case ColumnType::BINARY: {
-                        return merge_dedup_long_index_int_keys(
+                        return dispatch_merge_dedup_long_index_int_keys(
                                 src, data_lo, data_hi,
                                 index, index_lo, index_hi,
                                 index_tmp,
                                 *reinterpret_cast<const MergeStrBinColumnComparer<int64_t, 1> *>(src_keys),
-                                skip_mode
+                                skip_mode,
+                                src_key_ordered
                         );
                     }
                     default: {
@@ -1104,13 +1382,19 @@ Java_io_questdb_std_Vect_mergeDedupTimestampWithLongIndexIntKeys(
                     break;
                 }
                 case 4: {
-                    const auto &comparer = *reinterpret_cast<const MergeColumnComparer<int32_t> *>(col_key);
-                    diff = comparer(l, r);
+                    if ((ColumnType) col_key->column_type == ColumnType::FLOAT) {
+                        diff = (*reinterpret_cast<const MergeColumnComparer<float_key> *>(col_key))(l, r);
+                    } else {
+                        diff = (*reinterpret_cast<const MergeColumnComparer<int32_t> *>(col_key))(l, r);
+                    }
                     break;
                 }
                 case 8: {
-                    const auto &comparer = *reinterpret_cast<const MergeColumnComparer<int64_t> *>(col_key);
-                    diff = comparer(l, r);
+                    if ((ColumnType) col_key->column_type == ColumnType::DOUBLE) {
+                        diff = (*reinterpret_cast<const MergeColumnComparer<double_key> *>(col_key))(l, r);
+                    } else {
+                        diff = (*reinterpret_cast<const MergeColumnComparer<int64_t> *>(col_key))(l, r);
+                    }
                     break;
                 }
                 case 16: {
@@ -1157,7 +1441,8 @@ Java_io_questdb_std_Vect_mergeDedupTimestampWithLongIndexIntKeys(
         }
         return 0;
     };
-    return merge_dedup_long_index_int_keys(src, data_lo, data_hi, index, index_lo, index_hi, index_tmp, compareIndexes, skip_mode);
+    return dispatch_merge_dedup_long_index_int_keys(
+            src, data_lo, data_hi, index, index_lo, index_hi, index_tmp, compareIndexes, skip_mode, src_key_ordered);
 }
 
 JNIEXPORT jlong JNICALL
@@ -1199,12 +1484,26 @@ Java_io_questdb_std_Vect_dedupSortedTimestampIndex(
                             skip_mode
                     );
                 case 4:
+                    if ((ColumnType) col_key->column_type == ColumnType::FLOAT) {
+                        return dedup_sorted_timestamp_index_with_keys(
+                                index_in, index_count, index_out, index_temp,
+                                *reinterpret_cast<const SortColumnComparer<float_key> *>(src_keys),
+                                skip_mode
+                        );
+                    }
                     return dedup_sorted_timestamp_index_with_keys(
                             index_in, index_count, index_out, index_temp,
                             *reinterpret_cast<const SortColumnComparer<int32_t> *>(src_keys),
                             skip_mode
                     );
                 case 8:
+                    if ((ColumnType) col_key->column_type == ColumnType::DOUBLE) {
+                        return dedup_sorted_timestamp_index_with_keys(
+                                index_in, index_count, index_out, index_temp,
+                                *reinterpret_cast<const SortColumnComparer<double_key> *>(src_keys),
+                                skip_mode
+                        );
+                    }
                     return dedup_sorted_timestamp_index_with_keys(
                             index_in, index_count, index_out, index_temp,
                             *reinterpret_cast<const SortColumnComparer<int64_t> *>(src_keys),
@@ -1269,13 +1568,19 @@ Java_io_questdb_std_Vect_dedupSortedTimestampIndex(
                         break;
                     }
                     case 4: {
-                        const auto &comparer = *reinterpret_cast<const SortColumnComparer<int32_t> *>(col_key);
-                        diff = comparer(l, r);
+                        if ((ColumnType) col_key->column_type == ColumnType::FLOAT) {
+                            diff = (*reinterpret_cast<const SortColumnComparer<float_key> *>(col_key))(l, r);
+                        } else {
+                            diff = (*reinterpret_cast<const SortColumnComparer<int32_t> *>(col_key))(l, r);
+                        }
                         break;
                     }
                     case 8: {
-                        const auto &comparer = *reinterpret_cast<const SortColumnComparer<int64_t> *>(col_key);
-                        diff = comparer(l, r);
+                        if ((ColumnType) col_key->column_type == ColumnType::DOUBLE) {
+                            diff = (*reinterpret_cast<const SortColumnComparer<double_key> *>(col_key))(l, r);
+                        } else {
+                            diff = (*reinterpret_cast<const SortColumnComparer<int64_t> *>(col_key))(l, r);
+                        }
                         break;
                     }
                     case 16: {
@@ -1596,6 +1901,42 @@ Java_io_questdb_cairo_frm_FrameAlgebra_isDesignatedTimestampColumnReplaceIdentic
         }
     }
     return true;
+}
+
+JNIEXPORT jlong JNICALL
+Java_io_questdb_std_Vect_dedupMergeIndexSortKeys(
+        JAVA_STATIC,
+        jlong mergeIndexAddr,
+        jlong mergeIndexCount,
+        jint dedupKeyCount,
+        jlong dedupColBuffs,
+        jboolean sort
+) {
+    return dedup_merge_index_key_order(
+            reinterpret_cast<index_t *>(mergeIndexAddr),
+            __JLONG_REINTERPRET_CAST__(int64_t, mergeIndexCount),
+            reinterpret_cast<const dedup_column *>(dedupColBuffs),
+            dedupKeyCount,
+            sort
+    );
+}
+
+JNIEXPORT jlong JNICALL
+Java_io_questdb_std_Vect_dedupColumnFindKeyDisorder(
+        JAVA_STATIC,
+        jlong srcTimestampAddr,
+        jlong rowLo,
+        jlong rowHi,
+        jint dedupKeyCount,
+        jlong dedupColBuffs
+) {
+    return dedup_column_find_key_disorder(
+            reinterpret_cast<const uint64_t *>(srcTimestampAddr),
+            __JLONG_REINTERPRET_CAST__(int64_t, rowLo),
+            __JLONG_REINTERPRET_CAST__(int64_t, rowHi),
+            reinterpret_cast<const dedup_column *>(dedupColBuffs),
+            dedupKeyCount
+    );
 }
 
 } // extern C

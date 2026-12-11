@@ -28,12 +28,12 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.lv.LiveViewCheckpointCaptureLedger;
 import io.questdb.cairo.lv.LiveViewCheckpointRepairRoute;
 import io.questdb.cairo.lv.LiveViewCheckpointRepairSession;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewRefreshStats;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
-import io.questdb.test.tools.LogCapture;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -447,7 +447,7 @@ public class LiveViewHeadMissChainTest extends AbstractLiveViewTest {
         // session kept: boundary 1 refused at imaged 1,001 against B = 13,024 rows, as alone.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SCAN_MAX_KEYS, 1);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_REPLAY_MAX_ROWS, 13_013);
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(() -> {
                 createView(LAG, "");
@@ -463,7 +463,7 @@ public class LiveViewHeadMissChainTest extends AbstractLiveViewTest {
                     final long[] before = counters(job);
                     final long resumeDeclinesBefore = job.getStatsForTest().get(LiveViewRefreshStats.RESUME_CHAIN_KEY_BUDGET_DECLINE_COUNT);
                     final LiveViewInstance instance = instance();
-                    capture.start();
+                    events.start();
                     // Two drains, so lv's refresh task is queued ahead of lv2's.
                     execute("INSERT INTO base (ts, sym, x) VALUES " + lateRow(DAY1, "b"));
                     drainWalQueue();
@@ -476,17 +476,17 @@ public class LiveViewHeadMissChainTest extends AbstractLiveViewTest {
                     Assert.assertEquals(1, parked.getCapturedBoundaries());
                     Assert.assertEquals("lv2's chain was priced while lv was parked", 1,
                             job.getStatsForTest().get(LiveViewRefreshStats.RESUME_CHAIN_KEY_BUDGET_DECLINE_COUNT) - resumeDeclinesBefore);
-                    capture.drain();
-                    capture.assertLogged("live view O3 repair yielded on its turn budget [view=lv, ");
-                    capture.assertLogged("live view O3 resume declined the checkpoint chain, truncating instead [view=lv2, ");
-                    capture.assertNotLoggedAfter(
-                            "live view O3 resume declined the checkpoint chain, truncating instead [view=lv2, ",
-                            "live view O3 repair yielded on its turn budget [view=lv, "
+                    events.assertLogged(LiveViewEvent.O3_REPAIR_YIELDED, "[view=lv, ");
+                    events.assertLogged(LiveViewEvent.O3_RESUME_CHAIN_DECLINED, "[view=lv2, ");
+                    events.assertNotLoggedAfter(
+                            LiveViewEvent.O3_RESUME_CHAIN_DECLINED,
+                            "[view=lv2, ",
+                            LiveViewEvent.O3_REPAIR_YIELDED,
+                            "[view=lv, "
                     );
                     driveRefreshToQuiescence(job);
                     Assert.assertNull(instance.getSuspendedRepair());
-                    capture.drain();
-                    capture.assertLogged(DECLINE_LOG + ", boundaries=13, frozenRoots=1, boundaryKeys=1002, imagedKeys=1001, keyBudget=13024, replayScanRows=13024, outputLowTs=2026-01-02T00:00:00.000000Z]");
+                    events.assertLogged(LiveViewEvent.O3_HEAD_MISS_SPLICE_DECLINED, DECLINE_LOG + ", boundaries=13, frozenRoots=1, boundaryKeys=1002, imagedKeys=1001, keyBudget=13024, replayScanRows=13024, outputLowTs=2026-01-02T00:00:00.000000Z]");
                     final String actual = delta(before, job);
                     Assert.assertEquals("route=range versioned=0 declines=1 discarded=1", actual.substring(0, "route=range versioned=0 declines=1 discarded=1".length()));
                     Assert.assertEquals("the 23:00 root and the truncate's head", 2, colLong("checkpoint_timeline_entries"));
@@ -499,7 +499,7 @@ public class LiveViewHeadMissChainTest extends AbstractLiveViewTest {
                 );
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -604,16 +604,15 @@ public class LiveViewHeadMissChainTest extends AbstractLiveViewTest {
         // images 1,001 + 12 x 1,002 = 13,025 lag keys. scan.max.keys = 13,025 keeps it;
         // 13,024 refuses boundary 1 (S = 1,001, 1,002 x 12 > 12,023), discarding one root;
         // 13,012 refuses boundary 0 (1,001 x 13 > 13,012), discarding none.
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertPriceDecision(LAG, LAG_ORACLE, 1_000, 1_000, 12, true, 13_025, "route=range versioned=13 declines=0 discarded=0 winCaptures=13 winIncremental=12 winKeys=1013 fnCaptures=13 fnKeys=13025");
-            capture.start();
+            events.start();
             assertPriceDecision(LAG, LAG_ORACLE, 1_000, 1_000, 12, true, 13_024, "route=range versioned=0 declines=1 discarded=1");
-            capture.drain();
-            capture.assertLogged(DECLINE_LOG + ", boundaries=13, frozenRoots=1, boundaryKeys=1002, imagedKeys=1001, keyBudget=13024, replayScanRows=1013, outputLowTs=2026-01-02T00:00:00.000000Z]");
+            events.assertLogged(LiveViewEvent.O3_HEAD_MISS_SPLICE_DECLINED, DECLINE_LOG + ", boundaries=13, frozenRoots=1, boundaryKeys=1002, imagedKeys=1001, keyBudget=13024, replayScanRows=1013, outputLowTs=2026-01-02T00:00:00.000000Z]");
             assertPriceDecision(LAG, LAG_ORACLE, 1_000, 1_000, 12, true, 13_012, "route=range versioned=0 declines=1 discarded=0");
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 

@@ -494,6 +494,14 @@ public class WindowJoinFastRecordCursorFactory extends AbstractRecordCursorFacto
         close();
     }
 
+    // The cursors call this from close() to release what init() built in the join filter and the
+    // aggregates. _close() nulls them before it closes the cursor.
+    private void functionsCursorClosed() {
+        Throwable failure = Function.cursorClosedBestEffort(null, joinFilter);
+        failure = Function.cursorClosedBestEffort(failure, groupByFunctions);
+        CairoException.rethrowCleanupFailure(failure);
+    }
+
     private abstract class AbstractWindowJoinFastRecordCursor implements NoRandomAccessRecordCursor {
         protected final GroupByFunctionsUpdater groupByFunctionsUpdater;
         // Stores metadata about storage of slave underlying records
@@ -535,6 +543,7 @@ public class WindowJoinFastRecordCursorFactory extends AbstractRecordCursorFacto
         public void close() {
             Misc.free(slaveData);
             Misc.free(slaveSymbolLookupMap);
+            functionsCursorClosed();
         }
 
         abstract void of(
@@ -828,8 +837,23 @@ public class WindowJoinFastRecordCursorFactory extends AbstractRecordCursorFacto
         }
 
         @Override
+        public boolean isSizeCheap() {
+            return masterCursor == null || masterCursor.isSizeCheap();
+        }
+
+        @Override
         public long size() {
             return masterCursor.size();
+        }
+
+        @Override
+        public long sizeEstimate() {
+            return masterCursor != null ? masterCursor.sizeEstimate() : -1;
+        }
+
+        @Override
+        public long sizeUpperBound() {
+            return masterCursor != null ? masterCursor.sizeUpperBound() : -1;
         }
 
         @Override
@@ -1192,8 +1216,23 @@ public class WindowJoinFastRecordCursorFactory extends AbstractRecordCursorFacto
         }
 
         @Override
+        public boolean isSizeCheap() {
+            return masterCursor == null || masterCursor.isSizeCheap();
+        }
+
+        @Override
         public long size() {
             return masterCursor.size();
+        }
+
+        @Override
+        public long sizeEstimate() {
+            return masterCursor != null ? masterCursor.sizeEstimate() : -1;
+        }
+
+        @Override
+        public long sizeUpperBound() {
+            return masterCursor != null ? masterCursor.sizeUpperBound() : -1;
         }
 
         @Override

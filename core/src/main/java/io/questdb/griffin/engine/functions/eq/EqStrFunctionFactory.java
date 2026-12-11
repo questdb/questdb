@@ -34,6 +34,7 @@ import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class EqStrFunctionFactory implements FunctionFactory {
@@ -77,6 +78,7 @@ public class EqStrFunctionFactory implements FunctionFactory {
 
     private Function createHalfConstantFunc(Function constFunc, Function varFunc) {
         CharSequence constValue = constFunc.getStrA(null);
+        Misc.free(constFunc);
         if (constValue == null) {
             return new NullCheckFunc(varFunc);
         }

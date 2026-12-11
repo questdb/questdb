@@ -37,6 +37,7 @@ import io.questdb.griffin.engine.functions.IntFunction;
 import io.questdb.griffin.engine.functions.LongFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class ExtractFromTimestampFunctionFactory implements FunctionFactory {
@@ -54,6 +55,13 @@ public class ExtractFromTimestampFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
+        final Function result = newExtractFunction(args, argPositions);
+        // the returned function implements its part and does not keep the part argument
+        Misc.free(args.getQuick(0));
+        return result;
+    }
+
+    private static Function newExtractFunction(ObjList<Function> args, IntList argPositions) throws SqlException {
         final CharSequence part = args.getQuick(0).getStrA(null);
         final Function arg = args.getQuick(1);
         final TimestampDriver driver = ColumnType.getTimestampDriver(ColumnType.getTimestampType(arg.getType()));

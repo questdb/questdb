@@ -31,6 +31,7 @@ import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.VarcharTypeDriver;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.griffin.SqlExecutionContext;
@@ -438,7 +439,8 @@ class WalEventWriter implements Closeable {
 
     int appendViewDefinition(
             @NotNull String viewSql,
-            @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies
+            @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies,
+            int formatVersion
     ) {
         startOffset = eventMem.getAppendOffset() - Integer.BYTES;
         eventMem.putLong(txn);
@@ -462,6 +464,13 @@ class WalEventWriter implements Closeable {
                     eventMem.putStr(key);
                 }
             }
+        }
+
+        // The format version trails the event, which a reader that predates it does not read. A definition of the
+        // initial version leaves it out, so its event is the one an earlier release writes, see
+        // ViewDefinition.append().
+        if (formatVersion > ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION_INITIAL) {
+            eventMem.putInt(formatVersion);
         }
 
         eventMem.putInt(startOffset, (int) (eventMem.getAppendOffset() - startOffset));
