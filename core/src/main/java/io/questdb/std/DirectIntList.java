@@ -59,7 +59,7 @@ public class DirectIntList implements Mutable, Closeable, Reopenable {
         final long capacityBytes = capacity * Integer.BYTES;
         this.initialCapacity = capacityBytes;
         if (!keepClosed) {
-            this.address = capacityBytes > 0 ? Unsafe.malloc(capacityBytes, memoryTag) : 0;
+            this.address = capacityBytes > 0 ? Unsafe.malloc(capacityBytes, memoryTag, memoryTracker) : 0;
             this.capacity = capacityBytes;
             this.pos = address;
             this.limit = pos + capacityBytes;

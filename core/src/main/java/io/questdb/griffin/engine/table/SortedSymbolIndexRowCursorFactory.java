@@ -108,7 +108,8 @@ public class SortedSymbolIndexRowCursorFactory implements KeyOrderedRowCursorFac
 
     @Override
     public long getRowCount(PageFrame pageFrame, int keyLo, int keyHi, long rowLo, long rowHi, long maxCount) {
-        if (pageFrame.getPartitionFrameState() != 0
+        if (!pageFrame.isExactRowCount()
+                || pageFrame.getPartitionFrameState() != 0
                 || !(pageFrame.getIndexReader(columnIndex, IndexReader.DIR_FORWARD) instanceof BitmapIndexFwdReader reader)) {
             return -1;
         }

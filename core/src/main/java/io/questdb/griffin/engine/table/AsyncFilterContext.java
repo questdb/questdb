@@ -161,8 +161,7 @@ public class AsyncFilterContext extends AsyncFilter implements Mutable {
             PageFrameMemoryRecord record,
             PageFrameAddressCache addressCache,
             int slotId,
-            int frameIndex,
-            long frameRowCount
+            int frameIndex
     ) {
         final IntHashSet filterColumns = getFilterUsedColumnIndexes();
         final boolean isLateMaterialization = shouldUseLateMaterialization(
@@ -174,7 +173,8 @@ public class AsyncFilterContext extends AsyncFilter implements Mutable {
         final PageFrameMemory frameMemory = isLateMaterialization ? pool.navigateTo(frameIndex, filterColumns) : pool.navigateTo(frameIndex);
         record.init(frameMemory);
         final DirectLongList rows = getFilteredRows(slotId);
-        filterFrame(slotId, frameMemory, record, addressCache, frameRowCount);
+        // A frame whose row count is inexact reports its decoded count once decoded.
+        filterFrame(slotId, frameMemory, record, addressCache, frameMemory.getRowCount());
         if (isLateMaterialization && rows.size() > 0 && frameMemory.populateRemainingColumns(filterColumns, rows, false)) {
             final PageFrameFilteredMemoryRecord filteredRecord = getPageFrameFilteredMemoryRecord(slotId);
             filteredRecord.of(frameMemory, record, filterColumns);

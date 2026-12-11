@@ -339,8 +339,25 @@ public class HorizonJoinProjectionRecordCursorFactory extends AbstractRecordCurs
         }
 
         @Override
+        public boolean isSizeCheap() {
+            return masterCursor == null || masterCursor.isSizeCheap();
+        }
+
+        @Override
         public long size() {
             final long masterSize = masterCursor.size();
+            return masterSize >= 0 && masterSize <= Long.MAX_VALUE / offsetCount ? masterSize * offsetCount : -1;
+        }
+
+        @Override
+        public long sizeEstimate() {
+            final long masterSize = masterCursor != null ? masterCursor.sizeEstimate() : -1;
+            return masterSize >= 0 && masterSize <= Long.MAX_VALUE / offsetCount ? masterSize * offsetCount : -1;
+        }
+
+        @Override
+        public long sizeUpperBound() {
+            final long masterSize = masterCursor != null ? masterCursor.sizeUpperBound() : -1;
             return masterSize >= 0 && masterSize <= Long.MAX_VALUE / offsetCount ? masterSize * offsetCount : -1;
         }
 

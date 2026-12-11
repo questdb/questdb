@@ -178,6 +178,11 @@ public class StaleViewCheckFactory implements RecordCursorFactory {
     }
 
     @Override
+    public boolean supportsReversePageFrameScan() {
+        return base.supportsReversePageFrameScan();
+    }
+
+    @Override
     public boolean supportsUpdateRowId(TableToken tableName) {
         return base.supportsUpdateRowId(tableName);
     }

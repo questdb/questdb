@@ -67,6 +67,14 @@ public interface TableAccessInfo {
     boolean hasCoveringIndex(int columnIndex);
 
     /**
+     * Whether the table has any cold Delta partition, making {@link #getRowCount()} neither an upper bound nor a
+     * floor on the rows a scan returns.
+     */
+    default boolean hasDelta() {
+        return false;
+    }
+
+    /**
      * Whether the table has a parquet partition and a column whose type a change re-keyed after its creation, so a
      * parquet partition may store it in another type than the table declares.
      */

@@ -435,8 +435,23 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
         }
 
         @Override
+        public boolean isSizeCheap() {
+            return baseCursor == null || baseCursor.isSizeCheap();
+        }
+
+        @Override
         public long size() {
             return baseCursor.size();
+        }
+
+        @Override
+        public long sizeEstimate() {
+            return baseCursor != null ? baseCursor.sizeEstimate() : -1;
+        }
+
+        @Override
+        public long sizeUpperBound() {
+            return baseCursor != null ? baseCursor.sizeUpperBound() : -1;
         }
 
         @Override
@@ -626,8 +641,23 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
         }
 
         @Override
+        public boolean isSizeCheap() {
+            return baseCursor == null || baseCursor.isSizeCheap();
+        }
+
+        @Override
         public long size() {
             return baseCursor.size();
+        }
+
+        @Override
+        public long sizeEstimate() {
+            return baseCursor != null ? baseCursor.sizeEstimate() : -1;
+        }
+
+        @Override
+        public long sizeUpperBound() {
+            return baseCursor != null ? baseCursor.sizeUpperBound() : -1;
         }
 
         @Override

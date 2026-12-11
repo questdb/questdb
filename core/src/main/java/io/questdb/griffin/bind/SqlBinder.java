@@ -82,6 +82,7 @@ import io.questdb.griffin.plan.logical.SetOperationKind;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.SortPlan;
+import io.questdb.griffin.plan.logical.Subquery;
 import io.questdb.std.Chars;
 import io.questdb.std.GenericLexer;
 import io.questdb.std.IntHashSet;
@@ -218,7 +219,7 @@ public final class SqlBinder implements Mutable {
      */
     public void markWildcardReads(LogicalPlan root) {
         if (ctx.isViewDefinitionCompile) {
-            wildcardReads.mark(root, ctx.wildcardColumnIds);
+            wildcardReads.mark(root, ctx.wildcardColumnIds, ctx.functionSources, ctx.foldedSubqueries);
         }
     }
 
@@ -228,6 +229,21 @@ public final class SqlBinder implements Mutable {
      */
     public ObjList<ScanPlan> getEveryColumnReadTables() {
         return wildcardReads.getEveryColumnReadScans();
+    }
+
+    /**
+     * At the same index as {@link #getEveryColumnReadTables()}: the expression sub-query that owns the scan, or null
+     * for a scan of the statement's own plan tree, see {@link WildcardReads#getEveryColumnReadSubqueries()}.
+     */
+    public ObjList<Subquery> getEveryColumnReadSubqueries() {
+        return wildcardReads.getEveryColumnReadSubqueries();
+    }
+
+    /**
+     * Returns expression sub-queries dropped by bind-time folding during a view definition compile.
+     */
+    public ObjList<Subquery> getFoldedSubqueries() {
+        return ctx.foldedSubqueries;
     }
 
     /**
@@ -410,10 +426,14 @@ public final class SqlBinder implements Mutable {
     // An object the principal may not see resolves exactly like a missing one. A model expanded from a view reads
     // the tables the view's definition names through the view, whose own visibility SqlParser checked when it
     // expanded the view; any other table, e.g. one a caller substitutes into the view, is read as the caller.
-    private static boolean isVisible(QueryModel source, TableToken token, SqlExecutionContext executionContext) throws SqlException {
-        final ExpressionNode view = source.getViewNameExpr();
+    private boolean isVisible(QueryModel source, TableToken token, SqlExecutionContext executionContext) throws SqlException {
+        final ExpressionNode view = effectiveViewExpr(source);
         return executionContext.getSecurityContext().isTableVisible(token)
                 || view != null && TableUtils.getTableFunctionView(view, executionContext).isDependency(token, executionContext.getCairoEngine());
+    }
+
+    private @Nullable ExpressionNode effectiveViewExpr(QueryModel source) {
+        return ctx.activeViewExpr != null ? ctx.activeViewExpr : source.getViewNameExpr();
     }
 
     /**
@@ -577,6 +597,7 @@ public final class SqlBinder implements Mutable {
         final BindScope scope = ctx.scope();
         final LowerCaseCharSequenceObjHashMap<CharSequence> previousHints = scope.currentHints;
         final ExpressionNode originatingView = model.getOriginatingViewNameExpr();
+        final ExpressionNode previousActiveView = ctx.activeViewExpr;
         final SqlExecutionContext.TableFunctionView previousView = executionContext.getTableFunctionView();
         int previousRequirementPosition = -1;
         boolean hasRequirementPosition = false;
@@ -593,14 +614,17 @@ public final class SqlBinder implements Mutable {
                 hasExpandedView = true;
             }
             scope.currentHints = mergeHints(model, scope.currentHints);
-            final ExpressionNode view = model.getViewNameExpr();
-            if (view != null) {
-                executionContext.setTableFunctionView(TableUtils.getTableFunctionView(view, executionContext));
+            if (ctx.activeViewExpr == null && model.getViewNameExpr() != null) {
+                ctx.activeViewExpr = model.getViewNameExpr();
+            }
+            if (ctx.activeViewExpr != null) {
+                executionContext.setTableFunctionView(TableUtils.getTableFunctionView(ctx.activeViewExpr, executionContext));
             }
             return bindQueryWithHints(model, executionContext);
         } finally {
             modelDepth--;
             scope.currentHints = previousHints;
+            ctx.activeViewExpr = previousActiveView;
             executionContext.setTableFunctionView(previousView);
             if (hasExpandedView) {
                 ctx.expandedViews.setPos(ctx.expandedViews.size() - 1);
@@ -1011,7 +1035,7 @@ public final class SqlBinder implements Mutable {
             }
             final String expiryPredicate = expiryPolicy == null ? null : expiryReadBinder.predicateAt(expiryPolicy, table.getMetadataVersion());
             if (expiryPredicate != null && ExpiryReadBinder.isQueryPolicy(expiryPredicate)) {
-                return bindTimestamp(expiryReadBinder.bindQueryRead(table.getTableToken(), expiryPolicy, source.getViewNameExpr(), tableName.position, executionContext), source);
+                return bindTimestamp(expiryReadBinder.bindQueryRead(table.getTableToken(), expiryPolicy, effectiveViewExpr(source), tableName.position, executionContext), source);
             }
             final ScanPlan scan = bindScan(source, tableName, table.getTableToken(), table.getMetadataVersion(), executionContext);
             bindScanColumns(scan, table);
@@ -1554,7 +1578,7 @@ public final class SqlBinder implements Mutable {
             scan.markSequencedUpdate();
         }
         scan.setHints(scanHints(source, executionContext));
-        final ExpressionNode view = source.getViewNameExpr();
+        final ExpressionNode view = effectiveViewExpr(source);
         if (view != null) {
             // SqlParser.compileViewQuery() stamps the name of every view it expands with the definition it expanded
             final SqlExecutionContext.TableFunctionView expanded = view.tableFunctionView;

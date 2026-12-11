@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
@@ -58,6 +59,7 @@ import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.IntervalSearch;
+import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.plan.logical.BindVariableExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
@@ -155,6 +157,8 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             final int columnId = ReferencedColumns.referencedColumnId(expression);
             if (columnId > -1) {
                 foldedReferences.add(foldedReference(columnId, expression.getPosition()));
+            } else if (expression instanceof CursorExpression cursor && ctx.isViewDefinitionCompile && ctx.valueSubqueryDepth == 0) {
+                ctx.foldedSubqueries.add(cursor.getSubquery());
             }
             return TreeWalk.CONTINUE;
         };
@@ -1347,11 +1351,15 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
      */
     private CursorExpression createCompiledCursor(ExpressionNode node, SqlExecutionContext executionContext) throws SqlException {
         final boolean wasViewMetadataSubquery = executionContext.isViewMetadataSubquery();
+        final SqlExecutionContext.TableFunctionView previousTableFunctionView = executionContext.getTableFunctionView();
+        final ExpressionNode previousActiveView = enterSubqueryView(node.queryModel, executionContext);
         executionContext.setViewMetadataSubquery(false);
         try {
             return nextCursor().of(subqueryCompiler.compileSubquery(node.queryModel, node.position, executionContext), node.position);
         } finally {
             executionContext.setViewMetadataSubquery(wasViewMetadataSubquery);
+            ctx.activeViewExpr = previousActiveView;
+            executionContext.setTableFunctionView(previousTableFunctionView);
         }
     }
 
@@ -2050,15 +2058,41 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
      * {@link SqlExecutionRequirements#checkViewMetadataSubquery}.
      */
     Subquery bindSubquery(ExpressionNode node, SqlExecutionContext executionContext) throws SqlException {
-        if (!executionContext.isViewMetadataSubquery()) {
-            return subqueryCompiler.bindSubquery(node.queryModel, node.position, executionContext);
+        final boolean wasViewMetadataSubquery = executionContext.isViewMetadataSubquery();
+        final SqlExecutionContext.TableFunctionView previousTableFunctionView = executionContext.getTableFunctionView();
+        final ExpressionNode previousActiveView = enterSubqueryView(node.queryModel, executionContext);
+        if (wasViewMetadataSubquery) {
+            executionContext.setViewMetadataSubquery(false);
         }
-        executionContext.setViewMetadataSubquery(false);
         try {
             return subqueryCompiler.bindSubquery(node.queryModel, node.position, executionContext);
         } finally {
-            executionContext.setViewMetadataSubquery(true);
+            if (wasViewMetadataSubquery) {
+                executionContext.setViewMetadataSubquery(true);
+            }
+            ctx.activeViewExpr = previousActiveView;
+            executionContext.setTableFunctionView(previousTableFunctionView);
         }
+    }
+
+    /**
+     * Scopes view authority for an expression sub-query. A sub-query written in the text of a view whose definition
+     * records sub-query reads inherits the enclosing view; any other sub-query (one written by the statement, carried
+     * in a statement-declared variable, or written in an earlier-release view) clears {@link BindContext#activeViewExpr}
+     * so its scans read as the caller (or through any view the sub-query itself names).
+     */
+    private ExpressionNode enterSubqueryView(QueryModel model, SqlExecutionContext executionContext) throws SqlException {
+        final ExpressionNode previousActiveView = ctx.activeViewExpr;
+        final boolean isReadThroughView = previousActiveView != null
+                && model.isWrittenInView()
+                && TableUtils.getTableFunctionView(previousActiveView, executionContext).definition().hasSubQueryReads();
+        if (!isReadThroughView) {
+            ctx.activeViewExpr = null;
+            if (!model.isWrittenInView()) {
+                executionContext.setTableFunctionView(null);
+            }
+        }
+        return previousActiveView;
     }
 
     /**

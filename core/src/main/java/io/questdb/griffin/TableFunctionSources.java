@@ -224,6 +224,14 @@ public final class TableFunctionSources implements Closeable, Mutable {
         return copy;
     }
 
+    /**
+     * Returns the bound cursor-function call of {@code plan}, or null for a SHOW statement or unknown source.
+     */
+    public @Nullable FunctionExpression getCall(FunctionSourcePlan plan) {
+        final int index = prepared.indexOf(plan);
+        return index < 0 ? null : calls.getQuick(index);
+    }
+
     public RecordCursorFactory takeFactory(FunctionSourcePlan plan, SqlExecutionContext executionContext) throws SqlException {
         final RecordCursorFactory factory = takeSourceFactory(plan, executionContext);
         if (plan.getRecordName() == null) {

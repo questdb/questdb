@@ -113,6 +113,77 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRuntimeConstGateDoesNotAdvertiseReversePageFrameScan() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            execute("""
+                    CREATE TABLE t_rev AS (
+                        SELECT x::INT v, (to_timestamp('2024-01-01', 'yyyy-MM-dd') + (x - 1) * 60_000_000L) ts
+                        FROM long_sequence(120)
+                    ) TIMESTAMP(ts) PARTITION BY HOUR
+                    """);
+
+            // LimitRecordCursorFactory calls base.getCursor() and then base.getPageFrameCursor() when
+            // supportsReversePageFrameScan() is true. RuntimeConstGateRecordCursorFactory evaluates its
+            // filter on each open (single-open-per-execution contract), so it must report false to avoid
+            // evaluating scalar subqueries twice or flipping volatile gates mid-execution.
+            bindVariableService.setBoolean(0, true);
+            try (RecordCursorFactory ascFactory = select(
+                    "SELECT v, ts FROM t_rev WHERE ts BETWEEN '2024-01-01T00:10:00' AND '2024-01-01T01:40:00' AND $1::boolean LIMIT -2"
+            )) {
+                final RecordCursorFactory gate = findFactory(ascFactory, RuntimeConstGateRecordCursorFactory.class);
+                Assert.assertNotNull("deterministic runtime-const WHERE must gate", gate);
+                Assert.assertFalse("gate must not advertise reverse page-frame scan", gate.supportsReversePageFrameScan());
+
+                assertQueryResult(ascFactory, """
+                        v\tts
+                        100\t2024-01-01T01:39:00.000000Z
+                        101\t2024-01-01T01:40:00.000000Z
+                        """);
+                bindVariableService.setBoolean(0, false);
+                assertRowCount(0, ascFactory);
+                bindVariableService.setBoolean(0, true);
+                assertQueryResult(ascFactory, """
+                        v\tts
+                        100\t2024-01-01T01:39:00.000000Z
+                        101\t2024-01-01T01:40:00.000000Z
+                        """);
+            }
+
+            try (RecordCursorFactory descFactory = select(
+                    "SELECT v, ts FROM t_rev WHERE ts BETWEEN '2024-01-01T00:10:00' AND '2024-01-01T01:40:00' AND $1::boolean ORDER BY ts DESC LIMIT -2"
+            )) {
+                final RecordCursorFactory gate = findFactory(descFactory, RuntimeConstGateRecordCursorFactory.class);
+                Assert.assertNotNull(gate);
+                Assert.assertFalse(gate.supportsReversePageFrameScan());
+                assertQueryResult(descFactory, """
+                        v\tts
+                        12\t2024-01-01T00:11:00.000000Z
+                        11\t2024-01-01T00:10:00.000000Z
+                        """);
+                bindVariableService.setBoolean(0, false);
+                assertRowCount(0, descFactory);
+            }
+
+            try (RecordCursorFactory nonDetFactory = select(
+                    "SELECT v, ts FROM t_rev WHERE ts BETWEEN '2024-01-01T00:10:00' AND '2024-01-01T01:40:00' AND (SELECT rnd_boolean()) LIMIT -2"
+            )) {
+                final RecordCursorFactory gate = findFactory(nonDetFactory, RuntimeConstGateRecordCursorFactory.class);
+                Assert.assertNotNull("volatile boolean scalar subquery WHERE must gate", gate);
+                Assert.assertFalse("volatile gate must not advertise reverse page-frame scan", gate.supportsReversePageFrameScan());
+            }
+        });
+    }
+
+    private void assertQueryResult(RecordCursorFactory factory, String expected) throws Exception {
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            sink.clear();
+            println(factory.getMetadata(), cursor);
+            TestUtils.assertEquals(expected, sink);
+        }
+    }
+
+    @Test
     public void testBindVarBooleanReEvaluatedPerExecution() throws Exception {
         // A single compiled gate factory must re-read the runtime constant on every open: a false
         // bind value yields no rows, a true bind value yields all rows, proving the value is never

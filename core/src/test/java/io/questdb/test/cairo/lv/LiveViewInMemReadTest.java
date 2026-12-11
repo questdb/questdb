@@ -100,6 +100,37 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testReversePageFrameNegativeLimitWithIntervalFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            createSeamSplitLv();
+            // Add an un-flushed lead batch so the in-memory tier leads disk.
+            final long dataStart = 1_700_000_000_000_000L;
+            final long leadStart = dataStart + 5_000_000L;
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                execute("INSERT INTO base (ts, x) VALUES " +
+                        "(" + (leadStart + 3) + ", 6), (" + (leadStart + 4) + ", 7)");
+                drainWalQueue();
+                // Within FLUSH EVERY 100ms so the refresh publishes to the in-mem lead without flushing to disk.
+                setCurrentMicros(550_000L);
+                drainJob(job);
+            }
+
+            final String ascSql = "SELECT x FROM lv WHERE ts >= " + (dataStart + 2) + " AND ts <= " + (leadStart + 4) + " LIMIT -3";
+            final String descSql = "SELECT x FROM lv WHERE ts >= " + (dataStart + 2) + " AND ts <= " + (leadStart + 4) + " ORDER BY ts DESC LIMIT -3";
+
+            try (RecordCursorFactory ascFactory = select(ascSql)) {
+                Assert.assertTrue(unwrapLvFactory(ascFactory).supportsReversePageFrameScan());
+            }
+            try (RecordCursorFactory descFactory = select(descSql)) {
+                Assert.assertTrue(unwrapLvFactory(descFactory).supportsReversePageFrameScan());
+            }
+
+            assertLvQuery(ascSql, "x\n5\n6\n7\n");
+            assertLvQuery(descSql, "x\n4\n3\n2\n");
+        });
+    }
+
+    @Test
     public void testFenceEligibleAndStampMatchesReaderSeqTxn() throws Exception {
         assertMemoryLeak(() -> {
             createIngestRefresh();

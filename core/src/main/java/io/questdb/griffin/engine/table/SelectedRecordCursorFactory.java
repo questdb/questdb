@@ -39,6 +39,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.TimeFrame;
@@ -243,6 +244,11 @@ public class SelectedRecordCursorFactory extends AbstractRecordCursorFactory {
     @Override
     public boolean supportsPageFrameCursor() {
         return base.supportsPageFrameCursor();
+    }
+
+    @Override
+    public boolean supportsReversePageFrameScan() {
+        return base.supportsReversePageFrameScan();
     }
 
     @Override
@@ -463,6 +469,16 @@ public class SelectedRecordCursorFactory extends AbstractRecordCursorFactory {
         }
 
         @Override
+        public long getDedupKeyPage(int key, int cell) {
+            return baseFrame.getDedupKeyPage(key, cell);
+        }
+
+        @Override
+        public int getDedupKeyPageCount() {
+            return baseFrame.getDedupKeyPageCount();
+        }
+
+        @Override
         public long getDesignatedTimestampPageAddress() {
             return baseFrame.getDesignatedTimestampPageAddress();
         }
@@ -553,6 +569,21 @@ public class SelectedRecordCursorFactory extends AbstractRecordCursorFactory {
         }
 
         @Override
+        public long getResolvedRowCount() {
+            return baseFrame.getResolvedRowCount();
+        }
+
+        @Override
+        public long getRowCountHi() {
+            return baseFrame.getRowCountHi();
+        }
+
+        @Override
+        public long getRowCountLo() {
+            return baseFrame.getRowCountLo();
+        }
+
+        @Override
         public boolean isSkipSkeleton() {
             return baseFrame.isSkipSkeleton();
         }
@@ -587,6 +618,11 @@ public class SelectedRecordCursorFactory extends AbstractRecordCursorFactory {
         }
 
         @Override
+        public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, RecordCursor.Counter counter) {
+            baseCursor.calculateSize(circuitBreaker, counter);
+        }
+
+        @Override
         public void close() {
             baseCursor = Misc.free(baseCursor);
         }
@@ -614,6 +650,11 @@ public class SelectedRecordCursorFactory extends AbstractRecordCursorFactory {
         @Override
         public boolean hasCustomFrames() {
             return baseCursor.hasCustomFrames();
+        }
+
+        @Override
+        public boolean hasInexactFrames() {
+            return baseCursor.hasInexactFrames();
         }
 
         @Override
@@ -650,6 +691,16 @@ public class SelectedRecordCursorFactory extends AbstractRecordCursorFactory {
         @Override
         public long size() {
             return baseCursor.size();
+        }
+
+        @Override
+        public long sizeEstimate() {
+            return baseCursor.sizeEstimate();
+        }
+
+        @Override
+        public long sizeUpperBound() {
+            return baseCursor.sizeUpperBound();
         }
 
         @Override

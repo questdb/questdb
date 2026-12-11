@@ -378,14 +378,21 @@ public class AsyncWindowJoinRecordCursorFactory extends AbstractRecordCursorFact
             @NotNull SqlExecutionCircuitBreaker circuitBreaker,
             @Nullable PageFrameSequence<?> stealingFrameSequence
     ) {
-        final long frameRowCount = task.getFrameRowCount();
+        long frameRowCount = task.getFrameRowCount();
         assert frameRowCount > 0;
         final AsyncWindowJoinAtom atom = task.getFrameSequence(AsyncWindowJoinAtom.class).getAtom();
         final PageFrameMemory frameMemory = task.populateFrameMemory();
+        // A frame whose row count is inexact reports its decoded count once populated.
+        frameRowCount = task.getFrameRowCount();
         record.init(frameMemory);
         final DirectLongList rows = task.getFilteredRows();
         rows.clear();
         task.setFilteredRowCount(frameRowCount);
+        if (frameRowCount == 0) {
+            // An inexact frame can decode to no rows. It has no first or last master timestamp, and
+            // a slave lookup from NULL bounds would only reset the slave bookmark.
+            return;
+        }
 
         final int masterTimestampIndex = atom.getMasterTimestampIndex();
         final long windowLo = atom.getWindowLo();
@@ -497,10 +504,12 @@ public class AsyncWindowJoinRecordCursorFactory extends AbstractRecordCursorFact
             @NotNull SqlExecutionCircuitBreaker circuitBreaker,
             @Nullable PageFrameSequence<?> stealingFrameSequence
     ) {
-        final long frameRowCount = task.getFrameRowCount();
+        long frameRowCount = task.getFrameRowCount();
         assert frameRowCount > 0;
         final AsyncWindowJoinAtom atom = task.getFrameSequence(AsyncWindowJoinAtom.class).getAtom();
         final PageFrameMemory frameMemory = task.populateFrameMemory();
+        // A frame whose row count is inexact reports its decoded count once populated.
+        frameRowCount = task.getFrameRowCount();
         record.init(frameMemory);
         final DirectLongList rows = task.getFilteredRows();
         rows.clear();
@@ -645,10 +654,12 @@ public class AsyncWindowJoinRecordCursorFactory extends AbstractRecordCursorFact
             @NotNull SqlExecutionCircuitBreaker circuitBreaker,
             @Nullable PageFrameSequence<?> stealingFrameSequence
     ) {
-        final long frameRowCount = task.getFrameRowCount();
+        long frameRowCount = task.getFrameRowCount();
         assert frameRowCount > 0;
         final AsyncWindowJoinAtom atom = task.getFrameSequence(AsyncWindowJoinAtom.class).getAtom();
         final PageFrameMemory frameMemory = task.populateFrameMemory();
+        // A frame whose row count is inexact reports its decoded count once populated.
+        frameRowCount = task.getFrameRowCount();
         record.init(frameMemory);
         final DirectLongList rows = task.getFilteredRows();
         rows.clear();
@@ -790,10 +801,12 @@ public class AsyncWindowJoinRecordCursorFactory extends AbstractRecordCursorFact
             @NotNull SqlExecutionCircuitBreaker circuitBreaker,
             @Nullable PageFrameSequence<?> stealingFrameSequence
     ) {
-        final long frameRowCount = task.getFrameRowCount();
+        long frameRowCount = task.getFrameRowCount();
         assert frameRowCount > 0;
         final AsyncWindowJoinAtom atom = task.getFrameSequence(AsyncWindowJoinAtom.class).getAtom();
         final PageFrameMemory frameMemory = task.populateFrameMemory();
+        // A frame whose row count is inexact reports its decoded count once populated.
+        frameRowCount = task.getFrameRowCount();
         record.init(frameMemory);
         final DirectLongList rows = task.getFilteredRows();
         rows.clear();
@@ -1024,14 +1037,21 @@ public class AsyncWindowJoinRecordCursorFactory extends AbstractRecordCursorFact
             @NotNull SqlExecutionCircuitBreaker circuitBreaker,
             @Nullable PageFrameSequence<?> stealingFrameSequence
     ) {
-        final long frameRowCount = task.getFrameRowCount();
+        long frameRowCount = task.getFrameRowCount();
         assert frameRowCount > 0;
         final AsyncWindowJoinAtom atom = task.getFrameSequence(AsyncWindowJoinAtom.class).getAtom();
         final PageFrameMemory frameMemory = task.populateFrameMemory();
+        // A frame whose row count is inexact reports its decoded count once populated.
+        frameRowCount = task.getFrameRowCount();
         record.init(frameMemory);
         final DirectLongList rows = task.getFilteredRows();
         rows.clear();
         task.setFilteredRowCount(frameRowCount);
+        if (frameRowCount == 0) {
+            // An inexact frame can decode to no rows. It has no first or last master timestamp, and
+            // a slave lookup from NULL bounds would only reset the slave bookmark.
+            return;
+        }
 
         final int masterTimestampIndex = atom.getMasterTimestampIndex();
         final long windowLo = atom.getWindowLo();
@@ -1150,14 +1170,21 @@ public class AsyncWindowJoinRecordCursorFactory extends AbstractRecordCursorFact
             @NotNull SqlExecutionCircuitBreaker circuitBreaker,
             @Nullable PageFrameSequence<?> stealingFrameSequence
     ) {
-        final long frameRowCount = task.getFrameRowCount();
+        long frameRowCount = task.getFrameRowCount();
         assert frameRowCount > 0;
         final AsyncWindowJoinAtom atom = task.getFrameSequence(AsyncWindowJoinAtom.class).getAtom();
         final PageFrameMemory frameMemory = task.populateFrameMemory();
+        // A frame whose row count is inexact reports its decoded count once populated.
+        frameRowCount = task.getFrameRowCount();
         record.init(frameMemory);
         final DirectLongList rows = task.getFilteredRows();
         rows.clear();
         task.setFilteredRowCount(frameRowCount);
+        if (frameRowCount == 0) {
+            // An inexact frame can decode to no rows. It has no first or last master timestamp, and
+            // a slave lookup from NULL bounds would only reset the slave bookmark.
+            return;
+        }
 
         final int masterTimestampIndex = atom.getMasterTimestampIndex();
         final long windowLo = atom.getWindowLo();
@@ -1276,14 +1303,21 @@ public class AsyncWindowJoinRecordCursorFactory extends AbstractRecordCursorFact
             @NotNull SqlExecutionCircuitBreaker circuitBreaker,
             @Nullable PageFrameSequence<?> stealingFrameSequence
     ) {
-        final long frameRowCount = task.getFrameRowCount();
+        long frameRowCount = task.getFrameRowCount();
         assert frameRowCount > 0;
         final AsyncWindowJoinAtom atom = task.getFrameSequence(AsyncWindowJoinAtom.class).getAtom();
         final PageFrameMemory frameMemory = task.populateFrameMemory();
+        // A frame whose row count is inexact reports its decoded count once populated.
+        frameRowCount = task.getFrameRowCount();
         record.init(frameMemory);
         final DirectLongList rows = task.getFilteredRows();
         rows.clear();
         task.setFilteredRowCount(frameRowCount);
+        if (frameRowCount == 0) {
+            // An inexact frame can decode to no rows. It has no first or last master timestamp, and
+            // a slave lookup from NULL bounds would only reset the slave bookmark.
+            return;
+        }
 
         final int masterTimestampIndex = atom.getMasterTimestampIndex();
         final long windowLo = atom.getWindowLo();
@@ -1387,14 +1421,21 @@ public class AsyncWindowJoinRecordCursorFactory extends AbstractRecordCursorFact
             @NotNull SqlExecutionCircuitBreaker circuitBreaker,
             @Nullable PageFrameSequence<?> stealingFrameSequence
     ) {
-        final long frameRowCount = task.getFrameRowCount();
+        long frameRowCount = task.getFrameRowCount();
         assert frameRowCount > 0;
         final AsyncWindowJoinAtom atom = task.getFrameSequence(AsyncWindowJoinAtom.class).getAtom();
         final PageFrameMemory frameMemory = task.populateFrameMemory();
+        // A frame whose row count is inexact reports its decoded count once populated.
+        frameRowCount = task.getFrameRowCount();
         record.init(frameMemory);
         final DirectLongList rows = task.getFilteredRows();
         rows.clear();
         task.setFilteredRowCount(frameRowCount);
+        if (frameRowCount == 0) {
+            // An inexact frame can decode to no rows. It has no first or last master timestamp, and
+            // a slave lookup from NULL bounds would only reset the slave bookmark.
+            return;
+        }
 
         final int masterTimestampIndex = atom.getMasterTimestampIndex();
         final long windowLo = atom.getWindowLo();

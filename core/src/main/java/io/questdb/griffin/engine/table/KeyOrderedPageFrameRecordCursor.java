@@ -412,18 +412,15 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
             PageFrame frame = nextFrame();
             while (frame != null) {
                 final int frameIndex = addFrame(frame);
-                final long remaining = maxRowsAfterSkip - rowsProducedSinceSkip;
-                final long frameSize = frame.getPartitionHi() - frame.getPartitionLo();
-                final int inFrameHi = (int) Math.min(Math.min(frameSize, remaining), Integer.MAX_VALUE);
                 PageFrameMemory frameMemory = frame.getFormat() == PartitionFormat.PARQUET && keyCount > 1 && frame.getPartitionFrameState() == 0
-                        ? null : frameMemoryPool.navigateTo(frameIndex, inFrameHi);
+                        ? null : navigateToFrame(frame, frameIndex);
                 rowCursor = Misc.free(rowCursor);
                 rowCursor = keyCount > 1 ? keyOrderedFactory.getCursor(frame, frameMemory, keyLo, keyHi)
                         : keyOrderedFactory.getCursor(frame, frameMemory);
                 countWalk(testReadFrames);
                 if (rowCursor.hasNext()) {
                     if (frameMemory == null) {
-                        frameMemory = frameMemoryPool.navigateTo(frameIndex, inFrameHi);
+                        frameMemory = navigateToFrame(frame, frameIndex);
                     }
                     recordA.init(frameMemory);
                     recordA.setRowIndex(rowCursor.next());
@@ -607,6 +604,10 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
         return rowCount > Long.MAX_VALUE - position ? Long.MAX_VALUE : position + rowCount;
     }
 
+    private static boolean isDecodedFrame(PageFrame frame) {
+        return frame.getFormat() == PartitionFormat.PARQUET || frame.getPartitionFrameState() != 0;
+    }
+
     private static void countWalk(AtomicLong counter) {
         if (isWalkCounterEnabled) {
             counter.incrementAndGet();
@@ -739,6 +740,14 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
             }
             if (rowCount < 0) {
                 rowCount = windowStartsRowCount;
+            }
+            if (rowCount < 0 && gatherLo == 0 && readHi == Long.MAX_VALUE
+                    && keyOrderedFactory.isReadingEveryKey() && filter == null) {
+                // Full-table unfiltered key-ordered scan with inexact or varying-shift frames:
+                // count frames directly without gathering rows into the record chain.
+                toTopFrames();
+                super.calculateSize(circuitBreaker, counter);
+                return;
             }
             if (rowCount >= 0) {
                 counter.add(Math.max(0, Math.min(rowCount, readHi) - gatherLo));
@@ -950,6 +959,24 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
     }
 
     /**
+     * Counts the rows of every frame of the scan when every frame has an exact row count and a uniform index shift,
+     * returning -1 otherwise so gathered reads never treat declared spans or Delta frames as exact key-index counts.
+     */
+    private long countExactScanRows() {
+        toTopFrames();
+        long count = 0;
+        PageFrame frame;
+        while ((frame = frameCursor.next(Long.MAX_VALUE)) != null) {
+            circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+            if (!frame.isExactRowCount() || hasVaryingIndexShift(frame)) {
+                return -1;
+            }
+            count += frame.getPartitionHi() - frame.getPartitionLo();
+        }
+        return count;
+    }
+
+    /**
      * The rows of a read that the index orders: those of every row of the scan for a read of every key of the column,
      * and those the index counts for the keys otherwise, see {@link #countIndexRows(int, int)}, or -1 when it cannot
      * count them.
@@ -958,7 +985,7 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
         if (!isKeyOrderedByIndex()) {
             return -1;
         }
-        return keyOrderedFactory.isReadingEveryKey() ? countScanRows() : countIndexRows(0, keyCount);
+        return keyOrderedFactory.isReadingEveryKey() ? countExactScanRows() : countIndexRows(0, keyCount);
     }
 
     /**
@@ -1158,8 +1185,10 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
      * index direction and finding the key of each by its symbol key, and returns the rows the window of the gather takes
      * after the page frame, none once the record chain does not take a row.
      */
-    private long gatherFrame(int frameIndex, long rowCount, int keyLo, int keyHi, long rankLo, long rankHi, long remaining) {
-        recordA.init(frameMemoryPool.navigateTo(frameIndex));
+    private long gatherFrame(int frameIndex, int keyLo, int keyHi, long rankLo, long rankHi, long remaining) {
+        final PageFrameMemory frameMemory = frameMemoryPool.navigateTo(frameIndex);
+        recordA.init(frameMemory);
+        final long rowCount = frameMemory.getRowCount();
         final int columnIndex = keyOrderedFactory.getColumnIndex();
         final long indexKeyCount = symbolKeyIndexes.size();
         final long step = isBackward() ? -1 : 1;
@@ -1308,7 +1337,7 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
             }
             if (isDenseScan) {
                 long frameKeyRowCount = 1;
-                if (isFrameChecked && !isFrameMarkable) {
+                if (isFrameChecked && !isFrameMarkable && frame.getPartitionFrameState() == 0) {
                     countWalk(testFrameKeyCounts);
                     frameKeyRowCount = keyOrderedFactory.getRowCount(frame, keyLo, keyHi, frame.getPartitionLo(), frame.getPartitionHi() - 1, 0);
                 }
@@ -1321,7 +1350,7 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
                         isKeyMapPrepared = true;
                     }
                     countWalk(testDenseScanFrames);
-                    remaining = gatherFrame(frameIndex, frameRowCount, keyLo, keyHi, rankLo, rankHi, remaining);
+                    remaining = gatherFrame(frameIndex, keyLo, keyHi, rankLo, rankHi, remaining);
                     continue;
                 }
             }
@@ -1810,7 +1839,7 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
         try {
             PageFrame frame;
             while ((frame = frameCursor.next()) != null) {
-                if (frame.getFormat() == PartitionFormat.PARQUET) {
+                if (isDecodedFrame(frame)) {
                     parquetFrameCount++;
                     parquetRowCount += frame.getPartitionHi() - frame.getPartitionLo();
                 }
@@ -2553,7 +2582,7 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
             while ((frame = frameCursor.next()) != null) {
                 final int frameIndex = addFrame(frame);
                 final long frameRowCount = frame.getPartitionHi() - frame.getPartitionLo();
-                if (frame.getFormat() == PartitionFormat.PARQUET && frameRowCount > 0) {
+                if (isDecodedFrame(frame) && frameRowCount > 0) {
                     final PageFrameMemory frameMemory = frameMemoryPool.navigateTo(frameIndex);
                     recordA.init(frameMemory);
                     long keptRowCount = 0;

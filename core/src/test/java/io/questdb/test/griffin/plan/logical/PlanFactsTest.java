@@ -27,7 +27,10 @@ package io.questdb.test.griffin.plan.logical;
 import io.questdb.ParanoiaState;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.sql.TableRowCountProbe;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.NonDeterministicCalls;
@@ -42,6 +45,7 @@ import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.JoinEquality;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinKind;
+import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.OuterColumnExpression;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
@@ -490,6 +494,77 @@ public class PlanFactsTest extends AbstractCairoTest {
         step.clear();
         assertUndecided(step::getBuildSide, "JoinInput.buildSide");
         assertUndecided(step::getBuildSideRule, "JoinInput.buildSideRule");
+    }
+
+    @Test
+    public void testDeltaTableSuppressesCompileRowBoundsAndInvalidatesCachedRange() throws Exception {
+        final ScanPlan unitScan = new ScanPlan().of(tableToken(), 1, 0);
+        assertUndecided(unitScan::hasDelta, "ScanPlan.hasDelta");
+        unitScan.setHasDelta(true);
+        unitScan.setAccessPath(ScanPlan.AccessPath.PAGE_FRAMES, null);
+        Assert.assertTrue(unitScan.hasDelta());
+        Assert.assertNull(PhysicalProperties.rowBoundScan(unitScan));
+        Assert.assertNull(PhysicalProperties.rowFloorScan(unitScan));
+        Assert.assertNull(PhysicalProperties.rowCountScan(unitScan));
+        unitScan.clearAccessPath();
+        assertUndecided(unitScan::hasDelta, "ScanPlan.hasDelta");
+
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE small AS (SELECT x::INT k, x::LONG v, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(10)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE big AS (SELECT (x % 10 + 1)::INT k, x::LONG v, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(100)) TIMESTAMP(ts) PARTITION BY DAY");
+
+            final String lightJoinSql = "SELECT small.k, big.v FROM small JOIN big ON (k)";
+            final String fusedGroupBySql = "SELECT small.k, count() c FROM small JOIN big ON (k)";
+
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    RecordCursorFactory cachedLight = compiler.compile(lightJoinSql, sqlExecutionContext).getRecordCursorFactory();
+                    RecordCursorFactory cachedFused = compiler.compile(fusedGroupBySql, sqlExecutionContext).getRecordCursorFactory()
+            ) {
+                final JoinPlan preDeltaFusedJoin = find(compiler.getPlanForTesting(), JoinPlan.class);
+                Assert.assertNotNull(preDeltaFusedJoin);
+
+                try (TableWriter writer = getWriter("small")) {
+                    writer.getTxWriter().setPartitionDeltaActiveByTimestamp(writer.getPartitionTimestamp(0));
+                    writer.getTxWriter().setPartitionHasDelta(0, true);
+                    writer.bumpPartitionTableVersion();
+                }
+
+                // A cached fused hash-join GROUP BY whose compile-time build choice constrained small's row count
+                // must reject opening once small acquires a cold Delta partition.
+                Assert.assertThrows(TableReferenceOutOfDateException.class, () -> {
+                    try (RecordCursor ignored = cachedFused.getCursor(sqlExecutionContext)) {
+                        Assert.fail("expected TableReferenceOutOfDateException");
+                    }
+                });
+
+                // Re-compiling against the Delta-marked table treats small's row count as unknown and chooses SMALLER.
+                try (RecordCursorFactory deltaLight = compiler.compile(lightJoinSql, sqlExecutionContext).getRecordCursorFactory()) {
+                    final JoinPlan deltaJoin = find(compiler.getPlanForTesting(), JoinPlan.class);
+                    Assert.assertNotNull(deltaJoin);
+                    final JoinInput step = deltaJoin.getOrderedInputs().getQuick(1);
+                    Assert.assertEquals(BuildSide.SMALLER, step.getBuildSide());
+                    final ScanPlan smallScan = find(deltaJoin.getOrderedInputs().getQuick(0).getInput(), ScanPlan.class);
+                    Assert.assertNotNull(smallScan);
+                    Assert.assertTrue(smallScan.hasDelta());
+                    Assert.assertNull(PhysicalProperties.rowBoundScan(smallScan));
+                    Assert.assertNull(PhysicalProperties.rowFloorScan(smallScan));
+                }
+
+                // Clear Delta flag so opening cachedLight cleanly reads rows without a Delta decoder.
+                try (TableWriter writer = getWriter("small")) {
+                    writer.getTxWriter().setPartitionHasDelta(0, false);
+                    writer.bumpPartitionTableVersion();
+                }
+                try (RecordCursor cursor = cachedLight.getCursor(sqlExecutionContext)) {
+                    int count = 0;
+                    while (cursor.hasNext()) {
+                        count++;
+                    }
+                    Assert.assertEquals(100, count);
+                }
+            }
+        });
     }
 
     @Test

@@ -27,7 +27,6 @@ package io.questdb.griffin.engine.join;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
-import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.TimeFrame;
 import io.questdb.cairo.sql.TimeFrameCursor;
 import io.questdb.griffin.SqlException;
@@ -45,7 +44,6 @@ import org.jetbrains.annotations.Nullable;
  */
 public abstract class AbstractKeyedAsOfJoinRecordCursor extends AbstractAsOfJoinFastRecordCursor {
     protected final @Nullable Function keyCheck;
-    protected SqlExecutionCircuitBreaker circuitBreaker;
     protected boolean origHasSlave;
     protected int origSlaveFrameIndex = -1;
     protected long origSlaveRowId = -1;
@@ -131,8 +129,7 @@ public abstract class AbstractKeyedAsOfJoinRecordCursor extends AbstractAsOfJoin
         if (keyCheck != null) {
             keyCheck.init(masterCursor, executionContext);
         }
-        super.of(masterCursor, slaveCursor);
-        this.circuitBreaker = executionContext.getCircuitBreaker();
+        super.of(masterCursor, slaveCursor, executionContext.getCircuitBreaker());
     }
 
     @Override

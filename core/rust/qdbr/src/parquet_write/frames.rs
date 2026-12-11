@@ -32,7 +32,9 @@ use parquet2::metadata::{KeyValue, SortingColumn};
 
 use crate::parquet::error::{fmt_err, ParquetErrorExt, ParquetResult};
 use crate::parquet::qdb_metadata::{QdbMeta, QDB_META_KEY};
-use crate::parquet_metadata::types::SeqTxn;
+use crate::parquet_metadata::convert::RowGroupDedupSort;
+use crate::parquet_metadata::types::{SeqTxn, DEDUP_SORT_VERSION_UNSET};
+use crate::parquet_write::dedup_sort::{is_dedup_key_ordered, partition_row_key};
 use crate::parquet_write::file::ChunkedWriter;
 use crate::parquet_write::schema::Partition;
 
@@ -44,6 +46,13 @@ pub(crate) struct FrameAccumulator<P> {
     first_frame_start: usize,
     accumulated_rows: usize,
     rows_written_to_row_groups: usize,
+    // The dedup version every row is in the key order of, the ids of its non-timestamp keys, and
+    // whether each row group checks the order, see `set_dedup_sort`.
+    dedup_sort_version: i64,
+    dedup_key_ids: Vec<i32>,
+    is_dedup_sort_checked: bool,
+    // The claim of each written row group, when there is a version.
+    dedup_sorts: Vec<RowGroupDedupSort>,
 }
 
 impl<P> FrameAccumulator<P> {
@@ -54,7 +63,26 @@ impl<P> FrameAccumulator<P> {
             first_frame_start: 0,
             accumulated_rows: 0,
             rows_written_to_row_groups: 0,
+            dedup_sort_version: DEDUP_SORT_VERSION_UNSET,
+            dedup_key_ids: Vec::new(),
+            is_dedup_sort_checked: false,
+            dedup_sorts: Vec::new(),
         }
+    }
+
+    /// Claims the key order of dedup `version`, whose non-timestamp keys are the frame columns
+    /// with ids `key_ids`: each row group records the version, with the keys of its first and last
+    /// rows, see [`Self::dedup_sorts`]. With `is_checked`, only a row group whose rows are in that
+    /// order records it, see [`is_dedup_key_ordered`]; otherwise the caller vouches for every row.
+    pub(crate) fn set_dedup_sort(&mut self, version: i64, key_ids: Vec<i32>, is_checked: bool) {
+        self.dedup_sort_version = version;
+        self.dedup_key_ids = key_ids;
+        self.is_dedup_sort_checked = is_checked;
+    }
+
+    /// The claim of each row group written so far; empty without a version.
+    pub(crate) fn dedup_sorts(&self) -> &[RowGroupDedupSort] {
+        &self.dedup_sorts
     }
 
     pub(crate) fn has_full_row_group(&self) -> bool {
@@ -127,16 +155,70 @@ impl<P> FrameAccumulator<P> {
     }
 
     fn write_frames<W: Write>(
-        &self,
+        &mut self,
         writer: &mut ChunkedWriter<W>,
         last_frame_idx: usize,
         last_frame_end: usize,
     ) -> ParquetResult<()> {
+        if self.dedup_sort_version != DEDUP_SORT_VERSION_UNSET
+            && !self.is_row_group_ordered(last_frame_idx, last_frame_end)?
+        {
+            self.dedup_sorts.push(RowGroupDedupSort::UNSET);
+        } else if self.dedup_sort_version != DEDUP_SORT_VERSION_UNSET {
+            let first = if self.dedup_key_ids.is_empty() {
+                None
+            } else {
+                partition_row_key(
+                    &self.frames[0].0,
+                    &self.dedup_key_ids,
+                    self.first_frame_start,
+                )?
+            };
+            let last = if self.dedup_key_ids.is_empty() {
+                None
+            } else {
+                partition_row_key(
+                    &self.frames[last_frame_idx].0,
+                    &self.dedup_key_ids,
+                    last_frame_end - 1,
+                )?
+            };
+            self.dedup_sorts.push(RowGroupDedupSort {
+                version: self.dedup_sort_version,
+                keys: first.zip(last),
+            });
+        }
         let frames: Vec<&Partition> = self.frames[..=last_frame_idx]
             .iter()
             .map(|(frame, _)| frame)
             .collect();
         writer.write_row_group_from_partitions(&frames, self.first_frame_start, last_frame_end)
+    }
+
+    // Whether the rows of the next row group, up to row `last_frame_end` of frame
+    // `last_frame_idx`, are in the claimed key order: always when the caller vouches for it.
+    fn is_row_group_ordered(
+        &self,
+        last_frame_idx: usize,
+        last_frame_end: usize,
+    ) -> ParquetResult<bool> {
+        if !self.is_dedup_sort_checked {
+            return Ok(true);
+        }
+        let segments: Vec<(&Partition, usize, usize)> = self.frames[..=last_frame_idx]
+            .iter()
+            .enumerate()
+            .map(|(idx, (frame, _))| {
+                let lo = if idx == 0 { self.first_frame_start } else { 0 };
+                let hi = if idx == last_frame_idx {
+                    last_frame_end
+                } else {
+                    frame.columns[0].row_count
+                };
+                (frame, lo, hi)
+            })
+            .collect();
+        is_dedup_key_ordered(&segments, &self.dedup_key_ids)
     }
 }
 
@@ -194,6 +276,11 @@ impl PartitionFrameWriter {
 
     pub(crate) fn rows_written_to_row_groups(&self) -> usize {
         self.frames.rows_written_to_row_groups()
+    }
+
+    /// See [`FrameAccumulator::set_dedup_sort`].
+    pub(crate) fn set_dedup_sort(&mut self, version: i64, key_ids: Vec<i32>, is_checked: bool) {
+        self.frames.set_dedup_sort(version, key_ids, is_checked);
     }
 
     pub(crate) fn template(&self) -> &Partition {
@@ -268,7 +355,7 @@ impl PartitionFrameWriter {
             .map(|i| i as i32)
             .unwrap_or(-1);
         let (parquet_meta_bytes, _) =
-            crate::parquet_metadata::generate_parquet_metadata_with_chunk_ascii(
+            crate::parquet_metadata::convert::generate_parquet_metadata_with_dedup_sorts(
                 &col_infos,
                 self.chunked_writer.row_groups(),
                 designated_ts,
@@ -281,6 +368,7 @@ impl PartitionFrameWriter {
                 self.squash_tracker,
                 self.seq_txn,
                 true,
+                self.frames.dedup_sorts(),
                 self.chunked_writer.chunk_ascii(),
             )
             .context("generate_parquet_metadata failed")?;
@@ -796,6 +884,114 @@ mod tests {
         let metadata = read_metadata(&mut Cursor::new(buf)).unwrap();
         let sizes: Vec<usize> = metadata.row_groups.iter().map(|rg| rg.num_rows()).collect();
         assert_eq!(sizes, vec![4, 4, 2]);
+    }
+
+    #[test]
+    fn row_groups_record_the_keys_of_their_first_and_last_rows_across_frames() {
+        static A: [i64; 3] = [1, 2, 3];
+        static B: [i64; 1] = [4];
+        static C: [i64; 4] = [7, 8, 9, 10];
+        let template = frame(&[], 0);
+        let (schema, meta) = to_parquet_schema(&template, false, -1, SeqTxn::UNSET).unwrap();
+        let mut buf = Vec::new();
+        let mut chunked = ParquetWriter::new(&mut buf)
+            .with_row_group_size(Some(4))
+            .chunked_with_compressions(schema, to_encodings(&template), to_compressions(&template))
+            .unwrap();
+        let mut acc = FrameAccumulator::new(4);
+        acc.set_dedup_sort(3, vec![0], false);
+        // The last frame starts with two rows of column top.
+        for f in [frame(&A, 0), frame(&B, 0), frame(&C, 2)] {
+            acc.push(f, ());
+            while acc.has_full_row_group() {
+                acc.write_row_group(&mut chunked).unwrap();
+            }
+        }
+        acc.write_remaining(&mut chunked).unwrap();
+        chunked.finish(meta).unwrap();
+        let key = |value: Option<i64>| {
+            let mut key = Vec::new();
+            let ty = qdb_core::col_type::ColumnType::try_from(LONG_TYPE).unwrap();
+            match value {
+                Some(value) => qdb_core::dedup_key::append_key_from(
+                    &mut key,
+                    ty,
+                    &value.to_le_bytes(),
+                    None,
+                    0,
+                )
+                .unwrap(),
+                None => qdb_core::dedup_key::append_null_key(&mut key, ty).unwrap(),
+            }
+            key
+        };
+        assert_eq!(
+            acc.dedup_sorts(),
+            [
+                RowGroupDedupSort {
+                    version: 3,
+                    keys: Some((key(Some(1)), key(Some(4)))),
+                },
+                RowGroupDedupSort { version: 3, keys: Some((key(None), key(Some(8)))) },
+                RowGroupDedupSort {
+                    version: 3,
+                    keys: Some((key(Some(9)), key(Some(10)))),
+                },
+            ]
+        );
+    }
+
+    // A frame of a designated timestamp, id 0, and a LONG key, id 1: rows of `timestamps` and
+    // `keys`, which must be as long.
+    fn timestamp_key_frame(timestamps: &'static [i64], keys: &'static [i64]) -> Partition {
+        let mut timestamp = long_column("ts", timestamps, 0);
+        timestamp.data_type =
+            qdb_core::col_type::ColumnType::new(qdb_core::col_type::ColumnTypeTag::Timestamp, 0);
+        timestamp.designated_timestamp = true;
+        let mut key = long_column("k", keys, 0);
+        key.id = 1;
+        Partition {
+            table: "t".to_string(),
+            columns: vec![timestamp, key],
+        }
+    }
+
+    #[test]
+    fn checked_row_groups_claim_only_rows_in_key_order_across_frames() {
+        // Row groups of 3 rows: [1/5 1/6 | 1/7], [2/9 2/8 3/1], [3/2 | 4/0 4/0], [5/3].
+        // The first spans two frames and is in key order, the second has 2/8 after 2/9, the third
+        // spans two frames, its key repeats, and the last holds one row.
+        static T1: [i64; 2] = [1, 1];
+        static K1: [i64; 2] = [5, 6];
+        static T2: [i64; 4] = [1, 2, 2, 3];
+        static K2: [i64; 4] = [7, 9, 8, 1];
+        static T3: [i64; 4] = [3, 4, 4, 5];
+        static K3: [i64; 4] = [2, 0, 0, 3];
+        let template = timestamp_key_frame(&[], &[]);
+        let (schema, meta) = to_parquet_schema(&template, false, -1, SeqTxn::UNSET).unwrap();
+        let mut buf = Vec::new();
+        let mut chunked = ParquetWriter::new(&mut buf)
+            .with_row_group_size(Some(3))
+            .chunked_with_compressions(schema, to_encodings(&template), to_compressions(&template))
+            .unwrap();
+        let mut acc = FrameAccumulator::new(3);
+        acc.set_dedup_sort(3, vec![1], true);
+        for f in [
+            timestamp_key_frame(&T1, &K1),
+            timestamp_key_frame(&T2, &K2),
+            timestamp_key_frame(&T3, &K3),
+        ] {
+            acc.push(f, ());
+            while acc.has_full_row_group() {
+                acc.write_row_group(&mut chunked).unwrap();
+            }
+        }
+        acc.write_remaining(&mut chunked).unwrap();
+        chunked.finish(meta).unwrap();
+        let versions: Vec<i64> = acc.dedup_sorts().iter().map(|sort| sort.version).collect();
+        assert_eq!(versions, [3, DEDUP_SORT_VERSION_UNSET, 3, 3]);
+        assert_eq!(acc.dedup_sorts()[1], RowGroupDedupSort::UNSET);
+        assert!(acc.dedup_sorts()[0].keys.is_some());
     }
 
     #[test]

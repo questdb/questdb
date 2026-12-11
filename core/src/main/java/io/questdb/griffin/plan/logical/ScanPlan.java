@@ -67,6 +67,7 @@ public final class ScanPlan extends LeafPlan {
     private final LongList staticIntervals = new LongList();
     private AccessPath accessPath;
     private int depth;
+    private boolean hasDelta;
     private int hints;
     private int indexColumnId = -1;
     private SortDirection indexDirection = SortDirection.ASCENDING;
@@ -135,6 +136,7 @@ public final class ScanPlan extends LeafPlan {
     public void clearAccessPath() {
         accessPath = null;
         depth = 0;
+        hasDelta = false;
         excludedKeys.clear();
         indexKeys.clear();
         joinIntervals.clear();
@@ -479,6 +481,15 @@ public final class ScanPlan extends LeafPlan {
         return !hasHint(HINT_FORCE_USE_COVERING) && hasNullableKey();
     }
 
+    /**
+     * Whether the table holds any cold Delta partition at access path planning, making its declared row count neither
+     * an upper bound nor a floor on the rows the scan returns.
+     */
+    public boolean hasDelta() {
+        checkAccessPath("ScanPlan.hasDelta");
+        return hasDelta;
+    }
+
     public boolean hasHint(int hint) {
         return (hints & hint) != 0;
     }
@@ -666,6 +677,10 @@ public final class ScanPlan extends LeafPlan {
         excludedKeys.addAll(keys);
     }
 
+    public void setHasDelta(boolean hasDelta) {
+        this.hasDelta = hasDelta;
+    }
+
     public void setHints(int hints) {
         this.hints = hints;
     }
@@ -779,6 +794,7 @@ public final class ScanPlan extends LeafPlan {
         visitor.facts("sourceColumnIndexes", sourceColumnIndexes);
         visitor.fact("accessPath", accessPath);
         visitor.fact("depth", depth);
+        visitor.fact("hasDelta", hasDelta);
         visitor.fact("hints", hints);
         visitor.fact("indexDirection", indexDirection);
         visitor.fact("indexOrder", indexOrder);

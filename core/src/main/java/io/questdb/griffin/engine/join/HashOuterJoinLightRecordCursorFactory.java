@@ -155,7 +155,7 @@ public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCur
         try {
             masterCursor = masterFactory.getCursor(executionContext);
             if (buildSide == BuildSide.SMALLER
-                    && BuildSide.smaller(masterCursor.size(), slaveCursor.size(), BuildSide.SLAVE) == BuildSide.MASTER) {
+                    && BuildSide.smaller(masterCursor.sizeEstimate(), slaveCursor.sizeEstimate(), BuildSide.SLAVE) == BuildSide.MASTER) {
                 final RecordCursor temp = masterCursor;
                 masterCursor = slaveCursor;
                 slaveCursor = temp;

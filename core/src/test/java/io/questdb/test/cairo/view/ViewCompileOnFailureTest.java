@@ -435,7 +435,7 @@ public class ViewCompileOnFailureTest extends AbstractViewTest {
         final ViewGraph viewGraph = engine.getViewGraph();
         final ViewDefinition current = viewGraph.getViewDefinition(viewToken);
         final ViewDefinition audited = new ViewDefinition();
-        audited.init(viewToken, current.getViewSql(), current.getDependencies(), current.getSeqTxn(), true);
+        audited.init(viewToken, current.getViewSql(), current.getDependencies(), current.getFormatVersion(), current.getSeqTxn(), true);
         viewGraph.removeView(viewToken);
         Assert.assertTrue(viewGraph.addView(audited));
     }

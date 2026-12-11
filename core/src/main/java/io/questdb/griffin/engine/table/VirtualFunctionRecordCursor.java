@@ -200,9 +200,24 @@ public class VirtualFunctionRecordCursor implements RecordCursor {
     }
 
     @Override
+    public boolean isSizeCheap() {
+        return baseCursor == null || baseCursor.isSizeCheap();
+    }
+
+    @Override
     public long size() {
         assert baseCursor != null;
         return baseCursor.size();
+    }
+
+    @Override
+    public long sizeEstimate() {
+        return baseCursor != null ? baseCursor.sizeEstimate() : -1;
+    }
+
+    @Override
+    public long sizeUpperBound() {
+        return baseCursor != null ? baseCursor.sizeUpperBound() : -1;
     }
 
     @Override

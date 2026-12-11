@@ -233,6 +233,7 @@ public class MutableModelsTest {
         model.setWhereClause(newExpressionNode());
         model.addOrderBy(newExpressionNode(), QueryModel.ORDER_DIRECTION_DESCENDING);
         model.addGroupBy(newExpressionNode());
+        model.setWrittenInView(true);
         // Setup HorizonJoinContext
         HorizonJoinContext hjc = model.getHorizonJoinContext();
         hjc.setMode(HorizonJoinContext.MODE_RANGE);

@@ -324,14 +324,20 @@ final class PivotBinder implements Mutable {
     }
 
     // Compiles a sub-query whose rows binding reads, of which the plan keeps only the values, see
-    // BindContext.valueSubqueryDepth.
+    // BindContext.valueSubqueryDepth. Runs as the principal rather than through any enclosing view.
     private RecordCursorFactory compileValueSubquery(ExpressionNode subquery, int position, SqlExecutionContext executionContext)
             throws SqlException {
+        final ExpressionNode previousActiveView = ctx.activeViewExpr;
+        final SqlExecutionContext.TableFunctionView previousTableFunctionView = executionContext.getTableFunctionView();
+        ctx.activeViewExpr = null;
+        executionContext.setTableFunctionView(null);
         ctx.valueSubqueryDepth++;
         try {
             return subqueryCompiler.compileSubqueryFactory(subquery.queryModel, position, executionContext);
         } finally {
             ctx.valueSubqueryDepth--;
+            ctx.activeViewExpr = previousActiveView;
+            executionContext.setTableFunctionView(previousTableFunctionView);
         }
     }
 

@@ -686,6 +686,7 @@ final class AccessPathPlanning implements Mutable {
         final boolean hasModel = hasExtractor && intervals.hasIntervalFilters();
         scan.setIntervalScan(hasExtractor ? intervals.getIntervalScan() : ScanPlan.IntervalScan.NONE, intervals.getStaticIntervals());
         table = context.getTableAccessInfo(scan);
+        scan.setHasDelta(table.hasDelta());
         tableColumnIndexes.clear();
         for (int i = 0, n = output.getColumnCount(); i < n; i++) {
             final int columnIndex = table.getColumnIndex(output.getColumnName(i));

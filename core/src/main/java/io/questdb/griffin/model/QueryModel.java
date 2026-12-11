@@ -155,6 +155,8 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
     private ObjList<IntList> groupingSets;
     private boolean isCteModel;
     private boolean isUpdateModel;
+    // whether the parser parsed the model from the text of a view the statement reads, see isWrittenInView()
+    private boolean isWrittenInView;
     private ExpressionNode joinCriteria;
     private int joinKeywordPosition;
     private int joinType = JOIN_NONE;
@@ -336,6 +338,7 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
         //  default is SELECT
         isUpdateModel = false;
         isCommaJoin = false;
+        isWrittenInView = false;
         isCteModel = false;
         modelType = ExecutionModel.QUERY;
         standaloneUnnest = false;
@@ -787,6 +790,14 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
         return isUpdateModel;
     }
 
+    /**
+     * Whether the parser parsed the model from the text of a view the statement reads, rather than from the
+     * statement's own text, see {@link #setWrittenInView}.
+     */
+    public boolean isWrittenInView() {
+        return isWrittenInView;
+    }
+
     public void recordViewAudits(ObjList<ViewAuditModel> viewAudits) {
         for (int i = 0, n = viewAudits.size(); i < n; i++) {
             final ViewAuditModel viewAudit = viewAudits.getQuick(i);
@@ -1001,6 +1012,10 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
 
     public void setWhereClause(ExpressionNode whereClause) {
         this.whereClause = whereClause;
+    }
+
+    public void setWrittenInView(boolean isWrittenInView) {
+        this.isWrittenInView = isWrittenInView;
     }
 
     @Override

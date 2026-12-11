@@ -221,7 +221,7 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
             case MASTER -> true;
             case FIXED_MASTER, SLAVE -> false;
             case SMALLER ->
-                    BuildSide.smaller(masterCursor.size(), slaveCursor.size(), BuildSide.SLAVE) == BuildSide.MASTER;
+                    BuildSide.smaller(masterCursor.sizeEstimate(), slaveCursor.sizeEstimate(), BuildSide.SLAVE) == BuildSide.MASTER;
         };
     }
 

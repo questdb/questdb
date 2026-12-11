@@ -552,14 +552,15 @@ public final class PhysicalProperties {
      * The scan whose table's row count bounds the rows the factory returns, null when no table does: a table scan
      * returns at most the rows of its table, and a filter, a projection, a keyed GROUP BY, a DISTINCT, a sort, a window,
      * a LIMIT and a decorrelation domain read at most the rows of their input. A scan of a live view returns rows its
-     * table does not hold yet, so it bounds none.
+     * table does not hold yet, and a cold Delta table's declared row count excludes late Delta runs, so neither bounds
+     * its rows.
      */
     public static ScanPlan rowBoundScan(LogicalPlan plan) {
         LogicalPlan node = plan;
         while (node != null && !(node instanceof ScanPlan)) {
             node = boundingInput(node);
         }
-        return node instanceof ScanPlan scan && !scan.getTableToken().isLiveView() ? scan : null;
+        return node instanceof ScanPlan scan && !scan.getTableToken().isLiveView() && !scan.hasDelta() ? scan : null;
     }
 
     /**
@@ -586,7 +587,7 @@ public final class PhysicalProperties {
             node = boundingInput(node);
         }
         return node instanceof ScanPlan scan && scan.getAccessPath() == ScanPlan.AccessPath.PAGE_FRAMES && !scan.isIntervalScan()
-                && scan.getResidual() == null ? scan : null;
+                && scan.getResidual() == null && !scan.hasDelta() ? scan : null;
     }
 
     /**

@@ -54,6 +54,7 @@ public final class PlanTable implements Mutable, TableAccessInfo {
     private LowerCaseCharSequenceIntHashMap columnIndexes = new LowerCaseCharSequenceIntHashMap();
     private TableDescriptor descriptor;
     private boolean hasConvertedColumns;
+    private boolean hasDelta;
     private boolean hasParquetConvertedColumns;
     private boolean hasParquetPartitions;
     private boolean isReadByPlan;
@@ -177,6 +178,11 @@ public final class PlanTable implements Mutable, TableAccessInfo {
     }
 
     @Override
+    public boolean hasDelta() {
+        return hasDelta;
+    }
+
+    @Override
     public boolean hasParquetConvertedColumns() {
         return hasParquetConvertedColumns;
     }
@@ -224,6 +230,7 @@ public final class PlanTable implements Mutable, TableAccessInfo {
         columnCount = 0;
         descriptor = null;
         hasConvertedColumns = false;
+        hasDelta = false;
         hasParquetConvertedColumns = false;
         hasParquetPartitions = false;
         isReadByPlan = false;
@@ -284,6 +291,7 @@ public final class PlanTable implements Mutable, TableAccessInfo {
     void readFacts(TableReader reader) {
         partitionTableVersion = reader.getTxFile().getPartitionTableVersion();
         rowCount = reader.size();
+        hasDelta = reader.hasAnyDelta();
         hasParquetPartitions = reader.hasParquetPartitions();
         hasParquetConvertedColumns = hasParquetPartitions && hasConvertedColumns;
         for (int i = 0, n = symbolColumnIndexes.size(); i < n; i++) {

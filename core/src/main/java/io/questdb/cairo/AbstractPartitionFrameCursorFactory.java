@@ -176,11 +176,13 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
                 pushdownPartitionTableVersion = currentPartitionTableVersion;
             }
         }
-        final long rowCount = reader.size();
+        final boolean hasDelta = reader.hasAnyDelta();
+        final long rowCount = hasDelta ? -1 : reader.size();
         if (rowCountProbe != null) {
             rowCountProbe.setRowCount(rowCount);
         }
-        if ((rowCount < minRowCount || rowCount > maxRowCount) && !executionContext.isTableRowCountChangeTolerated()) {
+        if ((hasDelta ? minRowCount > 0 || maxRowCount < Long.MAX_VALUE : rowCount < minRowCount || rowCount > maxRowCount)
+                && !executionContext.isTableRowCountChangeTolerated()) {
             Misc.free(reader);
             throw TableReferenceOutOfDateException.ofRowCountChange(tableToken);
         }

@@ -226,6 +226,25 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetMetad
 }
 
 fn set_base_seq_txn(file: &mut File, parquet_file_size: u64, seq_txn: i64) -> ParquetResult<()> {
+    let seq_txn = SeqTxn::new(seq_txn);
+    append_footer(
+        file,
+        parquet_file_size,
+        |reader| reader.seq_txn() == Some(seq_txn),
+        |update| {
+            update.seq_txn(seq_txn);
+        },
+    )
+}
+
+/// Appends a copy of the footer that describes `parquet_file_size`, changed by `update`, and commits
+/// it through the header. Appends nothing when `is_done` holds for that footer.
+fn append_footer(
+    file: &mut File,
+    parquet_file_size: u64,
+    is_done: impl FnOnce(&ParquetMetaReader) -> bool,
+    update: impl FnOnce(&mut ParquetMetaUpdateWriter),
+) -> ParquetResult<()> {
     // 1. Resolve the footer of `parquet_file_size` below the committed size the header holds.
     // SAFETY: Java holds the writer lock over the partition, and the map is dropped before any write.
     let mmap = unsafe { Mmap::map(&*file) }.map_err(ParquetError::from)?;
@@ -245,18 +264,17 @@ fn set_base_seq_txn(file: &mut File, parquet_file_size: u64, seq_txn: i64) -> Pa
     let reader = ParquetMetaReader::from_file_size(&mmap[..], resolved_size)?;
     reader.verify_checksum()?;
 
-    // 2. A replay after the header write keeps the stamp it finds. That write's final fsync may
+    // 2. A replay after the header write keeps the footer it finds. That write's final fsync may
     // have failed and left the page clean: dirty it with the same bytes so this fsync reaches disk.
-    let seq_txn = SeqTxn::new(seq_txn);
-    if reader.seq_txn() == Some(seq_txn) {
+    if is_done(&reader) {
         drop(mmap);
         return publish_parquet_meta_with_sync(file, committed_size, true, false, File::sync_all);
     }
 
-    // 3. Append a footer with the stamp, preserving any newer footer past the resolved one.
-    let mut update = ParquetMetaUpdateWriter::new(&mmap[..], resolved_size)?;
-    update.seq_txn(seq_txn);
-    let (append_bytes, new_parquet_meta_file_size) = update.finish_appending_at(committed_size)?;
+    // 3. Append the changed footer, preserving any newer footer past the resolved one.
+    let mut writer = ParquetMetaUpdateWriter::new(&mmap[..], resolved_size)?;
+    update(&mut writer);
+    let (append_bytes, new_parquet_meta_file_size) = writer.finish_appending_at(committed_size)?;
     drop(mmap);
     file.seek(SeekFrom::Start(committed_size))?;
     file.write_all(&append_bytes)

@@ -223,7 +223,6 @@ public final class FilteredAsOfJoinFastRecordCursorFactory extends AbstractJoinR
     private class FilteredAsOfJoinKeyedFastRecordCursor extends AbstractAsOfJoinFastRecordCursor {
         private final SingleRecordSink masterSinkTarget;
         private final SingleRecordSink slaveSinkTarget;
-        private SqlExecutionCircuitBreaker circuitBreaker;
         private Record filterRecord;
         // Record used for master key serialization. Set once in of() to either
         // masterRecord or SymbolTranslatingRecord wrapping it, so that getInt()
@@ -338,15 +337,13 @@ public final class FilteredAsOfJoinFastRecordCursorFactory extends AbstractJoinR
                     // ops, we exhausted this frame, let's try the previous one
                     circuitBreaker.statefulThrowExceptionIfTrippedOrYield(); // check if we are still alive
 
-                    if (!slaveTimeFrameCursor.prev()) {
+                    if (!slaveTimeFrameCursor.openPrev()) {
                         // there is no previous frame, we are done, no match :(
                         // if we are here, chances are we are also pretty slow because we are scanning the entire slave cursor
                         // until we either exhaust the cursor or find a matching record
                         record.hasSlave(false);
                         break;
                     }
-
-                    slaveTimeFrameCursor.open();
                     int filteredFrameIndex = timeFrame.getFrameIndex();
                     filteredRowId = timeFrame.getRowHi() - 1;
                     currentFrameLo = timeFrame.getRowLo();
@@ -370,8 +367,7 @@ public final class FilteredAsOfJoinFastRecordCursorFactory extends AbstractJoinR
             if (symbolTranslatingRecord != null) {
                 symbolTranslatingRecord.initSources(masterCursor, slaveCursor);
             }
-            super.of(masterCursor, slaveCursor);
-            this.circuitBreaker = circuitBreaker;
+            super.of(masterCursor, slaveCursor, circuitBreaker);
             this.filterRecord = filterRecord;
             this.masterKeyRecord = masterRecord;
             if (symbolTranslatingRecord != null) {

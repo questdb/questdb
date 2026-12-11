@@ -556,8 +556,9 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
         root = optimiser.optimise(root, executionContext.isTimestampRequired(), executionContext);
         host.authorizeColumnAccess(executionContext, root);
         if (viewDefinitionDependencies != null) {
-            viewDefinitionReads.authorizeAndCollect(executionContext, root, planTables, binder.getNamedObjects(),
-                    binder.getEveryColumnReadTables(), viewDefinitionDependencies);
+            viewDefinitionReads.authorizeAndCollect(executionContext, root, planTables, functionSources,
+                    binder.getNamedObjects(), binder.getEveryColumnReadTables(), binder.getEveryColumnReadSubqueries(),
+                    binder.getFoldedSubqueries(), viewDefinitionDependencies);
         } else if (isDefinitionCompile(executionContext)) {
             viewDefinitionReads.authorize(executionContext, root, planTables);
         }

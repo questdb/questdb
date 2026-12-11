@@ -82,7 +82,7 @@ class KeyOrderedSequentialRowCursorFactory extends SequentialRowCursorFactory im
 
     @Override
     public long getRowCount(PageFrame pageFrame, int keyLo, int keyHi, long rowLo, long rowHi, long maxCount) {
-        if (pageFrame.getPartitionFrameState() != 0) {
+        if (!pageFrame.isExactRowCount() || pageFrame.getPartitionFrameState() != 0) {
             return -1;
         }
         long count = 0;

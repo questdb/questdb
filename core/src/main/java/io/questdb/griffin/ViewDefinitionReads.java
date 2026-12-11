@@ -29,16 +29,24 @@ import io.questdb.cairo.TableReadAuthorizer;
 import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.cairo.view.ViewGraph;
 import io.questdb.cairo.view.ViewRead;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.CursorExpression;
+import io.questdb.griffin.plan.logical.ExpressionVisitor;
+import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.PlanExpressionVisitor;
 import io.questdb.griffin.plan.logical.PlanTable;
 import io.questdb.griffin.plan.logical.PlanTables;
 import io.questdb.griffin.plan.logical.PlanVisitor;
 import io.questdb.griffin.plan.logical.ScanPlan;
+import io.questdb.griffin.plan.logical.Subquery;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
+import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 
@@ -58,9 +66,9 @@ import io.questdb.std.str.StringSink;
  *     <li>the columns each scan of the optimised plan reads.</li>
  * </ul>
  * A read of the view scans no column a reference of its text alone names, as a scan that reads its table through a
- * view records no references, see {@link ScanPlan#markReferencedColumns}, so the view lends none of them. Only the scans
- * of the plan's own tree count: a sub-query in an expression reads its tables as the reader, not through the view, so
- * the view lends none of its columns.
+ * view records no references, see {@link ScanPlan#markReferencedColumns}, so the view lends none of them. Expression
+ * sub-queries reachable from the optimised plan (including table-function argument sub-queries) read their tables
+ * through the view, so their scans count as well; PIVOT IN sub-queries run at compile time and leave the plan.
  * <p>
  * A scan of a view the SELECT reads reads its table through that view, and lends each column to no more reads than that
  * view, as the SELECT bound it, does, see {@link ViewGraph#collectLentColumns}: a column that view lends to every read is
@@ -76,10 +84,34 @@ final class ViewDefinitionReads {
     private final StringSink markedColumn = new StringSink();
     // and the ones it lends to the reads that set none of its OVERRIDABLE variables
     private final LowerCaseCharSequenceHashSet otherReadLentColumns = new LowerCaseCharSequenceHashSet();
+    private final ObjList<Subquery> pendingSubqueries = new ObjList<>();
+    private final ObjHashSet<Subquery> reachedSubqueries = new ObjHashSet<>();
+    private final ExpressionVisitor cursorCollector = expression -> {
+        if (expression instanceof CursorExpression cursor) {
+            final Subquery subquery = cursor.getSubquery();
+            if (reachedSubqueries.add(subquery)) {
+                pendingSubqueries.add(subquery);
+            }
+        }
+        return TreeWalk.CONTINUE;
+    };
     // collects the scans of the query level the walk visits
     private final PlanVisitor scanCollector = this::visitNode;
     // the scans of the query level the walk visits
     private final ObjList<ScanPlan> scans = new ObjList<>();
+    private final PlanExpressionVisitor subqueryVisitor = new PlanExpressionVisitor() {
+        @Override
+        public int visitColumnId(int columnId, int position) {
+            return columnId;
+        }
+
+        @Override
+        public BoundExpression visitExpression(BoundExpression expression) {
+            expression.walk(cursorCollector);
+            return expression;
+        }
+    };
+    private TableFunctionSources functionSources;
     // the number of nodes the walks have visited over the life of this object, for the tests of their cost
     private long visitCount;
 
@@ -95,8 +127,8 @@ final class ViewDefinitionReads {
         return columns;
     }
 
-    private void authorizeScans(SqlExecutionContext executionContext, PlanTables planTables) throws SqlException {
-        for (int i = 0, n = scans.size(); i < n; i++) {
+    private void authorizeScans(SqlExecutionContext executionContext, PlanTables planTables, int count) throws SqlException {
+        for (int i = 0; i < count; i++) {
             final ScanPlan scan = scans.getQuick(i);
             TableReadAuthorizer.authorizeSelect(
                     executionContext,
@@ -192,6 +224,15 @@ final class ViewDefinitionReads {
         if (plan instanceof ScanPlan scan) {
             scans.add(scan);
         }
+        if (functionSources != null) {
+            plan.visitReads(subqueryVisitor);
+            if (plan instanceof FunctionSourcePlan source) {
+                final FunctionExpression call = functionSources.getCall(source);
+                if (call != null) {
+                    call.walk(cursorCollector);
+                }
+            }
+        }
         return TreeWalk.CONTINUE;
     }
 
@@ -202,26 +243,45 @@ final class ViewDefinitionReads {
 
     /**
      * Checks that the principal may read what each scan of the statement's own level of the SELECT of a view reads,
-     * and collects into {@code dependencies}, replacing what the map held, the dependencies the view records.
+     * and collects into {@code dependencies}, replacing what the map held, the dependencies the view records,
+     * including scans of expression sub-queries reachable from the optimised plan.
      *
-     * @param plan                 the optimised plan of the SELECT
-     * @param planTables           the tables binding acquired, with the facts binding recorded on them
-     * @param namedObjects         the objects binding met besides the tables, see
-     *                             {@link io.questdb.griffin.bind.SqlBinder#getNamedObjects()}
-     * @param everyColumnReadScans the scans through which the SELECT reads every column of their tables, see
-     *                             {@link io.questdb.griffin.bind.SqlBinder#getEveryColumnReadTables()}
+     * @param plan                      the optimised plan of the SELECT
+     * @param planTables                the tables binding acquired, with the facts binding recorded on them
+     * @param functionSources           the prepared table-function sources, whose calls may hold expression sub-queries
+     * @param namedObjects              the objects binding met besides the tables, see
+     *                                  {@link io.questdb.griffin.bind.SqlBinder#getNamedObjects()}
+     * @param everyColumnReadScans      the scans through which the SELECT reads every column of their tables, see
+     *                                  {@link io.questdb.griffin.bind.SqlBinder#getEveryColumnReadTables()}
+     * @param everyColumnReadSubqueries at the same index as {@code everyColumnReadScans}, the owning sub-query or null
+     * @param foldedSubqueries          expression sub-queries dropped by bind-time folding, which overridable variables
+     *                                  may cause a reader of the view to execute
      */
     void authorizeAndCollect(
             SqlExecutionContext executionContext,
             LogicalPlan plan,
             PlanTables planTables,
+            TableFunctionSources functionSources,
             ObjList<String> namedObjects,
             ObjList<ScanPlan> everyColumnReadScans,
+            ObjList<Subquery> everyColumnReadSubqueries,
+            ObjList<Subquery> foldedSubqueries,
             LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies
     ) throws SqlException {
+        this.functionSources = functionSources;
         try {
             walk(plan);
-            authorizeScans(executionContext, planTables);
+            final int rootScanCount = scans.size();
+            authorizeScans(executionContext, planTables, rootScanCount);
+            for (int i = 0, n = foldedSubqueries.size(); i < n; i++) {
+                final Subquery subquery = foldedSubqueries.getQuick(i);
+                if (reachedSubqueries.add(subquery)) {
+                    pendingSubqueries.add(subquery);
+                }
+            }
+            while (pendingSubqueries.size() > 0) {
+                pendingSubqueries.popLast().getRoot().walkTopDown(scanCollector);
+            }
             dependencies.clear();
             for (int i = 0, n = planTables.getTableCount(); i < n; i++) {
                 final PlanTable table = planTables.getQuick(i);
@@ -234,14 +294,20 @@ final class ViewDefinitionReads {
             }
             final CairoEngine engine = executionContext.getCairoEngine();
             for (int i = 0, n = everyColumnReadScans.size(); i < n; i++) {
-                collectWildcardScan(engine, everyColumnReadScans.getQuick(i), dependencies);
+                final Subquery owner = everyColumnReadSubqueries.getQuick(i);
+                if (owner == null || reachedSubqueries.contains(owner)) {
+                    collectWildcardScan(engine, everyColumnReadScans.getQuick(i), dependencies);
+                }
             }
             for (int i = 0, n = scans.size(); i < n; i++) {
                 final ScanPlan scan = scans.getQuick(i);
                 collectScan(engine, scan, planTables.of(scan), dependencies);
             }
         } finally {
+            this.functionSources = null;
             scans.clear();
+            pendingSubqueries.clear();
+            reachedSubqueries.clear();
             lentColumns.clear();
             otherReadLentColumns.clear();
             markedColumn.clear();
@@ -255,7 +321,7 @@ final class ViewDefinitionReads {
     void authorize(SqlExecutionContext executionContext, LogicalPlan plan, PlanTables planTables) throws SqlException {
         try {
             walk(plan);
-            authorizeScans(executionContext, planTables);
+            authorizeScans(executionContext, planTables, scans.size());
         } finally {
             scans.clear();
         }

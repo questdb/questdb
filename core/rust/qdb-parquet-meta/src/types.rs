@@ -74,11 +74,36 @@ pub const FOOTER_FEATURE_FLAGS_OFF: usize = 32;
 /// bit positions.
 pub const SUPPORTED_FOOTER_SECTIONS: usize = 3;
 
+/// Reserved scratchpad entry code (`"DEDP"`) storing per-row-group dedup sort claims
+/// inside the `SCRATCHPAD` footer section (bit 1), bound to the footer's
+/// `(parquet_footer_offset, parquet_footer_length)`.
+///
+/// Encoding dedup sort metadata inside the existing TLV scratchpad keeps `INDEX_ROW_MAP`
+/// (bit 32) immediately before the CRC so both 4.2.0-4.2.2's Rust forward section walker
+/// and Java backward offset calculation locate `INDEX_ROW_MAP` accurately. Binding the
+/// entry to `(parquet_footer_offset, parquet_footer_length)` automatically invalidates it
+/// if an older release copies the scratchpad across an in-place O3 update.
+pub const DEDUP_SORT_SCRATCHPAD_CODE: u32 = 0x4445_4450;
+
+/// Fixed prefix size of the `DEDUP_SORT_SCRATCHPAD_CODE` entry content:
+/// `[u64 bound_parquet_footer_offset][u32 bound_parquet_footer_length]`.
+pub const DEDUP_SORT_SCRATCHPAD_HEADER_SIZE: usize = 12;
+
+/// Per-row-group dedup sort version meaning "no claim": the row group's rows with equal
+/// designated timestamps are not known to be in dedup key order.
+pub const DEDUP_SORT_VERSION_UNSET: i64 = -1;
+
 /// Hard cap on the total scratchpad payload (4-byte count + 8 bytes per entry
 /// header + entry contents) per footer. Real entries are tens to hundreds of
 /// bytes; the cap is a defensive guard against a malformed/malicious `_pm`
 /// forcing a multi-gigabyte allocation.
 pub const MAX_SCRATCHPAD_SIZE: usize = 1 << 20;
+
+/// Maximum encoded byte length of a single row-group boundary dedup key (first
+/// or last) stored in `_pm`. Longer keys are omitted so `_pm` stays bounded on
+/// large VARCHAR/STRING/BINARY dedup keys; only tied-timestamp boundaries next
+/// to such a row group fall back to sorting.
+pub const MAX_DEDUP_SORT_KEY_BYTES: usize = 4096;
 
 /// Apply-time `seqTxn` stamped into the `_pm` footer's SEQ_TXN section.
 /// `-1` is the unset sentinel. Serde deserialization accepts only this sentinel

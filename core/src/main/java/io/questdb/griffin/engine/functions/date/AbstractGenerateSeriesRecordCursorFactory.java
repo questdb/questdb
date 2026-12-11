@@ -121,6 +121,7 @@ public abstract class AbstractGenerateSeriesRecordCursorFactory extends Abstract
                 .meta("step").val(stepFunc);
     }
 
+    // The factory owns its arguments, and a runtime constant one, such as a sub-query, holds native memory.
     @Override
     protected void _close() {
         Misc.free(startFunc);

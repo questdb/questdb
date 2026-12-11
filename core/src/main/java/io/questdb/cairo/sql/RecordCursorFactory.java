@@ -437,6 +437,18 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
     }
 
     /**
+     * Returns true if {@link #getPageFrameCursor(SqlExecutionContext, int)} produces the exact
+     * same rows as {@link #getCursor(SqlExecutionContext)} in both
+     * {@link PartitionFrameCursorFactory#ORDER_ASC} and
+     * {@link PartitionFrameCursorFactory#ORDER_DESC}, with no row-level filter or index lookup
+     * omitted. Used by {@code LimitRecordCursorFactory} to serve negative limits by scanning
+     * page frames from the end when {@code base.size()} is unknown.
+     */
+    default boolean supportsReversePageFrameScan() {
+        return false;
+    }
+
+    /**
      * Returns true when this factory's page-frame cursor ({@link #getPageFrameCursor})
      * yields frames whose column page addresses are fully materialized — a raw
      * page-frame consumer that reads {@code frame.getPageAddress(col)} directly (the

@@ -605,6 +605,18 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
      * as the frames follow the table's partitions, and a table without a designated timestamp has one.
      */
     @Override
+    public boolean supportsReversePageFrameScan() {
+        final int order = partitionFrameCursorFactory.getOrder();
+        return framingSupported
+                && !singleRowFactory
+                && filter == null
+                && rowCursorFactory.isEntity()
+                && !rowCursorFactory.isUsingIndex()
+                && (order == ORDER_ASC || order == ORDER_DESC)
+                && rowCursorFactory.isForwardScan() == (order == ORDER_ASC);
+    }
+
+    @Override
     public boolean supportsTimeFrameCursor() {
         assert isTimeFrameSupported == isTimeFrameScan() : "time-frame support differs from the scan";
         return isTimeFrameSupported;
