@@ -856,6 +856,13 @@ public class GlobFilesFunctionFactory implements FunctionFactory {
             return null;
         }
 
+        @Override
+        public int getVarcharSize(int col) {
+            // path is the only VARCHAR column, so readers ask for no other one
+            assert col == PATH_COLUMN;
+            return fileName.size();
+        }
+
         public void of(Utf8Sequence fileName, long size, long modifiedTime) {
             this.fileName = fileName;
             this.size = size;

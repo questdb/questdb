@@ -288,6 +288,13 @@ public class FilesRecordCursor implements NoRandomAccessRecordCursor {
             return null;
         }
 
+        @Override
+        public int getVarcharSize(int col) {
+            // path is the only VARCHAR column, so readers ask for no other one
+            assert col == PATH_COLUMN;
+            return fileName.size();
+        }
+
         public void of(Utf8StringSink fileName, long size, long modifiedTime) {
             this.fileName = fileName;
             this.size = size;

@@ -42,6 +42,7 @@ import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
 
+import java.util.Arrays;
 import java.util.regex.Pattern;
 
 import static io.questdb.griffin.engine.functions.regex.AbstractLikeStrFunctionFactory.countChar;
@@ -119,6 +120,9 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
                                 }
                             } else {
                                 Utf8String u8subPattern = new Utf8String(subPattern);
+                                if (u8subPattern.size() == 1) {
+                                    return new ConstContainsByteVarcharFunction(value, u8subPattern);
+                                }
                                 if (u8subPattern.size() <= ConstContainsSwarVarcharFunction.MAX_SIZE) {
                                     return new ConstContainsSwarVarcharFunction(value, u8subPattern);
                                 }
@@ -157,32 +161,20 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
     protected abstract boolean isCaseInsensitive();
 
     /**
-     * Optimized variant of {@link ConstContainsVarcharFunction} with SWAR-based contains implementation.
-     * Works only for patterns up to 8 bytes in size.
+     * Specialized SWAR contains function for single-byte patterns.
      */
-    private static class ConstContainsSwarVarcharFunction extends BooleanFunction implements UnaryFunction {
-        private static final int MAX_SIZE = Long.BYTES;
+    private static class ConstContainsByteVarcharFunction extends BooleanFunction implements UnaryFunction {
         private final Utf8Sequence pattern; // only used in toPlan
-        private final long patternMask;
-        private final int patternSize;
-        private final long patternWord;
-        private final byte searchFirstByte;
+        private final byte searchByte;
         private final long searchWord;
         private final Function value;
 
-        public ConstContainsSwarVarcharFunction(Function value, Utf8Sequence pattern) {
-            assert pattern.size() > 0 && pattern.size() <= MAX_SIZE;
+        public ConstContainsByteVarcharFunction(Function value, Utf8Sequence pattern) {
+            assert pattern.size() == 1;
             this.value = value;
-            this.patternSize = pattern.size();
-            this.patternMask = patternSize == MAX_SIZE ? -1L : (1L << 8 * pattern.size()) - 1L;
-            long patternWord = 0;
-            for (int i = 0, n = pattern.size(); i < n; i++) {
-                patternWord |= (long) (pattern.byteAt(i) & 0xff) << (8 * i);
-            }
-            this.patternWord = patternWord;
-            this.searchFirstByte = pattern.byteAt(0);
-            this.searchWord = SwarUtils.broadcast(pattern.byteAt(0));
             this.pattern = pattern;
+            this.searchByte = pattern.byteAt(0);
+            this.searchWord = SwarUtils.broadcast(searchByte);
         }
 
         @Override
@@ -192,42 +184,29 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
 
         @Override
         public boolean getBool(Record rec) {
-            Utf8Sequence us = value.getVarcharA(rec);
-            if (us == null || us.size() < patternSize) {
+            final Utf8Sequence us = value.getVarcharA(rec);
+            if (us == null) {
                 return false;
             }
-
-            int size = us.size();
-
-            int i = 0;
-            for (int n = size - 7 - patternSize + 1; i < n; i += 8) {
-                long zeroBytesWord = SwarUtils.markZeroBytes(us.longAt(i) ^ searchWord);
-                while (zeroBytesWord != 0) {
-                    // We've found a match for the first pattern byte,
-                    // slow down and check the full pattern.
-                    int pos = SwarUtils.indexOfFirstMarkedByte(zeroBytesWord);
-                    // Check if the pattern matches only for matched first bytes.
-                    if (size - i - pos > 7) {
-                        // It's safe to load full word.
-                        if ((us.longAt(i + pos) & patternMask) == patternWord) {
-                            return true;
-                        }
-                        // Else, we can't call longAt safely near the sequence end,
-                        // so construct the word from individual bytes.
-                    } else if ((tailWord(us, i + pos) & patternMask) == patternWord) {
-                        return true;
-                    }
-                    zeroBytesWord &= zeroBytesWord - 1;
-                }
+            final int size = us.size();
+            if (size == 0) {
+                return false;
             }
-
-            // tail
-            for (int n = size - patternSize + 1; i < n; i++) {
-                if (us.byteAt(i) == searchFirstByte && (tailWord(us, i) & patternMask) == patternWord) {
+            if (size < 8) {
+                return containsShort(us, size);
+            }
+            final int lastStart = size - 8;
+            for (int i = 0; i < lastStart; i += 8) {
+                if (SwarUtils.markZeroBytes(us.longAt(i) ^ searchWord) != 0) {
                     return true;
                 }
             }
-            return false;
+            return SwarUtils.markZeroBytes(us.longAt(lastStart) ^ searchWord) != 0;
+        }
+
+        @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_STRING_OP, UnaryFunction.super.getComplexity());
         }
 
         @Override
@@ -239,12 +218,207 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
             sink.val('%');
         }
 
-        private long tailWord(Utf8Sequence us, int i) {
-            long tailWord = 0;
-            for (int j = 0; j < patternSize; j++) {
-                tailWord |= (us.byteAt(i + j) & 0xffL) << (8 * j);
+        private boolean containsShort(Utf8Sequence us, int size) {
+            for (int i = 0; i < size; i++) {
+                if (us.byteAt(i) == searchByte) {
+                    return true;
+                }
             }
-            return tailWord;
+            return false;
+        }
+    }
+
+    /**
+     * Optimized variant of {@link ConstContainsVarcharFunction} with SWAR-based contains implementation.
+     * Works only for patterns between 2 and 8 bytes in size.
+     */
+    private static class ConstContainsSwarVarcharFunction extends BooleanFunction implements UnaryFunction {
+        // Approximate byte frequency weights (0 = rarest, 255 = most common) for choosing
+        // the anchor byte searched by the SWAR scan. Cyrillic UTF-8 lead bytes (0xD0, 0xD1)
+        // carry high weights so non-ASCII text still anchors on rarer ASCII or continuation bytes.
+        private static final int[] BYTE_FREQ = new int[256];
+        private static final int MAX_SIZE = Long.BYTES;
+        private final byte anchorByte;
+        private final int anchorIdx;
+        private final Utf8Sequence pattern; // only used in toPlan
+        private final long patternMask;
+        private final int patternSize;
+        private final long patternWord;
+        private final long searchWord;
+        private final Function value;
+
+        static {
+            Arrays.fill(BYTE_FREQ, 15);
+            for (int b = 0x80; b <= 0xBF; b++) {
+                BYTE_FREQ[b] = 90;
+            }
+            BYTE_FREQ[0xD0] = 220;
+            BYTE_FREQ[0xD1] = 220;
+            for (int b = '0'; b <= '9'; b++) {
+                BYTE_FREQ[b] = 100;
+            }
+            for (int b = 'A'; b <= 'Z'; b++) {
+                BYTE_FREQ[b] = 35;
+            }
+            BYTE_FREQ['A'] = 50;
+            BYTE_FREQ['C'] = 45;
+            BYTE_FREQ['E'] = 50;
+            BYTE_FREQ['I'] = 45;
+            BYTE_FREQ['M'] = 40;
+            BYTE_FREQ['P'] = 40;
+            BYTE_FREQ['R'] = 45;
+            BYTE_FREQ['S'] = 50;
+            BYTE_FREQ['T'] = 50;
+            BYTE_FREQ['G'] = 25;
+            BYTE_FREQ['J'] = 15;
+            BYTE_FREQ['Q'] = 10;
+            BYTE_FREQ['X'] = 15;
+            BYTE_FREQ['Z'] = 12;
+            BYTE_FREQ['e'] = 250;
+            BYTE_FREQ['t'] = 235;
+            BYTE_FREQ['a'] = 230;
+            BYTE_FREQ['o'] = 225;
+            BYTE_FREQ['i'] = 220;
+            BYTE_FREQ['n'] = 215;
+            BYTE_FREQ['s'] = 210;
+            BYTE_FREQ['r'] = 205;
+            BYTE_FREQ['h'] = 190;
+            BYTE_FREQ['l'] = 175;
+            BYTE_FREQ['c'] = 165;
+            BYTE_FREQ['d'] = 160;
+            BYTE_FREQ['p'] = 155;
+            BYTE_FREQ['m'] = 150;
+            BYTE_FREQ['u'] = 145;
+            BYTE_FREQ['w'] = 135;
+            BYTE_FREQ['f'] = 120;
+            BYTE_FREQ['g'] = 110;
+            BYTE_FREQ['y'] = 110;
+            BYTE_FREQ['b'] = 105;
+            BYTE_FREQ['v'] = 95;
+            BYTE_FREQ['k'] = 85;
+            BYTE_FREQ['x'] = 55;
+            BYTE_FREQ['j'] = 45;
+            BYTE_FREQ['q'] = 35;
+            BYTE_FREQ['z'] = 35;
+            BYTE_FREQ[' '] = 255;
+            BYTE_FREQ['/'] = 240;
+            BYTE_FREQ['.'] = 230;
+            BYTE_FREQ['-'] = 210;
+            BYTE_FREQ['_'] = 195;
+            BYTE_FREQ[':'] = 185;
+            BYTE_FREQ['='] = 180;
+            BYTE_FREQ['&'] = 170;
+            BYTE_FREQ['?'] = 165;
+            BYTE_FREQ['%'] = 160;
+            BYTE_FREQ[','] = 150;
+        }
+
+        public ConstContainsSwarVarcharFunction(Function value, Utf8Sequence pattern) {
+            assert pattern.size() > 1 && pattern.size() <= MAX_SIZE;
+            this.value = value;
+            this.patternSize = pattern.size();
+            this.patternMask = patternSize == MAX_SIZE ? -1L : (1L << 8 * pattern.size()) - 1L;
+            long patternWord = 0;
+            int bestAnchorIdx = 0;
+            int bestFreq = Integer.MAX_VALUE;
+            for (int i = 0, n = pattern.size(); i < n; i++) {
+                final byte b = pattern.byteAt(i);
+                patternWord |= (long) (b & 0xff) << (8 * i);
+                final int freq = BYTE_FREQ[b & 0xff];
+                if (freq < bestFreq) {
+                    bestFreq = freq;
+                    bestAnchorIdx = i;
+                }
+            }
+            this.patternWord = patternWord;
+            this.anchorIdx = bestAnchorIdx;
+            this.anchorByte = pattern.byteAt(bestAnchorIdx);
+            this.searchWord = SwarUtils.broadcast(anchorByte);
+            this.pattern = pattern;
+        }
+
+        @Override
+        public Function getArg() {
+            return value;
+        }
+
+        @Override
+        public boolean getBool(Record rec) {
+            final Utf8Sequence us = value.getVarcharA(rec);
+            if (us == null) {
+                return false;
+            }
+            final int size = us.size();
+            if (size < patternSize) {
+                return false;
+            }
+            if (size < 8) {
+                return containsShort(us, size);
+            }
+            final int lastStart = size - 8;
+            final int maxAnchorPos = size - patternSize + anchorIdx;
+            int i = anchorIdx;
+            for (final int mainLimit = maxAnchorPos - 7; i <= mainLimit; i += 8) {
+                long zeroBytesWord = SwarUtils.markZeroBytes(us.longAt(i) ^ searchWord);
+                while (zeroBytesWord != 0) {
+                    final int start = i + SwarUtils.indexOfFirstMarkedByte(zeroBytesWord) - anchorIdx;
+                    final long word = start <= lastStart
+                            ? us.longAt(start)
+                            : us.longAt(lastStart) >>> ((start - lastStart) << 3);
+                    if ((word & patternMask) == patternWord) {
+                        return true;
+                    }
+                    zeroBytesWord &= zeroBytesWord - 1;
+                }
+            }
+            return i <= maxAnchorPos && containsTail(us, i, maxAnchorPos, lastStart);
+        }
+
+        @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_STRING_OP, UnaryFunction.super.getComplexity());
+        }
+
+        @Override
+        public void toPlan(PlanSink sink) {
+            sink.val(value);
+            sink.val(" like ");
+            sink.val('%');
+            sink.val(pattern);
+            sink.val('%');
+        }
+
+        private boolean containsShort(Utf8Sequence us, int size) {
+            for (int anchorPos = anchorIdx, limit = size - patternSize + anchorIdx; anchorPos <= limit; anchorPos++) {
+                if (us.byteAt(anchorPos) == anchorByte) {
+                    long word = 0;
+                    final int start = anchorPos - anchorIdx;
+                    for (int j = 0; j < patternSize; j++) {
+                        word |= (us.byteAt(start + j) & 0xffL) << (j << 3);
+                    }
+                    if (word == patternWord) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private boolean containsTail(Utf8Sequence us, int i, int maxAnchorPos, int lastStart) {
+            final int base = Math.min(i, lastStart);
+            final long laneMask = (-1L << ((i - base) << 3)) & (-1L >>> ((7 - (maxAnchorPos - base)) << 3));
+            long zeroBytesWord = SwarUtils.markZeroBytes(us.longAt(base) ^ searchWord) & laneMask;
+            while (zeroBytesWord != 0) {
+                final int start = base + SwarUtils.indexOfFirstMarkedByte(zeroBytesWord) - anchorIdx;
+                final long word = start <= lastStart
+                        ? us.longAt(start)
+                        : us.longAt(lastStart) >>> ((start - lastStart) << 3);
+                if ((word & patternMask) == patternWord) {
+                    return true;
+                }
+                zeroBytesWord &= zeroBytesWord - 1;
+            }
+            return false;
         }
     }
 
@@ -266,6 +440,11 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
         public boolean getBool(Record rec) {
             Utf8Sequence us = value.getVarcharA(rec);
             return us != null && Utf8s.contains(us, pattern);
+        }
+
+        @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_STRING_OP, UnaryFunction.super.getComplexity());
         }
 
         @Override
@@ -299,6 +478,11 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
         }
 
         @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_STRING_AFFIX, UnaryFunction.super.getComplexity());
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val(value);
             sink.val(" like ");
@@ -325,6 +509,11 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
         public boolean getBool(Record rec) {
             Utf8Sequence us = value.getVarcharA(rec);
             return us != null && Utf8s.containsLowerCaseAscii(us, pattern);
+        }
+
+        @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_STRING_OP, UnaryFunction.super.getComplexity());
         }
 
         @Override
@@ -358,6 +547,11 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
         }
 
         @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_STRING_AFFIX, UnaryFunction.super.getComplexity());
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val(value);
             sink.val(" ilike ");
@@ -384,6 +578,11 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
         public boolean getBool(Record rec) {
             Utf8Sequence us = value.getVarcharA(rec);
             return us != null && Utf8s.startsWithLowerCaseAscii(us, pattern);
+        }
+
+        @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_STRING_AFFIX, UnaryFunction.super.getComplexity());
         }
 
         @Override

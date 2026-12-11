@@ -27,6 +27,7 @@ package io.questdb.test.griffin.engine.functions.regex;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.std.Chars;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
 import org.junit.Test;
@@ -365,6 +366,112 @@ public class LikeVarcharFunctionFactoryTest extends AbstractCairoTest {
                             KL
                             """);
         });
+    }
+
+    @Test
+    public void testConstContainsSwarExhaustive() throws Exception {
+        // Patterns exercising patternSize 1..8 (+ 9-byte non-SWAR fallback), rare-byte anchor at
+        // index 0, middle, and last byte, Cyrillic lead bytes (0xD0/0xD1), and 4-byte UTF-8.
+        final String[] patterns = {
+                "z",          // 1B
+                "ez",         // 2B, anchor at end (1)
+                "ze",         // 2B, anchor at start (0)
+                ".g.",        // 3B, anchor in middle (1)
+                "Google",     // 6B, uppercase anchor at start (0)
+                ".google.",   // 8B, anchor at index 1 ('g' rarer than '.')
+                "eeeeeeez",   // 8B, anchor at last byte (7)
+                "zeeeeeee",   // 8B, anchor at first byte (0)
+                "eeezeeee",   // 8B, anchor in middle (3)
+                "eeGzee",     // 6B, uppercase anchor in middle (2)
+                "ДG",         // 3B UTF-8 (0xD0 0x94 'G'), anchor at ASCII 'G' (2)
+                "Янд",        // 6B Cyrillic UTF-8 (0xD0/0xD1 lead bytes)
+                "\uD83D\uDE80", // 4B UTF-8 emoji
+                "abcdefghi"   // 9B (> MAX_SIZE fallback)
+        };
+
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (id INT, s VARCHAR)");
+
+            final String[] rows = buildSwarTestRows(patterns);
+            final StringSink insert = new StringSink();
+            insert.put("INSERT INTO t VALUES ");
+            for (int i = 0; i < rows.length; i++) {
+                if (i > 0) {
+                    insert.put(',');
+                }
+                insert.put('(').put(i).put(',');
+                if (rows[i] == null) {
+                    insert.put("NULL");
+                } else {
+                    insert.put('\'').put(rows[i]).put('\'');
+                }
+                insert.put(')');
+            }
+            execute(insert.toString());
+
+            final StringSink expected = new StringSink();
+            for (String pattern : patterns) {
+                expected.clear();
+                expected.put("id\n");
+                for (int i = 0; i < rows.length; i++) {
+                    if (rows[i] != null && rows[i].contains(pattern)) {
+                        expected.put(i).put('\n');
+                    }
+                }
+                assertQuery("SELECT id FROM t WHERE s LIKE '%" + pattern + "%' ORDER BY id")
+                        .noLeakCheck()
+                        .returns(expected.toString());
+            }
+        });
+    }
+
+    private static String[] buildSwarTestRows(String[] patterns) {
+        final java.util.ArrayList<String> list = new java.util.ArrayList<>();
+        list.add(null);
+        list.add("");
+
+        // Every length 1..25 with plain filler and with embedded matches at every valid offset.
+        for (int len = 1; len <= 25; len++) {
+            list.add("a".repeat(len));
+        }
+
+        // Exact matches at every offset across short (<8), exact 8, overlapping tail (9..15), and multi-word (16..26) strings.
+        final String[] corePatterns = {"z", "ez", "ze", ".g.", ".google.", "eeeeeeez", "zeeeeeee", "eeezeeee", "Google", "ДG", "Янд", "\uD83D\uDE80", "abcdefghi"};
+        for (String pat : corePatterns) {
+            list.add(pat);
+            for (int totalLen : new int[]{pat.length(), 7, 8, 9, 10, 13, 14, 15, 16, 17, 23, 24}) {
+                if (totalLen < pat.length()) {
+                    continue;
+                }
+                final int maxStart = totalLen - pat.length();
+                for (int start = 0; start <= maxStart; start++) {
+                    list.add("a".repeat(start) + pat + "b".repeat(maxStart - start));
+                }
+            }
+        }
+
+        // Near-misses: anchor byte placed at invalid boundary positions (< anchorIdx or > size - patternSize + anchorIdx),
+        // partial prefix/suffix matches, and byte value (anchor ^ 0x01) adjacent to anchor (SwarUtils.markZeroBytes false positive).
+        list.add("zeeeee");                      // shorter than "zeeeeeee"
+        list.add("zeeeeee");                     // 7 chars, 1 short of 8
+        list.add("eeeeeee");                     // missing 'z' at end
+        list.add("zaaaaaaaa");                   // 'z' at pos 0 (< anchorIdx=7 for "eeeeeeez")
+        list.add("aaaaaaaaz");                   // 'z' at pos 8 for "zeeeeeee" (past maxAnchorPos)
+        list.add("aaaaaaaze");                   // partial "zeeeeeee" at tail
+        list.add("aaaaaaeeezeee");               // 1 byte short of "eeezeeee" at tail
+        list.add("aaaaaaa.googl.");              // 1 byte mismatch inside ".google."
+        list.add(".google");                     // 7B prefix of ".google."
+        list.add("google.");                     // 7B suffix of ".google."
+        list.add("aaaaaaaa{zaaaaaaa");           // '{' (0x7B = 'z' ^ 0x01) next to 'z' triggers SWAR 0x01 false positive
+        list.add("aaaaaaaz{aaaaaaaa");           // '{' after 'z' triggers SWAR 0x01 false positive in higher lane
+        list.add("aaaaaaa{aaaaaaa");             // '{' alone (no 'z')
+        list.add("aaaaaaaaG");                   // 'G' at very end (invalid for "Google", valid for "ДG" only if preceded by Д)
+        list.add("aaaaaaДaG");                   // 'Д' separated from 'G'
+        list.add("ДДДДДДДДД");                   // pure Cyrillic without 'G' or "Янд"
+        list.add("ДДДДДДДДДG");                  // Cyrillic prefix + "ДG" at the very end
+        list.add("ЯнЯнЯнЯнЯн");                  // repeated 2-char prefix of "Янд" without 'д'
+
+        return list.toArray(new String[0]);
     }
 
     @Test

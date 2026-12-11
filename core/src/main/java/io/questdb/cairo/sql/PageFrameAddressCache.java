@@ -115,6 +115,7 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
     private boolean hasCustomFrames;
     private boolean hasDecodedFrames;
     private boolean hasInexactFrames;
+    private long maxFrameRowCount;
 
     public PageFrameAddressCache() {
         this.auxPageAddresses = new DirectLongList(ADDRESS_LIST_INITIAL_CAPACITY, MemoryTag.NATIVE_DEFAULT, true);
@@ -220,6 +221,7 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
         hasCoveredFrames = false;
         hasDecodedFrames = false;
         hasInexactFrames = false;
+        maxFrameRowCount = 0;
     }
 
     @Override
@@ -482,6 +484,10 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
 
     public boolean hasDecodedFrames() {
         return hasDecodedFrames;
+    }
+
+    public long getMaxFrameRowCount() {
+        return maxFrameRowCount;
     }
 
     /**
@@ -822,6 +828,9 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
 
         if (customDecode) {
             hasDecodedFrames = true;
+        }
+        if (frameSize > maxFrameRowCount) {
+            maxFrameRowCount = frameSize;
         }
         if (rowCountLo != frameSize) {
             hasInexactFrames = true;

@@ -353,7 +353,7 @@ public class LatestByHoistEquivalenceTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .expectSize()
-                    .withPlanContaining("filter: (not (v<2.0) and 0<v)")
+                    .withPlanContaining("filter: (0<v and not (v<2.0))")
                     .returns("""
                             k\tv\tts
                             A\t3.0\t2024-01-01T00:00:00.000000Z

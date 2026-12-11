@@ -98,4 +98,63 @@ public class EqVarcharFunctionFactoryTest extends AbstractCairoTest {
                         """);
     }
 
+    @Test
+    public void testVarcharEmptyCheck() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (id INT, k VARCHAR)");
+            execute(
+                    """
+                            INSERT INTO t VALUES
+                                (1, NULL),
+                                (2, ''),
+                                (3, 'a'),
+                                (4, ' '),
+                                (5, 'long_non_inline_varchar_value_exceeding_nine_bytes'),
+                                (6, 'абв')
+                            """
+            );
+
+            final String emptyOnly = """
+                    id
+                    2
+                    """;
+            final String nonEmptyOrNull = """
+                    id
+                    1
+                    3
+                    4
+                    5
+                    6
+                    """;
+
+            // STRING empty literal goes through EqVarcharStrFunctionFactory -> EmptyCheckFunc
+            assertQuery("SELECT id FROM t WHERE k = ''")
+                    .noLeakCheck()
+                    .withPlanContaining("filter: k=''")
+                    .returns(emptyOnly);
+            assertQuery("SELECT id FROM t WHERE '' = k")
+                    .noLeakCheck()
+                    .withPlanContaining("filter: k=''")
+                    .returns(emptyOnly);
+            assertQuery("SELECT id FROM t WHERE k <> ''")
+                    .noLeakCheck()
+                    .withPlanContaining("filter: k!=''")
+                    .returns(nonEmptyOrNull);
+
+            // VARCHAR empty literal goes through EqVarcharFunctionFactory -> EmptyCheckFunc
+            assertQuery("SELECT id FROM t WHERE k = ''::VARCHAR")
+                    .noLeakCheck()
+                    .withPlanContaining("filter: k=''")
+                    .returns(emptyOnly);
+            assertQuery("SELECT id FROM t WHERE ''::VARCHAR = k")
+                    .noLeakCheck()
+                    .withPlanContaining("filter: k=''")
+                    .returns(emptyOnly);
+            assertQuery("SELECT id FROM t WHERE k <> ''::VARCHAR")
+                    .noLeakCheck()
+                    .withPlanContaining("filter: k!=''")
+                    .returns(nonEmptyOrNull);
+        });
+    }
+
 }

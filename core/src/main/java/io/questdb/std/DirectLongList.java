@@ -82,11 +82,13 @@ public class DirectLongList implements Mutable, Closeable, Reopenable {
 
     public final void addAll(DirectLongList that) {
         long thatSize = that.pos - that.address;
-        if (limit - pos < thatSize) {
-            setCapacityBytes(this.capacity + thatSize - (limit - pos));
+        if (thatSize > 0) {
+            if (limit - pos < thatSize) {
+                setCapacityBytes(this.capacity + thatSize - (limit - pos));
+            }
+            Vect.memcpy(this.pos, that.address, thatSize);
+            this.pos += thatSize;
         }
-        Vect.memcpy(this.pos, that.address, thatSize);
-        this.pos += thatSize;
     }
 
     public long binarySearch(long value, int scanDir) {
@@ -152,7 +154,8 @@ public class DirectLongList implements Mutable, Closeable, Reopenable {
     }
 
     public void resetCapacity() {
-        setCapacityBytes(initialCapacity);
+        clear();
+        setCapacityBytesDiscard(initialCapacity);
     }
 
     public long scanSearch(long v, long low, long high) {
@@ -178,6 +181,14 @@ public class DirectLongList implements Mutable, Closeable, Reopenable {
     public void setCapacity(long capacity) {
         assert capacity > 0;
         setCapacityBytes(capacity << 3);
+    }
+
+    // Desired capacity in LONGs (not count of bytes), discarding existing contents.
+    // Safe to call on a closed list - it will allocate memory.
+    public void setCapacityDiscard(long capacity) {
+        assert capacity > 0;
+        clear();
+        setCapacityBytesDiscard(capacity << 3);
     }
 
     public void setMemoryTracker(@Nullable MemoryTracker tracker) {
@@ -245,10 +256,28 @@ public class DirectLongList implements Mutable, Closeable, Reopenable {
         }
     }
 
+    private void setCapacityBytesDiscard(long capacity) {
+        if (this.capacity != capacity) {
+            final long oldCapacity = this.capacity;
+            if (this.address != 0) {
+                this.address = Unsafe.free(this.address, oldCapacity, memoryTag, memoryTracker);
+                this.capacity = 0;
+                this.pos = 0;
+                this.limit = 0;
+            }
+            final long address = capacity > 0 ? Unsafe.malloc(capacity, memoryTag, memoryTracker) : 0;
+            this.capacity = capacity;
+            this.address = address;
+            this.limit = address + capacity;
+            this.pos = address;
+            LOG.debug().$("resized [old=").$(oldCapacity).$(", new=").$(this.capacity).$(']').$();
+        }
+    }
+
     void checkCapacity() {
         if (pos < limit) {
             return;
         }
-        setCapacityBytes(capacity << 1);
+        setCapacityBytes(capacity > 0 ? capacity << 1 : Math.max(initialCapacity, Long.BYTES));
     }
 }

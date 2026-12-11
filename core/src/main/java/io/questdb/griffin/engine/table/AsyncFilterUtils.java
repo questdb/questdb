@@ -101,7 +101,9 @@ public class AsyncFilterUtils {
         PageFrameReduceTask.populateJitAddresses(frameMemory, pageAddressCache, dataAddresses, auxAddresses);
 
         if (filteredRows.getCapacity() < frameRowCount) {
-            filteredRows.setCapacity(frameRowCount);
+            final long maxRowCount = pageAddressCache.getMaxFrameRowCount();
+            assert maxRowCount >= frameRowCount;
+            filteredRows.setCapacityDiscard(Math.min(maxRowCount, Math.max(frameRowCount, filteredRows.getCapacity() << 1)));
         }
 
         long hi = compiledFilter.call(

@@ -52,6 +52,7 @@ import io.questdb.griffin.SqlCodeGenerator;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.DoubleFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
@@ -84,6 +85,33 @@ public class HashJoinGroupByFunctionsTest extends AbstractCairoTest {
             + "sum(r.energy_kwh) energy, avg(r.irradiance_wm2) irradiance, sum(p.installed_kwp) capacity";
     private static final String INNER = " from r join p on r.plant_id=p.plant_id";
     private static final String OUTER = " from r left join p on r.plant_id=p.plant_id";
+    // p's SYMBOL dictionaries number their keys in row order: s1 holds c1=0, a1=1, c2=2, a2=3 and s2
+    // holds d1=0, b1=1, b2=2, d2=3, so a key set resolved for one predicate selects other rows when
+    // another predicate applies it.
+    private static final String SYMBOL_FILTER_ROWS = """
+            INSERT INTO p VALUES
+                (0, 'z0', 'c1', 'd1', 1.0),
+                (1, 'z1', 'a1', 'b1', 2.0),
+                (2, 'x', 'c2', 'b2', 4.0),
+                (3, 'z0', 'a2', 'b1', 8.0),
+                (4, 'y', 'a1', 'b2', 16.0),
+                (5, 'z1', 'a2', 'd2', 32.0),
+                (6, NULL, 'a1', 'b1', 64.0),
+                (7, 'z0', NULL, 'b2', 128.0)
+            """;
+    // The same rows in reverse order, which moves every key: s1 holds a1=0, a2=1, c2=2, c1=3 and s2
+    // holds b2=0, b1=1, d2=2, d1=3.
+    private static final String SYMBOL_FILTER_ROWS_REVERSED = """
+            INSERT INTO p VALUES
+                (7, 'z0', NULL, 'b2', 128.0),
+                (6, NULL, 'a1', 'b1', 64.0),
+                (5, 'z1', 'a2', 'd2', 32.0),
+                (4, 'y', 'a1', 'b2', 16.0),
+                (3, 'z0', 'a2', 'b1', 8.0),
+                (2, 'x', 'c2', 'b2', 4.0),
+                (1, 'z1', 'a1', 'b1', 2.0),
+                (0, 'z0', 'c1', 'd1', 1.0)
+            """;
     private static final int WORKERS = 3;
 
     @Test
@@ -221,8 +249,10 @@ public class HashJoinGroupByFunctionsTest extends AbstractCairoTest {
     public void testPartialCompilationClosesFunctionsOnce() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            // Fail after owner assembly and partway through either projection or filter clones.
-            for (int failAt : new int[]{4, 11}) {
+            // Fail after owner assembly: partway through the projection clones (4), at the owner's
+            // post-join filter (9, after the owner's two projection functions and three workers' two
+            // clones each), or partway through the filter clones (11).
+            for (int failAt : new int[]{4, 9, 11}) {
                 TrackingParser parser = new TrackingParser();
                 parser.failAt = failAt;
                 String sql = "select year(r.reading_ts) yr, sum(r.energy_kwh) energy" + OUTER + " where p.installed_kwp is null";
@@ -231,6 +261,106 @@ public class HashJoinGroupByFunctionsTest extends AbstractCairoTest {
                 } catch (SqlException expected) {
                     Assert.assertEquals("injected compile failure", expected.getFlyweightMessage().toString());
                 }
+                parser.assertClosedOnce();
+            }
+        });
+    }
+
+    @Test
+    public void testPostJoinFilterCopiesMatchOwner() throws Exception {
+        // The owner hands its resolved SYMBOL keys to each copy position by position, so a copy that
+        // ordered its conjuncts differently from the owner would take another predicate's keys. Each
+        // row is p's ids that pass, times the 400 r rows of each id; ids 8 and 9 have no p row.
+        assertMemoryLeak(() -> {
+            createSymbolFilterTables();
+            final String join = "SELECT r.g, count() n, sum(p.v) v FROM r LEFT JOIN p ON r.id = p.id WHERE ";
+            // ids 1, 3 and 6 pass. QuestDB's NULL NOT IN ('x', 'y') is true, so id 6 does.
+            final String ids136 = """
+                    g\tn\tv
+                    0\t400\t25600.0
+                    1\t800\t4000.0
+                    """;
+            final String[][] cases = {
+                    {join + "p.s0 NOT IN ('x', 'y') AND p.s1 LIKE 'a%' AND p.s2 LIKE 'b%' ORDER BY r.g", ids136},
+                    {join + "p.s0 NOT IN ('x', 'y') AND p.s1 IN ('a1', 'a2') AND p.s2 IN ('b1', 'b2') ORDER BY r.g", ids136},
+                    {join + "p.s0 NOT IN ('x', 'y') AND p.s1 ~ '^a' AND p.s2 ~ '^b' ORDER BY r.g", ids136},
+                    {join + "p.s0 NOT IN ('x', 'y') AND p.s1 ILIKE 'A%' AND p.s2 ILIKE 'B%' ORDER BY r.g", ids136},
+                    // Four conjuncts, suffix patterns: only id 3 passes.
+                    {
+                            join + "p.s0 NOT IN ('x', 'y') AND p.v > 1 AND p.s1 LIKE '%2' AND p.s2 LIKE '%1' ORDER BY r.g",
+                            """
+                                    g\tn\tv
+                                    1\t400\t3200.0
+                                    """
+                    },
+                    // An OR chain puts the negation first. ids 0, 2, 4, 6 and 5 pass, and so do the
+                    // unmatched r ids 8 and 9, whose NULL s0 passes NOT IN.
+                    {
+                            join + "p.s1 LIKE 'c%' OR p.s2 LIKE 'd%' OR NOT (p.s0 IN ('z0', 'z1')) ORDER BY r.g",
+                            """
+                                    g\tn\tv
+                                    0\t2000\t34000.0
+                                    1\t800\t12800.0
+                                    """
+                    },
+                    // No s2 value starts with q, so the key set of s2 LIKE 'q%' is empty.
+                    {join + "p.s0 NOT IN ('x', 'y') AND p.s1 LIKE 'a%' AND p.s2 LIKE 'q%' ORDER BY r.g", "g\tn\tv\n"}
+            };
+            for (String[] c : cases) {
+                assertPostJoinFilterCopiesMatchOwner(c[0], c[1]);
+            }
+
+            // Each execution offers the keys of the values bound to it.
+            execute("truncate table p");
+            execute(SYMBOL_FILTER_ROWS);
+            final String sql = join + "p.s1 LIKE $1 AND p.s2 LIKE $2 AND p.s0 <> 'x' ORDER BY r.g";
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "a%");
+            bindVariableService.setStr(1, "b%");
+            try (Fixture fixture = newSymbolFilterFixture(sql)) {
+                // ids 1, 3, 4 and 6 pass.
+                final String abRows = """
+                        g\tn\tv
+                        0\t800\t32000.0
+                        1\t800\t4000.0
+                        """;
+                assertQuery(sql).expectSize().returns(abRows);
+                fixture.assertResults(sql);
+                bindVariableService.setStr(0, "c%");
+                bindVariableService.setStr(1, "d%");
+                // Only id 0 passes.
+                assertQuery(sql).expectSize().returns("""
+                        g\tn\tv
+                        0\t400\t400.0
+                        """);
+                fixture.assertResults(sql);
+                bindVariableService.setStr(0, "a%");
+                bindVariableService.setStr(1, "b%");
+                assertQuery(sql).expectSize().returns(abRows);
+                fixture.assertResults(sql);
+            }
+        });
+    }
+
+    @Test
+    public void testPostJoinFilterRejectsSerialOrUnstableFilter() throws Exception {
+        // The analysis admits only parallel and stable post-join conjuncts, so no SQL reaches this
+        // check; a parser that compiles the filter into something else does.
+        assertMemoryLeak(() -> {
+            createTables();
+            String sql = "select year(r.reading_ts) yr, sum(r.energy_kwh) energy" + OUTER + " where p.installed_kwp is null";
+            for (boolean isFilterParallel : new boolean[]{false, true}) {
+                TrackingParser parser = new TrackingParser();
+                parser.isFilterParallel = isFilterParallel;
+                parser.isFilterStable = !isFilterParallel;
+                try (Fixture ignored = new Fixture(sql, "r", ints(0, 1, 2, 3), "p", ints(0, 1, 2), parser)) {
+                    Assert.fail();
+                } catch (SqlException expected) {
+                    Assert.assertEquals("unsupported fused hash join post-join filter", expected.getFlyweightMessage().toString());
+                    Assert.assertEquals(0, expected.getPosition());
+                }
+                // The owner filter is the last function the constructor compiled.
+                Assert.assertEquals(9, parser.states.size());
                 parser.assertClosedOnce();
             }
         });
@@ -475,12 +605,51 @@ public class HashJoinGroupByFunctionsTest extends AbstractCairoTest {
         rows.add(row.toString());
     }
 
+    private static String filterPlan(Function filter) {
+        final TextPlanSink sink = new TextPlanSink();
+        sink.val(filter);
+        return sink.getSink().toString();
+    }
+
+    private void assertPostJoinFilterCopiesMatchOwner(String sql, String expected) throws Exception {
+        execute("truncate table p");
+        execute(SYMBOL_FILTER_ROWS);
+        assertQuery(sql).expectSize().returns(expected);
+        try (Fixture fixture = newSymbolFilterFixture(sql)) {
+            // Before the first execution no predicate has offered state, so the plans compare the
+            // trees alone.
+            final Function owner = fixture.functions.getFilter(-1);
+            for (int slot = 0; slot < WORKERS; slot++) {
+                final Function copy = fixture.functions.getFilter(slot);
+                Assert.assertNotSame(sql, owner, copy);
+                Assert.assertEquals("slot " + slot + ": " + sql, filterPlan(owner), filterPlan(copy));
+            }
+            fixture.assertResults(sql);
+            // A replaced dictionary moves every key between executions of the same functions.
+            execute("truncate table p");
+            execute(SYMBOL_FILTER_ROWS_REVERSED);
+            assertQuery(sql).expectSize().returns(expected);
+            fixture.assertResults(sql);
+        }
+    }
+
+    // r holds 400 rows of each id from 0 to 9, and g is the id's parity.
+    private void createSymbolFilterTables() throws Exception {
+        execute("create table r (id int, g int, ts timestamp) timestamp(ts) partition by day");
+        execute("create table p (id int, s0 symbol, s1 symbol, s2 symbol, v double)");
+        execute("insert into r select (x % 10)::int, (x % 2)::int, timestamp_sequence('2020-01-01', 60_000_000L) from long_sequence(4_000)");
+    }
+
     private void createTables() throws Exception {
         execute("create table r (plant_id int, reading_ts timestamp, energy_kwh double, irradiance_wm2 double) timestamp(reading_ts) partition by month");
         execute("create table p (plant_id int, country symbol, installed_kwp double)");
         execute("insert into r values (1, '2020-01-01', 10, 100), (3, '2020-01-02', 30, 300), "
                 + "(1, '2020-01-03', 20, 200), (2, '2020-02-01', 40, null), (null, '2021-01-01', 50, 500)");
         execute("insert into p values (1, 'ES', 5), (1, 'ES', 7), (1, 'IT', null), (2, null, null), (null, 'ES', 11)");
+    }
+
+    private Fixture newSymbolFilterFixture(String sql) throws Exception {
+        return new Fixture(sql, "r", ints(0, 1, 2), "p", ints(0, 1, 2, 3, 4));
     }
 
     private static IntList ints(int... values) {
@@ -517,10 +686,14 @@ public class HashJoinGroupByFunctionsTest extends AbstractCairoTest {
     }
 
     private static class TrackingBoolean extends BooleanFunction {
+        private final boolean isParallel;
+        private final boolean isStable;
         private final State state;
 
-        private TrackingBoolean(State state) {
+        private TrackingBoolean(State state, boolean isParallel, boolean isStable) {
             this.state = state;
+            this.isParallel = isParallel;
+            this.isStable = isStable;
         }
 
         @Override
@@ -544,6 +717,11 @@ public class HashJoinGroupByFunctionsTest extends AbstractCairoTest {
         }
 
         @Override
+        public boolean isStableWithinExecution() {
+            return isStable;
+        }
+
+        @Override
         public boolean isThreadSafe() {
             return false;
         }
@@ -551,6 +729,11 @@ public class HashJoinGroupByFunctionsTest extends AbstractCairoTest {
         @Override
         public void offerStateTo(Function target) {
             state.offer(((TrackingBoolean) target).state);
+        }
+
+        @Override
+        public boolean supportsParallelism() {
+            return isParallel;
         }
     }
 
@@ -595,6 +778,8 @@ public class HashJoinGroupByFunctionsTest extends AbstractCairoTest {
     private static class TrackingParser extends FunctionParser {
         private final ObjList<State> states = new ObjList<>();
         private int failAt = -1;
+        private boolean isFilterParallel = true;
+        private boolean isFilterStable = true;
         private int parseCount;
 
         private TrackingParser() {
@@ -614,7 +799,7 @@ public class HashJoinGroupByFunctionsTest extends AbstractCairoTest {
             if ("year".contentEquals(node.token)) {
                 return new TrackingDouble(state);
             }
-            return new TrackingBoolean(state);
+            return new TrackingBoolean(state, isFilterParallel, isFilterStable);
         }
 
         private void assertClosedOnce() {

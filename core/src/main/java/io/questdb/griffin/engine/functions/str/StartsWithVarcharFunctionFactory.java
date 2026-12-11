@@ -102,6 +102,11 @@ public class StartsWithVarcharFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_STRING_AFFIX, UnaryFunction.super.getComplexity());
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val(NAME).val('(');
             sink.val(value).val(", ");
@@ -126,6 +131,11 @@ public class StartsWithVarcharFunctionFactory implements FunctionFactory {
                 return false;
             }
             return Utf8s.startsWith(varchar, prefix);
+        }
+
+        @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_STRING_AFFIX, BinaryFunction.super.getComplexity());
         }
 
         @Override

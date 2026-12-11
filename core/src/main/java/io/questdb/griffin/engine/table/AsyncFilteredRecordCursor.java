@@ -50,20 +50,20 @@ import org.jetbrains.annotations.Nullable;
 
 class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.RecordFreer, RecordCursor {
     private static final Log LOG = LogFactory.getLog(AsyncFilteredRecordCursor.class);
-    private final int defaultDispatchLimit;
     private final Function filter;
     // Used for random access: we may have to deserialize Parquet page frame.
     private final PageFrameMemoryPool frameMemoryPool;
     private final boolean hasDescendingOrder;
+    private final AsyncFilterLimitBatcher limitBatcher;
     private final PageFrameMemoryRecord record;
     private boolean allFramesActive;
     private long cursor = -1;
-    private int dispatchLimit;
     private int frameIndex;
     private int frameLimit;
     private long frameRowCount;
     private long frameRowIndex;
     private PageFrameSequence<?> frameSequence;
+    private boolean isLimited;
     private boolean isOpen;
     // The OG rows remaining, used to reset the counter when re-running cursor from top().
     private long ogRowsRemaining;
@@ -74,6 +74,8 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
     private long rowsRemaining;
 
     public AsyncFilteredRecordCursor(@NotNull CairoConfiguration configuration, Function filter, int scanDirection) {
+        // Ahead of the natives below, so that a failure here leaves nothing to free.
+        this.limitBatcher = new AsyncFilterLimitBatcher(configuration.getSqlParallelFilterDispatchLimit());
         // close() only frees these once isOpen (set in of()), so a ctor failure must free the
         // already-allocated natives here; build them into locals so the catch can release them.
         PageFrameMemoryRecord record = null;
@@ -90,13 +92,12 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
         this.hasDescendingOrder = scanDirection == RecordCursorFactory.SCAN_DIRECTION_BACKWARD;
         this.record = record;
         this.frameMemoryPool = frameMemoryPool;
-        this.defaultDispatchLimit = configuration.getSqlParallelFilterDispatchLimit();
     }
 
     @Override
     public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, RecordCursor.Counter counter) {
         if (frameIndex == -1) {
-            fetchNextFrame(dispatchLimit, true);
+            fetchNextFrame(true);
             circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
         }
 
@@ -122,7 +123,7 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
         collectCursor(false);
 
         while (frameIndex < frameLimit) {
-            fetchNextFrame(dispatchLimit, true);
+            fetchNextFrame(true);
             if (frameRowCount > 0 && frameRowIndex < frameRowCount) {
                 long frameRowsLeft = Math.min(frameRowCount - frameRowIndex, rowsRemaining);
                 rowsRemaining -= frameRowsLeft;
@@ -176,8 +177,9 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
 
     @Override
     public void expectLimitedIteration() {
-        // it must be a LIMIT N query, so put a cap the number of in-flight page frame tasks
-        dispatchLimit = defaultDispatchLimit;
+        // it must be a LIMIT N query, so put a cap on the number of in-flight page frame tasks
+        isLimited = true;
+        limitBatcher.clear();
     }
 
     @Override
@@ -210,7 +212,7 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
     public boolean hasNext() {
         // Check for the first hasNext call.
         if (frameIndex == -1) {
-            fetchNextFrame(dispatchLimit, false);
+            fetchNextFrame(false);
         }
 
         // Check for already reached row limit.
@@ -232,7 +234,7 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
 
         // Do we have more frames?
         if (frameIndex < frameLimit) {
-            fetchNextFrame(dispatchLimit, false);
+            fetchNextFrame(false);
             if (frameRowCount > 0 && frameRowIndex < frameRowCount) {
                 record.setRowIndex(rows.get(rowIndex()));
                 frameRowIndex++;
@@ -287,7 +289,7 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
         // output rows" cannot translate to a per-frame decode clamp without
         // knowing the filter selectivity.
         if (frameIndex == -1) {
-            fetchNextFrame(dispatchLimit, false);
+            fetchNextFrame(false);
         }
 
         long rowCountLeft = Math.min(rowsRemaining, rowCount.get());
@@ -310,7 +312,7 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
         collectCursor(false);
 
         while (frameIndex < frameLimit) {
-            fetchNextFrame(dispatchLimit, false);
+            fetchNextFrame(false);
             if (frameRowCount > 0 && frameRowIndex < frameRowCount) {
                 long frameRowsLeft = Math.min(frameRowCount - frameRowIndex, rowCountLeft);
                 rowsRemaining -= frameRowsLeft;
@@ -336,6 +338,7 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
         filter.toTop();
         frameSequence.toTop();
         rowsRemaining = ogRowsRemaining;
+        limitBatcher.clear();
         // Don't reset frameLimit here since its value is used to prepare frame sequence for dispatch only once.
         frameIndex = -1;
         frameRowIndex = -1;
@@ -368,7 +371,7 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
         }
     }
 
-    private void fetchNextFrame(int dispatchLimit, boolean countOnly) {
+    private void fetchNextFrame(boolean countOnly) {
         if (frameLimit == -1) {
             frameSequence.prepareForDispatch();
             frameLimit = frameSequence.getFrameCount() - 1;
@@ -376,6 +379,11 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
 
         try {
             do {
+                // hasNext(), skipRows() and calculateSize() subtract the rows they consume from rowsRemaining, so
+                // the difference is the rows the collected tasks matched.
+                final int dispatchLimit = isLimited
+                        ? limitBatcher.nextDispatchLimit(frameSequence, ogRowsRemaining - rowsRemaining, rowsRemaining)
+                        : Integer.MAX_VALUE;
                 cursor = frameSequence.next(dispatchLimit, countOnly);
                 if (cursor > -1) {
                     PageFrameReduceTask task = frameSequence.getTask(cursor);
@@ -445,8 +453,9 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
         this.frameSequence = frameSequence;
         this.rowsRemaining = rowsRemaining;
         this.ogRowsRemaining = rowsRemaining;
-        // put a cap the number of in-flight page frame tasks in case of LIMIT N query
-        this.dispatchLimit = rowsRemaining != Long.MAX_VALUE ? defaultDispatchLimit : Integer.MAX_VALUE;
+        // put a cap on the number of in-flight page frame tasks in case of LIMIT N query
+        this.isLimited = rowsRemaining != Long.MAX_VALUE;
+        limitBatcher.clear();
         this.frameIndex = -1;
         this.frameLimit = -1;
         this.frameRowIndex = -1;

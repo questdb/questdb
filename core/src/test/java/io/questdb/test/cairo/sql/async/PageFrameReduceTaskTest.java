@@ -376,4 +376,25 @@ public class PageFrameReduceTaskTest extends AbstractTest {
             }
         });
     }
+
+    @Test
+    public void testClearDoesNotReallocateClosedLists() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root);
+            final long before = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD);
+            try (PageFrameReduceTask task = new PageFrameReduceTask(configuration, MemoryTag.NATIVE_OFFLOAD)) {
+                // Simulate releaseMemory() by closing the lists; clear() must keep them closed.
+                task.getFilteredRows().close();
+                task.getDataAddresses().close();
+                task.getAuxAddresses().close();
+                Assert.assertEquals(before, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD));
+
+                task.clear();
+                Assert.assertEquals(0, task.getFilteredRows().getCapacity());
+                Assert.assertEquals(0, task.getDataAddresses().getCapacity());
+                Assert.assertEquals(0, task.getAuxAddresses().getCapacity());
+                Assert.assertEquals(before, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD));
+            }
+        });
+    }
 }

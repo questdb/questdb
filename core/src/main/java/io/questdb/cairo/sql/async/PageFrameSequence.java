@@ -397,6 +397,10 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         return sqlExecutionContext.getCircuitBreaker();
     }
 
+    public int getCollectedTaskCount() {
+        return collectedTaskIndex + 1;
+    }
+
     // The tasks handed to the reducers: the dispatched ones but those still staged, which no thread took yet.
     @TestOnly
     public int getDispatchedTaskCount() {
@@ -513,6 +517,16 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
     public int getTaskFrameCount(int taskIndex) {
         final int next = taskIndex + 1 < taskCount ? runFirstFrames.getQuick(taskIndex + 1) : frameCount;
         return next - runFirstFrames.getQuick(taskIndex);
+    }
+
+    public long getTaskRowCount(int taskIndex) {
+        final int firstFrame = getTaskFirstFrame(taskIndex);
+        final int count = getTaskFrameCount(taskIndex);
+        long rowCount = 0;
+        for (int i = 0; i < count; i++) {
+            rowCount += frameRowCounts.getQuick(firstFrame + i);
+        }
+        return rowCount;
     }
 
     public byte getTaskType() {

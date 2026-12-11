@@ -24,6 +24,7 @@
 
 package io.questdb.test.std;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.DirectLongList;
@@ -33,6 +34,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
+import io.questdb.test.tools.LimitedMemoryTracker;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -290,6 +292,165 @@ public class DirectLongListTest {
                 list.set(0, 42);
                 Assert.assertEquals(42, list.get(0));
                 Assert.assertThrows(AssertionError.class, () -> list.set(list.getCapacity(), 43));
+            }
+        });
+    }
+
+    @Test
+    public void testAddOnClosedList() throws Exception {
+        assertMemoryLeak(() -> {
+            try (
+                    DirectLongList list = new DirectLongList(4, MemoryTag.NATIVE_LONG_LIST, true);
+                    DirectLongList empty = new DirectLongList(4, MemoryTag.NATIVE_LONG_LIST, true)
+            ) {
+                Assert.assertEquals(0, list.getCapacity());
+                Assert.assertEquals(0, list.getAddress());
+
+                // Adding an empty closed list to a closed list is a no-op.
+                list.addAll(empty);
+                Assert.assertEquals(0, list.getCapacity());
+                Assert.assertEquals(0, list.size());
+
+                // Calling add() on a closed list allocates initialCapacity on demand.
+                for (int i = 0; i < 10; i++) {
+                    list.add(i * 7L);
+                }
+                Assert.assertEquals(10, list.size());
+                Assert.assertTrue(list.getCapacity() >= 10);
+                for (int i = 0; i < 10; i++) {
+                    Assert.assertEquals(i * 7L, list.get(i));
+                }
+
+                // Close and add again with initialCapacity == 0.
+                try (DirectLongList zeroInit = new DirectLongList(0, MemoryTag.NATIVE_LONG_LIST, true)) {
+                    zeroInit.add(99L);
+                    Assert.assertEquals(1, zeroInit.size());
+                    Assert.assertEquals(99L, zeroInit.get(0));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testResetCapacityDiscardsAndClears() throws Exception {
+        assertMemoryLeak(() -> {
+            try (DirectLongList list = new DirectLongList(8, MemoryTag.NATIVE_LONG_LIST)) {
+                for (int i = 0; i < 32; i++) {
+                    list.add(i);
+                }
+                Assert.assertEquals(32, list.getCapacity());
+                Assert.assertEquals(32, list.size());
+
+                list.resetCapacity();
+                Assert.assertEquals(8, list.getCapacity());
+                Assert.assertEquals(0, list.size());
+
+                // Resetting again when already at initialCapacity still clears size.
+                list.add(123L);
+                Assert.assertEquals(1, list.size());
+                list.resetCapacity();
+                Assert.assertEquals(8, list.getCapacity());
+                Assert.assertEquals(0, list.size());
+            }
+
+            try (DirectLongList zeroInit = new DirectLongList(0, MemoryTag.NATIVE_LONG_LIST, true)) {
+                zeroInit.setCapacityDiscard(16);
+                Assert.assertEquals(16, zeroInit.getCapacity());
+                zeroInit.resetCapacity();
+                Assert.assertEquals(0, zeroInit.getCapacity());
+                Assert.assertEquals(0, zeroInit.getAddress());
+                Assert.assertEquals(0, zeroInit.size());
+            }
+        });
+    }
+
+    @Test
+    public void testSetCapacityDiscard() throws Exception {
+        assertMemoryLeak(() -> {
+            try (DirectLongList list = new DirectLongList(8, MemoryTag.NATIVE_LONG_LIST, true)) {
+                // Allocate from closed state.
+                list.setCapacityDiscard(16);
+                Assert.assertEquals(16, list.getCapacity());
+                Assert.assertEquals(0, list.size());
+                for (int i = 0; i < 16; i++) {
+                    list.add(i + 1L);
+                }
+                Assert.assertEquals(16, list.size());
+
+                // Same capacity clears size without reallocating.
+                final long addrBefore = list.getAddress();
+                list.setCapacityDiscard(16);
+                Assert.assertEquals(addrBefore, list.getAddress());
+                Assert.assertEquals(16, list.getCapacity());
+                Assert.assertEquals(0, list.size());
+
+                // Grow and shrink discard existing contents and reset size to 0.
+                list.add(42L);
+                list.setCapacityDiscard(64);
+                Assert.assertEquals(64, list.getCapacity());
+                Assert.assertEquals(0, list.size());
+                list.set(63, 777L);
+                Assert.assertEquals(777L, list.get(63));
+
+                list.setCapacityDiscard(4);
+                Assert.assertEquals(4, list.getCapacity());
+                Assert.assertEquals(0, list.size());
+            }
+        });
+    }
+
+    @Test
+    public void testSetCapacityDiscardMemoryTrackerAndOom() throws Exception {
+        assertMemoryLeak(() -> {
+            // Limit fits 16 longs (128 bytes) but NOT 8 + 16 = 24 longs (192 bytes).
+            // setCapacityDiscard frees old memory before allocating new memory, so growing
+            // 8 -> 16 succeeds under a 128-byte limit, while growing 16 -> 32 fails cleanly
+            // leaving address == 0 so close() does not double-free.
+            final long limitBytes = 16 * Long.BYTES;
+            try (
+                    LimitedMemoryTracker tracker = new LimitedMemoryTracker(limitBytes);
+                    DirectLongList list = new DirectLongList(8, MemoryTag.NATIVE_LONG_LIST, true)
+            ) {
+                list.setMemoryTracker(tracker);
+                list.setCapacityDiscard(8);
+                Assert.assertEquals(8 * Long.BYTES, tracker.getUsed());
+
+                // Succeeds because old 64B is freed before new 128B is charged.
+                list.setCapacityDiscard(16);
+                Assert.assertEquals(16 * Long.BYTES, tracker.getUsed());
+                Assert.assertEquals(16, list.getCapacity());
+
+                // Exceeds 128B limit: throws and leaves list cleanly closed.
+                try {
+                    list.setCapacityDiscard(32);
+                    Assert.fail("expected OOM");
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.isOutOfMemory());
+                }
+                Assert.assertEquals(0, tracker.getUsed());
+                Assert.assertEquals(0, list.getAddress());
+                Assert.assertEquals(0, list.getCapacity());
+                Assert.assertEquals(0, list.size());
+            }
+        });
+    }
+
+    @Test
+    public void testSetCapacityPreservesRawBufferWhenSizeZero() throws Exception {
+        assertMemoryLeak(() -> {
+            // Raw ring-buffer callers (such as HorizonTimestampIterator) write via set()
+            // without advancing pos (size() == 0) and rely on setCapacity() preserving contents.
+            try (DirectLongList list = new DirectLongList(4, MemoryTag.NATIVE_LONG_LIST)) {
+                for (int i = 0; i < 4; i++) {
+                    list.set(i, 100L + i);
+                }
+                Assert.assertEquals(0, list.size());
+                list.setCapacity(8);
+                Assert.assertEquals(8, list.getCapacity());
+                Assert.assertEquals(0, list.size());
+                for (int i = 0; i < 4; i++) {
+                    Assert.assertEquals(100L + i, list.get(i));
+                }
             }
         });
     }

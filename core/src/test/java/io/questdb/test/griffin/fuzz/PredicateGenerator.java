@@ -30,7 +30,9 @@ import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.griffin.fuzz.expr.BindContext;
 import io.questdb.test.griffin.fuzz.expr.ColumnRefExpr;
+import io.questdb.test.griffin.fuzz.expr.ConstantExpr;
 import io.questdb.test.griffin.fuzz.expr.ExpressionGenerator;
+import io.questdb.test.griffin.fuzz.expr.FuzzConstant;
 import io.questdb.test.griffin.fuzz.types.CharType;
 import io.questdb.test.griffin.fuzz.types.ColumnKind;
 import io.questdb.test.griffin.fuzz.types.SymbolType;
@@ -61,10 +63,29 @@ import io.questdb.test.griffin.fuzz.types.SymbolType;
  * so a BOOLEAN operand it builds is only ever a column, a constant or a cast.
  * {@link #appendNestedComparisonPredicate} names the defect the shape stands
  * for.
+ * <p>
+ * A SYMBOL column also matches a pattern -- {@code sym LIKE 's1%'},
+ * {@code sym ILIKE 'S%'}, {@code sym ~ '^s[0-2]'} -- which the typed grammar
+ * has no node for either. These predicates resolve the pattern against the
+ * column's dictionary once per execution, keep the matching keys, and hand
+ * them to the per-worker copies of the filter, so a copy that took another
+ * predicate's keys answers silently wrong. {@link #generateSymbolPredicate}
+ * lets a clause compose them deliberately.
  */
 public final class PredicateGenerator {
     private static final String[] COMPARISON_OPS = {"=", "!=", "<", "<=", ">", ">="};
     private static final String[] EQUALITY_OPS = {"=", "!="};
+    // The SYMBOL predicates a leaf draws. IN lists over a SYMBOL column come from the IN leaf.
+    private static final SymbolPredicate[] LEAF_SYMBOL_PREDICATES = {SymbolPredicate.LIKE, SymbolPredicate.ILIKE, SymbolPredicate.REGEX};
+    // ILIKE patterns: SYMBOL_LIKE_PATTERNS' shapes in mixed case, since SymbolType.DOMAIN is in lower case.
+    private static final String[] SYMBOL_ILIKE_PATTERNS = {"S%", "S1%", "s2%", "-%", "5%", "%5", "%S1", "%S%", "S_", "_5", "%", ""};
+    // LIKE patterns over SymbolType.DOMAIN. The SYMBOL LIKE factory compiles each shape to a function of
+    // its own: a prefix, a suffix, an infix, any other pattern, the bare wildcard (a NULL check) and the
+    // empty pattern (constant false). Prefixes, the commonest spelling, take five of the twelve.
+    private static final String[] SYMBOL_LIKE_PATTERNS = {"s%", "s1%", "s2%", "-%", "5%", "%5", "%1", "%s%", "s_", "_5", "%", ""};
+    // Regular expressions over SymbolType.DOMAIN. A SYMBOL regex match compiles every constant pattern
+    // to one function.
+    private static final String[] SYMBOL_REGEX_PATTERNS = {"^s[0-2]", "5$", "^-", "s", "[13]$", ".*"};
     // Numbers spelled without quotes, for comparison against a SYMBOL or CHAR
     // column. The parser splits a negative one into a unary minus over a bare
     // token, so the constant reaches the filter compiler without its sign
@@ -124,6 +145,26 @@ public final class PredicateGenerator {
     }
 
     /**
+     * Emits a {@code predicate} over one of the SYMBOL columns of {@code columns}, with a
+     * pattern or an IN list drawn over {@link SymbolType#DOMAIN}. The pattern and the IN list
+     * values are bindable constants, so the bind variant may bind them. {@code columns} must
+     * hold a SYMBOL column, as every fuzz table holds {@code sym}.
+     */
+    public String generateSymbolPredicate(ObjList<FuzzColumn> columns, String qualifier, BindContext ctx, SymbolPredicate predicate) {
+        final int n = columns.size();
+        final int start = rnd.nextInt(n);
+        for (int i = 0; i < n; i++) {
+            final FuzzColumn column = columns.getQuick((start + i) % n);
+            if (column.getType() == SymbolType.INSTANCE) {
+                final StringSink sink = new StringSink();
+                appendSymbolPredicate(sink, column, qualifier, ctx, predicate);
+                return sink.toString();
+            }
+        }
+        throw new AssertionError("no SYMBOL column to match against");
+    }
+
+    /**
      * True for the column types that compare against a number spelled without
      * quotes. STRING and VARCHAR are out: they coerce the whole comparison to
      * the number's type and die on the first non-numeric stored value, which
@@ -131,6 +172,11 @@ public final class PredicateGenerator {
      */
     private static boolean acceptsUnquotedNumber(FuzzColumn column) {
         return column.getType() == SymbolType.INSTANCE || column.getType() == CharType.INSTANCE;
+    }
+
+    // A STRING constant, which the bind variant may replace with a bind variable.
+    private static void appendStringConstant(StringSink sink, BindContext ctx, String value) {
+        new ConstantExpr(ColumnKind.STRING_LIKE, new FuzzConstant("'" + value + "'", "STRING", value)).appendSql(sink, ctx);
     }
 
     /**
@@ -202,7 +248,8 @@ public final class PredicateGenerator {
         // 0-1: IS NULL / IS NOT NULL; 2: IN / NOT IN, unless the anchor is an
         // ARRAY; 3-4: unquoted number, but only when the anchor is a SYMBOL or a
         // CHAR; 5: a comparison nested as the operand of a comparison, unless the
-        // anchor is an ARRAY; 6-9, plus every draw above whose guard turned it
+        // anchor is an ARRAY; 6: LIKE, ILIKE or a regex match, but only when the
+        // anchor is a SYMBOL; 7-9, plus every draw above whose guard turned it
         // down: a plain comparison, a boolean-alone predicate when the anchor is
         // BOOLEAN, or IS [NOT] NULL when it is an ARRAY.
         if (choice < 2) {
@@ -223,6 +270,10 @@ public final class PredicateGenerator {
             // for each inner comparison, so the guard doubles as its
             // precondition.
             appendNestedComparisonPredicate(sink, columns, exprGen, ctx);
+            return;
+        }
+        if (choice == 6 && anchor.getType() == SymbolType.INSTANCE) {
+            appendSymbolPredicate(sink, anchor, qualifier, ctx, LEAF_SYMBOL_PREDICATES[rnd.nextInt(LEAF_SYMBOL_PREDICATES.length)]);
             return;
         }
 
@@ -346,6 +397,34 @@ public final class PredicateGenerator {
         sink.put(')');
     }
 
+    private void appendSymbolPredicate(StringSink sink, FuzzColumn column, String qualifier, BindContext ctx, SymbolPredicate predicate) {
+        new ColumnRefExpr(rnd, column, qualifier).appendSql(sink, ctx);
+        switch (predicate) {
+            case LIKE -> {
+                sink.put(" LIKE ");
+                appendStringConstant(sink, ctx, SYMBOL_LIKE_PATTERNS[rnd.nextInt(SYMBOL_LIKE_PATTERNS.length)]);
+            }
+            case ILIKE -> {
+                sink.put(" ILIKE ");
+                appendStringConstant(sink, ctx, SYMBOL_ILIKE_PATTERNS[rnd.nextInt(SYMBOL_ILIKE_PATTERNS.length)]);
+            }
+            case REGEX -> {
+                sink.put(" ~ ");
+                appendStringConstant(sink, ctx, SYMBOL_REGEX_PATTERNS[rnd.nextInt(SYMBOL_REGEX_PATTERNS.length)]);
+            }
+            case IN -> {
+                sink.put(" IN (");
+                for (int i = 0, n = 1 + rnd.nextInt(3); i < n; i++) {
+                    if (i > 0) {
+                        sink.put(", ");
+                    }
+                    appendStringConstant(sink, ctx, SymbolType.DOMAIN[rnd.nextInt(SymbolType.DOMAIN.length)]);
+                }
+                sink.put(')');
+            }
+        }
+    }
+
     /**
      * Emits {@code sym <op> -5}: a SYMBOL or CHAR column against a number
      * spelled without quotes. QuestDB accepts both -- a symbol resolves its key
@@ -396,5 +475,15 @@ public final class PredicateGenerator {
             }
         }
         throw new AssertionError("every column is an ARRAY; appendLeafPredicate drew a non-ARRAY anchor from the same list");
+    }
+
+    /**
+     * The SYMBOL predicates {@link #generateSymbolPredicate} emits. Every pattern of
+     * a kind compiles to one function class, except under LIKE and ILIKE, which
+     * compile a prefix, a suffix, an infix and any other pattern to classes of
+     * their own.
+     */
+    public enum SymbolPredicate {
+        LIKE, ILIKE, REGEX, IN
     }
 }

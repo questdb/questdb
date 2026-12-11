@@ -51,9 +51,11 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import java.io.File;
+import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
 
 public class GlobFilesFunctionFactoryTest extends AbstractCairoTest {
+    private static final String UTF8_LONG_NAME = "x".repeat(100) + ".txt";
 
     @BeforeClass
     public static void setUpStatic() throws Exception {
@@ -139,7 +141,7 @@ public class GlobFilesFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testFuzzRandomDirectoryStructure() {
+    public void testFuzzRandomDirectoryStructure() throws Exception {
         Rnd rnd = TestUtils.generateRandom(LOG);
         FilesFacade ff = configuration.getFilesFacade();
         HashSet<String> createdFiles = new HashSet<>();
@@ -237,6 +239,24 @@ public class GlobFilesFunctionFactoryTest extends AbstractCairoTest {
                 }
             }
         }
+
+        // glob() and import_files() serve the byte size of every path in the tree
+        long globPathBytes = 0;
+        long importPathBytes = 0;
+        for (String relativePath : createdFiles) {
+            globPathBytes += (inputRoot + File.separator + relativePath).getBytes(StandardCharsets.UTF_8).length;
+            importPathBytes += relativePath.getBytes(StandardCharsets.UTF_8).length;
+        }
+        final int fileCount = createdFiles.size();
+        assertQuery("SELECT count() c, count(path) cp, sum(length_bytes(path)) s FROM glob('fuzz/**') WHERE path <> ''")
+                .noRandomAccess()
+                .expectSize()
+                .returns("c\tcp\ts\n" + fileCount + '\t' + fileCount + '\t' + globPathBytes + '\n');
+        // import_files() reuses the path prefix of a directory for each file in it
+        assertQuery("SELECT count() c, count(path) cp, sum(length_bytes(path)) s FROM import_files() WHERE path LIKE 'fuzz%' AND path <> ''")
+                .noRandomAccess()
+                .expectSize()
+                .returns("c\tcp\ts\n" + fileCount + '\t' + fileCount + '\t' + importPathBytes + '\n');
     }
 
     @Test
@@ -1093,6 +1113,137 @@ public class GlobFilesFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testGlobPathEmptyComparison() throws Exception {
+        assertMemoryLeak(() -> {
+            createUtf8Files();
+            for (Utf8Glob glob : utf8Globs()) {
+                final String source = glob.source();
+                final String allPaths = paths(glob.paths());
+                final StringSink comparisons = new StringSink();
+                comparisons.put("path\te\tne\n");
+                for (String path : glob.paths()) {
+                    comparisons.put(path).put("\tfalse\ttrue\n");
+                }
+                // EqVarcharStrFunctionFactory compares with '', EqVarcharFunctionFactory with ''::VARCHAR
+                assertQuery("SELECT path FROM " + source + " WHERE path = '' ORDER BY path")
+                        .noLeakCheck()
+                        .returns("path\n");
+                assertQuery("SELECT path FROM " + source + " WHERE path <> '' ORDER BY path")
+                        .noLeakCheck()
+                        .returns(allPaths);
+                assertQuery("SELECT path FROM " + source + " WHERE path != '' ORDER BY path")
+                        .noLeakCheck()
+                        .returns(allPaths);
+                assertQuery("SELECT path FROM " + source + " WHERE path = ''::VARCHAR ORDER BY path")
+                        .noLeakCheck()
+                        .returns("path\n");
+                assertQuery("SELECT path FROM " + source + " WHERE path <> ''::VARCHAR ORDER BY path")
+                        .noLeakCheck()
+                        .returns(allPaths);
+                assertQuery("SELECT path, path = '' e, path <> '' ne FROM " + source + " ORDER BY path")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(comparisons);
+                // no listed file has an empty name, so the filter keeps every row
+                assertSqlCursors(
+                        "SELECT path FROM " + source + " ORDER BY path",
+                        "SELECT path FROM " + source + " WHERE path <> '' ORDER BY path"
+                );
+
+                // a bind variable compares the value rather than the size, and must agree
+                bindVariableService.clear();
+                bindVariableService.setStr(0, "");
+                assertQuery("SELECT path FROM " + source + " WHERE path = $1 ORDER BY path")
+                        .noLeakCheck()
+                        .returns("path\n");
+                assertQuery("SELECT path FROM " + source + " WHERE path <> $1 ORDER BY path")
+                        .noLeakCheck()
+                        .returns(allPaths);
+                bindVariableService.clear();
+                bindVariableService.setVarchar(0, new Utf8String(""));
+                assertQuery("SELECT path FROM " + source + " WHERE path = $1 ORDER BY path")
+                        .noLeakCheck()
+                        .returns("path\n");
+                assertQuery("SELECT path FROM " + source + " WHERE path <> $1 ORDER BY path")
+                        .noLeakCheck()
+                        .returns(allPaths);
+                bindVariableService.clear();
+            }
+        });
+    }
+
+    @Test
+    public void testGlobPathEmptyComparisonContexts() throws Exception {
+        assertMemoryLeak(() -> {
+            createUtf8Files();
+            final Utf8Glob tree = utf8TreeGlob();
+            assertQuery("SELECT path FROM (SELECT path FROM " + tree.source() + ") WHERE path <> '' ORDER BY path")
+                    .noLeakCheck()
+                    .returns(paths(tree.paths()));
+            // with the filter on the master side, the join keeps the files directly in utf8/
+            final Utf8Glob files = utf8FilesGlob();
+            assertQuery("SELECT a.path FROM " + tree.source() + " a JOIN " + files.source() + " b ON a.path = b.path WHERE a.path <> '' ORDER BY a.path")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(paths(files.paths()));
+        });
+    }
+
+    @Test
+    public void testGlobPathLengthBytes() throws Exception {
+        assertMemoryLeak(() -> {
+            createUtf8Files();
+            for (Utf8Glob glob : utf8Globs()) {
+                final StringSink expected = new StringSink();
+                expected.put("path\tl\n");
+                for (String path : glob.paths()) {
+                    expected.put(path).put('\t').put(path.getBytes(StandardCharsets.UTF_8).length).put('\n');
+                }
+                assertQuery("SELECT path, length_bytes(path) l FROM " + glob.source() + " ORDER BY path")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(expected);
+            }
+        });
+    }
+
+    @Test
+    public void testGlobPathNullChecks() throws Exception {
+        assertMemoryLeak(() -> {
+            createUtf8Files();
+            for (Utf8Glob glob : utf8Globs()) {
+                final String source = glob.source();
+                final String allPaths = paths(glob.paths());
+                assertQuery("SELECT path FROM " + source + " WHERE path IS NULL ORDER BY path")
+                        .noLeakCheck()
+                        .returns("path\n");
+                assertQuery("SELECT path FROM " + source + " WHERE path IS NOT NULL ORDER BY path")
+                        .noLeakCheck()
+                        .returns(allPaths);
+                // = NULL means IS NULL
+                assertQuery("SELECT path FROM " + source + " WHERE path = NULL ORDER BY path")
+                        .noLeakCheck()
+                        .returns("path\n");
+                // LIKE '%' matches every value that is not NULL
+                assertQuery("SELECT path FROM " + source + " WHERE path LIKE '%' ORDER BY path")
+                        .noLeakCheck()
+                        .returns(allPaths);
+                final int n = glob.paths().length;
+                assertQuery("SELECT count() c, count(path) cp FROM " + source)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("c\tcp\n" + n + '\t' + n + '\n');
+                // no listed file has a NULL name
+                assertSqlCursors(
+                        "SELECT path FROM " + source + " ORDER BY path",
+                        "SELECT path FROM " + source + " WHERE path IS NOT NULL ORDER BY path"
+                );
+            }
+        });
+    }
+
+    @Test
     public void testGlobPathTraversalNotAllowed() throws Exception {
         assertMemoryLeak(() -> {
             assertQuery("select * from glob('../etc/passwd')")
@@ -1317,6 +1468,54 @@ public class GlobFilesFunctionFactoryTest extends AbstractCairoTest {
         }
     }
 
+    private static String paths(String... paths) {
+        final StringSink sink = new StringSink();
+        sink.put("path\n");
+        for (String path : paths) {
+            sink.put(path).put('\n');
+        }
+        return sink.toString();
+    }
+
+    // the absolute path glob() lists for a file in utf8/
+    private static String utf8DirPath(String relativePath) {
+        return inputRoot + File.separator + "utf8" + File.separator + relativePath;
+    }
+
+    // a final '*' lists only the regular files directly in utf8/, in ORDER BY path order
+    private static Utf8Glob utf8FilesGlob() {
+        return new Utf8Glob(
+                "glob('utf8/*')",
+                utf8DirPath("a.txt"),
+                utf8DirPath(UTF8_LONG_NAME),
+                utf8DirPath("\u0436.csv"),
+                utf8DirPath("\u65E5\u672C.json"),
+                utf8DirPath("\uD83D\uDE00.bin")
+        );
+    }
+
+    private static Utf8Glob[] utf8Globs() {
+        return new Utf8Glob[]{
+                utf8FilesGlob(),
+                utf8TreeGlob(),
+                // a pattern without wildcards lists the one file, keeping the '/' it was written with
+                new Utf8Glob("glob('utf8/a.txt')", inputRoot + File.separator + "utf8/a.txt")
+        };
+    }
+
+    // a final '**' lists the files at any depth under utf8/, in ORDER BY path order
+    private static Utf8Glob utf8TreeGlob() {
+        return new Utf8Glob(
+                "glob('utf8/**')",
+                utf8DirPath("a.txt"),
+                utf8DirPath("sub" + File.separator + "b.parquet"),
+                utf8DirPath(UTF8_LONG_NAME),
+                utf8DirPath("\u0436.csv"),
+                utf8DirPath("\u65E5\u672C.json"),
+                utf8DirPath("\uD83D\uDE00.bin")
+        );
+    }
+
     private void assertGlobMatch(String name, String pattern, boolean expected) {
         Utf8String nameUtf8 = new Utf8String(name);
         Utf8String patternUtf8 = new Utf8String(pattern);
@@ -1351,6 +1550,22 @@ public class GlobFilesFunctionFactoryTest extends AbstractCairoTest {
             }
             Files.setLastModified(path.$(), 10000000000L + size);
         }
+    }
+
+    // utf8/ holds ASCII names, a subdirectory, a 104-byte name and 2-, 3- and 4-byte UTF-8 characters,
+    // none of which has a Unicode decomposition that a file system could apply
+    private void createUtf8Files() {
+        final FilesFacade ff = configuration.getFilesFacade();
+        try (Path path = new Path()) {
+            Assert.assertEquals(0, ff.mkdir(path.of(inputRoot).concat("utf8").$(), 493));
+            Assert.assertEquals(0, ff.mkdir(path.of(inputRoot).concat("utf8").concat("sub").$(), 493));
+        }
+        createTestFile("utf8" + File.separator + "a.txt", 10);
+        createTestFile("utf8" + File.separator + "sub" + File.separator + "b.parquet", 10);
+        createTestFile("utf8" + File.separator + UTF8_LONG_NAME, 10);
+        createTestFile("utf8" + File.separator + "\u0436.csv", 10);
+        createTestFile("utf8" + File.separator + "\u65E5\u672C.json", 10);
+        createTestFile("utf8" + File.separator + "\uD83D\uDE00.bin", 10);
     }
 
     /**
@@ -1594,5 +1809,9 @@ public class GlobFilesFunctionFactoryTest extends AbstractCairoTest {
             createTestFile("mixed" + File.separator + "file_v2.parquet", 41);
             createTestFile("mixed" + File.separator + "file_v10.parquet", 42);
         }
+    }
+
+    // a glob() call over utf8/ and the paths it lists, in ORDER BY path order
+    private record Utf8Glob(String source, String... paths) {
     }
 }

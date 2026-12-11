@@ -74,6 +74,10 @@ public class EqVarcharStrFunctionFactory implements FunctionFactory {
             Misc.free(a);
             return new EqVarcharFunctionFactory.NullCheckFunc(b);
         }
+        if (constValue.isEmpty()) {
+            Misc.free(a);
+            return new EqVarcharFunctionFactory.EmptyCheckFunc(b);
+        }
         Utf8String utf8ConstValue = new Utf8String(constValue);
         Misc.free(a);
         return new EqVarcharFunctionFactory.ConstCheckFunc(b, utf8ConstValue);
@@ -113,6 +117,11 @@ public class EqVarcharStrFunctionFactory implements FunctionFactory {
             }
 
             return negated != Utf8s.equalsUtf16Nc(a, b);
+        }
+
+        @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_STRING_EQ, super.getComplexity());
         }
 
         @Override
