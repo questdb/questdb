@@ -28,11 +28,14 @@ import io.questdb.PropServerConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cutlass.auth.AnonymousAuthenticator;
 import io.questdb.cutlass.auth.AuthUtils;
+import io.questdb.cutlass.auth.EllipticCurveAuthenticatorFactory;
 import io.questdb.cutlass.auth.SocketAuthenticator;
 import io.questdb.cutlass.line.tcp.LineTcpConnectionContext;
+import io.questdb.cutlass.line.tcp.StaticChallengeResponseMatcher;
 import io.questdb.cutlass.line.tcp.auth.EllipticCurveAuthenticator;
 import io.questdb.log.LogFactory;
 import io.questdb.metrics.HealthMetrics;
+import io.questdb.std.CharSequenceObjHashMap;
 import io.questdb.std.Files;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
@@ -43,10 +46,12 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.net.URL;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.security.NoSuchAlgorithmException;
 import java.security.PrivateKey;
+import java.security.PublicKey;
 import java.security.Signature;
 import java.util.Base64;
 
@@ -139,7 +144,7 @@ public class EllipticCurveAuthConnectionContextTest extends BaseLineTcpContextTe
                 // an authenticator blowing up is a server fault, unlike the client sending
                 // something malformed, so this one keeps both the severity and the error counter
                 // that the health check reads
-                capture.waitForRegex("unhandled error while authenticating");
+                capture.drain(LogCapture.STOP_DRAIN_TIMEOUT_MS);
                 capture.assertLoggedRE("C i\\.q\\.c\\.l\\.t\\.LineTcpConnectionContext \\[\\d+] unhandled error while authenticating \\[error=");
                 Assert.assertEquals(unhandledErrorsBefore + 1, healthMetrics.unhandledErrorsCount());
             });
@@ -468,26 +473,17 @@ public class EllipticCurveAuthConnectionContextTest extends BaseLineTcpContextTe
         // readKeyId() guards with Utf8s.validateUtf8() and then converts with Utf8s.toString().
         // Should the guard ever become stricter than the converter, a client whose key id holds
         // legitimate non-ASCII characters would be locked out with no backstop, so pin that a
-        // valid 2-, 3- and 4-byte sequence passes it
+        // valid 2-, 3- and 4-byte sequence authenticates end to end
         final String multiByteKeyId = "\u00fcser\u4e2d\ud83d\ude00";
-        // readKeyId() logs this line at all only when validateUtf8() accepted the whole key id
-        final String loggedKeyId = "authentication read key id [keyId=" + multiByteKeyId + ']';
-        final LogCapture capture = new LogCapture();
-        try {
-            capture.start();
-            runInAuthContext(() -> {
-                send(multiByteKeyId + "\n", false);
-                // the authenticator answered with a challenge, so the key id cleared both the
-                // guard and the conversion that follows it
-                Assert.assertNotNull(readChallenge(false));
-                Assert.assertFalse(disconnected);
-                capture.waitForRegex("authentication read key id \\[keyId=\u00fcser\u4e2d");
-                capture.assertLogged(loggedKeyId);
-                capture.assertNotLogged("authentication failed, key id is not valid UTF-8");
-            });
-        } finally {
-            capture.stop();
-        }
+        final URL authDbUrl = BaseLineTcpContextTest.class.getResource("authDb.txt");
+        Assert.assertNotNull(authDbUrl);
+        final CharSequenceObjHashMap<PublicKey> authDb = AuthUtils.loadAuthDb(authDbUrl.getFile());
+        authDb.put(multiByteKeyId, authDb.get(AUTH_KEY_ID1));
+        authenticatorFactoryOverride = new EllipticCurveAuthenticatorFactory(() -> new StaticChallengeResponseMatcher(authDb));
+        runInAuthContext(() -> {
+            Assert.assertTrue(authenticate(multiByteKeyId, AUTH_PRIVATE_KEY1));
+            Assert.assertFalse(disconnected);
+        });
     }
 
     @Test
@@ -511,7 +507,7 @@ public class EllipticCurveAuthConnectionContextTest extends BaseLineTcpContextTe
                 // the authenticator must reject the key id itself. Letting Utf8s.toString() throw
                 // instead disconnects the client just the same, so the log line is the only
                 // observable that tells the two apart
-                capture.waitForRegex("authentication failed, key id is not valid UTF-8 \\[keyId=|cannot convert invalid UTF-8 sequence to UTF-16");
+                capture.drain(LogCapture.STOP_DRAIN_TIMEOUT_MS);
                 capture.assertLogged("authentication failed, key id is not valid UTF-8 [keyId=");
                 capture.assertNotLogged("cannot convert invalid UTF-8 sequence to UTF-16");
                 // a client that speaks the wrong protocol is not a server fault. The counter this
@@ -544,7 +540,7 @@ public class EllipticCurveAuthConnectionContextTest extends BaseLineTcpContextTe
                 Assert.assertNull(sentBytes);
                 // malformed client input is not a server fault, so the context logs the failure
                 // at ERROR and never at CRITICAL
-                capture.waitForRegex("[EC] i\\.q\\.c\\.l\\.t\\.LineTcpConnectionContext \\[\\d+] authentication failed \\[error=invalid base64 encoding \\[string=abcde], errno=-1]");
+                capture.drain(LogCapture.STOP_DRAIN_TIMEOUT_MS);
                 capture.assertLoggedRE("E i\\.q\\.c\\.l\\.t\\.LineTcpConnectionContext \\[\\d+] authentication failed \\[error=invalid base64 encoding \\[string=abcde], errno=-1]");
                 capture.assertNotLogged("C i.q.c.l.t.LineTcpConnectionContext");
                 // ...and for the same reason it must not move the health counter either, which the
@@ -602,7 +598,7 @@ public class EllipticCurveAuthConnectionContextTest extends BaseLineTcpContextTe
                 recvBuffer = "anything\n";
                 handleContextIO0();
                 Assert.assertTrue(disconnected);
-                capture.waitForRegex("unhandled error while authenticating");
+                capture.drain(LogCapture.STOP_DRAIN_TIMEOUT_MS);
                 capture.assertLoggedRE("C i\\.q\\.c\\.l\\.t\\.LineTcpConnectionContext \\[\\d+] unhandled error while authenticating \\[error=");
                 Assert.assertEquals(unhandledErrorsBefore + 1, healthMetrics.unhandledErrorsCount());
             });
