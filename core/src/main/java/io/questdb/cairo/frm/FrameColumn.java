@@ -136,6 +136,14 @@ public interface FrameColumn extends Closeable {
     }
 
     /**
+     * Writable file columns only, a no-op for every other kind. Sets the upper bound for geometric preallocation
+     * when this column grows across consecutive commits in a cached frame. Zero (the default) disables preallocation
+     * and allocates only the page-aligned length each plan asks for.
+     */
+    default void setMaxPreallocSize(long maxPreallocSize) {
+    }
+
+    /**
      * Posting-index hook: has the column's index writer address the seal purges it records to the partition directory
      * of {@code partitionTimestamp} and {@code partitionNameTxn}, and hand them to {@code sink} at each commit. A null
      * sink leaves them to be dropped as the writer closes. Scoped to the open that set it: {@link #close()} drops it.
@@ -178,6 +186,13 @@ public interface FrameColumn extends Closeable {
      * do not own a posting index writer.
      */
     default void setUpcomingTableTxn(long upcomingTableTxn) {
+    }
+
+    /**
+     * Writable file columns only, a no-op for every other kind. Trims bytes this open reserved above {@code usedBytes}
+     * without discarding the known file length, so the next commit on a cached column still avoids an {@code fstat}.
+     */
+    default void trimUnusedReservation() {
     }
 
     /**

@@ -121,6 +121,8 @@ public class FrameImpl implements Frame {
     // flush, and sync() returns before looking at a single column.
     private boolean isSyncPending = false;
     private final ObjList<FrameColumn> keptColumns = new ObjList<>();
+    // Upper bound for geometric preallocation on cached writable frames; 0 allocates exact page-aligned sizes.
+    private long maxPreallocSize;
     private final MessageBus messageBus;
     private RecordMetadata metadata;
     private long offset = 0;
@@ -186,6 +188,7 @@ public class FrameImpl implements Frame {
         Misc.freeObjListAndClear(keptColumns);
         this.isSyncPending = false;
         this.isKeepingColumnsOpen = false;
+        this.maxPreallocSize = 0;
         this.windowLo = 0;
         this.windowHi = Long.MAX_VALUE;
         // Scoped to the open that set it, the same way deferCoveredIndexing is: the next open gets a frame
@@ -356,6 +359,9 @@ public class FrameImpl implements Frame {
                 // Kept for the whole plan, so it sees the reservation and every write it was for, and closes only
                 // when nothing more is going to be written: what it reserved and did not write is unused for good.
                 column.setTrimOnClose(canWrite);
+                if (canWrite && maxPreallocSize > 0) {
+                    column.setMaxPreallocSize(maxPreallocSize);
+                }
                 keptColumns.extendAndSet(columnIndex, column);
             }
         } else {
@@ -510,15 +516,47 @@ public class FrameImpl implements Frame {
         this.windowHi = Long.MAX_VALUE;
     }
 
+    public long getMaxPreallocSize() {
+        return maxPreallocSize;
+    }
+
     /**
      * Resets every kept column's reservation; see {@link FrameColumn#resetReservation}. For a writable frame that
      * outlives the plan that wrote through it.
      */
     public void resetReservation(boolean isTrimUnused) {
+        this.maxPreallocSize = 0;
         for (int i = 0, n = keptColumns.size(); i < n; i++) {
             final FrameColumn column = keptColumns.getQuick(i);
             if (column != null) {
                 column.resetReservation(isTrimUnused);
+            }
+        }
+    }
+
+    /**
+     * Enables or disables geometric preallocation for every kept writable column on this frame; see
+     * {@link FrameColumn#setMaxPreallocSize}.
+     */
+    public void setMaxPreallocSize(long maxPreallocSize) {
+        this.maxPreallocSize = Math.max(0, maxPreallocSize);
+        for (int i = 0, n = keptColumns.size(); i < n; i++) {
+            final FrameColumn column = keptColumns.getQuick(i);
+            if (column != null) {
+                column.setMaxPreallocSize(this.maxPreallocSize);
+            }
+        }
+    }
+
+    /**
+     * Trims unused reservation on every kept writable column without clearing its cached file length; see
+     * {@link FrameColumn#trimUnusedReservation}.
+     */
+    public void trimUnusedReservation() {
+        for (int i = 0, n = keptColumns.size(); i < n; i++) {
+            final FrameColumn column = keptColumns.getQuick(i);
+            if (column != null) {
+                column.trimUnusedReservation();
             }
         }
     }
