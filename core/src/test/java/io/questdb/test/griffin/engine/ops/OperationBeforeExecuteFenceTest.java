@@ -27,6 +27,9 @@ package io.questdb.test.griffin.engine.ops;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.TableDefinitionExtension;
+import io.questdb.cairo.TableStructure;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatch;
@@ -53,16 +56,23 @@ import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.mp.SCSequence;
 import io.questdb.network.PlainSocketFactory;
 import io.questdb.std.DirectBinarySequence;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.ObjHashSet;
+import io.questdb.std.ObjList;
 import io.questdb.std.ObjObjHashMap;
 import io.questdb.std.ObjectPool;
 import io.questdb.std.ObjectStackPool;
+import io.questdb.std.ReadOnlyObjList;
 import io.questdb.std.str.DirectUtf8String;
+import io.questdb.std.str.LPSZ;
+import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8String;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.cutlass.http.HttpServerConfigurationBuilder;
 import io.questdb.test.mp.TestWorkerPool;
+import io.questdb.test.std.TestFilesFacadeImpl;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
@@ -70,12 +80,17 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.Timeout;
 
+import java.io.File;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -159,6 +174,279 @@ public class OperationBeforeExecuteFenceTest extends AbstractTest {
                 Assert.assertEquals(List.of("beforeExecute"), events);
                 Assert.assertEquals(0, rollbackCalls.get());
                 Assert.assertEquals("Operation must be closed when beforeExecute throws", 2, closeCalls.get());
+            }
+        });
+    }
+
+    @Test
+    public void testExecuteFencedRetriesOnceAndCleansUpVolumeOnRetryBeforeExecuteException() throws Exception {
+        assertMemoryLeak(() -> {
+            final AtomicBoolean readOnly = new AtomicBoolean(false);
+            final AtomicBoolean failSoftLink = new AtomicBoolean(false);
+            final AtomicBoolean failMkdirs = new AtomicBoolean(false);
+            final FilesFacade ff = new TestFilesFacadeImpl() {
+                @Override
+                public int mkdirs(Path path, int mode) {
+                    if (failMkdirs.get() && Utf8s.containsAscii(path, "t_vol_mkdir")) {
+                        return -1;
+                    }
+                    return super.mkdirs(path, mode);
+                }
+
+                @Override
+                public int softLink(LPSZ src, LPSZ softLink) {
+                    if (failSoftLink.get()) {
+                        return -1;
+                    }
+                    return super.softLink(src, softLink);
+                }
+            };
+            final VolumeTestConfiguration cfg = new VolumeTestConfiguration(root, ff);
+            final File volDir = temp.newFolder("fence_vol");
+            try (Path p = new Path()) {
+                cfg.getVolumeDefinitions().of("vol->" + volDir.getAbsolutePath(), p, root);
+            }
+            try (
+                    VolumeRetryCairoEngine engine = new VolumeRetryCairoEngine(cfg, readOnly);
+                    SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1)
+                            .with(AllowAllSecurityContext.INSTANCE);
+                    SqlCompiler compiler = engine.getSqlCompiler()
+            ) {
+                final RetryOnceDefinitionExtension ext = (RetryOnceDefinitionExtension) engine.getTableDefinitionExtension();
+                final long errBefore = engine.getMetrics().healthMetrics().queryErrorCounter();
+
+                // (a) RetryBeforeExecuteException on attempt 0 rolls back the partial volume dir and dbRoot
+                // symlink, releases roleSwitchReadLock, re-runs beforeExecute(ctx, true) outside the lock,
+                // succeeds on attempt 1, and does not increment queryErrorCounter.
+                final List<Boolean> beforeForces = new ArrayList<>();
+                final CompiledQuery cq = compiler.compile(
+                        "CREATE TABLE t_vol (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL IN VOLUME 'vol'",
+                        ctx
+                );
+                try (Operation delegate = cq.getOperation()) {
+                    Assert.assertNotNull(delegate);
+                    final Operation wrapped = new Operation() {
+                        @Override
+                        public void beforeExecute(SqlExecutionContext sqlExecutionContext, boolean force) throws SqlException, CairoException {
+                            assertRoleSwitchWriteLockAvailable(engine, true);
+                            Assert.assertEquals(0, engine.getRoleSwitchReadLockCount());
+                            beforeForces.add(force);
+                            delegate.beforeExecute(sqlExecutionContext, force);
+                        }
+
+                        @Override
+                        public void close() {
+                            delegate.close();
+                        }
+
+                        @Override
+                        public OperationFuture execute(SqlExecutionContext sqlExecutionContext, @Nullable SCSequence eventSubSeq) throws SqlException, CairoException {
+                            assertRoleSwitchWriteLockAvailable(engine, false);
+                            Assert.assertEquals(1, engine.getRoleSwitchReadLockCount());
+                            return delegate.execute(sqlExecutionContext, eventSubSeq);
+                        }
+
+                        @Override
+                        public int getOperationCode() {
+                            return delegate.getOperationCode();
+                        }
+
+                        @Override
+                        public OperationFuture getOperationFuture() {
+                            return delegate.getOperationFuture();
+                        }
+
+                        @Override
+                        public void rollbackBeforeExecute() {
+                            delegate.rollbackBeforeExecute();
+                        }
+                    };
+                    try (OperationFuture future = Operation.executeFenced(wrapped, cq.getType(), engine, ctx, null)) {
+                        if (future != null) {
+                            future.await();
+                        }
+                    }
+                }
+                Assert.assertEquals(List.of(false, true), beforeForces);
+                Assert.assertEquals(0, engine.getRoleSwitchReadLockCount());
+                final String abandonedDir = ext.abandonedDir.get();
+                Assert.assertNotNull("first writeDefinitionFiles call must record abandoned dir", abandonedDir);
+                final TableToken finalToken = engine.verifyTableName("t_vol");
+                Assert.assertNotEquals(abandonedDir, finalToken.getDirName());
+                Assert.assertFalse(
+                        "abandoned volume dir must be removed on retry rollback",
+                        Files.exists(Paths.get(volDir.getAbsolutePath(), abandonedDir), LinkOption.NOFOLLOW_LINKS)
+                );
+                Assert.assertFalse(
+                        "abandoned dbRoot symlink must be removed on retry rollback",
+                        Files.exists(Paths.get(cfg.getDbRoot().toString(), abandonedDir), LinkOption.NOFOLLOW_LINKS)
+                );
+                Assert.assertTrue(
+                        "final volume dir must exist",
+                        Files.isDirectory(Paths.get(volDir.getAbsolutePath(), finalToken.getDirName()))
+                );
+                Assert.assertTrue(
+                        "final dbRoot symlink must exist",
+                        Files.isSymbolicLink(Paths.get(cfg.getDbRoot().toString(), finalToken.getDirName()))
+                );
+                Assert.assertEquals(
+                        "RetryBeforeExecuteException must not increment queryErrorCounter",
+                        errBefore,
+                        engine.getMetrics().healthMetrics().queryErrorCounter()
+                );
+
+                // Cover TableUtils.createTableOrMatViewInVolume rollback when softLink fails (dirCreated && !linkCreated)
+                // and when mkdirs fails (!dirCreated && !linkCreated), and verify non-retry errors still increment queryErrorCounter.
+                failSoftLink.set(true);
+                try {
+                    final CompiledQuery softLinkCq = compiler.compile(
+                            "CREATE TABLE t_vol_softlink (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL IN VOLUME 'vol'",
+                            ctx
+                    );
+                    try (Operation op = softLinkCq.getOperation()) {
+                        Assert.assertNotNull(op);
+                        Operation.executeFenced(op, softLinkCq.getType(), engine, ctx, null);
+                        Assert.fail("expected softLink failure");
+                    } catch (SqlException e) {
+                        Assert.assertTrue(e.getMessage(), e.getMessage().contains("could not create soft link"));
+                    }
+                } finally {
+                    failSoftLink.set(false);
+                }
+                final String[] volEntries = volDir.list();
+                Assert.assertNotNull(volEntries);
+                Assert.assertEquals(
+                        "softLink failure must remove newly created volume dir: " + Arrays.toString(volEntries),
+                        List.of(finalToken.getDirName()),
+                        Arrays.asList(volEntries)
+                );
+                Assert.assertEquals(errBefore + 1, engine.getMetrics().healthMetrics().queryErrorCounter());
+
+                failMkdirs.set(true);
+                try {
+                    final CompiledQuery mkdirCq = compiler.compile(
+                            "CREATE TABLE t_vol_mkdir (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL IN VOLUME 'vol'",
+                            ctx
+                    );
+                    try (Operation op = mkdirCq.getOperation()) {
+                        Assert.assertNotNull(op);
+                        Operation.executeFenced(op, mkdirCq.getType(), engine, ctx, null);
+                        Assert.fail("expected mkdirs failure");
+                    } catch (SqlException e) {
+                        Assert.assertTrue(e.getMessage(), e.getMessage().contains("could not create"));
+                    }
+                } finally {
+                    failMkdirs.set(false);
+                }
+
+                // (b) A second RetryBeforeExecuteException (attempt > 0) propagates without looping forever.
+                beforeForces.clear();
+                final AtomicInteger executeCalls = new AtomicInteger();
+                final AtomicInteger rollbackCalls = new AtomicInteger();
+                final Operation alwaysRetryOp = new Operation() {
+                    @Override
+                    public void beforeExecute(SqlExecutionContext sqlExecutionContext, boolean force) {
+                        Assert.assertEquals(0, engine.getRoleSwitchReadLockCount());
+                        beforeForces.add(force);
+                    }
+
+                    @Override
+                    public void close() {
+                    }
+
+                    @Override
+                    public OperationFuture execute(SqlExecutionContext sqlExecutionContext, @Nullable SCSequence eventSubSeq) {
+                        Assert.assertEquals(1, engine.getRoleSwitchReadLockCount());
+                        executeCalls.incrementAndGet();
+                        throw Operation.RetryBeforeExecuteException.INSTANCE;
+                    }
+
+                    @Override
+                    public int getOperationCode() {
+                        return 0;
+                    }
+
+                    @Override
+                    public OperationFuture getOperationFuture() {
+                        return null;
+                    }
+
+                    @Override
+                    public void rollbackBeforeExecute() {
+                        rollbackCalls.incrementAndGet();
+                    }
+                };
+                try {
+                    Operation.executeFenced(alwaysRetryOp, CompiledQuery.CREATE_TABLE, engine, ctx, null);
+                    Assert.fail("expected RetryBeforeExecuteException on attempt > 0");
+                } catch (Operation.RetryBeforeExecuteException e) {
+                    Assert.assertSame(Operation.RetryBeforeExecuteException.INSTANCE, e);
+                }
+                Assert.assertEquals(List.of(false, true), beforeForces);
+                Assert.assertEquals(2, executeCalls.get());
+                Assert.assertEquals(0, rollbackCalls.get());
+                Assert.assertEquals(0, engine.getRoleSwitchReadLockCount());
+
+                // (c) Read-only flip during forced beforeExecute(ctx, true) aborts before execute()
+                // and invokes rollbackBeforeExecute() outside roleSwitchReadLock.
+                beforeForces.clear();
+                executeCalls.set(0);
+                rollbackCalls.set(0);
+                final Operation flipOnRetryOp = new Operation() {
+                    @Override
+                    public void beforeExecute(SqlExecutionContext sqlExecutionContext, boolean force) {
+                        Assert.assertEquals(0, engine.getRoleSwitchReadLockCount());
+                        beforeForces.add(force);
+                        if (force) {
+                            readOnly.set(true);
+                        }
+                    }
+
+                    @Override
+                    public void close() {
+                    }
+
+                    @Override
+                    public OperationFuture execute(SqlExecutionContext sqlExecutionContext, @Nullable SCSequence eventSubSeq) {
+                        Assert.assertEquals(1, engine.getRoleSwitchReadLockCount());
+                        if (executeCalls.incrementAndGet() == 1) {
+                            throw Operation.RetryBeforeExecuteException.INSTANCE;
+                        }
+                        Assert.fail("execute must not run after read-only flip during forced beforeExecute");
+                        return null;
+                    }
+
+                    @Override
+                    public int getOperationCode() {
+                        return 0;
+                    }
+
+                    @Override
+                    public OperationFuture getOperationFuture() {
+                        return null;
+                    }
+
+                    @Override
+                    public void rollbackBeforeExecute() {
+                        assertRoleSwitchWriteLockAvailable(engine, true);
+                        Assert.assertEquals(0, engine.getRoleSwitchReadLockCount());
+                        rollbackCalls.incrementAndGet();
+                    }
+                };
+                try {
+                    Operation.executeFenced(flipOnRetryOp, CompiledQuery.CREATE_TABLE, engine, ctx, null);
+                    Assert.fail("expected read-only refusal after flip during forced beforeExecute");
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.isReadOnlyAccessRefusal());
+                } finally {
+                    readOnly.set(false);
+                }
+                Assert.assertEquals(List.of(false, true), beforeForces);
+                Assert.assertEquals(1, executeCalls.get());
+                Assert.assertEquals(1, rollbackCalls.get());
+                Assert.assertEquals(0, engine.getRoleSwitchReadLockCount());
+            } finally {
+                cfg.getVolumeDefinitions().clear();
             }
         });
     }
@@ -851,6 +1139,86 @@ public class OperationBeforeExecuteFenceTest extends AbstractTest {
         @Override
         public void rollbackBeforeExecute() {
             onRollbackBeforeExecute.run();
+        }
+    }
+
+    private static final class RetryOnceDefinitionExtension implements TableDefinitionExtension {
+        private final AtomicReference<String> abandonedDir = new AtomicReference<>();
+        private final AtomicInteger calls = new AtomicInteger();
+        private final ReadOnlyObjList<String> empty = new ObjList<>();
+
+        @Override
+        public void convertDefinitionFiles(
+                FilesFacade ff,
+                Path path,
+                int dirLen,
+                TableToken tableToken,
+                @Nullable TableStructure structure,
+                int commitMode
+        ) {
+        }
+
+        @Override
+        public ReadOnlyObjList<String> getDefinitionFileNames() {
+            return empty;
+        }
+
+        @Override
+        public ReadOnlyObjList<String> getTablesColumnNames() {
+            return empty;
+        }
+
+        @Override
+        public Reader newReader() {
+            return Reader.NONE;
+        }
+
+        @Override
+        public void writeDefinitionFiles(
+                FilesFacade ff,
+                Path path,
+                int dirLen,
+                TableToken tableToken,
+                TableStructure structure,
+                int commitMode
+        ) {
+            if (calls.incrementAndGet() == 1) {
+                abandonedDir.set(tableToken.getDirName());
+                throw Operation.RetryBeforeExecuteException.INSTANCE;
+            }
+        }
+    }
+
+    private static final class VolumeRetryCairoEngine extends CairoEngine {
+        private final AtomicBoolean readOnly;
+
+        private VolumeRetryCairoEngine(CairoConfiguration configuration, AtomicBoolean readOnly) {
+            super(configuration);
+            this.readOnly = readOnly;
+        }
+
+        @Override
+        public boolean isReadOnlyMode() {
+            return readOnly != null && readOnly.get();
+        }
+
+        @Override
+        protected TableDefinitionExtension newTableDefinitionExtension(CairoConfiguration configuration) {
+            return new RetryOnceDefinitionExtension();
+        }
+    }
+
+    private static final class VolumeTestConfiguration extends DefaultTestCairoConfiguration {
+        private final FilesFacade ff;
+
+        private VolumeTestConfiguration(CharSequence dbRoot, FilesFacade ff) {
+            super(dbRoot);
+            this.ff = ff;
+        }
+
+        @Override
+        public @NotNull FilesFacade getFilesFacade() {
+            return ff != null ? ff : super.getFilesFacade();
         }
     }
 }

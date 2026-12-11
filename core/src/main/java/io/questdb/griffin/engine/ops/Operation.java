@@ -48,9 +48,14 @@ public interface Operation extends QuietCloseable {
 
     /**
      * Executes a DDL {@link Operation} behind the shared read-only / role-switch fence:
-     * fast-refuses when read-only, runs {@link #beforeExecute} outside the fence, re-checks
-     * {@link ReadOnlyStatementGate#isRefusedOnReadOnly} under the role-switch read lock, and
-     * runs {@link #rollbackBeforeExecute} if execution aborts before {@link #execute} is entered.
+     * fast-refuses when read-only, runs {@link #beforeExecute(SqlExecutionContext, boolean)}
+     * outside the fence, re-checks {@link ReadOnlyStatementGate#isRefusedOnReadOnly} under
+     * the role-switch read lock, and runs {@link #rollbackBeforeExecute} if execution aborts
+     * before {@link #execute} is entered. If {@link #execute} throws
+     * {@link RetryBeforeExecuteException} on the first attempt (for example, when a catalog
+     * mutation between an optimistic fast-path {@link #beforeExecute} skip and {@link #execute}
+     * requires pre-fence preparation), {@code executeFenced} releases the role-switch read lock
+     * and retries once with {@code force = true}.
      */
     static OperationFuture executeFenced(
             Operation op,
@@ -59,34 +64,40 @@ public interface Operation extends QuietCloseable {
             SqlExecutionContext sqlExecutionContext,
             @Nullable SCSequence eventSubSequence
     ) throws SqlException {
-        if (engine.isReadOnlyMode()
-                && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine)) {
-            throw CairoException.readOnlyAccess();
-        }
-        op.beforeExecute(sqlExecutionContext);
-        boolean executeEntered = false;
-        try {
-            final Lock lock = engine.getRoleSwitchReadLock();
-            lock.lock();
-            try {
-                // Authoritative in-lock re-check against the role flip, which holds the WRITE side of this
-                // lock around the read-only flag publish. op.execute() runs inside the read hold so the flip
-                // cannot interleave (its write acquire waits), while other commits share the read side.
-                if (engine.isReadOnlyMode()
-                        && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine)) {
-                    throw CairoException.readOnlyAccess();
-                }
-                executeEntered = true;
-                return op.execute(sqlExecutionContext, eventSubSequence);
-            } finally {
-                lock.unlock();
+        for (int attempt = 0; ; attempt++) {
+            if (engine.isReadOnlyMode()
+                    && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine)) {
+                throw CairoException.readOnlyAccess();
             }
-        } finally {
-            if (!executeEntered) {
+            op.beforeExecute(sqlExecutionContext, attempt > 0);
+            boolean executeEntered = false;
+            try {
+                final Lock lock = engine.getRoleSwitchReadLock();
+                lock.lock();
                 try {
-                    op.rollbackBeforeExecute();
-                } catch (Throwable ignored) {
-                    // Do not mask the primary failure.
+                    // Authoritative in-lock re-check against the role flip, which holds the WRITE side of this
+                    // lock around the read-only flag publish. op.execute() runs inside the read hold so the flip
+                    // cannot interleave (its write acquire waits), while other commits share the read side.
+                    if (engine.isReadOnlyMode()
+                            && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine)) {
+                        throw CairoException.readOnlyAccess();
+                    }
+                    executeEntered = true;
+                    return op.execute(sqlExecutionContext, eventSubSequence);
+                } finally {
+                    lock.unlock();
+                }
+            } catch (RetryBeforeExecuteException e) {
+                if (attempt > 0) {
+                    throw e;
+                }
+            } finally {
+                if (!executeEntered) {
+                    try {
+                        op.rollbackBeforeExecute();
+                    } catch (Throwable ignored) {
+                        // Do not mask the primary failure.
+                    }
                 }
             }
         }
@@ -100,11 +111,15 @@ public interface Operation extends QuietCloseable {
     }
 
     /**
-     * Rolls back state acquired by {@link #beforeExecute(SqlExecutionContext)} when execution is
-     * aborted before {@link #execute(SqlExecutionContext, SCSequence)} is entered (for example,
-     * if the in-lock read-only re-check refuses the statement). Runs outside the role-switch lock.
+     * Runs preparatory work (such as external I/O) before acquiring the role-switch fence for
+     * {@link #execute(SqlExecutionContext, SCSequence)}.
+     *
+     * @param force when {@code true}, {@link #executeFenced} is retrying after a
+     *              {@link RetryBeforeExecuteException} and implementations must bypass
+     *              optimistic mutable catalog fast-path skips
      */
-    default void rollbackBeforeExecute() {
+    default void beforeExecute(SqlExecutionContext sqlExecutionContext, boolean force) throws SqlException, CairoException {
+        beforeExecute(sqlExecutionContext);
     }
 
     /**
@@ -137,4 +152,30 @@ public interface Operation extends QuietCloseable {
     int getOperationCode();
 
     OperationFuture getOperationFuture();
+
+    /**
+     * Rolls back state acquired by {@link #beforeExecute(SqlExecutionContext)} when execution is
+     * aborted before {@link #execute(SqlExecutionContext, SCSequence)} is entered (for example,
+     * if the in-lock read-only re-check refuses the statement). Runs outside the role-switch lock.
+     */
+    default void rollbackBeforeExecute() {
+    }
+
+    /**
+     * Stackless control-flow signal thrown from {@link #execute} when an optimistic fast-path skip
+     * in {@link #beforeExecute(SqlExecutionContext, boolean)} raced a concurrent catalog mutation
+     * and the operation must release the role-switch read lock and re-run forced pre-fence
+     * preparation via {@link #beforeExecute(SqlExecutionContext, boolean)}.
+     */
+    final class RetryBeforeExecuteException extends RuntimeException {
+        public static final RetryBeforeExecuteException INSTANCE = new RetryBeforeExecuteException();
+
+        private RetryBeforeExecuteException() {
+        }
+
+        @Override
+        public Throwable fillInStackTrace() {
+            return this;
+        }
+    }
 }

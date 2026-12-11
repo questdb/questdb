@@ -50,6 +50,7 @@ import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.arr.DirectArray;
 import io.questdb.cairo.file.BlockFileReader;
 import io.questdb.cairo.idx.PostingIndexUtils;
+import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.mv.MatViewStateReader;
 import io.questdb.cairo.security.AllowAllSecurityContext;
@@ -63,6 +64,7 @@ import io.questdb.cairo.wal.ApplyWal2TableJob;
 import io.questdb.cairo.wal.CheckWalTransactionsJob;
 import io.questdb.cairo.wal.ColumnarRowAppender;
 import io.questdb.cairo.wal.DefaultWalDirectoryPolicy;
+import io.questdb.cairo.wal.DefaultWalListener;
 import io.questdb.cairo.wal.SymbolMapDiff;
 import io.questdb.cairo.wal.SymbolMapDiffEntry;
 import io.questdb.cairo.wal.TableWriterPressureControl;
@@ -70,6 +72,7 @@ import io.questdb.cairo.wal.WalDataRecord;
 import io.questdb.cairo.wal.WalDirectoryPolicy;
 import io.questdb.cairo.wal.WalEventCursor;
 import io.questdb.cairo.wal.WalEventReader;
+import io.questdb.cairo.wal.WalListener;
 import io.questdb.cairo.wal.WalPurgeJob;
 import io.questdb.cairo.wal.WalReader;
 import io.questdb.cairo.wal.WalTxnDetails;
@@ -6724,6 +6727,99 @@ public class WalWriterTest extends AbstractCairoTest {
                         ff.exists(p.of(configuration.getDbRoot()).concat(oldToken.getDirName()).$())
                 );
             }
+        });
+    }
+
+    @Test
+    public void testRebaseWalListenerTableCreatedFailureStillCleansUp() throws Exception {
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute(
+                    "CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM NOW AS "
+                            + "SELECT ts, sym, x, count(*) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 1_000_000 PRECEDING AND CURRENT ROW) AS rn FROM t"
+            );
+            execute(
+                    "INSERT INTO t VALUES "
+                            + "('2024-01-01T00:00:00.000000Z', 'a', 1), "
+                            + "('2024-01-02T00:00:00.000000Z', 'b', 2)"
+            );
+            drainWalQueue();
+            assertQuery("SELECT count() FROM t").noLeakCheck().expectSize().noRandomAccess().returns("count\n2\n");
+
+            final LiveViewInstance preRebase = engine.getLiveViewRegistry().getViewInstance("lv");
+            Assert.assertNotNull("live view must be registered before rebase", preRebase);
+            Assert.assertFalse("live view must be valid before rebase", preRebase.isInvalid());
+
+            final TableToken oldToken = engine.verifyTableName("t");
+            execute("ALTER TABLE t SUSPEND WAL");
+
+            final AtomicInteger tableCreatedCalls = new AtomicInteger();
+            final WalListener prevListener = engine.getWalListener();
+            engine.setWalListener(new DefaultWalListener() {
+                @Override
+                public void tableCreated(TableToken tableToken, long timestamp) {
+                    tableCreatedCalls.incrementAndGet();
+                    throw CairoException.nonCritical().put("injected tableCreated listener failure");
+                }
+            });
+            try {
+                execute("ALTER TABLE t REBASE WAL");
+            } finally {
+                engine.setWalListener(prevListener);
+            }
+
+            Assert.assertEquals(1, tableCreatedCalls.get());
+            final TableToken newToken = engine.verifyTableName("t");
+            Assert.assertNotEquals(oldToken.getDirName(), newToken.getDirName());
+
+            final LiveViewInstance postRebase = engine.getLiveViewRegistry().getViewInstance("lv");
+            Assert.assertNotNull("live view must still be registered after rebase", postRebase);
+            Assert.assertTrue(
+                    "dependent live view must be invalidated even when WalListener.tableCreated throws",
+                    postRebase.isInvalid()
+            );
+            Assert.assertTrue(
+                    "wrong invalidation reason [reason=" + postRebase.getInvalidationReason() + ']',
+                    Chars.contains(postRebase.getInvalidationReason(), "base table rebase")
+            );
+
+            final FilesFacade ff = configuration.getFilesFacade();
+            try (Path p = new Path()) {
+                p.of(configuration.getDbRoot()).concat(oldToken);
+                final int oldDirLen = p.size();
+                Assert.assertTrue(
+                        "_rebase_source marker must be written on old dir",
+                        ff.exists(p.concat(WalUtils.REBASE_SOURCE_FILE_NAME).$())
+                );
+                Assert.assertFalse(
+                        "_txn must be removed on old dir",
+                        ff.exists(p.trimTo(oldDirLen).concat(TableUtils.TXN_FILE_NAME).$())
+                );
+                Assert.assertFalse(
+                        "_meta must be removed on old dir",
+                        ff.exists(p.trimTo(oldDirLen).concat(TableUtils.META_FILE_NAME).$())
+                );
+            }
+            Assert.assertNull(engine.getTableTokenByDirName(oldToken.getDirName()));
+            Assert.assertTrue("old dir entry must be marked dropped", engine.isTableDropped(oldToken));
+
+            engine.releaseInactive();
+            drainWalQueue();
+            drainPurgeJob();
+            try (Path p = new Path()) {
+                Assert.assertFalse(
+                        "WalPurgeJob must reclaim old table dir",
+                        ff.exists(p.of(configuration.getDbRoot()).concat(oldToken.getDirName()).$())
+                );
+            }
+            Assert.assertFalse("old dir entry must be fully removed after purge", engine.isTableDropped(oldToken));
+
+            assertQuery("SELECT count() FROM t").noLeakCheck().expectSize().noRandomAccess().returns("count\n2\n");
+            execute("INSERT INTO t VALUES ('2024-01-03T00:00:00.000000Z', 'c', 3)");
+            drainWalQueue();
+            assertQuery("SELECT count() FROM t").noLeakCheck().expectSize().noRandomAccess().returns("count\n3\n");
+            execute("DROP LIVE VIEW lv");
         });
     }
 

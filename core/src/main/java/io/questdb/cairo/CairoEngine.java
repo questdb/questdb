@@ -5959,7 +5959,16 @@ public class CairoEngine implements Closeable, WriterSource {
                     walWriter.commitRebaseSeed();
                 }
 
-                getWalListener().tableCreated(newToken, configuration.getMicrosecondClock().getTicks());
+                // Best-effort: the registry swap and seed commits have already landed, so a listener
+                // failure must not skip mat-view/live-view invalidation and old-dir teardown
+                // (_rebase_source marker, _txn/_meta tombstone, dropTable, pool eviction) below.
+                try {
+                    getWalListener().tableCreated(newToken, configuration.getMicrosecondClock().getTicks());
+                } catch (Throwable listenerEx) {
+                    LOG.error()
+                            .$("WAL listener tableCreated notification failed after rebase [table=").$(newToken)
+                            .$(", e=").$(listenerEx).I$();
+                }
             } catch (Throwable th) {
                 try {
                     // Discard the half-built new dir ONLY while the old table is still intact. Once the swap

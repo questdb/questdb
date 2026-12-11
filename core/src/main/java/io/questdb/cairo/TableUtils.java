@@ -1025,17 +1025,26 @@ public final class TableUtils {
             throw CairoException.critical(ff.errno()).put("table directory already exists in volume [path=").put(path).put(']');
         }
         int rootLen = path.size();
+        boolean dirCreated = false;
+        boolean linkCreated = false;
         try {
             if (ff.mkdirs(path.slash(), mkDirMode) != 0) {
                 throw CairoException.critical(ff.errno()).put("could not create [dir=").put(path).put(']');
             }
+            dirCreated = true;
             if (ff.softLink(path.trimTo(rootLen).$(), normalPath.$()) != 0) {
-                if (!ff.rmdir(path.slash())) {
-                    LOG.error().$("cannot remove table directory in volume [errno=").$(ff.errno()).$(", path=").$(path.trimTo(rootLen).$()).I$();
-                }
                 throw CairoException.critical(ff.errno()).put("could not create soft link [src=").put(path.trimTo(rootLen).$()).put(", tableDir=").put(tableDir).put(']');
             }
+            linkCreated = true;
             createTableOrViewOrMatViewFiles(ff, memory, blockFileWriter, telemetry, path, rootLen, tableDir, structure, tableVersion, tableId, TXN_FILE_NAME, commitMode, definitionExtension, tableToken);
+        } catch (Throwable e) {
+            if (linkCreated) {
+                ff.unlinkOrRemove(normalPath.of(root).concat(tableDir), LOG);
+            }
+            if (dirCreated) {
+                ff.rmdir(path.trimTo(rootLen).slash());
+            }
+            throw e;
         } finally {
             path.trimTo(rootLen);
         }
