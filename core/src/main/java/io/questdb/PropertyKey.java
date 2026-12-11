@@ -334,6 +334,8 @@ public enum PropertyKey implements ConfigPropertyKey {
     CAIRO_SQL_INTERVAL_INCREMENTAL_MERGE_THRESHOLD("cairo.sql.interval.incremental.merge.threshold"),
     CAIRO_SQL_LEGACY_OPERATOR_PRECEDENCE("cairo.sql.legacy.operator.precedence"),
     CAIRO_SQL_LEGACY_PLANNER_ENABLED("cairo.sql.legacy.planner.enabled"),
+    // no longer read: kept so that a server.conf that sets it still starts, see PropertyValidator
+    CAIRO_SQL_LEGACY_UNION_COLUMN_PROPAGATION("cairo.sql.legacy.union.column.propagation"),
     CAIRO_O3_TXN_SCOREBOARD_ENTRY_COUNT("cairo.o3.txn.scoreboard.entry.count"),
     CAIRO_LATEST_ON_QUEUE_CAPACITY("cairo.latestby.queue.capacity"),
     CAIRO_O3_PARTITION_PURGE_LIST_INITIAL_CAPACITY("cairo.o3.partition.purge.list.initial.capacity"),

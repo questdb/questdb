@@ -935,6 +935,25 @@ public class PropServerConfigurationTest {
     }
 
     @Test
+    public void testDeprecatedLegacyUnionColumnPropagationKey() throws Exception {
+        // cairo.sql.legacy.union.column.propagation shipped in 9.4.2 - 10.2.0, so a server.conf that carries it still
+        // starts under strict validation, whatever its value, and only gets a warning
+        for (String value : new String[]{"true", "false"}) {
+            Properties properties = new Properties();
+            properties.setProperty(PropertyKey.CONFIG_VALIDATION_STRICT.getPropertyPath(), "true");
+            properties.setProperty("cairo.sql.legacy.union.column.propagation", value);
+            Assert.assertNotNull(newPropServerConfiguration(properties));
+
+            PropServerConfiguration.ValidationResult result = validate(properties);
+            Assert.assertNotNull(result);
+            Assert.assertFalse(result.isError());
+            TestUtils.assertContains(result.message(), "Deprecated settings");
+            TestUtils.assertContains(result.message(), "cairo.sql.legacy.union.column.propagation: No longer used");
+            Assert.assertEquals(-1, result.message().indexOf("Obsolete settings"));
+        }
+    }
+
+    @Test
     public void testDeprecatedMaxPagesDerivesMaxBytes() throws Exception {
         Properties properties = new Properties();
         properties.setProperty("cairo.sql.sort.key.page.size", "128k");
