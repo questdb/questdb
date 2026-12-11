@@ -2804,6 +2804,8 @@ public class MatViewBackfillStateFileTest extends AbstractCairoTest {
         //    so requestDeferredRefreshWal() returns false -> reconciles immediately (both success and _mv.s read failure).
         // 2. WAL advances _txn on disk (Window P2, walAppliedSeqTxn stays -1) between requestDeferredRefreshWal()
         //    and the second isRefreshWalBarrierReached() -> clears deferred flag and reconciles (both success and failure).
+        // isMatViewWalApplied() reads _txn only while the view's SeqTxnTracker is uninitialized, so each race first
+        // resets the tracker through notifyWalTxnRepublisher(), as the WAL notification-queue-full path does.
         final AtomicReference<Runnable> onTxnClose = new AtomicReference<>();
         final AtomicReference<Runnable> onTxnOpen = new AtomicReference<>();
         final AtomicBoolean failStateRead = new AtomicBoolean();
@@ -2876,6 +2878,7 @@ public class MatViewBackfillStateFileTest extends AbstractCairoTest {
                 drainWalQueue();
                 // walAppliedSeqTxn is now >= pending, so requestDeferredRefreshWal(pending) returns false.
             });
+            engine.notifyWalTxnRepublisher(viewToken());
             try (MatViewRefreshJob job = new MatViewRefreshJob(engine, 0)) {
                 job.run();
                 Assert.assertNull(onTxnClose.get());
@@ -2895,6 +2898,7 @@ public class MatViewBackfillStateFileTest extends AbstractCairoTest {
             viewState().recordPendingRefreshWalSeqTxn(fakePending);
             execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL");
             onTxnClose.set(() -> viewState().recordWalAppliedSeqTxn(fakePending));
+            engine.notifyWalTxnRepublisher(viewToken());
             try (MatViewRefreshJob job = new MatViewRefreshJob(engine, 0)) {
                 job.run();
             }
@@ -2930,6 +2934,7 @@ public class MatViewBackfillStateFileTest extends AbstractCairoTest {
                     });
                 }
             });
+            engine.notifyWalTxnRepublisher(viewToken());
             try (MatViewRefreshJob job = new MatViewRefreshJob(engine, 0)) {
                 job.run();
                 Assert.assertNull(onTxnOpen.get());
@@ -2961,6 +2966,7 @@ public class MatViewBackfillStateFileTest extends AbstractCairoTest {
                     forwardingStore.swapDelegate(saved);
                 }
             }));
+            engine.notifyWalTxnRepublisher(viewToken());
             try (MatViewRefreshJob job = new MatViewRefreshJob(engine, 0)) {
                 job.run();
             }
