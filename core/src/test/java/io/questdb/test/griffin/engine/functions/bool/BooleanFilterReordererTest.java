@@ -24,11 +24,44 @@
 
 package io.questdb.test.griffin.engine.functions.bool;
 
+import io.questdb.PropertyKey;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.FunctionParser;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.TextPlanSink;
+import io.questdb.griffin.engine.PerWorkerLocks;
+import io.questdb.griffin.engine.functions.BinaryFunction;
+import io.questdb.griffin.engine.functions.MultiArgFunction;
+import io.questdb.griffin.engine.functions.QuaternaryFunction;
+import io.questdb.griffin.engine.functions.TernaryFunction;
+import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.engine.functions.regex.SymbolKeySetProvider;
+import io.questdb.griffin.engine.table.AsyncFilterAtom;
+import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
+import io.questdb.std.Rnd;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.sql.async.SlotGatedWorkStealingStrategy;
+import io.questdb.test.griffin.fuzz.FuzzConfig;
+import io.questdb.test.griffin.fuzz.FuzzSource;
+import io.questdb.test.griffin.fuzz.FuzzTable;
+import io.questdb.test.griffin.fuzz.FuzzTableFactory;
+import io.questdb.test.griffin.fuzz.clauses.SimpleClause;
+import io.questdb.test.mp.TestWorkerPool;
+import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.concurrent.CountDownLatch;
+
 public class BooleanFilterReordererTest extends AbstractCairoTest {
+    private static final int CORPUS_SIZE = 20_000;
+    private static final int WORKER_COUNT = 4;
 
     @Test
     public void testAndReordersCheapBeforeLikeAndPositiveBeforeNotLike() throws Exception {
@@ -322,36 +355,228 @@ public class BooleanFilterReordererTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testParallelNonThreadSafeRegexFilterReordersConsistently() throws Exception {
+    public void testGeneratedQueriesKeepWorkerCopiesInOwnerOrder() throws Exception {
+        // The query fuzzer compares rows, which a worker copy in another order than the owner's rarely
+        // changes, so this check runs over the fuzzer's single-table queries instead. Each Async Filter
+        // whose filter is not thread safe gives every worker a copy of its own, compiled in the owner's
+        // order. The counts below hold the corpus to the shapes that make the check worth something.
         assertMemoryLeak(() -> {
-            execute(
-                    """
-                            CREATE TABLE t AS (
-                                SELECT
-                                    x::INT id,
-                                    CASE WHEN x % 2 = 0 THEN 'alpha_' || x || '_omega' ELSE 'beta_' || x END::VARCHAR v
-                                FROM long_sequence(1000)
-                            )
-                            """
+            final Rnd rnd = new Rnd(0x5eed, 0x4a05);
+            final FuzzConfig config = new FuzzConfig(rnd);
+            final FuzzTableFactory tableFactory = new FuzzTableFactory(config);
+            final ObjList<FuzzTable> tables = new ObjList<>();
+            for (int i = 0; i < config.getNumTables(); i++) {
+                tables.add(tableFactory.create(rnd, "fuzz_t" + i, sql -> execute(sql), AbstractCairoTest::drainWalQueue));
+            }
+            final FunctionParser functionParser = new FunctionParser(configuration, engine.getFunctionFactoryCache());
+            int reordered = 0;
+            int reorderedSymbolPatterns = 0;
+            int reorderedThreeTermChains = 0;
+            int reorderedFourTermChains = 0;
+            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, WORKER_COUNT)) {
+                context.with(AllowAllSecurityContext.INSTANCE, null, null, -1, null);
+                for (int i = 0; i < CORPUS_SIZE; i++) {
+                    final FuzzTable table = tables.getQuick(rnd.nextInt(tables.size()));
+                    final String sql = SimpleClause.generate(rnd, FuzzSource.direct(table), null, false).sql();
+                    final RecordCursorFactory factory;
+                    try {
+                        factory = engine.select(sql, context);
+                    } catch (ImplicitCastException | SqlException e) {
+                        // a garbled name or a shape the engine rejects, as QueryRunner accepts
+                        continue;
+                    }
+                    try (factory) {
+                        RecordCursorFactory filterFactory = factory;
+                        while (filterFactory != null && !(filterFactory.getAtom() instanceof AsyncFilterAtom)) {
+                            filterFactory = filterFactory.getBaseFactory();
+                        }
+                        if (filterFactory == null) {
+                            continue;
+                        }
+                        final AsyncFilterAtom atom = (AsyncFilterAtom) filterFactory.getAtom();
+                        final Function owner = atom.getFilter(-1);
+                        if (owner.isThreadSafe()) {
+                            continue;
+                        }
+                        assertWorkerCopiesMatchOwner(sql, atom);
+
+                        // The filter as written, compiled from the expression and the metadata the
+                        // copies come from, but without the reorder. Where it differs from the owner's,
+                        // a copy compiled as written would differ too.
+                        final Function asWritten = functionParser.parseFunction(
+                                filterFactory.getStealFilterExpr(),
+                                filterFactory.getBaseFactory().getMetadata(),
+                                context
+                        );
+                        try {
+                            if (!filterPlan(asWritten).equals(filterPlan(owner))) {
+                                reordered++;
+                                if (hasSymbolPattern(owner)) {
+                                    reorderedSymbolPatterns++;
+                                }
+                                // The reorder rebuilds a chain of three or four conjuncts as one AND node.
+                                switch (owner.getClass().getSimpleName()) {
+                                    case "TernaryAndBooleanFunction" -> reorderedThreeTermChains++;
+                                    case "QuaternaryAndBooleanFunction" -> reorderedFourTermChains++;
+                                    default -> {
+                                    }
+                                }
+                            }
+                        } finally {
+                            Misc.free(asWritten);
+                        }
+                    }
+                }
+            }
+            // The pinned seed gives 993, 53, 173 and 31 queries; twelve seeds gave at least 657, 30, 108
+            // and 14.
+            Assert.assertTrue(
+                    "the generator produced " + reordered + " reordered Async Filters with worker copies in " + CORPUS_SIZE + " queries",
+                    reordered >= 250
             );
-            sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
-            // ConstLikeStrFunction is non-thread-safe, forcing compileWorkerFiltersConditionally().
-            assertQuery(
-                    """
+            Assert.assertTrue(
+                    "the generator produced " + reorderedSymbolPatterns + " reordered Async Filters with worker copies that match a SYMBOL pattern in " + CORPUS_SIZE + " queries",
+                    reorderedSymbolPatterns >= 12
+            );
+            Assert.assertTrue(
+                    "the generator produced " + reorderedThreeTermChains + " reordered Async Filters with worker copies over three conjuncts in " + CORPUS_SIZE + " queries",
+                    reorderedThreeTermChains >= 40
+            );
+            Assert.assertTrue(
+                    "the generator produced " + reorderedFourTermChains + " reordered Async Filters with worker copies over four conjuncts in " + CORPUS_SIZE + " queries",
+                    reorderedFourTermChains >= 5
+            );
+        });
+    }
+
+    @Test
+    public void testParallelNonThreadSafeRegexFilterReordersConsistently() throws Exception {
+        // 100-row page frames give the workers 10 frames to filter.
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 100);
+        // Once the latch below is installed, the owner steals no frame until a worker has taken a
+        // slot. The frame sequence reads the provider when the query compiles, and the overrides
+        // reset it after the test.
+        factoryProvider = SlotGatedWorkStealingStrategy.newFactoryProvider();
+        assertMemoryLeak(() -> TestUtils.execute(
+                new TestWorkerPool(WORKER_COUNT, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG))),
+                (engine, compiler, context) -> {
+                    engine.execute(
+                            """
+                                    CREATE TABLE t AS (
+                                        SELECT
+                                            x::INT id,
+                                            CASE WHEN x % 2 = 0 THEN 'alpha_' || x || '_omega' ELSE 'beta_' || x END::VARCHAR v
+                                        FROM long_sequence(1000)
+                                    )
+                                    """,
+                            context
+                    );
+                    context.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+                    // ConstLikeStrFunction is non-thread-safe, forcing compileWorkerFiltersConditionally()
+                    // to compile a copy of the filter for each worker. Every multiple of 4 is even and so
+                    // holds an alpha value: 25 of the 100 rows of each frame match.
+                    final String sql = """
                             SELECT count() FROM t
                             WHERE v LIKE 'alpha%omega'
-                              AND id <= 100
-                            """
-            )
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .expectSize()
-                    .withPlanContaining("filter: (100>=id and v ~ alpha.*?omega)")
-                    .returns("""
+                              AND id % 4 = 0
+                            """;
+                    final String expected = """
                             count
-                            50
-                            """);
-        });
+                            250
+                            """;
+                    try (RecordCursorFactory factory = engine.select(sql, context)) {
+                        final AsyncFilterAtom atom = (AsyncFilterAtom) TestUtils.findAtom(factory, sql);
+                        assertWorkerCopiesMatchOwner(sql, atom);
+
+                        // A worker takes a slot before the owner steals a frame, so a copy filters at
+                        // least one frame, and every frame holds matches.
+                        final PerWorkerLocks locks = atom.getPerWorkerLocks();
+                        final CountDownLatch acquired = new CountDownLatch(1);
+                        locks.setTestAcquireLatch(acquired);
+                        try {
+                            assertFactory(factory)
+                                    .withContext(context)
+                                    .noRandomAccess()
+                                    .expectSize()
+                                    .returns(expected);
+                        } finally {
+                            locks.setTestAcquireLatch(null);
+                        }
+                        Assert.assertEquals("no worker filtered a frame", 0, acquired.getCount());
+                    }
+
+                    // The owner moves the cheap INT predicate ahead of the regex.
+                    assertQuery(sql)
+                            .withEngine(engine)
+                            .withContext(context)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .withPlanContaining("Async Filter workers: 4", "filter: (id%4=0 and v ~ alpha.*?omega)")
+                            .returns(expected);
+                },
+                configuration,
+                LOG
+        ));
+    }
+
+    @Test
+    public void testParallelSymbolPatternResidualReordersConsistently() throws Exception {
+        assertMemoryLeak(() -> TestUtils.execute(
+                new TestWorkerPool(WORKER_COUNT, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG))),
+                (engine, compiler, context) -> {
+                    engine.execute(
+                            "CREATE TABLE t (sym SYMBOL INDEX TYPE POSTING INCLUDE (id, txt), id INT, txt STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY",
+                            context
+                    );
+                    engine.execute(
+                            """
+                                    INSERT INTO t VALUES
+                                        ('aa', 4, 'xxaZbyy', 0),
+                                        ('ab', 8, 'nomatch', 1),
+                                        ('ba', 12, 'xxaZbyy', 2),
+                                        ('aa', 6, 'xxaZbyy', 3),
+                                        ('aa', 16, null, 4),
+                                        (null, 20, 'xxaZbyy', 5),
+                                        ('ab', 24, 'a-b', 6),
+                                        ('zz', 28, 'aXb', 7)
+                                    """,
+                            context
+                    );
+                    engine.execute("INSERT INTO t SELECT 'zz', x::INT, 'nomatch', timestamp_sequence(8, 1) FROM long_sequence(200)", context);
+
+                    // The pattern on the indexed symbol becomes the provider of a prepared filter and the
+                    // other conjuncts its residual, which the code generator joins in reverse order:
+                    // txt LIKE '%a_b%' AND id % 4 = 0. The LIKE is not thread safe, so each worker gets a
+                    // copy of the prepared filter, and the owner offers its state to each copy by position
+                    // in the tree.
+                    final String sql = "SELECT sym, id, txt FROM t WHERE sym LIKE 'a%' AND id % 4 = 0 AND txt LIKE '%a_b%'";
+                    try (RecordCursorFactory factory = engine.select(sql, context)) {
+                        assertWorkerCopiesMatchOwner(sql, (AsyncFilterAtom) TestUtils.findAtom(factory, sql));
+                    }
+
+                    // The owner moves the INT predicate (complexity 3) of the residual ahead of the
+                    // regex (complexity 51). EXPLAIN opens a cursor first, so the pattern shows that it
+                    // offered its symbol keys to the copies.
+                    assertQuery(sql)
+                            .withEngine(engine)
+                            .withContext(context)
+                            .noLeakCheck()
+                            .withPlanContaining(
+                                    "Async Filter workers: 4",
+                                    "filter: sym like a% [state-shared] and (id%4=0 and txt ~ .*?a.b.*?)",
+                                    "AdaptiveSymbolPattern",
+                                    "CoveringIndex"
+                            )
+                            .returns("""
+                                    sym\tid\ttxt
+                                    aa\t4\txxaZbyy
+                                    ab\t24\ta-b
+                                    """);
+                },
+                configuration,
+                LOG
+        ));
     }
 
     @Test
@@ -503,5 +728,57 @@ public class BooleanFilterReordererTest extends AbstractCairoTest {
                             2
                             """);
         });
+    }
+
+    // Each worker filters through a copy of its own, which must hold the owner's predicates in the
+    // owner's order: the owner offers its state to each copy by position in the tree. The plan of the
+    // query shows only the owner's filter.
+    private static void assertWorkerCopiesMatchOwner(String sql, AsyncFilterAtom atom) {
+        final Function owner = atom.getFilter(-1);
+        final String ownerPlan = filterPlan(owner);
+        for (int slot = 0; slot < WORKER_COUNT; slot++) {
+            final Function copy = atom.getFilter(slot);
+            Assert.assertNotSame(sql + "\nslot " + slot, owner, copy);
+            for (int other = 0; other < slot; other++) {
+                Assert.assertNotSame(sql + "\nslot " + slot, atom.getFilter(other), copy);
+            }
+            Assert.assertEquals(sql + "\nslot " + slot, ownerPlan, filterPlan(copy));
+        }
+    }
+
+    private static String filterPlan(Function filter) {
+        final TextPlanSink planSink = new TextPlanSink();
+        planSink.val(filter);
+        return planSink.getSink().toString();
+    }
+
+    // True when the filter matches a SYMBOL column against a LIKE, ILIKE or regex pattern: such a
+    // predicate takes the symbol keys its owner resolved, from the predicate at its own position.
+    private static boolean hasSymbolPattern(Function function) {
+        if (function instanceof SymbolKeySetProvider) {
+            return true;
+        }
+        if (function instanceof UnaryFunction unary) {
+            return hasSymbolPattern(unary.getArg());
+        }
+        if (function instanceof BinaryFunction binary) {
+            return hasSymbolPattern(binary.getLeft()) || hasSymbolPattern(binary.getRight());
+        }
+        if (function instanceof TernaryFunction ternary) {
+            return hasSymbolPattern(ternary.getLeft()) || hasSymbolPattern(ternary.getCenter()) || hasSymbolPattern(ternary.getRight());
+        }
+        if (function instanceof QuaternaryFunction quaternary) {
+            return hasSymbolPattern(quaternary.getFunc0()) || hasSymbolPattern(quaternary.getFunc1())
+                    || hasSymbolPattern(quaternary.getFunc2()) || hasSymbolPattern(quaternary.getFunc3());
+        }
+        if (function instanceof MultiArgFunction multiArg) {
+            final ObjList<Function> args = multiArg.args();
+            for (int i = 0, n = args.size(); i < n; i++) {
+                if (hasSymbolPattern(args.getQuick(i))) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 }
