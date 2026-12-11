@@ -386,6 +386,7 @@ public class LikeVarcharFunctionFactoryTest extends AbstractCairoTest {
                 "ДG",         // 3B UTF-8 (0xD0 0x94 'G'), anchor at ASCII 'G' (2)
                 "Янд",        // 6B Cyrillic UTF-8 (0xD0/0xD1 lead bytes)
                 "\uD83D\uDE80", // 4B UTF-8 emoji
+                "error",      // 5B, anchor byte repeats inside the pattern
                 "abcdefghi"   // 9B (> MAX_SIZE fallback)
         };
 
@@ -410,17 +411,26 @@ public class LikeVarcharFunctionFactoryTest extends AbstractCairoTest {
             execute(insert.toString());
 
             final StringSink expected = new StringSink();
+            final StringSink expectedNotLike = new StringSink();
             for (String pattern : patterns) {
                 expected.clear();
                 expected.put("id\n");
+                expectedNotLike.clear();
+                expectedNotLike.put("id\n");
                 for (int i = 0; i < rows.length; i++) {
                     if (rows[i] != null && rows[i].contains(pattern)) {
                         expected.put(i).put('\n');
+                    } else {
+                        // BOOLEAN has no NULL: LIKE is false for a NULL value, so NOT LIKE returns the NULL row.
+                        expectedNotLike.put(i).put('\n');
                     }
                 }
                 assertQuery("SELECT id FROM t WHERE s LIKE '%" + pattern + "%' ORDER BY id")
                         .noLeakCheck()
                         .returns(expected.toString());
+                assertQuery("SELECT id FROM t WHERE s NOT LIKE '%" + pattern + "%' ORDER BY id")
+                        .noLeakCheck()
+                        .returns(expectedNotLike.toString());
             }
         });
     }
@@ -436,7 +446,7 @@ public class LikeVarcharFunctionFactoryTest extends AbstractCairoTest {
         }
 
         // Exact matches at every offset across short (<8), exact 8, overlapping tail (9..15), and multi-word (16..26) strings.
-        final String[] corePatterns = {"z", "ez", "ze", ".g.", ".google.", "eeeeeeez", "zeeeeeee", "eeezeeee", "Google", "ДG", "Янд", "\uD83D\uDE80", "abcdefghi"};
+        final String[] corePatterns = {"z", "ez", "ze", ".g.", ".google.", "eeeeeeez", "zeeeeeee", "eeezeeee", "Google", "ДG", "Янд", "\uD83D\uDE80", "error", "abcdefghi"};
         for (String pat : corePatterns) {
             list.add(pat);
             for (int totalLen : new int[]{pat.length(), 7, 8, 9, 10, 13, 14, 15, 16, 17, 23, 24}) {
@@ -446,6 +456,20 @@ public class LikeVarcharFunctionFactoryTest extends AbstractCairoTest {
                 final int maxStart = totalLen - pat.length();
                 for (int start = 0; start <= maxStart; start++) {
                     list.add("a".repeat(start) + pat + "b".repeat(maxStart - start));
+                }
+            }
+            // Decoys: each proper prefix and suffix of the pattern, cut at a code point boundary, right before it.
+            // A prefix repeats the pattern's first bytes 1..7 bytes ahead of the match and a suffix its last ones,
+            // so for nearly every choice of anchor byte a failing anchor candidate precedes the matching one in the
+            // same 8-byte scan block. Leading filler 0..7 covers every block offset; trailing filler 8 keeps the
+            // pair in the main loop, no trailing filler moves it into the tail window or, under 8 bytes, the
+            // short-string scan.
+            for (int cut = Character.charCount(pat.codePointAt(0)); cut < pat.length(); cut += Character.charCount(pat.codePointAt(cut))) {
+                for (String decoy : new String[]{pat.substring(0, cut), pat.substring(cut)}) {
+                    for (int lead = 0; lead < 8; lead++) {
+                        list.add("a".repeat(lead) + decoy + pat);
+                        list.add("a".repeat(lead) + decoy + pat + "b".repeat(8));
+                    }
                 }
             }
         }
@@ -470,6 +494,20 @@ public class LikeVarcharFunctionFactoryTest extends AbstractCairoTest {
         list.add("ДДДДДДДДД");                   // pure Cyrillic without 'G' or "Янд"
         list.add("ДДДДДДДДДG");                  // Cyrillic prefix + "ДG" at the very end
         list.add("ЯнЯнЯнЯнЯн");                  // repeated 2-char prefix of "Янд" without 'д'
+
+        // Real text where a pattern byte recurs before the match in the same 8-byte scan block: in the main
+        // loop ("server error", "http://images.google.com/") and in the tail window ("err error", "https://img.google.com").
+        list.add("server error");
+        list.add("err error");
+        list.add("http://images.google.com/");
+        list.add("https://img.google.com");
+
+        // A one-code-point pattern has no decoy cut. U+1F600 (F0 9F 98 80) shares the lead byte and two continuation
+        // bytes with the rocket (F0 9F 9A 80), so it puts a failing candidate before the match: in the tail window
+        // (8 and 9 bytes) and in the main loop (16 bytes).
+        list.add("\uD83D\uDE00\uD83D\uDE80");
+        list.add("a\uD83D\uDE00\uD83D\uDE80");
+        list.add("\uD83D\uDE00\uD83D\uDE80bbbbbbbb");
 
         return list.toArray(new String[0]);
     }
