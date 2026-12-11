@@ -352,6 +352,7 @@ import io.questdb.legacy.cairo.sql.LegacyRecordCursorFactory;
 import io.questdb.legacy.griffin.engine.functions.groupby.GroupingFunction;
 import io.questdb.legacy.griffin.engine.groupby.GroupByUtils;
 import io.questdb.legacy.griffin.engine.groupby.GroupingSetsRecordCursorFactory;
+import io.questdb.legacy.griffin.engine.groupby.LegacySimpleTimestampSampler;
 import io.questdb.legacy.griffin.engine.groupby.SampleByFillNoneNotKeyedRecordCursorFactory;
 import io.questdb.legacy.griffin.engine.groupby.SampleByFillNoneRecordCursorFactory;
 import io.questdb.legacy.griffin.engine.groupby.SampleByFillNullNotKeyedRecordCursorFactory;
@@ -1653,7 +1654,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
     private static TimestampSampler newTimestampSampler(TimestampDriver driver, long interval, CharSequence units, int position) throws SqlException {
         if (units.length() == 1) {
-            return TimestampSamplerFactory.getInstance(driver, interval, units.charAt(0), position);
+            return LegacySimpleTimestampSampler.of(TimestampSamplerFactory.getInstance(driver, interval, units.charAt(0), position));
         }
         // Just in case SqlParser will allow this in the future
         throw SqlException.$(position, "expected one character interval qualifier");
@@ -5262,7 +5263,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             assert samplingIntervalEnd < fillStride.token.length();
             char samplingIntervalUnit = fillStride.token.charAt(samplingIntervalEnd);
             TimestampSamplerFactory.validateStride(timestampType, samplingInterval, samplingIntervalUnit, fillStride.position);
-            TimestampSampler timestampSampler = TimestampSamplerFactory.getInstance(driver, samplingInterval, samplingIntervalUnit, fillStride.position);
+            TimestampSampler timestampSampler = LegacySimpleTimestampSampler.of(TimestampSamplerFactory.getInstance(driver, samplingInterval, samplingIntervalUnit, fillStride.position));
             // For day-or-larger stride with non-UTC TIME ZONE, the cursor wraps the
             // uniform-UTC sampler with a TimezoneFloorTimestampSampler at of() time
             // so the fill grid mirrors the GROUP BY grid across DST. Wrapping is
@@ -11191,7 +11192,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 final int unitIndex = CommonUtils.findPositiveIntervalEndIndex(stride, sampleByNode.position, "sample");
                 final long interval = CommonUtils.parsePositiveInterval(stride, unitIndex, sampleByNode.position, "sample", Numbers.INT_NULL, '?');
                 TimestampSamplerFactory.validateStride(timestampType, interval, stride.charAt(unitIndex), sampleByNode.position);
-                timestampSampler = TimestampSamplerFactory.getInstance(timestampDriver, interval, stride.charAt(unitIndex), sampleByNode.position + unitIndex);
+                timestampSampler = LegacySimpleTimestampSampler.of(TimestampSamplerFactory.getInstance(timestampDriver, interval, stride.charAt(unitIndex), sampleByNode.position + unitIndex));
             } else {
                 Function sampleByPeriod = functionParser.parseFunction(
                         sampleByNode,

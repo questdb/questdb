@@ -39,6 +39,10 @@ public class LegacyCursorFunction extends CursorFunction {
         super(factory);
     }
 
+    public LegacyCursorFunction(RecordCursorFactory factory, boolean isRuntimeConstant) {
+        super(factory, isRuntimeConstant);
+    }
+
     @Override
     public boolean isStableWithinExecution() {
         return getRecordCursorFactory().isLegacyStableWithinExecution();

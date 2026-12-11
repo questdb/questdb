@@ -873,9 +873,11 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                     .$("[factory=").$(factory)
                     .I$();
             function = factory.newInstance(position, args, argPositions, configuration, sqlExecutionContext);
-            if (function != null && function.getClass() == CursorFunction.class) {
-                // a table function's cursor is stable within an execution only when its factory is, as on master
-                function = new LegacyCursorFunction(function.getRecordCursorFactory());
+            if (function instanceof CursorFunction && !(function instanceof LegacyCursorFunction)) {
+                // A table function's cursor is stable within an execution only when its factory is, as on master,
+                // also when the function is a subclass that reports itself a runtime constant, as the catalogue
+                // functions do.
+                function = new LegacyCursorFunction(function.getRecordCursorFactory(), function.isRuntimeConstant());
             }
         } catch (SqlException | ImplicitCastException e) {
             // Best-effort cleanup: keep closing args even if one close() throws, and fold any

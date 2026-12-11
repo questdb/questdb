@@ -282,6 +282,39 @@ public class LegacyPlannerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCatalogueFunctionReadAsValueIsUnstableAsOnMaster() throws Exception {
+        // A catalogue function reports itself a runtime constant, and its factory is not stable within an execution,
+        // so the legacy planner does not stream a SAMPLE BY over a filter that reads it as a value, as master did not.
+        // The filter of a table function whose factory is stable streams, see testSubQueryStabilityMatchesMaster().
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE si (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO si VALUES ('2024-01-01T11:30', 1), ('2024-01-01T12:00', 2), ('2024-01-01T12:10', 4)");
+            setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+            assertQuery("SELECT ts, sum(v) FROM si WHERE v::STRING < all_tables() SAMPLE BY 1h")
+                    .withPlan("""
+                            Encode sort light
+                              keys: [ts]
+                                Async Group By workers: 1
+                                  keys: [ts]
+                                  keyFunctions: [timestamp_floor_utc('1h',ts)]
+                                  values: [sum(v)]
+                                  filter: v::string < cursor\s
+                                    all_tables() [state-shared]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: si
+                            """)
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tsum
+                            2024-01-01T11:00:00.000000Z\t1
+                            2024-01-01T12:00:00.000000Z\t6
+                            """);
+        });
+    }
+
+    @Test
     public void testCompileBatch() throws Exception {
         assertMemoryLeak(() -> {
             setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
@@ -1046,6 +1079,107 @@ public class LegacyPlannerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleByCursorRoundsUpToTheGridStartAsMasterDid() throws Exception {
+        // The SAMPLE BY cursor of the legacy planner rounds a value between 0 and the grid start up to the grid line
+        // above it, as master did. FROM and TO read NULL during code generation, so the cursor samples 24h in the time
+        // zone and adds the offset of the first row to FROM, which in a zone behind UTC falls before the grid start.
+        // A floor would add a bucket before FROM. The expected rows are those of the GROUP BY path with constant
+        // bounds, see SampleByTest.testSampleBySubDayUnitDayLongStrideDstEndFillRuntimeBounds().
+        assertMemoryLeak(() -> {
+            for (String type : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
+                final String fraction = "TIMESTAMP".equals(type) ? "000000Z" : "000000000Z";
+                final String ny = "ny_" + type;
+                execute("CREATE TABLE " + ny + " (ts " + type + ", v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("INSERT INTO " + ny + """
+                         VALUES
+                            ('2021-03-10T12:00:00.000000Z', 1.0),
+                            ('2021-03-14T06:45:00.000000Z', 4.0),
+                            ('2021-03-14T07:30:00.000000Z', 8.0)
+                        """);
+                assertLegacyCursorRows(
+                        "SELECT ts, count() c, sum(v) s FROM " + ny + " SAMPLE BY 24h"
+                                + " FROM CASE WHEN now() > '1971-01-01' THEN '2021-03-08'::timestamp END"
+                                + " TO CASE WHEN now() > '1971-01-01' THEN '2021-03-15T00:30'::timestamp END"
+                                + " FILL(NULL) ALIGN TO CALENDAR TIME ZONE 'America/New_York'",
+                        """
+                                ts\tc\ts
+                                2021-03-08T05:00:00.#\tnull\tnull
+                                2021-03-09T05:00:00.#\tnull\tnull
+                                2021-03-10T05:00:00.#\t1\t1.0
+                                2021-03-11T05:00:00.#\tnull\tnull
+                                2021-03-12T05:00:00.#\tnull\tnull
+                                2021-03-13T05:00:00.#\tnull\tnull
+                                2021-03-14T05:00:00.#\t2\t12.0
+                                """.replace("#", fraction)
+                );
+
+                // WITH OFFSET starts the grid at 00:30 and the first row falls before it: master's cursor rounded it
+                // up into the bucket at 00:30, where the new planner floors it into the bucket before
+                final String epoch = "epoch_" + type;
+                execute("CREATE TABLE " + epoch + " (ts " + type + ", v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("INSERT INTO " + epoch + """
+                         VALUES
+                            ('1970-01-01T00:10:00.000000Z', 1.0),
+                            ('1970-01-01T00:40:00.000000Z', 2.0),
+                            ('1970-01-01T01:50:00.000000Z', 4.0)
+                        """);
+                final String sql = "SELECT ts, count() c, sum(v) s FROM (SELECT ts, v FROM " + epoch + " WHERE v > 0)"
+                        + " SAMPLE BY 1h FILL(NULL) ALIGN TO CALENDAR WITH OFFSET '00:30'";
+                setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+                final StringSink plan = new StringSink();
+                printSql("EXPLAIN " + sql, plan);
+                TestUtils.assertContains(sql, plan, "Sample By\n");
+                assertLegacyRows(sql, """
+                        ts\tc\ts
+                        1970-01-01T00:30:00.#\t2\t3.0
+                        1970-01-01T01:30:00.#\t1\t4.0
+                        """.replace("#", fraction));
+            }
+        });
+    }
+
+    @Test
+    public void testTimestampFloorRejectsNonConstantOffsetAndTimeZone() throws Exception {
+        // The legacy planner builds timestamp_floor() and timestamp_floor_utc() without the bind-time checks of the
+        // new planner, so the factory rejects an offset or a time zone that is neither a constant nor a runtime
+        // constant on both planners, at the position of that argument, and runs a runtime constant as its value.
+        assertMemoryLeak(() -> {
+            bindVariableService.clear();
+            bindVariableService.setStr("o", "00:10");
+            bindVariableService.setStr("tz", "Europe/Berlin");
+            for (String type : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
+                final String fraction = "TIMESTAMP".equals(type) ? "000000Z" : "000000000Z";
+                final String table = "tf_" + type;
+                execute("CREATE TABLE " + table + " (ts " + type + ", o STRING, z STRING) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("INSERT INTO " + table + " VALUES ('2024-01-01T10:17:00.000000Z', '00:10', 'Europe/Berlin')");
+                for (String function : new String[]{"timestamp_floor", "timestamp_floor_utc"}) {
+                    // Berlin reads 11:17 at 10:17Z in January, which floors to 11:10 on the hourly grid that the
+                    // offset moves to ten past: timestamp_floor() returns that local time, timestamp_floor_utc()
+                    // its UTC instant
+                    final String expected = "f\n" + ("timestamp_floor".equals(function) ? "2024-01-01T11:10:00." : "2024-01-01T10:10:00.") + fraction + '\n';
+                    for (String isLegacy : new String[]{"true", "false"}) {
+                        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, isLegacy);
+                        final String head = "SELECT " + function + "('1h', ts, null, ";
+                        assertException(head + "o, null) FROM " + table, head.length(), "const or runtime const expected");
+                        assertException(head + "o, 'UTC') FROM " + table, head.length(), "const or runtime const expected");
+                        assertException(head + "o, :tz) FROM " + table, head.length(), "const or runtime const expected");
+                        assertException(head + "o || '', 'Europe/Berlin') FROM " + table, head.length() + 2, "const or runtime const expected");
+                        assertException(head + "'00:10', z) FROM " + table, head.length() + 9, "const or runtime const expected");
+                        assertException(head + ":o, z) FROM " + table, head.length() + 4, "const or runtime const expected");
+                        assertException(head + "o, z) FROM " + table, head.length() + 3, "const or runtime const expected");
+                    }
+                    for (String arguments : new String[]{"'00:10', 'Europe/Berlin'", ":o, 'Europe/Berlin'", "'00:10', :tz", ":o, :tz"}) {
+                        final String sql = "SELECT " + function + "('1h', ts, null, " + arguments + ") f FROM " + table;
+                        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+                        assertLegacyRows(sql, expected);
+                        assertPlannersAgree(sql);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testSharedCodeKeepsMastersResults() throws Exception {
         assertMemoryLeak(() -> {
             setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
@@ -1627,6 +1761,37 @@ public class LegacyPlannerTest extends AbstractCairoTest {
                             ts\tv
                             2024-01-02T03:20:00.000000Z\t16
                             """);
+            // the timestamp bound that wraps a sub-query reports itself stable, so an unstable sub-query never becomes
+            // one: the filter keeps the sub-query, the scan is not pruned, and SAMPLE BY does not stream
+            assertQuery("SELECT ts, sum(v) FROM si WHERE dateadd('h', 1, ts) >= (SELECT max(su.ts) FROM su CROSS JOIN sw) SAMPLE BY 1h")
+                    .withPlan("""
+                            Encode sort light
+                              keys: [ts]
+                                Async Group By workers: 1
+                                  keys: [ts]
+                                  keyFunctions: [timestamp_floor_utc('1h',ts)]
+                                  values: [sum(v)]
+                                  filter: dateadd('h',1,ts) [thread-safe] >= cursor\s
+                                    GroupBy vectorized: false
+                                      values: [max(ts)]
+                                        SelectedRecord
+                                            Cross Join
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: su
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: sw
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: si
+                            """)
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tsum
+                            2024-01-02T03:00:00.000000Z\t16
+                            """);
             // a table function read as a value is stable within an execution only when its factory is, as a sub-query is
             assertQuery("SELECT ts, sum(v) FROM si WHERE v > generate_series(1, 1) SAMPLE BY 1h")
                     .assertsPlan("""
@@ -2193,6 +2358,17 @@ public class LegacyPlannerTest extends AbstractCairoTest {
         printSql(sql, actual);
         Assert.assertEquals(sql, compilesBefore + 1, COMPILER_FACTORY.getLegacyCompiles());
         TestUtils.assertEquals(sql, expected, actual);
+    }
+
+    // Asserts the rows of a SAMPLE BY statement that the legacy planner runs on its SAMPLE BY cursor, and that the new
+    // planner returns the same rows.
+    private static void assertLegacyCursorRows(String sql, String expected) throws SqlException {
+        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+        final StringSink plan = new StringSink();
+        printSql("EXPLAIN " + sql, plan);
+        TestUtils.assertContains(sql, plan, "Sample By\n");
+        assertLegacyRows(sql, expected);
+        assertPlannersAgree(sql);
     }
 
     private static void assertPlannersAgree(String sql) throws SqlException {
