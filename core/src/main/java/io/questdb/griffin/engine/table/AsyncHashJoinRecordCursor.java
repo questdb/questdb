@@ -258,9 +258,8 @@ class AsyncHashJoinRecordCursor implements NoRandomAccessRecordCursor {
             cursor = frameSequence.next(isSymbolKeyTranslationNarrowed ? 1 : Integer.MAX_VALUE, true);
             if (cursor > -1) {
                 final PageFrameReduceTask task = frameSequence.getTask(cursor);
-                if (task.hasError()) {
-                    throw task.buildError();
-                }
+                // Completion-tracked next() throws any reducer error before returning the task.
+                assert !task.hasError();
                 isAllFramesActive &= frameSequence.isActive();
                 frameIndex = task.getFrameIndex();
                 // A cancelled or failed sequence's frames hold nothing to count.
@@ -618,9 +617,8 @@ class AsyncHashJoinRecordCursor implements NoRandomAccessRecordCursor {
             cursor = frameSequence.next(getDispatchLimit(frameIndex + 1), false);
             if (cursor > -1) {
                 final PageFrameReduceTask task = frameSequence.getTask(cursor);
-                if (task.hasError()) {
-                    throw task.buildError();
-                }
+                // Completion-tracked next() throws any reducer error before returning the task.
+                assert !task.hasError();
                 // Only a count dispatches count-only tasks, and it collects every frame.
                 assert !task.isCountOnly();
                 isAllFramesActive &= frameSequence.isActive();

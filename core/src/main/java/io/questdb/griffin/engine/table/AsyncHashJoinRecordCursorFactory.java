@@ -632,12 +632,23 @@ public final class AsyncHashJoinRecordCursorFactory extends AbstractRecordCursor
         if (limitLoFunction == null) {
             return Long.MAX_VALUE;
         }
-        limitLoFunction.init(null, executionContext);
-        long limitRows = limitLoFunction.getLong(null);
+        final long limitLo;
+        try {
+            limitLoFunction.init(null, executionContext);
+            limitLo = limitLoFunction.getLong(null);
+        } finally {
+            limitLoFunction.cursorClosed();
+        }
+        long limitRows = limitLo;
         if (limitHiFunction != null) {
-            limitHiFunction.init(null, executionContext);
-            final long hi = limitHiFunction.getLong(null);
-            limitRows = limitRows < 0 || hi < 0 ? -1 : Math.max(limitRows, hi);
+            final long hi;
+            try {
+                limitHiFunction.init(null, executionContext);
+                hi = limitHiFunction.getLong(null);
+            } finally {
+                limitHiFunction.cursorClosed();
+            }
+            limitRows = limitLo < 0 || hi < 0 ? -1 : Math.max(limitLo, hi);
         }
         return limitRows > 0 ? limitRows : Long.MAX_VALUE;
     }

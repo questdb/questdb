@@ -267,33 +267,18 @@ public class HashJoinTupleRingTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testEntriesNeverSharedWhenDispatchingAheadCompletionTrackedOnFiberWorkers() throws Exception {
-        assertEntriesNeverSharedWhenDispatchingAhead(WorkerPoolMode.FIBER_HOST, true);
-    }
-
-    @Test
-    public void testEntriesNeverSharedWhenDispatchingAheadCompletionTrackedOnOwnerAlone() throws Exception {
-        assertEntriesNeverSharedWhenDispatchingAhead(null, true);
-    }
-
-    @Test
-    public void testEntriesNeverSharedWhenDispatchingAheadCompletionTrackedOnThreadWorkers() throws Exception {
-        assertEntriesNeverSharedWhenDispatchingAhead(WorkerPoolMode.LEGACY, true);
-    }
-
-    @Test
     public void testEntriesNeverSharedWhenDispatchingAheadOnFiberWorkers() throws Exception {
-        assertEntriesNeverSharedWhenDispatchingAhead(WorkerPoolMode.FIBER_HOST, false);
+        assertEntriesNeverSharedWhenDispatchingAhead(WorkerPoolMode.FIBER_HOST);
     }
 
     @Test
     public void testEntriesNeverSharedWhenDispatchingAheadOnOwnerAlone() throws Exception {
-        assertEntriesNeverSharedWhenDispatchingAhead(null, false);
+        assertEntriesNeverSharedWhenDispatchingAhead(null);
     }
 
     @Test
     public void testEntriesNeverSharedWhenDispatchingAheadOnThreadWorkers() throws Exception {
-        assertEntriesNeverSharedWhenDispatchingAhead(WorkerPoolMode.LEGACY, false);
+        assertEntriesNeverSharedWhenDispatchingAhead(WorkerPoolMode.LEGACY);
     }
 
     @Test
@@ -372,23 +357,13 @@ public class HashJoinTupleRingTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testLocalTasksWithFramesDispatchedAheadCompletionTrackedOnOwnerAlone() throws Exception {
-        assertLocalTasksWithFramesDispatchedAhead(null, true);
-    }
-
-    @Test
-    public void testLocalTasksWithFramesDispatchedAheadCompletionTrackedOnThreadWorkers() throws Exception {
-        assertLocalTasksWithFramesDispatchedAhead(WorkerPoolMode.LEGACY, true);
-    }
-
-    @Test
     public void testLocalTasksWithFramesDispatchedAheadOnOwnerAlone() throws Exception {
-        assertLocalTasksWithFramesDispatchedAhead(null, false);
+        assertLocalTasksWithFramesDispatchedAhead(null);
     }
 
     @Test
     public void testLocalTasksWithFramesDispatchedAheadOnThreadWorkers() throws Exception {
-        assertLocalTasksWithFramesDispatchedAhead(WorkerPoolMode.LEGACY, false);
+        assertLocalTasksWithFramesDispatchedAhead(WorkerPoolMode.LEGACY);
     }
 
     @Test
@@ -822,8 +797,7 @@ public class HashJoinTupleRingTest extends AbstractCairoTest {
     // locally.
     private static int readFramesDispatchingAhead(
             PageFrameSequence<RingAtom> sequence,
-            boolean isAwaitingWorkers,
-            boolean isCompletionTracked
+            boolean isAwaitingWorkers
     ) {
         final RingAtom atom = sequence.getAtom();
         final int dispatchLimit = atom.ring.getDispatchLimit();
@@ -846,9 +820,7 @@ public class HashJoinTupleRingTest extends AbstractCairoTest {
             }
             assertNoMismatch(atom);
             Assert.assertEquals(frameIndex, task.getFrameIndex());
-            if (isCompletionTracked) {
-                Assert.assertEquals(frameIndex, cursor);
-            }
+            Assert.assertEquals(frameIndex, cursor);
             if (sequence.getLocalReduceCount() > localBefore) {
                 localTasks++;
             }
@@ -881,8 +853,7 @@ public class HashJoinTupleRingTest extends AbstractCairoTest {
     private static int readFramesDispatchingAheadOfLocalFrames(
             PageFrameSequence<RingAtom> sequence,
             int localFrom,
-            boolean isAwaitingWorkers,
-            boolean isCompletionTracked
+            boolean isAwaitingWorkers
     ) {
         final RingAtom atom = sequence.getAtom();
         final int dispatchLimit = atom.ring.getDispatchLimit();
@@ -906,12 +877,8 @@ public class HashJoinTupleRingTest extends AbstractCairoTest {
             }
             assertNoMismatch(atom);
             Assert.assertEquals(frameIndex, task.getFrameIndex());
-            if (isCompletionTracked) {
-                Assert.assertEquals(frameIndex, cursor);
-                Assert.assertEquals("local task of frame " + frameIndex, isLocal, sequence.getLocalReduceCount() > localBefore);
-            } else {
-                Assert.assertEquals("local task of frame " + frameIndex, isLocal, cursor == Long.MAX_VALUE);
-            }
+            Assert.assertEquals(frameIndex, cursor);
+            Assert.assertEquals("local task of frame " + frameIndex, isLocal, sequence.getLocalReduceCount() > localBefore);
             if (!isQueueFull || isLocal) {
                 final int ownerTasks = atom.ownerTasks.get();
                 sequence.dispatchAhead(dispatchLimit);
@@ -1115,7 +1082,7 @@ public class HashJoinTupleRingTest extends AbstractCairoTest {
         }
     }
 
-    private void assertEntriesNeverSharedWhenDispatchingAhead(@Nullable WorkerPoolMode mode, boolean isCompletionTracked) throws Exception {
+    private void assertEntriesNeverSharedWhenDispatchingAhead(@Nullable WorkerPoolMode mode) throws Exception {
         // A reduce queue of 8: a limit of 100 is above it, so the queue's capacity sizes the ring.
         final int[][] limitsAndEntries = {{1, 1}, {2, 2}, {3, 3}, {7, 7}, {100, 8}};
         for (int[] limitAndEntries : limitsAndEntries) {
@@ -1123,10 +1090,10 @@ public class HashJoinTupleRingTest extends AbstractCairoTest {
                 final RingAtom atom = sequence.getAtom();
                 atom.fanOut = 3;
                 for (int execution = 0; execution < 2; execution++) {
-                    bind(sequence, factory, context, null, isCompletionTracked);
+                    bind(sequence, factory, context, null, true);
                     try {
                         Assert.assertEquals(limitAndEntries[1], atom.ring.getDispatchLimit());
-                        Assert.assertEquals(0, readFramesDispatchingAhead(sequence, mode != null, isCompletionTracked));
+                        Assert.assertEquals(0, readFramesDispatchingAhead(sequence, mode != null));
                     } finally {
                         sequence.await();
                         sequence.reset();
@@ -1174,7 +1141,7 @@ public class HashJoinTupleRingTest extends AbstractCairoTest {
         }));
     }
 
-    private void assertLocalTasksWithFramesDispatchedAhead(@Nullable WorkerPoolMode mode, boolean isCompletionTracked) throws Exception {
+    private void assertLocalTasksWithFramesDispatchedAhead(@Nullable WorkerPoolMode mode) throws Exception {
         // Up to frame 19 the owner dispatches ahead of each frame, so frames 20 to 18 + limit are in
         // flight once it has read frame 19. From frame 20 on it passes next() a limit of 0: it
         // collects those, reduces frame 19 + limit locally and dispatches the limit - 1 frames after
@@ -1187,13 +1154,13 @@ public class HashJoinTupleRingTest extends AbstractCairoTest {
                 final RingAtom atom = sequence.getAtom();
                 atom.fanOut = 3;
                 for (int execution = 0; execution < 2; execution++) {
-                    bind(sequence, factory, context, null, isCompletionTracked);
+                    bind(sequence, factory, context, null, true);
                     final int localTasks;
                     final int dispatchedFrames;
                     final int reducedFrames;
                     try {
                         Assert.assertEquals(limitEntriesAndLocalTasks[1], atom.ring.getDispatchLimit());
-                        localTasks = readFramesDispatchingAheadOfLocalFrames(sequence, 20, mode != null, isCompletionTracked);
+                        localTasks = readFramesDispatchingAheadOfLocalFrames(sequence, 20, mode != null);
                     } finally {
                         sequence.await();
                         dispatchedFrames = sequence.getDispatchedFrameCount();

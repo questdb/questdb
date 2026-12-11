@@ -422,66 +422,22 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
      * {@link #buildAddressCache()} groups together, unless the sequence makes every frame a task of
      * its own.
      * <p>
-     * {@link #next(int, boolean)} publishes tasks only when none is ready to collect. When the owner
-     * spends about as long reading a frame as a worker spends reducing one, the window drains and
-     * the owner then waits for a whole task on every refill. To avoid that, such an owner calls
-     * this method after next() returns a frame, so the workers reduce the following tasks while the
-     * owner reads the current one. Passing the same limit as to next(), or a smaller one, keeps the
-     * tasks in flight within what next() would allow.
+     * Only completion-tracked sequences support this method. {@link #next(int, boolean)} already
+     * dispatches ahead up to its limit, and this method opportunistically publishes newly opened
+     * slots when the caller widens its dispatch limit after next() returns (for example, during
+     * ramp-up or frame continuation).
      * <p>
      * Publishes nothing if the sequence is cancelled or the fiber dispatcher refuses the
-     * publication, and stops early once the queue is full or another publisher takes the slot. In
-     * those cases, the next call to next() dispatches, steals, reduces locally or cancels, as usual.
-     * This method is not thread safe; only the query owner thread calls it, as it does next().
-     * <p>
-     * For a completion-tracked sequence, {@link #next(int, boolean)} already dispatches ahead up to
-     * its limit, and this method opportunistically publishes newly opened slots when the caller
-     * widens its dispatch limit after next() returns (for example, during ramp-up or frame
-     * continuation), without cancelling on dispatcher quiesce.
+     * publication, without cancelling on dispatcher quiesce, and stops early once the queue is
+     * full or another publisher takes the slot. In those cases, the next call to next()
+     * dispatches, steals, reduces locally or cancels, as usual. This method is not thread safe;
+     * only the query owner thread calls it, as it does next().
      *
      * @param dispatchLimit the maximum number of tasks in flight, including the one the owner holds
      */
     public void dispatchAhead(int dispatchLimit) {
-        if (isCompletionTracked) {
-            dispatchAhead(dispatchLimit, false, false);
-            return;
-        }
-        if (dispatchStartTaskIndex >= taskCount
-                || dispatchStartTaskIndex - (collectedTaskIndex + 1) >= dispatchLimit
-                || !isActive()) {
-            return;
-        }
-        final PageFrameReduceDispatcher dispatcher = messageBus.getPageFrameReduceDispatcher();
-        if (dispatcher != null && !dispatcher.tryAcquirePublication()) {
-            return;
-        }
-        try {
-            final MPSequence reducePubSeq = messageBus.getPageFrameReducePubSeq(shard);
-            while (dispatchStartTaskIndex < taskCount
-                    && dispatchStartTaskIndex - (collectedTaskIndex + 1) < dispatchLimit) {
-                final long cursor = reducePubSeq.next();
-                if (cursor < 0) {
-                    // The queue is full (-1) or another publisher took the slot (-2). The owner
-                    // publishes again when it takes its next frame, and next() steals or waits
-                    // as usual.
-                    break;
-                }
-                reduceQueue.get(cursor).of(this, dispatchStartTaskIndex, false);
-                reducePubSeq.done(cursor);
-                LOG.debug()
-                        .$("dispatched ahead [shard=").$(shard)
-                        .$(", id=").$(id)
-                        .$(", taskIndex=").$(dispatchStartTaskIndex)
-                        .$(", taskCount=").$(taskCount)
-                        .$(", cursor=").$(cursor)
-                        .I$();
-                dispatchStartTaskIndex++;
-            }
-        } finally {
-            if (dispatcher != null) {
-                dispatcher.releasePublication();
-            }
-        }
+        assert isCompletionTracked;
+        dispatchAhead(dispatchLimit, false, false);
     }
 
     public T getAtom() {
