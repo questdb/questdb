@@ -278,9 +278,9 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
      * deferred group already committed materialized view rows (where QWP answers STATUS_SCHEMA_MISMATCH so retries do
      * not duplicate those frozen-zone rows), ILP/HTTP with 503, and ILP/TCP
      * logs it as a refused write, not as a server fault. A view row without a designated timestamp takes the server's
-     * time, past the boundary at every write: the appenders refuse it before this check, with the
-     * {@link #schemaMismatch()} marker. Every such site uses this factory, so {@link #isManagedZoneRefusal()} is
-     * correct by construction.
+     * time, past the boundary at every write: QWP refuses it before this check with the {@link #schemaMismatch()}
+     * marker, while ILP refuses it with {@code LineProtocolException.matViewRowWithoutTimestamp}. Every such site uses
+     * this factory, so {@link #isManagedZoneRefusal()} is correct by construction.
      */
     public static CairoException managedZoneRefusal() {
         return nonCritical().setManagedZoneRefusal();

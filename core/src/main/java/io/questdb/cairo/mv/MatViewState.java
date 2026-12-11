@@ -176,6 +176,11 @@ public class MatViewState implements QuietCloseable {
     // memory: the boot load finds an unapplied event again in the view's WAL; a promote's reload does not, see
     // CairoEngine.loadMatViewIntoStore().
     private final AtomicLong pendingDefinitionSeqTxn = new AtomicLong(-1);
+    // The sequencer txn of the newest unapplied MAT_VIEW_DEFINITION event found in the view's WAL on role promote
+    // (or lastTxn when promote definition-consistency retries exhausted), or -1. Unlike pendingDefinitionSeqTxn,
+    // ApplyWal2TableJob may apply this event against NoOpMatViewStateStore before swapDelegate(), so callers check
+    // whether WAL apply passed this barrier via CairoEngine.isMatViewWalApplied() and clear it via CAS once reached.
+    private final AtomicLong pendingPromoteDefinitionSeqTxn = new AtomicLong(-1);
     // A full refresh task that lost the view lock left its owner's delivery to the lock holder: the
     // holder's release claims the handoff and enqueues the pending owner, even an owner the holder
     // itself deferred. See MatViewRefreshJob#tryLockForFullRefresh.
@@ -880,6 +885,10 @@ public class MatViewState implements QuietCloseable {
         }
     }
 
+    public boolean clearPendingPromoteDefinitionSeqTxn(long expected) {
+        return pendingPromoteDefinitionSeqTxn.compareAndSet(expected, -1);
+    }
+
     public boolean clearPendingRefreshWalSeqTxn(long expected) {
         return pendingRefreshWalSeqTxn.compareAndSet(expected, -1);
     }
@@ -1294,6 +1303,10 @@ public class MatViewState implements QuietCloseable {
 
     String getPendingInvalidationReason(Object marker) {
         return marker instanceof PendingInvalidation pending ? pending.reason : null;
+    }
+
+    public long getPendingPromoteDefinitionSeqTxn() {
+        return pendingPromoteDefinitionSeqTxn.get();
     }
 
     @TestOnly
@@ -1930,6 +1943,10 @@ public class MatViewState implements QuietCloseable {
      */
     public void recordPendingDefinitionSeqTxn(long seqTxn) {
         pendingDefinitionSeqTxn.accumulateAndGet(seqTxn, Math::max);
+    }
+
+    public void recordPendingPromoteDefinitionSeqTxn(long seqTxn) {
+        pendingPromoteDefinitionSeqTxn.accumulateAndGet(seqTxn, Math::max);
     }
 
     /**

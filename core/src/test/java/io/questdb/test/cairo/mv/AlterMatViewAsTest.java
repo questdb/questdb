@@ -5914,8 +5914,9 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
     }
 
     // A base change whose definition event the view's WAL has not applied, of a view whose base table was dropped, or
-    // created again without WAL: the restart invalidates the view as before and loads the definition event as pending,
-    // so an ALTER ... AS on the new base table waits for it, and checks itself against the new base table.
+    // created again without WAL: the restart loads persisted invalid state and the pending definition event without
+    // queueing a redundant invalidation against the old base, so an ALTER ... AS on the new base table waits for it
+    // and checks itself against the new base table.
     private void assertRestartRecordsPendingBaseChangeOfViewWithoutWalBase(boolean isNonWalBase) throws Exception {
         assertMemoryLeak(() -> {
             createBaseWithRefreshedView("IMMEDIATE");
@@ -5928,10 +5929,8 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
             execute(ALTER_PREFIX + "WITH BASE base2 AS (" + BASE2_SQL + ")");
             final long definitionSeqTxn = viewState().getPendingDefinitionSeqTxn();
             restartEngine((restarted, context) -> {
-                Assert.assertEquals(
-                        "invalidate " + (isNonWalBase ? "base table is not WAL table" : "base table does not exist") + '\n',
-                        queuedViewTasks(restarted)
-                );
+                Assert.assertEquals("", queuedViewTasks(restarted));
+                Assert.assertTrue(viewState(restarted).isInvalid());
                 Assert.assertEquals(definitionSeqTxn, viewState(restarted).getPendingDefinitionSeqTxn());
                 final AtomicBoolean isWaitSeen = armSeamDrain(restarted);
                 final String newSql = "SELECT ts, sym, max(price) AS price FROM base2 SAMPLE BY 1h";

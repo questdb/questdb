@@ -59,6 +59,7 @@ import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.TestTimestampType;
 import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -2099,6 +2100,168 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
                     2024-01-05T00:00:00.000000Z\te\t50.0
                     """);
             assertViewValid();
+        });
+    }
+
+    @Test
+    public void testGapCheckOpensOnlyTimestampColumnOnWideView() throws Exception {
+        // Performance property (B5): mergeGapsWithoutViewRows() restricts the view reader's active columns to
+        // the designated timestamp column, so checking empty gaps on a wide cold view opens only ts.d files
+        // and never opens fixed- or variable-size value columns.
+        final AtomicBoolean isCounting = new AtomicBoolean();
+        final AtomicInteger viewTsOpens = new AtomicInteger();
+        final AtomicInteger viewOtherColOpens = new AtomicInteger();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                if (isCounting.get() && Utf8s.containsAscii(name, "wide_v~") && !Utf8s.containsAscii(name, "wal")) {
+                    if (Utf8s.endsWithAscii(name, "ts.d")) {
+                        viewTsOpens.incrementAndGet();
+                    } else if (Utf8s.endsWithAscii(name, ".d") || Utf8s.endsWithAscii(name, ".i")) {
+                        viewOtherColOpens.incrementAndGet();
+                    }
+                }
+                return super.openRO(name);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE wide_base ("
+                    + "sym SYMBOL, v0 DOUBLE, v1 DOUBLE, v2 DOUBLE, v3 DOUBLE, v4 DOUBLE, "
+                    + "s0 VARCHAR, s1 VARCHAR, s2 VARCHAR, s3 VARCHAR, ts " + timestampType.getTypeName()
+                    + ") TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO wide_base VALUES "
+                    + "('a', 1, 2, 3, 4, 5, 'x0', 'x1', 'x2', 'x3', '2024-01-01T00:10:00'), "
+                    + "('b', 1, 2, 3, 4, 5, 'y0', 'y1', 'y2', 'y3', '2024-01-03T00:10:00'), "
+                    + "('c', 1, 2, 3, 4, 5, 'z0', 'z1', 'z2', 'z3', '2024-01-05T00:10:00')");
+            execute("CREATE MATERIALIZED VIEW wide_v REFRESH MANUAL AS ("
+                    + "SELECT ts, sym, last(v0) v0, last(v1) v1, last(v2) v2, last(v3) v3, last(v4) v4, "
+                    + "last(s0) s0, last(s1) s1, last(s2) s2, last(s3) s3 FROM wide_base SAMPLE BY 1h"
+                    + ") PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            engine.releaseInactive();
+
+            final long viewTxns = walTxnCount("wide_v");
+            isCounting.set(true);
+            try {
+                execute("REFRESH MATERIALIZED VIEW wide_v RANGE FROM '2024-01-01T00:00:00' TO '2024-01-06T00:00:00'");
+                drainMatViewQueue(engine);
+            } finally {
+                isCounting.set(false);
+            }
+            assertWalTxnCount("wide_v", viewTxns + 1);
+            Assert.assertTrue("expected ts.d opens during gap check", viewTsOpens.get() > 0);
+            Assert.assertEquals("expected zero non-ts column opens during gap check", 0, viewOtherColOpens.get());
+            drainWalQueue();
+            assertQuery("SELECT ts, sym, v0, s0 FROM wide_v ORDER BY ts").timestamp("ts").noLeakCheck().expectSize().returns(replaceTs("""
+                    ts\tsym\tv0\ts0
+                    2024-01-01T00:00:00.000000Z\ta\t1.0\tx0
+                    2024-01-03T00:00:00.000000Z\tb\t1.0\ty0
+                    2024-01-05T00:00:00.000000Z\tc\t1.0\tz0
+                    """));
+        });
+    }
+
+    @Test
+    public void testNarrowGapEmptyCheckRangeShortCircuitsWithoutOpeningView() throws Exception {
+        // Performance property (B6): when SAMPLE BY bucket (1d) is wider than base PARTITION BY (HOUR),
+        // intra-day base gaps have checkHi < gapLo. mergeGapsWithoutViewRows() must merge them immediately
+        // without opening the view reader, column files, or unapplied WAL _event files, and must merge them
+        // even when the view partition is Parquet or has unapplied WAL so the refresh runs a single scan.
+        final AtomicBoolean isCounting = new AtomicBoolean();
+        final AtomicInteger viewColOpens = new AtomicInteger();
+        final AtomicInteger viewWalEventOpens = new AtomicInteger();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                if (isCounting.get() && Utf8s.containsAscii(name, "coarse_v~")) {
+                    if (Utf8s.endsWithAscii(name, EVENT_FILE_NAME)) {
+                        viewWalEventOpens.incrementAndGet();
+                    } else if (!Utf8s.containsAscii(name, "wal") && (Utf8s.endsWithAscii(name, ".d") || Utf8s.endsWithAscii(name, ".i"))) {
+                        viewColOpens.incrementAndGet();
+                    }
+                }
+                return super.openRO(name);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE hourly_base (sym SYMBOL, price DOUBLE, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY HOUR WAL");
+            execute("INSERT INTO hourly_base VALUES "
+                    + "('a', 1.0, '2024-01-01T01:10:00'), "
+                    + "('a', 3.0, '2024-01-01T03:10:00'), "
+                    + "('a', 5.0, '2024-01-01T05:10:00')");
+            execute("CREATE MATERIALIZED VIEW coarse_v REFRESH MANUAL AS ("
+                    + "SELECT ts, sym, sum(price) price FROM hourly_base SAMPLE BY 1d"
+                    + ") PARTITION BY MONTH");
+            drainWalAndMatViewQueues();
+
+            final String cursorExeRegex = "QueryProgress exe \\[.*SELECT ts, sym, sum\\(price\\) price FROM hourly_base SAMPLE BY 1d";
+            final LogCapture logCapture = new LogCapture();
+            logCapture.start();
+            try {
+                // 1. Cold native view partition: 0 column opens, 0 WAL event opens, 1 cursor scan, 1 WAL txn.
+                engine.releaseInactive();
+                long viewTxns = walTxnCount("coarse_v");
+                logCapture.drain();
+                final int before1 = logCapture.countLoggedRE(cursorExeRegex);
+                isCounting.set(true);
+                try {
+                    execute("REFRESH MATERIALIZED VIEW coarse_v RANGE FROM '2024-01-01T00:00:00' TO '2024-01-02T00:00:00'");
+                    drainMatViewQueue(engine);
+                } finally {
+                    isCounting.set(false);
+                }
+                logCapture.drain();
+                assertWalTxnCount("coarse_v", viewTxns + 1);
+                Assert.assertEquals(before1 + 1, logCapture.countLoggedRE(cursorExeRegex));
+                Assert.assertEquals(0, viewColOpens.get());
+                Assert.assertEquals(0, viewWalEventOpens.get());
+
+                // 2. With unapplied view WAL still queued: still short-circuits before opening reader or _event.
+                viewTxns = walTxnCount("coarse_v");
+                final int before2 = logCapture.countLoggedRE(cursorExeRegex);
+                isCounting.set(true);
+                try {
+                    execute("REFRESH MATERIALIZED VIEW coarse_v RANGE FROM '2024-01-01T00:00:00' TO '2024-01-02T00:00:00'");
+                    drainMatViewQueue(engine);
+                } finally {
+                    isCounting.set(false);
+                }
+                logCapture.drain();
+                assertWalTxnCount("coarse_v", viewTxns + 1);
+                Assert.assertEquals(before2 + 1, logCapture.countLoggedRE(cursorExeRegex));
+                Assert.assertEquals(0, viewColOpens.get());
+                Assert.assertEquals(0, viewWalEventOpens.get());
+                drainWalQueue();
+
+                // 3. Parquet view partition: still merges empty check ranges so refresh runs 1 cursor scan & 1 WAL txn.
+                try (TableWriter writer = getWriter("coarse_v")) {
+                    Assert.assertTrue(writer.convertPartitionNativeToParquet(ts("2024-01-01T00:00:00"), null, 0.01));
+                }
+                engine.releaseInactive();
+                viewTxns = walTxnCount("coarse_v");
+                logCapture.drain();
+                final int before3 = logCapture.countLoggedRE(cursorExeRegex);
+                isCounting.set(true);
+                try {
+                    execute("REFRESH MATERIALIZED VIEW coarse_v RANGE FROM '2024-01-01T00:00:00' TO '2024-01-02T00:00:00'");
+                    drainMatViewQueue(engine);
+                } finally {
+                    isCounting.set(false);
+                }
+                logCapture.drain();
+                assertWalTxnCount("coarse_v", viewTxns + 1);
+                Assert.assertEquals(before3 + 1, logCapture.countLoggedRE(cursorExeRegex));
+                Assert.assertEquals(0, viewColOpens.get());
+                Assert.assertEquals(0, viewWalEventOpens.get());
+                drainWalQueue();
+            } finally {
+                logCapture.stop();
+            }
+
+            assertQuery("SELECT ts, sym, price FROM coarse_v ORDER BY ts").timestamp("ts").noLeakCheck().expectSize().returns(replaceTs("""
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t9.0
+                    """));
         });
     }
 

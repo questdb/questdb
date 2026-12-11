@@ -126,13 +126,12 @@ public class DependentViewGraph implements Mutable {
      */
     public boolean addView(MatViewDefinition viewDefinition, boolean isLoopTolerant) {
         final TableToken viewToken = viewDefinition.getMatViewToken();
-        final MatViewDefinition prevDefinition = definitionsByTableDirName.putIfAbsent(viewToken.getDirName(), viewDefinition);
-        // WAL table directories are unique, so we don't expect previous value
-        if (prevDefinition != null) {
-            return false;
-        }
-
         synchronized (this) {
+            final MatViewDefinition prevDefinition = definitionsByTableDirName.putIfAbsent(viewToken.getDirName(), viewDefinition);
+            // WAL table directories are unique, so we don't expect previous value
+            if (prevDefinition != null) {
+                return false;
+            }
             if (!isLoopTolerant && hasDependencyLoop(viewDefinition.getBaseTableName(), viewToken)) {
                 throw CairoException.critical(0)
                         .put("circular dependency detected for materialized view [view=").put(viewToken.getTableName())
@@ -153,8 +152,10 @@ public class DependentViewGraph implements Mutable {
     @TestOnly
     @Override
     public void clear() {
-        definitionsByTableDirName.clear();
-        dependentViewsByTableName.clear();
+        synchronized (this) {
+            definitionsByTableDirName.clear();
+            dependentViewsByTableName.clear();
+        }
     }
 
     public void getDependentViews(TableToken baseTableToken, ObjList<TableToken> sink) {
@@ -224,40 +225,44 @@ public class DependentViewGraph implements Mutable {
      * missing entry is silently ignored, mirroring the mat-view path.
      */
     public void removeLiveView(@NotNull TableToken liveViewToken, @NotNull CharSequence baseTableName) {
-        final ViewDependencyList dependents = dependentViewsByTableName.get(baseTableName);
-        if (dependents == null) {
-            return;
-        }
-        final ObjList<TableToken> list = dependents.lockForWrite();
-        try {
-            for (int i = 0, n = list.size(); i < n; i++) {
-                if (list.get(i).equals(liveViewToken)) {
-                    list.remove(i);
-                    break;
-                }
+        synchronized (this) {
+            final ViewDependencyList dependents = dependentViewsByTableName.get(baseTableName);
+            if (dependents == null) {
+                return;
             }
-        } finally {
-            dependents.unlockAfterWrite();
+            final ObjList<TableToken> list = dependents.lockForWrite();
+            try {
+                for (int i = 0, n = list.size(); i < n; i++) {
+                    if (list.get(i).equals(liveViewToken)) {
+                        list.remove(i);
+                        break;
+                    }
+                }
+            } finally {
+                dependents.unlockAfterWrite();
+            }
         }
     }
 
     public void removeView(TableToken viewToken) {
-        final MatViewDefinition viewDefinition = definitionsByTableDirName.remove(viewToken.getDirName());
-        if (viewDefinition != null) {
-            final CharSequence baseTableName = viewDefinition.getBaseTableName();
-            final ViewDependencyList dependentViews = dependentViewsByTableName.get(baseTableName);
-            if (dependentViews != null) {
-                final ObjList<TableToken> matViews = dependentViews.lockForWrite();
-                try {
-                    for (int i = 0, n = matViews.size(); i < n; i++) {
-                        final TableToken matView = matViews.get(i);
-                        if (matView.equals(viewToken)) {
-                            matViews.remove(i);
-                            break;
+        synchronized (this) {
+            final MatViewDefinition viewDefinition = definitionsByTableDirName.remove(viewToken.getDirName());
+            if (viewDefinition != null) {
+                final CharSequence baseTableName = viewDefinition.getBaseTableName();
+                final ViewDependencyList dependentViews = dependentViewsByTableName.get(baseTableName);
+                if (dependentViews != null) {
+                    final ObjList<TableToken> matViews = dependentViews.lockForWrite();
+                    try {
+                        for (int i = 0, n = matViews.size(); i < n; i++) {
+                            final TableToken matView = matViews.get(i);
+                            if (Chars.equalsIgnoreCase(matView.getDirName(), viewToken.getDirName())) {
+                                matViews.remove(i);
+                                break;
+                            }
                         }
+                    } finally {
+                        dependentViews.unlockAfterWrite();
                     }
-                } finally {
-                    dependentViews.unlockAfterWrite();
                 }
             }
         }
@@ -272,39 +277,43 @@ public class DependentViewGraph implements Mutable {
      * ignored, mirroring the mat-view path.
      */
     public void updateLiveViewToken(@NotNull TableToken updatedToken, @NotNull CharSequence baseTableName) {
-        final ViewDependencyList dependents = dependentViewsByTableName.get(baseTableName);
-        if (dependents == null) {
-            return;
-        }
-        final ObjList<TableToken> list = dependents.lockForWrite();
-        try {
-            for (int i = 0, n = list.size(); i < n; i++) {
-                if (Chars.equalsIgnoreCase(list.get(i).getDirName(), updatedToken.getDirName())) {
-                    list.set(i, updatedToken);
-                    return;
-                }
+        synchronized (this) {
+            final ViewDependencyList dependents = dependentViewsByTableName.get(baseTableName);
+            if (dependents == null) {
+                return;
             }
-        } finally {
-            dependents.unlockAfterWrite();
+            final ObjList<TableToken> list = dependents.lockForWrite();
+            try {
+                for (int i = 0, n = list.size(); i < n; i++) {
+                    if (Chars.equalsIgnoreCase(list.get(i).getDirName(), updatedToken.getDirName())) {
+                        list.set(i, updatedToken);
+                        return;
+                    }
+                }
+            } finally {
+                dependents.unlockAfterWrite();
+            }
         }
     }
 
     public void updateToken(TableToken updatedToken) {
-        final MatViewDefinition viewDefinition = definitionsByTableDirName.get(updatedToken.getDirName());
-        if (viewDefinition != null) {
-            viewDefinition.updateToken(updatedToken);
-            ViewDependencyList viewList = dependentViewsByTableName.get(viewDefinition.getBaseTableName());
-            if (viewList != null) {
-                var matViews = viewList.lockForWrite();
-                try {
-                    for (int i = 0, n = matViews.size(); i < n; i++) {
-                        if (Chars.equalsIgnoreCase(matViews.get(i).getDirName(), updatedToken.getDirName())) {
-                            matViews.set(i, updatedToken);
-                            return;
+        synchronized (this) {
+            final MatViewDefinition viewDefinition = definitionsByTableDirName.get(updatedToken.getDirName());
+            if (viewDefinition != null) {
+                viewDefinition.updateToken(updatedToken);
+                ViewDependencyList viewList = dependentViewsByTableName.get(viewDefinition.getBaseTableName());
+                if (viewList != null) {
+                    var matViews = viewList.lockForWrite();
+                    try {
+                        for (int i = 0, n = matViews.size(); i < n; i++) {
+                            if (Chars.equalsIgnoreCase(matViews.get(i).getDirName(), updatedToken.getDirName())) {
+                                matViews.set(i, updatedToken);
+                                return;
+                            }
                         }
+                    } finally {
+                        viewList.unlockAfterWrite();
                     }
-                } finally {
-                    viewList.unlockAfterWrite();
                 }
             }
         }
@@ -326,7 +335,13 @@ public class DependentViewGraph implements Mutable {
                 final ViewDependencyList oldDependents = getOrCreateDependentViews(oldDefinition.getBaseTableName());
                 final ObjList<TableToken> oldMatViews = oldDependents.lockForWrite();
                 try {
-                    oldMatViews.remove(oldDefinition.getMatViewToken());
+                    final String dirName = oldDefinition.getMatViewToken().getDirName();
+                    for (int i = 0, n = oldMatViews.size(); i < n; i++) {
+                        if (Chars.equalsIgnoreCase(oldMatViews.get(i).getDirName(), dirName)) {
+                            oldMatViews.remove(i);
+                            break;
+                        }
+                    }
                 } finally {
                     oldDependents.unlockAfterWrite();
                 }

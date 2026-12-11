@@ -228,7 +228,8 @@ public final class MatViewAlter {
             return;
         }
         final long pendingSeqTxn = viewState.getPendingDefinitionSeqTxn();
-        if (pendingSeqTxn < 0) {
+        final long pendingPromoteSeqTxn = viewState.getPendingPromoteDefinitionSeqTxn();
+        if (pendingSeqTxn < 0 && pendingPromoteSeqTxn < 0) {
             return;
         }
         // the loop reads every state from this tracker, see MatViewBacklog.isViewWalSuspended()
@@ -237,18 +238,36 @@ public final class MatViewAlter {
         // The applied record never resets, unlike the tracker's writer txn, which a republish resets long after the
         // event applied, so the applied event counts first, whatever the WAL's state is now: a suspension that came
         // after the event applied stops no statement.
-        while (!viewState.hasAppliedDefinition(pendingSeqTxn)) {
-            // a dropped view does not exist, whatever stops the apply of its WAL
-            if (viewSeqTracker.isDropped()) {
-                throw SqlException.matViewDoesNotExist(viewNamePosition, viewToken.getTableName());
+        if (pendingSeqTxn >= 0) {
+            while (!viewState.hasAppliedDefinition(pendingSeqTxn)) {
+                // a dropped view does not exist, whatever stops the apply of its WAL
+                if (viewSeqTracker.isDropped()) {
+                    throw SqlException.matViewDoesNotExist(viewNamePosition, viewToken.getTableName());
+                }
+                if (MatViewBacklog.isViewWalSuspended(engine, viewToken, viewSeqTracker)) {
+                    throw definitionNotApplied(engine, viewToken, viewNamePosition);
+                }
+                refuseOnRoleSwitch(engine, viewToken, viewNamePosition);
+                viewState.runDefinitionWaitSeamForTesting();
+                circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
+                MatViewResume.pauseWait(engine);
             }
-            if (MatViewBacklog.isViewWalSuspended(engine, viewToken, viewSeqTracker)) {
-                throw definitionNotApplied(engine, viewToken, viewNamePosition);
+        }
+        if (pendingPromoteSeqTxn >= 0) {
+            while (!engine.isMatViewWalApplied(viewToken, viewState, pendingPromoteSeqTxn)) {
+                if (viewSeqTracker.isDropped()) {
+                    throw SqlException.matViewDoesNotExist(viewNamePosition, viewToken.getTableName());
+                }
+                if (MatViewBacklog.isViewWalSuspended(engine, viewToken, viewSeqTracker)) {
+                    throw definitionNotApplied(engine, viewToken, viewNamePosition);
+                }
+                refuseOnRoleSwitch(engine, viewToken, viewNamePosition);
+                viewState.runDefinitionWaitSeamForTesting();
+                circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
+                MatViewResume.pauseWait(engine);
             }
-            refuseOnRoleSwitch(engine, viewToken, viewNamePosition);
-            viewState.runDefinitionWaitSeamForTesting();
-            circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
-            MatViewResume.pauseWait(engine);
+            engine.syncMatViewDefinition(viewToken, viewState);
+            viewState.clearPendingPromoteDefinitionSeqTxn(pendingPromoteSeqTxn);
         }
     }
 

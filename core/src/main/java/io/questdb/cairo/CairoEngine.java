@@ -3146,6 +3146,16 @@ public class CairoEngine implements Closeable, WriterSource {
         return readMatViewAppliedSeqTxn(viewToken, path, path.size());
     }
 
+    public boolean isMatViewWalApplied(@NotNull TableToken viewToken, @NotNull MatViewState viewState, long seqTxn) {
+        if (viewState.getWalAppliedSeqTxn() >= seqTxn) {
+            return true;
+        }
+        if (tableSequencerAPI.getTxnTracker(viewToken).getWriterTxn() >= seqTxn) {
+            return true;
+        }
+        return readMatViewAppliedSeqTxn(viewToken) >= seqTxn;
+    }
+
     /**
      * Repopulates {@code target} from the view graph and the on-disk {@code _mv} state, for every
      * mat-view already present in {@code dependentViewGraph}. Unlike {@link #buildViewGraphs()} (which
@@ -5544,33 +5554,84 @@ public class CairoEngine implements Closeable, WriterSource {
         // that applies after the walk is in the walk's records. The other order loses a backfill that applies
         // between the read and the walk.
         loadMatViewUnappliedWal(target, state, tableToken, path, pathLen, walEventReader, !forceCreateState);
-        final MatViewDefinition viewDefinition = state.getViewDefinition();
         try {
-            final TableToken baseTableToken = tableNameRegistry.getTableToken(viewDefinition.getBaseTableName());
-            final boolean baseTableExists = baseTableToken != null && !tableNameRegistry.isTableDropped(baseTableToken);
-            if (!baseTableExists) {
-                // Print a warning, but let the mat view load in invalid state.
-                LOG.info().$("base table for materialized view does not exist [table=").$safe(viewDefinition.getBaseTableName())
-                        .$(", view=").$(tableToken)
-                        .I$();
-                target.enqueueInvalidate(tableToken, "base table does not exist");
-                return;
-            }
-
-            if (!baseTableToken.isWal()) {
-                // Print a warning, but let the mat view load in invalid state.
-                LOG.info().$("base table for materialized view is not WAL table [table=").$safe(viewDefinition.getBaseTableName())
-                        .$(", view=").$(tableToken)
-                        .I$();
-                target.enqueueInvalidate(tableToken, "base table is not WAL table");
-                return;
-            }
-
+            // Read persisted state before checking base-table existence or WAL mode so a missing/non-WAL base
+            // preserves _mv.s fields (lastRefreshBaseTxn, baseTableId, lastPeriodHi, lastRefreshFrozenBoundaryFloor,
+            // backlogLostReason) instead of leaving defaults and overwriting _mv.s with -1 on invalidation.
             // The view's base table id comes from a view state event that the view's WAL has not applied yet,
             // or else from the state file, so the scan stops at the applied transactions.
             final long appliedSeqTxn = readMatViewAppliedSeqTxn(tableToken, path, pathLen);
             path.trimTo(pathLen).concat(tableToken);
-            if (!WalUtils.readMatViewState(path, tableToken, configuration, txnMem, walEventReader, reader, matViewStateReader, appliedSeqTxn)) {
+            boolean isStateLoaded = false;
+            Throwable readStateFailure = null;
+            try {
+                isStateLoaded = WalUtils.readMatViewState(
+                        path,
+                        tableToken,
+                        configuration,
+                        txnMem,
+                        walEventReader,
+                        reader,
+                        matViewStateReader,
+                        appliedSeqTxn
+                );
+            } catch (Throwable th) {
+                readStateFailure = th;
+            }
+            if (isStateLoaded) {
+                state.initFromReader(matViewStateReader);
+            }
+            // Re-sync viewDefinition after reading persisted state so a Window P2 MAT_VIEW_DEFINITION applied
+            // concurrently on promote is observed before checking base existence or baseTableLastTxn.
+            final MatViewDefinition viewDefinition = syncMatViewDefinition(tableToken, state, target);
+            final boolean hasPendingDefinition = state.isDefinitionPending()
+                    || state.getPendingPromoteDefinitionSeqTxn() >= 0;
+            final TableToken baseTableToken = tableNameRegistry.getTableToken(viewDefinition.getBaseTableName());
+            final boolean baseTableExists = baseTableToken != null && !tableNameRegistry.isTableDropped(baseTableToken);
+            final int stateBaseTableId = state.getBaseTableId();
+            final boolean isBaseTableMismatch = baseTableToken != null
+                    && stateBaseTableId != MatViewState.BASE_TABLE_ID_UNKNOWN
+                    && stateBaseTableId != baseTableToken.getTableId();
+            if (!baseTableExists) {
+                if (hasPendingDefinition || isBaseTableMismatch) {
+                    if (!state.isInvalid() && viewDefinition.getRefreshType() == MatViewDefinition.REFRESH_TYPE_IMMEDIATE) {
+                        target.enqueueIncrementalRefresh(tableToken);
+                    }
+                    return;
+                }
+                // Print a warning, but let the mat view load in invalid state.
+                LOG.info().$("base table for materialized view does not exist [table=").$safe(viewDefinition.getBaseTableName())
+                        .$(", view=").$(tableToken)
+                        .I$();
+                if (!state.isInvalid()) {
+                    target.enqueueInvalidate(tableToken, "base table does not exist");
+                }
+                return;
+            }
+
+            if (!baseTableToken.isWal()) {
+                if (hasPendingDefinition || isBaseTableMismatch) {
+                    if (!state.isInvalid() && viewDefinition.getRefreshType() == MatViewDefinition.REFRESH_TYPE_IMMEDIATE) {
+                        target.enqueueIncrementalRefresh(tableToken);
+                    }
+                    return;
+                }
+                // Print a warning, but let the mat view load in invalid state.
+                LOG.info().$("base table for materialized view is not WAL table [table=").$safe(viewDefinition.getBaseTableName())
+                        .$(", view=").$(tableToken)
+                        .I$();
+                if (!state.isInvalid()) {
+                    target.enqueueInvalidate(tableToken, "base table is not WAL table");
+                }
+                return;
+            }
+
+            if (readStateFailure != null) {
+                logMatViewLoadFailure(tableToken, readStateFailure);
+                return;
+            }
+
+            if (!isStateLoaded) {
                 LOG.info().$("could not find materialized view state, default values will be used [table=")
                         .$safe(viewDefinition.getBaseTableName())
                         .$(", view=").$(tableToken)
@@ -5588,17 +5649,30 @@ public class CairoEngine implements Closeable, WriterSource {
                 return;
             }
 
-            state.initFromReader(matViewStateReader);
             if (dependentViewGraph.isOnDependencyLoop(viewDefinition)) {
+                if (hasPendingDefinition) {
+                    if (!state.isInvalid() && viewDefinition.getRefreshType() == MatViewDefinition.REFRESH_TYPE_IMMEDIATE) {
+                        target.enqueueIncrementalRefresh(tableToken);
+                    }
+                    return;
+                }
                 // No refresh can follow a loop; RESUME and REFRESH ... FULL refuse the view until ALTER
                 // MATERIALIZED VIEW ... WITH BASE moves it off the loop.
                 LOG.info().$("materialized view is on a dependency loop [view=").$(tableToken)
                         .$(", baseTable=").$safe(viewDefinition.getBaseTableName())
                         .I$();
-                target.enqueueInvalidate(tableToken, "circular dependency");
+                if (!state.isInvalid()) {
+                    target.enqueueInvalidate(tableToken, "circular dependency");
+                }
                 return;
             }
             if (state.isInvalid()) {
+                return;
+            }
+            if (hasPendingDefinition || isBaseTableMismatch) {
+                if (viewDefinition.getRefreshType() == MatViewDefinition.REFRESH_TYPE_IMMEDIATE) {
+                    target.enqueueIncrementalRefresh(tableToken);
+                }
                 return;
             }
             long baseTableLastTxn = getTableSequencerAPI().lastTxn(baseTableToken);
@@ -5701,6 +5775,7 @@ public class CairoEngine implements Closeable, WriterSource {
                     final long lastTxn = tableSequencerAPI.lastTxn(viewToken);
                     if (lastTxn > -1) {
                         state.recordPendingRefreshWalSeqTxn(lastTxn);
+                        state.recordPendingPromoteDefinitionSeqTxn(lastTxn);
                     }
                     return;
                 }
@@ -5734,6 +5809,7 @@ public class CairoEngine implements Closeable, WriterSource {
             long candidateMaxBucketEnd = Long.MIN_VALUE;
             long newestBackfillSeqTxn = -1;
             long pendingRefreshWalSeqTxn = -1;
+            long pendingPromoteDefinitionSeqTxn = -1;
             boolean hasPendingDefinition = false;
             try (TransactionLogCursor cursor = tableSequencerAPI.getCursor(viewToken, appliedSeqTxn)) {
                 for (long seqTxn = Math.min(lastTxn, cursor.getMaxTxn()); seqTxn > appliedSeqTxn; seqTxn--) {
@@ -5853,8 +5929,10 @@ public class CairoEngine implements Closeable, WriterSource {
                             }
                         } else {
                             // Promote records no pendingDefinitionSeqTxn (Window P2 apply would never clear it).
-                            // Record pendingRefreshWalSeqTxn instead so refreshes defer until the definition applies
-                            // and reconcilePendingRefreshWal() syncs state.viewDefinition even across Window P2.
+                            // Record pendingPromoteDefinitionSeqTxn (checked via isMatViewWalApplied) so post-promote
+                            // REFRESH ... RANGE and view ALTERs wait or refuse until WAL apply passes this event, and
+                            // pendingRefreshWalSeqTxn so FULL/INCREMENTAL/PERIOD/IMMEDIATE refreshes defer and reconcile.
+                            pendingPromoteDefinitionSeqTxn = Math.max(pendingPromoteDefinitionSeqTxn, seqTxn);
                             final long barrier = isWallClockEnabled
                                     ? seqTxn
                                     : Math.max(seqTxn, Math.max(newestBackfillSeqTxn, unreadSeqTxn));
@@ -5876,6 +5954,9 @@ public class CairoEngine implements Closeable, WriterSource {
                     }
                     if (pendingRefreshWalSeqTxn > -1) {
                         state.recordPendingRefreshWalSeqTxn(pendingRefreshWalSeqTxn);
+                    }
+                    if (pendingPromoteDefinitionSeqTxn > -1) {
+                        state.recordPendingPromoteDefinitionSeqTxn(pendingPromoteDefinitionSeqTxn);
                     }
                 }
             } finally {

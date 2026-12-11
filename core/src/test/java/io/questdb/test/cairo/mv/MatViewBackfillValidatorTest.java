@@ -27,6 +27,7 @@ package io.questdb.test.cairo.mv;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TimestampDriver;
@@ -42,6 +43,7 @@ import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.groupby.TimestampSampler;
+import io.questdb.griffin.engine.groupby.TimestampSamplerFactory;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.LongList;
@@ -478,6 +480,122 @@ public class MatViewBackfillValidatorTest extends AbstractCairoTest {
         Assert.assertEquals(Long.MAX_VALUE, MatViewBackfillValidator.safeBackfillAnchor(driver, Long.MAX_VALUE - driver.fromHours(1), 2));
         // a year on from 294247-01-05 lies past the largest timestamp, in months as well
         Assert.assertEquals(Long.MAX_VALUE, MatViewBackfillValidator.safeBackfillAnchor(driver, Long.MAX_VALUE - driver.fromHours(5 * 24), -12));
+    }
+
+    @Test
+    public void testLargeRefreshLimitDoesNotOverflowOrWrapBoundary() throws Exception {
+        final TimestampDriver nanos = NanosTimestampDriver.INSTANCE;
+        final TimestampDriver micros = MicrosTimestampDriver.INSTANCE;
+        final long nanosAnchor = nanos.parseFloorLiteral("2024-09-10T12:00:00.000000000Z");
+        final long microsAnchor = micros.parseFloorLiteral("2024-09-10T12:00:00.000000Z");
+
+        // Hours overflow & 2^64 positive wrap on TIMESTAMP_NS (5_124_096 hours = 213_504 days wraps mod 2^64 to +25m26s)
+        Assert.assertEquals(Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(nanos, nanosAnchor, 4_000_000));
+        Assert.assertEquals(Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(nanos, nanosAnchor, 5_124_096));
+        Assert.assertEquals(Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(nanos, nanosAnchor, Integer.MAX_VALUE));
+        Assert.assertEquals(Long.MAX_VALUE, MatViewBackfillValidator.safeBackfillAnchor(nanos, nanosAnchor, 4_000_000));
+        Assert.assertEquals(Long.MAX_VALUE, MatViewBackfillValidator.safeBackfillAnchor(nanos, nanosAnchor, 5_124_096));
+        Assert.assertEquals(Long.MAX_VALUE, MatViewBackfillValidator.safeBackfillAnchor(nanos, nanosAnchor, Integer.MAX_VALUE));
+
+        // Months underflow & 2^64 positive wrap (400 years and 600 years on nanos; 300k and 600k years on micros)
+        Assert.assertEquals(Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(nanos, nanosAnchor, -400 * 12));
+        Assert.assertEquals(Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(nanos, nanosAnchor, -600 * 12));
+        Assert.assertEquals(Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(nanos, nanosAnchor, Integer.MIN_VALUE));
+        Assert.assertEquals(Long.MAX_VALUE, MatViewBackfillValidator.safeBackfillAnchor(nanos, nanosAnchor, -400 * 12));
+        Assert.assertEquals(Long.MAX_VALUE, MatViewBackfillValidator.safeBackfillAnchor(nanos, nanosAnchor, -600 * 12));
+        Assert.assertEquals(Long.MAX_VALUE, MatViewBackfillValidator.safeBackfillAnchor(nanos, nanosAnchor, Integer.MIN_VALUE));
+        Assert.assertEquals(Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(micros, microsAnchor, -300_000 * 12));
+        Assert.assertEquals(Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(micros, microsAnchor, -600_000 * 12));
+        Assert.assertEquals(Long.MAX_VALUE, MatViewBackfillValidator.safeBackfillAnchor(micros, microsAnchor, -300_000 * 12));
+        Assert.assertEquals(Long.MAX_VALUE, MatViewBackfillValidator.safeBackfillAnchor(micros, microsAnchor, -600_000 * 12));
+
+        // Saturation / edge anchors
+        Assert.assertEquals(Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(nanos, Long.MIN_VALUE, 1));
+        Assert.assertEquals(Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(nanos, Long.MIN_VALUE + nanos.fromHours(1), 2));
+        Assert.assertEquals(Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(nanos, nanos.parseFloorLiteral("1678-06-01T00:00:00.000000000Z"), -12));
+        Assert.assertEquals(Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(nanos, nanos.parseFloorLiteral("1678-09-01T00:00:00.000000000Z"), -12));
+        Assert.assertEquals(nanosAnchor, MatViewBackfillValidator.boundaryFromAnchor(nanos, nanosAnchor, 0));
+        Assert.assertEquals(Long.MAX_VALUE, MatViewBackfillValidator.safeBackfillAnchor(nanos, Long.MAX_VALUE, 1));
+        Assert.assertEquals(Long.MAX_VALUE, MatViewBackfillValidator.safeBackfillAnchor(nanos, nanos.parseFloorLiteral("2262-01-01T00:00:00.000000000Z"), -12));
+        Assert.assertEquals(Long.MAX_VALUE, MatViewBackfillValidator.safeBackfillAnchor(nanos, nanos.parseFloorLiteral("2261-05-01T00:00:00.000000000Z"), -12));
+        Assert.assertEquals(nanosAnchor, MatViewBackfillValidator.safeBackfillAnchor(nanos, nanosAnchor, 0));
+
+        // safeRoundBoundary never wraps Long.MIN_VALUE or Long.MIN_VALUE + 1 to year 2262/294247 and never returns LONG_NULL
+        final TimestampSampler nanosHour = TimestampSamplerFactory.getInstance(nanos, 1, 'h', 0);
+        final TimestampSampler microsHour = TimestampSamplerFactory.getInstance(micros, 1, 'h', 0);
+        Assert.assertEquals(Long.MIN_VALUE + 1, MatViewBackfillValidator.safeRoundBoundary(nanosHour, Long.MIN_VALUE));
+        Assert.assertEquals(Long.MIN_VALUE + 1, MatViewBackfillValidator.safeRoundBoundary(nanosHour, Long.MIN_VALUE + 1));
+        Assert.assertEquals(Long.MIN_VALUE + 1, MatViewBackfillValidator.safeRoundBoundary(nanosHour, Long.MIN_VALUE + 1000));
+        Assert.assertEquals(Long.MIN_VALUE + 1, MatViewBackfillValidator.safeRoundBoundary(microsHour, Long.MIN_VALUE));
+        Assert.assertEquals(Long.MIN_VALUE + 1, MatViewBackfillValidator.safeRoundBoundary(microsHour, Long.MIN_VALUE + 1));
+        Assert.assertEquals(Long.MIN_VALUE + 1, MatViewBackfillValidator.safeRoundBoundary(microsHour, Long.MIN_VALUE + 1000));
+
+        // End-to-end SQL: TIMESTAMP_NS with 4_000_000 HOURS, 5_124_096 HOURS, and 400 YEARS on Jan 1,
+        // and TIMESTAMP with 300_000 YEARS on Jan 1. None may accept managed-zone backfill or freeze live refreshes.
+        assertMemoryLeak(() -> {
+            currentMicros = parseFloorPartialTimestamp("2024-01-01T12:30:00.000000Z");
+            execute("CREATE TABLE base_ns (sym SYMBOL, price DOUBLE, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base_ns VALUES ('a', 1.0, '2024-01-01T12:00:00.000000000Z')");
+            execute("CREATE MATERIALIZED VIEW mv_ns REFRESH MANUAL DEFERRED AS (SELECT sym, last(price) AS price, ts FROM base_ns SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+
+            for (String limit : new String[]{"4000000 HOURS", "5124096 HOURS", "400 YEARS"}) {
+                execute("ALTER MATERIALIZED VIEW mv_ns SET REFRESH LIMIT " + limit);
+                drainWalAndMatViewQueues();
+
+                // Backfill 1 hour old must be refused (never wrapped to year 2262 or now - 30m)
+                try {
+                    execute("INSERT INTO mv_ns VALUES ('b', 99.0, '2024-01-01T10:00:00.000000000Z')");
+                    Assert.fail("expected managedZoneRefusal for limit " + limit);
+                } catch (CairoException e) {
+                    Assert.assertTrue("limit=" + limit + ": " + e.getFlyweightMessage(), e.isManagedZoneRefusal());
+                }
+
+                // 1st refresh and subsequent live base insert + incremental refresh must both materialize
+                execute("REFRESH MATERIALIZED VIEW mv_ns INCREMENTAL");
+                drainWalAndMatViewQueues();
+                final MatViewState nsState = engine.getMatViewStateStore().getViewState(engine.verifyTableName("mv_ns"));
+                Assert.assertEquals("limit=" + limit, Long.MIN_VALUE + 1, nsState.getLastRefreshFrozenBoundaryFloor());
+            }
+
+            execute("INSERT INTO base_ns VALUES ('a', 2.0, '2024-01-01T13:00:00.000000000Z')");
+            drainWalQueue();
+            execute("REFRESH MATERIALIZED VIEW mv_ns INCREMENTAL");
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT sym, price, ts FROM mv_ns ORDER BY ts").timestamp("ts").noLeakCheck().expectSize().returns("""
+                    sym\tprice\tts
+                    a\t1.0\t2024-01-01T12:00:00.000000000Z
+                    a\t2.0\t2024-01-01T13:00:00.000000000Z
+                    """);
+
+            // TIMESTAMP (micros) with 300_000 YEARS on Jan 1
+            execute("CREATE TABLE base_us (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base_us VALUES ('a', 1.0, '2024-01-01T12:00:00.000000Z')");
+            execute("CREATE MATERIALIZED VIEW mv_us REFRESH MANUAL DEFERRED AS (SELECT sym, last(price) AS price, ts FROM base_us SAMPLE BY 1h) PARTITION BY DAY");
+            execute("ALTER MATERIALIZED VIEW mv_us SET REFRESH LIMIT 300000 YEARS");
+            drainWalAndMatViewQueues();
+            try {
+                execute("INSERT INTO mv_us VALUES ('b', 99.0, '2024-01-01T10:00:00.000000Z')");
+                Assert.fail("expected managedZoneRefusal for 300000 YEARS");
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isManagedZoneRefusal());
+            }
+            execute("REFRESH MATERIALIZED VIEW mv_us INCREMENTAL");
+            drainWalAndMatViewQueues();
+            Assert.assertEquals(
+                    Long.MIN_VALUE + 1,
+                    engine.getMatViewStateStore().getViewState(engine.verifyTableName("mv_us")).getLastRefreshFrozenBoundaryFloor()
+            );
+            execute("INSERT INTO base_us VALUES ('a', 3.0, '2024-01-01T13:00:00.000000Z')");
+            drainWalQueue();
+            execute("REFRESH MATERIALIZED VIEW mv_us INCREMENTAL");
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT sym, price, ts FROM mv_us ORDER BY ts").timestamp("ts").noLeakCheck().expectSize().returns("""
+                    sym\tprice\tts
+                    a\t1.0\t2024-01-01T12:00:00.000000Z
+                    a\t3.0\t2024-01-01T13:00:00.000000Z
+                    """);
+        });
     }
 
     @Test

@@ -67,6 +67,7 @@ import io.questdb.mp.continuation.FiberTask;
 import io.questdb.mp.continuation.LaunchResult;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.Chars;
+import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.MemoryTracker;
@@ -152,6 +153,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     // Scratch list for the timestamps of the rows that the view's unapplied WAL transactions write, used by the
     // partition clip's gap check, see mergeGapsWithoutViewRows().
     private final LongList unappliedViewRowIntervals = new LongList();
+    // Single-element active column list so mergeGapsWithoutViewRows() opens only the view's timestamp column.
+    private final IntList viewTimestampColumnIndex = new IntList(1);
     // Parses a view's SQL for its bare select-list names, see publishBareNameSwitchAboveRefreshPosition(). Allocated on
     // first use.
     private SqlExecutionContextImpl bareNameParseContext;
@@ -1921,7 +1924,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 // stays as a fail-safe for builds without assertions
                 assert publishSampler != null;
                 if (publishSampler != null) {
-                    refreshContext.pendingFrozenBoundaryFloor = publishSampler.round(rawBoundary);
+                    refreshContext.pendingFrozenBoundaryFloor = MatViewBackfillValidator.safeRoundBoundary(publishSampler, rawBoundary);
                     refreshContext.pendingFrozenBoundaryLimitHoursOrMonths = refreshLimitHoursOrMonths;
                     // A refresh that can replace a bucket publishes the staged floor as the running
                     // refresh floor, which the backfill validator caps at until the unlock, and only
@@ -3748,6 +3751,9 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     // Whether the view's reader holds a row with a timestamp in [lo, hi], which is empty when hi < lo. A Parquet
     // partition that the range reaches counts as holding one, since the check reads only mapped native timestamps.
     private boolean hasViewRows(@NotNull TableReader viewReader, long lo, long hi) {
+        if (hi < lo) {
+            return false;
+        }
         final int timestampIndex = viewReader.getMetadata().getTimestampIndex();
         final int partitionCount = viewReader.getPartitionCount();
         // The partition that holds lo, or the first one when lo lies before it, then each partition, or part of a
@@ -3966,47 +3972,56 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                     w += 2;
                 }
                 boolean isMerged = false;
-                if (isMergeAllowed && w < workingSize && workingIntervals.getQuick(w) < gapLo) {
-                    try {
-                        if (viewReader == null) {
-                            viewReader = engine.getReader(viewToken);
-                            final long appliedSeqTxn = viewReader.getSeqTxn();
-                            if (appliedSeqTxn < viewSeqTxn) {
-                                // the rows of the view transactions the reader lacks, sorted and disjoint
-                                isMergeAllowed = txnRangeLoader.loadRowIntervals(
-                                        engine,
-                                        Path.PATH.get(),
-                                        viewToken,
-                                        unappliedViewRowIntervals,
-                                        appliedSeqTxn,
-                                        viewSeqTxn
-                                );
-                                if (!isMergeAllowed) {
-                                    LOG.info().$("materialized view WAL holds an unapplied transaction of a type this refresh cannot read rows of, refresh commits each base partition gap separately [view=").$(viewToken)
-                                            .$(", appliedSeqTxn=").$(appliedSeqTxn)
-                                            .$(", viewSeqTxn=").$(viewSeqTxn)
-                                            .I$();
+                if (w < workingSize && workingIntervals.getQuick(w) < gapLo) {
+                    // The partition after the gap starts at or before maxTs, which the iterator's setup covers.
+                    final long checkHi = bucketIterator.bucketFloor(gapHi + 1) - 1;
+                    if (checkHi < gapLo) {
+                        // The buckets before and after the gap meet inside the gap, so the split around
+                        // the gap already replaces every timestamp in it; merge without opening the view.
+                        isMerged = true;
+                    } else if (isMergeAllowed) {
+                        try {
+                            if (viewReader == null) {
+                                viewReader = engine.getReader(viewToken);
+                                viewTimestampColumnIndex.clear();
+                                viewTimestampColumnIndex.add(viewReader.getMetadata().getTimestampIndex());
+                                viewReader.setActiveColumns(viewTimestampColumnIndex);
+                                final long appliedSeqTxn = viewReader.getSeqTxn();
+                                if (appliedSeqTxn < viewSeqTxn) {
+                                    // the rows of the view transactions the reader lacks, sorted and disjoint
+                                    isMergeAllowed = txnRangeLoader.loadRowIntervals(
+                                            engine,
+                                            Path.PATH.get(),
+                                            viewToken,
+                                            unappliedViewRowIntervals,
+                                            appliedSeqTxn,
+                                            viewSeqTxn
+                                    );
+                                    if (!isMergeAllowed) {
+                                        LOG.info().$("materialized view WAL holds an unapplied transaction of a type this refresh cannot read rows of, refresh commits each base partition gap separately [view=").$(viewToken)
+                                                .$(", appliedSeqTxn=").$(appliedSeqTxn)
+                                                .$(", viewSeqTxn=").$(viewSeqTxn)
+                                                .I$();
+                                    }
                                 }
                             }
-                        }
-                        if (isMergeAllowed) {
-                            // The partition after the gap starts at or before maxTs, which the iterator's setup covers.
-                            final long checkHi = bucketIterator.bucketFloor(gapHi + 1) - 1;
-                            // The gaps come in ascending order, so an unapplied row interval that ends before this
-                            // gap ends before every later one too.
-                            while (u < unappliedViewRowIntervals.size() && unappliedViewRowIntervals.getQuick(u + 1) < gapLo) {
-                                u += 2;
+                            if (isMergeAllowed) {
+                                // The gaps come in ascending order, so an unapplied row interval that ends before this
+                                // gap ends before every later one too.
+                                while (u < unappliedViewRowIntervals.size() && unappliedViewRowIntervals.getQuick(u + 1) < gapLo) {
+                                    u += 2;
+                                }
+                                final boolean hasUnappliedRows = u < unappliedViewRowIntervals.size()
+                                        && unappliedViewRowIntervals.getQuick(u) <= checkHi;
+                                isMerged = !hasUnappliedRows && !hasViewRows(viewReader, gapLo, checkHi);
                             }
-                            final boolean hasUnappliedRows = u < unappliedViewRowIntervals.size()
-                                    && unappliedViewRowIntervals.getQuick(u) <= checkHi;
-                            isMerged = !hasUnappliedRows && !hasViewRows(viewReader, gapLo, checkHi);
+                        } catch (CairoException e) {
+                            LOG.info().$("could not read materialized view rows or WAL events, refresh commits each base partition gap separately [view=").$(viewToken)
+                                    .$(", msg=").$safe(e.getFlyweightMessage())
+                                    .$(", errno=").$(e.getErrno())
+                                    .I$();
+                            isMergeAllowed = false;
                         }
-                    } catch (CairoException e) {
-                        LOG.info().$("could not read materialized view rows or WAL events, refresh commits each base partition gap separately [view=").$(viewToken)
-                                .$(", msg=").$safe(e.getFlyweightMessage())
-                                .$(", errno=").$(e.getErrno())
-                                .I$();
-                        isMergeAllowed = false;
                     }
                 }
                 if (isMerged) {
@@ -4260,14 +4275,24 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         }
     }
 
+    private boolean isDefinitionPendingForRange(TableToken viewToken, MatViewState viewState) {
+        if (viewState.isDefinitionPending()) {
+            return true;
+        }
+        final long pendingPromoteSeqTxn = viewState.getPendingPromoteDefinitionSeqTxn();
+        if (pendingPromoteSeqTxn < 0) {
+            return false;
+        }
+        if (engine.isMatViewWalApplied(viewToken, viewState, pendingPromoteSeqTxn)) {
+            syncViewDefinition(viewToken, viewState);
+            viewState.clearPendingPromoteDefinitionSeqTxn(pendingPromoteSeqTxn);
+            return false;
+        }
+        return true;
+    }
+
     private boolean isRefreshWalBarrierReached(TableToken viewToken, MatViewState viewState, long pendingSeqTxn) {
-        if (viewState.getWalAppliedSeqTxn() >= pendingSeqTxn) {
-            return true;
-        }
-        if (engine.getTableSequencerAPI().getTxnTracker(viewToken).getWriterTxn() >= pendingSeqTxn) {
-            return true;
-        }
-        return engine.readMatViewAppliedSeqTxn(viewToken) >= pendingSeqTxn;
+        return engine.isMatViewWalApplied(viewToken, viewState, pendingSeqTxn);
     }
 
     private boolean reconcilePendingRefreshWal(TableToken viewToken, MatViewState viewState, long pendingSeqTxn) {
@@ -4276,11 +4301,12 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         path.of(configuration.getDbRoot()).concat(viewToken).concat(MatViewState.MAT_VIEW_STATE_FILE_NAME);
         if (configuration.getFilesFacade().exists(path.$())) {
             try (BlockFileReader blockReader = new BlockFileReader(configuration)) {
-                blockReader.of(path.$());
-                final MatViewStateReader stateReader = new MatViewStateReader();
-                stateReader.ofFrozenZoneOverlay(blockReader);
-                viewState.advanceBackfillFrontier(stateReader.getBackfillFrontier());
-                viewState.advanceBackfillBucketEnd(stateReader.getBackfillBucketEnd());
+                if (blockReader.ofCommitted(path.$())) {
+                    final MatViewStateReader stateReader = new MatViewStateReader();
+                    stateReader.ofFrozenZoneOverlay(blockReader);
+                    viewState.advanceBackfillFrontier(stateReader.getBackfillFrontier());
+                    viewState.advanceBackfillBucketEnd(stateReader.getBackfillBucketEnd());
+                }
             } catch (CairoException e) {
                 LOG.error().$("could not read materialized view state to reconcile pending WAL barrier, will retry [view=").$(viewToken)
                         .$(", pendingSeqTxn=").$(pendingSeqTxn)
@@ -4291,6 +4317,10 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             }
         }
         viewState.clearPendingRefreshWalSeqTxn(pendingSeqTxn);
+        final long pendingPromoteDef = viewState.getPendingPromoteDefinitionSeqTxn();
+        if (pendingPromoteDef >= 0 && pendingSeqTxn >= pendingPromoteDef) {
+            viewState.clearPendingPromoteDefinitionSeqTxn(pendingPromoteDef);
+        }
         return true;
     }
 
@@ -4395,6 +4425,12 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         viewDefinition = syncViewDefinition(viewToken, viewState);
 
         final long prevRefreshStartTimestamp = viewState.getLastRefreshStartTimestampUs();
+        if (!periodRefresh && isDefinitionPendingForRange(viewToken, viewState)) {
+            rangeRefreshFailState(viewState, prevRefreshStartTimestamp, PENDING_DEFINITION_RANGE_ERROR);
+            finalizeAndUnlock(viewToken, viewState, false);
+            return false;
+        }
+        viewDefinition = syncViewDefinition(viewToken, viewState);
         try (WalWriter walWriter = engine.getWalWriter(viewToken)) {
             runHoldingLockSeamForTesting();
 
@@ -4438,7 +4474,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                         logDefinitionWait(viewToken, viewState, "period");
                         return false;
                     }
-                } else if (viewState.isDefinitionPending()) {
+                } else if (isDefinitionPendingForRange(viewToken, viewState)) {
                     rangeRefreshFailState(viewState, prevRefreshStartTimestamp, PENDING_DEFINITION_RANGE_ERROR);
                     return false;
                 }
