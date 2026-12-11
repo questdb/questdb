@@ -26,6 +26,7 @@ package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoError;
+import io.questdb.cairo.TableUtils;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.LongHashSet;
@@ -205,9 +206,11 @@ public class CreateTableAsSelectTest extends AbstractCairoTest {
     @Test
     public void testCreateAsSelectColumnNameFitsMaxFileNameLength() throws Exception {
         // Each column of the table is a file named after it, so CREATE TABLE AS SELECT takes the column name limit of
-        // CREATE TABLE, cairo.max.file.name.length, while a view, which stores no column files, keeps 255 characters.
+        // CREATE TABLE, cairo.max.file.name.length, while a view, which stores no column files, keeps
+        // TableUtils.MAX_SELECT_COLUMN_NAME_LENGTH characters.
         assertMemoryLeak(() -> {
-            for (int length : new int[]{128, 254, 255}) {
+            final int maxViewLen = TableUtils.MAX_SELECT_COLUMN_NAME_LENGTH;
+            for (int length : new int[]{128, maxViewLen - 1, maxViewLen}) {
                 final String name = "c".repeat(length);
                 final String sql = "CREATE TABLE dest AS (SELECT x, x " + name + " FROM long_sequence(1))";
                 assertExceptionNoLeakCheck(
@@ -217,7 +220,7 @@ public class CreateTableAsSelectTest extends AbstractCairoTest {
                 );
                 Assert.assertNull(sql, engine.getTableTokenIfExists("dest"));
             }
-            final String viewColumn = "v".repeat(255);
+            final String viewColumn = "v".repeat(maxViewLen);
             execute("CREATE VIEW long_names AS (SELECT x " + viewColumn + " FROM long_sequence(1))");
             assertQuery("SELECT * FROM long_names")
                     .noLeakCheck()
@@ -250,7 +253,7 @@ public class CreateTableAsSelectTest extends AbstractCairoTest {
             final String tooLong = "c".repeat(128);
             final String maxLen = "m".repeat(127);
 
-            // A view allows names up to 255 characters because it creates no column files on disk.
+            // A view allows names up to TableUtils.MAX_SELECT_COLUMN_NAME_LENGTH characters because it creates no column files on disk.
             execute("CREATE VIEW v_too_long AS (SELECT ts, v " + tooLong + " FROM base)");
             execute("CREATE VIEW v_max_len AS (SELECT ts, v " + maxLen + " FROM base)");
             drainWalAndViewQueues();

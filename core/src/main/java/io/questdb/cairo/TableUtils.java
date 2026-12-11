@@ -138,9 +138,10 @@ public final class TableUtils {
     // 255 (POSIX/NTFS per-component NAME_MAX) minus 22 bytes for ".d.<Long.MAX_VALUE>" and "~<Integer.MAX_VALUE>.lock".
     public static final int MAX_SAFE_FILE_NAME_LENGTH = 233;
     // The longest column name CREATE VIEW and ALTER VIEW accept from their SELECT. Logical views
-    // store no column files on disk; table-backed statements (CREATE TABLE AS SELECT, materialized
+    // store no column files on disk, while TableUtils.isValidColumnName caps every column name at
+    // MAX_SAFE_FILE_NAME_LENGTH; table-backed statements (CREATE TABLE AS SELECT, materialized
     // views, live views and export temp tables) enforce CairoConfiguration#getMaxFileNameLength().
-    public static final int MAX_SELECT_COLUMN_NAME_LENGTH = 255;
+    public static final int MAX_SELECT_COLUMN_NAME_LENGTH = MAX_SAFE_FILE_NAME_LENGTH;
     public static final int MAX_SYMBOL_NULL_SCAN_ROWS = 1 << 20;
     // Largest data file of a var-size column (STRING, BINARY, VARCHAR, arrays) that readers accept
     public static final long MAX_VAR_COLUMN_DATA_SIZE = 32 * Numbers.SIZE_1TB;

@@ -26,6 +26,7 @@ package io.questdb.test.cairo.view;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.griffin.SqlCompilerImpl;
@@ -281,11 +282,13 @@ public class AlterViewTest extends AbstractViewTest {
 
     @Test
     public void testViewColumnNameLengthLimitIsTheSameForEveryViewStatement() throws Exception {
-        // A view keeps a column name of up to 255 characters, the limit of CREATE TABLE AS SELECT, whichever statement
-        // records it, and every view statement rejects a longer one at the position of its column.
+        // A view keeps a column name of up to MAX_SELECT_COLUMN_NAME_LENGTH characters, the safe column name limit of
+        // TableUtils.isValidColumnName, whichever statement records it, and every view statement rejects a longer one
+        // at the position of its column.
         assertMemoryLeak(() -> {
             createTableWithRows("x");
-            for (int length : new int[]{128, 255}) {
+            final int maxLen = TableUtils.MAX_SELECT_COLUMN_NAME_LENGTH;
+            for (int length : new int[]{128, maxLen}) {
                 final String name = "c".repeat(length);
                 final String viewSql = "SELECT a " + name + " FROM x";
                 execute("CREATE VIEW v AS (" + viewSql + ")");
@@ -300,7 +303,7 @@ public class AlterViewTest extends AbstractViewTest {
                 execute("DROP VIEW v");
                 drainWalAndViewQueues();
             }
-            final String name = "c".repeat(256);
+            final String name = "c".repeat(maxLen + 1);
             final String viewSql = "SELECT a, a " + name + " FROM x";
             final String message = "invalid column name [name=" + name + ", position=1]";
             final String createSql = "CREATE VIEW v AS (" + viewSql + ")";
@@ -321,7 +324,7 @@ public class AlterViewTest extends AbstractViewTest {
         // more for the definition the view keeps, and that compile accepts every column name the first one accepts.
         assertMemoryLeak(() -> {
             createTableWithRows("x");
-            final String name = "c".repeat(255);
+            final String name = "c".repeat(TableUtils.MAX_SELECT_COLUMN_NAME_LENGTH);
             final AtomicBoolean isPublished = new AtomicBoolean();
             final AllowAllSecurityContext securityContext = new AllowAllSecurityContext() {
                 @Override
