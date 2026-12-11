@@ -623,6 +623,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     // there are none, and when parallel filters are disabled.
     private ObjList<IQueryModel> rowIdScanFilterModels;
     private int whereClauseParserDepth;
+    // Positive while compilePerWorkerInnerProjectionFunctions() or compileWorkerFiltersConditionally()
+    // compiles per-worker clones of thread-unsafe functions or filters. Each clone takes sub-query
+    // state from the owner via Function.offerStateTo(), so any vectorized GROUP BY inside it never
+    // runs and starts with ROSTI_MINIMIZED_SIZE slots instead of cairo.sql.groupby.map.capacity.
+    private int workerCopyDepth;
     @Nullable
     private UnionSymbolProjectionTestHook unionSymbolProjectionTestHook;
 
@@ -802,6 +807,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         rowIdOrderByTopFilterModel = null;
         rowIdScanFilterModels = null;
         whereClauseParserDepth = 0;
+        workerCopyDepth = 0;
         symbolEstimator.clear();
         intListPool.clear();
         // `prefixes` holds the within(...) filter extracted for one query, and the extraction runs only
@@ -2305,7 +2311,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         if (viewExpr == null) {
             return false;
         }
-        // SqlParser.compileViewQuery() stamps the name of every view it expands, and only it names a view of a model
+        // SqlParser.compileViewQuery() stamps the name of every view it expands, and only it creates the name of a view
+        // a model reads through, which SqlOptimiser.optimiseExpressionModels() hands to the sub-queries the view writes
         assert viewExpr.tableFunctionView != null;
         return viewExpr.tableFunctionView.isReadOverridden();
     }
@@ -3098,6 +3105,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         // only when its flag occurs; with no shared workers both views stay empty.
         final ObjList<ObjList<GroupByFunction>> perWorkerGroupByFunctions = groupByFunctionCount > 0 ? new ObjList<>(workerCount) : null;
         final ObjList<ObjList<Function>> perWorkerKeyFunctions = keyFunctionCount > 0 ? new ObjList<>(workerCount) : null;
+        workerCopyDepth++;
         try {
             for (int i = 0; i < workerCount; i++) {
                 PerWorkerFunctionList<GroupByFunction> workerGroupByFunctions = null;
@@ -3155,6 +3163,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 }
             }
             throw th;
+        } finally {
+            workerCopyDepth--;
         }
         return new WorkerFunctionLists(perWorkerGroupByFunctions, perWorkerKeyFunctions);
     }
@@ -3232,6 +3242,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         if (filter != null && !filter.isThreadSafe() && sharedQueryWorkerCount > 0) {
             assert filterExpr != null;
             ObjList<Function> workerFilters = new ObjList<>();
+            workerCopyDepth++;
             try {
                 for (int i = 0; i < sharedQueryWorkerCount; i++) {
                     restoreWhereClause(filterExpr); // restore original filters in node query models
@@ -3242,6 +3253,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             } catch (Throwable th) {
                 Misc.freeObjList(workerFilters);
                 throw th;
+            } finally {
+                workerCopyDepth--;
             }
             return workerFilters;
         }
@@ -8982,6 +8995,23 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
     }
 
+    // Generates the sub-query of an IN list whose values a scan looks up in the index of its key column. The scan
+    // takes only the values of its first column, so the sub-query requires no timestamp of its source, whatever the
+    // query around the scan requires, as FunctionParser.createCursorFunction() generates the sub-query of an IN that
+    // a filter evaluates. A scan of the timestamp would read a column the sub-query does not name, which a view the
+    // sub-query reads through does not lend, see SqlUtil.collectTableColumnReads().
+    private RecordCursorFactory generateKeySubQuery(
+            IntrinsicModel intrinsicModel,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        executionContext.pushTimestampRequiredFlag(false);
+        try {
+            return generate(intrinsicModel.keySubQuery, executionContext);
+        } finally {
+            executionContext.popTimestampRequiredFlag();
+        }
+    }
+
     @NotNull
     private RecordCursorFactory generateLatestBy(RecordCursorFactory factory, IQueryModel model) throws SqlException {
         final ObjList<ExpressionNode> latestBy = model.getLatestBy();
@@ -9171,7 +9201,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     RecordCursorFactory rcf = null;
                     final Record.CharSequenceFunction func;
                     try {
-                        rcf = generate(intrinsicModel.keySubQuery, executionContext);
+                        rcf = generateKeySubQuery(intrinsicModel, executionContext);
                         func = validateSubQueryColumnAndGetGetter(intrinsicModel, rcf.getMetadata());
                     } catch (Throwable th) {
                         Misc.free(rcf);
@@ -10275,6 +10305,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         if (recordCursorFactory.followedOrderByAdvice() && !isRowIdSortRequired) {
             return recordCursorFactory;
         }
+        // A limited sort factory takes over the LIMIT functions, and the code that builds it nulls
+        // these locals; every other plan leaves them unused, and the finally block frees them.
+        Function loFunc = null;
+        Function hiFunc = null;
         try {
             final LowerCaseCharSequenceIntHashMap orderByColumnNameToIndexMap = model.getOrderHash();
             final ObjList<CharSequence> orderByColumnNames = orderByColumnNameToIndexMap.keys();
@@ -10351,8 +10385,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     orderedMetadata = GenericRecordMetadata.copyOfSansTimestamp(metadata);
                     orderedMetadata.setTimestampIndex(orderedByTimestampIndex);
                 }
-                final Function loFunc = getLoFunction(model, executionContext);
-                final Function hiFunc = getHiFunction(model, executionContext);
+                loFunc = getLoFunction(model, executionContext);
+                hiFunc = getHiFunction(model, executionContext);
                 final boolean isEncodedSortSupported = configuration.isSqlOrderBySortEnabled()
                         && SortKeyEncoder.isSupported(metadata, listColumnFilterA);
 
@@ -10442,8 +10476,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         }
 
                         final int baseCursorTimestampIndex = preSortedByTs ? timestampIndex : -1;
+                        final RecordCursorFactory limitedSort;
                         if (isEncodedSortSupported) {
-                            return new EncodedSortLimitedLightRecordCursorFactory(
+                            limitedSort = new EncodedSortLimitedLightRecordCursorFactory(
                                     configuration,
                                     orderedMetadata,
                                     recordCursorFactory,
@@ -10455,18 +10490,22 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     null,
                                     configuration.getSqlSortValueMaxBytes()
                             );
+                        } else {
+                            limitedSort = new LimitedSizeSortedLightRecordCursorFactory(
+                                    configuration,
+                                    orderedMetadata,
+                                    recordCursorFactory,
+                                    recordComparatorCompiler.newInstance(metadata, listColumnFilterA),
+                                    loFunc,
+                                    hiFunc,
+                                    getLimitPosition(model),
+                                    listColumnFilterA.copy(),
+                                    baseCursorTimestampIndex
+                            );
                         }
-                        return new LimitedSizeSortedLightRecordCursorFactory(
-                                configuration,
-                                orderedMetadata,
-                                recordCursorFactory,
-                                recordComparatorCompiler.newInstance(metadata, listColumnFilterA),
-                                loFunc,
-                                hiFunc,
-                                getLimitPosition(model),
-                                listColumnFilterA.copy(),
-                                baseCursorTimestampIndex
-                        );
+                        loFunc = null;
+                        hiFunc = null;
+                        return limitedSort;
                     } else {
                         if (isEncodedSortSupported) {
                             return new EncodedSortLightRecordCursorFactory(
@@ -10542,7 +10581,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 if (isEncodedSortSupported) {
                     if (canSortAndLimitBeOptimized(model, executionContext, loFunc, hiFunc)) {
                         // copies only the rows that can enter the LIMIT window
-                        return new EncodedSortLimitedLightRecordCursorFactory(
+                        final RecordCursorFactory limitedSort = new EncodedSortLimitedLightRecordCursorFactory(
                                 configuration,
                                 orderedMetadata,
                                 recordCursorFactory,
@@ -10556,6 +10595,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 RecordSinkFactory.getInstance(configuration, asm, orderedMetadata, entityColumnFilter),
                                 sortValueMaxBytes(recordCursorFactory)
                         );
+                        loFunc = null;
+                        hiFunc = null;
+                        return limitedSort;
                     }
                     return new EncodedSortRecordCursorFactory(
                             configuration,
@@ -10596,6 +10638,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             // ownership before throwing; Misc.free is null-safe.
             Misc.free(recordCursorFactory);
             throw e;
+        } finally {
+            Misc.free(loFunc);
+            Misc.free(hiFunc);
         }
     }
 
@@ -12296,6 +12341,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     factory,
                                     meta,
                                     arrayColumnTypes,
+                                    // Per-worker copy sub-query plans never execute; see workerCopyDepth.
+                                    workerCopyDepth > 0 ? GroupByRecordCursorFactory.ROSTI_MINIMIZED_SIZE : configuration.getGroupByMapCapacity(),
                                     executionContext.getSharedQueryWorkerCount(),
                                     tempVaf,
                                     tempKeyIndexesInBase.getQuick(0),
@@ -14659,7 +14706,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         final Record.CharSequenceFunction func;
                         Function filter;
                         try {
-                            rcf = generate(intrinsicModel.keySubQuery, executionContext);
+                            rcf = generateKeySubQuery(intrinsicModel, executionContext);
                             func = validateSubQueryColumnAndGetGetter(intrinsicModel, rcf.getMetadata());
                             filter = compileFilter(intrinsicModel, queryMeta, executionContext);
                         } catch (Throwable th) {

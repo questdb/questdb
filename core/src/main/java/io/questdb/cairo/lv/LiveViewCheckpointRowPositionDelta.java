@@ -36,7 +36,7 @@ package io.questdb.cairo.lv;
  *       entry.baseLvRowPosition + G.rowPositionDeltaIndex.prefixSum(entry.searchKey)
  * </pre>
  * A localized O3 repair writes replay-derived positions for the {@code K} repaired
- * boundaries in {@code [C, H)} directly on the timeline, then shifts every reused
+ * boundaries in {@code [R, H)} directly on the timeline, then shifts every reused
  * suffix root at or above {@code H} by the replacement's total output-row-count
  * change with a single <em>suffix range-add</em>. Rather than rewrite every later
  * leaf, the range-add is one point add into a difference array: {@code diff[H] +=

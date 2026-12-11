@@ -143,7 +143,7 @@ public final class LiveViewCheckpointCompaction {
                                 checkpointsDir, definitionTxn, historyEpoch, lifecycleIdentity, primaryOwner, memoryTracker, plan
                         );
                 candidate.markPublished();
-                LOG.info().$("compacted live view checkpoint timeline [dir=").$(checkpointsDir)
+                LiveViewEvent.CHECKPOINT_TIMELINE_COMPACTED.info(LOG).$("compacted live view checkpoint timeline [dir=").$(checkpointsDir)
                         .$(", sources=").$(scratch.getSelectedSegmentCount())
                         .$(", pages=").$(plan.size())
                         .$(", target=").$(targetSegmentId)

@@ -345,6 +345,16 @@ public class WindowJoinRecordCursorFactory extends AbstractRecordCursorFactory {
         close();
     }
 
+    // The cursor calls this from close() to release what init() built in the join filter, the
+    // window bounds and the aggregates. _close() nulls them before it closes the cursor.
+    private void functionsCursorClosed() {
+        Throwable failure = Function.cursorClosedBestEffort(null, joinFilter);
+        failure = Function.cursorClosedBestEffort(failure, windowLoFunc);
+        failure = Function.cursorClosedBestEffort(failure, windowHiFunc);
+        failure = Function.cursorClosedBestEffort(failure, groupByFunctions);
+        CairoException.rethrowCleanupFailure(failure);
+    }
+
     private class WindowJoinRecordCursor implements NoRandomAccessRecordCursor {
         protected final GroupByFunctionsUpdater groupByFunctionsUpdater;
         protected final JoinRecord internalJoinRecord;
@@ -426,6 +436,7 @@ public class WindowJoinRecordCursorFactory extends AbstractRecordCursorFactory {
                 masterCursor = Misc.free(masterCursor);
                 slaveCursor = Misc.free(slaveCursor);
             }
+            functionsCursorClosed();
         }
 
         @Override
@@ -525,8 +536,23 @@ public class WindowJoinRecordCursorFactory extends AbstractRecordCursorFactory {
         }
 
         @Override
+        public boolean isSizeCheap() {
+            return masterCursor == null || masterCursor.isSizeCheap();
+        }
+
+        @Override
         public long size() {
             return masterCursor.size();
+        }
+
+        @Override
+        public long sizeEstimate() {
+            return masterCursor != null ? masterCursor.sizeEstimate() : -1;
+        }
+
+        @Override
+        public long sizeUpperBound() {
+            return masterCursor != null ? masterCursor.sizeUpperBound() : -1;
         }
 
         @Override

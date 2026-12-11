@@ -28,13 +28,13 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
-import io.questdb.cairo.TableToken;
 import io.questdb.cairo.lv.LiveViewCheckpointCaptureLedger;
 import io.questdb.cairo.lv.LiveViewCheckpointChainPrice;
 import io.questdb.cairo.lv.LiveViewCheckpointLayout;
 import io.questdb.cairo.lv.LiveViewCheckpointRepairMarker;
 import io.questdb.cairo.lv.LiveViewCheckpointRowsBounds;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineStoreWriter;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewRefreshStats;
@@ -53,7 +53,6 @@ import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.std.TestFilesFacadeImpl;
-import io.questdb.test.tools.LogCapture;
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Test;
@@ -141,24 +140,23 @@ public class LiveViewCheckpointChainPriceTest extends AbstractLiveViewTest {
             setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_MAX_CHAINED_BOUNDARIES, max);
             setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
             setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SCAN_MAX_KEYS, 1);
-            final LogCapture capture = new LogCapture();
+            final LiveViewEventRecorder events = new LiveViewEventRecorder();
             try {
                 assertMemoryLeak(() -> {
                     createBaseAndView(ROWS_SUM + " s");
                     try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                         buildLadder(job, 4, new int[]{1, 1, 1});
                         final long[] before = counters(job);
-                        capture.start();
+                        events.start();
                         commit(job, row("01:00:30", "s2"));
-                        capture.drain();
                         Assert.assertEquals("versioned=0 declines=0 discarded=0 fnCaptures=1 fnKeys=4", repairDelta(before, job, false));
-                        capture.assertLogged(DECLINE_LOG + ", boundaries=3, max=" + max + ", anchorMaxTs=");
+                        events.assertLogged(LiveViewEvent.O3_RESUME_CHAIN_DECLINED, DECLINE_LOG + ", boundaries=3, max=" + max + ", anchorMaxTs=");
                     }
                     assertMatchesRecompute(ROWS_SUM + " s");
                     dropViewAndBase();
                 });
             } finally {
-                capture.stop();
+                events.stop();
             }
         }
     }
@@ -646,7 +644,7 @@ public class LiveViewCheckpointChainPriceTest extends AbstractLiveViewTest {
         };
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SCAN_MAX_KEYS, 1);
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(ff, () -> {
                 createBaseAndView(ROWS_SUM + " s");
@@ -654,13 +652,12 @@ public class LiveViewCheckpointChainPriceTest extends AbstractLiveViewTest {
                     buildLadder(job, 4, new int[]{1, 1, 1});
                     final LiveViewInstance instance = instance();
                     final long[] before = counters(job);
-                    capture.start();
+                    events.start();
                     isMarkerFailing.set(true);
                     commit(job, row("01:00:30", "s2") + ", " + newKeys("01:01:30", 1, 8));
                     isMarkerFailing.set(false);
-                    capture.drain();
-                    capture.assertLogged("could not preserve live view checkpoint timeline prefix, retiring [view=lv");
-                    capture.assertLogged(DECLINE_LOG + ", boundaries=3, max=256, frozenRoots=1, boundaryKeys=12, frontierKeys=4, imagedKeys=4, keyBudget=12, resumeScanRows=12, anchorMaxTs=");
+                    events.assertLogged(LiveViewEvent.TIMELINE_PREFIX_PRESERVE_FAILED, "[view=lv");
+                    events.assertLogged(LiveViewEvent.O3_RESUME_CHAIN_DECLINED, DECLINE_LOG + ", boundaries=3, max=256, frozenRoots=1, boundaryKeys=12, frontierKeys=4, imagedKeys=4, keyBudget=12, resumeScanRows=12, anchorMaxTs=");
                     Assert.assertEquals("versioned=0 declines=1 discarded=1 fnCaptures=1 fnKeys=12", repairDelta(before, job, false));
                     Assert.assertEquals("the closing seal opens a fresh history", 1, colLong("checkpoint_timeline_entries"));
                     assertNoStagedRepair(instance);
@@ -672,7 +669,7 @@ public class LiveViewCheckpointChainPriceTest extends AbstractLiveViewTest {
                 assertMatchesRecompute(ROWS_SUM + " s");
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -684,17 +681,16 @@ public class LiveViewCheckpointChainPriceTest extends AbstractLiveViewTest {
         // chain. A decline does not stop the next repair from chaining.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SCAN_MAX_KEYS, 1);
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(() -> {
                 createBaseAndView(ROWS_SUM + " s");
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                     buildLadder(job, 4, new int[]{1, 1, 1});
                     long[] before = counters(job);
-                    capture.start();
+                    events.start();
                     commit(job, row("01:00:30", "s2") + ", " + newKeys("01:01:30", 1, 8));
-                    capture.drain();
-                    capture.assertLogged(DECLINE_LOG + ", boundaries=3, max=256, frozenRoots=1, boundaryKeys=12, frontierKeys=4, imagedKeys=4, keyBudget=12, resumeScanRows=12, anchorMaxTs=2026-01-01T00:59:59.999999Z");
+                    events.assertLogged(LiveViewEvent.O3_RESUME_CHAIN_DECLINED, DECLINE_LOG + ", boundaries=3, max=256, frozenRoots=1, boundaryKeys=12, frontierKeys=4, imagedKeys=4, keyBudget=12, resumeScanRows=12, anchorMaxTs=2026-01-01T00:59:59.999999Z");
                     Assert.assertEquals("versioned=0 declines=1 discarded=1 fnCaptures=1 fnKeys=12", repairDelta(before, job, false));
                     Assert.assertEquals(2, colLong("checkpoint_timeline_entries"));
                     assertNoStagedRepair(instance());
@@ -709,7 +705,7 @@ public class LiveViewCheckpointChainPriceTest extends AbstractLiveViewTest {
                 assertMatchesRecompute(ROWS_SUM + " s");
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -720,24 +716,23 @@ public class LiveViewCheckpointChainPriceTest extends AbstractLiveViewTest {
         // the replay (3 x 4 = 12 <= 13) would keep a chain imaging 39 keys.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SCAN_MAX_KEYS, 1);
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(() -> {
                 createBaseAndView(ROWS_SUM + " s");
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                     buildLadder(job, 4, new int[]{1, 1, 1});
                     final long[] before = counters(job);
-                    capture.start();
+                    events.start();
                     commit(job, row("01:00:30", "s2") + ", " + newKeys("01:00:31", 1, 9));
-                    capture.drain();
-                    capture.assertLogged(DECLINE_LOG + ", boundaries=3, max=256, frozenRoots=0, boundaryKeys=13, frontierKeys=4, imagedKeys=0, keyBudget=13, resumeScanRows=13, anchorMaxTs=2026-01-01T00:59:59.999999Z");
+                    events.assertLogged(LiveViewEvent.O3_RESUME_CHAIN_DECLINED, DECLINE_LOG + ", boundaries=3, max=256, frozenRoots=0, boundaryKeys=13, frontierKeys=4, imagedKeys=0, keyBudget=13, resumeScanRows=13, anchorMaxTs=2026-01-01T00:59:59.999999Z");
                     Assert.assertEquals("versioned=0 declines=1 discarded=0 fnCaptures=1 fnKeys=13", repairDelta(before, job, false));
                     Assert.assertEquals(2, colLong("checkpoint_timeline_entries"));
                 }
                 assertMatchesRecompute(ROWS_SUM + " s");
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -778,7 +773,7 @@ public class LiveViewCheckpointChainPriceTest extends AbstractLiveViewTest {
         // anchor in the base's own unit.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SCAN_MAX_KEYS, 1);
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(() -> {
                 createBase("TIMESTAMP_NS", "HOUR");
@@ -789,16 +784,15 @@ public class LiveViewCheckpointChainPriceTest extends AbstractLiveViewTest {
                             + ", " + row("2026-01-01T00:59:59.999999998Z", "s3", 1, "s3", 1.0) + ", " + row("2026-01-01T00:59:59.999999999Z", "s4", 1, "s4", 1.0));
                     commitInOrder(job, new int[]{3, 3, 4});
                     final long[] before = counters(job);
-                    capture.start();
+                    events.start();
                     commit(job, row("01:00:30", "s2"));
-                    capture.drain();
-                    capture.assertLogged(DECLINE_LOG + ", boundaries=3, max=256, frozenRoots=0, boundaryKeys=4, frontierKeys=4, imagedKeys=0, keyBudget=11, resumeScanRows=11, anchorMaxTs=2026-01-01T00:59:59.999999999Z");
+                    events.assertLogged(LiveViewEvent.O3_RESUME_CHAIN_DECLINED, DECLINE_LOG + ", boundaries=3, max=256, frozenRoots=0, boundaryKeys=4, frontierKeys=4, imagedKeys=0, keyBudget=11, resumeScanRows=11, anchorMaxTs=2026-01-01T00:59:59.999999999Z");
                     Assert.assertEquals("versioned=0 declines=1 discarded=0 fnCaptures=1 fnKeys=4", repairDelta(before, job, false));
                 }
                 assertMatchesRecompute(ROWS_SUM + " s");
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -831,7 +825,7 @@ public class LiveViewCheckpointChainPriceTest extends AbstractLiveViewTest {
         // T31b: T27 whose late commit also carries s3 in hour 2, so est 13. The replay declines
         // at B2 (4 + 2 x 12 = 28 > 13) and then fails to read hour 2. The faulted turn counts no
         // decline; the next turn restores in place, replans, declines at B2 again and publishes.
-        final PartitionReadFault ff = new PartitionReadFault();
+        final LiveViewBasePartitionReadFault ff = new LiveViewBasePartitionReadFault();
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SCAN_MAX_KEYS, 1);
         assertMemoryLeak(ff, () -> {
@@ -844,7 +838,8 @@ public class LiveViewCheckpointChainPriceTest extends AbstractLiveViewTest {
                         + ", " + row("02:00:00", "s3"));
                 drainWalQueue();
                 engine.releaseAllReaders();
-                ff.arm(engine.verifyTableName("base"), "2026-01-01T02");
+                ff.arm(engine.verifyTableName("base"), "2026-01-01T02", () -> {
+                });
                 driveRefreshToQuiescence(job);
                 Assert.assertTrue("the replay must have met the read fault", ff.hasFired());
                 Assert.assertEquals(1, instance.getRefreshFaultCount());
@@ -1401,38 +1396,6 @@ public class LiveViewCheckpointChainPriceTest extends AbstractLiveViewTest {
         @Override
         public boolean supportsCheckpointState() {
             return true;
-        }
-    }
-
-    /**
-     * Once armed, fails the first read-only open of a column file in one base partition: the
-     * replay's own scan, when the base has applied the commit and no pooled reader is left.
-     */
-    private static final class PartitionReadFault extends TestFilesFacadeImpl {
-        private final AtomicBoolean hasFired = new AtomicBoolean();
-        private final AtomicBoolean isArmed = new AtomicBoolean();
-        private volatile String partitionPathPart;
-
-        @Override
-        public long openRO(LPSZ name) {
-            if (isArmed.get()
-                    && Utf8s.containsAscii(name, partitionPathPart)
-                    && Utf8s.endsWithAscii(name, ".d")
-                    && isArmed.compareAndSet(true, false)) {
-                hasFired.set(true);
-                return -1;
-            }
-            return super.openRO(name);
-        }
-
-        void arm(TableToken baseToken, String partitionName) {
-            partitionPathPart = Files.SEPARATOR + baseToken.getDirName() + Files.SEPARATOR + partitionName;
-            hasFired.set(false);
-            isArmed.set(true);
-        }
-
-        boolean hasFired() {
-            return hasFired.get();
         }
     }
 }

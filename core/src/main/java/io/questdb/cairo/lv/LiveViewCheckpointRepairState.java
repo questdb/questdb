@@ -277,7 +277,7 @@ public final class LiveViewCheckpointRepairState implements Closeable {
             }
         }
         if (discarded > 0 || failed > 0) {
-            LOG.info().$("swept live view checkpoint repair descriptors [path=").$(checkpointsDir)
+            LiveViewEvent.REPAIR_DESCRIPTORS_SWEPT.info(LOG).$("swept live view checkpoint repair descriptors [path=").$(checkpointsDir)
                     .$(", discarded=").$(discarded)
                     .$(", segments=").$(segments)
                     .$(", failed=").$(failed).I$();
@@ -321,9 +321,11 @@ public final class LiveViewCheckpointRepairState implements Closeable {
      * @param triggerBaseSeqTxn base {@code seqTxn} that triggered the repair; with
      *                          {@code E} it identifies the change set the repair
      *                          classified, including any apply-ahead range
-     * @param correctionTs      {@code C}, the floor roots are re-versioned from
+     * @param correctionTs      {@code C}, the correction/retire floor from the trigger
+     *                          and any apply-ahead range
      * @param replayLowTs       {@code L}, the lowest base row the replay reads
-     * @param outputLowTs       {@code R}, the lowest output row the replay emits
+     * @param outputLowTs       {@code R}, the lowest output row the replay emits and the
+     *                          floor roots are re-versioned from
      * @param highTsExclusive   {@code H}, or {@link Numbers#LONG_NULL} under
      *                          {@link HighBoundTag#EOF}
      */
@@ -403,7 +405,7 @@ public final class LiveViewCheckpointRepairState implements Closeable {
     }
 
     /**
-     * @return {@code C}, the correction floor the repair re-versions roots from
+     * @return {@code C}, the correction/retire floor from the trigger and any apply-ahead range
      */
     public long getCorrectionTs() {
         return correctionTs;
@@ -609,11 +611,11 @@ public final class LiveViewCheckpointRepairState implements Closeable {
         int removed = 0;
         try (LiveViewCheckpointRepairState state = new LiveViewCheckpointRepairState(configuration)) {
             if (!state.load(checkpointsDir, repairId)) {
-                LOG.error().$("live view checkpoint repair descriptor is unreadable, discarding it [path=")
+                LiveViewEvent.REPAIR_DESCRIPTOR_UNREADABLE.error(LOG).$("live view checkpoint repair descriptor is unreadable, discarding it [path=")
                         .$(checkpointsDir).$(", repairId=").$(repairId).I$();
                 return 0;
             }
-            LOG.info().$("discarding a crashed live view checkpoint repair [path=").$(checkpointsDir)
+            LiveViewEvent.CRASHED_REPAIR_DISCARDED.info(LOG).$("discarding a crashed live view checkpoint repair [path=").$(checkpointsDir)
                     .$(", repairId=").$(repairId)
                     .$(", stage=").$(state.stage == null ? "NONE" : state.stage.name())
                     .$(", pinnedBaseSeqTxn=").$(state.pinnedBaseSeqTxn)
@@ -640,7 +642,7 @@ public final class LiveViewCheckpointRepairState implements Closeable {
     }
 
     private static void logRemoveFailure(FilesFacade ff, Path path) {
-        LOG.error().$("could not remove a live view checkpoint repair descriptor [path=")
+        LiveViewEvent.REPAIR_DESCRIPTOR_REMOVE_FAILED.error(LOG).$("could not remove a live view checkpoint repair descriptor [path=")
                 .$(path).$(", errno=").$(ff.errno()).I$();
     }
 
@@ -776,7 +778,7 @@ public final class LiveViewCheckpointRepairState implements Closeable {
         try {
             persist();
         } catch (CairoException e) {
-            LOG.critical().$("could not update a live view checkpoint repair descriptor, disabling it [path=")
+            LiveViewEvent.REPAIR_DESCRIPTOR_UPDATE_FAILED.critical(LOG).$("could not update a live view checkpoint repair descriptor, disabling it [path=")
                     .$(checkpointsDir)
                     .$(", repairId=").$(repairId)
                     .$(", error=").$safe(e.getFlyweightMessage()).I$();

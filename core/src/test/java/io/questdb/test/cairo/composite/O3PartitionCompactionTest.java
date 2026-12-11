@@ -145,16 +145,15 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
             (x % 1_000)::int c_to_long,
             rnd_str(2, 30, 4) c_to_varchar,
             """;
+    /**
+     * Days the housekeeping commits consume, never reused within a test.
+     */
+    private static int passDay;
 
     @Before
     public void resetPassDays() {
         passDay = 0;
     }
-
-    /**
-     * Days the housekeeping commits consume, never reused within a test.
-     */
-    private static int passDay;
 
     /**
      * A running CHECKPOINT must not let TRIM-FILES shorten a live partition's column files: backup sizes those
@@ -393,6 +392,52 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
     }
 
     /**
+     * When the last composite partition is reclaimed, the composite watermark resets to Long.MAX_VALUE, and
+     * a composite that appears later - at a different position - re-narrows it and is still picked up.
+     * Guards the reset-and-re-narrow path of {@code minCompositePartitionTimestamp}.
+     */
+    @Test
+    public void testCompactionFindsAFreshCompositeAfterAllPriorOnesDrained() throws Exception {
+        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
+            enableMergeAppend();
+            enableCompaction();
+            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_IDLE_TIMEOUT, "60m");
+            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_MIN_SIZE, "1T");
+            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_TABLE_DEAD_THRESHOLD_PERCENT, "99");
+
+            setCurrentMicros(parseMicros("2024-01-20T00:00:00.000000Z"));
+            createDayTable("x", "2024-01-01", 20_000);
+            backdate("x", "2024-01-01T06:00:00", 200);
+            backdate("x", "2024-01-01T06:00:00", 200);
+            Assert.assertTrue("fixture produced no waste", deadRows("x") > 0);
+
+            // Drain the first composite: it goes back to plain, dropping the composite count to zero and
+            // resetting the watermark.
+            setCurrentMicros(parseMicros("2024-01-20T02:00:00.000000Z"));
+            runCompactionPasses("x");
+            Assert.assertEquals("first composite not drained", 0, deadRows("x"));
+            Assert.assertFalse("2024-01-01 still composite", isComposite("x", "2024-01-01"));
+
+            // A brand-new composite on a much later day, after the watermark has reset to Long.MAX_VALUE.
+            execute("insert into x select cast(x as int) + 300000 i," +
+                    " timestamp_sequence('2024-01-15', 1000000L) ts from long_sequence(20000)");
+            drainWalQueue();
+            backdate("x", "2024-01-15T06:00:00", 200);
+            backdate("x", "2024-01-15T06:00:00", 200);
+            Assert.assertTrue("no waste on the fresh composite", deadRowsOfDay("x", "2024-01-15") > 0);
+
+            setCurrentMicros(currentMicros + Micros.HOUR_MICROS + 2 * Micros.MINUTE_MICROS);
+            runCompactionPasses("x");
+            Assert.assertEquals(
+                    "the fresh composite that appeared after the watermark reset was never compacted;" +
+                            " dead rows: " + deadRows("x"),
+                    0,
+                    deadRows("x")
+            );
+        });
+    }
+
+    /**
      * The per-commit compaction passes start at {@code compositeFromIndex()} - the first partition at or
      * after the earliest composite one - rather than at index 0, so they skip the cold plain partitions
      * below it. This lays down a run of plain partitions BELOW the only composite one and asserts the
@@ -443,157 +488,188 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
     }
 
     /**
-     * When the last composite partition is reclaimed, the composite watermark resets to Long.MAX_VALUE, and
-     * a composite that appears later - at a different position - re-narrows it and is still picked up.
-     * Guards the reset-and-re-narrow path of {@code minCompositePartitionTimestamp}.
+     * {@code housekeep} calls {@code runCompaction} after EVERY commit, on the WAL-apply throughput path,
+     * and all three of its passes can only ever pick a composite partition. The gate that spares a table
+     * with none of them is {@link TxReader#hasCompositePartitions()}, so pin what it answers: false while
+     * every partition is plain, true the moment one goes composite, and false again once compaction has
+     * folded it back.
      */
     @Test
-    public void testCompactionFindsAFreshCompositeAfterAllPriorOnesDrained() throws Exception {
+    public void testHasCompositePartitionsTracksTheOnlyShapeCompactionCanPick() throws Exception {
         assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
             enableMergeAppend();
             enableCompaction();
             node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_IDLE_TIMEOUT, "60m");
+
             node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_MIN_SIZE, "1T");
             node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_TABLE_DEAD_THRESHOLD_PERCENT, "99");
 
-            setCurrentMicros(parseMicros("2024-01-20T00:00:00.000000Z"));
-            createDayTable("x", "2024-01-01", 20_000);
-            backdate("x", "2024-01-01T06:00:00", 200);
-            backdate("x", "2024-01-01T06:00:00", 200);
-            Assert.assertTrue("fixture produced no waste", deadRows("x") > 0);
+            setCurrentMicros(parseMicros("2024-01-10T00:00:00.000000Z"));
+            createDayTable("hc", "2024-01-01", 20_000);
+            Assert.assertFalse("a table of plain partitions has nothing compaction can pick", hasComposite("hc"));
 
-            // Drain the first composite: it goes back to plain, dropping the composite count to zero and
-            // resetting the watermark.
-            setCurrentMicros(parseMicros("2024-01-20T02:00:00.000000Z"));
-            runCompactionPasses("x");
-            Assert.assertEquals("first composite not drained", 0, deadRows("x"));
-            Assert.assertFalse("2024-01-01 still composite", isComposite("x", "2024-01-01"));
+            // Two rewrites of the same stride, so the partition is left composite with dead rows - one
+            // alone gets folded back inline by the planner's own JOIN.
+            backdate("hc", "2024-01-01T06:00:00", 200);
+            backdate("hc", "2024-01-01T06:00:00", 200);
+            Assert.assertTrue("the backdated strides should have left 2024-01-01 composite", hasComposite("hc"));
 
-            // A brand-new composite on a much later day, after the watermark has reset to Long.MAX_VALUE.
-            execute("insert into x select cast(x as int) + 300000 i," +
-                    " timestamp_sequence('2024-01-15', 1000000L) ts from long_sequence(20000)");
-            drainWalQueue();
-            backdate("x", "2024-01-15T06:00:00", 200);
-            backdate("x", "2024-01-15T06:00:00", 200);
-            Assert.assertTrue("no waste on the fresh composite", deadRowsOfDay("x", "2024-01-15") > 0);
+            setCurrentMicros(parseMicros("2024-01-10T02:00:00.000000Z"));
+            append("hc", "2024-01-05", 10);
+            runCompactionPasses("hc");
+            Assert.assertFalse("compaction folded the last composite partition away", hasComposite("hc"));
+        });
+    }
 
-            setCurrentMicros(currentMicros + Micros.HOUR_MICROS + 2 * Micros.MINUTE_MICROS);
-            runCompactionPasses("x");
-            Assert.assertEquals(
-                    "the fresh composite that appeared after the watermark reset was never compacted;" +
-                            " dead rows: " + deadRows("x"),
-                    0,
-                    deadRows("x")
-            );
+    @Test
+    public void testJoinFoldsACutFrontOnlyIntoRoomForItsRecord() throws Exception {
+        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
+            for (int roomForPieces = 0; roomForPieces < 2; roomForPieces++) {
+                dropTable();
+                buildCompositeFrontNextToMoveTailSibling();
+                plantCutFront(roomForPieces);
+                final long plantedRef = frontGeometryRef();
+
+                runCompactionPassesOnOneWriter("x");
+                assertNotSuspended();
+                final boolean isJoined = roomForPieces == 1;
+                Assert.assertEquals("room=" + roomForPieces, isJoined ? 1 : 2, pieceCountOfDay("x", SPLIT_DAY));
+                Assert.assertEquals("room=" + roomForPieces, isJoined, plantedRef != frontGeometryRef());
+                assertRowsOfSplitDay(Long.MAX_VALUE, false);
+            }
         });
     }
 
     /**
-     * TRIM-FILES runs while a reader that resolves the partition's CURRENT, one-piece composite shape is
-     * open - and that reader still reads correct rows out of the shortened files.
-     * <p>
-     * This is what {@link io.questdb.cairo.TableReader#mappedRowCount} buys: a reader maps a composite
-     * partition's column files only as far as its highest live piece reaches, not up to {@code E}. The dead
-     * space above the single piece at row 0 is bytes no reader can resolve a row in, so cutting them off
-     * needs no wait for the readers of that shape - only MAKE-PLAIN's own check, which clears the readers
-     * that could still resolve an EARLIER shape with pieces higher up the files.
-     * <p>
-     * The column is VAR-SIZE on purpose. Sizing the mapping by {@code E} does not merely map past the end
-     * of the aux file - it reads the aux entry for the last mapped row to size the DATA mapping, and that
-     * entry now sits in the region TRIM-FILES cut, so it reads 0 and the data vector is mapped empty.
-     * <p>
-     * The reader here opens AFTER MOVE-TAIL, so it pins a transaction at or past the geometry record
-     * MAKE-PLAIN reuses - outside the range MAKE-PLAIN checks, which is the point:
-     * {@link #testMakePlainWaitsForAPinnedReaderThenReclaimsOnceItGoes} covers the reader that IS inside it.
+     * MAKE-PLAIN's clampColumnTopsToLiveRows lowers the day's column tops in place (1000 to 264 here) under the
+     * SAME column name txn. The reader's reconcileOpenPartitions0 keys its "reload in place" decision on
+     * {@code ColumnVersionReader.getMaxPartitionVersion}, which folds name txns only, so it takes the
+     * reloadColumnFiles path - which used to size the mapping by the top the column was opened with. The squash
+     * then grows the day back to 1126 rows; the reader mapped 126 rows at file offset 0 and kept reading with top
+     * 1000. reloadColumnFiles now refreshes each column's top from {@code _cv} whenever the column version moved.
      */
     @Test
-    public void testMakePlainTrimsUnderAReaderPinnedAfterMoveTail() throws Exception {
+    public void testLongLivedReaderSeesLateAddedColumnsAfterMakePlainAndSquash() throws Exception {
+        assertMemoryLeak(() -> {
+            enableMergeAppend();
+            enableCompaction();
+            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_MIN_SIZE, "1T");
+
+            execute("create table x as (select cast(x as int) i, rnd_symbol('DE', null, 'EF', 'FG') sym2," +
+                    " timestamp_sequence('2024-01-01', 1000000L) ts from long_sequence(1000))," +
+                    " index(sym2 TYPE POSTING DELTA) timestamp(ts) partition by DAY WAL");
+            drainWalQueue();
+            // Still the last partition, so each top lands at the row count: 1000.
+            execute("alter table x add column v long");
+            execute("alter table x add column sym_top symbol index");
+            execute("alter table x add column ip4 ipv4");
+            execute("alter table x add column var_top varchar");
+            drainWalQueue();
+            // Rows past the original span, carrying the late-added columns.
+            execute("insert into x (i, sym2, ts, v, sym_top, ip4, var_top) select cast(x as int) + 100000, 'DE'," +
+                    " timestamp_sequence('2024-01-01T19:00:00', 1000000L), x, 'NGW', '1.2.3.4', 'abc' from long_sequence(59)");
+            drainWalQueue();
+            // A replace-range commit over [00:04:24, 00:13:13) with 529 rows: leaves a clean front [0, 264)
+            // at row 0 and relocates the rest, the 59 rows above included, to the tail. Three times over,
+            // so the dead space outweighs the tail and MOVE-TAIL is worth its copy.
+            final TableToken xt = engine.verifyTableName("x");
+            for (int round = 0; round < 3; round++) {
+                try (WalWriter ww = engine.getWalWriter(xt)) {
+                    final long lo = MicrosTimestampDriver.floor("2024-01-01T00:04:24.000000Z");
+                    for (int k = 0; k < 529; k++) {
+                        final TableWriter.Row r = ww.newRow(lo + k * 1_000_000L);
+                        r.putInt(0, 200_000 + k);
+                        r.append();
+                    }
+                    ww.commitWithParams(lo, MicrosTimestampDriver.floor("2024-01-01T00:13:13.000000Z"), WAL_DEDUP_MODE_REPLACE_RANGE);
+                }
+                drainWalQueue();
+            }
+            // More rows carrying the late-added columns, merged into the relocated tail.
+            execute("insert into x (i, sym2, ts, v, sym_top, ip4, var_top) select cast(x as int) + 300000, 'EF'," +
+                    " timestamp_sequence('2024-01-01T17:30:00', 1000000L), x + 1000, 'ABC', '5.6.7.8', 'xyz' from long_sequence(67)");
+            drainWalQueue();
+            // A later day, so 2024-01-01 is not the last partition when compaction reaches it.
+            execute("insert into x (i, ts) select cast(x as int) + 400000, timestamp_sequence('2024-01-02', 60*1000000L) from long_sequence(5)");
+            drainWalQueue();
+
+            final String query = "select * from x where ts in '2024-01-01'";
+            final String expected = snapshot(query);
+            Assert.assertTrue("fixture produced no composite partition", isComposite("x", "2024-01-01"));
+
+            pinPieceCap(1);
+            // The pooled reader stays open across the whole compaction, as a live view's does: the base
+            // drainWalQueue skips releaseInactive(), and a query after every commit reloads it in place.
+            for (int i = 0; i < 3; i++) {
+                execute("insert into x (i, ts) select cast(x as int) + 800000, timestamp_sequence('2024-03-0" + (i + 1) + "', 60*1000000L) from long_sequence(2)");
+            }
+            AbstractCairoTest.drainWalQueue();
+            snapshot(query);
+            for (int i = 0; i < 6; i++) {
+                execute("insert into x (i, ts) select cast(x as int) + 900000, timestamp_sequence('" + nextPassDay() + "', 60*1000000L) from long_sequence(2)");
+                AbstractCairoTest.drainWalQueue();
+                snapshot(query);
+            }
+            Assert.assertFalse("MAKE-PLAIN did not run, the fixture proves nothing", isComposite("x", "2024-01-01"));
+
+            final String actual = snapshot(query);
+            try (TableReader r = engine.getReader(xt)) {
+                final int vIdx = r.getMetadata().getColumnIndex("v");
+                Assert.assertEquals(
+                        "the long-lived reader kept the column top MAKE-PLAIN lowered",
+                        r.getColumnVersionReader().getColumnTop(parseMicros("2024-01-01T00:00:00.000000Z"), vIdx),
+                        r.getColumnTop(r.getColumnBase(0), vIdx)
+                );
+            }
+            Assert.assertEquals("the long-lived reader lost the late-added columns' values", expected, actual);
+            engine.releaseAllReaders();
+            Assert.assertEquals("a fresh reader disagrees with the pre-compaction data", expected, snapshot(query));
+        });
+    }
+
+    /**
+     * An incremental backup treats a plain partition as unchanged while its name txn, row count and squash counter
+     * all match the archived copy. MOVE-TAIL starts the tail sibling at its first row, not one past the front's last,
+     * so rows timestamped in between still route to the front and append to it in place after MAKE-PLAIN trims it.
+     * Refilling exactly the rows MOVE-TAIL took away returns the front to its original name txn and row count with
+     * different rows, so MAKE-PLAIN must bump the squash counter or the backup reuses the stale archive.
+     */
+    @Test
+    public void testMakePlainBumpsSquashCounterSoARefilledFrontLooksChanged() throws Exception {
         assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
             enableMergeAppend();
             enableCompaction();
             letPreSplitCut();
-            setCurrentMicros(parseMicros("2024-01-10T00:00:00.000000Z"));
             node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_MIN_SIZE, "1T");
             node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 512);
             node1.setProperty(PropertyKey.CAIRO_O3_MID_PARTITION_MAX_SPLITS, 50);
             node1.setProperty(PropertyKey.CAIRO_O3_LAST_PARTITION_MAX_SPLITS, 50);
 
-            execute("create table y as (select cast(x as int) i, ('v' || x) s," +
-                    " timestamp_sequence('2024-01-01', 1000000L) ts from long_sequence(20000))" +
-                    " timestamp(ts) partition by DAY WAL");
-            drainWalQueue();
-            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, "1T");
-            for (int i = 0; i < 5; i++) {
-                execute("insert into y select cast(x as int) + 500000 i, ('b' || x) s," +
-                        " timestamp_sequence('2024-01-01T05:00:00', 1000000L) ts from long_sequence(200)");
-                drainWalQueue();
-            }
-            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 512);
+            // 20000 rows one second apart: the front's last row before 05:00 is row 17999 at 04:59:59.
+            createDayTable("x", "2024-01-01", 20_000);
+            Assert.assertFalse(isComposite("x", "2024-01-01"));
+            final long nameTxnBefore = frontNameTxnOfDay("x", "2024-01-01");
+            final long squashBefore = frontSquashCountOfDay("x", "2024-01-01");
+
+            buildMoveTailWaste("x");
             pinPieceCap(2);
+            runCompactionPasses("x");
+            Assert.assertFalse("MAKE-PLAIN did not follow MOVE-TAIL", isComposite("x", "2024-01-01"));
+            Assert.assertEquals(18_000, frontRowCountOfDay("x", "2024-01-01"));
 
-            // A first pinned reader gets the day to MAKE-PLAIN's eligible shape - MOVE-TAIL runs, MAKE-PLAIN
-            // declines - and then goes.
-            try (TableReader warmup = engine.getReader(engine.verifyTableName("y"))) {
-                Assert.assertNotNull(warmup);
-                runCompactionPassesVarSize("y");
-                Assert.assertTrue("fixture did not reach MOVE-TAIL", isComposite("y", "2024-01-01"));
-                Assert.assertEquals(1, pieceCountOfDay("y", "2024-01-01"));
-                Assert.assertTrue("MOVE-TAIL left no dead space to protect", deadRowsOfDay("y", "2024-01-01") > 0);
-            }
-            engine.releaseInactive();
+            // The gap between the front's last row and the tail's first: these rows land in the front, in place.
+            execute("insert into x select cast(x as int) + 600000 i," +
+                    " timestamp_sequence('2024-01-01T04:59:59.000001', 1L) ts from long_sequence(2000)");
+            drainWalQueue();
 
-            final String before = fingerprintOfDayVarSize("y", "2024-01-01");
-            final long diskBefore = diskSizeOfDay("y", "2024-01-01");
-
-            // Clear the backoff the decline above started, so what happens next is not suppressed.
-            setCurrentMicros(currentMicros + 2 * Micros.MINUTE_MICROS);
-
-            long count = 0;
-            long intSum = 0;
-            long strLenSum = 0;
-            final long dayHi = parseMicros("2024-01-02T00:00:00.000000Z");
-            engine.releaseInactive();
-            try (TableReader pinned = engine.getReader(engine.verifyTableName("y"))) {
-                // Pinned but with nothing mapped yet: this reader maps the day only AFTER the trim below,
-                // while still resolving the one-piece composite record.
-                runCompactionPassesVarSize("y");
-                // Still composite in this reader's view, with E above the live row count and the files now
-                // cut to the live row count: mapping to E here faults on the bytes past the end of the file.
-                Assert.assertTrue(pinned.getTxFile().isPartitionComposite(0));
-                Assert.assertTrue(pinned.getPartitionPhysicalRowCount(0) > pinned.getTxFile().getPartitionSize(0));
-                pinned.openPartition(0);
-            }
-            try (RecordCursorFactory f = select("select i, s, ts from y order by ts desc")) {
-                try (RecordCursor c = f.getCursor(sqlExecutionContext)) {
-                    Assert.assertTrue(c.hasNext());
-                    Assert.assertFalse(
-                            "a reader pinned past the geometry record MAKE-PLAIN reuses must not hold it up;" +
-                                    " dead rows: " + deadRowsOfDay("y", "2024-01-01"),
-                            isComposite("y", "2024-01-01")
-                    );
-                    Assert.assertTrue(
-                            "TRIM-FILES did not reclaim the dead bytes [before=" + diskBefore
-                                    + ", after=" + diskSizeOfDay("y", "2024-01-01") + ']',
-                            diskSizeOfDay("y", "2024-01-01") < diskBefore
-                    );
-
-                    do {
-                        if (c.getRecord().getTimestamp(2) >= dayHi) {
-                            continue;
-                        }
-                        count++;
-                        intSum += c.getRecord().getInt(0);
-                        final CharSequence str = c.getRecord().getStrA(1);
-                        strLenSum += str == null ? 0 : str.length();
-                    } while (c.hasNext());
-                }
-            }
-            Assert.assertEquals(
-                    "the cursor read different rows across the trim",
-                    before,
-                    count + "/" + intSum + "/" + strLenSum
+            Assert.assertFalse(isComposite("x", "2024-01-01"));
+            Assert.assertEquals("fixture no longer refills the front in place", nameTxnBefore, frontNameTxnOfDay("x", "2024-01-01"));
+            Assert.assertEquals("fixture no longer refills the front in place", 20_000, frontRowCountOfDay("x", "2024-01-01"));
+            Assert.assertNotEquals(
+                    "front has the archived name txn and row count with different rows, but the same squash counter",
+                    squashBefore,
+                    frontSquashCountOfDay("x", "2024-01-01")
             );
-            Assert.assertEquals("MAKE-PLAIN changed the data", before, fingerprintOfDayVarSize("y", "2024-01-01"));
         });
     }
 
@@ -745,571 +821,12 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
     }
 
     /**
-     * MAKE-PLAIN, then a split removal that makes the front composite again through the same writer, with the purge
-     * of the retired generation still pending: the new chain must not reuse the retired generation.
+     * Same trigger as {@link #testMakePlainTrimsVarSizeColumnFiles}, on a table that deduplicates: the front's one
+     * piece claims the dedup key order of its rows, and the plain partition MAKE-PLAIN leaves takes it as the dedup
+     * sorted bit, see {@link TxReader#isPartitionDedupSorted}.
      */
     @Test
-    public void testSplitRemovalAfterMakePlainOpensTheChainOnAFreshGeneration() throws Exception {
-        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
-            final int retiredGeneration = makeFrontPlainNextToMoveTailSibling();
-            final long frontNameTxn = frontNameTxnOfDay("x", SPLIT_DAY);
-            final long siblingMinTs = siblingMinTimestamp();
-
-            removeSibling(siblingMinTs);
-            drainWalQueueHoldingOffMakePlain();
-            assertNotSuspended();
-            Assert.assertEquals("the carve moved the front", frontNameTxn, frontNameTxnOfDay("x", SPLIT_DAY));
-            assertFrontChainStartsAt(retiredGeneration + 1);
-
-            assertPurgeRemovesTheRetiredGeneration(retiredGeneration, retiredGeneration + 1);
-            insertIntoFront();
-            assertRowsOfSplitDay(siblingMinTs, true);
-        });
-    }
-
-    @Test
-    public void testSplitRemovalAfterMakePlainRecoversFromAFailedCarve() throws Exception {
-        final DirectoryRefusingFacade facade = new DirectoryRefusingFacade(SPLIT_DAY + "T");
-        assertMemoryLeak(facade, () -> {
-            final int retiredGeneration = makeFrontPlainNextToMoveTailSibling();
-            final long siblingMinTs = siblingMinTimestamp();
-
-            facade.isArmed = true;
-            removeSibling(siblingMinTs);
-            drainWalQueueOnOneWriter();
-            facade.isArmed = false;
-            Assert.assertEquals("the carve did not create its split directory once", 1, facade.refusedCount.get());
-            assertSuspended("could not open");
-            Assert.assertFalse("the failed carve left the front composite", isComposite("x", SPLIT_DAY));
-            Assert.assertEquals("the failed carve changed the day's partitions", 2, partitionCountOfDay("x", SPLIT_DAY));
-            Assert.assertFalse("the failed carve wrote a geometry record", hasFrontGeometryFile(retiredGeneration + 1));
-
-            execute("alter table x resume wal");
-            drainWalQueueHoldingOffMakePlain();
-            assertNotSuspended();
-            assertFrontChainStartsAt(retiredGeneration + 1);
-
-            assertPurgeRemovesTheRetiredGeneration(retiredGeneration, retiredGeneration + 1);
-            Assert.assertFalse("the carves left a file past the live generation", hasFrontGeometryFile(retiredGeneration + 2));
-            insertIntoFront();
-            assertRowsOfSplitDay(siblingMinTs, true);
-        });
-    }
-
-    @Test
-    public void testSplitRemovalAfterMakePlainRecoversFromAFailedPublish() throws Exception {
-        final GeometryWriteFailingFacade facade = new GeometryWriteFailingFacade();
-        assertMemoryLeak(facade, () -> {
-            final int retiredGeneration = makeFrontPlainNextToMoveTailSibling();
-            final long siblingMinTs = siblingMinTimestamp();
-            final String rowsBefore = fingerprintOfDay("x", SPLIT_DAY);
-
-            facade.isArmed = true;
-            removeSibling(siblingMinTs);
-            drainWalQueueOnOneWriter();
-            facade.isArmed = false;
-            assertSuspended("could not append partition geometry");
-            Assert.assertFalse("the failed publish left the front composite", isComposite("x", SPLIT_DAY));
-            Assert.assertEquals("the failed publish changed the day's partitions", 2, partitionCountOfDay("x", SPLIT_DAY));
-            // not assertQuery(): its engine.clear() drops the pending purge
-            Assert.assertEquals("the failed publish changed the day's rows", rowsBefore, fingerprintOfDay("x", SPLIT_DAY));
-
-            execute("alter table x resume wal");
-            drainWalQueueHoldingOffMakePlain();
-            assertNotSuspended();
-            // the failed write left a whole record in the generation after the retired one
-            assertFrontChainStartsAt(retiredGeneration + 2);
-
-            assertPurgeRemovesTheRetiredGeneration(retiredGeneration, retiredGeneration + 2);
-            insertIntoFront();
-            assertRowsOfSplitDay(siblingMinTs, true);
-        });
-    }
-
-    @Test
-    public void testSplitRemovalIndexesOnlyTheRowsOfTheNewDirectory() throws Exception {
-        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
-            for (String include : new String[]{"", " include (i)"}) {
-                for (boolean isMergeAppend : new boolean[]{false, true}) {
-                    for (boolean isSingleTimestampParent : new boolean[]{false, true}) {
-                        for (boolean isLastPartition : new boolean[]{false, true}) {
-                            final String shape = "include=" + include + ", mergeAppend=" + isMergeAppend
-                                    + ", singleTimestampParent=" + isSingleTimestampParent + ", last=" + isLastPartition;
-                            createClassicSplitDay(include, isSingleTimestampParent, isLastPartition, false);
-                            setMergeAppend(isMergeAppend);
-
-                            removeSibling(siblingMinTimestamp());
-                            drainWalQueue();
-                            assertNotSuspended();
-                            assertPostingIndexMatchesLastDirectoryOfSplitDay(shape);
-                            // i = 1, 6, .., 296
-                            assertQuery("select count() c, sum(i) total from x where s = 's1' and ts in '" + SPLIT_DAY + "'")
-                                    .noRandomAccess()
-                                    .expectSize()
-                                    .returns("c\ttotal\n60\t8910\n");
-
-                            execute("insert into x select 1_000, 's1', timestamp_sequence('2024-01-01T12:00:00', 1_000_000L) from long_sequence(5)");
-                            drainWalQueue();
-                            engine.releaseAllReaders();
-                            engine.releaseAllWriters();
-                            assertNotSuspended();
-                            assertPostingIndexMatchesLastDirectoryOfSplitDay(shape);
-                            assertQuery("select count() c, sum(i) total from x where s = 's1' and ts in '" + SPLIT_DAY + "'")
-                                    .noRandomAccess()
-                                    .expectSize()
-                                    .returns("c\ttotal\n65\t13910\n");
-                        }
-                    }
-                }
-            }
-        });
-    }
-
-    @Test
-    public void testSplitRemovalKeepsTheRowsOfAReadOnlyCompositeParentReadOnly() throws Exception {
-        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
-            buildCompositeFrontNextToMoveTailSibling();
-            final long siblingMinTs = siblingMinTimestamp();
-            setFirstPartitionOfSplitDayReadOnly();
-
-            removeSibling(siblingMinTs);
-            drainWalQueueHoldingOffMakePlain();
-            assertNotSuspended();
-            Assert.assertEquals("the carve left no split", 2, partitionCountOfDay("x", SPLIT_DAY));
-            assertSplitDayReadOnly("composite parent");
-
-            insertIntoFront();
-            assertNotSuspended();
-            assertRowsOfSplitDay(siblingMinTs, false);
-        });
-    }
-
-    @Test
-    public void testSplitRemovalKeepsTheRowsOfAReadOnlyParentReadOnly() throws Exception {
-        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
-            for (boolean isDedup : new boolean[]{false, true}) {
-                for (boolean isMergeAppend : new boolean[]{false, true}) {
-                    for (boolean isSingleTimestampParent : new boolean[]{false, true}) {
-                        for (boolean isLastPartition : new boolean[]{false, true}) {
-                            final String shape = "dedup=" + isDedup + ", mergeAppend=" + isMergeAppend
-                                    + ", singleTimestampParent=" + isSingleTimestampParent + ", last=" + isLastPartition;
-                            createClassicSplitDay("", isSingleTimestampParent, isLastPartition, isDedup);
-                            setMergeAppend(isMergeAppend);
-                            setFirstPartitionOfSplitDayReadOnly();
-                            final long siblingMinTs = siblingMinTimestamp();
-                            final String snapshotBefore = snapshot("select count() c, sum(i) s from x");
-                            // nothing in the day can precede a single timestamp at its start
-                            final boolean hasOutOfOrderWrite = !isSingleTimestampParent || !isLastPartition;
-                            final boolean isSuspendedByTheWrite = hasOutOfOrderWrite && isDedup;
-
-                            try (TableReader pinned = engine.getReader(engine.verifyTableName("x"))) {
-                                removeSibling(siblingMinTs);
-                                drainWalQueue();
-                                assertNotSuspended();
-                                Assert.assertEquals(shape, isSingleTimestampParent ? 1 : 2, partitionCountOfDay("x", SPLIT_DAY));
-                                assertSplitDayReadOnly(shape);
-                                if (isSingleTimestampParent) {
-                                    assertFrontStampedWithTheLastSeqTxn(shape);
-                                }
-
-                                if (hasOutOfOrderWrite) {
-                                    // inside the range of the directory that a carve of the parent creates
-                                    execute("insert into x values (1_000, 's1', '2024-01-01T00:04:58.500000Z')");
-                                    drainWalQueue();
-                                }
-                                if (isSuspendedByTheWrite) {
-                                    assertSuspended("cannot insert into read-only partition");
-                                } else {
-                                    assertNotSuspended();
-                                    execute("insert into x values (7, 's2', '2024-01-09T00:00:00')");
-                                    drainWalQueue();
-                                    assertNotSuspended();
-                                }
-                                Assert.assertEquals(shape, snapshotBefore, countAndSum(pinned));
-                            }
-                            engine.releaseAllReaders();
-                            engine.releaseAllWriters();
-                            if (!isSuspendedByTheWrite) {
-                                assertQuery("select count() c, sum(i) s from x where ts in '2024-01-09'")
-                                        .noRandomAccess()
-                                        .expectSize()
-                                        .returns("c\ts\n1\t7\n");
-                            }
-                            // 1 + 2 + ... + 300
-                            assertQuery("select count() c, sum(i) s from x where ts in '" + SPLIT_DAY + "'")
-                                    .noRandomAccess()
-                                    .expectSize()
-                                    .returns("c\ts\n300\t45150\n");
-                        }
-                    }
-                }
-            }
-        });
-    }
-
-    @Test
-    public void testSplitRemovalKeepsWhatTheCommitWritesIntoANewColumn() throws Exception {
-        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
-            for (int roomForPieces = -1; roomForPieces < 6; roomForPieces++) {
-                final String shape = roomForPieces < 0 ? "nothing planted" : "room=" + roomForPieces;
-                dropTable();
-                buildCompositeFrontNextToMoveTailSibling();
-                execute("alter table x add column c int");
-                drainWalQueueOnOneWriter();
-                final long lo = siblingMinTimestamp() - 100 * Micros.SECOND_MICROS;
-                final String rowsBelowLo = "select count() n, count(c) nc, sum(i) si from x where ts in '" + SPLIT_DAY + "' and ts < " + lo + "L::timestamp";
-                final String before = snapshot(rowsBelowLo);
-                if (roomForPieces > -1) {
-                    NearFullGeometryFixture.plantCommittedRecord(
-                            engine,
-                            "x",
-                            parseMicros(SPLIT_DAY + "T00:00:00.000000Z"),
-                            LAST_GEOMETRY_GENERATION,
-                            roomForPieces,
-                            false,
-                            0,
-                            0,
-                            0
-                    );
-                }
-                final TableToken tt = engine.verifyTableName("x");
-                try (WalWriter walWriter = engine.getWalWriter(tt)) {
-                    final int iIndex = walWriter.getMetadata().getColumnIndex("i");
-                    final int cIndex = walWriter.getMetadata().getColumnIndex("c");
-                    for (int r = 0; r < 50; r++) {
-                        final TableWriter.Row row = walWriter.newRow(lo + r * Micros.SECOND_MICROS);
-                        row.putInt(iIndex, 900_000 + r);
-                        row.putInt(cIndex, 7_000 + r);
-                        row.append();
-                    }
-                    walWriter.commitWithParams(lo, parseMicros("2024-01-02T00:00:00.000000Z"), WAL_DEDUP_MODE_REPLACE_RANGE);
-                }
-                drainWalQueueOnOneWriter();
-                assertNotSuspended();
-                Assert.assertEquals(shape, before, snapshot(rowsBelowLo));
-                assertQuery("select count() n, count(c) nc, sum(c) sc, sum(i) si from x where ts >= " + lo + "L::timestamp and ts < '2024-01-02'")
-                        .noRandomAccess()
-                        .expectSize()
-                        .returns("n\tnc\tsc\tsi\n50\t50\t351225\t45001225\n");
-            }
-        });
-    }
-
-    @Test
-    public void testSplitRemovalOfACompositeParentKeepsItsCommittedGenerationWhenItFails() throws Exception {
-        final DirectoryRefusingFacade facade = new DirectoryRefusingFacade(SPLIT_DAY + "T");
-        assertMemoryLeak(facade, () -> {
-            buildCompositeFrontNextToMoveTailSibling();
-            final long siblingMinTs = siblingMinTimestamp();
-            final long committedRef = frontGeometryRef();
-            final int generation = TxReader.geometryGeneration(committedRef);
-            final long committedLength = frontGeometryFileLength(generation);
-
-            facade.isArmed = true;
-            removeSibling(siblingMinTs);
-            drainWalQueueOnOneWriter();
-            facade.isArmed = false;
-            Assert.assertEquals("the carve did not create its split directory once", 1, facade.refusedCount.get());
-            assertSuspended("could not open");
-            Assert.assertEquals("the failed carve moved the committed ref", committedRef, frontGeometryRef());
-            Assert.assertEquals("the failed carve touched the committed generation", committedLength, frontGeometryFileLength(generation));
-            Assert.assertFalse("the failed carve opened a generation", hasFrontGeometryFile(generation + 1));
-            assertRowsOfSplitDay(Long.MAX_VALUE, false);
-
-            execute("alter table x resume wal");
-            drainWalQueueOnOneWriter();
-            assertNotSuspended();
-            insertIntoFront();
-            assertRowsOfSplitDay(siblingMinTs, true);
-        });
-    }
-
-    @Test
-    public void testSplitRemovalPreservesEveryColumnType() throws Exception {
-        assertSplitRemovalPreservesTypedFront("timestamp", false, false);
-    }
-
-    @Test
-    public void testSplitRemovalPreservesEveryColumnTypeNanos() throws Exception {
-        assertSplitRemovalPreservesTypedFront("timestamp_ns", false, false);
-    }
-
-    @Test
-    public void testSplitRemovalOfASingleTimestampParentPublishesNoGeometry() throws Exception {
-        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
-            // a classic split: merge-append would leave the parent composite
-            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
-            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 512);
-            node1.setProperty(PropertyKey.CAIRO_O3_MID_PARTITION_MAX_SPLITS, 50);
-            execute("create table x (i int, ts timestamp) timestamp(ts) partition by DAY WAL");
-            execute("insert into x select x::int, '2024-01-01'::timestamp from long_sequence(8_000)");
-            execute("insert into x select x::int, timestamp_sequence('2024-01-01T03:00:00', 1_000_000L) from long_sequence(200)");
-            execute("insert into x select x::int, timestamp_sequence('2024-01-05', 1_000_000L) from long_sequence(2)");
-            drainWalQueue();
-            execute("insert into x select x::int, timestamp_sequence('2024-01-01T03:00:00', 1_000_000L) from long_sequence(10)");
-            drainWalQueue();
-            Assert.assertEquals("fixture did not split the day", 2, partitionCountOfDay("x", SPLIT_DAY));
-            final long frontNameTxn = frontNameTxnOfDay("x", SPLIT_DAY);
-            enableMergeAppend();
-
-            removeSibling(siblingMinTimestamp());
-            drainWalQueue();
-            assertNotSuspended();
-            Assert.assertEquals("the day kept a split", 1, partitionCountOfDay("x", SPLIT_DAY));
-            Assert.assertNotEquals("the parent kept its directory", frontNameTxn, frontNameTxnOfDay("x", SPLIT_DAY));
-            Assert.assertFalse("the parent became composite", isComposite("x", SPLIT_DAY));
-            Assert.assertFalse("a geometry record was published", hasFrontGeometryFile(0));
-            assertFrontStampedWithTheLastSeqTxn("writable parent");
-            try (TableReader reader = engine.getReader(engine.verifyTableName("x"))) {
-                Assert.assertFalse("a writable parent became read-only", reader.getTxFile().isPartitionReadOnly(0));
-            }
-            // 1 + 2 + ... + 8000
-            assertQuery("select count() c, sum(i) s from x where ts in '" + SPLIT_DAY + "'")
-                    .noRandomAccess()
-                    .expectSize()
-                    .returns("c\ts\n8000\t32004000\n");
-        });
-    }
-
-    @Test
-    public void testSplitRemovalOfTheLastPartition() throws Exception {
-        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
-            final int retiredGeneration = makeFrontPlainNextToMoveTailSibling();
-            execute("alter table x drop partition where ts >= '2024-03-01'");
-            drainWalQueueOnOneWriter();
-            final long siblingMinTs = siblingMinTimestamp();
-
-            removeSibling(siblingMinTs);
-            drainWalQueueHoldingOffMakePlain();
-            assertNotSuspended();
-            assertFrontChainStartsAt(retiredGeneration + 1);
-
-            insertIntoFront();
-            assertRowsOfSplitDay(siblingMinTs, true);
-        });
-    }
-
-    @Test
-    public void testSplitRemovalRewritePreservesEveryColumnType() throws Exception {
-        assertSplitRemovalPreservesTypedFront("timestamp", false, true);
-    }
-
-    @Test
-    public void testSplitRemovalRewritePreservesEveryColumnTypeNanos() throws Exception {
-        assertSplitRemovalPreservesTypedFront("timestamp_ns", false, true);
-    }
-
-    @Test
-    public void testSplitRemovalRewritePreservesEveryColumnTypeOfTheLastPartition() throws Exception {
-        assertSplitRemovalPreservesTypedFront("timestamp", true, true);
-    }
-
-    @Test
-    public void testSplitRemovalRecoversFromAFailedReseal() throws Exception {
-        final SymbolReadRefusingFacade facade = new SymbolReadRefusingFacade(SPLIT_DAY + "T000458");
-        assertMemoryLeak(facade, () -> {
-            for (String include : new String[]{"", " include (i)"}) {
-                for (boolean isMergeAppend : new boolean[]{false, true}) {
-                    for (boolean isLastPartition : new boolean[]{false, true}) {
-                        final String shape = "include=" + include + ", mergeAppend=" + isMergeAppend + ", last=" + isLastPartition;
-                        createClassicSplitDay(include, false, isLastPartition, false);
-                        setMergeAppend(isMergeAppend);
-
-                        facade.refusedCount.set(0);
-                        facade.isArmed = true;
-                        removeSibling(siblingMinTimestamp());
-                        drainWalQueue();
-                        facade.isArmed = false;
-                        Assert.assertEquals(shape + ": the reseal did not read the symbol once", 1, facade.refusedCount.get());
-                        assertSuspended("could not open");
-                        // the parent's 300 rows and the split's 400
-                        assertQuery("select count() c, sum(i) total from x where ts in '" + SPLIT_DAY + "'")
-                                .noRandomAccess()
-                                .expectSize()
-                                .returns("c\ttotal\n700\t1571650\n");
-
-                        execute("alter table x resume wal");
-                        drainWalQueue();
-                        assertNotSuspended();
-                        assertPostingIndexMatchesLastDirectoryOfSplitDay(shape);
-                        // 1 + 2 + ... + 300
-                        assertQuery("select count() c, sum(i) total from x where ts in '" + SPLIT_DAY + "'")
-                                .noRandomAccess()
-                                .expectSize()
-                                .returns("c\ttotal\n300\t45150\n");
-                    }
-                }
-            }
-        });
-    }
-
-    @Test
-    public void testSplitRemovalRepeatedOverAReadOnlyParentKeepsItsRows() throws Exception {
-        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
-            for (boolean isMergeAppend : new boolean[]{false, true}) {
-                for (boolean isSingleTimestampParent : new boolean[]{false, true}) {
-                    for (boolean isLastPartition : new boolean[]{false, true}) {
-                        for (boolean isSameRange : new boolean[]{false, true}) {
-                            createClassicSplitDay("", isSingleTimestampParent, isLastPartition, false);
-                            setMergeAppend(isMergeAppend);
-                            setFirstPartitionOfSplitDayReadOnly();
-                            final long siblingMinTs = siblingMinTimestamp();
-                            removeSibling(siblingMinTs);
-                            drainWalQueue();
-                            assertNotSuspended();
-
-                            // either the same range again, or the one of the directory that now ends the day
-                            removeSibling(isSameRange ? siblingMinTs : siblingMinTimestamp());
-                            drainWalQueue();
-                            assertNotSuspended();
-                            assertSplitDayReadOnly("the repeated removal");
-                            // 1 + 2 + ... + 300
-                            assertQuery("select count() c, sum(i) s from x where ts in '" + SPLIT_DAY + "'")
-                                    .noRandomAccess()
-                                    .expectSize()
-                                    .returns("c\ts\n300\t45150\n");
-
-                            execute("insert into x values (7, 's2', '2024-01-09T00:00:00')");
-                            drainWalQueue();
-                            assertNotSuspended();
-                            assertQuery("select count() c, sum(i) s from x where ts in '2024-01-09'")
-                                    .noRandomAccess()
-                                    .expectSize()
-                                    .returns("c\ts\n1\t7\n");
-                        }
-                    }
-                }
-            }
-        });
-    }
-
-    @Test
-    public void testSplitRemovalRewriteKeepsReadOnlyAndStampsTheSeqTxn() throws Exception {
-        assertSplitRemovalRewriteKeepsReadOnlyAndStampsTheSeqTxn(false);
-    }
-
-    @Test
-    public void testSplitRemovalRewriteOfACompositeParentKeepsReadOnlyAndStampsTheSeqTxn() throws Exception {
-        assertSplitRemovalRewriteKeepsReadOnlyAndStampsTheSeqTxn(true);
-    }
-
-    @Test
-    public void testSplitRemovalCarvesACutCompositeParentOnlyIntoRoomForItsRecord() throws Exception {
-        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
-            for (boolean isMergeAppend : new boolean[]{false, true}) {
-                for (int roomForPieces = 1; roomForPieces < 3; roomForPieces++) {
-                    final String shape = "isMergeAppend=" + isMergeAppend + ", room=" + roomForPieces;
-                    dropTable();
-                    buildCompositeFrontNextToMoveTailSibling();
-                    final long frontNameTxn = frontNameTxnOfDay("x", SPLIT_DAY);
-                    final long siblingMinTs = siblingMinTimestamp();
-                    plantCutFront(roomForPieces);
-                    node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, Boolean.toString(isMergeAppend));
-
-                    removeSibling(siblingMinTs);
-                    drainWalQueueOnOneWriter();
-                    assertNotSuspended();
-                    final boolean isRewritten = roomForPieces < 2;
-                    Assert.assertEquals(shape, isRewritten, frontNameTxn != frontNameTxnOfDay("x", SPLIT_DAY));
-                    Assert.assertEquals(shape, !isRewritten, isComposite("x", SPLIT_DAY));
-                    assertRowsOfSplitDay(siblingMinTs, false);
-                }
-            }
-        });
-    }
-
-    @Test
-    public void testSquashPartitionsFoldsACutFront() throws Exception {
-        assertSquashPartitionsFoldsTheFront(true);
-    }
-
-    @Test
-    public void testSquashPartitionsFoldsAOnePieceFront() throws Exception {
-        assertSquashPartitionsFoldsTheFront(false);
-    }
-
-    @Test
-    public void testSquashAppendsToAHalfwayFrontWithNoGenerationLeft() throws Exception {
-        final TrimRefusingFacade ff = new TrimRefusingFacade();
-        assertMemoryLeak(ff, () -> {
-            buildCompositeFrontNextToMoveTailSibling();
-            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_HOT_COMMITS, 0);
-            ff.isArmed = true;
-            setCurrentMicros(currentMicros + 2 * Micros.MINUTE_MICROS);
-            runCompactionPassesOnOneWriter("x");
-            Assert.assertTrue("TRIM-FILES was never refused", ff.refusedCount.get() > 0);
-            Assert.assertTrue("the refused trim left the front plain", isComposite("x", SPLIT_DAY));
-            Assert.assertEquals("MAKE-PLAIN did not lower E", 0, deadRowsOfDay("x", SPLIT_DAY));
-            final long frontNameTxn = frontNameTxnOfDay("x", SPLIT_DAY);
-            NearFullGeometryFixture.plantCommittedRecord(engine, "x", parseMicros(SPLIT_DAY + "T00:00:00.000000Z"), LAST_GEOMETRY_GENERATION);
-
-            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MAX_SPLITS, 1);
-            runCompactionPassesOnOneWriter("x");
-            assertNotSuspended();
-            Assert.assertEquals("the day kept a split", 1, partitionCountOfDay("x", SPLIT_DAY));
-            Assert.assertEquals("the squash rewrote the front", frontNameTxn, frontNameTxnOfDay("x", SPLIT_DAY));
-            Assert.assertFalse("the squashed front is composite", isComposite("x", SPLIT_DAY));
-            assertRowsOfSplitDay(Long.MAX_VALUE, false);
-        });
-    }
-
-    @Test
-    public void testSplitRemovalRewriteRecoversFromAFailure() throws Exception {
-        final DirectoryRefusingFacade facade = new DirectoryRefusingFacade(SPLIT_DAY + ".");
-        assertMemoryLeak(facade, () -> {
-            final int retiredGeneration = makeFrontPlainNextToMoveTailSibling();
-            final long frontNameTxn = frontNameTxnOfDay("x", SPLIT_DAY);
-            final long siblingMinTs = siblingMinTimestamp();
-            holdEveryGenerationOfFront(retiredGeneration);
-
-            facade.isArmed = true;
-            removeSibling(siblingMinTs);
-            drainWalQueueOnOneWriter();
-            facade.isArmed = false;
-            Assert.assertEquals("the rewrite did not create its directory once", 1, facade.refusedCount.get());
-            assertSuspended("could not create directories");
-            Assert.assertEquals("the failed rewrite moved the front", frontNameTxn, frontNameTxnOfDay("x", SPLIT_DAY));
-            assertRowsOfSplitDay(Long.MAX_VALUE, false);
-
-            execute("alter table x resume wal");
-            drainWalQueueOnOneWriter();
-            assertNotSuspended();
-            Assert.assertNotEquals("the retry did not rewrite the front", frontNameTxn, frontNameTxnOfDay("x", SPLIT_DAY));
-            insertIntoFront();
-            assertRowsOfSplitDay(siblingMinTs, true);
-        });
-    }
-
-    @Test
-    public void testSplitRemovalWithMergeAppendOffCarvesDespiteEveryGenerationHeld() throws Exception {
-        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
-            final int retiredGeneration = makeFrontPlainNextToMoveTailSibling();
-            final long frontNameTxn = frontNameTxnOfDay("x", SPLIT_DAY);
-            final long siblingMinTs = siblingMinTimestamp();
-            holdEveryGenerationOfFront(retiredGeneration);
-            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
-
-            removeSibling(siblingMinTs);
-            drainWalQueueOnOneWriter();
-            assertNotSuspended();
-            Assert.assertEquals("the carve rewrote the front", frontNameTxn, frontNameTxnOfDay("x", SPLIT_DAY));
-            Assert.assertFalse("the carve recorded the front as composite", isComposite("x", SPLIT_DAY));
-            Assert.assertEquals("the carve did not split the front's last line off", 2, partitionCountOfDay("x", SPLIT_DAY));
-
-            insertIntoFront();
-            assertRowsOfSplitDay(siblingMinTs, true);
-        });
-    }
-
-    /**
-     * An incremental backup treats a plain partition as unchanged while its name txn, row count and squash counter
-     * all match the archived copy. MOVE-TAIL starts the tail sibling at its first row, not one past the front's last,
-     * so rows timestamped in between still route to the front and append to it in place after MAKE-PLAIN trims it.
-     * Refilling exactly the rows MOVE-TAIL took away returns the front to its original name txn and row count with
-     * different rows, so MAKE-PLAIN must bump the squash counter or the backup reuses the stale archive.
-     */
-    @Test
-    public void testMakePlainBumpsSquashCounterSoARefilledFrontLooksChanged() throws Exception {
+    public void testMakePlainKeepsTheDedupKeyOrderOfTheFront() throws Exception {
         assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
             enableMergeAppend();
             enableCompaction();
@@ -1319,50 +836,33 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
             node1.setProperty(PropertyKey.CAIRO_O3_MID_PARTITION_MAX_SPLITS, 50);
             node1.setProperty(PropertyKey.CAIRO_O3_LAST_PARTITION_MAX_SPLITS, 50);
 
-            // 20000 rows one second apart: the front's last row before 05:00 is row 17999 at 04:59:59.
-            createDayTable("x", "2024-01-01", 20_000);
-            Assert.assertFalse(isComposite("x", "2024-01-01"));
-            final long nameTxnBefore = frontNameTxnOfDay("x", "2024-01-01");
-            final long squashBefore = frontSquashCountOfDay("x", "2024-01-01");
-
-            buildMoveTailWaste("x");
-            pinPieceCap(2);
-            runCompactionPasses("x");
-            Assert.assertFalse("MAKE-PLAIN did not follow MOVE-TAIL", isComposite("x", "2024-01-01"));
-            Assert.assertEquals(18_000, frontRowCountOfDay("x", "2024-01-01"));
-
-            // The gap between the front's last row and the tail's first: these rows land in the front, in place.
-            execute("insert into x select cast(x as int) + 600000 i," +
-                    " timestamp_sequence('2024-01-01T04:59:59.000001', 1L) ts from long_sequence(2000)");
+            execute("create table y (i int, ts timestamp) timestamp(ts) partition by DAY WAL dedup upsert keys(ts, i)");
+            execute("insert into y select cast(x as int) i, timestamp_sequence('2024-01-01', 1000000L) ts from long_sequence(20000)");
             drainWalQueue();
-
-            Assert.assertFalse(isComposite("x", "2024-01-01"));
-            Assert.assertEquals("fixture no longer refills the front in place", nameTxnBefore, frontNameTxnOfDay("x", "2024-01-01"));
-            Assert.assertEquals("fixture no longer refills the front in place", 20_000, frontRowCountOfDay("x", "2024-01-01"));
-            Assert.assertNotEquals(
-                    "front has the archived name txn and row count with different rows, but the same squash counter",
-                    squashBefore,
-                    frontSquashCountOfDay("x", "2024-01-01")
-            );
-        });
-    }
-
-    @Test
-    public void testJoinFoldsACutFrontOnlyIntoRoomForItsRecord() throws Exception {
-        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
-            for (int roomForPieces = 0; roomForPieces < 2; roomForPieces++) {
-                dropTable();
-                buildCompositeFrontNextToMoveTailSibling();
-                plantCutFront(roomForPieces);
-                final long plantedRef = frontGeometryRef();
-
-                runCompactionPassesOnOneWriter("x");
-                assertNotSuspended();
-                final boolean isJoined = roomForPieces == 1;
-                Assert.assertEquals("room=" + roomForPieces, isJoined ? 1 : 2, pieceCountOfDay("x", SPLIT_DAY));
-                Assert.assertEquals("room=" + roomForPieces, isJoined, plantedRef != frontGeometryRef());
-                assertRowsOfSplitDay(Long.MAX_VALUE, false);
+            // each pass adds keys of its own at the timestamps of the ones before
+            for (int i = 0; i < 3; i++) {
+                execute("insert into y select cast(x as int) + 500000 + " + i * 1000 + " i," +
+                        " timestamp_sequence('2024-01-01T05:00:00', 1000000L) ts from long_sequence(200)");
+                drainWalQueue();
             }
+            final String expected = fingerprintOfDay("y", "2024-01-01");
+
+            pinPieceCap(2);
+            for (int i = 0; i < 6; i++) {
+                execute("insert into y (i, ts) select cast(x as int) + 800000, timestamp_sequence('" + nextPassDay() + "', 60*1000000L) from long_sequence(2)");
+                drainWalQueue();
+            }
+            engine.releaseInactive();
+
+            Assert.assertFalse("MAKE-PLAIN did not follow MOVE-TAIL", isComposite("y", "2024-01-01"));
+            Assert.assertEquals(0, deadRowsOfDay("y", "2024-01-01"));
+            Assert.assertEquals(expected, fingerprintOfDay("y", "2024-01-01"));
+            try (TableReader reader = engine.getReader(engine.verifyTableName("y"))) {
+                final TxReader txReader = reader.getTxFile();
+                Assert.assertTrue(txReader.isPartitionDedupSorted(txReader.getPartitionIndex(dayTimestamp(reader, "2024-01-01"))));
+            }
+            assertQuery("select count() from (select ts, i, lag(ts) over () pts, lag(i) over () pi from y where ts in '2024-01-01') where ts = pts and i < pi")
+                    .expectSize().noRandomAccess().returns("count\n0\n");
         });
     }
 
@@ -1463,6 +963,115 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
                             ", diskAfter=" + diskAfter + ']',
                     diskAfter < diskBefore
             );
+        });
+    }
+
+    /**
+     * TRIM-FILES runs while a reader that resolves the partition's CURRENT, one-piece composite shape is
+     * open - and that reader still reads correct rows out of the shortened files.
+     * <p>
+     * This is what {@link io.questdb.cairo.TableReader#mappedRowCount} buys: a reader maps a composite
+     * partition's column files only as far as its highest live piece reaches, not up to {@code E}. The dead
+     * space above the single piece at row 0 is bytes no reader can resolve a row in, so cutting them off
+     * needs no wait for the readers of that shape - only MAKE-PLAIN's own check, which clears the readers
+     * that could still resolve an EARLIER shape with pieces higher up the files.
+     * <p>
+     * The column is VAR-SIZE on purpose. Sizing the mapping by {@code E} does not merely map past the end
+     * of the aux file - it reads the aux entry for the last mapped row to size the DATA mapping, and that
+     * entry now sits in the region TRIM-FILES cut, so it reads 0 and the data vector is mapped empty.
+     * <p>
+     * The reader here opens AFTER MOVE-TAIL, so it pins a transaction at or past the geometry record
+     * MAKE-PLAIN reuses - outside the range MAKE-PLAIN checks, which is the point:
+     * {@link #testMakePlainWaitsForAPinnedReaderThenReclaimsOnceItGoes} covers the reader that IS inside it.
+     */
+    @Test
+    public void testMakePlainTrimsUnderAReaderPinnedAfterMoveTail() throws Exception {
+        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
+            enableMergeAppend();
+            enableCompaction();
+            letPreSplitCut();
+            setCurrentMicros(parseMicros("2024-01-10T00:00:00.000000Z"));
+            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_MIN_SIZE, "1T");
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 512);
+            node1.setProperty(PropertyKey.CAIRO_O3_MID_PARTITION_MAX_SPLITS, 50);
+            node1.setProperty(PropertyKey.CAIRO_O3_LAST_PARTITION_MAX_SPLITS, 50);
+
+            execute("create table y as (select cast(x as int) i, ('v' || x) s," +
+                    " timestamp_sequence('2024-01-01', 1000000L) ts from long_sequence(20000))" +
+                    " timestamp(ts) partition by DAY WAL");
+            drainWalQueue();
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, "1T");
+            for (int i = 0; i < 5; i++) {
+                execute("insert into y select cast(x as int) + 500000 i, ('b' || x) s," +
+                        " timestamp_sequence('2024-01-01T05:00:00', 1000000L) ts from long_sequence(200)");
+                drainWalQueue();
+            }
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 512);
+            pinPieceCap(2);
+
+            // A first pinned reader gets the day to MAKE-PLAIN's eligible shape - MOVE-TAIL runs, MAKE-PLAIN
+            // declines - and then goes.
+            try (TableReader warmup = engine.getReader(engine.verifyTableName("y"))) {
+                Assert.assertNotNull(warmup);
+                runCompactionPassesVarSize("y");
+                Assert.assertTrue("fixture did not reach MOVE-TAIL", isComposite("y", "2024-01-01"));
+                Assert.assertEquals(1, pieceCountOfDay("y", "2024-01-01"));
+                Assert.assertTrue("MOVE-TAIL left no dead space to protect", deadRowsOfDay("y", "2024-01-01") > 0);
+            }
+            engine.releaseInactive();
+
+            final String before = fingerprintOfDayVarSize("y", "2024-01-01");
+            final long diskBefore = diskSizeOfDay("y", "2024-01-01");
+
+            // Clear the backoff the decline above started, so what happens next is not suppressed.
+            setCurrentMicros(currentMicros + 2 * Micros.MINUTE_MICROS);
+
+            long count = 0;
+            long intSum = 0;
+            long strLenSum = 0;
+            final long dayHi = parseMicros("2024-01-02T00:00:00.000000Z");
+            engine.releaseInactive();
+            try (TableReader pinned = engine.getReader(engine.verifyTableName("y"))) {
+                // Pinned but with nothing mapped yet: this reader maps the day only AFTER the trim below,
+                // while still resolving the one-piece composite record.
+                runCompactionPassesVarSize("y");
+                // Still composite in this reader's view, with E above the live row count and the files now
+                // cut to the live row count: mapping to E here faults on the bytes past the end of the file.
+                Assert.assertTrue(pinned.getTxFile().isPartitionComposite(0));
+                Assert.assertTrue(pinned.getPartitionPhysicalRowCount(0) > pinned.getTxFile().getPartitionSize(0));
+                pinned.openPartition(0);
+            }
+            try (RecordCursorFactory f = select("select i, s, ts from y order by ts desc")) {
+                try (RecordCursor c = f.getCursor(sqlExecutionContext)) {
+                    Assert.assertTrue(c.hasNext());
+                    Assert.assertFalse(
+                            "a reader pinned past the geometry record MAKE-PLAIN reuses must not hold it up;" +
+                                    " dead rows: " + deadRowsOfDay("y", "2024-01-01"),
+                            isComposite("y", "2024-01-01")
+                    );
+                    Assert.assertTrue(
+                            "TRIM-FILES did not reclaim the dead bytes [before=" + diskBefore
+                                    + ", after=" + diskSizeOfDay("y", "2024-01-01") + ']',
+                            diskSizeOfDay("y", "2024-01-01") < diskBefore
+                    );
+
+                    do {
+                        if (c.getRecord().getTimestamp(2) >= dayHi) {
+                            continue;
+                        }
+                        count++;
+                        intSum += c.getRecord().getInt(0);
+                        final CharSequence str = c.getRecord().getStrA(1);
+                        strLenSum += str == null ? 0 : str.length();
+                    } while (c.hasNext());
+                }
+            }
+            Assert.assertEquals(
+                    "the cursor read different rows across the trim",
+                    before,
+                    count + "/" + intSum + "/" + strLenSum
+            );
+            Assert.assertEquals("MAKE-PLAIN changed the data", before, fingerprintOfDayVarSize("y", "2024-01-01"));
         });
     }
 
@@ -1698,93 +1307,6 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
     }
 
     /**
-     * MAKE-PLAIN's clampColumnTopsToLiveRows lowers the day's column tops in place (1000 to 264 here) under the
-     * SAME column name txn. The reader's reconcileOpenPartitions0 keys its "reload in place" decision on
-     * {@code ColumnVersionReader.getMaxPartitionVersion}, which folds name txns only, so it takes the
-     * reloadColumnFiles path - which used to size the mapping by the top the column was opened with. The squash
-     * then grows the day back to 1126 rows; the reader mapped 126 rows at file offset 0 and kept reading with top
-     * 1000. reloadColumnFiles now refreshes each column's top from {@code _cv} whenever the column version moved.
-     */
-    @Test
-    public void testLongLivedReaderSeesLateAddedColumnsAfterMakePlainAndSquash() throws Exception {
-        assertMemoryLeak(() -> {
-            enableMergeAppend();
-            enableCompaction();
-            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_MIN_SIZE, "1T");
-
-            execute("create table x as (select cast(x as int) i, rnd_symbol('DE', null, 'EF', 'FG') sym2," +
-                    " timestamp_sequence('2024-01-01', 1000000L) ts from long_sequence(1000))," +
-                    " index(sym2 TYPE POSTING DELTA) timestamp(ts) partition by DAY WAL");
-            drainWalQueue();
-            // Still the last partition, so each top lands at the row count: 1000.
-            execute("alter table x add column v long");
-            execute("alter table x add column sym_top symbol index");
-            execute("alter table x add column ip4 ipv4");
-            execute("alter table x add column var_top varchar");
-            drainWalQueue();
-            // Rows past the original span, carrying the late-added columns.
-            execute("insert into x (i, sym2, ts, v, sym_top, ip4, var_top) select cast(x as int) + 100000, 'DE'," +
-                    " timestamp_sequence('2024-01-01T19:00:00', 1000000L), x, 'NGW', '1.2.3.4', 'abc' from long_sequence(59)");
-            drainWalQueue();
-            // A replace-range commit over [00:04:24, 00:13:13) with 529 rows: leaves a clean front [0, 264)
-            // at row 0 and relocates the rest, the 59 rows above included, to the tail. Three times over,
-            // so the dead space outweighs the tail and MOVE-TAIL is worth its copy.
-            final TableToken xt = engine.verifyTableName("x");
-            for (int round = 0; round < 3; round++) {
-                try (WalWriter ww = engine.getWalWriter(xt)) {
-                    final long lo = MicrosTimestampDriver.floor("2024-01-01T00:04:24.000000Z");
-                    for (int k = 0; k < 529; k++) {
-                        final TableWriter.Row r = ww.newRow(lo + k * 1_000_000L);
-                        r.putInt(0, 200_000 + k);
-                        r.append();
-                    }
-                    ww.commitWithParams(lo, MicrosTimestampDriver.floor("2024-01-01T00:13:13.000000Z"), WAL_DEDUP_MODE_REPLACE_RANGE);
-                }
-                drainWalQueue();
-            }
-            // More rows carrying the late-added columns, merged into the relocated tail.
-            execute("insert into x (i, sym2, ts, v, sym_top, ip4, var_top) select cast(x as int) + 300000, 'EF'," +
-                    " timestamp_sequence('2024-01-01T17:30:00', 1000000L), x + 1000, 'ABC', '5.6.7.8', 'xyz' from long_sequence(67)");
-            drainWalQueue();
-            // A later day, so 2024-01-01 is not the last partition when compaction reaches it.
-            execute("insert into x (i, ts) select cast(x as int) + 400000, timestamp_sequence('2024-01-02', 60*1000000L) from long_sequence(5)");
-            drainWalQueue();
-
-            final String query = "select * from x where ts in '2024-01-01'";
-            final String expected = snapshot(query);
-            Assert.assertTrue("fixture produced no composite partition", isComposite("x", "2024-01-01"));
-
-            pinPieceCap(1);
-            // The pooled reader stays open across the whole compaction, as a live view's does: the base
-            // drainWalQueue skips releaseInactive(), and a query after every commit reloads it in place.
-            for (int i = 0; i < 3; i++) {
-                execute("insert into x (i, ts) select cast(x as int) + 800000, timestamp_sequence('2024-03-0" + (i + 1) + "', 60*1000000L) from long_sequence(2)");
-            }
-            AbstractCairoTest.drainWalQueue();
-            snapshot(query);
-            for (int i = 0; i < 6; i++) {
-                execute("insert into x (i, ts) select cast(x as int) + 900000, timestamp_sequence('" + nextPassDay() + "', 60*1000000L) from long_sequence(2)");
-                AbstractCairoTest.drainWalQueue();
-                snapshot(query);
-            }
-            Assert.assertFalse("MAKE-PLAIN did not run, the fixture proves nothing", isComposite("x", "2024-01-01"));
-
-            final String actual = snapshot(query);
-            try (TableReader r = engine.getReader(xt)) {
-                final int vIdx = r.getMetadata().getColumnIndex("v");
-                Assert.assertEquals(
-                        "the long-lived reader kept the column top MAKE-PLAIN lowered",
-                        r.getColumnVersionReader().getColumnTop(parseMicros("2024-01-01T00:00:00.000000Z"), vIdx),
-                        r.getColumnTop(r.getColumnBase(0), vIdx)
-                );
-            }
-            Assert.assertEquals("the long-lived reader lost the late-added columns' values", expected, actual);
-            engine.releaseAllReaders();
-            Assert.assertEquals("a fresh reader disagrees with the pre-compaction data", expected, snapshot(query));
-        });
-    }
-
-    /**
      * A passive reader that already resolved one composite generation must forget it when reload observes
      * the same directory and geometry reference reused after the partition went plain and composite again.
      */
@@ -1891,6 +1413,52 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
     }
 
     /**
+     * Piece-count candidates form the second priority tier, ordered by their piece count rather than their
+     * partition index. Waste remains disabled so it cannot decide this fixture.
+     */
+    @Test
+    public void testPiecePriorityCompactsTheHighestCountFirst() throws Exception {
+        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
+            enableMergeAppend();
+            enableCompaction();
+            letPreSplitCut();
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 512);
+            node1.setProperty(PropertyKey.CAIRO_O3_MID_PARTITION_MAX_SPLITS, 50);
+            node1.setProperty(PropertyKey.CAIRO_O3_LAST_PARTITION_MAX_SPLITS, 50);
+            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_MIN_SIZE, "1T");
+            setCurrentMicros(parseMicros("2024-01-10T00:00:00.000000Z"));
+
+            createDayTable("x", "2024-01-01", 40_000);
+            execute("INSERT INTO x SELECT cast(x AS int) + 900_000 i," +
+                    " timestamp_sequence('2024-01-02', 1_000_000L) ts FROM long_sequence(40_000)");
+            drainWalQueue();
+            backdate("x", "2024-01-01T02:00:00", 60);
+            backdate("x", "2024-01-01T06:00:00", 60);
+            backdate("x", "2024-01-02T02:00:00", 60);
+            backdate("x", "2024-01-02T06:00:00", 60);
+            backdate("x", "2024-01-02T10:00:00", 60);
+
+            final long olderPiecesBefore = pieceCountOfDay("x", "2024-01-01");
+            final long newerPiecesBefore = pieceCountOfDay("x", "2024-01-02");
+            Assert.assertTrue("older partition has no piece-count pressure", olderPiecesBefore > 1);
+            Assert.assertTrue("newer partition does not have more pieces", newerPiecesBefore > olderPiecesBefore);
+
+            pinPieceCap(1);
+            append("x", nextPassDay(), 2);
+
+            Assert.assertEquals(
+                    "the lower-piece-count partition was compacted first",
+                    olderPiecesBefore,
+                    pieceCountOfDay("x", "2024-01-01")
+            );
+            Assert.assertTrue(
+                    "the highest-piece-count partition was not compacted first",
+                    pieceCountOfDay("x", "2024-01-02") < newerPiecesBefore
+            );
+        });
+    }
+
+    /**
      * REWRITE copies live rows into a brand-new directory and leaves the old one for the ordinary purge
      * to remove once no reader still needs it (see {@code processPartitionRemoveCandidates0}'s scoreboard
      * check) - so a reader pinned to the pre-compaction transaction keeps seeing correct data, even
@@ -1937,28 +1505,591 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
     }
 
     /**
-     * The background sweep already picks this partition up - it is composite and idle, so it is a candidate
-     * either way. What changes is what it does with it: the partition is already one piece at row 0 with
-     * dead space above it, so MAKE-PLAIN and TRIM-FILES reach REWRITE's result IN PLACE, with no copy and
-     * no new directory. The unchanged {@code nameTxn} below is what proves the sweep took that route.
-     * <p>
-     * This is the case the writer's own per-commit path cannot finish on its own: it deferred MAKE-PLAIN
-     * for a reader, and then ingestion stopped, so nothing ever commits to that table again and the retry
-     * never comes round.
+     * MAKE-PLAIN, then a split removal that makes the front composite again through the same writer, with the purge
+     * of the retired generation still pending: the new chain must not reuse the retired generation.
      */
     @Test
-    public void testTheCompactionSweepMakesAnIdlePartitionPlainInPlace() throws Exception {
-        assertSweepMakesIdlePartitionPlainInPlace(false);
+    public void testSplitRemovalAfterMakePlainOpensTheChainOnAFreshGeneration() throws Exception {
+        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
+            final int retiredGeneration = makeFrontPlainNextToMoveTailSibling();
+            final long frontNameTxn = frontNameTxnOfDay("x", SPLIT_DAY);
+            final long siblingMinTs = siblingMinTimestamp();
+
+            removeSibling(siblingMinTs);
+            drainWalQueueHoldingOffMakePlain();
+            assertNotSuspended();
+            Assert.assertEquals("the carve moved the front", frontNameTxn, frontNameTxnOfDay("x", SPLIT_DAY));
+            assertFrontChainStartsAt(retiredGeneration + 1);
+
+            assertPurgeRemovesTheRetiredGeneration(retiredGeneration, retiredGeneration + 1);
+            insertIntoFront();
+            assertRowsOfSplitDay(siblingMinTs, true);
+        });
+    }
+
+    @Test
+    public void testSplitRemovalAfterMakePlainRecoversFromAFailedCarve() throws Exception {
+        final DirectoryRefusingFacade facade = new DirectoryRefusingFacade(SPLIT_DAY + "T");
+        assertMemoryLeak(facade, () -> {
+            final int retiredGeneration = makeFrontPlainNextToMoveTailSibling();
+            final long siblingMinTs = siblingMinTimestamp();
+
+            facade.isArmed = true;
+            removeSibling(siblingMinTs);
+            drainWalQueueOnOneWriter();
+            facade.isArmed = false;
+            Assert.assertEquals("the carve did not create its split directory once", 1, facade.refusedCount.get());
+            assertSuspended("could not open");
+            Assert.assertFalse("the failed carve left the front composite", isComposite("x", SPLIT_DAY));
+            Assert.assertEquals("the failed carve changed the day's partitions", 2, partitionCountOfDay("x", SPLIT_DAY));
+            Assert.assertFalse("the failed carve wrote a geometry record", hasFrontGeometryFile(retiredGeneration + 1));
+
+            execute("alter table x resume wal");
+            drainWalQueueHoldingOffMakePlain();
+            assertNotSuspended();
+            assertFrontChainStartsAt(retiredGeneration + 1);
+
+            assertPurgeRemovesTheRetiredGeneration(retiredGeneration, retiredGeneration + 1);
+            Assert.assertFalse("the carves left a file past the live generation", hasFrontGeometryFile(retiredGeneration + 2));
+            insertIntoFront();
+            assertRowsOfSplitDay(siblingMinTs, true);
+        });
+    }
+
+    @Test
+    public void testSplitRemovalAfterMakePlainRecoversFromAFailedPublish() throws Exception {
+        final GeometryWriteFailingFacade facade = new GeometryWriteFailingFacade();
+        assertMemoryLeak(facade, () -> {
+            final int retiredGeneration = makeFrontPlainNextToMoveTailSibling();
+            final long siblingMinTs = siblingMinTimestamp();
+            final String rowsBefore = fingerprintOfDay("x", SPLIT_DAY);
+
+            facade.isArmed = true;
+            removeSibling(siblingMinTs);
+            drainWalQueueOnOneWriter();
+            facade.isArmed = false;
+            assertSuspended("could not append partition geometry");
+            Assert.assertFalse("the failed publish left the front composite", isComposite("x", SPLIT_DAY));
+            Assert.assertEquals("the failed publish changed the day's partitions", 2, partitionCountOfDay("x", SPLIT_DAY));
+            // not assertQuery(): its engine.clear() drops the pending purge
+            Assert.assertEquals("the failed publish changed the day's rows", rowsBefore, fingerprintOfDay("x", SPLIT_DAY));
+
+            execute("alter table x resume wal");
+            drainWalQueueHoldingOffMakePlain();
+            assertNotSuspended();
+            // the failed write left a whole record in the generation after the retired one
+            assertFrontChainStartsAt(retiredGeneration + 2);
+
+            assertPurgeRemovesTheRetiredGeneration(retiredGeneration, retiredGeneration + 2);
+            insertIntoFront();
+            assertRowsOfSplitDay(siblingMinTs, true);
+        });
+    }
+
+    @Test
+    public void testSplitRemovalCarvesACutCompositeParentOnlyIntoRoomForItsRecord() throws Exception {
+        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
+            for (boolean isMergeAppend : new boolean[]{false, true}) {
+                for (int roomForPieces = 1; roomForPieces < 3; roomForPieces++) {
+                    final String shape = "isMergeAppend=" + isMergeAppend + ", room=" + roomForPieces;
+                    dropTable();
+                    buildCompositeFrontNextToMoveTailSibling();
+                    final long frontNameTxn = frontNameTxnOfDay("x", SPLIT_DAY);
+                    final long siblingMinTs = siblingMinTimestamp();
+                    plantCutFront(roomForPieces);
+                    node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, Boolean.toString(isMergeAppend));
+
+                    removeSibling(siblingMinTs);
+                    drainWalQueueOnOneWriter();
+                    assertNotSuspended();
+                    final boolean isRewritten = roomForPieces < 2;
+                    Assert.assertEquals(shape, isRewritten, frontNameTxn != frontNameTxnOfDay("x", SPLIT_DAY));
+                    Assert.assertEquals(shape, !isRewritten, isComposite("x", SPLIT_DAY));
+                    assertRowsOfSplitDay(siblingMinTs, false);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSplitRemovalIndexesOnlyTheRowsOfTheNewDirectory() throws Exception {
+        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
+            for (String include : new String[]{"", " include (i)"}) {
+                for (boolean isMergeAppend : new boolean[]{false, true}) {
+                    for (boolean isSingleTimestampParent : new boolean[]{false, true}) {
+                        for (boolean isLastPartition : new boolean[]{false, true}) {
+                            final String shape = "include=" + include + ", mergeAppend=" + isMergeAppend
+                                    + ", singleTimestampParent=" + isSingleTimestampParent + ", last=" + isLastPartition;
+                            createClassicSplitDay(include, isSingleTimestampParent, isLastPartition, false);
+                            setMergeAppend(isMergeAppend);
+
+                            removeSibling(siblingMinTimestamp());
+                            drainWalQueue();
+                            assertNotSuspended();
+                            assertPostingIndexMatchesLastDirectoryOfSplitDay(shape);
+                            // i = 1, 6, .., 296
+                            assertQuery("select count() c, sum(i) total from x where s = 's1' and ts in '" + SPLIT_DAY + "'")
+                                    .noRandomAccess()
+                                    .expectSize()
+                                    .returns("c\ttotal\n60\t8910\n");
+
+                            execute("insert into x select 1_000, 's1', timestamp_sequence('2024-01-01T12:00:00', 1_000_000L) from long_sequence(5)");
+                            drainWalQueue();
+                            engine.releaseAllReaders();
+                            engine.releaseAllWriters();
+                            assertNotSuspended();
+                            assertPostingIndexMatchesLastDirectoryOfSplitDay(shape);
+                            assertQuery("select count() c, sum(i) total from x where s = 's1' and ts in '" + SPLIT_DAY + "'")
+                                    .noRandomAccess()
+                                    .expectSize()
+                                    .returns("c\ttotal\n65\t13910\n");
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSplitRemovalKeepsTheRowsOfAReadOnlyCompositeParentReadOnly() throws Exception {
+        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
+            buildCompositeFrontNextToMoveTailSibling();
+            final long siblingMinTs = siblingMinTimestamp();
+            setFirstPartitionOfSplitDayReadOnly();
+
+            removeSibling(siblingMinTs);
+            drainWalQueueHoldingOffMakePlain();
+            assertNotSuspended();
+            Assert.assertEquals("the carve left no split", 2, partitionCountOfDay("x", SPLIT_DAY));
+            assertSplitDayReadOnly("composite parent");
+
+            insertIntoFront();
+            assertNotSuspended();
+            assertRowsOfSplitDay(siblingMinTs, false);
+        });
+    }
+
+    @Test
+    public void testSplitRemovalKeepsTheRowsOfAReadOnlyParentReadOnly() throws Exception {
+        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
+            for (boolean isDedup : new boolean[]{false, true}) {
+                for (boolean isMergeAppend : new boolean[]{false, true}) {
+                    for (boolean isSingleTimestampParent : new boolean[]{false, true}) {
+                        for (boolean isLastPartition : new boolean[]{false, true}) {
+                            final String shape = "dedup=" + isDedup + ", mergeAppend=" + isMergeAppend
+                                    + ", singleTimestampParent=" + isSingleTimestampParent + ", last=" + isLastPartition;
+                            createClassicSplitDay("", isSingleTimestampParent, isLastPartition, isDedup);
+                            setMergeAppend(isMergeAppend);
+                            setFirstPartitionOfSplitDayReadOnly();
+                            final long siblingMinTs = siblingMinTimestamp();
+                            final String snapshotBefore = snapshot("select count() c, sum(i) s from x");
+                            // nothing in the day can precede a single timestamp at its start
+                            final boolean hasOutOfOrderWrite = !isSingleTimestampParent || !isLastPartition;
+                            final boolean isSuspendedByTheWrite = hasOutOfOrderWrite && isDedup;
+
+                            try (TableReader pinned = engine.getReader(engine.verifyTableName("x"))) {
+                                removeSibling(siblingMinTs);
+                                drainWalQueue();
+                                assertNotSuspended();
+                                Assert.assertEquals(shape, isSingleTimestampParent ? 1 : 2, partitionCountOfDay("x", SPLIT_DAY));
+                                assertSplitDayReadOnly(shape);
+                                if (isSingleTimestampParent) {
+                                    assertFrontStampedWithTheLastSeqTxn(shape);
+                                }
+
+                                if (hasOutOfOrderWrite) {
+                                    // inside the range of the directory that a carve of the parent creates
+                                    execute("insert into x values (1_000, 's1', '2024-01-01T00:04:58.500000Z')");
+                                    drainWalQueue();
+                                }
+                                if (isSuspendedByTheWrite) {
+                                    assertSuspended("cannot insert into read-only partition");
+                                } else {
+                                    assertNotSuspended();
+                                    execute("insert into x values (7, 's2', '2024-01-09T00:00:00')");
+                                    drainWalQueue();
+                                    assertNotSuspended();
+                                }
+                                Assert.assertEquals(shape, snapshotBefore, countAndSum(pinned));
+                            }
+                            engine.releaseAllReaders();
+                            engine.releaseAllWriters();
+                            if (!isSuspendedByTheWrite) {
+                                assertQuery("select count() c, sum(i) s from x where ts in '2024-01-09'")
+                                        .noRandomAccess()
+                                        .expectSize()
+                                        .returns("c\ts\n1\t7\n");
+                            }
+                            // 1 + 2 + ... + 300
+                            assertQuery("select count() c, sum(i) s from x where ts in '" + SPLIT_DAY + "'")
+                                    .noRandomAccess()
+                                    .expectSize()
+                                    .returns("c\ts\n300\t45150\n");
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSplitRemovalKeepsWhatTheCommitWritesIntoANewColumn() throws Exception {
+        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
+            for (int roomForPieces = -1; roomForPieces < 6; roomForPieces++) {
+                final String shape = roomForPieces < 0 ? "nothing planted" : "room=" + roomForPieces;
+                dropTable();
+                buildCompositeFrontNextToMoveTailSibling();
+                execute("alter table x add column c int");
+                drainWalQueueOnOneWriter();
+                final long lo = siblingMinTimestamp() - 100 * Micros.SECOND_MICROS;
+                final String rowsBelowLo = "select count() n, count(c) nc, sum(i) si from x where ts in '" + SPLIT_DAY + "' and ts < " + lo + "L::timestamp";
+                final String before = snapshot(rowsBelowLo);
+                if (roomForPieces > -1) {
+                    NearFullGeometryFixture.plantCommittedRecord(
+                            engine,
+                            "x",
+                            parseMicros(SPLIT_DAY + "T00:00:00.000000Z"),
+                            LAST_GEOMETRY_GENERATION,
+                            roomForPieces,
+                            false,
+                            0,
+                            0,
+                            0
+                    );
+                }
+                replaceRestOfDayWithNewColumnRows(lo);
+                drainWalQueueOnOneWriter();
+                assertNotSuspended();
+                Assert.assertEquals(shape, before, snapshot(rowsBelowLo));
+                assertQuery("select count() n, count(c) nc, sum(c) sc, sum(i) si from x where ts >= " + lo + "L::timestamp and ts < '2024-01-02'")
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("n\tnc\tsc\tsi\n50\t50\t351225\t45001225\n");
+            }
+        });
     }
 
     /**
-     * {@link #testTheCompactionSweepMakesAnIdlePartitionPlainInPlace} on a frozen partition: the freeze keeps
-     * writes out, not the sweep, and MAKE-PLAIN works on the partition's own {@code _txn} entry in place, so the
-     * READ ONLY flag stays where it was.
+     * The day has no geometry generation left, so the commit rewrites it as a fresh version. The column added last has
+     * no rows in the day yet: the rewrite reserves it for every row of the day, writes only the commit's 50 and leaves
+     * the rest as NULLs under the column's top. The trim gives the rows it reserved and never wrote back.
      */
     @Test
-    public void testTheCompactionSweepMakesAReadOnlyIdlePartitionPlainInPlaceAndKeepsItReadOnly() throws Exception {
-        assertSweepMakesIdlePartitionPlainInPlace(true);
+    public void testSplitRemovalLeavesNoUnwrittenReservationInANewColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            buildCompositeFrontNextToMoveTailSibling();
+            execute("alter table x add column c int");
+            drainWalQueueOnOneWriter();
+            final long lo = siblingMinTimestamp() - 100 * Micros.SECOND_MICROS;
+            final long day = parseMicros(SPLIT_DAY + "T00:00:00.000000Z");
+            NearFullGeometryFixture.plantCommittedRecord(engine, "x", day, LAST_GEOMETRY_GENERATION, 0, false, 0, 0, 0);
+            replaceRestOfDayWithNewColumnRows(lo);
+            drainWalQueueOnOneWriter();
+            assertNotSuspended();
+
+            final TableToken tt = engine.verifyTableName("x");
+            try (TableReader reader = engine.getReader(tt); Path path = new Path()) {
+                // The fixture, not the fix: a fresh, plain version of the day holding the commit's rows past the top.
+                Assert.assertEquals(day, reader.getTxFile().getPartitionTimestampByIndex(0));
+                Assert.assertFalse(reader.getTxFile().isPartitionComposite(0));
+                final int c = reader.getMetadata().getColumnIndex("c");
+                final long top = reader.getColumnVersionReader().getColumnTop(day, c);
+                Assert.assertEquals(50, reader.getTxFile().getPartitionSize(0) - top);
+                Assert.assertTrue("the rewrite left no NULL under the top [top=" + top + ']', top * Integer.BYTES > Files.PAGE_SIZE);
+                path.of(configuration.getDbRoot()).concat(tt.getDirName());
+                TableUtils.setPathForNativePartition(path, reader.getMetadata().getTimestampType(), reader.getPartitionedBy(), day, reader.getTxFile().getPartitionNameTxn(0));
+                final long length = configuration.getFilesFacade().length(TableUtils.dFile(path, "c", reader.getColumnVersionReader().getColumnNameTxn(day, c)));
+                // Windows refuses to shorten a file while any view of it is mapped.
+                if (!Os.isWindows()) {
+                    Assert.assertEquals(Files.ceilPageSize(50 * Integer.BYTES), length);
+                }
+            }
+            assertQuery("select count() n, count(c) nc, sum(c) sc, sum(i) si from x where ts >= " + lo + "L::timestamp and ts < '2024-01-02'")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("n\tnc\tsc\tsi\n50\t50\t351225\t45001225\n");
+        });
+    }
+
+    @Test
+    public void testSplitRemovalOfACompositeParentKeepsItsCommittedGenerationWhenItFails() throws Exception {
+        final DirectoryRefusingFacade facade = new DirectoryRefusingFacade(SPLIT_DAY + "T");
+        assertMemoryLeak(facade, () -> {
+            buildCompositeFrontNextToMoveTailSibling();
+            final long siblingMinTs = siblingMinTimestamp();
+            final long committedRef = frontGeometryRef();
+            final int generation = TxReader.geometryGeneration(committedRef);
+            final long committedLength = frontGeometryFileLength(generation);
+
+            facade.isArmed = true;
+            removeSibling(siblingMinTs);
+            drainWalQueueOnOneWriter();
+            facade.isArmed = false;
+            Assert.assertEquals("the carve did not create its split directory once", 1, facade.refusedCount.get());
+            assertSuspended("could not open");
+            Assert.assertEquals("the failed carve moved the committed ref", committedRef, frontGeometryRef());
+            Assert.assertEquals("the failed carve touched the committed generation", committedLength, frontGeometryFileLength(generation));
+            Assert.assertFalse("the failed carve opened a generation", hasFrontGeometryFile(generation + 1));
+            assertRowsOfSplitDay(Long.MAX_VALUE, false);
+
+            execute("alter table x resume wal");
+            drainWalQueueOnOneWriter();
+            assertNotSuspended();
+            insertIntoFront();
+            assertRowsOfSplitDay(siblingMinTs, true);
+        });
+    }
+
+    @Test
+    public void testSplitRemovalOfASingleTimestampParentPublishesNoGeometry() throws Exception {
+        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
+            // a classic split: merge-append would leave the parent composite
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 512);
+            node1.setProperty(PropertyKey.CAIRO_O3_MID_PARTITION_MAX_SPLITS, 50);
+            execute("create table x (i int, ts timestamp) timestamp(ts) partition by DAY WAL");
+            execute("insert into x select x::int, '2024-01-01'::timestamp from long_sequence(8_000)");
+            execute("insert into x select x::int, timestamp_sequence('2024-01-01T03:00:00', 1_000_000L) from long_sequence(200)");
+            execute("insert into x select x::int, timestamp_sequence('2024-01-05', 1_000_000L) from long_sequence(2)");
+            drainWalQueue();
+            execute("insert into x select x::int, timestamp_sequence('2024-01-01T03:00:00', 1_000_000L) from long_sequence(10)");
+            drainWalQueue();
+            Assert.assertEquals("fixture did not split the day", 2, partitionCountOfDay("x", SPLIT_DAY));
+            final long frontNameTxn = frontNameTxnOfDay("x", SPLIT_DAY);
+            enableMergeAppend();
+
+            removeSibling(siblingMinTimestamp());
+            drainWalQueue();
+            assertNotSuspended();
+            Assert.assertEquals("the day kept a split", 1, partitionCountOfDay("x", SPLIT_DAY));
+            Assert.assertNotEquals("the parent kept its directory", frontNameTxn, frontNameTxnOfDay("x", SPLIT_DAY));
+            Assert.assertFalse("the parent became composite", isComposite("x", SPLIT_DAY));
+            Assert.assertFalse("a geometry record was published", hasFrontGeometryFile(0));
+            assertFrontStampedWithTheLastSeqTxn("writable parent");
+            try (TableReader reader = engine.getReader(engine.verifyTableName("x"))) {
+                Assert.assertFalse("a writable parent became read-only", reader.getTxFile().isPartitionReadOnly(0));
+            }
+            // 1 + 2 + ... + 8000
+            assertQuery("select count() c, sum(i) s from x where ts in '" + SPLIT_DAY + "'")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("c\ts\n8000\t32004000\n");
+        });
+    }
+
+    @Test
+    public void testSplitRemovalOfTheLastPartition() throws Exception {
+        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
+            final int retiredGeneration = makeFrontPlainNextToMoveTailSibling();
+            execute("alter table x drop partition where ts >= '2024-03-01'");
+            drainWalQueueOnOneWriter();
+            final long siblingMinTs = siblingMinTimestamp();
+
+            removeSibling(siblingMinTs);
+            drainWalQueueHoldingOffMakePlain();
+            assertNotSuspended();
+            assertFrontChainStartsAt(retiredGeneration + 1);
+
+            insertIntoFront();
+            assertRowsOfSplitDay(siblingMinTs, true);
+        });
+    }
+
+    @Test
+    public void testSplitRemovalPreservesEveryColumnType() throws Exception {
+        assertSplitRemovalPreservesTypedFront("timestamp", false, false);
+    }
+
+    @Test
+    public void testSplitRemovalPreservesEveryColumnTypeNanos() throws Exception {
+        assertSplitRemovalPreservesTypedFront("timestamp_ns", false, false);
+    }
+
+    @Test
+    public void testSplitRemovalRecoversFromAFailedReseal() throws Exception {
+        final SymbolReadRefusingFacade facade = new SymbolReadRefusingFacade(SPLIT_DAY + "T000458");
+        assertMemoryLeak(facade, () -> {
+            for (String include : new String[]{"", " include (i)"}) {
+                for (boolean isMergeAppend : new boolean[]{false, true}) {
+                    for (boolean isLastPartition : new boolean[]{false, true}) {
+                        final String shape = "include=" + include + ", mergeAppend=" + isMergeAppend + ", last=" + isLastPartition;
+                        createClassicSplitDay(include, false, isLastPartition, false);
+                        setMergeAppend(isMergeAppend);
+
+                        facade.refusedCount.set(0);
+                        facade.isArmed = true;
+                        removeSibling(siblingMinTimestamp());
+                        drainWalQueue();
+                        facade.isArmed = false;
+                        Assert.assertEquals(shape + ": the reseal did not read the symbol once", 1, facade.refusedCount.get());
+                        assertSuspended("could not open");
+                        // the parent's 300 rows and the split's 400
+                        assertQuery("select count() c, sum(i) total from x where ts in '" + SPLIT_DAY + "'")
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns("c\ttotal\n700\t1571650\n");
+
+                        execute("alter table x resume wal");
+                        drainWalQueue();
+                        assertNotSuspended();
+                        assertPostingIndexMatchesLastDirectoryOfSplitDay(shape);
+                        // 1 + 2 + ... + 300
+                        assertQuery("select count() c, sum(i) total from x where ts in '" + SPLIT_DAY + "'")
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns("c\ttotal\n300\t45150\n");
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSplitRemovalRepeatedOverAReadOnlyParentKeepsItsRows() throws Exception {
+        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
+            for (boolean isMergeAppend : new boolean[]{false, true}) {
+                for (boolean isSingleTimestampParent : new boolean[]{false, true}) {
+                    for (boolean isLastPartition : new boolean[]{false, true}) {
+                        for (boolean isSameRange : new boolean[]{false, true}) {
+                            createClassicSplitDay("", isSingleTimestampParent, isLastPartition, false);
+                            setMergeAppend(isMergeAppend);
+                            setFirstPartitionOfSplitDayReadOnly();
+                            final long siblingMinTs = siblingMinTimestamp();
+                            removeSibling(siblingMinTs);
+                            drainWalQueue();
+                            assertNotSuspended();
+
+                            // either the same range again, or the one of the directory that now ends the day
+                            removeSibling(isSameRange ? siblingMinTs : siblingMinTimestamp());
+                            drainWalQueue();
+                            assertNotSuspended();
+                            assertSplitDayReadOnly("the repeated removal");
+                            // 1 + 2 + ... + 300
+                            assertQuery("select count() c, sum(i) s from x where ts in '" + SPLIT_DAY + "'")
+                                    .noRandomAccess()
+                                    .expectSize()
+                                    .returns("c\ts\n300\t45150\n");
+
+                            execute("insert into x values (7, 's2', '2024-01-09T00:00:00')");
+                            drainWalQueue();
+                            assertNotSuspended();
+                            assertQuery("select count() c, sum(i) s from x where ts in '2024-01-09'")
+                                    .noRandomAccess()
+                                    .expectSize()
+                                    .returns("c\ts\n1\t7\n");
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSplitRemovalRewriteKeepsReadOnlyAndStampsTheSeqTxn() throws Exception {
+        assertSplitRemovalRewriteKeepsReadOnlyAndStampsTheSeqTxn(false);
+    }
+
+    @Test
+    public void testSplitRemovalRewriteOfACompositeParentKeepsReadOnlyAndStampsTheSeqTxn() throws Exception {
+        assertSplitRemovalRewriteKeepsReadOnlyAndStampsTheSeqTxn(true);
+    }
+
+    @Test
+    public void testSplitRemovalRewritePreservesEveryColumnType() throws Exception {
+        assertSplitRemovalPreservesTypedFront("timestamp", false, true);
+    }
+
+    @Test
+    public void testSplitRemovalRewritePreservesEveryColumnTypeNanos() throws Exception {
+        assertSplitRemovalPreservesTypedFront("timestamp_ns", false, true);
+    }
+
+    @Test
+    public void testSplitRemovalRewritePreservesEveryColumnTypeOfTheLastPartition() throws Exception {
+        assertSplitRemovalPreservesTypedFront("timestamp", true, true);
+    }
+
+    @Test
+    public void testSplitRemovalRewriteRecoversFromAFailure() throws Exception {
+        final DirectoryRefusingFacade facade = new DirectoryRefusingFacade(SPLIT_DAY + ".");
+        assertMemoryLeak(facade, () -> {
+            final int retiredGeneration = makeFrontPlainNextToMoveTailSibling();
+            final long frontNameTxn = frontNameTxnOfDay("x", SPLIT_DAY);
+            final long siblingMinTs = siblingMinTimestamp();
+            holdEveryGenerationOfFront(retiredGeneration);
+
+            facade.isArmed = true;
+            removeSibling(siblingMinTs);
+            drainWalQueueOnOneWriter();
+            facade.isArmed = false;
+            Assert.assertEquals("the rewrite did not create its directory once", 1, facade.refusedCount.get());
+            assertSuspended("could not create directories");
+            Assert.assertEquals("the failed rewrite moved the front", frontNameTxn, frontNameTxnOfDay("x", SPLIT_DAY));
+            assertRowsOfSplitDay(Long.MAX_VALUE, false);
+
+            execute("alter table x resume wal");
+            drainWalQueueOnOneWriter();
+            assertNotSuspended();
+            Assert.assertNotEquals("the retry did not rewrite the front", frontNameTxn, frontNameTxnOfDay("x", SPLIT_DAY));
+            insertIntoFront();
+            assertRowsOfSplitDay(siblingMinTs, true);
+        });
+    }
+
+    @Test
+    public void testSplitRemovalWithMergeAppendOffCarvesDespiteEveryGenerationHeld() throws Exception {
+        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
+            final int retiredGeneration = makeFrontPlainNextToMoveTailSibling();
+            final long frontNameTxn = frontNameTxnOfDay("x", SPLIT_DAY);
+            final long siblingMinTs = siblingMinTimestamp();
+            holdEveryGenerationOfFront(retiredGeneration);
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+
+            removeSibling(siblingMinTs);
+            drainWalQueueOnOneWriter();
+            assertNotSuspended();
+            Assert.assertEquals("the carve rewrote the front", frontNameTxn, frontNameTxnOfDay("x", SPLIT_DAY));
+            Assert.assertFalse("the carve recorded the front as composite", isComposite("x", SPLIT_DAY));
+            Assert.assertEquals("the carve did not split the front's last line off", 2, partitionCountOfDay("x", SPLIT_DAY));
+
+            insertIntoFront();
+            assertRowsOfSplitDay(siblingMinTs, true);
+        });
+    }
+
+    @Test
+    public void testSquashAppendsToAHalfwayFrontWithNoGenerationLeft() throws Exception {
+        final TrimRefusingFacade ff = new TrimRefusingFacade();
+        assertMemoryLeak(ff, () -> {
+            buildCompositeFrontNextToMoveTailSibling();
+            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_HOT_COMMITS, 0);
+            ff.isArmed = true;
+            setCurrentMicros(currentMicros + 2 * Micros.MINUTE_MICROS);
+            runCompactionPassesOnOneWriter("x");
+            Assert.assertTrue("TRIM-FILES was never refused", ff.refusedCount.get() > 0);
+            Assert.assertTrue("the refused trim left the front plain", isComposite("x", SPLIT_DAY));
+            Assert.assertEquals("MAKE-PLAIN did not lower E", 0, deadRowsOfDay("x", SPLIT_DAY));
+            final long frontNameTxn = frontNameTxnOfDay("x", SPLIT_DAY);
+            NearFullGeometryFixture.plantCommittedRecord(engine, "x", parseMicros(SPLIT_DAY + "T00:00:00.000000Z"), LAST_GEOMETRY_GENERATION);
+
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MAX_SPLITS, 1);
+            runCompactionPassesOnOneWriter("x");
+            assertNotSuspended();
+            Assert.assertEquals("the day kept a split", 1, partitionCountOfDay("x", SPLIT_DAY));
+            Assert.assertEquals("the squash rewrote the front", frontNameTxn, frontNameTxnOfDay("x", SPLIT_DAY));
+            Assert.assertFalse("the squashed front is composite", isComposite("x", SPLIT_DAY));
+            assertRowsOfSplitDay(Long.MAX_VALUE, false);
+        });
+    }
+
+    @Test
+    public void testSquashPartitionsFoldsACutFront() throws Exception {
+        assertSquashPartitionsFoldsTheFront(true);
+    }
+
+    @Test
+    public void testSquashPartitionsFoldsAOnePieceFront() throws Exception {
+        assertSquashPartitionsFoldsTheFront(false);
     }
 
     /**
@@ -2018,137 +2149,6 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
                             pieceCount
                             1
                             """);
-        });
-    }
-
-
-    /**
-     * Waste-ratio candidates outrank every other tier, and the largest percentage wins within the tier.
-     * The older partition below has waste too, so selecting by partition index would compact the wrong one.
-     */
-    @Test
-    public void testWastePriorityCompactsTheHighestRatioFirst() throws Exception {
-        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
-            enableMergeAppend();
-            enableCompaction();
-            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_MIN_SIZE, "1T");
-            setCurrentMicros(parseMicros("2024-01-10T00:00:00.000000Z"));
-
-            createDayTable("x", "2024-01-01", 4_000);
-            append("x", "2024-01-02", 4_000);
-            backdate("x", "2024-01-01T00:30:00", 400);
-            backdate("x", "2024-01-02T00:30:00", 400);
-            backdate("x", "2024-01-02T00:30:00", 400);
-
-            final long olderDeadBefore = deadRowsOfDay("x", "2024-01-01");
-            final long newerDeadBefore = deadRowsOfDay("x", "2024-01-02");
-            final long olderLive = scalar("SELECT coalesce(sum(numRows), 0) FROM table_partitions('x')" +
-                    " WHERE name LIKE '2024-01-01%'");
-            final long newerLive = scalar("SELECT coalesce(sum(numRows), 0) FROM table_partitions('x')" +
-                    " WHERE name LIKE '2024-01-02%'");
-            Assert.assertTrue("older partition has no waste", olderDeadBefore > 0);
-            Assert.assertTrue(
-                    "newer partition does not have the higher waste ratio",
-                    newerDeadBefore * olderLive > olderDeadBefore * newerLive
-            );
-
-            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_MIN_SIZE, "1");
-            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_TABLE_PRESSURE_DEAD_RATIO, "0.05");
-            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_ROWS_RATIO, "0.1");
-            append("x", nextPassDay(), 2);
-
-            Assert.assertEquals("the lower-ratio partition was compacted first", olderDeadBefore, deadRowsOfDay("x", "2024-01-01"));
-            Assert.assertEquals("the highest-ratio partition was not compacted first", 0, deadRowsOfDay("x", "2024-01-02"));
-        });
-    }
-
-    /**
-     * Piece-count candidates form the second priority tier, ordered by their piece count rather than their
-     * partition index. Waste remains disabled so it cannot decide this fixture.
-     */
-    @Test
-    public void testPiecePriorityCompactsTheHighestCountFirst() throws Exception {
-        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
-            enableMergeAppend();
-            enableCompaction();
-            letPreSplitCut();
-            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 512);
-            node1.setProperty(PropertyKey.CAIRO_O3_MID_PARTITION_MAX_SPLITS, 50);
-            node1.setProperty(PropertyKey.CAIRO_O3_LAST_PARTITION_MAX_SPLITS, 50);
-            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_MIN_SIZE, "1T");
-            setCurrentMicros(parseMicros("2024-01-10T00:00:00.000000Z"));
-
-            createDayTable("x", "2024-01-01", 40_000);
-            execute("INSERT INTO x SELECT cast(x AS int) + 900_000 i," +
-                    " timestamp_sequence('2024-01-02', 1_000_000L) ts FROM long_sequence(40_000)");
-            drainWalQueue();
-            backdate("x", "2024-01-01T02:00:00", 60);
-            backdate("x", "2024-01-01T06:00:00", 60);
-            backdate("x", "2024-01-02T02:00:00", 60);
-            backdate("x", "2024-01-02T06:00:00", 60);
-            backdate("x", "2024-01-02T10:00:00", 60);
-
-            final long olderPiecesBefore = pieceCountOfDay("x", "2024-01-01");
-            final long newerPiecesBefore = pieceCountOfDay("x", "2024-01-02");
-            Assert.assertTrue("older partition has no piece-count pressure", olderPiecesBefore > 1);
-            Assert.assertTrue("newer partition does not have more pieces", newerPiecesBefore > olderPiecesBefore);
-
-            pinPieceCap(1);
-            append("x", nextPassDay(), 2);
-
-            Assert.assertEquals(
-                    "the lower-piece-count partition was compacted first",
-                    olderPiecesBefore,
-                    pieceCountOfDay("x", "2024-01-01")
-            );
-            Assert.assertTrue(
-                    "the highest-piece-count partition was not compacted first",
-                    pieceCountOfDay("x", "2024-01-02") < newerPiecesBefore
-            );
-        });
-    }
-
-    /**
-     * The table-pressure percentage uses every live row visible to the user as its denominator, including
-     * rows in plain partitions. Dead rows do not join that denominator: 100 live rows plus 50 dead rows is
-     * 50% dead, not 33% of a 150-row physical extent.
-     */
-    @Test
-    public void testTablePressurePercentageUsesVisibleTableRows() throws Exception {
-        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
-            enableMergeAppend();
-            enableCompaction();
-            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_ROWS_RATIO, "10");
-            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_MIN_SIZE, "1");
-            setCurrentMicros(parseMicros("2024-01-10T00:00:00.000000Z"));
-
-            createDayTable("x", "2024-01-01", 4_000);
-            backdate("x", "2024-01-01T00:30:00", 400);
-            backdate("x", "2024-01-01T00:30:00", 400);
-            backdate("x", "2024-01-01T00:30:00", 400);
-
-            // Add enough plain rows to put the whole table below 50%, while the composite partition alone
-            // remains above 50%. The old composite-only denominator would therefore compact this fixture.
-            execute("INSERT INTO x SELECT cast(x AS int) + 900_000 i," +
-                    " timestamp_sequence('2024-01-02', 1_000_000L) ts FROM long_sequence(100_000)");
-            drainWalQueue();
-
-            final long deadBefore = deadRows("x");
-            final long compositeLive = scalar("SELECT coalesce(sum(numRows), 0) FROM table_partitions('x')" +
-                    " WHERE name LIKE '2024-01-01%'");
-            final long tableLive = liveRows("x");
-            Assert.assertTrue("fixture does not cross 50% with the composite-only denominator", deadBefore > compositeLive);
-            Assert.assertTrue("fixture is not below 50% of the table's visible rows", deadBefore * 100 < tableLive * 50);
-
-            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_TABLE_DEAD_THRESHOLD_PERCENT, "50");
-            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_TABLE_DEAD_THRESHOLD, "1");
-            runCompactionPasses("x");
-
-            Assert.assertEquals(
-                    "table pressure ignored live rows in plain partitions",
-                    deadBefore,
-                    deadRows("x")
-            );
         });
     }
 
@@ -2217,6 +2217,50 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
     }
 
     /**
+     * The table-pressure percentage uses every live row visible to the user as its denominator, including
+     * rows in plain partitions. Dead rows do not join that denominator: 100 live rows plus 50 dead rows is
+     * 50% dead, not 33% of a 150-row physical extent.
+     */
+    @Test
+    public void testTablePressurePercentageUsesVisibleTableRows() throws Exception {
+        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
+            enableMergeAppend();
+            enableCompaction();
+            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_ROWS_RATIO, "10");
+            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_MIN_SIZE, "1");
+            setCurrentMicros(parseMicros("2024-01-10T00:00:00.000000Z"));
+
+            createDayTable("x", "2024-01-01", 4_000);
+            backdate("x", "2024-01-01T00:30:00", 400);
+            backdate("x", "2024-01-01T00:30:00", 400);
+            backdate("x", "2024-01-01T00:30:00", 400);
+
+            // Add enough plain rows to put the whole table below 50%, while the composite partition alone
+            // remains above 50%. The old composite-only denominator would therefore compact this fixture.
+            execute("INSERT INTO x SELECT cast(x AS int) + 900_000 i," +
+                    " timestamp_sequence('2024-01-02', 1_000_000L) ts FROM long_sequence(100_000)");
+            drainWalQueue();
+
+            final long deadBefore = deadRows("x");
+            final long compositeLive = scalar("SELECT coalesce(sum(numRows), 0) FROM table_partitions('x')" +
+                    " WHERE name LIKE '2024-01-01%'");
+            final long tableLive = liveRows("x");
+            Assert.assertTrue("fixture does not cross 50% with the composite-only denominator", deadBefore > compositeLive);
+            Assert.assertTrue("fixture is not below 50% of the table's visible rows", deadBefore * 100 < tableLive * 50);
+
+            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_TABLE_DEAD_THRESHOLD_PERCENT, "50");
+            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_TABLE_DEAD_THRESHOLD, "1");
+            runCompactionPasses("x");
+
+            Assert.assertEquals(
+                    "table pressure ignored live rows in plain partitions",
+                    deadBefore,
+                    deadRows("x")
+            );
+        });
+    }
+
+    /**
      * The table-wide rule fires on the ratio of dead to live rows across the whole table and picks
      * the coldest partition. Here two days are made wasteful and the older one was written to first,
      * so it is the one that must be compacted first.
@@ -2278,6 +2322,71 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
     }
 
     /**
+     * {@link #testTheCompactionSweepMakesAnIdlePartitionPlainInPlace} on a frozen partition: the freeze keeps
+     * writes out, not the sweep, and MAKE-PLAIN works on the partition's own {@code _txn} entry in place, so the
+     * READ ONLY flag stays where it was.
+     */
+    @Test
+    public void testTheCompactionSweepMakesAReadOnlyIdlePartitionPlainInPlaceAndKeepsItReadOnly() throws Exception {
+        assertSweepMakesIdlePartitionPlainInPlace(true);
+    }
+
+    /**
+     * The background sweep already picks this partition up - it is composite and idle, so it is a candidate
+     * either way. What changes is what it does with it: the partition is already one piece at row 0 with
+     * dead space above it, so MAKE-PLAIN and TRIM-FILES reach REWRITE's result IN PLACE, with no copy and
+     * no new directory. The unchanged {@code nameTxn} below is what proves the sweep took that route.
+     * <p>
+     * This is the case the writer's own per-commit path cannot finish on its own: it deferred MAKE-PLAIN
+     * for a reader, and then ingestion stopped, so nothing ever commits to that table again and the retry
+     * never comes round.
+     */
+    @Test
+    public void testTheCompactionSweepMakesAnIdlePartitionPlainInPlace() throws Exception {
+        assertSweepMakesIdlePartitionPlainInPlace(false);
+    }
+
+    /**
+     * Waste-ratio candidates outrank every other tier, and the largest percentage wins within the tier.
+     * The older partition below has waste too, so selecting by partition index would compact the wrong one.
+     */
+    @Test
+    public void testWastePriorityCompactsTheHighestRatioFirst() throws Exception {
+        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
+            enableMergeAppend();
+            enableCompaction();
+            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_MIN_SIZE, "1T");
+            setCurrentMicros(parseMicros("2024-01-10T00:00:00.000000Z"));
+
+            createDayTable("x", "2024-01-01", 4_000);
+            append("x", "2024-01-02", 4_000);
+            backdate("x", "2024-01-01T00:30:00", 400);
+            backdate("x", "2024-01-02T00:30:00", 400);
+            backdate("x", "2024-01-02T00:30:00", 400);
+
+            final long olderDeadBefore = deadRowsOfDay("x", "2024-01-01");
+            final long newerDeadBefore = deadRowsOfDay("x", "2024-01-02");
+            final long olderLive = scalar("SELECT coalesce(sum(numRows), 0) FROM table_partitions('x')" +
+                    " WHERE name LIKE '2024-01-01%'");
+            final long newerLive = scalar("SELECT coalesce(sum(numRows), 0) FROM table_partitions('x')" +
+                    " WHERE name LIKE '2024-01-02%'");
+            Assert.assertTrue("older partition has no waste", olderDeadBefore > 0);
+            Assert.assertTrue(
+                    "newer partition does not have the higher waste ratio",
+                    newerDeadBefore * olderLive > olderDeadBefore * newerLive
+            );
+
+            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_MIN_SIZE, "1");
+            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_TABLE_PRESSURE_DEAD_RATIO, "0.05");
+            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_ROWS_RATIO, "0.1");
+            append("x", nextPassDay(), 2);
+
+            Assert.assertEquals("the lower-ratio partition was compacted first", olderDeadBefore, deadRowsOfDay("x", "2024-01-01"));
+            Assert.assertEquals("the highest-ratio partition was not compacted first", 0, deadRowsOfDay("x", "2024-01-02"));
+        });
+    }
+
+    /**
      * The waste-ratio rule: dead rows must exceed a multiple of the live rows AND a minimum size.
      * Repeated merge-appends of one narrow stride leave a copy of that stride dead each time.
      */
@@ -2329,50 +2438,17 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
         });
     }
 
-    /**
-     * {@code housekeep} calls {@code runCompaction} after EVERY commit, on the WAL-apply throughput path,
-     * and all three of its passes can only ever pick a composite partition. The gate that spares a table
-     * with none of them is {@link TxReader#hasCompositePartitions()}, so pin what it answers: false while
-     * every partition is plain, true the moment one goes composite, and false again once compaction has
-     * folded it back.
-     */
-    @Test
-    public void testHasCompositePartitionsTracksTheOnlyShapeCompactionCanPick() throws Exception {
-        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
-            enableMergeAppend();
-            enableCompaction();
-            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_IDLE_TIMEOUT, "60m");
-
-            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_MIN_SIZE, "1T");
-            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_TABLE_DEAD_THRESHOLD_PERCENT, "99");
-
-            setCurrentMicros(parseMicros("2024-01-10T00:00:00.000000Z"));
-            createDayTable("hc", "2024-01-01", 20_000);
-            Assert.assertFalse("a table of plain partitions has nothing compaction can pick", hasComposite("hc"));
-
-            // Two rewrites of the same stride, so the partition is left composite with dead rows - one
-            // alone gets folded back inline by the planner's own JOIN.
-            backdate("hc", "2024-01-01T06:00:00", 200);
-            backdate("hc", "2024-01-01T06:00:00", 200);
-            Assert.assertTrue("the backdated strides should have left 2024-01-01 composite", hasComposite("hc"));
-
-            setCurrentMicros(parseMicros("2024-01-10T02:00:00.000000Z"));
-            append("hc", "2024-01-05", 10);
-            runCompactionPasses("hc");
-            Assert.assertFalse("compaction folded the last composite partition away", hasComposite("hc"));
-        });
-    }
-
-    private static boolean hasComposite(String table) {
-        try (TableReader reader = engine.getReader(engine.verifyTableName(table))) {
-            return reader.getTxFile().hasCompositePartitions();
-        }
-    }
-
     private static void append(String table, String day, int rows) throws Exception {
         execute("insert into " + table + " select cast(x as int) + 900000 i," +
                 " timestamp_sequence('" + day + "', 60*1000000L) ts from long_sequence(" + rows + ")");
         drainWalQueue();
+    }
+
+    private static void assertFrontChainStartsAt(int generation) throws Exception {
+        Assert.assertTrue("the front is not composite", isComposite("x", SPLIT_DAY));
+        final long ref = frontGeometryRef();
+        Assert.assertEquals("the chain opened on the wrong generation", generation, TxReader.geometryGeneration(ref));
+        Assert.assertEquals("a chain opens at offset 0", 0, TxReader.geometryOffset(ref));
     }
 
     /**
@@ -2448,6 +2524,64 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
         );
     }
 
+    private static void assertNotSuspended() {
+        Assert.assertFalse("the table is suspended", engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("x")));
+    }
+
+    // Only the day's last directory: the one a carve shrinks keeps the entries of the rows that moved out.
+    private static void assertPostingIndexMatchesLastDirectoryOfSplitDay(String shape) throws Exception {
+        try (TableReader reader = engine.getReader(engine.verifyTableName("x"))) {
+            final TxReader txReader = reader.getTxFile();
+            final long dayTs = dayTimestamp(reader, SPLIT_DAY);
+            int partitionIndex = reader.getPartitionCount() - 1;
+            while (txReader.getPartitionFloor(txReader.getPartitionTimestampByIndex(partitionIndex)) != dayTs) {
+                partitionIndex--;
+            }
+            final long rowCount = reader.openPartition(partitionIndex);
+            final int columnIndex = reader.getMetadata().getColumnIndex("s");
+            final IndexReader indexReader = reader.getIndexReader(partitionIndex, columnIndex, IndexReader.DIR_FORWARD);
+            long indexedRows = 0;
+            for (int key = 0, keys = reader.getSymbolMapReader(columnIndex).getSymbolCount(); key <= keys; key++) {
+                try (RowCursor cursor = indexReader.getCursor(key, 0, 100_000)) {
+                    while (cursor.hasNext()) {
+                        final long row = cursor.next();
+                        Assert.assertTrue(shape + ": the index names row " + row + " of " + rowCount, row < rowCount);
+                        indexedRows++;
+                    }
+                }
+            }
+            Assert.assertEquals(shape + ": the index holds the wrong rows", rowCount, indexedRows);
+        }
+    }
+
+    private static void assertPurgeRemovesTheRetiredGeneration(int retiredGeneration, int liveGeneration) throws Exception {
+        runColumnPurgeJob();
+        Assert.assertFalse("the purge kept the retired generation", hasFrontGeometryFile(retiredGeneration));
+        Assert.assertTrue("the purge deleted the live generation", hasFrontGeometryFile(liveGeneration));
+    }
+
+    private static void assertSplitDayReadOnly(String shape) throws Exception {
+        try (TableReader reader = engine.getReader(engine.verifyTableName("x"))) {
+            final TxReader txReader = reader.getTxFile();
+            final long dayTs = dayTimestamp(reader, SPLIT_DAY);
+            for (int p = 0, n = txReader.getPartitionCount(); p < n; p++) {
+                if (txReader.getPartitionFloor(txReader.getPartitionTimestampByIndex(p)) == dayTs) {
+                    Assert.assertTrue(shape + ": partition " + p + " became writable", txReader.isPartitionReadOnly(p));
+                }
+            }
+        }
+    }
+
+    private static void assertSuspended(String message) throws Exception {
+        Assert.assertTrue("the table is not suspended", engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("x")));
+        try (RecordCursorFactory factory = select("select errorMessage from wal_tables() where name = 'x'")) {
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                Assert.assertTrue("wal_tables() does not list the table", cursor.hasNext());
+                TestUtils.assertContains(cursor.getRecord().getStrA(0), message);
+            }
+        }
+    }
+
     private static void assertSweepMakesIdlePartitionPlainInPlace(boolean isReadOnly) throws Exception {
         assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
             enableMergeAppend();
@@ -2521,71 +2655,6 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
         });
     }
 
-    private static void assertFrontChainStartsAt(int generation) throws Exception {
-        Assert.assertTrue("the front is not composite", isComposite("x", SPLIT_DAY));
-        final long ref = frontGeometryRef();
-        Assert.assertEquals("the chain opened on the wrong generation", generation, TxReader.geometryGeneration(ref));
-        Assert.assertEquals("a chain opens at offset 0", 0, TxReader.geometryOffset(ref));
-    }
-
-    private static void assertNotSuspended() {
-        Assert.assertFalse("the table is suspended", engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("x")));
-    }
-
-    // Only the day's last directory: the one a carve shrinks keeps the entries of the rows that moved out.
-    private static void assertPostingIndexMatchesLastDirectoryOfSplitDay(String shape) throws Exception {
-        try (TableReader reader = engine.getReader(engine.verifyTableName("x"))) {
-            final TxReader txReader = reader.getTxFile();
-            final long dayTs = dayTimestamp(reader, SPLIT_DAY);
-            int partitionIndex = reader.getPartitionCount() - 1;
-            while (txReader.getPartitionFloor(txReader.getPartitionTimestampByIndex(partitionIndex)) != dayTs) {
-                partitionIndex--;
-            }
-            final long rowCount = reader.openPartition(partitionIndex);
-            final int columnIndex = reader.getMetadata().getColumnIndex("s");
-            final IndexReader indexReader = reader.getIndexReader(partitionIndex, columnIndex, IndexReader.DIR_FORWARD);
-            long indexedRows = 0;
-            for (int key = 0, keys = reader.getSymbolMapReader(columnIndex).getSymbolCount(); key <= keys; key++) {
-                try (RowCursor cursor = indexReader.getCursor(key, 0, 100_000)) {
-                    while (cursor.hasNext()) {
-                        final long row = cursor.next();
-                        Assert.assertTrue(shape + ": the index names row " + row + " of " + rowCount, row < rowCount);
-                        indexedRows++;
-                    }
-                }
-            }
-            Assert.assertEquals(shape + ": the index holds the wrong rows", rowCount, indexedRows);
-        }
-    }
-
-    private static void assertPurgeRemovesTheRetiredGeneration(int retiredGeneration, int liveGeneration) throws Exception {
-        runColumnPurgeJob();
-        Assert.assertFalse("the purge kept the retired generation", hasFrontGeometryFile(retiredGeneration));
-        Assert.assertTrue("the purge deleted the live generation", hasFrontGeometryFile(liveGeneration));
-    }
-
-    private static void assertSplitDayReadOnly(String shape) throws Exception {
-        try (TableReader reader = engine.getReader(engine.verifyTableName("x"))) {
-            final TxReader txReader = reader.getTxFile();
-            final long dayTs = dayTimestamp(reader, SPLIT_DAY);
-            for (int p = 0, n = txReader.getPartitionCount(); p < n; p++) {
-                if (txReader.getPartitionFloor(txReader.getPartitionTimestampByIndex(p)) == dayTs) {
-                    Assert.assertTrue(shape + ": partition " + p + " became writable", txReader.isPartitionReadOnly(p));
-                }
-            }
-        }
-    }
-
-    private static void assertSuspended(String message) throws Exception {
-        Assert.assertTrue("the table is not suspended", engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("x")));
-        try (RecordCursorFactory factory = select("select errorMessage from wal_tables() where name = 'x'")) {
-            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                Assert.assertTrue("wal_tables() does not list the table", cursor.hasNext());
-                TestUtils.assertContains(cursor.getRecord().getStrA(0), message);
-            }
-        }
-    }
-
     private static void backdate(String table, String ts, int rows) throws Exception {
         execute("insert into " + table + " (i, ts) select cast(x as int) + 500_000 i," +
                 " timestamp_sequence('" + ts + "', 1000000L) ts from long_sequence(" + rows + ")");
@@ -2624,6 +2693,19 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
             backdate(table, "2024-01-01T05:00:00", 200);
         }
         node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 512);
+    }
+
+    /**
+     * Moves the writer's txn past {@link CairoConfiguration#getPartitionCompactionHotCommits()} so the
+     * partitions the fixture just wrote stop counting as hot. Each commit goes to a day of its own, so
+     * none of them adds dead space of its own.
+     */
+    private static void coolPartitions(String table) throws Exception {
+        for (int i = 0; i < node1.getConfiguration().getPartitionCompactionHotCommits() + 1; i++) {
+            execute("insert into " + table + " select cast(x as int) + 700000 + " + (passDay * 10) + " i," +
+                    " timestamp_sequence('" + nextPassDay() + "', 60*1000000L) ts from long_sequence(2)");
+            drainWalQueue();
+        }
     }
 
     private static String countAndSum(TableReader reader) {
@@ -2685,19 +2767,6 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
         drainWalQueue();
     }
 
-    /**
-     * Moves the writer's txn past {@link CairoConfiguration#getPartitionCompactionHotCommits()} so the
-     * partitions the fixture just wrote stop counting as hot. Each commit goes to a day of its own, so
-     * none of them adds dead space of its own.
-     */
-    private static void coolPartitions(String table) throws Exception {
-        for (int i = 0; i < node1.getConfiguration().getPartitionCompactionHotCommits() + 1; i++) {
-            execute("insert into " + table + " select cast(x as int) + 700000 + " + (passDay * 10) + " i," +
-                    " timestamp_sequence('" + nextPassDay() + "', 60*1000000L) ts from long_sequence(2)");
-            drainWalQueue();
-        }
-    }
-
     private static long dayTimestamp(TableReader reader, String day) throws Exception {
         return ColumnType.getTimestampDriver(reader.getMetadata().getTimestampType())
                 .fromMicros(parseMicros(day + "T00:00:00.000000Z"));
@@ -2741,18 +2810,6 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
         }
     }
 
-    /**
-     * Hides {@link AbstractCairoTest#drainWalQueue()} so every one of this file's bare {@code drainWalQueue()}
-     * calls also checks that {@code getPartitionPhysicalRowCount} still matches what the writer actually put
-     * on disk - see {@link TestUtils#assertPhysicalRowCountsMatchFiles}. It first closes idle pooled readers, which
-     * keep partition files mapped, and {@link WindowsMappedTruncateFacade} refuses TRIM-FILES on a mapped file.
-     */
-    protected static void drainWalQueue() {
-        engine.releaseInactive();
-        AbstractCairoTest.drainWalQueue();
-        TestUtils.assertPhysicalRowCountsMatchFiles(engine);
-    }
-
     private static void drainWalQueueHoldingOffMakePlain() {
         try (TableReader reader = engine.getReader(engine.verifyTableName("x"))) {
             Assert.assertNotNull(reader);
@@ -2774,8 +2831,6 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
         drainWalQueue();
     }
 
-    // Compaction is always on now; kept as a no-op so call sites still document intent.
-
     /**
      * Housekeeping on, with the piece-count rule's SCALED cap out of the way. The cap is
      * max(configured floor, liveRows / avg.rows.piece.lim) - see
@@ -2796,26 +2851,11 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
         node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_HOT_COMMITS, 0);
     }
 
-    /**
-     * A 32-row piece floor, so the pre-split cuts these small fixtures into several pieces instead of
-     * rewriting them whole.
-     */
-    private static void letPreSplitCut() {
-        node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_AVG_ROWS_PIECE_LIM, 16);
-    }
-
-    /**
-     * Puts the piece-count rule in play at exactly {@code pieces}: the divisor goes back above any fixture's
-     * row count, so the scaled cap is zero and the flat floor is what fires.
-     */
-    private static void pinPieceCap(int pieces) {
-        node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_AVG_ROWS_PIECE_LIM, Long.MAX_VALUE / 8);
-        node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_PIECE_THRESHOLD, pieces);
-    }
-
     private static void enableMergeAppend() {
         node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
     }
+
+    // Compaction is always on now; kept as a no-op so call sites still document intent.
 
     /**
      * Content fingerprint of ONE day, so the housekeeping commits do not move it. Sums {@code i} by
@@ -2950,6 +2990,12 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
         }
     }
 
+    private static boolean hasComposite(String table) {
+        try (TableReader reader = engine.getReader(engine.verifyTableName(table))) {
+            return reader.getTxFile().hasCompositePartitions();
+        }
+    }
+
     private static boolean hasFrontGeometryFile(int generation) throws Exception {
         return frontGeometryFileLength(generation) > -1;
     }
@@ -3017,6 +3063,18 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
         }
     }
 
+    /**
+     * A 32-row piece floor, so the pre-split cuts these small fixtures into several pieces instead of
+     * rewriting them whole.
+     */
+    private static void letPreSplitCut() {
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_AVG_ROWS_PIECE_LIM, 16);
+    }
+
+    private static long liveRows(String table) throws Exception {
+        return scalar("select coalesce(sum(numRows), 0) live from table_partitions('" + table + "')");
+    }
+
     private static int makeFrontPlainNextToMoveTailSibling() throws Exception {
         return makeFrontPlainNextToMoveTailSibling("timestamp", "");
     }
@@ -3036,10 +3094,6 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
         Assert.assertEquals("compaction changed the day's partitions", 2, partitionCountOfDay("x", SPLIT_DAY));
         Assert.assertTrue("the retired generation is gone before its purge ran", hasFrontGeometryFile(retiredGeneration));
         return retiredGeneration;
-    }
-
-    private static long liveRows(String table) throws Exception {
-        return scalar("select coalesce(sum(numRows), 0) live from table_partitions('" + table + "')");
     }
 
     /**
@@ -3076,6 +3130,15 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
         }
     }
 
+    /**
+     * Puts the piece-count rule in play at exactly {@code pieces}: the divisor goes back above any fixture's
+     * row count, so the scaled cap is zero and the flat floor is what fires.
+     */
+    private static void pinPieceCap(int pieces) {
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_AVG_ROWS_PIECE_LIM, Long.MAX_VALUE / 8);
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_PIECE_THRESHOLD, pieces);
+    }
+
     private static void plantCutFront(int roomForPieces) throws Exception {
         final long cutRow = 1_000;
         NearFullGeometryFixture.plantCommittedRecord(
@@ -3103,12 +3166,31 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
     }
 
     /**
+     * Replaces the day from {@code lo} on with 50 rows a second apart, i = 900_000.., and c = 7_000.. in the column
+     * added last.
+     */
+    private static void replaceRestOfDayWithNewColumnRows(long lo) throws Exception {
+        try (WalWriter walWriter = engine.getWalWriter(engine.verifyTableName("x"))) {
+            final int iIndex = walWriter.getMetadata().getColumnIndex("i");
+            final int cIndex = walWriter.getMetadata().getColumnIndex("c");
+            for (int r = 0; r < 50; r++) {
+                final TableWriter.Row row = walWriter.newRow(lo + r * Micros.SECOND_MICROS);
+                row.putInt(iIndex, 900_000 + r);
+                row.putInt(cIndex, 7_000 + r);
+                row.append();
+            }
+            walWriter.commitWithParams(lo, parseMicros("2024-01-02T00:00:00.000000Z"), WAL_DEDUP_MODE_REPLACE_RANGE);
+        }
+    }
+
+    /**
      * One drain of the column purge queue into the log table, then one processing pass - the job schedules the
      * queued note {@code column.purge.retry.delay} into the future, so the clock has to move between the two.
      * This is what deletes a retired {@code _geometry.<generation>} file, and so what frees that generation
      * number for a later chain to open on. Note this is the COLUMN purge job, not
      * {@link AbstractCairoTest#drainPurgeJob()}, which drains the WAL.
      */
+
     private static void runColumnPurgeJob() throws Exception {
         engine.releaseInactive();
         try (ColumnPurgeJob purgeJob = new ColumnPurgeJob(engine)) {
@@ -3152,14 +3234,13 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
         engine.releaseInactive();
     }
 
-    private static Path setPathToFront(Path path, TableReader reader) throws Exception {
-        final TxReader txReader = reader.getTxFile();
-        final long partitionTs = dayTimestamp(reader, SPLIT_DAY);
-        final int partitionIndex = txReader.getPartitionIndex(partitionTs);
-        Assert.assertTrue("day has no partition", partitionIndex > -1);
-        path.of(engine.getConfiguration().getDbRoot()).concat(reader.getTableToken());
-        TableUtils.setPathForNativePartition(path, reader.getMetadata().getTimestampType(), reader.getPartitionedBy(), partitionTs, txReader.getPartitionNameTxn(partitionIndex));
-        return path;
+    private static long scalar(String sql) throws Exception {
+        try (RecordCursorFactory f = select(sql)) {
+            try (RecordCursor c = f.getCursor(sqlExecutionContext)) {
+                Assert.assertTrue("query returned no row: " + sql, c.hasNext());
+                return c.getRecord().getLong(0);
+            }
+        }
     }
 
     private static void setFirstPartitionOfSplitDayReadOnly() throws Exception {
@@ -3175,13 +3256,19 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
         engine.releaseAllWriters();
     }
 
+    private static Path setPathToFront(Path path, TableReader reader) throws Exception {
+        final TxReader txReader = reader.getTxFile();
+        final long partitionTs = dayTimestamp(reader, SPLIT_DAY);
+        final int partitionIndex = txReader.getPartitionIndex(partitionTs);
+        Assert.assertTrue("day has no partition", partitionIndex > -1);
+        path.of(engine.getConfiguration().getDbRoot()).concat(reader.getTableToken());
+        TableUtils.setPathForNativePartition(path, reader.getMetadata().getTimestampType(), reader.getPartitionedBy(), partitionTs, txReader.getPartitionNameTxn(partitionIndex));
+        return path;
+    }
+
     private static long siblingMinTimestamp() throws Exception {
         return scalar("select minTimestamp from table_partitions('x')" +
                 " where name like '" + SPLIT_DAY + "%' order by minTimestamp desc limit 1");
-    }
-
-    private static long timestampOfDayRow(long row) throws Exception {
-        return scalar("select ts::long from x where ts in '" + SPLIT_DAY + "' limit " + row + ", " + (row + 1));
     }
 
     private static String snapshot(String sql) throws Exception {
@@ -3190,13 +3277,8 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
         return sink.toString();
     }
 
-    private static long scalar(String sql) throws Exception {
-        try (RecordCursorFactory f = select(sql)) {
-            try (RecordCursor c = f.getCursor(sqlExecutionContext)) {
-                Assert.assertTrue("query returned no row: " + sql, c.hasNext());
-                return c.getRecord().getLong(0);
-            }
-        }
+    private static long timestampOfDayRow(long row) throws Exception {
+        return scalar("select ts::long from x where ts in '" + SPLIT_DAY + "' limit " + row + ", " + (row + 1));
     }
 
     private void assertRowsOfSplitDay(long cutoffTs, boolean isFrontInsertIncluded) throws Exception {
@@ -3384,9 +3466,21 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
         );
     }
 
+    /**
+     * Hides {@link AbstractCairoTest#drainWalQueue()} so every one of this file's bare {@code drainWalQueue()}
+     * calls also checks that {@code getPartitionPhysicalRowCount} still matches what the writer actually put
+     * on disk - see {@link TestUtils#assertPhysicalRowCountsMatchFiles}. It first closes idle pooled readers, which
+     * keep partition files mapped, and {@link WindowsMappedTruncateFacade} refuses TRIM-FILES on a mapped file.
+     */
+    protected static void drainWalQueue() {
+        engine.releaseInactive();
+        AbstractCairoTest.drainWalQueue();
+        TestUtils.assertPhysicalRowCountsMatchFiles(engine);
+    }
+
     private static class DirectoryRefusingFacade extends WindowsMappedTruncateFacade {
-        private final String refusedFragment;
         private final AtomicInteger refusedCount = new AtomicInteger();
+        private final String refusedFragment;
         private volatile boolean isArmed;
 
         private DirectoryRefusingFacade(String refusedFragment) {
@@ -3433,8 +3527,8 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
     }
 
     private static class SymbolReadRefusingFacade extends WindowsMappedTruncateFacade {
-        private final String refusedDirectory;
         private final AtomicInteger refusedCount = new AtomicInteger();
+        private final String refusedDirectory;
         private volatile boolean isArmed;
 
         private SymbolReadRefusingFacade(String refusedDirectory) {
